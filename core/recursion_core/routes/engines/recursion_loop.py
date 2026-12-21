@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import json
 import threading
 import time
+import weakref
 from typing import Any
 
 from recursion_core.child_env.egress_broker import (
@@ -550,6 +551,13 @@ def run_direct_turn(
         )
 
 
+def _close_broker_safe(broker: EgressBroker) -> None:
+    close_fn = getattr(broker, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
 class RecursionLoopAdapter(RouteAdapter):
     """``RouteAdapter`` implementation for the native in-process ``recursion_loop`` engine."""
 
@@ -589,6 +597,31 @@ class RecursionLoopAdapter(RouteAdapter):
         self._facts = dict(facts) if facts is not None else None
         self._max_turns, self._binary = max_turns, binary
         self._mcp_api, self._mcp_socket = mcp_api, mcp_socket
+        self._client_lock = threading.Lock()
+        self._shared_broker: EgressBroker | None = None
+        self._shared_client: LocalUdsClient | None = None
+        self._closed = False
+
+    def _get_shared_client(self) -> LocalUdsClient | None:
+        with self._client_lock:
+            if self._closed:
+                return None
+            if self._shared_client is None:
+                broker = EgressBroker(self._egress_policy)
+                self._shared_broker = broker
+                self._shared_client = LocalUdsClient(
+                    broker=broker, limits=self._stream_limits, clock=self._clock,
+                )
+                weakref.finalize(self, _close_broker_safe, broker)
+            return self._shared_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            self._closed = True
+            broker, self._shared_broker = self._shared_broker, None
+            self._shared_client = None
+        if broker is not None:
+            _close_broker_safe(broker)
 
     def _auth_provider_for(self, request: Mapping[str, Any]) -> AuthProvider | None:
         conn = request["route"]["connection"]
@@ -655,8 +688,9 @@ class RecursionLoopAdapter(RouteAdapter):
                 max_turns=int(route.get("max_turns", self._max_turns)),
             )
             session = DirectLoopSession(
-                endpoint=endpoint, model=model, config=cfg, tool_executor=self._tool_executor,
-                clock=self._clock, wall_clock=self._wall, stream_id=rid, mcp_bridge=mcp_bridge,
+                endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
+                tool_executor=self._tool_executor, clock=self._clock, wall_clock=self._wall,
+                stream_id=rid, mcp_bridge=mcp_bridge,
             )
             headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
             caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None

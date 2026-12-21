@@ -5,7 +5,7 @@ Stages, each reporting findings the developer sees (Q16 accept item 2):
 * ``verify``: manifest bytes are canonical and well formed; the artifact bytes match the
   manifest's SHA-256; the signature is classified signed or unsigned against this
   install's trusted list. A bad signature is a finding, not a refusal (4.3).
-* ``admit``: requested ∩ granted permissions, bound to digest and key; no reserved
+* ``admit``: requested & granted permissions, bound to digest and key; no reserved
   (effect-owner) credential or destination; process, network and install-script grants
   reported.
 * ``stage``: the artifact compiles.
@@ -297,15 +297,33 @@ class _FolderTree:
         self._fds.clear()
 
 
+_OS_SEP = os.sep
+_PATH_JOIN = os.path.join
+
+
+def _entry_is_dir(entry: os.DirEntry[str]) -> bool:
+    try:
+        if not entry.is_dir(follow_symlinks=False):
+            return False
+        if hasattr(entry, "is_junction") and entry.is_junction():
+            return False
+        return True
+    except OSError:
+        return False
+
+
 class _PathTree:
     """The same reads by path where a folder cannot be held by its descriptor: each step is an ``lstat``, a
     link is never followed, and a file is read only when the opened file is the one ``lstat`` saw."""
 
     def __init__(self, root: Path) -> None:
         self._root = root
+        self._root_str = os.fspath(root)
 
-    def _path(self, rel: str) -> Path:
-        return self._root / rel if rel else self._root
+    def _path(self, rel: str) -> str:
+        if not rel:
+            return self._root_str
+        return _PATH_JOIN(self._root_str, rel.replace("/", _OS_SEP) if _OS_SEP != "/" else rel)
 
     def folder_info(self, rel: str) -> os.stat_result:
         info = os.lstat(self._path(rel))
@@ -317,14 +335,23 @@ class _PathTree:
         self.folder_info(rel)
         return sorted(os.listdir(self._path(rel)))
 
+    def iter_entries(self, rel: str) -> list[tuple[str, bool]]:
+        target = self._path(rel)
+        self.folder_info(rel)
+        with os.scandir(target) as it:
+            entries = [(entry.name, _entry_is_dir(entry)) for entry in it]
+        entries.sort(key=lambda item: item[0])
+        return entries
+
     def is_folder(self, rel: str) -> bool:
         return stat.S_ISDIR(os.lstat(self._path(rel)).st_mode)
 
     def open_file(self, rel: str) -> int:
-        seen = os.lstat(self._path(rel))
+        target = self._path(rel)
+        seen = os.lstat(target)
         if not stat.S_ISREG(seen.st_mode):
             raise FileNotFoundError(rel)
-        fd = os.open(self._path(rel), _FILE_FLAGS)
+        fd = os.open(target, _FILE_FLAGS)
         try:
             opened = os.fstat(fd)
         except BaseException:
@@ -359,17 +386,21 @@ def _verify_package(directory: Path, files: tuple) -> None:
     listed = dict(files)
     folders = {"/".join(path.split("/")[:depth]) for path in listed for depth in range(1, path.count("/") + 1)}
     tree = _FolderTree(directory) if _LIST_BY_FD or isinstance(directory, int) else _PathTree(directory)
+    verified_folders: set[str] = set()
     try:
         for path, digest in files:
             parts = path.split("/")
             for depth in range(len(parts)):
                 rel = "/".join(parts[:depth])
+                if rel in verified_folders:
+                    continue
                 try:
                     info = tree.folder_info(rel)
                 except OSError:
                     raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path) from None
                 if not _owned_by_operator(info):
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % _named(rel))
+                verified_folders.add(rel)
             try:
                 fd = tree.open_file(path)
             except OSError as exc:
@@ -381,8 +412,13 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path)
                 if not _owned_by_operator(info):
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
-                with open(fd, "rb", closefd=False) as handle:
-                    actual = hashlib.file_digest(handle, "sha256").hexdigest()
+                hasher = hashlib.sha256()
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                actual = hasher.hexdigest()
             except OSError as exc:
                 raise Refused("package_file_unreadable",
                               PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
@@ -390,28 +426,46 @@ def _verify_package(directory: Path, files: tuple) -> None:
                 os.close(fd)
             if actual != digest:
                 raise Refused("package_file_digest_mismatch", PACKAGE_FILE_DIGEST_MISMATCH_TEXT % path)
+        iter_entries = getattr(tree, "iter_entries", None)
         pending = deque([""])
         while pending:
             rel = pending.popleft()
-            try:
-                names = tree.names(rel)
-            except OSError as exc:
-                _refuse_out_of_files(exc)
-                raise Refused("package_file_untrusted",
-                              PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
-            for name in names:
-                child = rel + "/" + name if rel else name
-                if child in listed or (not rel and name in PACKAGE_ENVELOPE):
-                    continue
+            if iter_entries is not None:
                 try:
-                    is_folder = tree.is_folder(child)
-                except OSError:
-                    is_folder = False
-                if child in folders and is_folder:
-                    pending.append(child)
-                    continue
-                shown = child + "/" if is_folder else child
-                raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % shown)
+                    entries = iter_entries(rel)
+                except OSError as exc:
+                    _refuse_out_of_files(exc)
+                    raise Refused("package_file_untrusted",
+                                  PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
+                for name, is_folder in entries:
+                    child = rel + "/" + name if rel else name
+                    if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+                        continue
+                    if child in folders and is_folder:
+                        pending.append(child)
+                        continue
+                    shown = child + "/" if is_folder else child
+                    raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % shown)
+            else:
+                try:
+                    names = tree.names(rel)
+                except OSError as exc:
+                    _refuse_out_of_files(exc)
+                    raise Refused("package_file_untrusted",
+                                  PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
+                for name in names:
+                    child = rel + "/" + name if rel else name
+                    if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+                        continue
+                    try:
+                        is_folder = tree.is_folder(child)
+                    except OSError:
+                        is_folder = False
+                    if child in folders and is_folder:
+                        pending.append(child)
+                        continue
+                    shown = child + "/" if is_folder else child
+                    raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % shown)
     finally:
         tree.close()
 

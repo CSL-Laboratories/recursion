@@ -48,27 +48,31 @@ def _serialize_bundle_envelope(
 ) -> bytes:
     zdr = persist.export_zdr_bundle(bundle, redact_env_secrets=True)
     redacted_amb = _redact_ambient(bundle.ambient_boundary)
+    redacted_digest = redacted_amb.digest()
     zdr["ambient_boundary"] = redacted_amb.to_dict(redact_env_secrets=True)
-    zdr["ambient_digest"] = redacted_amb.digest()
-    body: dict[str, Any] = {
-        "envelope_schema": FLIGHT_ENVELOPE_SCHEMA, "bundle_id": bundle_id, "source": source,
-        "recorded_seq": int(recorded_seq), "recorded_at": round(float(recorded_at), 6),
-        "promoted": bool(promoted), "promotion_reason": str(promotion_reason),
-        "zdr_ambient_digest": redacted_amb.digest(), "assistant_claim": bundle.assistant_claim,
-        "cot_trace": bundle.cot_trace, "rubric": rubric_dict, "bundle": zdr,
+    zdr["ambient_digest"] = redacted_digest
+    # Split body around "envelope_hmac" in ASCII sort order so JSON encodes once instead of twice.
+    prefix_json = canonical_json({
+        "assistant_claim": bundle.assistant_claim, "bundle": zdr,
+        "bundle_id": bundle_id, "cot_trace": bundle.cot_trace,
+    })
+    suffix: dict[str, Any] = {
+        "envelope_schema": FLIGHT_ENVELOPE_SCHEMA, "promoted": bool(promoted),
+        "promotion_reason": str(promotion_reason), "recorded_at": round(float(recorded_at), 6),
+        "recorded_seq": int(recorded_seq), "rubric": rubric_dict, "source": source,
+        "zdr_ambient_digest": redacted_digest,
     }
     prov_doc = serialize_provenance_envelope(bundle.evidence_provenance, bundle.boundary.content_blobs)
     if prov_doc is not None:
-        body["evidence_provenance"] = prov_doc
-    envelope = {**body, "envelope_hmac": _compute_envelope_hmac(hmac_key, body)}
-    return (canonical_json(envelope) + "\n").encode("ascii")
+        suffix["evidence_provenance"] = prov_doc
+    suffix_json = canonical_json(suffix)
+    body_bytes = (prefix_json[:-1] + "," + suffix_json[1:]).encode("ascii")
+    mac = hmac.new(hmac_key, body_bytes, hashlib.sha256).hexdigest()
+    return (prefix_json[:-1] + f',"envelope_hmac":"{mac}",' + suffix_json[1:] + "\n").encode("ascii")
 
 
 def _deserialize_bundle_envelope(
-    expected_bundle_id: str,
-    raw_bytes: bytes,
-    *,
-    hmac_key: bytes | None,
+    expected_bundle_id: str, raw_bytes: bytes, *, hmac_key: bytes | None,
 ) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]]:
     try:
         doc = json.loads(raw_bytes.decode("ascii"))
@@ -83,8 +87,7 @@ def _deserialize_bundle_envelope(
         if type(stored_mac) is not str or not _HEX64_RE.fullmatch(stored_mac):
             raise ValueError("envelope_hmac_missing")
         body = {k: v for k, v in doc.items() if k != "envelope_hmac"}
-        expected_mac = _compute_envelope_hmac(hmac_key, body)
-        if not hmac.compare_digest(expected_mac, stored_mac):
+        if not hmac.compare_digest(_compute_envelope_hmac(hmac_key, body), stored_mac):
             raise ValueError("envelope_hmac_mismatch")
         if doc.get("bundle_id") != expected_bundle_id:
             raise ValueError("bundle_id_mismatch")
@@ -101,10 +104,8 @@ def _deserialize_bundle_envelope(
         if not isinstance(amb_raw, dict):
             raise ValueError("ambient_boundary_invalid")
         ambient = AmbientBoundary.create(
-            permissions=amb_raw.get("permissions", ()),
-            feature_flags=amb_raw.get("feature_flags", {}),
-            env_boundary=amb_raw.get("env_boundary", {}),
-            target_constraints=amb_raw.get("target_constraints", {}),
+            permissions=amb_raw.get("permissions", ()), feature_flags=amb_raw.get("feature_flags", {}),
+            env_boundary=amb_raw.get("env_boundary", {}), target_constraints=amb_raw.get("target_constraints", {}),
         )
         if doc.get("zdr_ambient_digest") != ambient.digest():
             raise ValueError("ambient_digest_mismatch")
@@ -125,9 +126,7 @@ def _deserialize_bundle_envelope(
             if hashlib.sha256(blob_data).hexdigest() != sha:
                 raise ValueError(f"blob_digest_mismatch:{sha}")
             content_blobs[sha] = blob_data
-        read_pre = braw.get("read_pre_values")
-        write_pre = braw.get("write_pre_values")
-        write_post = braw.get("write_post_values")
+        read_pre, write_pre, write_post = braw.get("read_pre_values"), braw.get("write_pre_values"), braw.get("write_post_values")
         if not (isinstance(read_pre, dict) and isinstance(write_pre, dict) and isinstance(write_post, dict)):
             raise ValueError("boundary_maps_invalid")
         raw_dl = braw.get("dir_listings", {})
@@ -144,14 +143,11 @@ def _deserialize_bundle_envelope(
                 pairs.append((str(pair[0]), str(pair[1])))
             dl_items.append((d, tuple(pairs)))
         dir_listings = tuple(dl_items)
-        pre_map = {**read_pre, **write_pre}
-        post_map = {**read_pre, **write_post}
+        pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
         pre_calc = persist.compute_touched_tree_digest(pre_map, content_blobs, dir_listings)
         if pre_calc != braw.get("boundary_pre_hash"):
             raise ValueError("boundary_pre_hash_mismatch")
-        post_calc = pre_calc if post_map == pre_map else persist.compute_touched_tree_digest(
-            post_map, content_blobs, dir_listings,
-        )
+        post_calc = pre_calc if post_map == pre_map else persist.compute_touched_tree_digest(post_map, content_blobs, dir_listings)
         if post_calc != braw.get("boundary_post_hash"):
             raise ValueError("boundary_post_hash_mismatch")
         raw_steps = zdr.get("steps")
@@ -170,40 +166,26 @@ def _deserialize_bundle_envelope(
             elif not isinstance(step_args, dict):
                 raise ValueError("step_args_invalid")
             step = ToolStep(
-                step_index=int(s["step_index"]),
-                turn_id=str(s["turn_id"]),
-                tool=str(s["tool"]),
-                path=s.get("path"),
-                args=dict(step_args),
-                output=str(s.get("output", "")),
-                exit_code=int(s.get("exit_code", 0)),
-                span_id=str(s.get("span_id", "span-root")),
-                parent_span_id=s.get("parent_span_id"),
-                pre_blob_sha256=s.get("pre_blob_sha256"),
+                step_index=int(s["step_index"]), turn_id=str(s["turn_id"]), tool=str(s["tool"]),
+                path=s.get("path"), args=dict(step_args), output=str(s.get("output", "")),
+                exit_code=int(s.get("exit_code", 0)), span_id=str(s.get("span_id", "span-root")),
+                parent_span_id=s.get("parent_span_id"), pre_blob_sha256=s.get("pre_blob_sha256"),
                 post_blob_sha256=s.get("post_blob_sha256"),
             )
             if step.output_digest != expected_out_digest:
                 raise ValueError(f"step_output_digest_mismatch:{step.step_index}")
             steps.append(step)
-        read_set_raw = braw.get("read_set", ())
-        write_set_raw = braw.get("write_set", ())
+        read_set_raw, write_set_raw = braw.get("read_set", ()), braw.get("write_set", ())
         if not isinstance(read_set_raw, list) or not isinstance(write_set_raw, list):
             raise ValueError("touched_sets_invalid")
         boundary = BoundarySnapshot(
-            pre_state_hash=str(braw["pre_state_hash"]),
-            post_state_hash=str(braw["post_state_hash"]),
-            boundary_pre_hash=str(braw["boundary_pre_hash"]),
-            boundary_post_hash=str(braw["boundary_post_hash"]),
-            pre_generation=int(braw["pre_generation"]),
-            post_generation=int(braw["post_generation"]),
+            pre_state_hash=str(braw["pre_state_hash"]), post_state_hash=str(braw["post_state_hash"]),
+            boundary_pre_hash=str(braw["boundary_pre_hash"]), boundary_post_hash=str(braw["boundary_post_hash"]),
+            pre_generation=int(braw["pre_generation"]), post_generation=int(braw["post_generation"]),
             total_workspace_files=int(braw["total_workspace_files"]),
-            read_set=tuple(str(p) for p in read_set_raw),
-            write_set=tuple(str(p) for p in write_set_raw),
-            read_pre_values=dict(read_pre),
-            write_pre_values=dict(write_pre),
-            write_post_values=dict(write_post),
-            content_blobs=content_blobs,
-            dir_listings=dir_listings,
+            read_set=tuple(str(p) for p in read_set_raw), write_set=tuple(str(p) for p in write_set_raw),
+            read_pre_values=dict(read_pre), write_pre_values=dict(write_pre),
+            write_post_values=dict(write_post), content_blobs=content_blobs, dir_listings=dir_listings,
         )
         persisted_raw = zdr.get("persisted_turn_seqs", ())
         if not isinstance(persisted_raw, list):
@@ -211,21 +193,12 @@ def _deserialize_bundle_envelope(
         raw_prov = doc.get("evidence_provenance")
         prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if raw_prov is not None else None
         bundle = FlightBundle(
-            schema=BUNDLE_SCHEMA,
-            run_id=run_id,
-            outcome=outcome,
-            hard_task=bool(zdr.get("hard_task", False)),
-            ambient_boundary=ambient,
-            boundary=boundary,
-            steps=tuple(steps),
-            assistant_claim=str(doc.get("assistant_claim", "")),
-            cot_trace=str(doc.get("cot_trace", "")),
-            t0_mount=None,
-            t0_head=None,
-            post_head=None,
+            schema=BUNDLE_SCHEMA, run_id=run_id, outcome=outcome, hard_task=bool(zdr.get("hard_task", False)),
+            ambient_boundary=ambient, boundary=boundary, steps=tuple(steps),
+            assistant_claim=str(doc.get("assistant_claim", "")), cot_trace=str(doc.get("cot_trace", "")),
+            t0_mount=None, t0_head=None, post_head=None,
             persisted_turn_seqs=tuple(int(x) for x in persisted_raw),
-            partial_workspace=True,
-            evidence_provenance=prov_obj,
+            partial_workspace=True, evidence_provenance=prov_obj,
         )
         rubric_raw = doc.get("rubric")
         if rubric_raw is not None:
@@ -233,12 +206,9 @@ def _deserialize_bundle_envelope(
             if err is not None:
                 raise ValueError("stored_rubric_invalid")
         meta = {
-            "bundle_id": expected_bundle_id,
-            "source": str(doc.get("source", "unknown")),
-            "recorded_seq": int(doc.get("recorded_seq", 0)),
-            "recorded_at": float(doc.get("recorded_at", 0.0)),
-            "promoted": bool(doc.get("promoted", False)),
-            "promotion_reason": str(doc.get("promotion_reason", "")),
+            "bundle_id": expected_bundle_id, "source": str(doc.get("source", "unknown")),
+            "recorded_seq": int(doc.get("recorded_seq", 0)), "recorded_at": float(doc.get("recorded_at", 0.0)),
+            "promoted": bool(doc.get("promoted", False)), "promotion_reason": str(doc.get("promotion_reason", "")),
             "size_bytes": len(raw_bytes),
         }
         return bundle, rubric_raw, meta
@@ -301,25 +271,21 @@ class FlightBundleStore:
         # bundle_id -> (recorded_seq, mtime_ns, size_bytes)
         self._index: dict[str, tuple[int, int, int]] = {}
         self._tracked_bytes: int | None = None
+        self._flight_meta_bytes: int | None = None
         self._verified_dirs: dict[Path, tuple[int, int, int]] = {}
+        self._dir_sigs: dict[Path, tuple[int, int, int, int, int, int]] = {}
+        self._external_activity: bool = False
         self._indexed = False
         self._swept_temps = False
 
     @property
-    def budget_bytes(self) -> int:
-        return self._budget_bytes
-
+    def budget_bytes(self) -> int: return self._budget_bytes
     @property
-    def flight_dir(self) -> Path | None:
-        return self._flight_dir
-
+    def flight_dir(self) -> Path | None: return self._flight_dir
     @property
-    def bundles_dir(self) -> Path | None:
-        return self._bundles_dir
-
+    def bundles_dir(self) -> Path | None: return self._bundles_dir
     @property
-    def evicted_count(self) -> int:
-        return self._evicted_count
+    def evicted_count(self) -> int: return self._evicted_count
 
     def next_seq(self) -> int:
         if not self._indexed:
@@ -327,27 +293,58 @@ class FlightBundleStore:
         self._seq_counter += 1
         return self._seq_counter
 
-    def _check_dir_not_link(self, folder: Path) -> bool:
+    def invalidate_tracked_bytes(self) -> None:
+        self._tracked_bytes = None
+        self._flight_meta_bytes = None
+
+    @staticmethod
+    def _dir_content_sig(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+    def _refresh_dir_sig(self, folder: Path | None) -> None:
+        if folder is None:
+            return
         try:
             info = os.lstat(folder)
-        except FileNotFoundError:
-            self._verified_dirs.pop(folder, None)
+        except OSError:
+            self._dir_sigs.pop(folder, None)
             self._tracked_bytes = None
-            return False
-        if self._stat_is_link_or_reparse(info):
-            self._verified_dirs.pop(folder, None)
-            self._tracked_bytes = None
-            raise PermissionError(f"refused symlink at {folder}")
-        if not stat.S_ISDIR(info.st_mode):
-            self._verified_dirs.pop(folder, None)
-            self._tracked_bytes = None
-            raise NotADirectoryError(f"expected directory at {folder}")
+            return
+        self._dir_sigs[folder] = self._dir_content_sig(info)
+
+    def _record_dir_stat(self, folder: Path, info: os.stat_result) -> None:
         sig = (info.st_dev, info.st_ino, info.st_mode)
         prev = self._verified_dirs.get(folder)
         if prev != sig:
             self._verified_dirs[folder] = sig
             if prev is not None:
                 self._tracked_bytes = None
+        if folder == self._flight_dir or folder == self._bundles_dir:
+            csig = self._dir_content_sig(info)
+            prev_c = self._dir_sigs.get(folder)
+            if prev_c is not None and prev_c != csig:
+                self._tracked_bytes = None
+                self._external_activity = True
+            self._dir_sigs[folder] = csig
+
+    def _drop_dir_stat(self, folder: Path) -> None:
+        self._verified_dirs.pop(folder, None)
+        self._dir_sigs.pop(folder, None)
+        self._tracked_bytes = None
+
+    def _check_dir_not_link(self, folder: Path) -> bool:
+        try:
+            info = os.lstat(folder)
+        except FileNotFoundError:
+            self._drop_dir_stat(folder)
+            return False
+        if self._stat_is_link_or_reparse(info):
+            self._drop_dir_stat(folder)
+            raise PermissionError(f"refused symlink at {folder}")
+        if not stat.S_ISDIR(info.st_mode):
+            self._drop_dir_stat(folder)
+            raise NotADirectoryError(f"expected directory at {folder}")
+        self._record_dir_stat(folder, info)
         return True
 
     def _sweep_stale_temps(self, folder: Path) -> None:
@@ -372,19 +369,12 @@ class FlightBundleStore:
         try:
             info = os.lstat(folder)
         except OSError:
-            self._verified_dirs.pop(folder, None)
-            self._tracked_bytes = None
+            self._drop_dir_stat(folder)
             return False
         if self._stat_is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
-            self._verified_dirs.pop(folder, None)
-            self._tracked_bytes = None
+            self._drop_dir_stat(folder)
             return False
-        sig = (info.st_dev, info.st_ino, info.st_mode)
-        prev = self._verified_dirs.get(folder)
-        if prev != sig:
-            self._verified_dirs[folder] = sig
-            if prev is not None:
-                self._tracked_bytes = None
+        self._record_dir_stat(folder, info)
         return True
 
     def ensure_dirs(self) -> Path:
@@ -394,10 +384,14 @@ class FlightBundleStore:
             raise OSError(errno.ENOENT, "state_dir unavailable")
         if not self._check_dir_not_link(self._flight_dir):
             os.mkdir(self._flight_dir, 0o700)
+            self._check_dir_not_link(self._flight_dir)
         if not self._check_dir_not_link(self._bundles_dir):
             os.mkdir(self._bundles_dir, 0o700)
+            self._check_dir_not_link(self._bundles_dir)
+            self._refresh_dir_sig(self._flight_dir)
         elif not self._swept_temps:
             self._sweep_stale_temps(self._bundles_dir)
+            self._refresh_dir_sig(self._bundles_dir)
         self._swept_temps = True
         return self._bundles_dir
 
@@ -451,8 +445,11 @@ class FlightBundleStore:
             raise
         os.close(fd)
         self._hmac_key = fresh
+        self._refresh_dir_sig(self._flight_dir)
         if self._tracked_bytes is not None:
             self._tracked_bytes += len(payload)
+        if self._flight_meta_bytes is not None:
+            self._flight_meta_bytes += len(payload)
         return fresh
 
     def _bundle_path(self, bundle_id: str) -> Path:
@@ -499,9 +496,14 @@ class FlightBundleStore:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
         if not _dirs_verified and not self._is_valid_dir(self._flight_dir):
             return 0
-        total = self._scan_dir_bytes(self._flight_dir)
+        flight_bytes = self._scan_dir_bytes(self._flight_dir)
+        total = flight_bytes
         if self._bundles_dir is not None and (_dirs_verified or self._is_valid_dir(self._bundles_dir)):
             total += self._scan_dir_bytes(self._bundles_dir)
+        if self._tracked_bytes is not None and total != self._tracked_bytes:
+            self._external_activity = True
+        self._flight_meta_bytes = flight_bytes
+        self._tracked_bytes = total
         return total
 
     def seed_from_disk(self) -> None:
@@ -511,6 +513,8 @@ class FlightBundleStore:
         self._indexed = True
         if not self._is_valid_dir(self._flight_dir) or not self._is_valid_dir(self._bundles_dir) or self._bundles_dir is None:
             self._tracked_bytes = self.total_flight_bytes()
+            if self._flight_meta_bytes is None:
+                self._flight_meta_bytes = self._tracked_bytes
             return
         max_seq = self._seq_counter
         try:
@@ -548,46 +552,49 @@ class FlightBundleStore:
             return 0
         count = 0
         try:
-            for fname in os.listdir(self._bundles_dir):
-                if not fname.endswith(".json") or fname.startswith("."):
-                    continue
-                bid = fname[:-5]
-                valid, err = validate_bundle_id(bid)
-                if err is not None or valid is None:
-                    continue
-                fpath = self._bundles_dir / fname
-                try:
-                    if not _is_link_or_reparse(fpath) and stat.S_ISREG(os.lstat(fpath).st_mode):
-                        count += 1
-                except OSError:
-                    continue
+            with os.scandir(self._bundles_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json") or name.startswith("."):
+                        continue
+                    valid, err = validate_bundle_id(name[:-5])
+                    if err is not None or valid is None:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not self._stat_is_link_or_reparse(info) and stat.S_ISREG(info.st_mode):
+                            count += 1
+                    except OSError:
+                        continue
         except OSError:
             return 0
         return count
 
-    def evict_to_fit(self, reserve_bytes: int, *, on_evict=None) -> int:
-        """Evict oldest bundles so ``total_flight_bytes() + reserve_bytes <= budget_bytes``."""
-        need = max(0, int(reserve_bytes))
-        if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
-            return 0
-        if not self._indexed:
-            self.seed_from_disk()
-        used = self.total_flight_bytes()
-        if used + need <= self._budget_bytes:
-            return 0
+    def _collect_evictable(self, *, exclude_id: str | None = None) -> tuple[list[tuple[int, int, str, Path, int]], int]:
         evictable: list[tuple[int, int, str, Path, int]] = []
+        evictable_bytes = 0
         for old_id, (old_seq, old_mtime, _cached_sz) in list(self._index.items()):
-            old_path = self._bundles_dir / f"{old_id}.json"
-            if not os.path.lexists(old_path) or _is_link_or_reparse(old_path):
+            if old_id == exclude_id:
+                continue
+            old_path = self._bundles_dir / f"{old_id}.json" if self._bundles_dir is not None else None
+            if old_path is None:
                 self._index.pop(old_id, None)
                 continue
             try:
-                old_sz = max(0, int(os.lstat(old_path).st_size))
+                old_info = os.lstat(old_path)
             except OSError:
                 self._index.pop(old_id, None)
                 continue
+            if self._stat_is_link_or_reparse(old_info) or not stat.S_ISREG(old_info.st_mode):
+                self._index.pop(old_id, None)
+                continue
+            old_sz = max(0, int(old_info.st_size))
             evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
+            evictable_bytes += old_sz
         evictable.sort(key=lambda row: (row[0], row[1], row[2]))
+        return evictable, evictable_bytes
+
+    def _evict_candidates(self, evictable: list[tuple[int, int, str, Path, int]], used: int, need: int, on_evict) -> tuple[int, int]:
         evicted_now = 0
         for _seq, _mtime, old_id, old_path, old_size in evictable:
             if used + need <= self._budget_bytes:
@@ -602,16 +609,26 @@ class FlightBundleStore:
             self._evicted_count += 1
             if callable(on_evict):
                 on_evict(old_id)
+        return used, evicted_now
+
+    def evict_to_fit(self, reserve_bytes: int, *, on_evict=None) -> int:
+        """Evict oldest bundles so ``total_flight_bytes() + reserve_bytes <= budget_bytes``."""
+        need = max(0, int(reserve_bytes))
+        if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
+            return 0
+        if not self._indexed:
+            self.seed_from_disk()
+        used = self.total_flight_bytes()
+        if used + need <= self._budget_bytes:
+            return 0
+        evictable, _ = self._collect_evictable()
+        used, evicted_now = self._evict_candidates(evictable, used, need, on_evict)
         self._tracked_bytes = used
+        self._refresh_dir_sig(self._bundles_dir)
         return evicted_now
 
     def write_bundle(
-        self,
-        bundle_id: str,
-        payload: bytes,
-        *,
-        recorded_seq: int,
-        on_evict=None,
+        self, bundle_id: str, payload: bytes, *, recorded_seq: int, on_evict=None,
     ) -> tuple[bool, str, int]:
         """Atomically persist ``payload`` while keeping total flight bytes <= ``budget_bytes``."""
         new_size = len(payload)
@@ -634,55 +651,44 @@ class FlightBundleStore:
             if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                 return False, "bundle_target_refused", 0
             existing_size = max(0, target_info.st_size)
-        used_total = self.total_flight_bytes(_dirs_verified=True)
-        used = max(0, used_total - existing_size)
+        prior = self._index.get(bundle_id)
+        if prior is not None and existing_size != prior[2]:
+            self._tracked_bytes = None
+            self._external_activity = True
+        scanned = False
+        if self._tracked_bytes is not None and not self._external_activity:
+            # Always O(1) scan of top-level flight/ (1-4 metadata files) to catch external writes
+            # even inside coarse filesystem mtime ticks without scanning bundles/.
+            cur_f = self._scan_dir_bytes(self._flight_dir)
+            if self._flight_meta_bytes is None:
+                self._external_activity = True
+            elif cur_f != self._flight_meta_bytes:
+                self._tracked_bytes = max(0, self._tracked_bytes - self._flight_meta_bytes) + cur_f
+                self._flight_meta_bytes = cur_f
+                self._external_activity = True
+            used_total = self._tracked_bytes
+            used = max(0, used_total - existing_size)
+            if self._external_activity or used + new_size > self._budget_bytes:
+                used_total = self.total_flight_bytes(_dirs_verified=True)
+                used = max(0, used_total - existing_size)
+                scanned = True
+        else:
+            used_total = self.total_flight_bytes(_dirs_verified=True)
+            used = max(0, used_total - existing_size)
+            scanned = True
 
         evicted_now = 0
         if used + new_size > self._budget_bytes:
-            # Refresh index entries for candidates that still exist before deciding eviction.
-            evictable: list[tuple[int, int, str, Path, int]] = []
-            evictable_bytes = 0
-            for old_id, (old_seq, old_mtime, _cached_sz) in list(self._index.items()):
-                if old_id == bundle_id:
-                    continue
-                old_path = self._bundles_dir / f"{old_id}.json" if self._bundles_dir is not None else None
-                if old_path is None:
-                    self._index.pop(old_id, None)
-                    continue
-                try:
-                    old_info = os.lstat(old_path)
-                except OSError:
-                    self._index.pop(old_id, None)
-                    continue
-                if self._stat_is_link_or_reparse(old_info) or not stat.S_ISREG(old_info.st_mode):
-                    self._index.pop(old_id, None)
-                    continue
-                old_sz = max(0, int(old_info.st_size))
-                evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
-                evictable_bytes += old_sz
-
-            # Fail closed BEFORE evicting any bundle if non-evictable files alone prevent fitting.
-            non_evictable = max(0, used - evictable_bytes)
-            if non_evictable + new_size > self._budget_bytes:
+            evictable, evictable_bytes = self._collect_evictable(exclude_id=bundle_id)
+            if max(0, used - evictable_bytes) + new_size > self._budget_bytes:
                 self._tracked_bytes = used_total
+                self._external_activity = True
                 return False, "flight_ring_budget_exhausted", 0
-
-            evictable.sort(key=lambda row: (row[0], row[1], row[2]))
-            for _seq, _mtime, old_id, old_path, old_size in evictable:
-                if used + new_size <= self._budget_bytes:
-                    break
-                try:
-                    os.unlink(old_path)
-                except OSError:
-                    continue
-                self._index.pop(old_id, None)
-                used = max(0, used - old_size)
-                evicted_now += 1
-                self._evicted_count += 1
-                if callable(on_evict):
-                    on_evict(old_id)
+            used, evicted_now = self._evict_candidates(evictable, used, new_size, on_evict)
             if used + new_size > self._budget_bytes:
                 self._tracked_bytes = used + existing_size
+                self._external_activity = True
+                self._refresh_dir_sig(bundles_dir)
                 return False, "flight_ring_budget_exhausted", evicted_now
 
         flags = (
@@ -711,6 +717,9 @@ class FlightBundleStore:
             raise
         self._index[bundle_id] = (int(recorded_seq), time.time_ns(), new_size)
         self._tracked_bytes = used + new_size
+        self._refresh_dir_sig(bundles_dir)
+        if scanned:
+            self._external_activity = False
         return True, "ok", evicted_now
 
     def read_bundle(self, bundle_id: str) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]] | None:
@@ -719,8 +728,9 @@ class FlightBundleStore:
         target = self._bundle_path(bundle_id)
         if not os.path.lexists(target):
             return None
-        raw = _read_regular_file_bounded(target, MAX_BUNDLE_FILE_BYTES)
-        return _deserialize_bundle_envelope(bundle_id, raw, hmac_key=self.read_hmac_key())
+        return _deserialize_bundle_envelope(
+            bundle_id, _read_regular_file_bounded(target, MAX_BUNDLE_FILE_BYTES), hmac_key=self.read_hmac_key(),
+        )
 
     def list_summaries(self) -> list[dict[str, Any]]:
         if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
@@ -736,13 +746,11 @@ class FlightBundleStore:
         for fname in names:
             if not fname.endswith(".json") or fname.startswith("."):
                 continue
-            bid = fname[:-5]
-            valid, err = validate_bundle_id(bid)
+            valid, err = validate_bundle_id(fname[:-5])
             if err is not None or valid is None:
                 continue
-            fpath = self._bundles_dir / fname
             try:
-                raw = _read_regular_file_bounded(fpath, MAX_BUNDLE_FILE_BYTES)
+                raw = _read_regular_file_bounded(self._bundles_dir / fname, MAX_BUNDLE_FILE_BYTES)
                 doc = json.loads(raw.decode("ascii"))
                 if not isinstance(doc, dict) or doc.get("envelope_schema") != FLIGHT_ENVELOPE_SCHEMA:
                     continue
@@ -750,20 +758,15 @@ class FlightBundleStore:
                 if type(stored_mac) is not str or not _HEX64_RE.fullmatch(stored_mac):
                     continue
                 body = {k: v for k, v in doc.items() if k != "envelope_hmac"}
-                if not hmac.compare_digest(_compute_envelope_hmac(hmac_key, body), stored_mac):
-                    continue
-                if doc.get("bundle_id") != valid:
+                if not hmac.compare_digest(_compute_envelope_hmac(hmac_key, body), stored_mac) or doc.get("bundle_id") != valid:
                     continue
                 zdr = doc.get("bundle")
                 if not isinstance(zdr, dict) or zdr.get("schema") != BUNDLE_SCHEMA:
                     continue
-                outcome = zdr.get("outcome")
-                braw = zdr.get("boundary")
-                steps = zdr.get("steps")
+                outcome, braw, steps = zdr.get("outcome"), zdr.get("boundary"), zdr.get("steps")
                 if outcome not in _VALID_OUTCOMES or not isinstance(braw, dict) or not isinstance(steps, list):
                     continue
-                read_set = braw.get("read_set", [])
-                write_set = braw.get("write_set", [])
+                read_set, write_set = braw.get("read_set", []), braw.get("write_set", [])
                 if not isinstance(read_set, list) or not isinstance(write_set, list):
                     continue
                 touched = sorted({str(p) for p in read_set} | {str(p) for p in write_set})
@@ -771,10 +774,8 @@ class FlightBundleStore:
                     "bundle_id": valid, "run_id": str(zdr.get("run_id", valid)), "outcome": outcome,
                     "hard_task": bool(zdr.get("hard_task", False)), "source": str(doc.get("source", "unknown")),
                     "step_count": len(steps), "touched_paths": touched,
-                    "pre_state_hash": str(braw.get("pre_state_hash", "")),
-                    "post_state_hash": str(braw.get("post_state_hash", "")),
-                    "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")),
-                    "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
+                    "pre_state_hash": str(braw.get("pre_state_hash", "")), "post_state_hash": str(braw.get("post_state_hash", "")),
+                    "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")), "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
                     "size_bytes": len(raw), "promoted": bool(doc.get("promoted", False)),
                 })
             except (OSError, ValueError, UnicodeDecodeError, TypeError, KeyError, RecursionError):

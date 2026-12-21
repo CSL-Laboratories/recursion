@@ -491,6 +491,11 @@ class CrossOSDaemonRuntime:
                 return
             self._closed = True
         self._daemon.close()
+        rs = getattr(getattr(self.control, "starter", None), "_route_starter", None)
+        for adapter in getattr(getattr(rs, "_service", None), "_adapters", {}).values():
+            close_ad = getattr(adapter, "close", None)
+            if callable(close_ad):
+                with contextlib.suppress(Exception): close_ad()
         if self._engine_mcp_server is not None:
             with contextlib.suppress(Exception):
                 self._engine_mcp_server.close()

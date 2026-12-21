@@ -62,11 +62,12 @@ class ReplyQueue:
         if max_bytes < 1:
             raise ValueError("max_bytes must be positive")
         self._writer = writer
+        self._use_encoded = type(writer).write is FrameWriter.write
         self._max_bytes = max_bytes
         self._diagnostics = DiagnosticQueue(log or _quiet)
         self._cond = threading.Condition()
-        # (message, encoded size); the first is the one being written
-        self._pending: collections.deque[tuple[dict, int]] = collections.deque()
+        # (encoded bytes, message or None when using write_encoded); the first is the one being written
+        self._pending: collections.deque[tuple[bytes, dict | None]] = collections.deque()
         self._bytes = 0
         self._dropped = 0
         self._lost = False
@@ -88,7 +89,8 @@ class ReplyQueue:
         """Take one answer without waiting; ``False`` when it was dropped (no room, or output lost). A
         message JSON cannot hold raises, as ``framing.encode`` does; the reader builds none."""
 
-        size = len(encode(message))  # what a direct write would refuse is refused here, on the reader's thread
+        data = encode(message)  # what a direct write would refuse is refused here, on the reader's thread
+        size = len(data)
         event = None
         with self._cond:
             if self._lost or self._closing:
@@ -102,7 +104,7 @@ class ReplyQueue:
                 if self._dropped:
                     event = {"event": "replies_resumed", "dropped": self._dropped}
                     self._dropped = 0
-                self._pending.append((message, size))
+                self._pending.append((data, None if self._use_encoded else message))
                 self._bytes += size
                 self._cond.notify_all()
                 taken = True
@@ -117,9 +119,13 @@ class ReplyQueue:
                     self._cond.wait()
                 if self._lost or not self._pending:
                     return
-                message, size = self._pending[0]
+                data, message = self._pending[0]
+                size = len(data)
             try:
-                written = self._writer.write(message)
+                if self._use_encoded:
+                    written = self._writer.write_encoded(data)
+                else:
+                    written = self._writer.write(message)  # type: ignore[arg-type]
             except BaseException:  # noqa: BLE001 - a writer that raises wrote nothing, and never will
                 written = False
             with self._cond:

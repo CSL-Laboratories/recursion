@@ -136,6 +136,8 @@ _KNOWN_AFTER_INIT = frozenset({"tools/list", "tools/call"})
 # A call's states: WAITING (no slot yet), ADMITTED (holds a slot, not sent), SENT (sent to the daemon),
 # ANSWERING (its answer is being written). Each change is made under the session's lock.
 WAITING, ADMITTED, SENT, ANSWERING = "waiting", "admitted", "sent", "answering"
+_REAL_THREAD_CLS = threading.Thread
+_REAL_THREAD_START = threading.Thread.start
 
 Log = Callable[[dict], None]
 
@@ -213,6 +215,12 @@ class LegacySession:
         self._general = 0
         self._reserved = 0
         self._output_lost = False
+        self._max_pool = max_in_flight + reserved_stop
+        self._pool_cond = threading.Condition()
+        self._pool_tasks: collections.deque[_Call] = collections.deque()
+        self._workers: set[threading.Thread] = set()
+        self._idle_workers = 0
+        self._pool_gen = 0
         self.initialized = False
 
     def _write_now(self, message: dict) -> bool:
@@ -419,8 +427,46 @@ class LegacySession:
                 started.append(call)
         return started
 
+    def _worker_loop(self, first_call: _Call, my_gen: int) -> None:
+        me = threading.current_thread()
+        with self._pool_cond:
+            self._workers.add(me)
+        try:
+            self._run(first_call)
+            while True:
+                with self._pool_cond:
+                    if self._pool_tasks:
+                        next_call = self._pool_tasks.popleft()
+                    elif self._pool_gen != my_gen or self._output_lost or len(self._workers) > self._max_pool:
+                        return
+                    else:
+                        self._idle_workers += 1
+                        try:
+                            while not self._pool_tasks and self._pool_gen == my_gen and not self._output_lost:
+                                self._pool_cond.wait()
+                        finally:
+                            self._idle_workers -= 1
+                        if self._pool_tasks:
+                            next_call = self._pool_tasks.popleft()
+                        else:
+                            return
+                self._run(next_call)
+        finally:
+            with self._pool_cond:
+                self._workers.discard(me)
+
     def _start(self, call: _Call) -> None:
-        worker = threading.Thread(target=self._run, args=(call,), name="mcp-tools-call", daemon=True)
+        patched = (threading.Thread is not _REAL_THREAD_CLS) or (threading.Thread.start is not _REAL_THREAD_START)
+        if not patched:
+            with self._pool_cond:
+                if not self._output_lost and self._idle_workers > len(self._pool_tasks):
+                    self._pool_tasks.append(call)
+                    self._pool_cond.notify()
+                    return
+                my_gen = self._pool_gen
+            worker = threading.Thread(target=self._worker_loop, args=(call, my_gen), name="mcp-tools-call", daemon=True)
+        else:
+            worker = threading.Thread(target=self._run, args=(call,), name="mcp-tools-call", daemon=True)
         try:
             worker.start()
         except RuntimeError:  # no thread could be started: nothing was sent to the daemon
@@ -499,6 +545,9 @@ class LegacySession:
             for call in dropped:
                 self._in_flight.pop(call.request_id, None)
             self._cond.notify_all()
+        with self._pool_cond:
+            self._pool_gen += 1
+            self._pool_cond.notify_all()
         self._log({"event": "output_lost", "dropped_unsent": len(dropped)})
 
     def in_flight(self) -> int:
@@ -511,6 +560,14 @@ class LegacySession:
         with self._cond:
             while self._in_flight:
                 self._cond.wait()
+        with self._pool_cond:
+            self._pool_gen += 1
+            self._pool_cond.notify_all()
+            workers = list(self._workers)
+        me = threading.current_thread()
+        for worker in workers:
+            if worker is not me:
+                worker.join(timeout=5.0)
 
 
 def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None = None,

@@ -2,24 +2,62 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import stat
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.mcp import hooks as mcp_hooks
+from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.daemon._crossos_store import open_crossos_event_store
-from recursion_core.daemon.plugins import PluginHost
+from recursion_core.daemon._local_endpoint import is_native_win32
+from recursion_core.daemon._local_endpoint_win32 import (
+    win32_open_verified_directory,
+    win32_open_verified_subdir,
+    win32_read_verified_file_in_dir,
+)
+from recursion_core.daemon.plugins import (
+    INSTALL_FILE,
+    MANIFEST,
+    MAX_INSTALL_BYTES,
+    OPEN_DIRECTORY,
+    PLUGINS_DIR,
+    SIGNATURE,
+    SIGNER_KEY_ID_INVALID_TEXT,
+    PluginHost,
+    PluginRefused,
+    _GRANT_KEYS,
+    _INSTALL_KEYS,
+    _read_owned,
+    _registry_labels,
+)
+from recursion_core.plugin_security import (
+    ApprovalGate, ConnectionBreaker, CoreHealth, Grant, LoadedPlugin, PluginLoader,
+    Refused as SecurityRefused, ReservedEffects, TrustStore, signing,
+)
+from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
+from recursion_core.plugin_security.manifest import (
+    GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS, parse_manifest,
+)
 from recursion_core.plugin_security.runtime import GilProbe
+from recursion_core.win32.paths import Win32Refused
 
 __all__ = [
+    "CrossOSPluginLoaderHost",
     "build_crossos_plugin_host",
     "compose_crossos_hooks",
     "default_crossos_plugin_config_dir",
+    "load_crossos_signed_plugins",
     "wire_crossos_plugin_security",
 ]
+
+_MAX_SIGNATURE_BYTES = 4096
 
 
 def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -96,3 +134,370 @@ def wire_crossos_plugin_security(
         require_free_threaded=True,
     )
     return provider
+
+
+def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
+    """Parse and strictly validate ``install.json`` with full ``daemon.plugins.read_install`` parity."""
+    if raw is None:
+        return {
+            "trusted_keys": {},
+            "grants": {},
+            "reserved": ReservedEffects(),
+            "authority_anchor": None,
+            "registry_labels": {},
+        }
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise SecurityRefused("plugin_install_config_invalid", "not JSON") from None
+    if not isinstance(data, dict) or set(data) - _INSTALL_KEYS:
+        raise SecurityRefused("plugin_install_config_invalid", "unknown field")
+    keys = data.get("trusted_keys", {})
+    if not isinstance(keys, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
+        raise SecurityRefused("plugin_install_config_invalid", "trusted_keys")
+    grants: dict[str, Grant] = {}
+    listed = data.get("grants", [])
+    if not isinstance(listed, list):
+        raise SecurityRefused("plugin_install_config_invalid", "grants")
+    for item in listed:
+        if (
+            not isinstance(item, dict)
+            or set(item) - _GRANT_KEYS
+            or not {"plugin_id", "artifact_sha256", "permissions"} <= set(item)
+        ):
+            raise SecurityRefused("plugin_install_config_invalid", "grant fields")
+        perms, signer = item["permissions"], item.get("signer_key_id")
+        generation = item.get("order_after_revocation_generation")
+        if (
+            not isinstance(item["plugin_id"], str)
+            or not isinstance(item["artifact_sha256"], str)
+            or not isinstance(perms, list)
+            or any(p not in PERMISSIONS_V1 for p in perms)
+            or type(item.get("unsigned_order_acknowledged", False)) is not bool
+            or not (generation is None or type(generation) is int)
+            or item["plugin_id"] in grants
+        ):
+            raise SecurityRefused("plugin_install_config_invalid", "grant value")
+        refused = [name for name, rule in GRANT_KEY_ID_RULES.items() if not rule(item.get(name))]
+        if "signer_key_id" in refused:
+            raise SecurityRefused(
+                "plugin_install_config_invalid",
+                SIGNER_KEY_ID_INVALID_TEXT % (ascii(item["plugin_id"])[:SHOWN_VALUE_CHARS], path_label),
+            )
+        if refused:
+            raise SecurityRefused("plugin_install_config_invalid", "grant value")
+        grants[item["plugin_id"]] = Grant(
+            item["plugin_id"],
+            item["artifact_sha256"],
+            signer,
+            tuple(perms),
+            item.get("unsigned_order_acknowledged", False),
+            item.get("order_after_revoked_key"),
+            generation,
+            developer_key_id=item.get("developer_key_id"),
+        )
+    reserved = data.get("reserved", {})
+    hosts = reserved.get("hosts", []) if isinstance(reserved, dict) else None
+    prefixes = reserved.get("credential_prefixes", []) if isinstance(reserved, dict) else None
+    if (
+        not isinstance(reserved, dict)
+        or set(reserved) - {"hosts", "credential_prefixes"}
+        or not isinstance(hosts, list)
+        or not isinstance(prefixes, list)
+        or not all(isinstance(v, str) and v for v in [*hosts, *prefixes])
+    ):
+        raise SecurityRefused("plugin_install_config_invalid", "reserved")
+    anchor = data.get("authority_anchor")
+    if not (anchor is None or isinstance(anchor, str)):
+        raise SecurityRefused("plugin_install_config_invalid", "authority_anchor")
+    if not isinstance(data.get("pins", {}), dict):
+        raise SecurityRefused("plugin_install_config_invalid", "pins")
+    try:
+        labels = _registry_labels(data.get("registry_labels", {}))
+    except PluginRefused as exc:
+        raise SecurityRefused(exc.code, exc.detail) from None
+    return {
+        "trusted_keys": keys,
+        "grants": grants,
+        "reserved": ReservedEffects(frozenset(hosts), tuple(prefixes)),
+        "authority_anchor": anchor,
+        "registry_labels": labels,
+    }
+
+
+def _win32_read_plugin_file(
+    real: Any, dir_h: object, leaf: str, sid: str, allowed_owners: frozenset[str],
+    max_bytes: int, *, label: str, missing_ok: bool = False,
+) -> bytes | None:
+    try:
+        return win32_read_verified_file_in_dir(
+            real, dir_h, leaf, sid, allowed_owners, max_bytes, missing_ok=missing_ok,
+        )
+    except FileNotFoundError:
+        raise SecurityRefused("plugin_file_missing", label) from None
+    except Win32Refused as exc:
+        if exc.reason == "file_too_large":
+            raise SecurityRefused("plugin_file_too_large", f"{label}: exceeds {max_bytes} bytes") from None
+        raise SecurityRefused("plugin_file_untrusted", f"{label}: {exc.reason}") from None
+    except InsecureSocketPath as exc:
+        raise SecurityRefused("plugin_file_untrusted", f"{label}: {exc}") from None
+    except OSError as exc:
+        raise SecurityRefused("plugin_file_unreadable", f"{label}: {type(exc).__name__}") from None
+
+
+def _win32_verify_and_read_package_files(
+    real: Any, pkg_h: object, dir_name: str, parsed_manifest: Any, sid: str, allowed_owners: frozenset[str],
+) -> bytes:
+    """Kernel-verify owner, strict user-only DACL, non-reparse, and links == 1 for all package files on Win32."""
+    artifact_bytes: bytes | None = None
+    open_subdirs: dict[tuple[str, ...], object] = {}
+    try:
+        for rel_path, _digest in parsed_manifest.files:
+            parts = rel_path.split("/")
+            cur_h = pkg_h
+            prefix: tuple[str, ...] = ()
+            for seg in parts[:-1]:
+                prefix = (*prefix, seg)
+                cached_h = open_subdirs.get(prefix)
+                if cached_h is None:
+                    try:
+                        cached_h = win32_open_verified_subdir(real, cur_h, seg, sid, allowed_owners)
+                    except InsecureSocketPath as exc:
+                        raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}/{'/'.join(prefix)}: {exc}") from None
+                    open_subdirs[prefix] = cached_h
+                cur_h = cached_h
+            data = _win32_read_plugin_file(
+                real, cur_h, parts[-1], sid, allowed_owners, MAX_ARTIFACT_BYTES,
+                label=f"{dir_name}/{rel_path}",
+            )
+            assert data is not None
+            if rel_path == ARTIFACT:
+                artifact_bytes = data
+        if artifact_bytes is None:
+            artifact_bytes = _win32_read_plugin_file(
+                real, pkg_h, ARTIFACT, sid, allowed_owners, MAX_ARTIFACT_BYTES,
+                label=f"{dir_name}/{ARTIFACT}",
+            )
+            assert artifact_bytes is not None
+        return artifact_bytes
+    finally:
+        for sub_h in reversed(list(open_subdirs.values())):
+            real.release_handle(sub_h)
+
+
+def _decode_and_verify_signature(dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, trust: TrustStore) -> tuple[Any, str]:
+    if sig_bytes is None:
+        raise SecurityRefused("signature_missing", f"{dir_name}: {SIGNATURE} is required")
+    try:
+        sig = sig_bytes.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise SecurityRefused("signature_invalid", f"{dir_name}: signature is not ASCII") from None
+    parsed_manifest = parse_manifest(manifest_bytes)
+    trust_state, _kid, reason = trust.classify(parsed_manifest, sig)
+    if trust_state != "signed":
+        raise SecurityRefused("signature_invalid", f"{dir_name}: {reason}")
+    return parsed_manifest, sig
+
+
+def _load_plugins_win32(
+    plugins_root: str, health: CoreHealth, probe: GilProbe,
+) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    try:
+        real, root_h, sid, allowed_owners = win32_open_verified_directory(plugins_root)
+    except InsecureSocketPath as exc:
+        raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: {exc}") from None
+    try:
+        raw_install = _win32_read_plugin_file(
+            real, root_h, INSTALL_FILE, sid, allowed_owners, MAX_INSTALL_BYTES,
+            label=os.path.join(plugins_root, INSTALL_FILE), missing_ok=True,
+        )
+        install = _parse_install_bytes(raw_install, os.path.join(plugins_root, INSTALL_FILE))
+        trust = TrustStore(install["trusted_keys"])
+        labels: Mapping[str, str] = install["registry_labels"]
+        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+        loaded_by_id: dict[str, LoadedPlugin] = {}
+
+        try:
+            with os.scandir(plugins_root) as it:
+                entries = sorted(it, key=lambda e: e.name)
+                candidate_dirs = [
+                    (e.name, e.path)
+                    for e in entries
+                    if e.is_dir(follow_symlinks=False)
+                    or e.is_symlink()
+                    or (hasattr(e, "is_junction") and e.is_junction())
+                ]
+        except OSError as exc:
+            raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
+
+        for dir_name, pkg_dir in candidate_dirs:
+            try:
+                pkg_h = win32_open_verified_subdir(real, root_h, dir_name, sid, allowed_owners)
+            except InsecureSocketPath as exc:
+                raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {exc}") from None
+            try:
+                manifest_bytes = _win32_read_plugin_file(
+                    real, pkg_h, MANIFEST, sid, allowed_owners, MAX_MANIFEST_BYTES,
+                    label=f"{dir_name}/{MANIFEST}",
+                )
+                assert manifest_bytes is not None
+                sig_bytes = _win32_read_plugin_file(
+                    real, pkg_h, SIGNATURE, sid, allowed_owners, _MAX_SIGNATURE_BYTES,
+                    label=f"{dir_name}/{SIGNATURE}", missing_ok=True,
+                )
+                parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
+                artifact_bytes = _win32_verify_and_read_package_files(
+                    real, pkg_h, dir_name, parsed_manifest, sid, allowed_owners,
+                )
+            finally:
+                real.release_handle(pkg_h)
+            label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None
+            loaded = loader.load(manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=pkg_dir)
+            loaded_by_id[loaded.plugin_id] = loaded
+        return loader, loaded_by_id
+    finally:
+        real.release_handle(root_h)
+
+
+def _load_plugins_posix(
+    plugins_root: str, health: CoreHealth, probe: GilProbe,
+) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    root_path = Path(plugins_root)
+    try:
+        opened_root = _read_owned(root_path, OPEN_DIRECTORY)
+    except PluginRefused as exc:
+        raise SecurityRefused(exc.code, exc.detail) from None
+    assert opened_root is not None
+    try:
+        try:
+            raw_install = _read_owned(
+                root_path / INSTALL_FILE, MAX_INSTALL_BYTES, missing_ok=True, within=opened_root,
+            )
+        except PluginRefused as exc:
+            raise SecurityRefused(exc.code, exc.detail) from None
+        install = _parse_install_bytes(raw_install, str(root_path / INSTALL_FILE))
+        trust = TrustStore(install["trusted_keys"])
+        labels: Mapping[str, str] = install["registry_labels"]
+        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+        loaded_by_id: dict[str, LoadedPlugin] = {}
+
+        try:
+            names = sorted(os.listdir(opened_root.fd))
+        except OSError as exc:
+            raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
+
+        for dir_name in names:
+            try:
+                mode = os.lstat(dir_name, dir_fd=opened_root.fd).st_mode
+            except OSError as exc:
+                raise SecurityRefused("plugin_dir_unreadable", f"{dir_name}: {type(exc).__name__}") from None
+            if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+                continue
+            pkg_path = root_path / dir_name
+            try:
+                opened_pkg = _read_owned(pkg_path, OPEN_DIRECTORY, within=opened_root)
+            except PluginRefused as exc:
+                raise SecurityRefused(exc.code, exc.detail) from None
+            assert opened_pkg is not None
+            try:
+                try:
+                    manifest_bytes = _read_owned(pkg_path / MANIFEST, MAX_MANIFEST_BYTES, within=opened_pkg)
+                    sig_bytes = _read_owned(
+                        pkg_path / SIGNATURE, _MAX_SIGNATURE_BYTES, missing_ok=True, within=opened_pkg,
+                    )
+                except PluginRefused as exc:
+                    raise SecurityRefused(exc.code, exc.detail) from None
+                assert manifest_bytes is not None
+                _parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
+                try:
+                    artifact_bytes = _read_owned(pkg_path / ARTIFACT, MAX_ARTIFACT_BYTES, within=opened_pkg)
+                except PluginRefused as exc:
+                    raise SecurityRefused(exc.code, exc.detail) from None
+                assert artifact_bytes is not None
+                label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None
+                loaded = loader.load(
+                    manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=opened_pkg.fd,
+                )
+                loaded_by_id[loaded.plugin_id] = loaded
+            finally:
+                opened_pkg.close()
+        return loader, loaded_by_id
+    finally:
+        opened_root.close()
+
+
+class CrossOSPluginLoaderHost:
+    """Production in-process signed plugin loader host for non-Linux free-threaded runtimes."""
+
+    def __init__(
+        self,
+        loader: PluginLoader,
+        health: CoreHealth,
+        gil_probe: GilProbe,
+        gate: ApprovalGate | None = None,
+    ) -> None:
+        self.loader = loader
+        self.health = health
+        self._gil = gil_probe
+        self.gate = gate
+        self.core = None
+        self._call_lock = threading.Lock()
+
+    def _guarded(self, fn: Any, *args: Any) -> Any:
+        with self._call_lock:
+            self.health.require_healthy()
+            try:
+                return fn(*args)
+            finally:
+                if self._gil.gil_enabled():
+                    self.health.poison("gil_enabled_after_plugin_call")
+
+
+def load_crossos_signed_plugins(
+    config_dir: str | os.PathLike[str],
+    *,
+    registry: Any = None,
+    gate: ApprovalGate | None = None,
+    breaker: ConnectionBreaker | None = None,
+    require_free_threaded: bool = True,
+) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
+    """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
+
+    Enforces ``GilProbe`` (refusing ``core_poisoned_gil_enabled`` on GIL builds), kernel-verified
+    ownership and permissions on ``plugins/``, ``install.json``, and every package file (Win32
+    owner + strict user-only DACL + non-reparse + ``links == 1`` on Windows; POSIX
+    ``plugin_directory_verdict`` + ``_read_owned`` with ``dir_fd``/``O_NOFOLLOW`` on POSIX/macOS),
+    strict ``install.json`` validation, Ed25519 signature verification before any plugin code
+    executes, full ``PluginLoader`` package/manifest/digest/grant verification, and optional
+    ``PluginToolRegistry`` binding.
+    """
+    health = CoreHealth()
+    probe = GilProbe()
+    if require_free_threaded and probe.gil_enabled():
+        health.poison("gil_enabled_before_load")
+        raise SecurityRefused(
+            "core_poisoned_gil_enabled",
+            "cross-OS signed plugin loading requires free-threaded Python (-X gil=0)",
+        )
+    if not signing.backend_available():
+        raise SecurityRefused("plugin_verification_unavailable", signing.unavailable_reason())
+
+    plugins_root = os.path.join(os.fspath(config_dir), PLUGINS_DIR)
+    if is_native_win32():
+        loader, loaded_by_id = _load_plugins_win32(plugins_root, health, probe)
+    elif os.name != "nt":
+        loader, loaded_by_id = _load_plugins_posix(plugins_root, health, probe)
+    else:
+        raise SecurityRefused("platform_unsupported", "kernel ownership verification unavailable on simulated platform")
+
+    host = CrossOSPluginLoaderHost(loader, health, probe, gate=gate)
+    added = 0
+    if registry is not None:
+        added = registry.bind_plugin_host(host)
+        registry.set_security(
+            gate=gate,
+            breaker=breaker,
+            gil_probe=probe,
+            require_free_threaded=require_free_threaded,
+        )
+    return host, loaded_by_id, added

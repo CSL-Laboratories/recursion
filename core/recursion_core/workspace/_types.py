@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -21,7 +23,7 @@ __all__ = [
     "EvidenceProvenance", "FlightBundle", "MAX_ALLOWED_DWPD", "PromotionPolicy",
     "PromotionReceipt", "RamBudgetExceeded", "RecorderStats", "ToolStep",
     "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
-    "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
+    "clone_json_value", "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
     "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
     "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths",
 ]
@@ -46,6 +48,41 @@ _CANONICAL_ENCODE = json.JSONEncoder(
 
 def canonical_json(obj) -> str:
     return _CANONICAL_ENCODE(obj)
+
+
+_JSON_SCALARS = (str, int, bool, type(None))
+
+
+def clone_json_value(obj, _depth: int = 0):
+    """Fast deep-copy and JSON-compliance check equivalent to ``json.loads(canonical_json(obj))``."""
+    t = type(obj)
+    if t in _JSON_SCALARS:
+        return obj
+    if t is float:
+        if math.isfinite(obj):
+            return obj
+        raise ValueError("Out of range float values are not JSON compliant")
+    if _depth > 32:
+        return json.loads(_CANONICAL_ENCODE(obj))
+    if t is dict or isinstance(obj, Mapping):
+        out = {}
+        for k, v in obj.items():
+            if type(k) is not str:
+                return json.loads(_CANONICAL_ENCODE(dict(obj)))
+            vt = type(v)
+            if vt in _JSON_SCALARS:
+                out[k] = v
+            elif vt is float and math.isfinite(v):
+                out[k] = v
+            else:
+                out[k] = clone_json_value(v, _depth + 1)
+        return out
+    if t is list or t is tuple:
+        return [
+            item if type(item) in _JSON_SCALARS else clone_json_value(item, _depth + 1)
+            for item in obj
+        ]
+    return json.loads(_CANONICAL_ENCODE(obj))
 
 
 def _is_secret_env_key(key: str) -> bool:
@@ -127,8 +164,8 @@ class ToolStep(NamedTuple):
         return hashlib.sha256(self.output.encode("utf-8")).hexdigest()
 
     def approx_bytes(self) -> int:
-        args_len = len(canonical_json(self.args).encode("utf-8"))
-        out_len = len(self.output.encode("utf-8"))
+        args_len = len(canonical_json(self.args))
+        out_len = len(self.output) if self.output.isascii() else len(self.output.encode("utf-8"))
         meta_len = (len(self.tool) + len(self.turn_id) + len(self.path or "")
                     + len(self.span_id) + len(self.parent_span_id or ""))
         return args_len + out_len + meta_len + 128
@@ -152,7 +189,7 @@ class ToolStep(NamedTuple):
 
     def to_dict(self) -> dict:
         out = self._asdict()
-        out["args"] = json.loads(canonical_json(self.args))
+        out["args"] = clone_json_value(self.args)
         out["output_digest"] = self.output_digest
         return out
 
@@ -193,16 +230,20 @@ class BoundarySnapshot(NamedTuple):
 def boundary_maps_ram_bytes(read_set, write_set, read_pre_values: dict, write_pre_values: dict,
                             write_post_values: dict, dir_listings) -> int:
     """Canonical RAM byte accounting for all touched-set and directory-listing boundary maps."""
-    dl_obj = ({d: [[n, k] for n, k in ents] for d, ents in sorted(dir_listings.items())}
-              if isinstance(dir_listings, dict)
-              else {d: [[n, k] for n, k in ents] for d, ents in dir_listings})
+    if not dir_listings:
+        dl_len = 2
+    else:
+        dl_obj = ({d: [[n, k] for n, k in ents] for d, ents in sorted(dir_listings.items())}
+                  if isinstance(dir_listings, dict)
+                  else {d: [[n, k] for n, k in ents] for d, ents in dir_listings})
+        dl_len = len(canonical_json(dl_obj))
     return (
-        len(canonical_json(sorted(read_set)))
-        + len(canonical_json(sorted(write_set)))
-        + len(canonical_json(read_pre_values))
-        + len(canonical_json(write_pre_values))
-        + len(canonical_json(write_post_values))
-        + len(canonical_json(dl_obj))
+        (len(canonical_json(sorted(read_set))) if read_set else 2)
+        + (len(canonical_json(sorted(write_set))) if write_set else 2)
+        + (len(canonical_json(read_pre_values)) if read_pre_values else 2)
+        + (len(canonical_json(write_pre_values)) if write_pre_values else 2)
+        + (len(canonical_json(write_post_values)) if write_post_values else 2)
+        + dl_len
     )
 
 
@@ -247,14 +288,15 @@ class FlightBundle:
     def approx_ram_bytes(self) -> int:
         b = self.boundary
         steps_bytes = sum(s.approx_bytes() for s in self.steps)
-        prose_bytes = len(self.assistant_claim.encode("utf-8")) + len(self.cot_trace.encode("utf-8"))
-        amb_bytes = len(canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
+        claim_len = len(self.assistant_claim) if self.assistant_claim.isascii() else len(self.assistant_claim.encode("utf-8"))
+        cot_len = len(self.cot_trace) if self.cot_trace.isascii() else len(self.cot_trace.encode("utf-8"))
+        amb_bytes = len(canonical_json(self.ambient_boundary.to_dict()))
         maps_bytes = boundary_maps_ram_bytes(
             b.read_set, b.write_set, b.read_pre_values, b.write_pre_values, b.write_post_values, b.dir_listings,
         )
         prov_bytes = (self.evidence_provenance.approx_bytes(exclude_shas=b.content_blobs)
                       if self.evidence_provenance is not None else 0)
-        return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes + prov_bytes, 256)
+        return max(b.captured_blob_bytes + claim_len + cot_len + steps_bytes + amb_bytes + maps_bytes + prov_bytes, 256)
 
     def t0_view(self) -> View | None:
         return None if (self.t0_mount is None or self.t0_head is None) else View(self.t0_mount.base, self.t0_head)

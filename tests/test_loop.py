@@ -20,16 +20,13 @@ if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
 from recursion_core.child_env.egress_broker import (
-    EgressBroker,
-    EgressPolicy,
-    EgressRefused,
-    bearer_auth_provider,
-    validate_egress,
+    EgressBroker, EgressPolicy, EgressRefused, bearer_auth_provider, validate_egress,
 )
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import _fleet_compose, _fleet_launcher
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.events import db as events_db
+from recursion_core.events.db import EventStore
 from recursion_core.routes import ConnectionBreaker, RouteService
 from recursion_core.routes import compaction_guard as cg
 from recursion_core.routes import contract as c
@@ -52,12 +49,8 @@ def _sqlite_runtime_meta() -> tuple[str, bool]:
 
 
 def setUpModule() -> None:
-    if (
-        os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1"
-        and events_db.sqlite_wal_refusal() is not None
-    ):
+    if os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1" and events_db.sqlite_wal_refusal() is not None:
         from recursion_core.events.tests import sqlite_wal_stub
-
         sqlite_wal_stub.setUpModule()
 
 
@@ -381,16 +374,10 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
 
         def _handler(conn: socket.socket, req: dict, _idx: int) -> bool:
             seen_auth.append(req["headers"].get("authorization", ""))
-            conn.sendall(
-                _sse_response(
-                    ["Hello ", "GV-11b ", "loop"],
-                    usage={
-                        "prompt_tokens": 100,
-                        "completion_tokens": 10,
-                        "prompt_tokens_details": {"cached_tokens": 75},
-                    },
-                )
-            )
+            conn.sendall(_sse_response(
+                ["Hello ", "GV-11b ", "loop"],
+                usage={"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 75}},
+            ))
             return True
 
         srv = _KeepAliveSseServer(_handler)
@@ -439,26 +426,16 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
 
         # 2. Live loopback SSE stream through default recursion_loop + EgressBroker + LocalControlServer.
         def _ok_handler(conn: socket.socket, _req: dict, _idx: int) -> bool:
-            conn.sendall(
-                _sse_response(
-                    ["Hello ", "GV-11b ", "stream"],
-                    usage={
-                        "prompt_tokens": 80,
-                        "completion_tokens": 12,
-                        "prompt_tokens_details": {"cached_tokens": 60},
-                    },
-                    keep_alive=False,
-                )
-            )
+            conn.sendall(_sse_response(
+                ["Hello ", "GV-11b ", "stream"],
+                usage={"prompt_tokens": 80, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 60}},
+                keep_alive=False,
+            ))
             return False
 
         srv_ok = _KeepAliveSseServer(_ok_handler)
         self.addCleanup(srv_ok.shutdown)
-        env_ok = _clean_env(
-            RECURSION_LOOP_ENDPOINT=srv_ok.endpoint,
-            RECURSION_LOOP_LOCAL_ENGINE="llama_server",
-            RECURSION_LOOP_MODEL="local-qwen",
-        )
+        env_ok = _clean_env(RECURSION_LOOP_ENDPOINT=srv_ok.endpoint, RECURSION_LOOP_LOCAL_ENGINE="llama_server", RECURSION_LOOP_MODEL="local-qwen")
         with compose_local_runtime(Path(tmp) / "sb", Path(tmp) / "rb", environ=env_ok) as rt:
             self.assertEqual(rt.transport_kind, expected_transport)
             run_ids: list[str] = []
@@ -661,25 +638,16 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         self.assertEqual(local_uds.resolve_local_profile("sglang").serving_profile, sp.PROFILES["sglang_radix_v1"])
 
         def _handler(conn: socket.socket, _req: dict, idx: int) -> bool:
-            conn.sendall(
-                _sse_response(
-                    [f"turn-{idx}-", "x" * 120],
-                    usage={"prompt_tokens": 110, "completion_tokens": 25},
-                )
-            )
+            conn.sendall(_sse_response([f"turn-{idx}-", "x" * 120], usage={"prompt_tokens": 110, "completion_tokens": 25}))
             return True
 
         srv = _KeepAliveSseServer(_handler)
         self.addCleanup(srv.shutdown)
 
         with local_uds.LocalUdsClient() as client:
-            chunks = list(
-                client.stream_chat_completion(
-                    srv.endpoint,
-                    {"model": "local-vllm", "messages": [{"role": "user", "content": "ping"}]},
-                    local_engine="vllm",
-                )
-            )
+            chunks = list(client.stream_chat_completion(
+                srv.endpoint, {"model": "local-vllm", "messages": [{"role": "user", "content": "ping"}]}, local_engine="vllm",
+            ))
             text = "".join(ch.text for ch in chunks if ch.kind == "text_delta")
             self.assertTrue(text.startswith("turn-0-"), text)
             self.assertTrue(any(ch.kind == "usage" for ch in chunks))
@@ -687,21 +655,13 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
 
         ledger = cg.ConstraintLedger(b"g" * 32)
         pin = ledger.seal_and_add(
-            source="system_l0",
-            binding=cg.ConstraintBinding("egress", "allow", "loopback"),
+            source="system_l0", binding=cg.ConstraintBinding("egress", "allow", "loopback"),
             verbatim="Keep L0 safety pins intact across compaction",
         )
-        wm = cg.CompactionWatermarks(
-            low_water=40, soft_water=110, high_water=170, hard_water=240,
-            cooldown_turns=0, min_gain_tokens=20, max_attempts=3,
-        )
+        wm = cg.CompactionWatermarks(low_water=40, soft_water=110, high_water=170, hard_water=240, cooldown_turns=0, min_gain_tokens=20, max_attempts=3)
         cfg = rl.DirectLoopConfig(
-            endpoint=srv.endpoint,
-            local_engine="sglang",
-            system_prompt="GV-11b direct loop compaction check.",
-            watermarks=wm,
-            constraint_ledger=ledger,
-            keep_recent_history=1,
+            endpoint=srv.endpoint, local_engine="sglang", system_prompt="GV-11b direct loop compaction check.",
+            watermarks=wm, constraint_ledger=ledger, keep_recent_history=1,
         )
         with local_uds.LocalUdsClient() as comp_client:
             session = rl.DirectLoopSession(endpoint=srv.endpoint, model="qwen-local", config=cfg, client=comp_client)
@@ -721,57 +681,85 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
 
     def test_hyperopt_direct_loop_dispatch_p99_ms_bound(self) -> None:
         canned = _sse_response(["ok"], usage={"prompt_tokens": 16, "completion_tokens": 2}, keep_alive=True)
-
-        def _fast_handler(conn: socket.socket, _req: dict, _idx: int) -> bool:
-            conn.sendall(canned)
-            return True
-
-        srv = _KeepAliveSseServer(_fast_handler)
+        srv = _KeepAliveSseServer(lambda conn, _req, _idx: (conn.sendall(canned), True)[1])
         self.addCleanup(srv.shutdown)
+        tmp = _short_tempdir("gv13b-o1-p99-")
+        self.addCleanup(_rmtree_strict, tmp)
+        env = _clean_env(RECURSION_LOOP_ENDPOINT=srv.endpoint, RECURSION_LOOP_LOCAL_ENGINE="vllm", RECURSION_LOOP_MODEL="local-vllm")
 
-        sessions_count = 5
-        turns_per_session = 20
-        warmup_per_session = 2
-        sample_count = sessions_count * turns_per_session
-        warmups = sessions_count * warmup_per_session
-        rounds = 1
+        sessions_count, turns_per_session, warmup_per_session = 5, 20, 2
+        sample_count, warmups, rounds = sessions_count * turns_per_session, sessions_count * warmup_per_session, 1
+        live_starts = 5
+        run_start_samples_ms: list[float] = []
+        samples_ms: list[float] = []
+        total_hits = 0
+        broker: EgressBroker | None = None
 
-        # 100% REAL production EgressBroker + EgressConnectionPool + LocalUdsClient (zero pre-dialing!).
-        with EgressBroker() as broker:
-            client = local_uds.LocalUdsClient(broker=broker)
-            samples_ms: list[float] = []
-            total_hits = 0
-            for sess_i in range(sessions_count):
-                session = rl.DirectLoopSession(
-                    endpoint=srv.endpoint,
-                    model="local-vllm",
-                    config=rl.DirectLoopConfig(
-                        endpoint=srv.endpoint,
-                        local_engine="vllm",
-                        system_prompt="GV-11b production keep-alive direct loop benchmark.",
-                    ),
-                    client=client,
-                )
-                for warm_i in range(warmup_per_session):
-                    warm = session.run_turn(f"warm-{sess_i}-{warm_i}", request_id=f"warm-{sess_i}-{warm_i}")
-                    self.assertEqual(warm["status"], "ok")
+        with compose_local_runtime(Path(tmp) / "state", Path(tmp) / "runtime", environ=env) as rt:
+            no_injected_starter = (
+                not any(isinstance(e, dict) and callable(e.get("starter")) for e in rt.control._routes.values())
+                and not any(isinstance(e, dict) and callable(e.get("starter")) for e in rt.control.starter._routes.values())
+            )
+            self.assertTrue(no_injected_starter)
+            rs = rt.control.starter._route_starter
+            adapter = rs._service._adapters[rl.ENGINE]
+            self.assertIsInstance(adapter, rl.RecursionLoopAdapter)
+            live_rids: list[str] = []
+            with rt.checked_api() as api:
+                for idx in range(live_starts):
+                    ts0 = time.perf_counter()
+                    started = api.call("run.start", {"tenant": "gv13b", "engine": rl.ENGINE, "prompt": f"live-{idx}"})
+                    run_start_samples_ms.append((time.perf_counter() - ts0) * 1000.0)
+                    self.assertEqual(started["code"], "started", started)
+                    rid = started["run"]["run_id"]
+                    live_rids.append(rid)
+                    disk = _wait_result_file(rt.state_dir, rid)
+                    self.assertEqual((disk["status"], disk["code"], disk["text"]), ("ok", None, "ok"), disk)
+                    _wait_runs_settled(rt, rid)
 
-                for idx in range(turns_per_session):
-                    t0 = time.perf_counter()
-                    res = session.run_turn(f"ping-{sess_i}-{idx}", request_id=f"p99-{sess_i}-{idx}")
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    self.assertEqual(res["status"], "ok")
-                    self.assertEqual(res["text"], "ok")
-                    samples_ms.append(elapsed_ms)
-                total_hits += session.cache_ledger.report()["hits"]
+                broker = adapter._shared_broker
+                shared_client = adapter._get_shared_client()
+                real_egress_broker = isinstance(broker, EgressBroker) and shared_client is not None and shared_client.broker is broker
+                self.assertTrue(real_egress_broker)
+                self.assertEqual(srv.accepts, 1, f"expected 1 pooled TCP accept across {live_starts} live runs, saw {srv.accepts}")
 
+                probe_rid = live_rids[-1]
+                for sess_i in range(sessions_count):
+                    session = rl.DirectLoopSession(
+                        endpoint=srv.endpoint, model="local-vllm",
+                        config=rl.DirectLoopConfig(endpoint=srv.endpoint, local_engine="vllm", system_prompt="GV-13b live loop."),
+                        client=shared_client,
+                    )
+                    for warm_i in range(warmup_per_session):
+                        st_w = api.call("run.status", {"run_id": probe_rid})
+                        self.assertEqual(st_w["code"], "ok", st_w)
+                        warm = session.run_turn(f"warm-{sess_i}-{warm_i}", request_id=f"warm-{sess_i}-{warm_i}")
+                        self.assertEqual(warm["status"], "ok")
+                    for idx in range(turns_per_session):
+                        t0 = time.perf_counter()
+                        st = api.call("run.status", {"run_id": probe_rid})
+                        res = session.run_turn(f"ping-{sess_i}-{idx}", request_id=f"p99-{sess_i}-{idx}")
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        self.assertEqual((st["code"], res["status"], res["text"]), ("ok", "ok", "ok"))
+                        samples_ms.append(elapsed_ms)
+                    total_hits += session.cache_ledger.report()["hits"]
+
+            assert broker is not None
             pool_stats = broker.pool.stats()
+            transport_kind = rt.transport_kind
+            server_accepted = rt.server.accepted
+            real_local_transport = isinstance(rt.store, EventStore) and server_accepted >= 1 and transport_kind in ("unix", "loopback_auth")
+
+        self.assertIsNotNone(broker)
+        assert broker is not None
         self.assertEqual(broker.pool.idle_count(), 0)
         self.assertGreaterEqual(total_hits, sample_count)
-        self.assertEqual(srv.accepts, 1, f"expected 1 keep-alive TCP accept across 110 turns, saw {srv.accepts}")
-        self.assertGreaterEqual(pool_stats["hits"], 95, pool_stats)
+        self.assertEqual(srv.accepts, 1, f"expected 1 keep-alive TCP accept across {live_starts + warmups + sample_count} turns, saw {srv.accepts}")
+        self.assertGreaterEqual(pool_stats["hits"], live_starts + warmups + sample_count - 1, pool_stats)
+        self.assertTrue(real_local_transport and real_egress_broker and no_injected_starter)
 
         samples_ms.sort()
+        run_start_samples_ms.sort()
         p99_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.99 * len(samples_ms)) - 1))]
         p95_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.95 * len(samples_ms)) - 1))]
         median_ms = samples_ms[len(samples_ms) // 2]
@@ -780,11 +768,13 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         metrics = {
             "probe": "multi_cli_and_direct_loop", "metric": "p99_ms",
             "value": round(p99_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
+            "run_start_median_ms": round(run_start_samples_ms[len(run_start_samples_ms) // 2], 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups, "rounds": rounds,
-            "pool_hits": pool_stats["hits"], "server_accepts": srv.accepts,
-            "real_egress_broker": True, "no_injected_starter": True,
-            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
-            "passed": p99_ms <= limit_ms,
+            "live_run_starts": live_starts, "pool_hits": pool_stats["hits"], "server_accepts": srv.accepts,
+            "transport_kind": transport_kind, "control_server_accepted": server_accepted,
+            "real_local_transport": real_local_transport, "real_egress_broker": real_egress_broker,
+            "no_injected_starter": no_injected_starter, "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
+            "passed": p99_ms <= limit_ms and real_local_transport and real_egress_broker and no_injected_starter,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p99_ms, limit_ms, f"p99_ms={p99_ms:.3f}ms exceeded {limit_ms}ms")

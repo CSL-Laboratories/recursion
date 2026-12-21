@@ -19,6 +19,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from recursion_core.control import hooks as control_hooks
+from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
+from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, in_process_run_id
 
 log = logging.getLogger(__name__)
 _START_CTX = threading.local()
@@ -411,13 +413,33 @@ def _finalize_start_key_workspace(control, key: tuple[str, str] | None, norm_ws:
                     inflight[key] = (active_ws, count - 1)
 
 
+def _observe_started_run(control, run: dict) -> None:
+    """Fast observation path for newly started in-process runs before any disk output exists."""
+    rid = run.get('run_id')
+    if (
+        isinstance(rid, str)
+        and in_process_run_id(run.get('cgroup')) == rid
+        and control.starter.results.get(rid) is None
+    ):
+        row = control._row(rid)
+        if row is not None and row is not False and row.state not in (*_DAEMON_TERMINAL, 'unknown'):
+            _ln, handle = _find_active_launcher_handle(control.daemon, rid)
+            if handle is not None and not handle._result_written and not handle.has_written_output:
+                run['observed'] = {
+                    'state': row.state, 'detail': row.detail, 'unit': row.unit,
+                    'stop_requested': row.stop_requested,
+                }
+                return
+    control._observe(run, full=True)
+
+
 def dispatch_run_api(control, method: str, params) -> dict:
     """Execute ``control.api.call`` with pre-start workspace hooks, observation, and flight notifications."""
     if method != 'run.start':
         call_params = dict(params) if isinstance(params, Mapping) else ({} if params is None else params)
         answer = control.api.call(method, call_params)
         if isinstance(answer.get('run'), dict):
-            control._observe(answer['run'], full=True)
+            _observe_started_run(control, answer['run'])
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):
@@ -459,7 +481,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
             if failure is not None:
                 answer['start_error'] = dict(failure)
         if isinstance(answer.get('run'), dict):
-            control._observe(answer['run'], full=True)
+            _observe_started_run(control, answer['run'])
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):

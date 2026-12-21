@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sqlite3
+import stat
 from collections.abc import Callable
 from typing import Any
 
@@ -245,4 +247,198 @@ def open_crossos_event_store(
     return CrossOSEventStore(db_path, clock=clock)
 
 
-__all__ = ["CrossOSEventStore", "open_crossos_event_store"]
+RUNS_DB_FILE = "crossos_runs.sqlite3"
+_RUNS_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS crossos_runs ("
+    "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS crossos_run_meta ("
+    "run_id TEXT PRIMARY KEY NOT NULL, pid INTEGER, process_create_time TEXT, pgid INTEGER, "
+    "cgroup TEXT, observed_json TEXT, result_json TEXT, exit_code INTEGER, member_pids_json TEXT, "
+    "updated_at REAL NOT NULL);"
+)
+
+
+def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(crossos_run_meta)")}
+    if "member_pids_json" not in cols:
+        conn.execute("ALTER TABLE crossos_run_meta ADD COLUMN member_pids_json TEXT")
+        conn.commit()
+
+
+def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
+    uid = os.geteuid()
+    try:
+        dinfo = os.lstat(folder)
+    except OSError as exc:
+        raise events_db.StoreError("store_unavailable", f"state_dir_unreadable:{type(exc).__name__}") from None
+    if stat.S_ISLNK(dinfo.st_mode) or not stat.S_ISDIR(dinfo.st_mode):
+        raise events_db.StoreError("state_dir_not_a_folder")
+    if dinfo.st_uid != uid or (dinfo.st_mode & 0o077):
+        raise events_db.StoreError("store_unavailable", "state_dir_permissions_refused")
+    db_path = os.path.join(folder, db_name)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        cand = db_path + suffix
+        try:
+            info = os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise events_db.StoreError("store_unavailable", "runs_db_unreadable") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise events_db.StoreError("store_unavailable", "runs_db_not_regular")
+        if info.st_uid != uid or (info.st_mode & 0o077):
+            raise events_db.StoreError("store_unavailable", "runs_db_permissions_refused")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(db_path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+                raise events_db.StoreError("store_unavailable", "runs_db_invalid")
+            if info.st_mode & 0o077:
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except events_db.StoreError:
+        raise
+    except OSError as exc:
+        raise events_db.StoreError("store_unavailable", f"runs_db_open:{type(exc).__name__}") from None
+    return db_path
+
+
+def _posix_tighten_sidecars(db_path: str) -> None:
+    uid = os.geteuid()
+    for suffix in ("", "-wal", "-shm"):
+        cand = db_path + suffix
+        try:
+            info = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077):
+            with contextlib.suppress(OSError):
+                os.chmod(cand, 0o600)
+
+
+def _init_runs_conn(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
+    try:
+        for stmt in (
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=FULL",
+            "PRAGMA busy_timeout=5000",
+            "PRAGMA wal_autocheckpoint=4000",
+        ):
+            conn.execute(stmt)
+        conn.executescript(_RUNS_SCHEMA_SQL)
+        _ensure_meta_columns(conn)
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connection, str]:
+    if events_db.fcntl is None and not is_native_win32():
+        raise events_db.StoreError("unsupported_platform")
+    events_db._refuse_sqlite_wal_bug()
+    try:
+        folder = os.path.abspath(os.fspath(state_dir))
+    except TypeError:
+        raise events_db.StoreError("state_dir_not_a_folder") from None
+    if not os.path.isdir(folder):
+        raise events_db.StoreError("state_dir_not_a_folder")
+
+    db_path = os.path.join(folder, RUNS_DB_FILE)
+    if is_native_win32():
+        real, dir_h, sid, allowed_owners, sddl = _win32_open_verified_folder(folder)
+        try:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                _win32_check_existing_file(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, "store_path")
+            _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE, sid, allowed_owners, sddl, create_if_missing=True)
+            conn = _init_runs_conn(db_path)
+            for suffix in ("", "-wal", "-shm"):
+                _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
+            return conn, db_path
+        except events_db.StoreError:
+            raise
+        except sqlite3.Error as exc:
+            raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
+        finally:
+            real.release_handle(dir_h)
+
+    db_path = _posix_verify_and_prepare_runs_db(folder, RUNS_DB_FILE)
+    try:
+        conn = _init_runs_conn(db_path)
+    except sqlite3.Error as exc:
+        raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
+    _posix_tighten_sidecars(db_path)
+    return conn, db_path
+
+
+_WIN32_DISP_INFO: tuple[Any, int] | None = None
+
+
+def _win32_close_handle(handle: Any) -> None:
+    if handle:
+        from recursion_core.win32 import _api as wapi
+        wapi._kernel32.CloseHandle(handle)
+
+
+def _win32_delete_and_close(handle: Any) -> None:
+    global _WIN32_DISP_INFO
+    if not handle:
+        return
+    import ctypes
+    from ctypes import wintypes
+    from recursion_core.win32 import _api as wapi
+
+    if _WIN32_DISP_INFO is None:
+        class _DISP(ctypes.Structure):
+            _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+        wapi._ntdll.NtSetInformationFile.restype = ctypes.c_ulong
+        wapi._ntdll.NtSetInformationFile.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+        ]
+        _WIN32_DISP_INFO = (_DISP(1), ctypes.sizeof(_DISP))
+    iosb = wapi._IO_STATUS_BLOCK()
+    try:
+        wapi._ntdll.NtSetInformationFile(handle, ctypes.byref(iosb), ctypes.byref(_WIN32_DISP_INFO[0]), _WIN32_DISP_INFO[1], 13)
+    finally:
+        wapi._kernel32.CloseHandle(handle)
+
+
+def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
+    import msvcrt
+    from recursion_core.win32 import _api as wapi
+
+    _st, sh = wapi._nt_open(
+        dir_handle, "stdout.jsonl", 0x40100000, wapi.FILE_CREATE,
+        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+        attributes=0x100, share=wapi.FILE_SHARE_ALL,
+    )
+    if sh is None:
+        return None
+    try:
+        return msvcrt.open_osfhandle(sh, os.O_WRONLY | os.O_APPEND)
+    except OSError:
+        wapi._kernel32.CloseHandle(sh)
+        return None
+
+
+def _win32_create_result_tmp(dir_handle: Any) -> Any:
+    from recursion_core.win32 import _api as wapi
+
+    return wapi._nt_open(
+        dir_handle, "result.json.tmp", 0x40110000, wapi.FILE_CREATE,
+        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+        attributes=0x100, share=wapi.FILE_SHARE_ALL,
+    )[1]
+
+
+__all__ = [
+    "CrossOSEventStore", "RUNS_DB_FILE", "_open_runs_sqlite", "_win32_close_handle",
+    "_win32_create_result_tmp", "_win32_delete_and_close", "_win32_open_stdout_fd",
+    "open_crossos_event_store",
+]

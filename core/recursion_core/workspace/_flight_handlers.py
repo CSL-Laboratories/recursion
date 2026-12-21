@@ -66,14 +66,18 @@ class PrelimBundleQueue:
     drains deterministically on flight queries, and closes cleanly with balanced flight ops.
     """
 
-    def __init__(self, ctrl: Any, *, max_pending: int = 256, coalesce_s: float = 0.015) -> None:
+    def __init__(
+        self, ctrl: Any, *, max_pending: int = 256, coalesce_s: float = 0.25, max_defer_s: float = 1.0,
+    ) -> None:
         self._ctrl = ctrl
         self._max_pending = max_pending
         self._coalesce_s = max(0.0, float(coalesce_s))
+        self._max_defer_s = max(self._coalesce_s, float(max_defer_s))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._queue: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
         self._pending = 0
+        self._next_flush_at = 0.0
         self._draining = False
         self._closed = False
         self._worker: threading.Thread | None = None
@@ -86,37 +90,57 @@ class PrelimBundleQueue:
         with self._lock:
             self._closed = False
             self._draining = False
+            self._next_flush_at = 0.0
 
     def submit(self, valid_id: str, snapshot: dict[str, Any], failed: bool, *, finalized: bool = False) -> bool:
         if not self._ctrl._service.enter_flight_op():
             return False
-        ready_at = 0.0 if finalized else (time.monotonic() + self._coalesce_s)
+        now = time.monotonic()
+        max_at = now + self._max_defer_s
+        dropped_prelim = 0
         with self._lock:
-            if self._closed or len(self._queue) >= self._max_pending:
+            if self._closed:
                 self._ctrl._service.leave_flight_op()
                 return False
-            item = (valid_id, snapshot, failed, ready_at, finalized)
             if finalized:
-                self._queue.appendleft(item)
-            else:
-                self._queue.append(item)
-            self._pending += 1
-            if self._worker is None or not self._worker.is_alive():
-                t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
-                self._worker = t
-                try:
-                    t.start()
-                except RuntimeError:
-                    if finalized:
-                        self._queue.popleft()
+                kept: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
+                for existing in self._queue:
+                    if existing[0] == valid_id and not existing[4]:
+                        dropped_prelim += 1
                     else:
+                        kept.append(existing)
+                if dropped_prelim:
+                    self._queue = kept
+                    self._pending = max(0, self._pending - dropped_prelim)
+            if len(self._queue) >= self._max_pending:
+                self._ctrl._service.leave_flight_op()
+                ok = False
+            else:
+                item = (valid_id, snapshot, failed, max_at, finalized)
+                self._queue.append(item)
+                self._pending += 1
+                self._next_flush_at = now + self._coalesce_s
+                if self._worker is None or not self._worker.is_alive():
+                    t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
+                    self._worker = t
+                    try:
+                        t.start()
+                    except RuntimeError:
                         self._queue.pop()
-                    self._pending -= 1
-                    self._worker = None
-                    self._ctrl._service.leave_flight_op()
-                    return False
-            self._cond.notify()
-            return True
+                        self._pending -= 1
+                        self._worker = None
+                        self._ctrl._service.leave_flight_op()
+                        ok = False
+                    else:
+                        self._cond.notify()
+                        ok = True
+                else:
+                    if self._draining or len(self._queue) == 1 or len(self._queue) >= (self._max_pending // 2):
+                        self._cond.notify()
+                    ok = True
+        for _ in range(dropped_prelim):
+            self._ctrl._service.leave_flight_op()
+        return ok
 
     def _run(self) -> None:
         ctrl = self._ctrl
@@ -127,12 +151,12 @@ class PrelimBundleQueue:
                 if not self._queue and self._closed:
                     self._worker = None
                     return
-                if not self._closed and not self._draining and not self._queue[0][4]:
-                    wait_s = self._queue[0][3] - time.monotonic()
+                if not self._closed and not self._draining and len(self._queue) < (self._max_pending // 2):
+                    wait_s = min(self._next_flush_at, self._queue[0][3]) - time.monotonic()
                     if wait_s > 0:
                         self._cond.wait(wait_s)
                         continue
-                valid_id, snapshot, failed, _ready_at, finalized = self._queue.popleft()
+                valid_id, snapshot, failed, _max_at, finalized = self._queue.popleft()
             try:
                 if finalized:
                     ctrl._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=False)
@@ -170,7 +194,7 @@ class PrelimBundleQueue:
         with self._lock:
             has_final = any(item[4] for item in self._queue)
         if has_final:
-            self.drain(timeout_s=1.0)
+            self.drain(timeout_s=2.0)
         with self._lock:
             self._closed = True
             dropped_items = list(self._queue)
@@ -195,7 +219,7 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
     with ctrl._tbw1_lock:
         rec = ctrl._daemon_recorder(ensure_disk=False)
         stats = rec.stats()
-    with ctrl._lock:
+    with ctrl._store_lock, ctrl._lock:
         flight_dir = ctrl._store.flight_dir
         state_dir = getattr(ctrl._service, "_state_dir", None)
         if flight_dir is not None and state_dir is not None and state_dir.is_dir():
@@ -267,7 +291,8 @@ def handle_list(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str,
         use_disk = store.flight_dir is not None and state_dir is not None and state_dir.is_dir()
         mem_snapshot = list(ctrl._bundles.items())
     if use_disk:
-        rows = store.list_summaries()
+        with ctrl._store_lock:
+            rows = store.list_summaries()
     else:
         rows = sorted(
             (_summary_from_bundle(bid, b, m) for bid, (b, _r, m, _ram) in mem_snapshot),

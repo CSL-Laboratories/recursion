@@ -11,6 +11,9 @@ from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import contract as _route_contract
 
 from . import RUN_ID, TERMINAL, UNIT
+from ._crossos_store import (
+    _win32_close_handle, _win32_create_result_tmp, _win32_delete_and_close, _win32_open_stdout_fd,
+)
 
 log = logging.getLogger('recursion_core.daemon.launcher')
 
@@ -18,7 +21,7 @@ _ENGINE_NAME_RE = re.compile(r'[a-z][a-z0-9_]*')
 IN_PROCESS_ENGINES, IN_PROCESS_CGROUP_PREFIX, MAX_IN_PROCESS_OUTPUT_BYTES = frozenset({'recursion_loop'}), '/in-process/', 1024 * 1024 * 1024
 _DAEMON_LAUNCHERS_LOCK, _DAEMON_LAUNCHERS = threading.Lock(), weakref.WeakKeyDictionary()
 _HAS_GIL, _DAEMON_LAUNCHER_MOD = getattr(sys, '_is_gil_enabled', lambda: True)(), None
-_PREP_LOCK, _PREP_Q, _WIN32_DISP_INFO = threading.Lock(), None, None
+_PREP_LOCK, _PREP_Q, _PREP_WORKERS = threading.Lock(), None, 0
 
 
 def is_in_process_engine(engine):
@@ -49,64 +52,32 @@ def _win32_api():
     return wapi
 
 
-def _win32_close_handle(handle):
-    if handle: _win32_api()._kernel32.CloseHandle(handle)
-
-
-def _win32_delete_and_close(handle):
-    global _WIN32_DISP_INFO
-    if not handle: return
-    import ctypes
-    from ctypes import wintypes
-    wapi = _win32_api()
-    if _WIN32_DISP_INFO is None:
-        class _DISP(ctypes.Structure): _fields_ = [('DeleteFile', wintypes.BOOLEAN)]
-        wapi._ntdll.NtSetInformationFile.restype = ctypes.c_ulong
-        wapi._ntdll.NtSetInformationFile.argtypes = [wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
-        _WIN32_DISP_INFO = (_DISP(1), ctypes.sizeof(_DISP))
-    iosb = wapi._IO_STATUS_BLOCK()
-    try: wapi._ntdll.NtSetInformationFile(handle, ctypes.byref(iosb), ctypes.byref(_WIN32_DISP_INFO[0]), _WIN32_DISP_INFO[1], 13)
-    finally: wapi._kernel32.CloseHandle(handle)
-
-
-def _win32_open_stdout_fd(dir_handle):
-    import msvcrt
-    wapi = _win32_api()
-    _st, sh = wapi._nt_open(
-        dir_handle, 'stdout.jsonl', 0x40100000, wapi.FILE_CREATE,
-        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-        attributes=0x100, share=wapi.FILE_SHARE_ALL,
-    )
-    if sh is None: return None
-    try: return msvcrt.open_osfhandle(sh, os.O_WRONLY | os.O_APPEND)
-    except OSError: wapi._kernel32.CloseHandle(sh); return None
-
-
-def _win32_create_result_tmp(dir_handle):
-    wapi = _win32_api()
-    return wapi._nt_open(
-        dir_handle, 'result.json.tmp', 0x40110000, wapi.FILE_CREATE,
-        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-        attributes=0x100, share=wapi.FILE_SHARE_ALL,
-    )[1]
-
-
 def _submit_dir_prep(fn):
-    global _PREP_Q
+    global _PREP_Q, _PREP_WORKERS
     with _PREP_LOCK:
         if _PREP_Q is None:
             q = queue.SimpleQueue()
             def _loop():
-                global _PREP_Q
+                global _PREP_Q, _PREP_WORKERS
                 while True:
                     try: task = q.get(timeout=30.0)
                     except queue.Empty:
                         with _PREP_LOCK:
-                            if q.empty(): _PREP_Q = None; return
+                            if q.empty():
+                                _PREP_WORKERS = max(0, _PREP_WORKERS - 1)
+                                if _PREP_WORKERS == 0 and _PREP_Q is q: _PREP_Q = None
+                                return
                         continue
                     try: task()
                     except Exception: pass  # noqa: BLE001
-            threading.Thread(target=_loop, name='inproc-dir-prep', daemon=True).start()
+            started = 0
+            try:
+                for idx in range(2):
+                    threading.Thread(target=_loop, name=f'inproc-dir-prep-{idx}', daemon=True).start()
+                    started += 1
+            except BaseException:
+                if started == 0: raise
+            _PREP_WORKERS += started
             _PREP_Q = q
         _PREP_Q.put(fn)
 
@@ -167,34 +138,9 @@ class _BoundedOutputWriter:
             self._dir_ev, self._tmp_ev = dir_ev, tmp_ev
             sd, rid, creator = self._state_dir, self._run_id, self._dir_creator
 
-        def _do():
-            dh = pfd = rd = None
-            fresh = False
-            try:
-                res = creator(rid) if callable(creator) else None
-                if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
-                rd, fresh, dh = res
-                pfd = _win32_open_stdout_fd(dh) if (fresh and dh is not None) else None
-            except Exception: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
-            orphan_dh = orphan_pfd = orphan_rd = None
-            with self._lock:
-                if self._dir_ev is dir_ev:
-                    self._dir_res = (rd, fresh, dh, pfd)
-                    create_tmp = self._keep_dir_handle and dh is not None
-                else:
-                    orphan_dh, orphan_pfd, orphan_rd, create_tmp = dh, pfd, rd, False
-            dir_ev.set()
-            if orphan_pfd is not None:
-                try: os.close(orphan_pfd)
-                except OSError: pass
-                if orphan_rd is not None:
-                    try: os.unlink(os.path.join(os.fspath(orphan_rd), 'stdout.jsonl'))
-                    except OSError: pass
-            if orphan_dh is not None:
-                _win32_close_handle(orphan_dh)
+        def _do_tmp(dh):
             tmp_h = None
-            try:
-                if create_tmp: tmp_h = _win32_create_result_tmp(dh)
+            try: tmp_h = _win32_create_result_tmp(dh)
             except Exception: tmp_h = None  # noqa: BLE001
             orphan_tmp = None
             with self._lock:
@@ -203,6 +149,44 @@ class _BoundedOutputWriter:
                     else: orphan_tmp = tmp_h
             tmp_ev.set()
             if orphan_tmp is not None: _win32_delete_and_close(orphan_tmp)
+
+        def _do():
+            dh = pfd = rd = None
+            fresh = False
+            dispatched_tmp = False
+            try:
+                res = creator(rid) if callable(creator) else None
+                if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
+                rd, fresh, dh = res
+                if fresh and dh is not None:
+                    with self._lock:
+                        if self._dir_ev is dir_ev and self._keep_dir_handle and not self._closed:
+                            dispatched_tmp = True
+                    if dispatched_tmp:
+                        try: _submit_dir_prep(lambda d=dh: _do_tmp(d))
+                        except BaseException: dispatched_tmp = False
+                    try: pfd = _win32_open_stdout_fd(dh)
+                    except Exception: pfd = None  # noqa: BLE001
+            except Exception:
+                if not dispatched_tmp: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
+                else: pfd = None
+            orphan_dh = orphan_pfd = orphan_rd = None
+            with self._lock:
+                if self._dir_ev is dir_ev:
+                    self._dir_res = (rd, fresh, dh, pfd)
+                    create_tmp = (not dispatched_tmp) and self._keep_dir_handle and dh is not None
+                else:
+                    orphan_dh = None if dispatched_tmp else dh
+                    orphan_pfd, orphan_rd, create_tmp = pfd, rd, False
+            dir_ev.set()
+            if orphan_pfd is not None:
+                try: os.close(orphan_pfd)
+                except OSError: pass
+                if orphan_rd is not None:
+                    try: os.unlink(os.path.join(os.fspath(orphan_rd), 'stdout.jsonl'))
+                    except OSError: pass
+            if orphan_dh is not None: _win32_close_handle(orphan_dh)
+            if not dispatched_tmp: (_do_tmp(dh) if create_tmp else tmp_ev.set())
 
         try: _submit_dir_prep(_do)
         except BaseException:
@@ -507,7 +491,7 @@ class InProcessHandle:
         self._exit_code, self._closed, self._loop_entered = None, False, False
         self._workers, self._live_workers = [], set()
         self._release_requested, self._on_drained, self._drained_called = False, None, False
-        self._stop_pending, self._stop_returned, self._run_dir_ensured = False, False, False
+        self._stop_pending, self._stop_returned, self._run_dir_ensured, self._result_written = False, False, False, False
 
     @property
     def cancel_event(self): return self._cancel
@@ -540,6 +524,8 @@ class InProcessHandle:
             return loop_live or self._has_live_workers_locked()
 
     def output_limit(self): return None
+    @property
+    def has_written_output(self): return self._output_writer is not None and self._output_writer._written > 0
     def publish_delta(self, text):
         if self._output_writer is not None: self._output_writer.write_delta(text)
     def _close_output(self):
@@ -572,19 +558,20 @@ class InProcessHandle:
             self._workers = [w for w in self._workers if w is not worker and (w in self._live_workers or w.is_alive())]
             if self._release_requested and ((not self._loop_entered) or self._finished.is_set()) and not self._live_workers and not self._workers:
                 self._closed = True
-                if not self._drained_called: self._drained_called = True; drain_cb = self._on_drained
+                if not self._drained_called: self._drained_called = True; drain_cb, self._on_drained = self._on_drained, None
         if callable(drain_cb): drain_cb()
 
     def request_release(self, on_drained):
         """End and drain immediately when no tool workers remain live, else defer until workers exit."""
         self._ensure_run_dir(); self._close_output()
         with self._lock:
-            self._release_requested, self._on_drained = True, on_drained
+            self._release_requested = True
             if ((not self._loop_entered) or self._finished.is_set()) and not self._has_live_workers_locked():
-                self._closed = True
+                self._closed, self._on_drained = True, None
                 if self._drained_called: return False
                 self._drained_called = True
                 return True
+            self._on_drained = on_drained
             return False
 
     def mark_completed(self, code=0):
@@ -621,7 +608,7 @@ class InProcessHandle:
             if done:
                 self._stop_returned = True
                 if self._release_requested and not self._drained_called:
-                    self._closed = True; self._drained_called = True; drain_cb = self._on_drained
+                    self._closed = True; self._drained_called = True; drain_cb, self._on_drained = self._on_drained, None
         if callable(drain_cb): drain_cb()
         return done
 
@@ -630,7 +617,9 @@ class InProcessHandle:
         if self._output_writer is not None: self._output_writer.close_result_handles()
         with self._lock:
             uncompleted = self._exit_code is None
-            if not self._has_live_workers_locked(): self._closed = True
+            if not self._has_live_workers_locked():
+                self._closed = True
+                self._on_drained = self._on_fence = None
         if uncompleted: self._cancel.set()
 
 
@@ -643,18 +632,16 @@ class InProcessLoopLauncher:
                  max_output_bytes=MAX_IN_PROCESS_OUTPUT_BYTES, cache_runs_handle=False):
         if not isinstance(engine, str) or not _ENGINE_NAME_RE.fullmatch(engine) or engine not in IN_PROCESS_ENGINES:
             raise ValueError(engine)
-        if type(max_output_bytes) is not int or max_output_bytes < 1:
-            raise ValueError('max_output_bytes must be a positive int')
+        if type(max_output_bytes) is not int or max_output_bytes < 1: raise ValueError('max_output_bytes must be a positive int')
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir) if state_dir is not None else None
-        self._max_output_bytes = max_output_bytes
-        self._cache_runs_handle = bool(cache_runs_handle)
+        self._max_output_bytes, self._cache_runs_handle = max_output_bytes, bool(cache_runs_handle)
         self._runs_lock, self._runs_handle, self._runs_root, self._closed = threading.Lock(), None, None, False
         self._lock, self._active, self._prepped = threading.Lock(), {}, {}
         _attach_in_process_launcher(daemon, self)
 
     def begin_pre_prep(self, run_id):
-        if _HAS_GIL or not is_native_win32() or self._state is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
+        if not is_native_win32() or self._state is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
         with self._lock:
             if self._closed or run_id in self._active or run_id in self._prepped: return
             writer = _BoundedOutputWriter(None, state_dir=self._state, run_id=run_id, max_bytes=self._max_output_bytes,
@@ -695,8 +682,7 @@ class InProcessLoopLauncher:
             return (Path(os.path.join(self._runs_root, run_id)), True, dh) if dh is not None else None
 
     def close(self):
-        with self._lock:
-            prepped = list(self._prepped.values()); self._prepped.clear()
+        with self._lock: prepped, self._prepped = list(self._prepped.values()), {}
         for writer in prepped: writer.discard_unused()
         with self._runs_lock:
             self._closed = True
@@ -750,7 +736,7 @@ class InProcessLoopLauncher:
                     handle.fence('start_abandoned')
                     if registered: _mark_daemon_state(self._daemon, effective_id, 'terminated', 'start_abandoned')
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
-                if not _HAS_GIL and handle._output_writer is not None: handle._output_writer.start_async_dir_prep()
+                if handle._output_writer is not None: handle._output_writer.start_async_dir_prep()
         except BaseException:
             with self._lock:
                 if self._active.get(effective_id) is handle: self._active.pop(effective_id, None)

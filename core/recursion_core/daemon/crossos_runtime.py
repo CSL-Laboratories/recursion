@@ -95,7 +95,7 @@ class _CrossOSStarter:
         self._routes = dict(routes or {})
         self._kill_tree = kill_tree
         self._reconciler = reconciler
-        self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = None
+        self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = self._daemon_registry = None
         self.results: dict[str, dict[str, Any]] = {}
         self.failures: dict[str, dict[str, Any]] = {}
         self._result_observers = ResultObserverRegistry()
@@ -127,11 +127,12 @@ class _CrossOSStarter:
             self._notified_results.add(run_id)
         if callable(self._revoke_grant):
             self._revoke_grant(run_id)
-        if self._reconciler is not None:
-            registry = self._reconciler._registry
-            meta = registry.get_meta(run_id) or {}
-            if isinstance(meta.get("observed"), dict):
-                registry.save_observation(run_id, observed=meta["observed"], result=payload)
+        persisted = (
+            self._daemon_registry.persist_in_process_result(run_id, payload)
+            if self._daemon_registry is not None else False
+        )
+        if not persisted and self._reconciler is not None:
+            self._reconciler._registry.save_observation(run_id, observed=None, result=payload)
         self._result_observers.notify(run_id, payload)
 
     def has_active_route_worker(self, run_id: str) -> bool:
@@ -606,10 +607,11 @@ def compose_local_runtime(
         )
         verified_state = hostos_svc.status().get("state_dir")
         effective_state = Path(verified_state) if isinstance(verified_state, str) and verified_state else state_path
-        registry = DurableLocalRunRegistry(effective_state)
+        registry = DurableLocalRunRegistry(effective_state, defer_ephemeral_runs=True)
         reconciler = CrossOSExitReconciler(registry, kill_tree, starter)
         starter.set_reconciler(reconciler)
         daemon.bind(registry, kill_tree, reconciler)
+        starter._daemon_registry = daemon.registry
         api = ControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
         plugin_host = build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,

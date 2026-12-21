@@ -667,7 +667,13 @@ class LocalUdsClient:
             sock.settimeout(write_timeout)
             req_path = _request_path(target, local_profile)
             _apply_stream_usage_option(body_dict, req_path, target.host, local_profile)
-            body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            raw_tools = body_dict.get("tools")
+            if type(raw_tools) is bytes:
+                body_no_tools = {k: v for k, v in body_dict.items() if k != "tools"}
+                head_bytes = json.dumps(body_no_tools, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                body_bytes = head_bytes[:-1] + (b',"tools":' if len(head_bytes) > 2 else b'"tools":') + raw_tools + b"}"
+            else:
+                body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             try:
                 self._write_for_stream(
                     sock, target, req_path, req_headers, body_bytes, auth_provider=auth_provider,

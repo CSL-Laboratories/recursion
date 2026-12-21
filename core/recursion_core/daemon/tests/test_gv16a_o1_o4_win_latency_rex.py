@@ -384,6 +384,24 @@ class Gv16aO1O4WinLatencyRexTests(unittest.TestCase):
         with self.assertRaises(SecurityRefused):
             _verify_package(bad_unlisted, parsed.files)
 
+        # Preserve strict 2-arg _verify_package(directory, files) call signature for monkeypatched callers.
+        from recursion_core.plugin_security import loader as loader_mod
+        seen_2arg: list[tuple[object, tuple]] = []
+
+        def _strict_two_arg_verify(directory, files):
+            seen_2arg.append((directory, files))
+            return loader_mod._REAL_VERIFY_PACKAGE(directory, files)
+
+        ldr2 = PluginLoader(TrustStore({"dev": pub_hex}), {"gv16a_plug": grant}, ReservedEffects(), CoreHealth(), gil_probe=GilProbe())
+        with mock.patch.object(loader_mod, "_verify_package", _strict_two_arg_verify):
+            if not getattr(__import__("sys"), "_is_gil_enabled", lambda: True)():
+                ldr2.load(m_bytes, sig_hex, artifact, package_dir=good_snap)
+                self.assertEqual(len(seen_2arg), 1)
+            else:
+                # Exercise _verify_admit directly on GIL builds without tripping the GIL gate.
+                ldr2.doctor(m_bytes, sig_hex, artifact, package_dir=good_snap)
+                self.assertEqual(len(seen_2arg), 1)
+
     @unittest.skipUnless(is_native_win32(), "native Win32 endpoint cache test")
     def test_win32_endpoint_cache_detects_same_length_inplace_mutation(self) -> None:
         ep_dir = self._tmp / "win_ep"

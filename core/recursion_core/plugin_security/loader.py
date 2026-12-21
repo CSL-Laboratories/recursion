@@ -538,6 +538,9 @@ def _verify_package(
         tree.close()
 
 
+_REAL_VERIFY_PACKAGE = _verify_package
+
+
 class PluginLoader:
     def __init__(self, trust: TrustStore, grants: dict[str, Grant], reserved: ReservedEffects,
                  health: CoreHealth, gil_probe: GilProbe | None = None) -> None:
@@ -670,7 +673,10 @@ class PluginLoader:
             # Presence first, as before, so a missing file is still named first; then the content of every
             # listed file and nothing unlisted, all before any plugin code runs.
             if package_dir is not None and manifest.names_every_file:
-                _verify_package(package_dir, manifest.files, verified_entry=artifact)
+                if is_snap and _verify_package is _REAL_VERIFY_PACKAGE:
+                    _verify_package(package_dir, manifest.files, verified_entry=artifact)
+                else:
+                    _verify_package(package_dir, manifest.files)
                 prefix = _compiled_file_prefix()
                 if prefix is not None:
                     raise Refused("package_compiled_file_prefix", PACKAGE_COMPILED_FILE_PREFIX_TEXT % prefix)

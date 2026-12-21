@@ -152,10 +152,15 @@ class RunLineageStore:
     fails closed and refuses descendant-scoped mutations.
     """
 
-    def __init__(self, *, state_dir: Path | str | None = None) -> None:
+    def __init__(self, *, state_dir: Path | str | None = None, grants: Any = None) -> None:
         del state_dir  # intentionally unused: never trust engine-writable disk files for lineage
         self._lock = threading.RLock()
         self._parent_by_child: dict[str, str] = {}
+        self._grants = grants
+
+    @property
+    def grants(self) -> Any:
+        return self._grants
 
     @staticmethod
     def _session_store_parent(control: Any, child_run_id: str) -> str | None:
@@ -414,7 +419,16 @@ def prepare_route_mcp_request(
         for container, key in ((route, "control_socket"), (request, "mcp_socket"), (request, "control_socket")):
             if _same_socket_path(container.get(key), control_socket):
                 container.pop(key, None)
-        return None
-    if inject_flag is True and effective_sock is None and engine_mcp_socket:
+    elif inject_flag is True and effective_sock is None and engine_mcp_socket:
         route["mcp_socket"] = str(engine_mcp_socket)
+    if (
+        lineage is not None
+        and lineage.grants is not None
+        and (
+            route.get("engine") == "recursion_loop"
+            or route.get("mcp_socket") is not None
+            or effective_sock is not None
+        )
+    ):
+        request["_mcp_caller_grant"] = lineage.grants.issue(run_id)
     return None

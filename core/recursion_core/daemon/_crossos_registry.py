@@ -117,7 +117,12 @@ def _posix_tighten_sidecars(db_path: str) -> None:
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
-        for stmt in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=5000"):
+        for stmt in (
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=FULL",
+            "PRAGMA busy_timeout=5000",
+            "PRAGMA wal_autocheckpoint=4000",
+        ):
             conn.execute(stmt)
         conn.executescript(_SCHEMA_SQL)
         _ensure_meta_columns(conn)
@@ -339,6 +344,32 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         finally:
             self._ephemeral_sync_tls.depth = depth
 
+    def _commit_with_sync_locked(self, *, relax: bool, err_prefix: str, write_fn: Callable[[], None]) -> None:
+        if self._conn is None:
+            raise events_db.StoreError("store_closed")
+        relaxed = False
+        try:
+            if relax and not self._conn.in_transaction:
+                relaxed = True
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+            write_fn()
+            self._conn.commit()
+        except BaseException as exc:
+            if self._conn is not None and self._conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error): self._conn.rollback()
+            if isinstance(exc, sqlite3.Error):
+                raise events_db.StoreError("store_unavailable", f"{err_prefix}:{type(exc).__name__}") from None
+            raise
+        finally:
+            if relaxed and self._conn is not None:
+                try:
+                    if self._conn.in_transaction: self._conn.rollback()
+                    self._conn.execute("PRAGMA synchronous=FULL")
+                except BaseException as rexc:
+                    dead, self._conn = self._conn, None
+                    with contextlib.suppress(sqlite3.Error): dead.close()
+                    if not isinstance(rexc, sqlite3.Error): raise
+
     def _store(self, rec: dict) -> None:
         if self._initialized:
             payload, now = json.dumps(rec, sort_keys=True), time.time()
@@ -348,14 +379,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0)
             )
             with self._db_lock:
-                if self._conn is None:
-                    raise events_db.StoreError("store_closed")
                 stopped_meta: dict[str, Any] | None = None
-                relaxed = False
-                try:
-                    if ephemeral and not self._conn.in_transaction:
-                        relaxed = True
-                        self._conn.execute("PRAGMA synchronous=NORMAL")
+                def _write_run() -> None:
+                    nonlocal stopped_meta
                     self._conn.execute(
                         "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
                         "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
@@ -373,26 +399,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                         )
                         self._persist_meta_locked(rec["run_id"], cur, commit=False)
                         stopped_meta = cur
-                    self._conn.commit()
-                except BaseException as exc:
-                    if self._conn is not None and self._conn.in_transaction:
-                        with contextlib.suppress(sqlite3.Error):
-                            self._conn.rollback()
-                    if isinstance(exc, sqlite3.Error):
-                        raise events_db.StoreError("store_unavailable", f"runs_db_write:{type(exc).__name__}") from None
-                    raise
-                finally:
-                    if relaxed and self._conn is not None:
-                        try:
-                            if self._conn.in_transaction:
-                                self._conn.rollback()
-                            self._conn.execute("PRAGMA synchronous=FULL")
-                        except BaseException as rexc:
-                            dead, self._conn = self._conn, None
-                            with contextlib.suppress(sqlite3.Error):
-                                dead.close()
-                            if not isinstance(rexc, sqlite3.Error):
-                                raise
+                self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
                 if stopped_meta is not None:
                     self._meta[rec["run_id"]] = _copy_record(stopped_meta)
         super()._store(rec)
@@ -439,41 +446,33 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             self._persist_meta_locked(run_id, cur)
 
     def _persist_meta_locked(self, run_id: str, cur: dict[str, Any], *, commit: bool = True) -> None:
-        if self._conn is None:
-            return
-        obs_s = json.dumps(cur["observed"], sort_keys=True) if cur.get("observed") is not None else None
+        if self._conn is None: return
+        obs = cur.get("observed")
+        obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
         res_s = json.dumps(cur["result"], sort_keys=True) if cur.get("result") is not None else None
-        mem_list = cur.get("member_pids") or []
-        clean_sd, job_name = bool(cur.get("clean_shutdown")), cur.get("job_name")
+        mem_list, clean_sd, job_name = (cur.get("member_pids") or []), bool(cur.get("clean_shutdown")), cur.get("job_name")
+        mem_s: str | None = None
         if mem_list or clean_sd or job_name:
             payload_mem: dict[str, Any] = {"clean_shutdown": clean_sd, "members": [[int(p), str(ct)] for p, ct in mem_list]}
-            if isinstance(job_name, str) and job_name:
-                payload_mem["job_name"] = job_name
-            mem_s: str | None = json.dumps(payload_mem, sort_keys=True)
-        else:
-            mem_s = None
-        try:
-            self._conn.execute(
-                "INSERT INTO crossos_run_meta(run_id, pid, process_create_time, pgid, cgroup, "
-                "observed_json, result_json, exit_code, member_pids_json, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(run_id) DO UPDATE SET pid=excluded.pid, "
-                "process_create_time=excluded.process_create_time, pgid=excluded.pgid, cgroup=excluded.cgroup, "
-                "observed_json=excluded.observed_json, result_json=excluded.result_json, "
-                "exit_code=excluded.exit_code, member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at",
-                (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
-                 obs_s, res_s, cur.get("exit_code"), mem_s, time.time()),
-            )
-            if commit:
-                self._conn.commit()
-        except sqlite3.Error as exc:
-            if not commit:
-                raise
-            with contextlib.suppress(sqlite3.Error):
-                self._conn.rollback()
-            raise events_db.StoreError("store_unavailable", f"runs_meta_write:{type(exc).__name__}") from None
-        if commit:
-            self._meta[run_id] = _copy_record(cur)
+            if isinstance(job_name, str) and job_name: payload_mem["job_name"] = job_name
+            mem_s = json.dumps(payload_mem, sort_keys=True)
+        sql = (
+            "INSERT INTO crossos_run_meta(run_id, pid, process_create_time, pgid, cgroup, "
+            "observed_json, result_json, exit_code, member_pids_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET pid=excluded.pid, process_create_time=excluded.process_create_time, "
+            "pgid=excluded.pgid, cgroup=excluded.cgroup, observed_json=excluded.observed_json, "
+            "result_json=excluded.result_json, exit_code=excluded.exit_code, "
+            "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
+        )
+        args = (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
+                obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
+        if not commit:
+            self._conn.execute(sql, args)
+            return
+        is_stop = isinstance(obs, dict) and bool(obs.get("stop_requested"))
+        relax = in_process_run_id(cur.get("cgroup")) is not None and not is_stop
+        self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=lambda: self._conn.execute(sql, args))
+        self._meta[run_id] = _copy_record(cur)
 
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._db_lock:

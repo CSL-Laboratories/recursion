@@ -117,13 +117,7 @@ class _AuthStaged:
 
 
 class _LoopbackAuthServer:
-    """Owner-only mutually authenticated ``127.0.0.1:0`` ``TCP_NODELAY`` server using canonical framing.
-
-    Pre-auth connections are bounded to ``max_auth_pending`` (oldest evicted on flood) and
-    ``auth_timeout_s``. Clients and server mutually prove knowledge of the 256-bit endpoint secret
-    via domain-separated HMAC-SHA256 over a fresh per-connection client nonce without transmitting
-    the raw secret on the wire.
-    """
+    """Owner-only mutually authenticated ``127.0.0.1:0`` ``TCP_NODELAY`` server using canonical framing."""
 
     SUPPORTS_DEFERRED_LOCK_RELEASE = True
 
@@ -222,14 +216,12 @@ class _LoopbackAuthServer:
         try:
             doc, current_ident = (
                 win32_read_verified_endpoint(self._path, api=self._win32_api)
-                if self._use_win32()
-                else posix_read_verified_endpoint(self._path)
+                if self._use_win32() else posix_read_verified_endpoint(self._path)
             )
         except TransportRefused:
             return
         if current_ident == ident and hmac.compare_digest(doc["token"].encode("ascii"), token_bytes):
-            with contextlib.suppress(OSError):
-                os.unlink(self._path)
+            with contextlib.suppress(OSError): os.unlink(self._path)
 
     def close(self, *, release_lock: bool = True) -> None:
         self._stop.set()
@@ -674,11 +666,12 @@ class CheckedLocalControlAPI:
         self, path: str | os.PathLike[str], *, timeout_s: float = 60.0,
         max_frame_bytes: int = MAX_FRAME_BYTES, win32_api: object | None = None,
         max_idle: int = DEFAULT_CHECKED_MAX_IDLE, idle_ttl_s: float = DEFAULT_CHECKED_IDLE_TTL_S,
+        caller_grant: str | None = None,
     ) -> None:
         if isinstance(max_idle, bool) or not isinstance(max_idle, int) or max_idle < 0:
             raise ValueError("max_idle must be a non-negative int")
         self.path, self._timeout_s = os.fspath(path), _seconds("timeout_s", timeout_s)
-        self._max_frame_bytes, self._win32_api = max_frame_bytes, win32_api
+        self._max_frame_bytes, self._win32_api, self._caller_grant = max_frame_bytes, win32_api, caller_grant
         self._max_idle, self._idle_ttl_s = max_idle, _seconds("idle_ttl_s", idle_ttl_s)
         self._lock, self._idle, self._epoch, self._closed = threading.Lock(), [], 0, False
         self._last_fp: tuple[Any, ...] | None = None
@@ -751,6 +744,8 @@ class CheckedLocalControlAPI:
         if params is not None and not isinstance(params, Mapping):
             return _unavail("request:params_not_an_object")
         message: Message = {"op": "control", "method": method, "params": dict(params or {})}
+        if self._caller_grant is not None:
+            message["caller_grant"] = self._caller_grant
         try:
             encoded = encode_frame(message, max_bytes=self._max_frame_bytes)
         except FrameError as exc:

@@ -1,32 +1,14 @@
 """Opt-in, fail-closed Recursion MCP server auto-injection for launched engines.
 
 When a launch context supplies a live Recursion control socket (via ``mcp_socket`` /
-``control_socket``, ``RECURSION_CONTROL_SOCKET``, or ``inject_mcp=True``), this module:
-
-1. Builds a secret-free ``McpServerSpec`` targeting ``python -m recursion_core.control.mcp --socket <path>``.
-2. Writes an owner-only per-run ephemeral MCP config JSON file via ``routes._mcp_fs`` and
-   guarantees deterministic cleanup on exit.
-3. Injects engine-appropriate carriers according to each engine's supported transport:
-   - ``claude_code`` (``argv_config_file``): appends ``--mcp-config <path>`` (survives
-     both direct adapters and ``daemon/launcher.py`` B1 child_env filtering) plus
-     structured ``RECURSION_*`` env vars for direct launchers.
-   - ``codex`` (``argv_toml_override``): inserts ``-c mcp_servers.recursion.*`` TOML
-     overrides before the final ``app-server`` subcommand (survives ``daemon/launcher.py``
-     B1 child_env filtering) plus structured ``RECURSION_*`` env vars.
-   - ``opencode`` / ``gemini_cli`` / ``grok`` / ``grok_build`` (``native_config_env``):
-     writes native MCP config and sets ``OPENCODE_CONFIG=<path>`` (OpenCode ``mcp.recursion``),
-     ``GEMINI_CLI_SYSTEM_SETTINGS_PATH=<path>`` (Gemini CLI ``mcpServers.recursion``), or
-     ``GROK_HOME=<run_dir>`` (Grok ``config.toml`` ``[mcp_servers.recursion]``)
-     plus ``RECURSION_*`` env vars (validated and preserved by ``daemon/_fleet_launcher``).
-   - ``recursion_loop`` (``inprocess_tool_bridge``): native in-process
-     ``DirectLoopMcpBridge`` registering the live Recursion MCP tool table and dispatcher
-     directly onto ``DirectLoopSession``.
-   - ``antigravity``, ``cursor``, ``pi``, ``hermes``, ``devin`` (``structured_env``):
-     writes the owner-only MCP JSON config and sets ``RECURSION_CONTROL_SOCKET``,
-     ``RECURSION_MCP_CONFIG``, ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS``.
-
-When no control socket or ``inject_mcp`` flag is present, every helper is a strict no-op,
-leaving argv, env, and disk completely untouched.
+``control_socket``, ``RECURSION_CONTROL_SOCKET``, or ``inject_mcp=True``), this module
+builds a secret-free ``McpServerSpec`` (targeting ``python -m recursion_core.control.mcp``),
+writes an owner-only per-run ephemeral MCP config (and optional ``lineage.grant``) via
+``routes._mcp_fs`` with deterministic cleanup, and injects engine-appropriate carriers
+(``argv_config_file`` for Claude Code, ``argv_toml_override`` for Codex, ``native_config_env``
+for OpenCode / Gemini CLI / Grok, ``inprocess_tool_bridge`` for ``recursion_loop``, and
+``structured_env`` for Antigravity / Cursor / Pi / Hermes / Devin). When no socket or
+``inject_mcp`` flag is present, every helper is a strict no-op.
 """
 
 from __future__ import annotations
@@ -34,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import os
 import re
 import sys
 import tempfile
@@ -46,12 +29,12 @@ from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_fs import (
     check_gemini_system_settings_absent, check_grok_home_absent, cleanup_ephemeral_paths,
     read_verified_ephemeral_json, render_grok_mcp_toml, validate_ephemeral_grok_home,
-    write_ephemeral_config,
+    write_ephemeral_bundle, write_ephemeral_config,
 )
 
 __all__ = [
     "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_GEMINI_SETTINGS", "ENV_GROK_HOME",
-    "ENV_MCP_COMMAND", "ENV_MCP_CONFIG", "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG",
+    "ENV_MCP_COMMAND", "ENV_MCP_CONFIG", "ENV_MCP_EXTENSIONS", "ENV_MCP_LINEAGE_FILE", "ENV_OPENCODE_CONFIG",
     "EphemeralMcpConfig", "MAX_ENV_VALUE_LEN", "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS",
     "MCP_MODULE", "MCP_SERVER_NAME", "McpInjectionError", "McpLaunchRequest", "McpServerSpec",
     "SUPPORTED_ENGINES", "apply_claude_mcp_argv", "apply_codex_mcp_argv",
@@ -66,6 +49,7 @@ ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
 ENV_MCP_CONFIG = "RECURSION_MCP_CONFIG"
 ENV_MCP_COMMAND = "RECURSION_MCP_COMMAND"
 ENV_MCP_EXTENSIONS = "RECURSION_MCP_EXTENSIONS"
+ENV_MCP_LINEAGE_FILE = "RECURSION_MCP_LINEAGE_FILE"
 ENV_OPENCODE_CONFIG = "OPENCODE_CONFIG"
 ENV_GEMINI_SETTINGS = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
 ENV_GROK_HOME = "GROK_HOME"
@@ -104,7 +88,7 @@ _BLOCKED_LOADER_PREFIXES = ("PYTHON", "LD_", "DYLD_", "NODE_", "SSL_", "CURL_", 
 _BLOCKED_EXACT_KEYS = frozenset({"PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "PS4", "CDPATH"})
 _RESERVED_MCP_ENV_KEYS = frozenset({
     ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS,
-    ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, ENV_GROK_HOME, "GROK_CONFIG",
+    ENV_MCP_LINEAGE_FILE, ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, ENV_GROK_HOME, "GROK_CONFIG",
     "GROK_CONFIG_PATH", "RECURSION_MCP_HOST_TOOLS", "RECURSION_MCP_EXTENSIONS_CONFIG",
 })
 _ALLOWED_STATIC_ENV_KEYS = frozenset({
@@ -134,6 +118,7 @@ class McpLaunchRequest:
     python_executable: str | None = None
     extensions_enabled: bool = True
     extra_env: Mapping[str, str] = field(default_factory=dict)
+    caller_grant: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +130,7 @@ class McpServerSpec:
     args: tuple[str, ...]
     env: Mapping[str, str]
     socket_path: str
+    lineage_file: str | None = None
 
     def to_claude_config(self) -> dict[str, Any]:
         return {"mcpServers": {self.name: {"command": self.command, "args": list(self.args), "env": dict(self.env)}}}
@@ -197,22 +183,12 @@ def validate_socket_path(socket_path: object) -> str:
             raise McpInjectionError("mcp_socket_invalid")
         return socket_path
     body = socket_path[4:] if socket_path.startswith("\\\\?\\") else socket_path
-    if (
-        len(body) >= 3
-        and body[0].isascii()
-        and body[0].isalpha()
-        and body[1] == ":"
-        and body[2] in ("\\", "/")
-    ):
+    if len(body) >= 3 and body[0].isascii() and body[0].isalpha() and body[1] == ":" and body[2] in ("\\", "/"):
         if body.endswith(("\\", "/")):
             raise McpInjectionError("mcp_socket_invalid")
-        rest = body[3:].replace("/", "\\")
-        parts = [part for part in rest.split("\\") if part]
-        if not parts:
+        parts = [part for part in body[3:].replace("/", "\\").split("\\") if part]
+        if not parts or any(part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*') for part in parts):
             raise McpInjectionError("mcp_socket_invalid")
-        for part in parts:
-            if part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*'):
-                raise McpInjectionError("mcp_socket_invalid")
         return socket_path
     raise McpInjectionError("mcp_socket_not_absolute")
 
@@ -229,13 +205,7 @@ def validate_python_executable(executable: object) -> str:
             raise McpInjectionError("mcp_python_invalid")
         return executable
     body = executable[4:] if executable.startswith("\\\\?\\") else executable
-    if (
-        len(body) >= 3
-        and body[0].isascii()
-        and body[0].isalpha()
-        and body[1] == ":"
-        and body[2] in ("\\", "/")
-    ):
+    if len(body) >= 3 and body[0].isascii() and body[0].isalpha() and body[1] == ":" and body[2] in ("\\", "/"):
         if body.endswith(("\\", "/")):
             raise McpInjectionError("mcp_python_invalid")
         parts = [p for p in body[3:].replace("/", "\\").split("\\") if p]
@@ -299,19 +269,48 @@ def validate_ephemeral_mcp_config_path(config_path: object, *, engine: str) -> s
 
 
 def _validate_ephemeral_server_env(
-    env: object, sock: str, *, label: str, expected_extensions: str | None = None,
+    env: object, sock: str, *, label: str, expected_extensions: str | None = None, expected_dir: str | None = None,
 ) -> None:
     if not isinstance(env, dict) or env.get(ENV_CONTROL_SOCKET) != sock:
         raise McpInjectionError(label)
     if expected_extensions is not None and env.get(ENV_MCP_EXTENSIONS) != expected_extensions:
         raise McpInjectionError(label)
-    allowed_keys = _ALLOWED_STATIC_ENV_KEYS | {ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS}
+    allowed_keys = _ALLOWED_STATIC_ENV_KEYS | {ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS, ENV_MCP_LINEAGE_FILE}
     for k, v in env.items():
         if type(k) is not str or k not in allowed_keys:
             raise McpInjectionError(label)
         _validate_env_value(v, label=label)
         if k == ENV_MCP_EXTENSIONS and v not in ("0", "1"):
             raise McpInjectionError(label)
+        if k == ENV_MCP_LINEAGE_FILE:
+            from recursion_core.daemon._mcp_grants import validate_ephemeral_lineage_path
+
+            try:
+                validate_ephemeral_lineage_path(v, expected_dir=expected_dir)
+            except McpInjectionError:
+                raise McpInjectionError(label) from None
+
+
+def _validate_mcp_args(args: object, *, expected_dir: str | None = None, label: str) -> str:
+    if (
+        not isinstance(args, list)
+        or len(args) not in (4, 6)
+        or args[0] != "-m"
+        or args[1] != MCP_MODULE
+        or args[2] != "--socket"
+    ):
+        raise McpInjectionError(label)
+    sock = validate_socket_path(args[3])
+    if len(args) == 6:
+        from recursion_core.daemon._mcp_grants import LINEAGE_ARG_FLAG, validate_ephemeral_lineage_path
+
+        if args[4] != LINEAGE_ARG_FLAG:
+            raise McpInjectionError(label)
+        try:
+            validate_ephemeral_lineage_path(args[5], expected_dir=expected_dir)
+        except McpInjectionError:
+            raise McpInjectionError(label) from None
+    return sock
 
 
 def validate_ephemeral_opencode_config(
@@ -329,14 +328,17 @@ def validate_ephemeral_opencode_config(
     if rec["type"] != "local" or rec["enabled"] is not True:
         raise McpInjectionError("mcp_opencode_config_invalid_entry")
     cmd = rec["command"]
-    if not isinstance(cmd, list) or len(cmd) != 5 or cmd[1] != "-m" or cmd[2] != MCP_MODULE or cmd[3] != "--socket":
+    if not isinstance(cmd, list) or len(cmd) not in (5, 7):
         raise McpInjectionError("mcp_opencode_config_invalid_command")
     validate_python_executable(cmd[0])
-    sock = validate_socket_path(cmd[4])
+    sock = _validate_mcp_args(
+        cmd[1:], expected_dir=os.path.dirname(checked), label="mcp_opencode_config_invalid_command",
+    )
     if expected_socket is not None and sock != expected_socket:
         raise McpInjectionError("mcp_opencode_config_socket_mismatch")
     _validate_ephemeral_server_env(
-        rec["environment"], sock, label="mcp_opencode_config_invalid_env", expected_extensions=expected_extensions,
+        rec["environment"], sock, label="mcp_opencode_config_invalid_env",
+        expected_extensions=expected_extensions, expected_dir=os.path.dirname(checked),
     )
     return checked
 
@@ -355,14 +357,14 @@ def validate_ephemeral_gemini_settings(
     if not isinstance(rec, dict) or set(rec) != {"command", "args", "env"}:
         raise McpInjectionError("mcp_gemini_settings_disallowed_keys")
     validate_python_executable(rec["command"])
-    args = rec["args"]
-    if not isinstance(args, list) or len(args) != 4 or args[0] != "-m" or args[1] != MCP_MODULE or args[2] != "--socket":
-        raise McpInjectionError("mcp_gemini_settings_invalid_command")
-    sock = validate_socket_path(args[3])
+    sock = _validate_mcp_args(
+        rec["args"], expected_dir=os.path.dirname(checked), label="mcp_gemini_settings_invalid_command",
+    )
     if expected_socket is not None and sock != expected_socket:
         raise McpInjectionError("mcp_gemini_settings_socket_mismatch")
     _validate_ephemeral_server_env(
-        rec["env"], sock, label="mcp_gemini_settings_invalid_env", expected_extensions=expected_extensions,
+        rec["env"], sock, label="mcp_gemini_settings_invalid_env",
+        expected_extensions=expected_extensions, expected_dir=os.path.dirname(checked),
     )
     return checked
 
@@ -391,16 +393,7 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
         if not isinstance(parsed, dict) or set(parsed) != {"command", "args"}:
             raise McpInjectionError("mcp_command_invalid")
         validate_python_executable(parsed["command"])
-        args = parsed["args"]
-        if (
-            not isinstance(args, list)
-            or len(args) != 4
-            or args[0] != "-m"
-            or args[1] != MCP_MODULE
-            or args[2] != "--socket"
-        ):
-            raise McpInjectionError("mcp_command_invalid")
-        validate_socket_path(args[3])
+        _validate_mcp_args(parsed["args"], label="mcp_command_invalid")
         return raw
     if name == ENV_MCP_EXTENSIONS:
         if type(value) is not str or value not in ("0", "1"):
@@ -415,6 +408,7 @@ def build_mcp_server_spec(
     python_executable: str | None = None,
     extensions_enabled: bool = True,
     extra_env: Mapping[str, Any] | None = None,
+    lineage_file: str | None = None,
 ) -> McpServerSpec:
     """Construct an immutable, secret-free ``McpServerSpec`` for the live Recursion daemon socket."""
     checked_socket = validate_socket_path(socket_path)
@@ -424,13 +418,16 @@ def build_mcp_server_spec(
     env = sanitize_mcp_env(extra_env)
     env[ENV_CONTROL_SOCKET] = checked_socket
     env[ENV_MCP_EXTENSIONS] = "1" if extensions_enabled else "0"
+    checked_lineage: str | None = None
+    if lineage_file is not None:
+        from recursion_core.daemon._mcp_grants import validate_ephemeral_lineage_path
+
+        checked_lineage = validate_ephemeral_lineage_path(lineage_file)
+        env[ENV_MCP_LINEAGE_FILE] = checked_lineage
     args = ("-m", MCP_MODULE, "--socket", checked_socket)
     return McpServerSpec(
-        name=MCP_SERVER_NAME,
-        command=exe,
-        args=args,
-        env=MappingProxyType(env),
-        socket_path=checked_socket,
+        name=MCP_SERVER_NAME, command=exe, args=args, env=MappingProxyType(env),
+        socket_path=checked_socket, lineage_file=checked_lineage,
     )
 
 
@@ -486,12 +483,15 @@ def resolve_mcp_request(
         raise McpInjectionError("mcp_extensions_invalid")
     _, raw_extra = _lookup_opt(route, req, "mcp_env")
     extra_env = sanitize_mcp_env(raw_extra)
+    raw_grant = req.get("_mcp_caller_grant")
+    if raw_grant is not None:
+        from recursion_core.daemon._mcp_grants import is_valid_grant
+
+        if not is_valid_grant(raw_grant):
+            raise McpInjectionError("mcp_lineage_grant_invalid")
     return McpLaunchRequest(
-        socket_path=socket_path,
-        config_dir=raw_dir,
-        python_executable=raw_py,
-        extensions_enabled=extensions_enabled,
-        extra_env=extra_env,
+        socket_path=socket_path, config_dir=raw_dir, python_executable=raw_py,
+        extensions_enabled=extensions_enabled, extra_env=extra_env, caller_grant=raw_grant,
     )
 
 
@@ -624,9 +624,7 @@ class EphemeralMcpConfig:
 
 
 def prepare_engine_mcp(
-    engine: str,
-    request: Mapping[str, Any] | None,
-    parent_env: Mapping[str, str] | None = None,
+    engine: str, request: Mapping[str, Any] | None, parent_env: Mapping[str, str] | None = None,
 ) -> EphemeralMcpConfig:
     """Prepare an opt-in ephemeral owner-only MCP config for ``engine`` (or a no-op binding)."""
     if type(engine) is not str or not _SAFE_ENGINE_TOKEN.fullmatch(engine):
@@ -638,28 +636,28 @@ def prepare_engine_mcp(
         check_gemini_system_settings_absent(parent_env)
     elif engine in _GROK_ENGINES:
         check_grok_home_absent(parent_env)
-    spec = build_mcp_server_spec(
-        resolved.socket_path,
-        python_executable=resolved.python_executable,
-        extensions_enabled=resolved.extensions_enabled,
-        extra_env=resolved.extra_env,
-    )
-    if engine in _GROK_ENGINES:
-        filename, payload = "config.toml", render_grok_mcp_toml(spec)
-    else:
-        filename = f"{engine}-mcp.json"
-        payload = (json.dumps(spec.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode(
-            "ascii"
-        )
+    filename = "config.toml" if engine in _GROK_ENGINES else f"{engine}-mcp.json"
     base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
-    run_dir, config_path = write_ephemeral_config(base_dir, filename, payload)
-    return EphemeralMcpConfig(
-        engine=engine,
-        active=True,
-        spec=spec,
-        run_dir=run_dir,
-        config_path=config_path,
-    )
+    spec_box: list[McpServerSpec] = []
+
+    def _render(lineage_path: str | None) -> bytes:
+        built = build_mcp_server_spec(
+            resolved.socket_path, python_executable=resolved.python_executable,
+            extensions_enabled=resolved.extensions_enabled, extra_env=resolved.extra_env,
+            lineage_file=lineage_path,
+        )
+        spec_box.append(built)
+        if engine in _GROK_ENGINES:
+            return render_grok_mcp_toml(built)
+        return (json.dumps(built.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("ascii")
+
+    if resolved.caller_grant is not None:
+        run_dir, config_path, _ = write_ephemeral_bundle(
+            base_dir, filename, _render, lineage_grant=resolved.caller_grant,
+        )
+    else:
+        run_dir, config_path = write_ephemeral_config(base_dir, filename, _render(None))
+    return EphemeralMcpConfig(engine=engine, active=True, spec=spec_box[-1], run_dir=run_dir, config_path=config_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -684,7 +682,6 @@ def build_direct_loop_mcp_bridge(
     from recursion_core.control.mcp import extension_tools, socket_check
     from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
     from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
-    import weakref
 
     if type(extensions_enabled) is not bool:
         raise McpInjectionError("mcp_extensions_invalid")
@@ -708,22 +705,10 @@ def build_direct_loop_mcp_bridge(
         raise McpInjectionError("mcp_api_invalid")
 
     is_socket = isinstance(api, (socket_check.CheckedSocketAPI, CheckedLocalControlAPI))
-    if extensions_enabled:
-        raw_tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket, environ=environ)
-    else:
-        from recursion_core.control.mcp import tools as core_tools
-
-        raw_tools = core_tools.tool_table()
-    dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
-    openai_defs = tuple(
-        {
-            "name": str(tool.name),
-            "description": str(tool.descriptor.get("description", "")),
-            "parameters": dict(tool.input_schema),
-        }
-        for tool in raw_tools
+    raw_tools, openai_defs, tool_names = extension_tools.cached_direct_loop_tool_bundle(
+        api, is_socket=is_socket, extensions_enabled=extensions_enabled, environ=environ,
     )
-    tool_names = frozenset(item["name"] for item in openai_defs)
+    dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
     fallback_cancel = accepts_cancel_event(fallback_executor) if fallback_executor is not None else False
 
     def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
@@ -744,12 +729,7 @@ def build_direct_loop_mcp_bridge(
 
     if owned_api and isinstance(api, CheckedLocalControlAPI):
         weakref.finalize(execute, api.close)
-    return DirectLoopMcpBridge(
-        tools=openai_defs,
-        tool_names=tool_names,
-        tool_executor=execute,
-        socket_path=checked_socket,
-    )
+    return DirectLoopMcpBridge(tools=openai_defs, tool_names=tool_names, tool_executor=execute, socket_path=checked_socket)
 
 
 def resolve_direct_loop_mcp(

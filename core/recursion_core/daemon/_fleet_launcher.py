@@ -259,10 +259,20 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             raise refused_fn(f'child_env:{ENV_MCP_CONFIG}:{exc.detail}') from None
     expected_sock = preserved.get(ENV_CONTROL_SOCKET)
     if ENV_MCP_COMMAND in preserved:
-        cmd_sock = json.loads(preserved[ENV_MCP_COMMAND])['args'][3]
+        cmd_args = json.loads(preserved[ENV_MCP_COMMAND])['args']
+        cmd_sock = cmd_args[3]
         if expected_sock is not None and cmd_sock != expected_sock:
             raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_socket_mismatch')
         expected_sock = cmd_sock
+        if len(cmd_args) == 6 and ENV_MCP_CONFIG in preserved:
+            from ._mcp_grants import validate_ephemeral_lineage_path
+
+            try:
+                validate_ephemeral_lineage_path(
+                    cmd_args[5], expected_dir=os.path.dirname(preserved[ENV_MCP_CONFIG]),
+                )
+            except McpInjectionError:
+                raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_lineage_mismatch') from None
     expected_ext = preserved.get(ENV_MCP_EXTENSIONS)
     if engine == 'opencode' and ENV_OPENCODE_CONFIG in parent:
         raw_oc = parent.pop(ENV_OPENCODE_CONFIG)

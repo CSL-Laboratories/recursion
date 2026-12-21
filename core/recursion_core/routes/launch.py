@@ -65,6 +65,19 @@ def require_free_threaded(is_gil_enabled: Callable[[], bool] | None = None) -> N
 # added only when the route selects them. A deliberately small set: the full child-env rules (values,
 # PATH, NO_PROXY; B1, CSL-785) are a separate module, not this one.
 BASE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
+# Windows OS runtime essentials matching ``child_env.policy.NT_INHERITED_NAMES`` so spawned Windows
+# engines keep Winsock/CRT basics (``SystemRoot`` et al.) before ``build_child_env`` validates them.
+NT_BASE_ENV = (
+    "SystemRoot",
+    "windir",
+    "PATHEXT",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
+_NT_BASE_ENV_FOLDED = frozenset(name.lower() for name in NT_BASE_ENV)
 
 
 def child_env(
@@ -81,6 +94,12 @@ def child_env(
     """
 
     env = {name: parent_env[name] for name in BASE_ENV + extra_names if name in parent_env and name not in never}
+    if sys.platform == "win32":
+        never_folded = {name.lower() for name in never}
+        for name, value in parent_env.items():
+            folded = name.lower()
+            if folded in _NT_BASE_ENV_FOLDED and folded not in never_folded and name not in env:
+                env[name] = value
     if credential is not None:
         name, value = credential
         env[name] = value

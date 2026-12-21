@@ -152,6 +152,8 @@ class DirectLoopSession:
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
         self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools)
+        self._openai_tools_cache: list[dict[str, Any]] | None = None
+        self._tool_blocks_cache: tuple[tuple[str, dict[str, Any]], ...] | None = None
         self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
         self._mcp_bridge: DirectLoopMcpBridge | None = None
         self._ledger = pcp.CacheLedger(self._profile, self._plan_settings)
@@ -171,6 +173,12 @@ class DirectLoopSession:
 
     def _attach_mcp_bridge(self, bridge: DirectLoopMcpBridge) -> None:
         self._mcp_bridge = bridge
+        if not self._tools and self._tool_executor is None:
+            self._tools = bridge.tools
+            self._tool_executor = bridge.tool_executor
+            self._openai_tools_cache = None
+            self._tool_blocks_cache = None
+            return
         self.register_tool_provider(bridge.tools, bridge.tool_executor)
 
     def register_tool_provider(
@@ -189,6 +197,8 @@ class DirectLoopSession:
                 merged[name] = entry
             if provider_names:
                 self._tools = tuple(merged.values())
+                self._openai_tools_cache = None
+                self._tool_blocks_cache = None
             prev = self._tool_executor
             owned = frozenset(provider_names)
             exec_cancel = accepts_cancel_event(executor)
@@ -251,10 +261,24 @@ class DirectLoopSession:
         pinned.extend(self._config.rules)
         return tuple(pinned)
 
+    def _tool_blocks(self) -> tuple[tuple[str, dict[str, Any]], ...]:
+        cached = self._tool_blocks_cache
+        if cached is None:
+            cached = tuple(("tool", dict(tool)) for tool in self._tools)
+            self._tool_blocks_cache = cached
+        return cached
+
+    def _cached_openai_tools(self) -> list[dict[str, Any]]:
+        cached = self._openai_tools_cache
+        if cached is None:
+            cached = openai_tools(self._tools)
+            self._openai_tools_cache = cached
+        return cached
+
     def _build_blocks(self, history: Sequence[Mapping[str, Any]], turn_prompt: str,
                       *, turn_index: int, now_rfc3339: str) -> list[tuple[str, Any]]:
         blocks: list[tuple[str, Any]] = [("system", self._config.system_prompt)]
-        blocks.extend(("tool", dict(tool)) for tool in self._tools)
+        blocks.extend(self._tool_blocks())
         blocks.extend(("policy", rule) for rule in self._pinned_rules())
         blocks.extend(("fact", (k, v)) for k, v in sorted((self._config.facts or {}).items()))
         blocks.extend(("history", dict(entry)) for entry in history)
@@ -420,7 +444,7 @@ class DirectLoopSession:
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
                 if self._tools:
-                    payload["tools"] = openai_tools(self._tools)
+                    payload["tools"] = self._cached_openai_tools()
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
                 round_finish_reason: str | None = None
@@ -653,10 +677,12 @@ class RecursionLoopAdapter(RouteAdapter):
             return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing")
         try:
             auth_provider = self._auth_provider_for(request)
+            for_run = getattr(self._mcp_api, "for_run", None)
+            default_api = for_run(rid) if callable(for_run) else self._mcp_api
             mcp_bridge = resolve_direct_loop_mcp(
                 request,
                 self._parent_env,
-                default_api=self._mcp_api,
+                default_api=default_api,
                 default_socket=self._mcp_socket,
                 fallback_executor=self._tool_executor,
             )

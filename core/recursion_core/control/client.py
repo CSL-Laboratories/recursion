@@ -98,7 +98,14 @@ def state_directory(environ=None) -> str:
 
 
 class SocketAPI:
-    def __init__(self, path: str | None = None, *, timeout_s: float = DEFAULT_TIMEOUT_S, connect=UnixControlClient) -> None:
+    def __init__(
+        self,
+        path: str | None = None,
+        *,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        connect=UnixControlClient,
+        caller_grant: str | None = None,
+    ) -> None:
         self._unavailable = "platform_unsupported"
         try:
             self.path = path if path is not None else socket_path()
@@ -106,7 +113,7 @@ class SocketAPI:
             self.path = None
         except RuntimeDirRefused:  # macOS: the runtime folder is not the daemon's private one; nothing connects
             self.path, self._unavailable = None, "runtime_dir_refused"
-        self._timeout_s, self._connect = timeout_s, connect
+        self._timeout_s, self._connect, self._caller_grant = timeout_s, connect, caller_grant
 
     def call(self, method: str, params: dict | None = None) -> dict:
         if self.path is None:
@@ -115,7 +122,9 @@ class SocketAPI:
             # The params are an object on the wire. Anything else is refused here, typed and before anything
             # is connected (the reads of #377 and #385 by DeepSeek V4.1 Flash, F9 and F6).
             return {"code": UNAVAILABLE, "delivered": False, "detail": "not_sent:params_not_object"}
-        message = {"op": "control", "method": method, "params": dict(params or {})}
+        message: dict = {"op": "control", "method": method, "params": dict(params or {})}
+        if self._caller_grant is not None:
+            message["caller_grant"] = self._caller_grant
         try:
             # A request the transport cannot frame is refused before any byte is written, so it was
             # not delivered; reported after the write it read as "unknown" (Nov 12 review, finding 8).

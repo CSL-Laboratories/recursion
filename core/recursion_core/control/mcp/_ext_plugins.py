@@ -8,7 +8,6 @@ revoked, or tier-S0 capabilities.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -132,6 +131,7 @@ class RegisteredPluginTool:
     destructive: bool = False
     host_managed: bool = False
     required_host_permissions: tuple[str, ...] = ()
+    _advertised_descriptor: dict[str, Any] | None = None
 
 
 def _default_mcp_name(plugin_id: str, tool_name: str) -> str:
@@ -141,16 +141,18 @@ def _default_mcp_name(plugin_id: str, tool_name: str) -> str:
 
 
 def _advertised_input_schema(base_schema: Mapping[str, Any]) -> dict[str, Any]:
-    schema = copy.deepcopy(dict(base_schema))
+    schema = mcp_table._clone_json(dict(base_schema))
     props = dict(schema.get("properties") or {})
     for key, sub in _ENVELOPE_PROPERTIES.items():
         if key not in props:
-            props[key] = copy.deepcopy(sub)
+            props[key] = mcp_table._clone_json(sub)
     schema["properties"] = props
     return schema
 
 
 def _plugin_tool_descriptor(entry: RegisteredPluginTool) -> dict[str, Any]:
+    if entry._advertised_descriptor is not None:
+        return mcp_table._clone_json(entry._advertised_descriptor)
     annotations = {
         "title": entry.title, "readOnlyHint": entry.read_only,
         "destructiveHint": entry.destructive, "idempotentHint": entry.read_only,
@@ -284,7 +286,7 @@ class PluginToolRegistry:
         if chosen_name.startswith("recursion_") or chosen_name in _RESERVED_TOOL_NAMES:
             raise ValueError(f"mcp_name {chosen_name!r} collides with a reserved MCP tool name")
 
-        schema = copy.deepcopy(dict(_DEFAULT_PLUGIN_SCHEMA if input_schema is None else input_schema))
+        schema = mcp_table._clone_json(dict(_DEFAULT_PLUGIN_SCHEMA if input_schema is None else input_schema))
         mcp_table._require_supported(schema, chosen_name)
         if schema.get("type") != "object":
             raise mcp_table.SchemaUnsupported(f"{chosen_name}: inputSchema must be an object")
@@ -292,17 +294,32 @@ class PluginToolRegistry:
         if isinstance(props, Mapping) and (set(props) & CONTROL_ENVELOPE_KEYS):
             raise ValueError("plugin inputSchema may not declare reserved control envelope fields")
 
+        tool_title = title if type(title) is str and title else f"{plugin_id}:{tool_name}"
+        tool_desc = (description if type(description) is str and description
+                     else f"Plugin tool {tool_name} contributed by {plugin_id}.")
+        read_only_flag = bool(read_only)
+        destructive_flag = bool(destructive)
+        adv_schema = _advertised_input_schema(schema)
+        mcp_table._require_supported(adv_schema, chosen_name)
+        adv_desc = {
+            "name": chosen_name, "title": tool_title, "description": tool_desc,
+            "inputSchema": adv_schema,
+            "annotations": {
+                "title": tool_title, "readOnlyHint": read_only_flag,
+                "destructiveHint": destructive_flag, "idempotentHint": read_only_flag,
+                "openWorldHint": False,
+            },
+        }
         entry = RegisteredPluginTool(
             plugin_id=plugin_id, tool_name=tool_name, mcp_name=chosen_name,
-            title=title if type(title) is str and title else f"{plugin_id}:{tool_name}",
-            description=(description if type(description) is str and description
-                         else f"Plugin tool {tool_name} contributed by {plugin_id}."),
+            title=tool_title, description=tool_desc,
             input_schema=schema, declaration=declaration, grant=grant, admission=admission,
             required_capabilities=req_caps, handler=handler, connection=bound_connection,
             requires_approval=requires_approval, effect_kind=effect_kind,
-            read_only=bool(read_only), destructive=bool(destructive),
+            read_only=read_only_flag, destructive=destructive_flag,
             host_managed=bool(host_managed),
             required_host_permissions=tuple(sorted(set(required_host_permissions))),
+            _advertised_descriptor=adv_desc,
         )
         key = (plugin_id, tool_name)
         with self._lock:
@@ -405,8 +422,11 @@ class PluginToolRegistry:
             entries = sorted(self._by_mcp_name.values(), key=lambda item: item.mcp_name)
         built: list[Tool] = []
         for entry in entries:
-            desc = _plugin_tool_descriptor(entry)
-            mcp_table._require_supported(desc["inputSchema"], entry.mcp_name)
+            if entry._advertised_descriptor is not None:
+                desc = mcp_table._clone_json(entry._advertised_descriptor)
+            else:
+                desc = _plugin_tool_descriptor(entry)
+                mcp_table._require_supported(desc["inputSchema"], entry.mcp_name)
             built.append(Tool(entry.mcp_name, "ext.plugin.call", desc))
         return tuple(built)
 
@@ -568,7 +588,7 @@ class PluginToolRegistry:
             return approval_refusal
 
         try:
-            raw_result = self._run_host_guarded(entry.handler, copy.deepcopy(arguments))
+            raw_result = self._run_host_guarded(entry.handler, mcp_table._clone_json(arguments))
         except Exception as exc:  # noqa: BLE001 - plugin errors stay typed
             return {
                 "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,

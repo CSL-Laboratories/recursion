@@ -140,7 +140,11 @@ class FrameWriter:
         One that raises an exit or an interrupt has failed too (``broken``, ``on_broken``), and that exception
         then goes on to the caller. A message ``encode`` refuses raises before anything is written."""
 
-        data = encode(message)
+        return self.write_encoded(encode(message))
+
+    def write_encoded(self, data: bytes) -> bool:
+        """Write one pre-encoded message line with exact lock, flush, and broken handling as ``write``."""
+
         raised: BaseException | None = None
         with self._lock:
             if self.broken:

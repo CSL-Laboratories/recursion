@@ -59,16 +59,22 @@ def _ensure_in_process_run_dir(state_dir, run_id):
     if state_dir is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         return None
     try:
-        if not state_dir.exists() or state_dir.is_symlink():
+        st_info = os.lstat(state_dir)
+        if stat.S_ISLNK(st_info.st_mode) or not stat.S_ISDIR(st_info.st_mode):
             return None
         runs_root = state_dir / 'runs'
-        if not runs_root.exists() and not runs_root.is_symlink():
+        try:
             os.mkdir(runs_root, 0o700)
-        if runs_root.is_symlink():
+        except FileExistsError:
+            pass
+        rr_info = os.lstat(runs_root)
+        if stat.S_ISLNK(rr_info.st_mode) or not stat.S_ISDIR(rr_info.st_mode):
             return None
         run_dir = runs_root / run_id
-        if not run_dir.exists() and not run_dir.is_symlink():
+        try:
             os.mkdir(run_dir, 0o700)
+        except FileExistsError:
+            pass
         info = os.lstat(run_dir)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             return None
@@ -81,10 +87,27 @@ def _ensure_in_process_run_dir(state_dir, run_id):
 
 
 class _BoundedOutputWriter:
-    """Bounded, immediately visible JSONL delta writer for ``runs/<run_id>/stdout.jsonl``."""
+    """Bounded, immediately visible JSONL delta writer for ``runs/<run_id>/stdout.jsonl``.
 
-    def __init__(self, run_dir, *, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES):
+    When constructed with ``run_dir=None`` and ``state_dir``/``run_id`` (context-bound in-process
+    launches), ``stdout.jsonl`` is created lazily on the first non-empty delta so ``run.start``
+    performs zero eager disk I/O; zero-delta runs therefore omit an empty ``output`` block until
+    a delta arrives.
+    """
+
+    def __init__(self, run_dir=None, *, state_dir=None, run_id=None, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES):
         self._lock, self._max_bytes, self._fd, self._written, self._capped = threading.Lock(), max_bytes, None, 0, False
+        self._closed = False
+        self._open_attempted = False
+        self._state_dir = Path(state_dir) if state_dir is not None else None
+        self._run_id = run_id
+        if run_dir is not None:
+            self._open_locked(Path(run_dir))
+
+    def _open_locked(self, run_dir):
+        self._open_attempted = True
+        if run_dir is None:
+            return
         path = Path(run_dir) / 'stdout.jsonl'
         try:
             if path.is_symlink():
@@ -128,8 +151,15 @@ class _BoundedOutputWriter:
         raw = (json.dumps({'method': 'item/agentMessage/delta', 'params': {'itemId': item_id, 'delta': text}},
                           separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
         with self._lock:
-            if self._capped or self._fd is None:
+            if self._closed or self._capped:
                 return False
+            if self._fd is None:
+                if self._open_attempted:
+                    return False
+                run_dir = _ensure_in_process_run_dir(self._state_dir, self._run_id)
+                self._open_locked(run_dir)
+                if self._fd is None:
+                    return False
             if self._written + len(raw) > self._max_bytes:
                 self._capped = True
                 self._close_locked()
@@ -148,6 +178,7 @@ class _BoundedOutputWriter:
 
     def close(self):
         with self._lock:
+            self._closed = True
             self._close_locked()
 
 
@@ -425,7 +456,13 @@ class InProcessHandle:
         with self._lock:
             self._loop_entered = True
 
+    def _ensure_run_dir(self):
+        writer = self._output_writer
+        if writer is not None and writer._state_dir is not None and not writer._open_attempted:
+            _ensure_in_process_run_dir(writer._state_dir, writer._run_id)
+
     def exit_loop(self):
+        self._ensure_run_dir()
         self._close_output()
         self._finished.set()
 
@@ -452,6 +489,7 @@ class InProcessHandle:
 
     def request_release(self, on_drained):
         """End and drain immediately when no tool workers remain live, else defer until workers exit."""
+        self._ensure_run_dir()
         self._close_output()
         with self._lock:
             self._release_requested = True
@@ -466,6 +504,7 @@ class InProcessHandle:
             return False
 
     def mark_completed(self, code=0):
+        self._ensure_run_dir()
         with self._lock:
             if not self.fenced and self._exit_code is None:
                 self._exit_code = int(code)
@@ -587,9 +626,15 @@ class InProcessLoopLauncher:
             raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED,
                                              f'daemon_registry_failed:{type(exc).__name__}') from None
         try:
-            run_dir = _ensure_in_process_run_dir(self._state, effective_id)
-            if run_dir is not None:
-                handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes)
+            if self._state is not None:
+                if ctx is not None:
+                    handle._output_writer = _BoundedOutputWriter(
+                        None, state_dir=self._state, run_id=effective_id, max_bytes=self._max_output_bytes,
+                    )
+                else:
+                    run_dir = _ensure_in_process_run_dir(self._state, effective_id)
+                    if run_dir is not None:
+                        handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes)
             if ctx is not None:
                 ctx.launches += 1
                 if not ctx.launched(inproc_cgroup, handle):

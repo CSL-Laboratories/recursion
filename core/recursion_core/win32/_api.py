@@ -53,6 +53,11 @@ _CACHE_LOCK = threading.Lock()
 _PROCESS_USER_SID: str | None = None
 _ALIAS_SID_CACHE: dict[str, str] = {}
 _ALIAS_SID_CACHE_MAX = 64
+_SD_CACHE: dict[bytes, tuple[str, str]] = {}
+_SD_CACHE_MAX = 64
+_SD_MIN_LENGTH = 20
+_SELF_RELATIVE_FLAG = 0x80
+_NATIVE_ADVAPI32 = isinstance(_advapi32, ctypes.CDLL)
 
 TOKEN_QUERY = 0x0008
 TokenUser = 1
@@ -61,6 +66,7 @@ ERROR_PATH_NOT_FOUND = 3
 ERROR_LOCK_VIOLATION = 33
 ERROR_INSUFFICIENT_BUFFER = 122
 
+FILE_TRAVERSE = 0x00000020
 FILE_READ_ATTRIBUTES = 0x00000080
 FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 FILE_ATTRIBUTE_NORMAL = 0x00000080
@@ -78,6 +84,8 @@ OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILE_ATTRIBUTE_TAG_INFO = 9
+FILE_ID_INFO = 18
+VOLUME_NAME_DOS = 0x0
 
 # NtCreateFile
 FILE_OPEN = 1
@@ -134,6 +142,10 @@ class _TOKEN_USER(ctypes.Structure):
 
 class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
     _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+
+class _FILE_ID_INFO(ctypes.Structure):
+    _fields_ = [("VolumeSerialNumber", ctypes.c_uint64), ("FileId", ctypes.c_ubyte * 16)]
 
 
 class _UNICODE_STRING(ctypes.Structure):
@@ -202,6 +214,16 @@ def _prototypes() -> None:
     ]
     _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
     _kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kernel32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+    ]
+    _kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    _kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    _kernel32.ReadFile.restype = wintypes.BOOL
+    _kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
     _kernel32.LockFileEx.restype = wintypes.BOOL
     _kernel32.LockFileEx.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
@@ -259,6 +281,8 @@ def _prototypes() -> None:
         ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(wintypes.BOOL),
     ]
+    _advapi32.GetSecurityDescriptorLength.restype = wintypes.DWORD
+    _advapi32.GetSecurityDescriptorLength.argtypes = [ctypes.c_void_p]
 
 
 _prototypes()
@@ -518,6 +542,125 @@ class Api:
             raise _last_error("GetFileInformationByHandle")
         return int(info.nNumberOfLinks)
 
+    def file_meta(self, handle: object) -> tuple[bool, bool, int, int, int]:
+        """Return ``(is_dir, is_reparse, links, volume_serial, file_size)`` from one syscall."""
+
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise _last_error("GetFileInformationByHandle")
+        attrs = int(info.dwFileAttributes)
+        size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+        return (
+            bool(attrs & FILE_ATTRIBUTE_DIRECTORY),
+            bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
+            int(info.nNumberOfLinks),
+            int(info.dwVolumeSerialNumber),
+            size,
+        )
+
+    def file_info(self, handle: object) -> tuple[bool, bool, int]:
+        """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
+
+        is_dir, is_reparse, links, _vol, _size = self.file_meta(handle)
+        return is_dir, is_reparse, links
+
+    def file_info_with_id(self, handle: object) -> tuple[bool, bool, int, tuple[int, int]]:
+        """Return ``(is_dir, is_reparse, links, (st_dev, st_ino))`` matching ``os.fstat`` identity."""
+
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise _last_error("GetFileInformationByHandle")
+        attrs = int(info.dwFileAttributes)
+        fid = _FILE_ID_INFO()
+        if _kernel32.GetFileInformationByHandleEx(handle, FILE_ID_INFO, ctypes.byref(fid), ctypes.sizeof(fid)):
+            ident = (int(fid.VolumeSerialNumber), int.from_bytes(bytes(fid.FileId), "little"))
+        else:
+            ident = (int(info.dwVolumeSerialNumber), (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow))
+        return (
+            bool(attrs & FILE_ATTRIBUTE_DIRECTORY),
+            bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
+            int(info.nNumberOfLinks),
+            ident,
+        )
+
+    def final_path_dos(self, handle: object) -> str | None:
+        """Return the ``VOLUME_NAME_DOS`` final path of ``handle``, or ``None`` if unavailable."""
+
+        size = 512
+        buf = ctypes.create_unicode_buffer(size)
+        needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
+        if needed == 0:
+            return None
+        if needed >= size:
+            size = needed + 1
+            buf = ctypes.create_unicode_buffer(size)
+            needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
+            if needed == 0 or needed >= size:
+                return None
+        return buf.value
+
+    def long_path_name(self, path: str) -> str | None:
+        """Expand 8.3 short path components via ``GetLongPathNameW`` without resolving reparse points."""
+
+        size = max(512, len(path) + 64)
+        buf = ctypes.create_unicode_buffer(size)
+        needed = int(_kernel32.GetLongPathNameW(path, buf, size))
+        if needed == 0:
+            return None
+        if needed >= size:
+            size = needed + 1
+            buf = ctypes.create_unicode_buffer(size)
+            needed = int(_kernel32.GetLongPathNameW(path, buf, size))
+            if needed == 0 or needed >= size:
+                return None
+        return buf.value
+
+    def read_handle_bounded(
+        self, handle: object, max_bytes: int, *, hint_size: int | None = None, strict_limit: bool = False,
+    ) -> bytes:
+        """Read up to ``max_bytes + 1`` bytes via ``ReadFile`` without over-allocating large buffers."""
+
+        if strict_limit and hint_size is not None and hint_size > max_bytes:
+            raise Win32Refused("file_too_large")
+        limit = max_bytes + 1
+        read = wintypes.DWORD(0)
+        if hint_size is not None and 0 <= hint_size <= max_bytes and hint_size <= 65536:
+            buf_len = min(limit, max(hint_size + 1, 64))
+            buf = ctypes.create_string_buffer(buf_len)
+            if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None):
+                raise _last_error("ReadFile")
+            got = int(read.value)
+            if got <= hint_size and got < buf_len:
+                return buf.raw[:got]
+            if got > max_bytes:
+                if strict_limit:
+                    raise Win32Refused("file_too_large")
+                return buf.raw[:limit]
+            chunks: list[bytes] = [buf.raw[:got]]
+            total = got
+        else:
+            chunks = []
+            total = 0
+        chunk_cap = min(limit, 65536)
+        buf = ctypes.create_string_buffer(chunk_cap)
+        while total < limit:
+            want = min(chunk_cap, limit - total)
+            if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None):
+                raise _last_error("ReadFile")
+            got = int(read.value)
+            if got == 0:
+                break
+            chunks.append(buf.raw[:got])
+            total += got
+            if total > max_bytes and strict_limit:
+                raise Win32Refused("file_too_large")
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+    def read_security_cached(self, handle: object) -> tuple[str, str]:
+        """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""
+
+        return self._read_security(handle)
+
     def local_volume(self, handle: object) -> bool:
         info = _FILE_FS_DEVICE_INFORMATION()
         status_block = _IO_STATUS_BLOCK()
@@ -587,7 +730,24 @@ class Api:
         if err:
             raise OSError(err, "GetSecurityInfo failed")
         try:
-            return _sid_string(owner), _expand_dacl_trustees(_sd_to_sddl(sd))
+            raw: bytes | None = None
+            if _NATIVE_ADVAPI32 and sd.value:
+                length = int(_advapi32.GetSecurityDescriptorLength(sd))
+                if length >= _SD_MIN_LENGTH:
+                    candidate = ctypes.string_at(sd.value, length)
+                    if len(candidate) >= _SD_MIN_LENGTH and (candidate[3] & _SELF_RELATIVE_FLAG):
+                        raw = candidate
+                        with _CACHE_LOCK:
+                            cached = _SD_CACHE.get(raw)
+                        if cached is not None:
+                            return cached
+            result = (_sid_string(owner), _expand_dacl_trustees(_sd_to_sddl(sd)))
+            if raw is not None:
+                with _CACHE_LOCK:
+                    if raw not in _SD_CACHE and len(_SD_CACHE) >= _SD_CACHE_MAX:
+                        _SD_CACHE.pop(next(iter(_SD_CACHE)))
+                    _SD_CACHE[raw] = result
+            return result
         finally:
             _kernel32.LocalFree(sd)
 

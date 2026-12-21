@@ -84,6 +84,7 @@ class DaemonFlightController:
         self._tbw1_budget_bytes = raw_tbw1 if raw_tbw1 >= MIN_TBW1_DISK_BUDGET_BYTES else 0
         self._extra_roots = tuple(Path(os.path.abspath(os.fspath(r))) for r in workspace_roots)
         self._lock = threading.RLock()
+        self._store_lock = threading.RLock()
         self._tbw1_lock = threading.Lock()
         self._store: FlightBundleStore = FlightBundleStore(None, budget_bytes=budget_bytes)
         self._control: Any = None
@@ -104,17 +105,11 @@ class DaemonFlightController:
         self._recorder: flight_recorder.CausalFlightRecorder | None = None
 
     @property
-    def budget_bytes(self) -> int:
-        return self._budget_bytes
-
+    def budget_bytes(self) -> int: return self._budget_bytes
     @property
-    def max_cache_ram_bytes(self) -> int:
-        return self._max_cache_ram_bytes
-
+    def max_cache_ram_bytes(self) -> int: return self._max_cache_ram_bytes
     @property
-    def tbw1_budget_bytes(self) -> int:
-        return self._tbw1_budget_bytes
-
+    def tbw1_budget_bytes(self) -> int: return self._tbw1_budget_bytes
     @property
     def flight_dir(self) -> Path | None:
         with self._lock:
@@ -132,7 +127,7 @@ class DaemonFlightController:
     def prepare(self, context: Any) -> None:
         self.stop(context)
         state_dir = getattr(self._service, "_state_dir", None)
-        with self._lock:
+        with self._store_lock, self._lock:
             self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
             self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
             for coll in (self._bundles, self._live_runs, self._finalizing_runs,
@@ -184,18 +179,14 @@ class DaemonFlightController:
                 except Exception:  # noqa: BLE001
                     log.debug("failed to detach flight result observer", exc_info=True)
         if control is not None:
-            pre_rem = getattr(control, "remove_flight_pre_start_observer", None)
-            if callable(pre_rem):
-                try:
-                    pre_rem(self.on_run_pre_start)
-                except Exception:  # noqa: BLE001
-                    log.debug("failed to detach flight pre-start observer", exc_info=True)
-            remover = getattr(control, "remove_flight_observer", None)
-            if callable(remover):
-                try:
-                    remover(self.on_run_event)
-                except Exception:  # noqa: BLE001
-                    log.debug("failed to detach flight run observer", exc_info=True)
+            for attr, cb in (("remove_flight_pre_start_observer", self.on_run_pre_start),
+                             ("remove_flight_observer", self.on_run_event)):
+                fn = getattr(control, attr, None)
+                if callable(fn):
+                    try:
+                        fn(cb)
+                    except Exception:  # noqa: BLE001
+                        log.debug("failed to detach %s", attr, exc_info=True)
             unreg = getattr(control, "unregister_control_method", None)
             if callable(unreg):
                 for method in sorted(FLIGHT_METHODS):
@@ -231,12 +222,7 @@ class DaemonFlightController:
             spent_today = persist.load_dwpd_ledger(base, day_ord)
         except ValueError:
             spent_today = used
-        for candidate in (
-            base,
-            Path(f"{os.fspath(base)}-wal"),
-            Path(f"{os.fspath(base)}-shm"),
-            Path(f"{os.fspath(base)}.lock"),
-        ):
+        for candidate in (base, Path(f"{os.fspath(base)}-wal"), Path(f"{os.fspath(base)}-shm"), Path(f"{os.fspath(base)}.lock")):
             try:
                 if os.path.lexists(candidate) and not _is_link_or_reparse(candidate):
                     os.unlink(candidate)
@@ -244,16 +230,12 @@ class DaemonFlightController:
                 continue
         try:
             persist.save_dwpd_ledger(
-                base,
-                day_ord,
-                spent_today,
-                pending_bytes=0,
-                pending_kind="",
-                last_observed_files={"db": 0, "wal": 0, "shm": 0},
-                last_observed_wal=persist.WalState(),
+                base, day_ord, spent_today, pending_bytes=0, pending_kind="",
+                last_observed_files={"db": 0, "wal": 0, "shm": 0}, last_observed_wal=persist.WalState(),
             )
         except OSError:
             pass
+        self._store.invalidate_tracked_bytes()
         self._tbw1_rotations += 1
 
     def _rotate_tbw1_if_needed(self, *, reserve_bytes: int = 0) -> None:
@@ -261,7 +243,7 @@ class DaemonFlightController:
         if self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES:
             return
         need = max(0, int(reserve_bytes))
-        with self._lock:
+        with self._store_lock, self._lock:
             base = self._tbw1_base_path_locked()
             if base is None:
                 return
@@ -276,12 +258,8 @@ class DaemonFlightController:
 
     def _disk_tbw1_eligible_locked(self) -> bool:
         flight_dir, state_dir = self._store.flight_dir, self._store._state_dir
-        if (
-            self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES
-            or flight_dir is None
-            or not self._store._is_valid_dir(state_dir)
-            or not _can_use_sqlite_turnlog()
-        ):
+        if (self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES or flight_dir is None
+                or not self._store._is_valid_dir(state_dir) or not _can_use_sqlite_turnlog()):
             return False
         try:
             finfo = os.lstat(flight_dir)
@@ -294,7 +272,20 @@ class DaemonFlightController:
     def _daemon_recorder(
         self, *, ensure_disk: bool = False, reserve_bytes: int = 65536,
     ) -> flight_recorder.CausalFlightRecorder:
-        with self._lock:
+        if not ensure_disk:
+            with self._lock:
+                rec = self._recorder
+                if rec is not None and self._service.ready:
+                    want_disk = (
+                        self._tbw1_budget_bytes >= MIN_TBW1_DISK_BUDGET_BYTES
+                        and self._store.flight_dir is not None
+                        and _can_use_sqlite_turnlog()
+                    )
+                    if ((rec.turnlog_path is not None) == want_disk
+                            and (not want_disk or (self._store._state_dir in self._store._verified_dirs
+                                                   and self._store.flight_dir in self._store._verified_dirs))):
+                        return rec
+        with self._store_lock, self._lock:
             use_disk = self._disk_tbw1_eligible_locked()
             if (not ensure_disk and self._recorder is not None and self._service.ready
                     and (self._recorder.turnlog_path is not None) == use_disk):
@@ -318,20 +309,15 @@ class DaemonFlightController:
             return rec
 
     def _cache_bundle_locked(
-        self,
-        bundle_id: str,
-        bundle: FlightBundle,
-        rubric_dict: dict[str, Any] | None,
-        meta: dict[str, Any],
-        *,
-        disk_backed: bool,
+        self, bundle_id: str, bundle: FlightBundle, rubric_dict: dict[str, Any] | None,
+        meta: dict[str, Any], *, disk_backed: bool, entry_bytes: int | None = None,
     ) -> bool:
         prior = self._bundles.pop(bundle_id, None)
         if prior is not None:
             self._cache_ram_bytes = max(0, self._cache_ram_bytes - prior[3])
-        entry_bytes = _bundle_cache_ram_bytes(bundle)
+        if entry_bytes is None:
+            entry_bytes = _bundle_cache_ram_bytes(bundle)
         if entry_bytes > self._max_cache_ram_bytes:
-            # In disk mode, rely on cold disk reload instead of pinning oversized mounts in RAM.
             return disk_backed
         while self._bundles and (
             len(self._bundles) >= MAX_IN_MEMORY_BUNDLES
@@ -357,71 +343,63 @@ class DaemonFlightController:
             self._finalized_runs.popitem(last=False)
 
     def _commit_bundle(
-        self,
-        bundle_id: str,
-        bundle: FlightBundle,
-        receipt: flight_recorder.PromotionReceipt,
-        *,
-        source: str,
-        rubric_dict: dict[str, Any] | None = None,
-        skip_if_finalized: bool = False,
+        self, bundle_id: str, bundle: FlightBundle, receipt: flight_recorder.PromotionReceipt,
+        *, source: str, rubric_dict: dict[str, Any] | None = None, skip_if_finalized: bool = False,
     ) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
             if skip_if_finalized and bundle_id in self._finalized_runs:
                 return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
-            seq = self._store.next_seq()
-            now = time.time()
-            use_disk = (
-                self._store.flight_dir is not None
-                and self._store._is_valid_dir(self._store._state_dir)
+            store = self._store
+        with self._store_lock:
+            use_disk = store.flight_dir is not None and store._is_valid_dir(store._state_dir)
+            hmac_key = store.get_or_create_hmac_key() if use_disk else (
+                store.read_hmac_key() or store.get_or_create_hmac_key()
             )
-            hmac_key = self._store.get_or_create_hmac_key() if use_disk else (
-                self._store.read_hmac_key() or self._store.get_or_create_hmac_key()
-            )
-            payload = _serialize_bundle_envelope(
-                bundle_id,
-                bundle,
-                hmac_key=hmac_key,
-                source=source,
-                recorded_seq=seq,
-                recorded_at=now,
-                promoted=receipt.promoted,
-                promotion_reason=receipt.reason,
-                rubric_dict=rubric_dict,
-            )
-            meta = {
-                "bundle_id": bundle_id,
-                "source": source,
-                "recorded_seq": seq,
-                "recorded_at": now,
-                "promoted": receipt.promoted,
-                "promotion_reason": receipt.reason,
-                "size_bytes": len(payload),
-            }
+            seq = store.next_seq()
+        now = time.time()
+        payload = _serialize_bundle_envelope(
+            bundle_id, bundle, hmac_key=hmac_key, source=source, recorded_seq=seq, recorded_at=now,
+            promoted=receipt.promoted, promotion_reason=receipt.reason, rubric_dict=rubric_dict,
+        )
+        entry_bytes = _bundle_cache_ram_bytes(bundle)
+        meta = {
+            "bundle_id": bundle_id, "source": source, "recorded_seq": seq, "recorded_at": now,
+            "promoted": receipt.promoted, "promotion_reason": receipt.reason, "size_bytes": len(payload),
+        }
+        evicted_ids: list[str] = []
+        with self._store_lock:
+            with self._lock:
+                if skip_if_finalized and bundle_id in self._finalized_runs:
+                    return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
             if use_disk:
-                ok, reason, _evicted = self._store.write_bundle(
-                    bundle_id,
-                    payload,
-                    recorded_seq=seq,
-                    on_evict=self._evict_from_cache_locked,
+                ok, reason, _evicted = store.write_bundle(
+                    bundle_id, payload, recorded_seq=seq, on_evict=evicted_ids.append,
                 )
                 if not ok:
+                    if evicted_ids:
+                        with self._lock:
+                            for eid in evicted_ids:
+                                self._evict_from_cache_locked(eid)
                     return False, reason, meta
             else:
                 if len(payload) > MAX_BUNDLE_FILE_BYTES:
                     return False, "bundle_exceeds_max_file_bytes", meta
                 if len(payload) > self._budget_bytes:
                     return False, "bundle_exceeds_budget", meta
-            cached = self._cache_bundle_locked(bundle_id, bundle, rubric_dict, meta, disk_backed=use_disk)
-            if not cached:
-                return False, "bundle_exceeds_ram_cache_budget", meta
+            with self._lock:
+                for eid in evicted_ids:
+                    self._evict_from_cache_locked(eid)
+                if skip_if_finalized and bundle_id in self._finalized_runs:
+                    return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
+                cached = self._cache_bundle_locked(
+                    bundle_id, bundle, rubric_dict, meta, disk_backed=use_disk, entry_bytes=entry_bytes,
+                )
+                if not cached:
+                    return False, "bundle_exceeds_ram_cache_budget", meta
             return True, "ok", meta
 
     def _load_bundle(
-        self,
-        bundle_id: str,
-        *,
-        cold_reload: bool = False,
+        self, bundle_id: str, *, cold_reload: bool = False,
     ) -> tuple[FlightBundle | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         with self._lock:
             if not cold_reload and bundle_id in self._bundles:
@@ -524,13 +502,45 @@ class DaemonFlightController:
             return False, None, None, None, 0
         return True, entry[0], entry[1], entry[2], entry[3]
 
+    def _record_run_session(
+        self, run_id: str, state_record: dict[str, Any], mount: Any, t0_prov: Any,
+        ambient: AmbientBoundary, *, failed: bool, ensure_disk: bool, est_reserve: int,
+    ) -> tuple[FlightBundle, flight_recorder.PromotionReceipt]:
+        rec = self._daemon_recorder(ensure_disk=ensure_disk, reserve_bytes=est_reserve)
+        session = rec.start_session(
+            run_id, mount, mount.fork(mount.main), ambient_boundary=ambient, evidence_provenance=t0_prov,
+        )
+        try:
+            session.read_file("/run/manifest.json")
+            ws_capture.apply_workspace_diff_to_session(
+                session, state_record.get("t0_snapshot"), state_record.get("workspace_diff"),
+            )
+            lifecycle_doc: dict[str, Any] = {
+                "run_id": run_id, "tenant": state_record["tenant"], "engine": state_record["engine"],
+                "state": state_record["state"], "events": list(state_record["events"]),
+            }
+            if state_record.get("workspace_t1_error"):
+                lifecycle_doc["workspace_t1_error"] = state_record["workspace_t1_error"]
+            session.write_file("/run/lifecycle.json", canonical_json(lifecycle_doc) + "\n")
+            if state_record.get("result") is not None:
+                session.write_file("/run/result.json", canonical_json(state_record["result"]) + "\n")
+            for ev in state_record["events"]:
+                session.record_tool_output(
+                    ev["tool"], ev["output"], path=ev["path"], args=ev["args"], exit_code=ev["exit_code"],
+                )
+            bundle, receipt = session.finish(
+                failed=failed, hard_task=failed, assistant_claim=state_record.get("claim", ""),
+                cot_trace=state_record.get("cot_trace", ""), retain_mount_in_ring=False,
+            )
+            if ensure_disk and receipt.promoted and receipt.ssd_bytes_written > 0:
+                self._rotate_tbw1_if_needed(reserve_bytes=0)
+            return bundle, receipt
+        except BaseException:
+            session.abort()
+            raise
+
     def _build_run_bundle(
-        self,
-        run_id: str,
-        state_record: dict[str, Any],
-        *,
-        failed: bool = False,
-        skip_if_finalized: bool = False,
+        self, run_id: str, state_record: dict[str, Any], *, failed: bool = False, skip_if_finalized: bool = False,
     ) -> None:
         mount, t0_prov, est_reserve = ws_capture.prepare_run_mount_and_provenance(state_record)
         ambient = _redact_ambient(AmbientBoundary.create(
@@ -540,38 +550,26 @@ class DaemonFlightController:
             target_constraints={"run_id": run_id},
         ))
         may_promote = failed or any(ev.get("exit_code", 0) != 0 for ev in state_record["events"])
-        with self._tbw1_lock:
-            rec = self._daemon_recorder(ensure_disk=may_promote, reserve_bytes=est_reserve)
-            session = rec.start_session(
-                run_id, mount, mount.fork(mount.main), ambient_boundary=ambient, evidence_provenance=t0_prov,
-            )
+        if may_promote:
+            with self._tbw1_lock:
+                bundle, receipt = self._record_run_session(
+                    run_id, state_record, mount, t0_prov, ambient,
+                    failed=failed, ensure_disk=True, est_reserve=est_reserve,
+                )
+        else:
             try:
-                session.read_file("/run/manifest.json")
-                ws_capture.apply_workspace_diff_to_session(
-                    session, state_record.get("t0_snapshot"), state_record.get("workspace_diff"),
+                bundle, receipt = self._record_run_session(
+                    run_id, state_record, mount, t0_prov, ambient,
+                    failed=False, ensure_disk=False, est_reserve=est_reserve,
                 )
-                lifecycle_doc: dict[str, Any] = {
-                    "run_id": run_id, "tenant": state_record["tenant"], "engine": state_record["engine"],
-                    "state": state_record["state"], "events": list(state_record["events"]),
-                }
-                if state_record.get("workspace_t1_error"):
-                    lifecycle_doc["workspace_t1_error"] = state_record["workspace_t1_error"]
-                session.write_file("/run/lifecycle.json", canonical_json(lifecycle_doc) + "\n")
-                if state_record.get("result") is not None:
-                    session.write_file("/run/result.json", canonical_json(state_record["result"]) + "\n")
-                for ev in state_record["events"]:
-                    session.record_tool_output(
-                        ev["tool"], ev["output"], path=ev["path"], args=ev["args"], exit_code=ev["exit_code"],
+            except flight_recorder.RecorderStoppedError:
+                if not self._service.ready:
+                    raise
+                with self._tbw1_lock:
+                    bundle, receipt = self._record_run_session(
+                        run_id, state_record, mount, t0_prov, ambient,
+                        failed=False, ensure_disk=False, est_reserve=est_reserve,
                     )
-                bundle, receipt = session.finish(
-                    failed=failed, hard_task=failed, assistant_claim=state_record.get("claim", ""),
-                    cot_trace=state_record.get("cot_trace", ""), retain_mount_in_ring=False,
-                )
-                if receipt.promoted and receipt.ssd_bytes_written > 0:
-                    self._rotate_tbw1_if_needed(reserve_bytes=0)
-            except BaseException:
-                session.abort()
-                raise
         ok, reason, _meta = self._commit_bundle(
             run_id, bundle, receipt, source="daemon_run", skip_if_finalized=skip_if_finalized,
         )
@@ -783,17 +781,8 @@ class DaemonFlightController:
         finally:
             self._service.leave_flight_op()
 
-    def handle_status(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return flight_handlers.handle_status(self, params)
-
-    def handle_list(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return flight_handlers.handle_list(self, params)
-
-    def handle_record(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return flight_handlers.handle_record(self, params)
-
-    def handle_replay(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return flight_handlers.handle_replay(self, params)
-
-    def handle_grade(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return flight_handlers.handle_grade(self, params)
+    def handle_status(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]: return flight_handlers.handle_status(self, params)
+    def handle_list(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]: return flight_handlers.handle_list(self, params)
+    def handle_record(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]: return flight_handlers.handle_record(self, params)
+    def handle_replay(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]: return flight_handlers.handle_replay(self, params)
+    def handle_grade(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]: return flight_handlers.handle_grade(self, params)

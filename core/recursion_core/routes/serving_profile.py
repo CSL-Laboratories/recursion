@@ -265,26 +265,60 @@ def ordered_results(results: Iterable[tuple[int, object]]) -> list:
     return [by_index[i] for i in range(len(by_index))]
 
 
-def compile_prompt(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules: Sequence[str],
-                   history: Sequence[Mapping], tail: Mapping, epoch: tuple[int, int, int] = (0, 0, 0)) -> Prompt:
-    def snapshot(record: Mapping) -> dict:
-        if not isinstance(record, Mapping):
-            raise ValueError("a tool or history record must be a mapping")
-        return dict(record)
+def compile_head(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules: Sequence[str]) -> tuple[bytes, bytes]:
+    """Validate and compile tiers 0 and 1 identically to ``compile_prompt``."""
 
-    tools = [snapshot(tool) for tool in tools]
-    names = [tool.get("name") for tool in tools]
+    snapped: list[dict] = []
+    for tool in tools:
+        if not isinstance(tool, Mapping):
+            raise ValueError("a tool or history record must be a mapping")
+        snapped.append(dict(tool))
+    names = [tool.get("name") for tool in snapped]
     if not all(isinstance(name, str) for name in names) or len(set(names)) != len(names):
         raise ValueError("every tool needs its own name")
     if not all(isinstance(rule, str) for rule in rules):
         raise ValueError("a rule is text")
+    tier0 = _stable(0, {"system": system, "tools": sorted(snapped, key=lambda tool: tool["name"])})
+    tier1 = _stable(1, {"facts": dict(facts), "rules": list(rules)})
+    return tier0, tier1
+
+
+def _stable_record(record: Mapping) -> bytes:
+    if type(record) is dict:
+        for k, v in record.items():
+            if type(k) is not str or k in VOLATILE or not k.isascii() or type(v) is not str or not v.isascii():
+                return _stable(2, dict(record))
+        return _FAST_CANONICAL(record).encode("utf-8") + b"\n"
+    if not isinstance(record, Mapping):
+        raise ValueError("a tool or history record must be a mapping")
+    return _stable(2, dict(record))
+
+
+def compile_prompt_with_head(
+    tier0: bytes,
+    tier1: bytes,
+    *,
+    history: Sequence[Mapping],
+    tail: Mapping,
+    epoch: tuple[int, int, int] = (0, 0, 0),
+) -> Prompt:
+    """Compile tiers 2 and 3 onto pre-compiled ``(tier0, tier1)`` bytes."""
+
+    if type(tier0) is not bytes or type(tier1) is not bytes:
+        raise ValueError("tier0 and tier1 must be bytes")
     if type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch):
         raise ValueError("epoch is three whole numbers")
-    tier0 = _stable(0, {"system": system, "tools": sorted(tools, key=lambda tool: tool["name"])})
-    tier1 = _stable(1, {"facts": dict(facts), "rules": list(rules)})
-    tier2 = b"".join(_stable(2, snapshot(record)) for record in history)
+    tier2 = b"".join(_stable_record(record) for record in history) if history else b""
     tier3 = canonical(dict(tail)) + b"\n"
     return Prompt((tier0, tier1, tier2, tier3), epoch)
+
+
+def compile_prompt(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules: Sequence[str],
+                   history: Sequence[Mapping], tail: Mapping, epoch: tuple[int, int, int] = (0, 0, 0)) -> Prompt:
+    if type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch):
+        raise ValueError("epoch is three whole numbers")
+    tier0, tier1 = compile_head(system=system, tools=tools, facts=facts, rules=rules)
+    return compile_prompt_with_head(tier0, tier1, history=history, tail=tail, epoch=epoch)
 
 
 def breakpoints(profile: Profile, prompt: Prompt) -> tuple[int, ...]:
@@ -293,7 +327,10 @@ def breakpoints(profile: Profile, prompt: Prompt) -> tuple[int, ...]:
 
     if type(profile.max_breakpoints) is not int or profile.max_breakpoints < 0:
         raise ValueError("max_breakpoints must be a non-negative integer")
-    ends = (len(prompt.stable), len(prompt.tiers[0]) + len(prompt.tiers[1]), len(prompt.tiers[0]))
+    t0 = len(prompt.tiers[0])
+    t01 = t0 + len(prompt.tiers[1])
+    stable_len = t01 + len(prompt.tiers[2])
+    ends = (stable_len, t01, t0)
     marks = sorted({end for end in ends if end > 0})
     return tuple(marks[-profile.max_breakpoints:]) if profile.max_breakpoints else ()
 

@@ -18,6 +18,7 @@ import secrets
 import socket
 import stat
 import sys
+import threading
 from typing import Any
 
 from recursion_core.control._integrity import loads as _strict_loads
@@ -58,6 +59,9 @@ _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\:]*\]?:\d+$")
 _WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 _ENDPOINT_KEYS = frozenset({"v", "transport", "host", "port", "token", "pid", "started_ns"})
+_VALIDATED_PATH_CACHE: dict[tuple[str, str], str] = {}
+_VALIDATED_PATH_LOCK = threading.Lock()
+_VALIDATED_PATH_MAX = 64
 
 
 def is_native_win32() -> bool:
@@ -94,6 +98,10 @@ def validate_single_name(name: object) -> str:
 
 
 def validate_local_path(raw: object, *, label: str = "path") -> str:
+    if type(raw) is str:
+        cached = _VALIDATED_PATH_CACHE.get((raw, label))
+        if cached is not None:
+            return cached
     if isinstance(raw, (tuple, list, int, bool)):
         raise RemoteBindRefused(f"remote_bind_refused: {type(raw).__name__} is a network address, not a local {label}")
     if isinstance(raw, os.PathLike):
@@ -115,6 +123,12 @@ def validate_local_path(raw: object, *, label: str = "path") -> str:
         raise InsecureSocketPath(f"local {label} must be non-empty and contain no NUL bytes")
     if not (os.path.isabs(raw) or _WIN_ABS.match(raw) or raw.startswith("\\\\?\\")):
         raise InsecureSocketPath(f"local {label} must be absolute")
+    if type(raw) is str and len(raw) <= 512:
+        key = (raw, label)
+        with _VALIDATED_PATH_LOCK:
+            if key not in _VALIDATED_PATH_CACHE and len(_VALIDATED_PATH_CACHE) >= _VALIDATED_PATH_MAX:
+                _VALIDATED_PATH_CACHE.pop(next(iter(_VALIDATED_PATH_CACHE)))
+            _VALIDATED_PATH_CACHE[key] = raw
     return raw
 
 

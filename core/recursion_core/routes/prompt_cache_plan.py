@@ -33,6 +33,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date
 from typing import NamedTuple
 
@@ -67,6 +68,8 @@ DEFAULT_ALLOWED_HEADERS = frozenset({
     "anthropic-version", "anthropic-beta", "openai-beta", "idempotency-key", "x-request-id",
 })
 
+_VENDOR_MARKS_RE = re.compile("|".join(re.escape(m) for m in VENDOR_CLIENT_MARKS), re.ASCII)
+_SUBSCRIPTION_MARKS_RE = re.compile("|".join(re.escape(m) for m in SUBSCRIPTION_MARKS), re.ASCII)
 _HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]*", re.ASCII)
 _CLIENT_NAME = re.compile(r"[a-z][a-z0-9._-]{1,63}", re.ASCII)
@@ -196,9 +199,14 @@ def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_
     sign-in in any value are refused as ``SPOOFED_CLIENT_HEADER_REFUSED``, whatever the settings say."""
 
     check_settings(settings)
-    pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
-    if len(pairs) > settings.max_headers:
-        raise ValueError(f"more than {settings.max_headers} headers")
+    if type(headers) is dict:
+        if len(headers) > settings.max_headers:
+            raise ValueError(f"more than {settings.max_headers} headers")
+        pairs: Iterable = headers.items()
+    else:
+        pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
+        if len(pairs) > settings.max_headers:
+            raise ValueError(f"more than {settings.max_headers} headers")
     seen: dict[str, str] = {}
     for pair in pairs:
         if type(pair) is not tuple or len(pair) != 2:
@@ -216,11 +224,11 @@ def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_
                 or not _HEADER_VALUE.fullmatch(value)):
             raise HeaderRefused(HEADER_VALUE_REFUSED, name)
         lowered = value.lower()
-        if any(mark in lowered for mark in SUBSCRIPTION_MARKS):
+        if _SUBSCRIPTION_MARKS_RE.search(lowered) is not None:
             raise HeaderRefused(SPOOFED_CLIENT_HEADER_REFUSED, name)
         if name == "user-agent" and not own_user_agent(value, settings):
             raise HeaderRefused(SPOOFED_CLIENT_HEADER_REFUSED, name)
-        if name not in CREDENTIAL_HEADERS and any(mark in lowered for mark in VENDOR_CLIENT_MARKS):
+        if name not in CREDENTIAL_HEADERS and _VENDOR_MARKS_RE.search(lowered) is not None:
             raise HeaderRefused(SPOOFED_CLIENT_HEADER_REFUSED, name)
         if name not in settings.allowed_headers:
             raise HeaderRefused(HEADER_NOT_ALLOWED, name)
@@ -369,6 +377,53 @@ def _pair(body: object, kind: str) -> tuple:
     return body
 
 
+def _add_head_block(kind: str, body: object, system: list[str], tools: list,
+                    rules: list[str], facts: dict, sort_required: bool) -> bool:
+    if kind == "system":
+        if type(body) is not str or system:
+            raise ValueError("one system block, and it is text")
+        system.append(body)
+    elif kind == "tool":
+        if not isinstance(body, Mapping):
+            raise ValueError("a tool block is a mapping")
+        tools.append(_schema(body) if sort_required else dict(body))
+    elif kind == "policy":
+        if type(body) is not str:
+            raise ValueError("a policy block is text")
+        rules.append(body)
+    elif kind == "fact":
+        key, value = _pair(body, kind)
+        if key in facts:
+            raise ValueError(f"fact {key!r} is given twice")
+        facts[key] = value
+    else:
+        return False
+    return True
+
+
+def _add_tail_block(kind: str, body: object, tail: dict, counters: dict) -> bool:
+    if kind == "clock":
+        if "now_utc" in tail or not valid_timestamp(body):
+            raise ValueError("one clock block, an RFC 3339 date-time")
+        tail["now_utc"] = body
+    elif kind == "counter":
+        name, value = _pair(body, kind)
+        if name in counters or type(value) is not int:
+            raise ValueError("a counter has its own name and a whole number")
+        counters[name] = value
+    elif kind == "workspace_state":
+        if "workspace_state" in tail or not isinstance(body, Mapping):
+            raise ValueError("one workspace_state block, a mapping")
+        tail["workspace_state"] = dict(body)
+    elif kind == "turn":
+        if "turn" in tail or not (type(body) is str or isinstance(body, Mapping)):
+            raise ValueError("one turn block, text or a mapping")
+        tail["turn"] = body if type(body) is str else dict(body)
+    else:
+        return False
+    return True
+
+
 def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
               settings: PlanSettings = DEFAULT_SETTINGS) -> sp.Prompt:
     """The request's blocks, each a ``(kind, body)`` pair in any order, compiled as a ``serving_profile.Prompt``.
@@ -395,45 +450,13 @@ def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
         kind, body = block
         if not _plain(body):
             raise ValueError(f"a {kind!r} block holds text that is not a plain str")
-        if kind == "system":
-            if type(body) is not str or system:
-                raise ValueError("one system block, and it is text")
-            system.append(body)
-        elif kind == "tool":
-            if not isinstance(body, Mapping):
-                raise ValueError("a tool block is a mapping")
-            tools.append(_schema(body) if settings.sort_required else dict(body))
-        elif kind == "policy":
-            if type(body) is not str:
-                raise ValueError("a policy block is text")
-            rules.append(body)
-        elif kind == "fact":
-            key, value = _pair(body, kind)
-            if key in facts:
-                raise ValueError(f"fact {key!r} is given twice")
-            facts[key] = value
-        elif kind == "history":
+        if _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
+            continue
+        if kind == "history":
             if not isinstance(body, Mapping):
                 raise ValueError("a history block is a mapping")
             history.append(body)
-        elif kind == "clock":
-            if "now_utc" in tail or not valid_timestamp(body):
-                raise ValueError("one clock block, an RFC 3339 date-time")
-            tail["now_utc"] = body
-        elif kind == "counter":
-            name, value = _pair(body, kind)
-            if name in counters or type(value) is not int:
-                raise ValueError("a counter has its own name and a whole number")
-            counters[name] = value
-        elif kind == "workspace_state":
-            if "workspace_state" in tail or not isinstance(body, Mapping):
-                raise ValueError("one workspace_state block, a mapping")
-            tail["workspace_state"] = dict(body)
-        elif kind == "turn":
-            if "turn" in tail or not (type(body) is str or isinstance(body, Mapping)):
-                raise ValueError("one turn block, text or a mapping")
-            tail["turn"] = body if type(body) is str else dict(body)
-        else:
+        elif not _add_tail_block(kind, body, tail, counters):
             raise ValueError(f"unknown block kind {kind!r}")
     if not system:
         raise ValueError("a request needs its system block")
@@ -443,7 +466,7 @@ def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
         raise HeadJitter("a clock reading in the stable head changes it every turn; give it as a clock block")
     prompt = sp.compile_prompt(system=system[0], tools=tools, facts=facts, rules=rules, history=history,
                                tail=tail, epoch=epoch)
-    if len(prompt.data) > settings.max_request_bytes:
+    if sum(len(tier) for tier in prompt.tiers) > settings.max_request_bytes:
         raise ValueError(f"the request is over {settings.max_request_bytes} bytes")
     return prompt
 
@@ -455,15 +478,103 @@ class Anchor(NamedTuple):
     sha256: str    # of ANCHOR_TAG and the request's bytes before ``end``
 
 
+@dataclass(frozen=True, slots=True)
+class CompiledHead:
+    """Immutable validated tiers 0 and 1 compiled once for reuse across turns with identical stable head."""
+
+    system: str; tools_key: str; rules: tuple[str, ...]; facts_key: str
+    tier0: bytes; tier1: bytes; settings: PlanSettings; epoch: tuple[int, int, int]
+    head_block_count: int; static_anchor: Anchor; pinned_anchor: Anchor
+
+
+def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
+                 settings: PlanSettings = DEFAULT_SETTINGS) -> CompiledHead:
+    """Validate and compile stable head blocks (system, tool, policy, fact) once for ``plan_request_with_head``."""
+
+    check_settings(settings)
+    items = list(blocks)
+    if len(items) > settings.max_blocks: raise ValueError(f"more than {settings.max_blocks} blocks")
+    if type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch):
+        raise ValueError("epoch is three whole numbers")
+    system: list[str] = []; tools: list = []; rules: list[str] = []; facts: dict = {}
+    for block in items:
+        if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
+            raise ValueError("a block is a (kind, body) pair")
+        kind, body = block
+        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
+            raise ValueError(f"unsupported head block kind {kind!r}")
+    if not system: raise ValueError("a request needs its system block")
+    if settings.refuse_head_clock and _clock_in((system, tools, rules, facts)):
+        raise HeadJitter("a clock reading in the stable head changes it every turn; give it as a clock block")
+    tier0, tier1 = sp.compile_head(system=system[0], tools=tools, facts=facts, rules=rules)
+    if len(tier0) + len(tier1) > settings.max_request_bytes:
+        raise ValueError(f"the request is over {settings.max_request_bytes} bytes")
+    h = hashlib.sha256(ANCHOR_TAG); h.update(tier0)
+    static_anchor = Anchor("static", len(tier0), h.hexdigest())
+    h.update(tier1)
+    pinned_anchor = Anchor("pinned", len(tier0) + len(tier1), h.hexdigest())
+    return CompiledHead(
+        system=system[0], tools_key=static_anchor.sha256, rules=tuple(rules), facts_key=pinned_anchor.sha256,
+        tier0=tier0, tier1=tier1, settings=settings, epoch=epoch, head_block_count=len(items),
+        static_anchor=static_anchor, pinned_anchor=pinned_anchor,
+    )
+
+
+def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks: Iterable = (), *,
+                        epoch: tuple[int, int, int] | None = None,
+                        settings: PlanSettings | None = None) -> sp.Prompt:
+    """Validate and compile history and tail blocks onto a pre-compiled ``CompiledHead``."""
+
+    if type(head) is not CompiledHead: raise ValueError("expected a CompiledHead")
+    eff_settings = head.settings if settings is None else check_settings(settings)
+    if (eff_settings.sort_required != head.settings.sort_required
+            or eff_settings.refuse_head_clock != head.settings.refuse_head_clock):
+        raise ValueError("compiled head settings mismatch")
+    eff_epoch = head.epoch if epoch is None else epoch
+    hist_list = history if (type(history) is list or type(history) is tuple) and not history else list(history)
+    tail_list = tail_blocks if type(tail_blocks) is tuple else list(tail_blocks)
+    if head.head_block_count + len(hist_list) + len(tail_list) > eff_settings.max_blocks:
+        raise ValueError(f"more than {eff_settings.max_blocks} blocks")
+    for record in hist_list:
+        if type(record) is dict:
+            for k, v in record.items():
+                if type(k) is not str or type(v) is not str:
+                    if not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
+                    break
+        elif not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
+        elif not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
+    tail, counters = {}, {}
+    for block in tail_list:
+        if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
+            raise ValueError("a block is a (kind, body) pair")
+        kind, body = block
+        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _add_tail_block(kind, body, tail, counters): raise ValueError(f"unknown tail block kind {kind!r}")
+    if counters: tail["counters"] = counters
+    prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=hist_list, tail=tail, epoch=eff_epoch)
+    if sum(len(tier) for tier in prompt.tiers) > eff_settings.max_request_bytes:
+        raise ValueError(f"the request is over {eff_settings.max_request_bytes} bytes")
+    return prompt
+
+
 def cache_anchors(prompt: sp.Prompt) -> tuple[Anchor, ...]:
     """One anchor at the end of each cached tier, in request order."""
 
     if type(prompt) is not sp.Prompt:
         raise ValueError("expected a serving_profile.Prompt")
-    data = prompt.data
-    ends = (len(prompt.tiers[0]), len(prompt.tiers[0]) + len(prompt.tiers[1]), len(prompt.stable))
-    return tuple(Anchor(name, end, hashlib.sha256(ANCHOR_TAG + data[:end]).hexdigest())
-                 for name, end in zip(ANCHOR_NAMES, ends))
+    t0, t1, t2 = prompt.tiers[0], prompt.tiers[1], prompt.tiers[2]
+    h = hashlib.sha256(ANCHOR_TAG)
+    h.update(t0)
+    a0 = Anchor(ANCHOR_NAMES[0], len(t0), h.hexdigest())
+    h.update(t1)
+    end1 = len(t0) + len(t1)
+    d1 = h.hexdigest()
+    a1 = Anchor(ANCHOR_NAMES[1], end1, d1)
+    if not t2:
+        return (a0, a1, Anchor(ANCHOR_NAMES[2], end1, d1))
+    h.update(t2)
+    return (a0, a1, Anchor(ANCHOR_NAMES[2], end1 + len(t2), h.hexdigest()))
 
 
 def boundaries(prompt: sp.Prompt) -> tuple[int, ...]:
@@ -513,6 +624,38 @@ def breakpoint_budget(profile: sp.Profile, settings: PlanSettings = DEFAULT_SETT
     return min(settings.max_breakpoints, profile.max_breakpoints)
 
 
+def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, history: Iterable = (),
+                           tail_blocks: Iterable = (), *, headers: Mapping | Iterable = (),
+                           epoch: tuple[int, int, int] | None = None,
+                           settings: PlanSettings | None = None) -> RequestPlan:
+    """Plan one request using a pre-compiled ``CompiledHead``, preserving every header, tail, and anchor check."""
+
+    if type(head) is not CompiledHead:
+        raise ValueError("expected a CompiledHead")
+    eff_settings = head.settings if settings is None else check_settings(settings)
+    profile = _profile(profile)
+    checked = check_headers(headers, eff_settings)
+    prompt = partition_with_head(head, history, tail_blocks, epoch=epoch, settings=eff_settings)
+    budget = breakpoint_budget(profile, eff_settings)
+    if budget:
+        ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
+        marks = tuple(end for end in ends if estimated_tokens(end, eff_settings) >= eff_settings.min_anchor_tokens)
+    else:
+        marks = ()
+    t2 = prompt.tiers[2]
+    if not t2:
+        anchors = (head.static_anchor, head.pinned_anchor,
+                   Anchor(ANCHOR_NAMES[2], head.pinned_anchor.end, head.pinned_anchor.sha256))
+    else:
+        h = hashlib.sha256(ANCHOR_TAG)
+        h.update(prompt.tiers[0]); h.update(prompt.tiers[1]); h.update(t2)
+        anchors = (head.static_anchor, head.pinned_anchor,
+                   Anchor(ANCHOR_NAMES[2], head.pinned_anchor.end + len(t2), h.hexdigest()))
+    size = head.pinned_anchor.end + len(t2) + len(prompt.tiers[3])
+    return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, anchors[-1].sha256, size,
+                       estimated_tokens(size, eff_settings))
+
+
 def plan_request(profile: sp.Profile | str, blocks: Iterable, *, headers: Mapping | Iterable = (),
                  epoch: tuple[int, int, int] = (0, 0, 0),
                  settings: PlanSettings = DEFAULT_SETTINGS) -> RequestPlan:
@@ -527,7 +670,7 @@ def plan_request(profile: sp.Profile | str, blocks: Iterable, *, headers: Mappin
     ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
     marks = tuple(end for end in ends if estimated_tokens(end, settings) >= settings.min_anchor_tokens)
     anchors = cache_anchors(prompt)
-    size = len(prompt.data)
+    size = sum(len(tier) for tier in prompt.tiers)
     return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, anchors[-1].sha256, size,
                        estimated_tokens(size, settings))
 
@@ -570,39 +713,64 @@ class CacheLedger:
         """Count one plan; the bytes of it the earlier plans' records could serve. Bytes are the plan's own and
         tokens are estimated by this ledger's ``bytes_per_token``, so the served share stays within the request."""
 
+        return self._observe_impl(plan, head_hint=None)
+
+    def observe_with_head(self, plan: RequestPlan, head: CompiledHead) -> int:
+        """Observe ``plan`` reusing verified ``CompiledHead`` digests when tiers 0 and 1 match by identity."""
+
+        if type(head) is not CompiledHead:
+            raise ValueError("expected a CompiledHead")
+        return self._observe_impl(plan, head_hint=head)
+
+    def _observe_impl(self, plan: RequestPlan, *, head_hint: CompiledHead | None) -> int:
         if (type(plan) is not RequestPlan or type(plan.prompt) is not sp.Prompt
                 or plan.profile_id != self.profile.profile_id):
             raise ValueError("a plan for this ledger's profile")
-        data = plan.prompt.data
-        size = len(data)
-        head = len(plan.prompt.stable)
+        tiers = plan.prompt.tiers
+        t0_len, t1_len, t2_len, t3_len = len(tiers[0]), len(tiers[1]), len(tiers[2]), len(tiers[3])
+        head = t0_len + t1_len + t2_len
+        size = head + t3_len
         if not all(type(mark) is int and 0 < mark <= head for mark in plan.marks):
             raise ValueError("a plan's marks lie inside its stable head")
-        reads, writes = self._points(plan)
-        digests: dict[int, str] = {}
-        running = hashlib.sha256(ANCHOR_TAG)
-        at = 0
-        for end in sorted(set(reads) | set(writes)):
-            running.update(data[at:end])
-            at = end
-            digests[end] = running.copy().hexdigest()
+        if (head_hint is not None and t2_len == 0 and self.profile.max_breakpoints == 0
+                and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1):
+            p0, p1 = t0_len, t0_len + t1_len
+            d0, d1 = head_hint.static_anchor.sha256, head_hint.pinned_anchor.sha256
+            reads, writes, digests = (p0, p1), (p0, p1), {p0: d0, p1: d1}
+        else:
+            reads, writes = self._points(plan)
+            digests = {}
+            pts = sorted(set(reads) | set(writes))
+            if (head_hint is not None and t2_len == 0 and pts == [t0_len, t0_len + t1_len]
+                    and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1):
+                digests[t0_len], digests[t0_len + t1_len] = head_hint.static_anchor.sha256, head_hint.pinned_anchor.sha256
+            elif t2_len == 0 and pts == [t0_len, t0_len + t1_len]:
+                running = hashlib.sha256(ANCHOR_TAG); running.update(tiers[0])
+                digests[t0_len] = running.copy().hexdigest(); running.update(tiers[1])
+                digests[t0_len + t1_len] = running.hexdigest()
+            else:
+                running, t0, t1, mv2 = hashlib.sha256(ANCHOR_TAG), tiers[0], tiers[1], memoryview(tiers[2])
+                base1, at = t0_len + t1_len, 0
+                for end in pts:
+                    if end <= t0_len: running.update(t0[at:end])
+                    elif end <= base1:
+                        if at < t0_len: running.update(t0[at:t0_len]); at = t0_len
+                        running.update(t1[at - t0_len:end - t0_len])
+                    else:
+                        if at < t0_len: running.update(t0[at:t0_len]); at = t0_len
+                        if at < base1: running.update(t1[at - t0_len:t1_len]); at = base1
+                        running.update(mv2[at - base1:end - base1])
+                    at = end; digests[end] = running.copy().hexdigest()
         with self._lock:
             reused = 0
             for end in reads:
-                if digests[end] in self._records:
-                    reused = max(reused, end)
-            if self.profile.max_breakpoints == 0:
-                reused -= reused % self.profile.block_bytes
+                if digests[end] in self._records: reused = max(reused, end)
+            if self.profile.max_breakpoints == 0: reused -= reused % self.profile.block_bytes
             for end in writes:
-                self._records[digests[end]] = end
-                self._records.move_to_end(digests[end])
+                d = digests[end]; self._records[d] = end; self._records.move_to_end(d)
             while len(self._records) > self.settings.max_ledger_records:
-                self._records.popitem(last=False)
-                self.evictions += 1
-            self.turns += 1
-            self.hits += reused > 0
-            self.request_bytes += size
-            self.reused_bytes += reused
+                self._records.popitem(last=False); self.evictions += 1
+            self.turns += 1; self.hits += reused > 0; self.request_bytes += size; self.reused_bytes += reused
             self.request_tokens += estimated_tokens(size, self.settings)
             self.saved_tokens += reused // self.settings.bytes_per_token
             return reused

@@ -37,7 +37,9 @@ from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PeerRefused, PlatformNotSupported, RemoteBindRefused,
     TransportBusy, TransportRefused,
 )
-from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, read_frame, write_frame
+from recursion_core.control_transport.framing import (
+    HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, read_frame, read_frame_buffered, write_frame,
+)
 from recursion_core.control_transport.handlers import Connection, Handler, Message
 from recursion_core.control_transport.peercred import PeerCred
 from recursion_core.control_transport.unix import (
@@ -436,9 +438,9 @@ class _LoopbackAuthServer:
                 self._slots.release()
                 _close_quietly(conn)
 
-    def _serve_one(self, conn: socket.socket, connection: Connection) -> bool:
+    def _serve_one(self, conn: socket.socket, connection: Connection, buf: bytearray) -> bool:
         try:
-            request = read_frame(conn, max_bytes=self._max_frame_bytes, deadline=time.monotonic() + self._idle_timeout_s)
+            request = read_frame_buffered(conn, buf, max_bytes=self._max_frame_bytes, deadline=time.monotonic() + self._idle_timeout_s)
         except FrameError as exc:
             _send_quietly(conn, {"ok": False, "error": {"code": "request_invalid", "detail": str(exc)}})
             return False
@@ -466,27 +468,34 @@ class _LoopbackAuthServer:
         return False
 
     def _serve(self, conn: socket.socket, connection: Connection, auth_ok_frame: bytes) -> None:
-        wake_r, sel = self._wake_r, selectors.DefaultSelector()
+        wake_r, buf = self._wake_r, bytearray()
+        sel = None if sys.platform == "win32" else selectors.DefaultSelector()
         try:
             try:
                 conn.settimeout(self._auth_timeout_s)
                 conn.sendall(auth_ok_frame)
-                sel.register(conn, selectors.EVENT_READ, conn)
-                if wake_r is not None: sel.register(wake_r, selectors.EVENT_READ, _WAKE)
-            except (OSError, ValueError):
-                return
+                if sel is not None:
+                    sel.register(conn, selectors.EVENT_READ, conn)
+                    if wake_r is not None: sel.register(wake_r, selectors.EVENT_READ, _WAKE)
+            except (OSError, ValueError): return
+            wait_socks = (conn, wake_r) if wake_r is not None else (conn,)
             while not self._stop.is_set():
-                try: ready = sel.select(self._idle_timeout_s)
-                except (OSError, ValueError): return
-                if not ready or self._stop.is_set() or any(k.data is _WAKE for k, _ in ready): return
-                if not self._serve_one(conn, connection): return
+                if not buf:
+                    try:
+                        if sel is None:
+                            rlist, _, _ = select.select(wait_socks, (), (), self._idle_timeout_s)
+                            if not rlist or self._stop.is_set() or (wake_r is not None and wake_r in rlist): return
+                        else:
+                            ready = sel.select(self._idle_timeout_s)
+                            if not ready or self._stop.is_set() or any(k.data is _WAKE for k, _ in ready): return
+                    except (OSError, ValueError): return
+                if not self._serve_one(conn, connection, buf): return
         finally:
-            with contextlib.suppress(OSError, ValueError): sel.close()
-            self._slots.release()
-            _close_quietly(conn)
+            if sel is not None:
+                with contextlib.suppress(OSError, ValueError): sel.close()
+            self._slots.release(); _close_quietly(conn)
             with self._lock:
-                self._workers.discard(threading.current_thread())
-                self._conns.discard(conn)
+                self._workers.discard(threading.current_thread()); self._conns.discard(conn)
 
 
 class LocalControlServer:
@@ -538,17 +547,14 @@ class LocalControlServer:
 
 def _read_and_check_reply(
     sock: socket.socket, *, max_bytes: int, deadline: float, expected_id: tuple[bool, Any] = (False, None),
+    buf: bytearray | None = None,
 ) -> Message:
-    reply = read_frame(sock, max_bytes=max_bytes, deadline=deadline)
-    if reply is None:
-        raise ConnectionError("server closed the connection")
+    reply = read_frame_buffered(sock, buf, max_bytes=max_bytes, deadline=deadline) if buf is not None else read_frame(sock, max_bytes=max_bytes, deadline=deadline)
+    if reply is None: raise ConnectionError("server closed the connection")
     refusal = _transport_refusal(reply)
-    if refusal is not None:
-        raise refusal
+    if refusal is not None: raise refusal
     has_id, req_id = expected_id
-    if has_id and (
-        "id" not in reply or isinstance(reply["id"], bool) != isinstance(req_id, bool) or reply["id"] != req_id
-    ):
+    if has_id and ("id" not in reply or isinstance(reply["id"], bool) != isinstance(req_id, bool) or reply["id"] != req_id):
         raise FrameError("reply_id_mismatch")
     return reply
 
@@ -565,7 +571,7 @@ class LocalControlClient:
         info = check_local_endpoint(endpoint_path, api=win32_api) if _verified is None else _verified
         self.path, self.transport_kind = info["path"], info["transport"]
         self._unix: UnixControlClient | None = None
-        self._sock: socket.socket | None = None
+        self._sock, self._rbuf = None, bytearray()
         if self.transport_kind == TRANSPORT_UNIX:
             self._unix = UnixControlClient(self.path, timeout_s=self._timeout_s, max_frame_bytes=max_frame_bytes, **unix_kwargs)
             return
@@ -575,19 +581,14 @@ class LocalControlClient:
             sock.settimeout(self._timeout_s)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.connect((info["host"], info["port"]))
-            if sock.getpeername() != ("127.0.0.1", info["port"]):
-                raise RemoteBindRefused("remote_bind_refused: unexpected peer endpoint")
-            token_bytes = info["token"].encode("ascii")
-            nonce = secrets.token_hex(16)
+            if sock.getpeername() != ("127.0.0.1", info["port"]): raise RemoteBindRefused("remote_bind_refused: unexpected peer endpoint")
+            token_bytes, nonce = info["token"].encode("ascii"), secrets.token_hex(16)
             c_proof = auth_proof(token_bytes, AUTH_CLIENT_DOMAIN, nonce)
             expected_s_proof = auth_proof(token_bytes, AUTH_SERVER_DOMAIN, nonce).encode("ascii")
             write_frame(sock, {"op": AUTH_OP, "nonce": nonce, "proof": c_proof}, max_bytes=AUTH_MAX_BYTES)
-            try:
-                reply = _read_and_check_reply(sock, max_bytes=MAX_FRAME_BYTES, deadline=deadline)
-            except TransportRefused:
-                raise
-            except ConnectionError:
-                raise PeerRefused("auth_refused") from None
+            try: reply = _read_and_check_reply(sock, max_bytes=MAX_FRAME_BYTES, deadline=deadline)
+            except TransportRefused: raise
+            except ConnectionError: raise PeerRefused("auth_refused") from None
             s_proof = reply.get("proof")
             if (
                 set(reply) != {"ok", "op", "proof"} or reply.get("ok") is not True or reply.get("op") != AUTH_OP
@@ -604,6 +605,7 @@ class LocalControlClient:
         """True iff this idle keep-alive client's socket has no pending EOF, error, or unread bytes."""
         unix = self._unix
         with (unix._lock if unix is not None else self._lock):
+            if unix is None and self._rbuf: return False
             return _is_socket_idle_healthy(unix._sock if unix is not None else self._sock)
 
     def _send_encoded(
@@ -640,7 +642,8 @@ class LocalControlClient:
                         if refusal is not None: raise refusal from None
                     raise
                 expected_id = (True, message["id"]) if "id" in message else (False, None)
-                return _read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id)
+                buf = None if unix is not None else self._rbuf
+                return _read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id, buf=buf)
             except BaseException:
                 if unix is not None: unix._sock = None
                 else: self._sock = None
@@ -712,7 +715,8 @@ class CheckedLocalControlAPI:
         return epoch
 
     def _checkin(self, fp: tuple[Any, ...], client: LocalControlClient, checkout_epoch: int) -> None:
-        if self._max_idle <= 0 or not client.is_idle_healthy():
+        clean = (client._sock is not None and not client._rbuf) if (type(client) is LocalControlClient and client._unix is None) else client.is_idle_healthy()
+        if self._max_idle <= 0 or not clean:
             client.close(); return
         with self._lock:
             if not self._closed and self._epoch == checkout_epoch and self._last_fp == fp and len(self._idle) < self._max_idle:

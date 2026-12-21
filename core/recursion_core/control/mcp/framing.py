@@ -81,6 +81,8 @@ def decode_line(line: bytes) -> Frame | None:
     if not text.strip():
         return None
     try:
+        if len(text) <= MAX_INT_DIGITS:
+            return Frame(message=json.loads(text, parse_constant=_refuse_constant))
         return Frame(message=json.loads(text, parse_constant=_refuse_constant, parse_int=_parse_int))
     except _NumberTooLong:
         return Frame(error=NUMBER_TOO_LONG)

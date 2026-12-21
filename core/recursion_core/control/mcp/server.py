@@ -191,6 +191,7 @@ class LegacySession:
     whether stdout still takes answers."""
 
     def __init__(self, api: Any, write: Callable[[dict], Any], *, reply: Callable[[dict], bool] | None = None,
+                 reply_encoded: Callable[[bytes], bool] | None = None,
                  tools: Iterable[Tool] | None = None,
                  call_tool: Callable[[Any, str, dict | None], dict] | None = None,
                  max_in_flight: int = MAX_IN_FLIGHT, reserved_stop: int = RESERVED_STOP,
@@ -201,11 +202,13 @@ class LegacySession:
         self._api = api
         self._write = write
         self._reply = reply if reply is not None else self._write_now
+        self._reply_encoded = reply_encoded
         self._log = log or _quiet
         self._output_open = output_open
         self._call_tool = call_tool
         self._tools = {t.name: t for t in (tool_table() if tools is None else tools)}
         self._descriptors = [t.descriptor for t in self._tools.values()]
+        self._descriptors_json: bytes | None = None
         self._max_in_flight, self._reserved_stop = max_in_flight, reserved_stop
         self._max_waiting, self._max_waiting_stops = max_waiting, max_waiting_stops
         self._cond = threading.Condition()
@@ -343,6 +346,23 @@ class LegacySession:
     def _tools_list(self, req: jsonrpc.Request) -> None:
         if "cursor" in req.params:
             self._reply(jsonrpc.error(req.id, jsonrpc.INVALID_PARAMS, "Invalid params: unknown cursor"))
+            return
+        if self._reply_encoded is not None:
+            desc_bytes = self._descriptors_json
+            if desc_bytes is None:
+                desc_bytes = json.dumps(
+                    self._descriptors, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"),
+                ).encode("ascii")
+                self._descriptors_json = desc_bytes
+            req_id = req.id
+            id_bytes = (
+                str(req_id).encode("ascii")
+                if type(req_id) is int
+                else json.dumps(req_id, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+            )
+            self._reply_encoded(
+                b'{"id":' + id_bytes + b',"jsonrpc":"2.0","result":{"tools":' + desc_bytes + b'}}\n'
+            )
             return
         self._reply(jsonrpc.result(req.id, {"tools": self._descriptors}))
 
@@ -597,7 +617,9 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
     failure: list[BaseException] = []
     writer = FrameWriter(outstream)
     replies = ReplyQueue(writer, max_bytes=max_pending_reply_bytes, log=log)
-    session = LegacySession(api, writer.write, reply=replies.offer, tools=tools, call_tool=call_tool,
+    reply_encoded = replies.offer_encoded if replies._use_encoded else None
+    session = LegacySession(api, writer.write, reply=replies.offer, reply_encoded=reply_encoded,
+                            tools=tools, call_tool=call_tool,
                             log=log, max_in_flight=max_in_flight,
                             reserved_stop=reserved_stop, max_waiting=max_waiting,
                             max_waiting_stops=max_waiting_stops, output_open=lambda: not writer.broken)

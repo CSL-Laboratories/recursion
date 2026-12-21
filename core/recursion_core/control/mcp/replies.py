@@ -85,11 +85,7 @@ class ReplyQueue:
         self._diagnostics.start()
         self._thread.start()
 
-    def offer(self, message: dict) -> bool:
-        """Take one answer without waiting; ``False`` when it was dropped (no room, or output lost). A
-        message JSON cannot hold raises, as ``framing.encode`` does; the reader builds none."""
-
-        data = encode(message)  # what a direct write would refuse is refused here, on the reader's thread
+    def _enqueue_encoded(self, data: bytes, message: dict | None) -> bool:
         size = len(data)
         event = None
         with self._cond:
@@ -104,13 +100,27 @@ class ReplyQueue:
                 if self._dropped:
                     event = {"event": "replies_resumed", "dropped": self._dropped}
                     self._dropped = 0
-                self._pending.append((data, None if self._use_encoded else message))
+                self._pending.append((data, message))
                 self._bytes += size
                 self._cond.notify_all()
                 taken = True
         if event is not None:
             self._diagnostics.offer(event)  # never waits for log (EXHAUSTION)
         return taken
+
+    def offer(self, message: dict) -> bool:
+        """Take one answer without waiting; ``False`` when it was dropped (no room, or output lost). A
+        message JSON cannot hold raises, as ``framing.encode`` does; the reader builds none."""
+
+        data = encode(message)  # what a direct write would refuse is refused here, on the reader's thread
+        return self._enqueue_encoded(data, None if self._use_encoded else message)
+
+    def offer_encoded(self, data: bytes) -> bool:
+        """Take one pre-encoded ASCII JSON-RPC frame without re-serializing."""
+
+        if not self._use_encoded:
+            raise RuntimeError("offer_encoded requires FrameWriter.write_encoded")
+        return self._enqueue_encoded(data, None)
 
     def _run(self) -> None:
         while True:

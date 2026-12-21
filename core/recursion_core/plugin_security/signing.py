@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import threading
 from dataclasses import dataclass
 
@@ -84,6 +85,10 @@ class _Resolved:
 _lock = threading.Lock()
 _chosen = AUTO
 _resolved: _Resolved | None = None
+_KEY_ID_CACHE: dict[str, str] = {}
+_VERIFY_CACHE: dict[tuple[object, bytes, bytes, bytes], bool] = {}
+_CACHE_MAX = 64
+_VERIFY_CACHE_MAX_MSG = 65536
 
 
 def configure(name: object) -> None:
@@ -253,7 +258,16 @@ def parse_public_key(hex_key: object) -> bytes:
 
 def key_id(hex_key: str) -> str:
     """Stable identifier of a public key: ``ed25519:`` plus the first 32 hex of its SHA-256."""
-    return "ed25519:" + hashlib.sha256(parse_public_key(hex_key)).hexdigest()[:32]
+    if type(hex_key) is str:
+        cached = _KEY_ID_CACHE.get(hex_key)
+        if cached is not None:
+            return cached
+    kid = "ed25519:" + hashlib.sha256(parse_public_key(hex_key)).hexdigest()[:32]
+    with _lock:
+        if hex_key not in _KEY_ID_CACHE and len(_KEY_ID_CACHE) >= _CACHE_MAX:
+            _KEY_ID_CACHE.pop(next(iter(_KEY_ID_CACHE)))
+        _KEY_ID_CACHE[hex_key] = kid
+    return kid
 
 
 def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
@@ -274,4 +288,18 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
     raw_sig = bytes.fromhex(hex_signature)
     if not _strict_ok(raw_key, raw_sig):
         return False
-    return found.verify(raw_key, raw_sig, bytes(message))
+    msg_bytes = bytes(message)
+    cacheable = len(msg_bytes) <= _VERIFY_CACHE_MAX_MSG and (
+        found.name == STDLIB or sys.modules.get("cryptography") is not None
+    )
+    if cacheable:
+        cache_key = (found.verify, raw_key, raw_sig, msg_bytes)
+        if _VERIFY_CACHE.get(cache_key) is True:
+            return True
+    ok = found.verify(raw_key, raw_sig, msg_bytes)
+    if ok is True and cacheable:
+        with _lock:
+            if cache_key not in _VERIFY_CACHE and len(_VERIFY_CACHE) >= _CACHE_MAX:
+                _VERIFY_CACHE.pop(next(iter(_VERIFY_CACHE)))
+            _VERIFY_CACHE[cache_key] = True
+    return ok

@@ -19,11 +19,13 @@ streaming + tool execution.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import threading
 import time
 import weakref
@@ -111,32 +113,58 @@ def _select_serving_profile(explicit: sp.Profile | str | None, local_engine: str
     return sp.PROFILES["openai_responses_v1"]
 
 
+_RFC3339_CACHE: tuple[int, str] = (-1, "")
+
+
 def _rfc3339_utc(epoch_s: float) -> str:
-    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    global _RFC3339_CACHE
+    sec = math.floor(round(epoch_s, 6))
+    if sec == _RFC3339_CACHE[0]: return _RFC3339_CACHE[1]
+    text = datetime.fromtimestamp(sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _RFC3339_CACHE = (sec, text)
+    return text
 
 
 def _prompt_tokens(settings: pcp.PlanSettings) -> Callable[[sp.Prompt], int]:
-    return lambda prompt: pcp.estimated_tokens(len(prompt.data), settings)
+    return lambda prompt: pcp.estimated_tokens(sum(len(t) for t in prompt.tiers), settings)
+
+
+_HEAD_CACHE_LOCK = threading.Lock()
+_HEAD_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, pcp.CompiledHead, tuple[dict[str, Any], ...]]] = OrderedDict()
+_HEAD_CACHE_MAX = 16
+
+
+def _cached_head_and_tools(
+    system_prompt: str, rules: tuple[str, ...], settings: pcp.PlanSettings, tools_ref: tuple[dict[str, Any], ...],
+) -> tuple[pcp.CompiledHead, tuple[dict[str, Any], ...]]:
+    key = (system_prompt, rules, settings, id(tools_ref))
+    with _HEAD_CACHE_LOCK:
+        hit = _HEAD_CACHE.get(key)
+        if hit is not None and hit[0] is tools_ref:
+            _HEAD_CACHE.move_to_end(key)
+            return hit[1], hit[2]
+    blocks: list[tuple[str, Any]] = [("system", system_prompt)]
+    blocks.extend(("tool", dict(tool)) for tool in tools_ref)
+    blocks.extend(("policy", rule) for rule in rules)
+    head = pcp.compile_head(blocks, settings=settings)
+    oa_tools = tuple(openai_tools(tools_ref))
+    with _HEAD_CACHE_LOCK:
+        _HEAD_CACHE[key] = (tools_ref, head, oa_tools)
+        _HEAD_CACHE.move_to_end(key)
+        while len(_HEAD_CACHE) > _HEAD_CACHE_MAX:
+            _HEAD_CACHE.popitem(last=False)
+    return head, oa_tools
 
 
 class DirectLoopSession:
     """Stateful direct streaming session wiring serving_profile, prompt_cache_plan, and compaction_guard."""
 
     def __init__(
-        self,
-        *,
-        endpoint: str,
-        model: str,
-        config: DirectLoopConfig | None = None,
-        client: LocalUdsClient | None = None,
-        tool_executor: ToolExecutor | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], float] = time.time,
-        stream_id: str = "direct-main",
-        mcp_api: Any = None,
-        mcp_socket: str | None = None,
-        mcp_environ: Mapping[str, str] | None = None,
-        mcp_bridge: DirectLoopMcpBridge | None = None,
+        self, *, endpoint: str, model: str, config: DirectLoopConfig | None = None,
+        client: LocalUdsClient | None = None, tool_executor: ToolExecutor | None = None,
+        clock: Callable[[], float] = time.monotonic, wall_clock: Callable[[], float] = time.time,
+        stream_id: str = "direct-main", mcp_api: Any = None, mcp_socket: str | None = None,
+        mcp_environ: Mapping[str, str] | None = None, mcp_bridge: DirectLoopMcpBridge | None = None,
     ) -> None:
         cfg = config if config is not None else DirectLoopConfig(endpoint=endpoint)
         if not isinstance(endpoint, str) or not endpoint:
@@ -151,7 +179,7 @@ class DirectLoopSession:
         self._client = client if client is not None else LocalUdsClient(
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
-        self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools)
+        self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools) if cfg.tools else ()
         self._openai_tools_cache: list[dict[str, Any]] | None = None
         self._tool_blocks_cache: tuple[tuple[str, dict[str, Any]], ...] | None = None
         self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
@@ -216,48 +244,32 @@ class DirectLoopSession:
 
     @property
     def tools(self) -> tuple[dict[str, Any], ...]:
-        with self._lock:
-            return tuple(dict(item) for item in self._tools)
-
+        with self._lock: return tuple(dict(item) for item in self._tools)
     @property
-    def mcp_bridge(self) -> DirectLoopMcpBridge | None:
-        return self._mcp_bridge
-
+    def mcp_bridge(self) -> DirectLoopMcpBridge | None: return self._mcp_bridge
     @property
-    def profile(self) -> sp.Profile:
-        return self._profile
-
+    def profile(self) -> sp.Profile: return self._profile
     @property
-    def cache_ledger(self) -> pcp.CacheLedger:
-        return self._ledger
-
+    def cache_ledger(self) -> pcp.CacheLedger: return self._ledger
     @property
-    def compaction_controller(self) -> cg.CompactionController:
-        return self._compactor
-
+    def compaction_controller(self) -> cg.CompactionController: return self._compactor
     @property
-    def display_sync(self) -> cg.DisplaySyncState:
-        return self._display
-
+    def display_sync(self) -> cg.DisplaySyncState: return self._display
     @property
     def history(self) -> tuple[dict[str, Any], ...]:
-        with self._lock:
-            return tuple(dict(item) for item in self._history)
+        with self._lock: return tuple(dict(item) for item in self._history)
 
     def close(self) -> None:
         if self._owns_broker:
             close_fn = getattr(self._broker, "close", None)
-            if callable(close_fn):
-                close_fn()
-
-    def __enter__(self) -> DirectLoopSession:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+            if callable(close_fn): close_fn()
+    def __enter__(self) -> DirectLoopSession: return self
+    def __exit__(self, *exc: object) -> None: self.close()
 
     def _pinned_rules(self) -> tuple[str, ...]:
-        pinned = list(self._config.constraint_ledger.render_pinned_block()) if self._config.constraint_ledger else []
+        if self._config.constraint_ledger is None:
+            return self._config.rules
+        pinned = list(self._config.constraint_ledger.render_pinned_block())
         pinned.extend(self._config.rules)
         return tuple(pinned)
 
@@ -285,6 +297,17 @@ class DirectLoopSession:
         blocks.extend((("clock", now_rfc3339), ("counter", ("turn", turn_index)), ("turn", turn_prompt)))
         return blocks
 
+    def _fast_compiled_head(self, rules: tuple[str, ...]) -> pcp.CompiledHead | None:
+        sys_prompt = self._config.system_prompt
+        if self._config.facts is not None or type(sys_prompt) is not str or any(type(r) is not str for r in rules):
+            return None
+        if self._tools and (self._mcp_bridge is None or self._tools is not self._mcp_bridge.tools):
+            return None
+        head, oa_tools = _cached_head_and_tools(sys_prompt, rules, self._plan_settings, self._tools)
+        if self._openai_tools_cache is None:
+            self._openai_tools_cache = list(oa_tools)
+        return head
+
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
                         *, inter_turn_gap_s: int | None = None) -> tuple[pcp.RequestPlan, list[dict[str, Any]]]:
         now_wall, now_mono = self._wall(), self._clock()
@@ -292,8 +315,19 @@ class DirectLoopSession:
             if inter_turn_gap_s is None else max(0, int(inter_turn_gap_s))
         self._turn_counter += 1
         stamp = _rfc3339_utc(now_wall)
-        blocks = self._build_blocks(self._history, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
-        plan = pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
+        rules = self._pinned_rules()
+        head = self._fast_compiled_head(rules)
+        tail_blocks = (("clock", stamp), ("counter", ("turn", self._turn_counter)), ("turn", turn_prompt))
+
+        def _make_plan(hist: Sequence[Mapping[str, Any]]) -> pcp.RequestPlan:
+            if head is not None:
+                return pcp.plan_request_with_head(
+                    self._profile, head, hist, tail_blocks, headers=outbound_headers, settings=self._plan_settings,
+                )
+            blocks = self._build_blocks(hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
+            return pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
+
+        plan = _make_plan(self._history)
         previous = self._last_prompt if self._last_prompt is not None else plan.prompt
         required_rules = (self._config.constraint_ledger.render_pinned_block()
                           if self._config.constraint_ledger is not None else None)
@@ -302,15 +336,18 @@ class DirectLoopSession:
 
         def do_compact(cand: sp.Prompt) -> sp.Prompt:
             nonlocal compacted_history
-            before = token_counter(cand)
-            wm = self._config.watermarks
+            before, wm = token_counter(cand), self._config.watermarks
             best_hist: list[dict[str, Any]] | None = None
             best_prompt: sp.Prompt | None = None
             for keep in range(self._config.keep_recent_history, -1, -1):
                 trial_hist = compact_history_records(self._history, keep_recent=keep)
-                trial_blocks = self._build_blocks(trial_hist, turn_prompt,
-                                                  turn_index=self._turn_counter, now_rfc3339=stamp)
-                trial_prompt = pcp.partition(trial_blocks, settings=self._plan_settings)
+                trial_prompt = (
+                    pcp.partition_with_head(head, trial_hist, tail_blocks, settings=self._plan_settings)
+                    if head is not None else pcp.partition(
+                        self._build_blocks(trial_hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp),
+                        settings=self._plan_settings,
+                    )
+                )
                 after = token_counter(trial_prompt)
                 best_hist, best_prompt = trial_hist, trial_prompt
                 if after < before and (before - after) >= wm.min_gain_tokens and after < wm.hard_water:
@@ -324,8 +361,7 @@ class DirectLoopSession:
         )
         if transition.compacted and compacted_history is not None:
             self._history = compacted_history
-            rebuilt = self._build_blocks(self._history, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
-            plan = pcp.plan_request(self._profile, rebuilt, headers=outbound_headers, settings=self._plan_settings)
+            plan = _make_plan(self._history)
             self._display_rev += 1
             self._display.commit_turn(self._display_rev, transition.before_tokens)
             self._display_rev += 1
@@ -337,7 +373,7 @@ class DirectLoopSession:
         else:
             self._display_rev += 1
             self._display.commit_turn(self._display_rev, transition.after_tokens)
-        reused_bytes = self._ledger.observe(plan)
+        reused_bytes = self._ledger.observe_with_head(plan, head) if head is not None else self._ledger.observe(plan)
         self._last_prompt, self._last_turn_at = plan.prompt, now_mono
         events.append(c.event("cache_plan", f"{ENGINE}.prompt_cache_plan", {
             "profile_id": plan.profile_id, "head_sha256": plan.head_sha256[:16],
@@ -347,12 +383,7 @@ class DirectLoopSession:
         return plan, list(self._history)
 
     def _run_tools(
-        self,
-        calls: Sequence[Mapping[str, Any]],
-        cancel_event: Any,
-        deadline_at: float,
-        events: list[dict],
-        *,
+        self, calls: Sequence[Mapping[str, Any]], cancel_event: Any, deadline_at: float, events: list[dict], *,
         on_worker: Callable[[threading.Thread], None] | None = None,
         on_worker_done: Callable[[threading.Thread], None] | None = None,
     ) -> list[dict[str, Any]]:
@@ -390,18 +421,10 @@ class DirectLoopSession:
         return sp.ordered_results(raw_results)
 
     def run_turn(
-        self,
-        prompt: str,
-        *,
-        request_id: str = "direct-1",
-        connection_id: str = "local:default",
-        deadline_at: float | None = None,
-        cancel_event: Any = None,
-        auth_provider: AuthProvider | None = None,
-        headers: Mapping[str, str] = (),
-        proxy_env: Mapping[str, str] | None = None,
-        on_delta: Callable[[str], None] | None = None,
-        inter_turn_gap_s: int | None = None,
+        self, prompt: str, *, request_id: str = "direct-1", connection_id: str = "local:default",
+        deadline_at: float | None = None, cancel_event: Any = None, auth_provider: AuthProvider | None = None,
+        headers: Mapping[str, str] = (), proxy_env: Mapping[str, str] | None = None,
+        on_delta: Callable[[str], None] | None = None, inter_turn_gap_s: int | None = None,
         on_worker: Callable[[threading.Thread], None] | None = None,
         on_worker_done: Callable[[threading.Thread], None] | None = None,
     ) -> dict:
@@ -551,18 +574,10 @@ class DirectLoopSession:
 
 
 def run_direct_turn(
-    endpoint: str,
-    model: str,
-    prompt: str,
-    *,
-    config: DirectLoopConfig | None = None,
-    auth_provider: AuthProvider | None = None,
-    tool_executor: ToolExecutor | None = None,
-    cancel_event: Any = None,
-    deadline_s: float = 60.0,
-    clock: Callable[[], float] = time.monotonic,
-    wall_clock: Callable[[], float] = time.time,
-    on_delta: Callable[[str], None] | None = None,
+    endpoint: str, model: str, prompt: str, *, config: DirectLoopConfig | None = None,
+    auth_provider: AuthProvider | None = None, tool_executor: ToolExecutor | None = None,
+    cancel_event: Any = None, deadline_s: float = 60.0, clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time, on_delta: Callable[[str], None] | None = None,
 ) -> dict:
     """One-shot direct streaming turn helper backed by ``DirectLoopSession``."""
     with DirectLoopSession(
@@ -627,6 +642,9 @@ class RecursionLoopAdapter(RouteAdapter):
         self._closed = False
 
     def _get_shared_client(self) -> LocalUdsClient | None:
+        client = self._shared_client
+        if client is not None and not self._closed:
+            return client
         with self._client_lock:
             if self._closed:
                 return None
@@ -646,6 +664,9 @@ class RecursionLoopAdapter(RouteAdapter):
             self._shared_client = None
         if broker is not None:
             _close_broker_safe(broker)
+        close_ln = getattr(self._launcher, "close", None)
+        if callable(close_ln):
+            close_ln()
 
     def _auth_provider_for(self, request: Mapping[str, Any]) -> AuthProvider | None:
         conn = request["route"]["connection"]
@@ -745,32 +766,19 @@ class RecursionLoopAdapter(RouteAdapter):
             if handle is not None:
                 mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done):
-                    if res["code"] is None:
-                        mark_done(0)
-                    elif res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled":
-                        mark_done(-15)
-                    else:
-                        mark_done(1)
+                    mark_done(0 if res["code"] is None else (-15 if res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled" else 1))
             return res
         except ValueError as exc:
-            if handle is not None:
-                mark_done = getattr(handle, "mark_completed", None)
-                if callable(mark_done):
-                    mark_done(1)
+            if handle is not None and callable(getattr(handle, "mark_completed", None)):
+                handle.mark_completed(1)
             return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
         finally:
-            if session is not None:
-                session.close()
+            if session is not None: session.close()
             if handle is not None:
-                if entered:
-                    exit_loop = getattr(handle, "exit_loop", None)
-                    if callable(exit_loop):
-                        exit_loop()
+                if entered and callable(getattr(handle, "exit_loop", None)): handle.exit_loop()
                 release = getattr(self._launcher, "release", None)
-                if callable(release):
-                    release(getattr(handle, "run_id", rid))
-                else:
-                    handle.close()
+                if callable(release): release(getattr(handle, "run_id", rid))
+                else: handle.close()
 
 
 def recursion_loop_factory(launcher, clock: Callable[[], float], credentials: Credentials,

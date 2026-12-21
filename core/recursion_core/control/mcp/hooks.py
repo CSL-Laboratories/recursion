@@ -194,7 +194,7 @@ def cross_family_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
@@ -221,7 +221,7 @@ def cross_family_tool_table() -> tuple[Tool, ...]:
     """Build and schema-validate Tool entries for the four cross-family orchestration tools."""
 
     if CROSS_FAMILY_TOOLS is _DEFAULT_CROSS_TOOLS:
-        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_CROSS_TEMPLATES)
+        return tuple(Tool(name, method, mcp_table._clone_dict(desc)) for name, method, desc in _CACHED_CROSS_TEMPLATES)
     return tuple(Tool(name, method, desc) for name, method, desc in _build_cross_family_templates())
 
 

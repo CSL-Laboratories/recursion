@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.daemon._crossos_store import open_crossos_event_store
 from recursion_core.daemon._local_endpoint import is_native_win32
 from recursion_core.daemon._local_endpoint_win32 import (
+    win32_list_verified_dir,
     win32_open_verified_directory,
     win32_open_verified_subdir,
     win32_read_verified_file_in_dir,
@@ -43,10 +45,10 @@ from recursion_core.plugin_security import (
 )
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.loader import (
-    _FolderTree, _owned_by_operator, read_verified_posix_file,
+    _FolderTree, _Win32PackageSnapshot, _owned_by_operator, read_verified_posix_file,
 )
 from recursion_core.plugin_security.manifest import (
-    GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS, parse_manifest,
+    GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS,
 )
 from recursion_core.plugin_security.runtime import GilProbe
 from recursion_core.win32.paths import Win32Refused
@@ -61,6 +63,26 @@ __all__ = [
 ]
 
 _MAX_SIGNATURE_BYTES = 4096
+_INSTALL_CACHE_LOCK = threading.Lock()
+_INSTALL_CACHE: dict[tuple[bytes, str], dict[str, Any]] = {}
+_INSTALL_CACHE_MAX = 8
+_WIN32_POOL_LOCK = threading.Lock()
+_WIN32_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_win32_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _WIN32_POOL
+    pool = _WIN32_POOL
+    if pool is None:
+        with _WIN32_POOL_LOCK:
+            pool = _WIN32_POOL
+            if pool is None:
+                pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, max(2, os.cpu_count() or 2)),
+                    thread_name_prefix="csl-win32-plug",
+                )
+                _WIN32_POOL = pool
+    return pool
 
 
 def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -149,6 +171,16 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
             "authority_anchor": None,
             "registry_labels": {},
         }
+    cache_key = (raw, path_label)
+    cached = _INSTALL_CACHE.get(cache_key)
+    if cached is not None:
+        return {
+            "trusted_keys": dict(cached["trusted_keys"]),
+            "grants": dict(cached["grants"]),
+            "reserved": cached["reserved"],
+            "authority_anchor": cached["authority_anchor"],
+            "registry_labels": dict(cached["registry_labels"]),
+        }
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -219,13 +251,24 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
         labels = _registry_labels(data.get("registry_labels", {}))
     except PluginRefused as exc:
         raise SecurityRefused(exc.code, exc.detail) from None
-    return {
+    parsed = {
         "trusted_keys": keys,
         "grants": grants,
         "reserved": ReservedEffects(frozenset(hosts), tuple(prefixes)),
         "authority_anchor": anchor,
         "registry_labels": labels,
     }
+    with _INSTALL_CACHE_LOCK:
+        if cache_key not in _INSTALL_CACHE and len(_INSTALL_CACHE) >= _INSTALL_CACHE_MAX:
+            _INSTALL_CACHE.pop(next(iter(_INSTALL_CACHE)))
+        _INSTALL_CACHE[cache_key] = {
+            "trusted_keys": dict(keys),
+            "grants": dict(grants),
+            "reserved": parsed["reserved"],
+            "authority_anchor": anchor,
+            "registry_labels": dict(labels),
+        }
+    return parsed
 
 
 def _win32_read_plugin_file(
@@ -250,11 +293,13 @@ def _win32_read_plugin_file(
 
 
 def _win32_verify_and_read_package_files(
-    real: Any, pkg_h: object, dir_name: str, parsed_manifest: Any, sid: str, allowed_owners: frozenset[str],
-    *, vol_serial: int | None = None,
-) -> bytes:
+    real: Any, pkg_h: object, pkg_dir: str, dir_name: str, parsed_manifest: Any, sid: str,
+    allowed_owners: frozenset[str], *, vol_serial: int | None = None,
+) -> tuple[bytes, _Win32PackageSnapshot]:
     """Kernel-verify owner, strict user-only DACL, non-reparse, and links == 1 for all package files on Win32."""
     artifact_bytes: bytes | None = None
+    files_bytes: dict[str, bytes] = {}
+    dir_entries: dict[str, list[tuple[str, bool]]] = {}
     open_subdirs: dict[tuple[str, ...], object] = {}
     try:
         for rel_path, _digest in parsed_manifest.files:
@@ -267,7 +312,7 @@ def _win32_verify_and_read_package_files(
                 if cached_h is None:
                     try:
                         cached_h = win32_open_verified_subdir(
-                            real, cur_h, seg, sid, allowed_owners, verified_volume_serial=vol_serial,
+                            real, cur_h, seg, sid, allowed_owners, verified_volume_serial=vol_serial, list_dir=True,
                         )
                     except InsecureSocketPath as exc:
                         raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}/{'/'.join(prefix)}: {exc}") from None
@@ -278,6 +323,7 @@ def _win32_verify_and_read_package_files(
                 label=f"{dir_name}/{rel_path}", vol_serial=vol_serial,
             )
             assert data is not None
+            files_bytes[rel_path] = data
             if rel_path == ARTIFACT:
                 artifact_bytes = data
         if artifact_bytes is None:
@@ -286,34 +332,76 @@ def _win32_verify_and_read_package_files(
                 label=f"{dir_name}/{ARTIFACT}", vol_serial=vol_serial,
             )
             assert artifact_bytes is not None
-        return artifact_bytes
+        try:
+            dir_entries[""] = [(n, d) for n, d, _r in win32_list_verified_dir(pkg_h, fallback_path=pkg_dir)]
+            for prefix, sub_h in open_subdirs.items():
+                rel_dir = "/".join(prefix)
+                dir_entries[rel_dir] = [
+                    (n, d) for n, d, _r in win32_list_verified_dir(sub_h, fallback_path=os.path.join(pkg_dir, *prefix))
+                ]
+        except OSError as exc:
+            raise SecurityRefused("plugin_dir_unreadable", f"{dir_name}: {type(exc).__name__}") from None
+        return artifact_bytes, _Win32PackageSnapshot(files_bytes=files_bytes, dir_entries=dir_entries)
     finally:
         for sub_h in reversed(list(open_subdirs.values())):
             real.release_handle(sub_h)
 
 
-def _decode_and_verify_signature(dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, trust: TrustStore) -> tuple[Any, str]:
+def _decode_and_verify_signature(
+    dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, loader: PluginLoader,
+) -> tuple[Any, str]:
     if sig_bytes is None:
         raise SecurityRefused("signature_missing", f"{dir_name}: {SIGNATURE} is required")
     try:
         sig = sig_bytes.decode("ascii").strip()
     except UnicodeDecodeError:
         raise SecurityRefused("signature_invalid", f"{dir_name}: signature is not ASCII") from None
-    parsed_manifest = parse_manifest(manifest_bytes)
-    trust_state, _kid, reason = trust.classify(parsed_manifest, sig)
+    parsed_manifest, trust_state, _kid, reason = loader.verify_signed_manifest(manifest_bytes, sig)
     if trust_state != "signed":
         raise SecurityRefused("signature_invalid", f"{dir_name}: {reason}")
     return parsed_manifest, sig
+
+
+def _win32_prepare_one_plugin(
+    real: Any, root_h: object, dir_name: str, pkg_dir: str, sid: str, allowed_owners: frozenset[str],
+    vol_serial: int | None, loader: PluginLoader, labels: Mapping[str, str],
+) -> tuple[bytes, str, bytes, str | None, _Win32PackageSnapshot]:
+    """Kernel-verify one plugin package directory, verify its Ed25519 signature, and snapshot its files."""
+    try:
+        pkg_h = win32_open_verified_subdir(
+            real, root_h, dir_name, sid, allowed_owners, verified_volume_serial=vol_serial, list_dir=True,
+        )
+    except InsecureSocketPath as exc:
+        raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {exc}") from None
+    try:
+        manifest_bytes = _win32_read_plugin_file(
+            real, pkg_h, MANIFEST, sid, allowed_owners, MAX_MANIFEST_BYTES,
+            label=f"{dir_name}/{MANIFEST}", vol_serial=vol_serial,
+        )
+        assert manifest_bytes is not None
+        sig_bytes = _win32_read_plugin_file(
+            real, pkg_h, SIGNATURE, sid, allowed_owners, _MAX_SIGNATURE_BYTES,
+            label=f"{dir_name}/{SIGNATURE}", missing_ok=True, vol_serial=vol_serial,
+        )
+        parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, loader)
+        artifact_bytes, snapshot = _win32_verify_and_read_package_files(
+            real, pkg_h, pkg_dir, dir_name, parsed_manifest, sid, allowed_owners, vol_serial=vol_serial,
+        )
+    finally:
+        real.release_handle(pkg_h)
+    label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None
+    return manifest_bytes, sig, artifact_bytes, label, snapshot
 
 
 def _load_plugins_win32(
     plugins_root: str, health: CoreHealth, probe: GilProbe,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
     try:
-        real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root)
+        real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root, list_dir=True)
     except InsecureSocketPath as exc:
         raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: {exc}") from None
     try:
+        parallel = not probe.gil_enabled()
         raw_install = _win32_read_plugin_file(
             real, root_h, INSTALL_FILE, sid, allowed_owners, MAX_INSTALL_BYTES,
             label=os.path.join(plugins_root, INSTALL_FILE), missing_ok=True, vol_serial=vol_serial,
@@ -325,43 +413,48 @@ def _load_plugins_win32(
         loaded_by_id: dict[str, LoadedPlugin] = {}
 
         try:
-            with os.scandir(plugins_root) as it:
-                entries = sorted(it, key=lambda e: e.name)
-                candidate_dirs = [
-                    (e.name, e.path)
-                    for e in entries
-                    if e.is_dir(follow_symlinks=False)
-                    or e.is_symlink()
-                    or (hasattr(e, "is_junction") and e.is_junction())
-                ]
+            root_entries = win32_list_verified_dir(root_h, fallback_path=plugins_root)
+            candidate_dirs = [
+                (name, os.path.join(plugins_root, name))
+                for name, is_dir, is_reparse in root_entries
+                if is_dir or is_reparse
+            ]
         except OSError as exc:
             raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
 
-        for dir_name, pkg_dir in candidate_dirs:
+        prepared: list[tuple[bytes, str, bytes, str | None, _Win32PackageSnapshot]] = []
+        if len(candidate_dirs) >= 2 and parallel:
+            pool = _get_win32_pool()
+            futs = [
+                pool.submit(
+                    _win32_prepare_one_plugin, real, root_h, dir_name, pkg_dir,
+                    sid, allowed_owners, vol_serial, loader, labels,
+                )
+                for dir_name, pkg_dir in candidate_dirs[1:]
+            ]
+            first_exc: BaseException | None = None
             try:
-                pkg_h = win32_open_verified_subdir(
-                    real, root_h, dir_name, sid, allowed_owners, verified_volume_serial=vol_serial,
-                )
-            except InsecureSocketPath as exc:
-                raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {exc}") from None
-            try:
-                manifest_bytes = _win32_read_plugin_file(
-                    real, pkg_h, MANIFEST, sid, allowed_owners, MAX_MANIFEST_BYTES,
-                    label=f"{dir_name}/{MANIFEST}", vol_serial=vol_serial,
-                )
-                assert manifest_bytes is not None
-                sig_bytes = _win32_read_plugin_file(
-                    real, pkg_h, SIGNATURE, sid, allowed_owners, _MAX_SIGNATURE_BYTES,
-                    label=f"{dir_name}/{SIGNATURE}", missing_ok=True, vol_serial=vol_serial,
-                )
-                parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
-                artifact_bytes = _win32_verify_and_read_package_files(
-                    real, pkg_h, dir_name, parsed_manifest, sid, allowed_owners, vol_serial=vol_serial,
-                )
-            finally:
-                real.release_handle(pkg_h)
-            label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None
-            loaded = loader.load(manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=pkg_dir)
+                prepared.append(_win32_prepare_one_plugin(
+                    real, root_h, candidate_dirs[0][0], candidate_dirs[0][1],
+                    sid, allowed_owners, vol_serial, loader, labels,
+                ))
+            except BaseException as exc:
+                first_exc = exc
+            for fut in futs:
+                try:
+                    prepared.append(fut.result())
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+        else:
+            for dir_name, pkg_dir in candidate_dirs:
+                prepared.append(_win32_prepare_one_plugin(
+                    real, root_h, dir_name, pkg_dir, sid, allowed_owners, vol_serial, loader, labels,
+                ))
+        for manifest_bytes, sig, artifact_bytes, label, snapshot in prepared:
+            loaded = loader.load(manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=snapshot)
             loaded_by_id[loaded.plugin_id] = loaded
         return loader, loaded_by_id
     finally:
@@ -422,7 +515,7 @@ def _load_plugins_posix(
                 manifest_bytes = read_verified_posix_file(pkg_tree, MANIFEST, MAX_MANIFEST_BYTES)
                 assert manifest_bytes is not None
                 sig_bytes = read_verified_posix_file(pkg_tree, SIGNATURE, _MAX_SIGNATURE_BYTES, missing_ok=True)
-                _parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
+                _parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, loader)
                 artifact_bytes = read_verified_posix_file(pkg_tree, ARTIFACT, MAX_ARTIFACT_BYTES)
                 assert artifact_bytes is not None
                 label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None

@@ -456,10 +456,13 @@ class InProcessHandle:
         with self._lock:
             self._loop_entered = True
 
-    def exit_loop(self):
+    def _ensure_run_dir(self):
         writer = self._output_writer
         if writer is not None and writer._state_dir is not None and not writer._open_attempted:
             _ensure_in_process_run_dir(writer._state_dir, writer._run_id)
+
+    def exit_loop(self):
+        self._ensure_run_dir()
         self._close_output()
         self._finished.set()
 
@@ -486,6 +489,7 @@ class InProcessHandle:
 
     def request_release(self, on_drained):
         """End and drain immediately when no tool workers remain live, else defer until workers exit."""
+        self._ensure_run_dir()
         self._close_output()
         with self._lock:
             self._release_requested = True
@@ -500,6 +504,7 @@ class InProcessHandle:
             return False
 
     def mark_completed(self, code=0):
+        self._ensure_run_dir()
         with self._lock:
             if not self.fenced and self._exit_code is None:
                 self._exit_code = int(code)

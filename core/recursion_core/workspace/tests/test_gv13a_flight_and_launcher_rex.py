@@ -119,9 +119,19 @@ class LazyBoundedOutputWriterRexTests(unittest.TestCase):
             self.assertTrue((state_dir / "runs" / "run-ctx-02").is_dir())
             self.assertFalse((state_dir / "runs" / "run-ctx-02" / "stdout.jsonl").exists())
 
+            # Startup failure BEFORE enter_loop() (e.g. max_turns=0 ValueError): mark_completed/release still creates run_dir.
+            ctx3 = _StubRunContext("run-ctx-03")
+            with daemon_launcher.bound_run(ctx3):
+                h3 = ln(["recursion_loop"], env={})
+            self.assertFalse((state_dir / "runs" / "run-ctx-03").exists())
+            h3.mark_completed(1)
+            ln.release("run-ctx-03")
+            self.assertTrue((state_dir / "runs" / "run-ctx-03").is_dir())
+            self.assertFalse((state_dir / "runs" / "run-ctx-03" / "stdout.jsonl").exists())
+
 
 class FlightBundleStoreO1RexTests(unittest.TestCase):
-    def test_o1_tracked_bytes_skips_bundles_scandir_and_stays_exact_with_external_files(self) -> None:
+    def test_exact_scandir_budget_enforces_in_place_growth_and_external_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gv13a-store-o1-") as tmp:
             sd = pathlib.Path(tmp)
             budget = 24_000
@@ -131,29 +141,14 @@ class FlightBundleStoreO1RexTests(unittest.TestCase):
 
             p400 = b'{"p":"' + (b"a" * 391) + b'"}\n'
             self.assertEqual(len(p400), 400)
-
-            bundle_scans = 0
-            orig_scan = store._scan_dir_bytes
-
-            def _counting_scan(folder):
-                nonlocal bundle_scans
-                if folder == store.bundles_dir:
-                    bundle_scans += 1
-                return orig_scan(folder)
-
-            with mock.patch.object(store, "_scan_dir_bytes", side_effect=_counting_scan):
-                for idx in range(25):
-                    ok, reason, ev = store.write_bundle(f"b-{idx:03d}", p400, recorded_seq=idx + 1)
-                    self.assertTrue(ok, (idx, reason))
-                    self.assertEqual(ev, 0)
-                # Overwrites (grow and shrink) also stay O(1).
-                p700 = b'{"p":"' + (b"b" * 691) + b'"}\n'
-                p200 = b'{"p":"' + (b"c" * 191) + b'"}\n'
-                self.assertTrue(store.write_bundle("b-005", p700, recorded_seq=26)[0])
-                self.assertTrue(store.write_bundle("b-005", p200, recorded_seq=27)[0])
-                self.assertEqual(bundle_scans, 0, f"expected 0 bundles scandirs on O(1) writes, saw {bundle_scans}")
-
-            self.assertEqual(store._tracked_bytes, store.total_flight_bytes())
+            for idx in range(25):
+                ok, reason, ev = store.write_bundle(f"b-{idx:03d}", p400, recorded_seq=idx + 1)
+                self.assertTrue(ok, (idx, reason))
+                self.assertEqual(ev, 0)
+            p700 = b'{"p":"' + (b"b" * 691) + b'"}\n'
+            p200 = b'{"p":"' + (b"c" * 191) + b'"}\n'
+            self.assertTrue(store.write_bundle("b-005", p700, recorded_seq=26)[0])
+            self.assertTrue(store.write_bundle("b-005", p200, recorded_seq=27)[0])
 
             # External file planted in flight/ -> budget enforced immediately without evicting existing bundles.
             assert store.flight_dir is not None and store.bundles_dir is not None
@@ -174,13 +169,28 @@ class FlightBundleStoreO1RexTests(unittest.TestCase):
             self.assertEqual(ev_eb, 0)
             ext_b.unlink()
 
+            # Codex P2 regression: in-place append to a DIFFERENT existing bundle never breaches budget.
+            small_sd = pathlib.Path(tmp) / "small_budget"
+            small_sd.mkdir()
+            small_store = flight_store.FlightBundleStore(small_sd, budget_bytes=4096)
+            small_store.get_or_create_hmac_key()
+            small_store.seed_from_disk()
+            assert small_store.bundles_dir is not None
+            self.assertTrue(small_store.write_bundle("first", b"A" * 100, recorded_seq=1)[0])
+            first_path = small_store.bundles_dir / "first.json"
+            with open(first_path, "ab") as fh:
+                fh.write(b"Z" * 3800)
+            ok_second, _reason_second, evicted_second = small_store.write_bundle("second", b"B" * 300, recorded_seq=2)
+            self.assertTrue(ok_second)
+            self.assertEqual(evicted_second, 1)
+            self.assertLessEqual(small_store.total_flight_bytes(), 4096)
+
             # Removal restores budget and eviction stays exact across rapid overwrites/evictions.
             p3000 = b'{"p":"' + (b"d" * 2991) + b'"}\n'
             for j in range(12):
                 ok_ev, reason_ev, _ = store.write_bundle(f"big-{j:02d}", p3000, recorded_seq=40 + j)
                 self.assertTrue(ok_ev, (j, reason_ev))
                 self.assertLessEqual(store.total_flight_bytes(), budget)
-                self.assertEqual(store._tracked_bytes, store.total_flight_bytes())
 
     def test_single_pass_envelope_serialization_is_bit_identical_with_adversarial_prose(self) -> None:
         mount = Mount(vfs_capture.snapshot_from_files({"/a.txt": b"hello\n"}))

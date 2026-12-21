@@ -540,18 +540,27 @@ class Api:
             raise _last_error("GetFileInformationByHandle")
         return int(info.nNumberOfLinks)
 
-    def file_info(self, handle: object) -> tuple[bool, bool, int]:
-        """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
+    def file_meta(self, handle: object) -> tuple[bool, bool, int, int, int]:
+        """Return ``(is_dir, is_reparse, links, volume_serial, file_size)`` from one syscall."""
 
         info = _BY_HANDLE_FILE_INFORMATION()
         if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise _last_error("GetFileInformationByHandle")
         attrs = int(info.dwFileAttributes)
+        size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
         return (
             bool(attrs & FILE_ATTRIBUTE_DIRECTORY),
             bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
             int(info.nNumberOfLinks),
+            int(info.dwVolumeSerialNumber),
+            size,
         )
+
+    def file_info(self, handle: object) -> tuple[bool, bool, int]:
+        """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
+
+        is_dir, is_reparse, links, _vol, _size = self.file_meta(handle)
+        return is_dir, is_reparse, links
 
     def file_info_with_id(self, handle: object) -> tuple[bool, bool, int, tuple[int, int]]:
         """Return ``(is_dir, is_reparse, links, (st_dev, st_ino))`` matching ``os.fstat`` identity."""
@@ -588,22 +597,46 @@ class Api:
                 return None
         return buf.value
 
-    def read_handle_bounded(self, handle: object, max_bytes: int) -> bytes:
-        """Read up to ``max_bytes + 1`` bytes directly via ``ReadFile`` (no CRT fd wrapping)."""
+    def read_handle_bounded(
+        self, handle: object, max_bytes: int, *, hint_size: int | None = None, strict_limit: bool = False,
+    ) -> bytes:
+        """Read up to ``max_bytes + 1`` bytes via ``ReadFile`` without over-allocating large buffers."""
 
+        if strict_limit and hint_size is not None and hint_size > max_bytes:
+            raise Win32Refused("file_too_large")
         limit = max_bytes + 1
-        buf = ctypes.create_string_buffer(limit)
         read = wintypes.DWORD(0)
-        base = ctypes.addressof(buf)
-        total = 0
+        if hint_size is not None and 0 <= hint_size <= max_bytes and hint_size <= 65536:
+            buf_len = min(limit, max(hint_size + 1, 64))
+            buf = ctypes.create_string_buffer(buf_len)
+            if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None):
+                raise _last_error("ReadFile")
+            got = int(read.value)
+            if got <= hint_size and got < buf_len:
+                return buf.raw[:got]
+            if got > max_bytes:
+                if strict_limit:
+                    raise Win32Refused("file_too_large")
+                return buf.raw[:limit]
+            chunks: list[bytes] = [buf.raw[:got]]
+            total = got
+        else:
+            chunks = []
+            total = 0
+        chunk_cap = min(limit, 65536)
+        buf = ctypes.create_string_buffer(chunk_cap)
         while total < limit:
-            if not _kernel32.ReadFile(handle, base + total, limit - total, ctypes.byref(read), None):
+            want = min(chunk_cap, limit - total)
+            if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None):
                 raise _last_error("ReadFile")
             got = int(read.value)
             if got == 0:
                 break
+            chunks.append(buf.raw[:got])
             total += got
-        return buf.raw[:total]
+            if total > max_bytes and strict_limit:
+                raise Win32Refused("file_too_large")
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     def read_security_cached(self, handle: object) -> tuple[str, str]:
         """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""

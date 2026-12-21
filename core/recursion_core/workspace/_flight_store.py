@@ -271,10 +271,7 @@ class FlightBundleStore:
         # bundle_id -> (recorded_seq, mtime_ns, size_bytes)
         self._index: dict[str, tuple[int, int, int]] = {}
         self._tracked_bytes: int | None = None
-        self._flight_meta_bytes: int | None = None
         self._verified_dirs: dict[Path, tuple[int, int, int]] = {}
-        self._dir_sigs: dict[Path, tuple[int, int, int, int, int, int]] = {}
-        self._external_activity: bool = False
         self._indexed = False
         self._swept_temps = False
 
@@ -295,42 +292,13 @@ class FlightBundleStore:
 
     def invalidate_tracked_bytes(self) -> None:
         self._tracked_bytes = None
-        self._flight_meta_bytes = None
-
-    @staticmethod
-    def _dir_content_sig(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
-
-    def _refresh_dir_sig(self, folder: Path | None) -> None:
-        if folder is None:
-            return
-        try:
-            info = os.lstat(folder)
-        except OSError:
-            self._dir_sigs.pop(folder, None)
-            self._tracked_bytes = None
-            return
-        self._dir_sigs[folder] = self._dir_content_sig(info)
+        self._verified_dirs.clear()
 
     def _record_dir_stat(self, folder: Path, info: os.stat_result) -> None:
-        sig = (info.st_dev, info.st_ino, info.st_mode)
-        prev = self._verified_dirs.get(folder)
-        if prev != sig:
-            self._verified_dirs[folder] = sig
-            if prev is not None:
-                self._tracked_bytes = None
-        if folder == self._flight_dir or folder == self._bundles_dir:
-            csig = self._dir_content_sig(info)
-            prev_c = self._dir_sigs.get(folder)
-            if prev_c is not None and prev_c != csig:
-                self._tracked_bytes = None
-                self._external_activity = True
-            self._dir_sigs[folder] = csig
+        self._verified_dirs[folder] = (info.st_dev, info.st_ino, info.st_mode)
 
     def _drop_dir_stat(self, folder: Path) -> None:
         self._verified_dirs.pop(folder, None)
-        self._dir_sigs.pop(folder, None)
-        self._tracked_bytes = None
 
     def _check_dir_not_link(self, folder: Path) -> bool:
         try:
@@ -388,10 +356,8 @@ class FlightBundleStore:
         if not self._check_dir_not_link(self._bundles_dir):
             os.mkdir(self._bundles_dir, 0o700)
             self._check_dir_not_link(self._bundles_dir)
-            self._refresh_dir_sig(self._flight_dir)
         elif not self._swept_temps:
             self._sweep_stale_temps(self._bundles_dir)
-            self._refresh_dir_sig(self._bundles_dir)
         self._swept_temps = True
         return self._bundles_dir
 
@@ -445,11 +411,6 @@ class FlightBundleStore:
             raise
         os.close(fd)
         self._hmac_key = fresh
-        self._refresh_dir_sig(self._flight_dir)
-        if self._tracked_bytes is not None:
-            self._tracked_bytes += len(payload)
-        if self._flight_meta_bytes is not None:
-            self._flight_meta_bytes += len(payload)
         return fresh
 
     def _bundle_path(self, bundle_id: str) -> Path:
@@ -495,14 +456,11 @@ class FlightBundleStore:
     def total_flight_bytes(self, *, _dirs_verified: bool = False) -> int:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
         if not _dirs_verified and not self._is_valid_dir(self._flight_dir):
+            self._tracked_bytes = 0
             return 0
-        flight_bytes = self._scan_dir_bytes(self._flight_dir)
-        total = flight_bytes
+        total = self._scan_dir_bytes(self._flight_dir)
         if self._bundles_dir is not None and (_dirs_verified or self._is_valid_dir(self._bundles_dir)):
             total += self._scan_dir_bytes(self._bundles_dir)
-        if self._tracked_bytes is not None and total != self._tracked_bytes:
-            self._external_activity = True
-        self._flight_meta_bytes = flight_bytes
         self._tracked_bytes = total
         return total
 
@@ -512,9 +470,7 @@ class FlightBundleStore:
         self._tracked_bytes = None
         self._indexed = True
         if not self._is_valid_dir(self._flight_dir) or not self._is_valid_dir(self._bundles_dir) or self._bundles_dir is None:
-            self._tracked_bytes = self.total_flight_bytes()
-            if self._flight_meta_bytes is None:
-                self._flight_meta_bytes = self._tracked_bytes
+            self.total_flight_bytes()
             return
         max_seq = self._seq_counter
         try:
@@ -545,7 +501,7 @@ class FlightBundleStore:
                 max_seq = seq
             self._index[valid] = (seq, int(info.st_mtime_ns), max(0, int(info.st_size)))
         self._seq_counter = max_seq
-        self._tracked_bytes = self.total_flight_bytes(_dirs_verified=True)
+        self.total_flight_bytes(_dirs_verified=True)
 
     def bundle_count(self) -> int:
         if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
@@ -624,7 +580,6 @@ class FlightBundleStore:
         evictable, _ = self._collect_evictable()
         used, evicted_now = self._evict_candidates(evictable, used, need, on_evict)
         self._tracked_bytes = used
-        self._refresh_dir_sig(self._bundles_dir)
         return evicted_now
 
     def write_bundle(
@@ -651,44 +606,15 @@ class FlightBundleStore:
             if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                 return False, "bundle_target_refused", 0
             existing_size = max(0, target_info.st_size)
-        prior = self._index.get(bundle_id)
-        if prior is not None and existing_size != prior[2]:
-            self._tracked_bytes = None
-            self._external_activity = True
-        scanned = False
-        if self._tracked_bytes is not None and not self._external_activity:
-            # Always O(1) scan of top-level flight/ (1-4 metadata files) to catch external writes
-            # even inside coarse filesystem mtime ticks without scanning bundles/.
-            cur_f = self._scan_dir_bytes(self._flight_dir)
-            if self._flight_meta_bytes is None:
-                self._external_activity = True
-            elif cur_f != self._flight_meta_bytes:
-                self._tracked_bytes = max(0, self._tracked_bytes - self._flight_meta_bytes) + cur_f
-                self._flight_meta_bytes = cur_f
-                self._external_activity = True
-            used_total = self._tracked_bytes
-            used = max(0, used_total - existing_size)
-            if self._external_activity or used + new_size > self._budget_bytes:
-                used_total = self.total_flight_bytes(_dirs_verified=True)
-                used = max(0, used_total - existing_size)
-                scanned = True
-        else:
-            used_total = self.total_flight_bytes(_dirs_verified=True)
-            used = max(0, used_total - existing_size)
-            scanned = True
+        used = max(0, self.total_flight_bytes(_dirs_verified=True) - existing_size)
 
         evicted_now = 0
         if used + new_size > self._budget_bytes:
             evictable, evictable_bytes = self._collect_evictable(exclude_id=bundle_id)
             if max(0, used - evictable_bytes) + new_size > self._budget_bytes:
-                self._tracked_bytes = used_total
-                self._external_activity = True
                 return False, "flight_ring_budget_exhausted", 0
             used, evicted_now = self._evict_candidates(evictable, used, new_size, on_evict)
             if used + new_size > self._budget_bytes:
-                self._tracked_bytes = used + existing_size
-                self._external_activity = True
-                self._refresh_dir_sig(bundles_dir)
                 return False, "flight_ring_budget_exhausted", evicted_now
 
         flags = (
@@ -702,7 +628,6 @@ class FlightBundleStore:
             while view:
                 view = view[os.write(fd, view):]
         except BaseException:
-            self._tracked_bytes = None
             os.close(fd)
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
@@ -711,15 +636,11 @@ class FlightBundleStore:
         try:
             os.replace(os.fspath(tmp_path), os.fspath(target))
         except BaseException:
-            self._tracked_bytes = None
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
             raise
         self._index[bundle_id] = (int(recorded_seq), time.time_ns(), new_size)
         self._tracked_bytes = used + new_size
-        self._refresh_dir_sig(bundles_dir)
-        if scanned:
-            self._external_activity = False
         return True, "ok", evicted_now
 
     def read_bundle(self, bundle_id: str) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]] | None:

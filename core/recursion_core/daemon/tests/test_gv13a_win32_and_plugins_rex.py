@@ -464,6 +464,14 @@ class TestCrossOSPluginLoaderHost(unittest.TestCase):
                     xplug.load_crossos_signed_plugins(cfg["config_dir"])
                 self.assertEqual(err_root.exception.code, "plugin_directory_untrusted")
                 self.assertFalse(marker.exists())
+
+                # Oversized signature file refused plugin_file_too_large before reading/allocating large buffer.
+                cfg_big = _write_signed_config(self.root / "cfg_oversize", src=src)
+                _write_protected_file(cfg_big["pkg_dir"], "manifest.sig", b"a" * (xplug._MAX_SIGNATURE_BYTES + 128))
+                with self.assertRaises(SecurityRefused) as err_big:
+                    xplug.load_crossos_signed_plugins(cfg_big["config_dir"])
+                self.assertEqual(err_big.exception.code, "plugin_file_too_large")
+                self.assertFalse(marker.exists())
             elif os.name != "nt":
                 os.chmod(cfg["artifact_path"], 0o666)
                 with self.assertRaises(SecurityRefused) as err_art:

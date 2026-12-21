@@ -219,7 +219,7 @@ def _check_win32_component(name: str) -> str:
     return name
 
 
-def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, frozenset[str]]:
+def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, frozenset[str], int | None]:
     """Open ``directory`` on native Win32 verifying local volume, owner, non-reparse, and user-only DACL.
 
     Uses ``GetFinalPathNameByHandleW`` fast path when the path has no junction/symlink ancestors,
@@ -252,12 +252,13 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
         keep_handle = False
         try:
             try:
-                dir_is_dir, dir_is_reparse, _dir_links = real.file_info(dir_h)
+                dir_is_dir, dir_is_reparse, _dir_links, vol_serial, _sz = real.file_meta(dir_h)
                 final_path = real.final_path_dos(dir_h)
             except OSError:
                 final_path = None
                 dir_is_dir = False
                 dir_is_reparse = True
+                vol_serial = None
             if not dir_is_reparse and dir_is_dir and final_path is not None and final_path.lower() == expected_final.lower():
                 sid = real.current_user_sid()
                 allowed_owners = cached_native_allowed_owners(sid)
@@ -269,7 +270,7 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
                 if not cached_user_only_dacl(dir_dacl, sid):
                     raise InsecureSocketPath("win32_dir_refused:dacl_refused")
                 keep_handle = True
-                return real, dir_h, sid, allowed_owners
+                return real, dir_h, sid, allowed_owners, vol_serial
         except wpaths.Win32Refused as exc:
             raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
         finally:
@@ -277,7 +278,11 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
                 wapi._release(dir_h)
 
     real, dir_h, sid, _sddl, _is_native = ep_mod.win32_open_verified_dir(directory, create=False, repair=False)
-    return real, dir_h, sid, cached_native_allowed_owners(sid)
+    try:
+        _is_d, _is_r, _lks, vol_serial, _sz = real.file_meta(dir_h)
+    except OSError:
+        vol_serial = None
+    return real, dir_h, sid, cached_native_allowed_owners(sid), vol_serial
 
 
 def win32_open_verified_subdir(
@@ -286,6 +291,8 @@ def win32_open_verified_subdir(
     name: str,
     user_sid: str,
     allowed_owners: frozenset[str],
+    *,
+    verified_volume_serial: int | None = None,
 ) -> object:
     """Open a child directory strictly relative to ``parent_h`` enforcing owner, local volume, non-reparse, and DACL."""
     from recursion_core.win32 import _api as wapi
@@ -307,7 +314,7 @@ def win32_open_verified_subdir(
         raise InsecureSocketPath(f"directory_open_failed:0x{status:08X}")
     keep_handle = False
     try:
-        is_dir, is_reparse, _links = real.file_info(sub_h)
+        is_dir, is_reparse, _links, vol_serial, _sz = real.file_meta(sub_h)
         if is_reparse:
             raise InsecureSocketPath("reparse_point")
         if not is_dir:
@@ -315,7 +322,7 @@ def win32_open_verified_subdir(
         owner, dacl = real.read_security_cached(sub_h)
         if (owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
-        if not real.local_volume(sub_h):
+        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not real.local_volume(sub_h):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(dacl, user_sid):
             raise InsecureSocketPath("dacl_refused")
@@ -339,6 +346,7 @@ def win32_read_verified_file_in_dir(
     max_bytes: int,
     *,
     missing_ok: bool = False,
+    verified_volume_serial: int | None = None,
 ) -> bytes | None:
     """Open and read a regular file strictly relative to ``dir_h`` enforcing owner, DACL, links == 1, and size cap."""
     from recursion_core.win32 import _api as wapi
@@ -361,7 +369,7 @@ def win32_read_verified_file_in_dir(
             raise InsecureSocketPath("not_a_file")
         raise InsecureSocketPath(f"file_open_failed:0x{status:08X}")
     try:
-        is_dir, is_reparse, links, _ident = real.file_info_with_id(file_h)
+        is_dir, is_reparse, links, vol_serial, file_size = real.file_meta(file_h)
         if is_reparse:
             raise InsecureSocketPath("reparse_point")
         if is_dir:
@@ -371,10 +379,10 @@ def win32_read_verified_file_in_dir(
         owner, dacl = real.read_security_cached(file_h)
         if (owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
-        if not real.local_volume(file_h):
+        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not real.local_volume(file_h):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(dacl, user_sid):
             raise InsecureSocketPath("dacl_refused")
-        return real.read_handle_bounded(file_h, max_bytes)
+        return real.read_handle_bounded(file_h, max_bytes, hint_size=file_size, strict_limit=True)
     finally:
         wapi._release(file_h)

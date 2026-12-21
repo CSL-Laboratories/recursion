@@ -227,11 +227,12 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
 
 def _win32_read_plugin_file(
     real: Any, dir_h: object, leaf: str, sid: str, allowed_owners: frozenset[str],
-    max_bytes: int, *, label: str, missing_ok: bool = False,
+    max_bytes: int, *, label: str, missing_ok: bool = False, vol_serial: int | None = None,
 ) -> bytes | None:
     try:
         return win32_read_verified_file_in_dir(
-            real, dir_h, leaf, sid, allowed_owners, max_bytes, missing_ok=missing_ok,
+            real, dir_h, leaf, sid, allowed_owners, max_bytes,
+            missing_ok=missing_ok, verified_volume_serial=vol_serial,
         )
     except FileNotFoundError:
         raise SecurityRefused("plugin_file_missing", label) from None
@@ -247,6 +248,7 @@ def _win32_read_plugin_file(
 
 def _win32_verify_and_read_package_files(
     real: Any, pkg_h: object, dir_name: str, parsed_manifest: Any, sid: str, allowed_owners: frozenset[str],
+    *, vol_serial: int | None = None,
 ) -> bytes:
     """Kernel-verify owner, strict user-only DACL, non-reparse, and links == 1 for all package files on Win32."""
     artifact_bytes: bytes | None = None
@@ -261,14 +263,16 @@ def _win32_verify_and_read_package_files(
                 cached_h = open_subdirs.get(prefix)
                 if cached_h is None:
                     try:
-                        cached_h = win32_open_verified_subdir(real, cur_h, seg, sid, allowed_owners)
+                        cached_h = win32_open_verified_subdir(
+                            real, cur_h, seg, sid, allowed_owners, verified_volume_serial=vol_serial,
+                        )
                     except InsecureSocketPath as exc:
                         raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}/{'/'.join(prefix)}: {exc}") from None
                     open_subdirs[prefix] = cached_h
                 cur_h = cached_h
             data = _win32_read_plugin_file(
                 real, cur_h, parts[-1], sid, allowed_owners, MAX_ARTIFACT_BYTES,
-                label=f"{dir_name}/{rel_path}",
+                label=f"{dir_name}/{rel_path}", vol_serial=vol_serial,
             )
             assert data is not None
             if rel_path == ARTIFACT:
@@ -276,7 +280,7 @@ def _win32_verify_and_read_package_files(
         if artifact_bytes is None:
             artifact_bytes = _win32_read_plugin_file(
                 real, pkg_h, ARTIFACT, sid, allowed_owners, MAX_ARTIFACT_BYTES,
-                label=f"{dir_name}/{ARTIFACT}",
+                label=f"{dir_name}/{ARTIFACT}", vol_serial=vol_serial,
             )
             assert artifact_bytes is not None
         return artifact_bytes
@@ -303,13 +307,13 @@ def _load_plugins_win32(
     plugins_root: str, health: CoreHealth, probe: GilProbe,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
     try:
-        real, root_h, sid, allowed_owners = win32_open_verified_directory(plugins_root)
+        real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root)
     except InsecureSocketPath as exc:
         raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: {exc}") from None
     try:
         raw_install = _win32_read_plugin_file(
             real, root_h, INSTALL_FILE, sid, allowed_owners, MAX_INSTALL_BYTES,
-            label=os.path.join(plugins_root, INSTALL_FILE), missing_ok=True,
+            label=os.path.join(plugins_root, INSTALL_FILE), missing_ok=True, vol_serial=vol_serial,
         )
         install = _parse_install_bytes(raw_install, os.path.join(plugins_root, INSTALL_FILE))
         trust = TrustStore(install["trusted_keys"])
@@ -332,22 +336,24 @@ def _load_plugins_win32(
 
         for dir_name, pkg_dir in candidate_dirs:
             try:
-                pkg_h = win32_open_verified_subdir(real, root_h, dir_name, sid, allowed_owners)
+                pkg_h = win32_open_verified_subdir(
+                    real, root_h, dir_name, sid, allowed_owners, verified_volume_serial=vol_serial,
+                )
             except InsecureSocketPath as exc:
                 raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {exc}") from None
             try:
                 manifest_bytes = _win32_read_plugin_file(
                     real, pkg_h, MANIFEST, sid, allowed_owners, MAX_MANIFEST_BYTES,
-                    label=f"{dir_name}/{MANIFEST}",
+                    label=f"{dir_name}/{MANIFEST}", vol_serial=vol_serial,
                 )
                 assert manifest_bytes is not None
                 sig_bytes = _win32_read_plugin_file(
                     real, pkg_h, SIGNATURE, sid, allowed_owners, _MAX_SIGNATURE_BYTES,
-                    label=f"{dir_name}/{SIGNATURE}", missing_ok=True,
+                    label=f"{dir_name}/{SIGNATURE}", missing_ok=True, vol_serial=vol_serial,
                 )
                 parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
                 artifact_bytes = _win32_verify_and_read_package_files(
-                    real, pkg_h, dir_name, parsed_manifest, sid, allowed_owners,
+                    real, pkg_h, dir_name, parsed_manifest, sid, allowed_owners, vol_serial=vol_serial,
                 )
             finally:
                 real.release_handle(pkg_h)

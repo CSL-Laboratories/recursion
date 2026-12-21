@@ -548,9 +548,9 @@ class _CrossOSRouteStarter(RouteStarter):
                 self.failures.pop(run_id, None)
         if in_flight:
             raise self._refuse(run_id, "start_in_flight", "")
-        if self._inproc_launcher is not None:
-            self._inproc_launcher.begin_pre_prep(run_id)
         try:
+            if self._inproc_launcher is not None:
+                self._inproc_launcher.begin_pre_prep(run_id)
             self._worker_pool.submit(self._drive, ctx, request)
         except BaseException as exc:
             if self._inproc_launcher is not None:

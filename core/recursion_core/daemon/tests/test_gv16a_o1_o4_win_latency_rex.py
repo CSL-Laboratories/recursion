@@ -668,6 +668,43 @@ class Gv16aO1O4WinLatencyRexTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(fd2)
 
+    def test_begin_pre_prep_thread_start_failure_rolls_back_active_and_prepped(self) -> None:
+        from recursion_core.daemon import _in_process_launcher as ipl
+        from recursion_core.daemon._crossos_routes import StartRefused, _CrossOSRouteStarter
+
+        state = self._tmp / "prep_fail_state"
+        state.mkdir(parents=True, exist_ok=True)
+        launcher = ipl.InProcessLoopLauncher(state_dir=state)
+        self.addCleanup(launcher.close)
+        route_table = {
+            "recursion_loop": {
+                "deadline_s": 5.0,
+                "route": {"engine": "recursion_loop", "model": "stub"},
+            }
+        }
+        starter = _CrossOSRouteStarter(mock.Mock(), route_table, mock.Mock(), state, inproc_launcher=launcher)
+        self.addCleanup(starter.close)
+        rid = "run-prep-fail-1"
+        with mock.patch.object(launcher, "begin_pre_prep", side_effect=RuntimeError("thread_exhausted")):
+            with self.assertRaises(StartRefused) as err:
+                starter({"run_id": rid, "tenant": "t", "engine": "recursion_loop", "prompt": "hi"})
+        self.assertEqual(err.exception.code, "worker_start_failed")
+        self.assertFalse(starter.active(rid))
+        self.assertNotIn(rid, launcher._prepped)
+
+        # Direct begin_pre_prep rollback when Thread.start raises must leave _prepped and _PREP_Q clean.
+        saved_q = ipl._PREP_Q
+        try:
+            ipl._PREP_Q = None
+            with mock.patch.object(ipl, "_HAS_GIL", False), mock.patch.object(ipl, "is_native_win32", return_value=True):
+                with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no_threads")):
+                    with self.assertRaises(RuntimeError):
+                        launcher.begin_pre_prep("run-prep-fail-2")
+            self.assertNotIn("run-prep-fail-2", launcher._prepped)
+            self.assertIsNone(ipl._PREP_Q)
+        finally:
+            ipl._PREP_Q = saved_q
+
 
 if __name__ == "__main__":
     unittest.main()

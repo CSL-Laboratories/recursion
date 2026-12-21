@@ -95,7 +95,7 @@ def _submit_dir_prep(fn):
     global _PREP_Q
     with _PREP_LOCK:
         if _PREP_Q is None:
-            q = queue.SimpleQueue(); _PREP_Q = q
+            q = queue.SimpleQueue()
             def _loop():
                 global _PREP_Q
                 while True:
@@ -107,6 +107,7 @@ def _submit_dir_prep(fn):
                     try: task()
                     except Exception: pass  # noqa: BLE001
             threading.Thread(target=_loop, name='inproc-dir-prep', daemon=True).start()
+            _PREP_Q = q
         _PREP_Q.put(fn)
 
 
@@ -203,7 +204,13 @@ class _BoundedOutputWriter:
             tmp_ev.set()
             if orphan_tmp is not None: _win32_delete_and_close(orphan_tmp)
 
-        _submit_dir_prep(_do)
+        try: _submit_dir_prep(_do)
+        except BaseException:
+            with self._lock:
+                if self._dir_ev is dir_ev: self._dir_ev = None
+                if self._tmp_ev is tmp_ev: self._tmp_ev = None
+                self._prep_started = False
+            raise
 
     def _consume_dir_locked(self):
         ev = self._dir_ev
@@ -653,7 +660,12 @@ class InProcessLoopLauncher:
             writer = _BoundedOutputWriter(None, state_dir=self._state, run_id=run_id, max_bytes=self._max_output_bytes,
                                           keep_dir_handle=True, dir_creator=self._win32_make_run_dir)
             self._prepped[run_id] = writer
-        writer.start_async_dir_prep()
+        try: writer.start_async_dir_prep()
+        except BaseException:
+            with self._lock:
+                if self._prepped.get(run_id) is writer: self._prepped.pop(run_id, None)
+            writer.discard_unused()
+            raise
 
     def discard_pre_prep(self, run_id):
         with self._lock: writer = self._prepped.pop(run_id, None)

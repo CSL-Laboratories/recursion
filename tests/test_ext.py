@@ -26,7 +26,9 @@ from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp._ext_dispatch import AllowlistedMcpServer, ExtensionRuntime
 from recursion_core.control.mcp._ext_plugins import PluginToolRegistry, build_plugin_effect
 from recursion_core.control.mcp.client import McpClient
-from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host
+from recursion_core.daemon._crossos_plugins import (
+    CrossOSPluginLoaderHost, build_crossos_plugin_host, load_crossos_signed_plugins,
+)
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.daemon.launcher import PlatformUnsupported
 from recursion_core.daemon.plugins import PluginHost
@@ -197,24 +199,48 @@ def _verify_ed25519_package_signature(test: unittest.TestCase, pkg: dict[str, ob
     return True
 
 
+def _write_protected_bytes(directory: Path, name: str, data: bytes) -> Path:
+    if os.name == "nt":
+        from recursion_core.daemon._local_endpoint import win32_write_endpoint
+        win32_write_endpoint(str(directory), name, data)
+        return directory / name
+    directory.mkdir(parents=True, exist_ok=True)
+    _chmod_private(directory, 0o700)
+    target = directory / name
+    target.write_bytes(data)
+    _chmod_private(target, 0o600)
+    return target
+
+
 def _write_plugin_config_dir(
     config_dir: Path, specs: list[tuple[str, str, tuple[str, ...]]],
 ) -> dict[str, object]:
-    """Create a private 0700 ``PluginHost`` config_dir with real Ed25519-signed plugins and ``install.json``."""
+    """Create a private owner-only ``PluginHost`` config_dir with real Ed25519-signed plugins and ``install.json``."""
     if not signing.backend_available():
         raise RuntimeError("Ed25519 cryptography signing backend is required for extension probe")
     plugins_root = config_dir / "plugins"
-    for d in (config_dir, plugins_root):
-        d.mkdir(parents=True, exist_ok=True)
-        _chmod_private(d, 0o700)
+    if os.name == "nt":
+        from recursion_core.daemon._local_endpoint import win32_open_verified_dir
+        config_dir.mkdir(parents=True, exist_ok=True)
+        real, h, _sid, _sddl, _nat = win32_open_verified_dir(str(plugins_root), create=True, repair=True)
+        real.release_handle(h)
+    else:
+        for d in (config_dir, plugins_root):
+            d.mkdir(parents=True, exist_ok=True)
+            _chmod_private(d, 0o700)
     priv_cls, ser = signing.signing_backend()
     packages: dict[str, dict[str, object]] = {}
     trusted_keys: dict[str, str] = {}
     grants: list[dict[str, object]] = []
     for plugin_id, source_text, perms in specs:
         pkg_dir = plugins_root / plugin_id
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        _chmod_private(pkg_dir, 0o700)
+        if os.name == "nt":
+            from recursion_core.daemon._local_endpoint import win32_open_verified_dir
+            real, h, _sid, _sddl, _nat = win32_open_verified_dir(str(pkg_dir), create=True, repair=True)
+            real.release_handle(h)
+        else:
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            _chmod_private(pkg_dir, 0o700)
         artifact = source_text.encode("utf-8")
         digest = hashlib.sha256(artifact).hexdigest()
         priv = priv_cls.generate()
@@ -227,12 +253,9 @@ def _write_plugin_config_dir(
             "developer_key": dev_pub, "permissions": list(perms),
             "network_destinations": [], "credential_refs": [], "files": {"plugin.py": digest},
         })
-        art_path, man_path, sig_path = pkg_dir / "plugin.py", pkg_dir / "manifest.json", pkg_dir / "manifest.sig"
-        art_path.write_bytes(artifact)
-        man_path.write_bytes(manifest_bytes)
-        sig_path.write_text(priv.sign(manifest_bytes).hex() + "\n", encoding="ascii")
-        for fp in (art_path, man_path, sig_path):
-            _chmod_private(fp, 0o600)
+        art_path = _write_protected_bytes(pkg_dir, "plugin.py", artifact)
+        man_path = _write_protected_bytes(pkg_dir, "manifest.json", manifest_bytes)
+        sig_path = _write_protected_bytes(pkg_dir, "manifest.sig", (priv.sign(manifest_bytes).hex() + "\n").encode("ascii"))
         packages[plugin_id] = {
             "pkg_dir": pkg_dir, "plugin_id": plugin_id, "digest": digest, "dev_pub": dev_pub, "dev_kid": dev_kid,
             "signed": True, "trust": TrustStore({"dev": dev_pub}), "grant": Grant(plugin_id, digest, dev_kid, perms),
@@ -240,47 +263,9 @@ def _write_plugin_config_dir(
         }
         trusted_keys[f"dev_{plugin_id}"] = dev_pub
         grants.append({"plugin_id": plugin_id, "artifact_sha256": digest, "signer_key_id": dev_kid, "permissions": list(perms)})
-    install_path = plugins_root / "install.json"
-    install_path.write_text(json.dumps({"trusted_keys": trusted_keys, "grants": grants}, sort_keys=True), encoding="utf-8")
-    _chmod_private(install_path, 0o600)
+    install_bytes = json.dumps({"trusted_keys": trusted_keys, "grants": grants}, sort_keys=True).encode("utf-8")
+    install_path = _write_protected_bytes(plugins_root, "install.json", install_bytes)
     return {"config_dir": config_dir, "plugins_root": plugins_root, "install_path": install_path, "packages": packages}
-
-
-class _LoaderHostAdapter:
-    """Host adapter binding a real ``PluginLoader`` into ``PluginToolRegistry.bind_plugin_host`` off-Linux."""
-
-    def __init__(self, loader: PluginLoader, health: CoreHealth, gil_probe: GilProbe, gate: ApprovalGate | None = None) -> None:
-        self.loader, self.health, self._gil, self.gate, self.core = loader, health, gil_probe, gate, None
-
-    def _guarded(self, fn, *args):
-        try:
-            return fn(*args)
-        finally:
-            if self._gil.gil_enabled():
-                self.health.poison("gil_enabled_after_plugin_call")
-
-
-def _bind_nonlinux_loader_adapter(
-    cfg: dict[str, object], *, registry: PluginToolRegistry,
-    gate: ApprovalGate | None = None, breaker: ConnectionBreaker | None = None,
-) -> tuple[PluginLoader, dict[str, object], int]:
-    """Load real signed on-disk plugins via ``PluginLoader`` + ``_LoaderHostAdapter`` -> ``bind_plugin_host``."""
-    assert FREE_THREADED and not sys.platform.startswith("linux")
-    install_doc = json.loads(Path(cfg["install_path"]).read_text(encoding="utf-8"))
-    trust = TrustStore(install_doc["trusted_keys"])
-    grants = {g["plugin_id"]: Grant(g["plugin_id"], g["artifact_sha256"], g["signer_key_id"], tuple(g["permissions"])) for g in install_doc["grants"]}
-    health, probe = CoreHealth(), GilProbe()
-    loader = PluginLoader(trust, grants, ReservedEffects(), health, gil_probe=probe)
-    loaded_by_id: dict[str, object] = {}
-    packages: dict[str, dict[str, object]] = cfg["packages"]  # type: ignore[assignment]
-    for plugin_id, pkg in sorted(packages.items()):
-        sig = Path(pkg["sig_path"]).read_text(encoding="ascii").strip()
-        loaded_by_id[plugin_id] = loader.load(
-            Path(pkg["manifest_path"]).read_bytes(), sig, Path(pkg["artifact_path"]).read_bytes(), package_dir=Path(pkg["pkg_dir"]),
-        )
-    added = registry.bind_plugin_host(_LoaderHostAdapter(loader, health, probe, gate=gate))
-    registry.set_security(gate=gate, breaker=breaker, gil_probe=probe, require_free_threaded=True)
-    return loader, loaded_by_id, added
 
 
 def _assert_compose_plugin_binding(test: unittest.TestCase, rt, plugins_reg: PluginToolRegistry) -> None:
@@ -429,8 +414,10 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     loaded_map = {p.plugin_id: p for p in rt.plugins.loader.active_plugins()}
                     self.assertEqual(set(loaded_map), {"inv", "loader_demo"})
                 else:
-                    loader, loaded_map, added = _bind_nonlinux_loader_adapter(plugin_cfg, registry=plugins_reg)
-                    self.assertEqual((added, len(loader.active_plugins())), (7, 2))
+                    crossos_host, loaded_map, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
+                    self.assertIsInstance(crossos_host, CrossOSPluginLoaderHost)
+                    self.assertIs(plugins_reg.plugin_host, crossos_host)
+                    self.assertEqual((added, len(crossos_host.loader.active_plugins())), (7, 2))
                 for loaded in loaded_map.values():
                     self.assertEqual((loaded.trust, loaded.package_verified), ("signed", True))
                 self.assertFalse(plugins_reg.has_unmanaged_tools())
@@ -510,7 +497,8 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     self.assertEqual(set(active), {"inv", "loader_demo", "ops"})
                     seen_orders = active["ops"].module.SEEN
                 else:
-                    _ldr, loaded_map, added = _bind_nonlinux_loader_adapter(plugin_cfg, registry=plugins_reg, gate=gate, breaker=breaker)
+                    crossos_host, loaded_map, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, gate=gate, breaker=breaker, require_free_threaded=True)
+                    self.assertIsInstance(crossos_host, CrossOSPluginLoaderHost)
                     self.assertEqual(added, 8)
                     seen_orders = loaded_map["ops"].module.SEEN
             else:
@@ -683,8 +671,9 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     loaded_count = len(rt.plugins.loader.active_plugins())
                     self.assertEqual(loaded_count, 2)
                 else:
-                    init_ldr, _init_loaded, init_added = _bind_nonlinux_loader_adapter(plugin_cfg, registry=plugins_reg)
-                    loaded_count = len(init_ldr.active_plugins())
+                    init_host, _init_loaded, init_added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
+                    self.assertIsInstance(init_host, CrossOSPluginLoaderHost)
+                    loaded_count = len(init_host.loader.active_plugins())
                     self.assertEqual((loaded_count, init_added), (2, 7))
                 plugin_host_used = rt.plugins is not None and loaded_count > 0
                 self.assertFalse(plugins_reg.has_unmanaged_tools())
@@ -725,8 +714,9 @@ class HarnessExtensionsProbe(unittest.TestCase):
                             added = plugins_reg.bind_plugin_host(fresh_host)
                             active_n = len(fresh_host.loader.active_plugins())
                         else:
-                            ldr, _loaded, added = _bind_nonlinux_loader_adapter(plugin_cfg, registry=plugins_reg)
-                            active_n = len(ldr.active_plugins())
+                            xhost, _loaded, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
+                            self.assertIsInstance(xhost, CrossOSPluginLoaderHost)
+                            active_n = len(xhost.loader.active_plugins())
                         self.assertFalse(plugins_reg.has_unmanaged_tools())
                         self.assertEqual((active_n, added), (2, 7))
                         loaded_count = active_n
@@ -763,6 +753,10 @@ class HarnessExtensionsProbe(unittest.TestCase):
                 rt.plugins is not None and plugins_reg.plugin_host is rt.plugins
                 and rt.plugins.loader is not None and len(rt.plugins.loader.active_plugins()) > 0
             )
+            crossos_loader_host_used = bool(
+                isinstance(plugins_reg.plugin_host, CrossOSPluginLoaderHost)
+                and len(plugins_reg.plugin_host.loader.active_plugins()) > 0
+            )
             manual_tool_shortcut_used = plugins_reg.has_unmanaged_tools()
             self.assertFalse(manual_tool_shortcut_used)
             client.close()
@@ -783,6 +777,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
             "real_gil_probe": real_gil_probe, "gil_refusal_verified": gil_refusal_verified,
             "platform_unsupported_verified": platform_unsupported_verified,
             "plugin_loaded_from_disk": plugin_loaded_from_disk, "plugin_host_used": plugin_host_used,
+            "crossos_loader_host_used": crossos_loader_host_used,
             "compose_built_plugin_host": compose_built_plugin_host, "manual_tool_shortcut_used": manual_tool_shortcut_used,
             "signature_verified": sig_verified, "tool_inventory_count": tool_inventory_count,
             "real_local_transport": real_local_transport, "transport_kind": transport_kind,

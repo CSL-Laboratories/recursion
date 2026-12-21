@@ -1,0 +1,159 @@
+"""Warm connection worker pool and fast buffered framing helpers for local control transport."""
+
+from __future__ import annotations
+
+import select
+import selectors
+import socket
+import sys
+import threading
+import time
+from typing import Any
+
+from recursion_core.control_transport.errors import FrameError
+from recursion_core.control_transport.framing import (
+    HEADER, decode_body, read_frame, read_frame_buffered,
+)
+from recursion_core.control_transport.handlers import Message
+from recursion_core.control_transport.unix import _transport_refusal
+
+
+def _is_socket_idle_healthy(sock: socket.socket | None) -> bool:
+    """True iff an idle request-response socket is open with zero pending EOF/error/bytes."""
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return False
+        if sys.platform == "win32":
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+            return not rlist and not xlist
+        poll_fn = getattr(select, "poll", None)
+        if poll_fn is not None:
+            poller = poll_fn()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            return not poller.poll(0)
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            return not sel.select(0.0)
+    except (OSError, ValueError):
+        return False
+
+
+def _read_frame_fast(
+    sock: socket.socket, buf: bytearray, *, max_bytes: int, timeout_s: float, deadline: float | None = None,
+) -> tuple[Message | None, bool]:
+    """Read one frame reusing an already-configured socket timeout on the single-chunk fast path."""
+    if deadline is None:
+        if len(buf) < HEADER.size:
+            chunk = sock.recv(65536)
+            if not chunk:
+                if not buf:
+                    return None, False
+                raise FrameError("frame_truncated")
+            buf.extend(chunk)
+        if len(buf) >= HEADER.size:
+            (length,) = HEADER.unpack_from(buf)
+            if length > max_bytes:
+                buf.clear()
+                raise FrameError("frame_too_large")
+            total = HEADER.size + length
+            if len(buf) >= total:
+                body = bytes(buf[HEADER.size:total])
+                del buf[:total]
+                return decode_body(body), False
+        deadline = time.monotonic() + timeout_s
+    return read_frame_buffered(sock, buf, max_bytes=max_bytes, deadline=deadline), True
+
+
+def _check_reply(reply: Message | None, expected_id: tuple[bool, Any] = (False, None)) -> Message:
+    if reply is None:
+        raise ConnectionError("server closed the connection")
+    refusal = _transport_refusal(reply)
+    if refusal is not None:
+        raise refusal
+    has_id, req_id = expected_id
+    if has_id and ("id" not in reply or isinstance(reply["id"], bool) != isinstance(req_id, bool) or reply["id"] != req_id):
+        raise FrameError("reply_id_mismatch")
+    return reply
+
+
+def _read_and_check_reply(
+    sock: socket.socket, *, max_bytes: int, deadline: float, expected_id: tuple[bool, Any] = (False, None),
+    buf: bytearray | None = None,
+) -> Message:
+    reply = (
+        read_frame_buffered(sock, buf, max_bytes=max_bytes, deadline=deadline)
+        if buf is not None
+        else read_frame(sock, max_bytes=max_bytes, deadline=deadline)
+    )
+    return _check_reply(reply, expected_id)
+
+
+class _ConnWorkerPool:
+    """Bounded Semaphore-woken warm daemon pool with clean close/join tracking."""
+
+    def __init__(self, *, max_idle: int = 4, idle_timeout_s: float = 30.0, name: str = "local-control-conn") -> None:
+        self._max_idle, self._idle_timeout_s, self._name = max_idle, idle_timeout_s, name
+        self._lock = threading.Lock()
+        self._idle: list[list[Any]] = []
+        self._threads: set[threading.Thread] = set()
+        self._closed = False
+
+    def submit(self, fn: Any, *args: Any) -> threading.Thread | None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("conn_worker_pool_closed")
+            if self._idle:
+                slot = self._idle.pop()
+                slot[1] = (fn, args)
+                slot[0].release()
+                return None
+            worker = threading.Thread(target=self._run, args=(fn, args), name=self._name, daemon=True)
+            self._threads.add(worker)
+        try:
+            worker.start()
+        except BaseException:
+            with self._lock:
+                self._threads.discard(worker)
+            raise
+        return worker
+
+    def _run(self, first_fn: Any, first_args: tuple[Any, ...]) -> None:
+        me, fn, args = threading.current_thread(), first_fn, first_args
+        slot: list[Any] = [threading.Semaphore(0), None]
+        try:
+            while True:
+                try:
+                    fn(*args)
+                finally:
+                    fn, args = None, ()
+                with self._lock:
+                    if self._closed or len(self._idle) >= self._max_idle:
+                        return
+                    slot[1] = None
+                    self._idle.append(slot)
+                acquired = slot[0].acquire(timeout=self._idle_timeout_s)
+                with self._lock:
+                    if slot[1] is not None:
+                        fn, args = slot[1]
+                        slot[1] = None
+                        if not acquired:
+                            slot[0].acquire(blocking=False)
+                        continue
+                    if slot in self._idle:
+                        self._idle.remove(slot)
+                    return
+        finally:
+            with self._lock:
+                self._threads.discard(me)
+
+    def close_and_list(self) -> list[threading.Thread]:
+        with self._lock:
+            self._closed = True
+            idle, threads = list(self._idle), list(self._threads)
+            self._idle.clear()
+        for slot in idle:
+            slot[0].release()
+        return threads

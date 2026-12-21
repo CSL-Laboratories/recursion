@@ -2,151 +2,21 @@
 
 ``McpClient(instream, outstream)`` reads the server's messages from ``instream`` (the server's stdout) and
 writes its own to ``outstream`` (the server's stdin). It starts no process and ends none: whoever made the
-streams owns them. Lines are read with this client's own bounded read and decoded with the Control MCP
-server's ``framing.decode_line``; each message is encoded once with its ``framing.encode``, when it is made, and
-those bytes are what is written; messages are shaped and sorted with its ``jsonrpc`` module, both by import.
+streams owns them. Lines are read with this client's own bounded read and decoded with ``framing.decode_line``
+/ ``framing.decode_line_with_finite``; messages are encoded once with ``framing.encode`` and classified with
+``jsonrpc``.
 
-``open``
-    Sends ``initialize`` asking for ``LATEST_PROTOCOL`` (2026-07-28), with no client capabilities. A
-    server that answers ``LEGACY_PROTOCOL`` (2025-06-18) is spoken to in 2025-06-18; a server that answers
-    the request with a JSON-RPC error is asked once more, for 2025-06-18. Every other way ``open`` fails
-    ends the session, once, with the code the caller is given (``McpSessionEnded``): no answer within the
-    deadline (``CALL_TIMEOUT``), a result that is not an object (``BAD_ANSWER``), a revision the client does
-    not speak (``PROTOCOL_UNSUPPORTED``), the second request refused too (``INITIALIZE_REFUSED``), or the
-    session's own ending. ``ending`` keeps that code, a later call raises ``McpSessionEnded`` with it, and the
-    server reads end of input. ``initialize`` is never cancelled: its late answer, if one comes, is dropped.
-    On success, sends ``notifications/initialized``; a session that has ended by then (the server's output
-    ended after its answer, say) is not opened: ``open`` raises ``McpSessionEnded`` with that ending.
-``list_tools``
-    ``tools/list`` page by page (``cursor``, ``nextCursor``) until a page has no ``nextCursor``; a cursor
-    the server gives twice, or one that is not a string, is ``BAD_ANSWER``. On
-    ``notifications/tools/list_changed`` the client lists again on a thread of its own (one at a time; a
-    notice that comes during a listing makes one more), and hands each full list to ``on_tools``.
-``begin_call``, ``call_tool``
-    ``tools/call``. Every such request carries a ``progressToken`` of its own (its id: new for each request,
-    never used twice in a session), so a server may report progress whatever the caller asked to see; with
-    ``on_progress`` every sound ``notifications/progress`` naming it (LIMITS, each call) is handed to the
-    callback (on the reader's thread) until the call is over. A call abandoned (``ToolCall.abandon``, or its deadline passed, whether
-    or not anyone waits on it) is answered at once with ``CALL_ABANDONED`` or ``CALL_TIMEOUT``,
-    ``notifications/cancelled`` is sent for it once (never for ``initialize``), and its late answer, when it
-    comes, is dropped. A request whose deadline passed before its bytes were written is taken out of the
-    outbox and never sent, and no ``notifications/cancelled`` goes out for it: the server never saw it.
-Before ``open``
-    A request made before ``open`` has finished (``list_tools``, ``begin_call``, ``call_tool``) is refused
-    with ``McpClientError`` and the code ``SESSION_NOT_OPEN``; nothing goes on the wire before the
-    ``initialize`` exchange. A request made after the session ended raises ``McpSessionEnded``.
-Requests from the server
-    ``ping`` is answered ``{}``. Every other request (``sampling/createMessage``, ``elicitation/create``,
-    ``roots/list``, any unknown method) is refused with JSON-RPC error ``-32601`` and a client-side record
-    ``{"record": SERVER_REQUEST_REFUSED, "method": ...}`` handed to ``on_record``. A method that is longer
-    than ``MAX_SERVER_TEXT_CHARS`` or holds a character that is not printable is kept as its excerpt (SERVER
-    TEXT below) and the record gains one key, ``method_excerpt``: ``{"length": <the server's length in
-    characters>, "cut": <whether it was cut>}``. The id echoed in the refusal is the server's own, unchanged.
-    Reading goes on, so a call in progress still finishes.
+``open``: negotiates ``LATEST_PROTOCOL`` (2026-07-28) falling back once to ``LEGACY_PROTOCOL`` (2025-06-18),
+sends ``notifications/initialized``, and fails closed on timeout, refusal, or unsupported version.
+``list_tools``: paginates ``tools/list`` up to ``MAX_TOOLS`` / ``MAX_LIST_PAGES`` / deadline and handles
+``notifications/tools/list_changed`` on a dedicated relist worker.
+``begin_call``, ``call_tool``: sends ``tools/call`` with a unique ``progressToken``, tracks deadlines and
+``CALL_CEILING_S``, sends ``notifications/cancelled`` once on abandonment/timeout, and cuts results via
+``_result_cut._cut_result``.
 
-LIMITS. An outside server is untrusted input; every limit is one named constant in ``limits.py`` (first
-values, none measured), read here when it is checked. A limit that fires is a typed result the caller
-receives and a record ``{"record": <code>, ...}`` handed to ``on_record``; it touches only this session.
-
-* start: ``initialize`` is answered within ``INITIALIZE_DEADLINE_S`` (5 s, both requests together), else
-  the session ends ``SERVER_START_TIMEOUT``; no ``notifications/cancelled`` is sent for ``initialize``;
-* each call: a deadline (``CALL_DEADLINE_S``, 60 s, unless the caller gives a shorter one), held by the
-  session: past it the call is abandoned (``notifications/cancelled``) and answers ``CALL_TIMEOUT`` even when
-  nobody waits on it. A sound ``notifications/progress`` naming a ``tools/call`` in flight (its ``progress`` a
-  number, not a boolean, greater than the last that call was given; the first may be any number) gives that
-  call its deadline again (the caller's shorter one if it gave one) from the moment the notice is read, never past
-  ``CALL_CEILING_S`` (30 min) from the moment the call was made; a call that meets that ceiling answers
-  ``CALL_TIMEOUT`` and its record carries ``"reason": CALL_CUT_CEILING``. Only ``tools/call`` is given more
-  time; a notice naming no call in flight, or one that is not sound, changes nothing and reaches no callback. A notice naming a call whose deadline has already
-  passed (the writer, the session's timer, was held in a write) gives it no time: the reader ends that call
-  ``CALL_TIMEOUT`` there, as it does for an answer read after the deadline, and its late answer is dropped;
-* one message: a line longer than ``MAX_MESSAGE_BYTES`` (2 MiB, its newline included) ends the session
-  (``MESSAGE_TOO_LARGE``): the client reads at most that many bytes plus one and never reads the rest;
-* one tool result: everything a model reads of it shares ``MAX_TOOL_RESULT_TEXT_BYTES`` (256 KiB). Its text
-  comes first (every string ``text`` of a content item, whatever its ``type``, the string ``text`` of an
-  item's ``resource``, an item's string ``name``, ``title`` and ``description``, an item that is a bare
-  string, or a ``content`` that is one string; UTF-8): it is cut on a whole character where the budget ends,
-  and an item whose every text finds the budget spent is left out. Then ``structuredContent``, the result's
-  annotations (those of its items and of their resources, as one part) and the ``_meta`` of the result, of its
-  items and of their resources (as one part) are each measured as the UTF-8 bytes of their compact JSON and,
-  in that order, left out whole when what is left of the budget does not hold them (a ``_meta`` left out is
-  taken from every item and resource, and the result's keeps only the client's mark). A server's own
-  ``RESULT_CUT`` key in the result's ``_meta`` is dropped, whatever its size (and a ``_meta`` that held only it
-  with it): only the client writes the mark.
-  An item's ``uri`` and ``mimeType`` are not counted. The
-  result's ``_meta`` then holds ``{RESULT_CUT: {"limit_bytes": ..., "text_bytes": <the text's whole size>}}``,
-  with ``"left_out": [<the parts>]`` when a part was left out; the mark is never left out and is not
-  counted. Images, audio and other binary data (an item's ``data``, a resource's ``blob``) are bound only by
-  the message limit. A ``content`` that is neither a list nor a string fails the call ``BAD_ANSWER``;
-* the tool list: listed to ``MAX_TOOLS`` (512); no page is asked for past it; ``list_tools`` returns a
-  ``ToolList`` whose ``cut`` is ``TOOL_LIST_CUT`` (``None`` for a whole list), and ``on_tools`` and ``tools``
-  hand over a ``ToolList`` that keeps the same ``cut`` and ``reason``, also after a change notice;
-* one listing (a caller's ``list_tools`` and the relisting after a change notice): at most ``MAX_LIST_PAGES``
-  pages (64) and one deadline for the whole listing (the caller's, bounded by ``CALL_DEADLINE_S``; each page
-  waits only for what is left of it). Past either the listing ends: the tools read so far, ``cut`` is
-  ``TOOL_LIST_CUT`` and ``reason`` names the bound (``LIST_CUT_PAGES``, ``LIST_CUT_TIME``; ``None`` for the
-  tool count and for a whole list), the record carries the same ``reason``, and no page is asked for after it.
-  A first page that gets no answer still raises ``CALL_TIMEOUT``, as every call does. Cursors are remembered
-  as digests of one size, at most ``MAX_LIST_PAGES`` of them;
-* unsent answers: the answers the client owes the server (``ping`` answers, refusals, answers to messages that
-  are not valid JSON-RPC) and has not yet written are held to ``MAX_UNSENT_ANSWER_BYTES`` (1 MiB) of encoded
-  bytes, the rule of the Control MCP server's own reply queue: an answer is always taken when none is held, the
-  one being written counts until it is written, and an answer that would pass the bound is dropped (the server
-  is not reading). Requests and notices the caller's calls send are never dropped by it; they keep their own
-  deadlines. A stretch of drops is one pause of the server: it ends only when an answer is taken while none is
-  held (an answer taken while others are still held does not end it). The first answer dropped in a stretch
-  gives the record ``{"record": ANSWERS_DROPPED, "pending_bytes": ..., "limit_bytes": ...}`` and counts as a
-  breach; the answer that ends the stretch gives ``{"record": ANSWERS_DROPPED, "dropped": <the count>}``;
-* breaches: only what a cut does not already mend counts: a call timeout at the client's own deadline or at
-  the ceiling (not at a shorter deadline the caller asked for), a listing cut by pages or by time, and each
-  stretch of dropped answers count as one breach. A cut result and a list cut at ``MAX_TOOLS`` are marked
-  and recorded and do not count. A breach older than ``BREACH_WINDOW_S`` (10 min) no longer counts; at
-  ``MAX_BREACHES`` (3) within that window in this session the server is cut off: the breaching call still
-  gets its own typed result, and the session ends ``SERVER_CUT_OFF`` before any record of that breach is
-  handed to ``on_record``, and for a listing before ``on_tools`` (a slow callback never holds it open). The
-  client keeps the times of at most ``MAX_BREACHES`` recent breaches. The count belongs to this client
-  session; a new session starts it again.
-
-A server given up or cut off is left out by the session's own ending: the client shuts the server's input
-stream and stops reading; it starts, signals and ends no process.
-
-SERVER TEXT. A server's text is untrusted: it may be long, not text at all, or shaped to mislead whoever reads
-it. ``_server_text`` makes every excerpt of it the client keeps (``McpServerError.detail``, the detail of
-``PROTOCOL_UNSUPPORTED``, the refused method in the record), and nothing else in the client prints or formats
-a server-chosen value: only a ``str`` is taken (any other value is ``(not text: <its type>)``), it is cut to
-``MAX_SERVER_TEXT_CHARS`` characters first, and only then is each character that is not printable written as
-its backslash escape (``\\x1b``, ``\\t``, ``\\udfff``). ``McpServerError.error`` keeps the error as sent.
-
-THREADS. Reading runs on a thread of its own and writing on another, so a server that is slow to answer,
-or slow to read, never holds the caller past the deadline: a caller only puts a message in the outbox and
-waits for its answer with a time limit. The writer's thread is also the session's one timer: between writes
-it waits for the next message or the first deadline of a call in flight, and ends each call whose deadline
-has passed (no thread per call); a caller that waits ends its own call at the deadline too, whichever comes
-first. While the writer is inside a write that the server does not read, a call nobody waits on ends when
-that write returns. The message is encoded on the caller's thread when the call is made:
-a value JSON cannot hold raises there and nothing is queued, and a later change to the caller's objects
-changes nothing that is sent. Timeout records are queued to one daemon dispatcher per session, including
-when the caller itself detects the deadline. It drains in order, even after close, and exits when empty;
-neither the caller nor close waits for the callback. A cut result wakes its caller before its record is
-handed to ``on_record``. Every shared state is changed under one lock; nothing relies on a global interpreter
-lock. A callback (``on_progress``, ``on_tools``, ``on_record``) that raises is ignored.
-
-ENDING. The session ends once, for the first of: a line over the bound, end of the server's output
-(``SERVER_GONE``), a write that fails or raises anything at all (``OUTPUT_FAILED``; an exception that is not
-an ``Exception``, such as ``KeyboardInterrupt`` or ``SystemExit``, is raised again on the writer's thread
-once the ending is set), ``close`` (``CLIENT_SHUT``) or a failed ``open`` (its own code, see ``open``). Every call still waiting then raises ``McpSessionEnded`` with that ending as its ``code``, and
-``ending`` keeps it. A request not yet written is then taken out of the outbox and never written (only the rest
-of a message whose write was already under way still goes out). The writer sends the notices and answers it
-already holds and then closes ``outstream``, so the server reads end of input; ``instream`` is left to its owner.
-
-Lines that are not UTF-8 or not JSON, and responses naming no request in flight, are dropped, and so is a
-line read after the session has ended. A number that is not finite (``1e999``, which the decoder reads as
-infinity) is not JSON either: a message holding one anywhere is dropped, and when it answers a request in
-flight that request fails ``BAD_ANSWER`` and its caller gets no value. Only such a number can be infinite, and
-only a line that holds an exponent or a run of 309 digits or more can spell one (the words ``NaN`` and
-``Infinity`` are refused by the decoder), so only the message of such a line is walked for one; every other
-line pays one scan of its bytes. A message that is not valid JSON-RPC
-is answered as the Control MCP server answers it (``jsonrpc.classify``).
+LIMITS, SERVER TEXT, THREADS, and ENDING enforce all bounds in ``limits.py`` (start timeout, per-call
+deadline/ceiling, message size cap, tool-result budget, listing page/tool/time bounds, unsent answer cap,
+and breach cut-off). Pure result-cutting, server-text escaping, and error/call types live in ``_result_cut.py``.
 """
 
 from __future__ import annotations
@@ -154,7 +24,6 @@ from __future__ import annotations
 import collections
 import hashlib
 import itertools
-import json
 import math
 import re
 import threading
@@ -163,8 +32,47 @@ from collections.abc import Callable
 from typing import Any, BinaryIO
 
 from recursion_core.control.mcp import jsonrpc
-from recursion_core.control.mcp.framing import decode_line, encode
+from recursion_core.control.mcp.framing import decode_line, decode_line_with_finite, encode
 
+from ._result_cut import (
+    ANSWERS_DROPPED,
+    BAD_ANSWER,
+    CALL_ABANDONED,
+    CALL_CUT_CEILING,
+    CALL_TIMEOUT,
+    CLIENT_SHUT,
+    INITIALIZE_REFUSED,
+    LATEST_PROTOCOL,
+    LEGACY_PROTOCOL,
+    LIST_CUT_PAGES,
+    LIST_CUT_TIME,
+    MESSAGE_TOO_LARGE,
+    OUTPUT_FAILED,
+    PROTOCOL_UNSUPPORTED,
+    RESULT_CUT,
+    SERVER_CUT_OFF,
+    SERVER_ERROR,
+    SERVER_GONE,
+    SERVER_REQUEST_REFUSED,
+    SERVER_START_TIMEOUT,
+    SESSION_NOT_OPEN,
+    TOOL_LIST_CUT,
+    McpClientError,
+    McpServerError,
+    McpSessionEnded,
+    ToolCall,
+    ToolList,
+    _TEXTS,
+    _Pending,
+    _cut_result,
+    _finite,
+    _held,
+    _ignore,
+    _marked_copy,
+    _server_text,
+    _wire_size,
+    _without,
+)
 from .limits import (
     BREACH_WINDOW_S,
     CALL_CEILING_S,
@@ -179,143 +87,11 @@ from .limits import (
     MAX_UNSENT_ANSWER_BYTES,
 )
 
-LATEST_PROTOCOL = "2026-07-28"
-LEGACY_PROTOCOL = "2025-06-18"
 _ACCEPTED = {LATEST_PROTOCOL: (LATEST_PROTOCOL, LEGACY_PROTOCOL), LEGACY_PROTOCOL: (LEGACY_PROTOCOL,)}
 _CLIENT_INFO = {"name": "recursion", "version": "0.0.0"}
-
-SERVER_REQUEST_REFUSED = "server_request_refused"
-
-# How a session ends (``McpClient.ending``, ``McpSessionEnded.code``).
-MESSAGE_TOO_LARGE = "mcp_message_too_large"
-SERVER_GONE = "mcp_server_gone"
-OUTPUT_FAILED = "mcp_output_failed"
-CLIENT_SHUT = "mcp_client_shut"
-PROTOCOL_UNSUPPORTED = "mcp_protocol_unsupported"
-INITIALIZE_REFUSED = "mcp_initialize_refused"
-SERVER_START_TIMEOUT = "mcp_server_start_timeout"
-SERVER_CUT_OFF = "mcp_server_cut_off"
-
-# How one request fails while the session goes on (``McpClientError.code``); a failed ``open`` ends the
-# session with the same code.
-CALL_TIMEOUT = "mcp_call_timeout"
-CALL_ABANDONED = "mcp_call_abandoned"
-SERVER_ERROR = "mcp_server_error"
-BAD_ANSWER = "mcp_bad_answer"
-# A request made before ``open`` has finished; nothing was sent.
-SESSION_NOT_OPEN = "mcp_session_not_open"
-
-# A limit that cut what the server sent while the session goes on (a record, and in the result).
-RESULT_CUT = "mcp_result_cut"
-TOOL_LIST_CUT = "mcp_tool_list_cut"
-# Which bound of one listing cut it (``ToolList.reason`` and the record's ``reason``).
-LIST_CUT_PAGES = "pages"
-LIST_CUT_TIME = "time"
-# A call that progress reports kept alive met ``CALL_CEILING_S`` (the ``reason`` of its ``CALL_TIMEOUT`` record).
-CALL_CUT_CEILING = "ceiling"
-# Answers owed to a server that does not read were dropped (a record; the first counts as a breach).
-ANSWERS_DROPPED = "mcp_answers_dropped"
-
-# A line that can spell a number the decoder reads as infinite: an exponent, or 309 digits or more in a row (a
-# run that long is found from its first digit only, so the scan stays linear in the line).
 _MAY_BE_NOT_FINITE = re.compile(rb"[0-9][eE][+-]?[0-9]|(?<![0-9])[0-9]{309}")
-
-
-def _server_text(value: Any) -> str:
-    """The excerpt of a server-chosen value that the client keeps (the module text, SERVER TEXT)."""
-
-    if not isinstance(value, str):
-        return f"(not text: {'null' if value is None else type(value).__name__})"
-    cut = value[:MAX_SERVER_TEXT_CHARS]  # first: nothing longer is ever escaped or printed
-    if cut.isprintable():
-        return cut
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in cut)
-
-
-class McpClientError(Exception):
-    """A request that did not get a usable answer; ``code`` says why."""
-
-    def __init__(self, code: str, detail: str = "") -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
-        self.detail = detail
-
-
-class McpSessionEnded(McpClientError):
-    """The session is over; ``code`` is its ending."""
-
-
-class McpServerError(McpClientError):
-    """The server answered the request with a JSON-RPC error, kept as sent as ``error`` (nothing prints it);
-    ``detail`` is the excerpt of its ``message``."""
-
-    def __init__(self, error: dict) -> None:
-        super().__init__(SERVER_ERROR, _server_text(error.get("message", "")))
-        self.error = error
-
-
-def _ignore(_value: Any) -> None:
-    pass
-
-
-class ToolList(list):
-    """The tools ``list_tools`` read; ``cut`` is ``TOOL_LIST_CUT`` when the list was listed to ``MAX_TOOLS`` or
-    the listing was ended by one of its bounds, which ``reason`` then names (``LIST_CUT_PAGES``, ``LIST_CUT_TIME``)."""
-
-    cut: str | None = None
-    reason: str | None = None
-
-
-def _marked_copy(tools: ToolList) -> ToolList:
-    copy = ToolList(tools)
-    copy.cut, copy.reason = tools.cut, tools.reason
-    return copy
-
-
-class _Pending:
-    __slots__ = ("done", "result", "failure", "on_progress", "method", "deadline", "limit_s", "ceiling",
-                 "at_limit", "cancel", "written", "progress")
-
-    def __init__(self, on_progress: Callable[[dict], Any] | None, method: str = "", deadline: float = math.inf,
-                 limit_s: float = 0.0, ceiling: float = math.inf, at_limit: bool = False,
-                 cancel: bool = True) -> None:
-        self.done = threading.Event()
-        self.result: dict | None = None
-        self.failure: McpClientError | None = None
-        self.on_progress = on_progress
-        self.method = method
-        self.deadline = deadline  # moved only by a progress report on a tools/call, never past the ceiling
-        self.limit_s = limit_s  # what each progress report gives the call again
-        self.ceiling = ceiling  # CALL_CEILING_S after the call was made
-        self.at_limit = at_limit  # the deadline is the client's own limit, not a shorter one asked for
-        self.cancel = cancel  # False for initialize: never cancelled, and its deadline is kept by open
-        self.written = False  # the writer has taken its bytes
-        self.progress: int | float | None = None  # the last sound progress value reported for it
-
-
-class ToolCall:
-    """One request in flight: ``wait`` for its result, or ``abandon`` it. The session holds its deadline: the
-    call ends at it whether or not anyone waits."""
-
-    def __init__(self, client: McpClient, request_id: int, pending: _Pending) -> None:
-        self._client, self._id, self._pending = client, request_id, pending
-
-    def wait(self) -> dict:
-        """The result object; raises ``McpClientError`` (a subclass for a server error or an ended session)."""
-
-        pending = self._pending
-        while not pending.done.wait(max(0.0, pending.deadline - time.monotonic())):
-            if self._client._time_out(self._id):  # ended here, or already settled; else a report moved it
-                break
-        pending.done.wait()  # set by the answer, the abandonment or the session's end, whichever was first
-        if self._pending.failure is not None:
-            raise self._pending.failure
-        return self._pending.result
-
-    def abandon(self) -> None:
-        """Answer the call with ``CALL_ABANDONED`` now, send ``notifications/cancelled`` and drop its answer."""
-
-        self._client._abandon(self._id, CALL_ABANDONED)
+_REAL_FINITE = _finite
+_REEXPORTED = (CALL_ABANDONED, SERVER_ERROR, _TEXTS, _held, _wire_size, _without, ToolCall)
 
 
 class McpClient:
@@ -375,7 +151,7 @@ class McpClient:
         version = result.get("protocolVersion")
         if not isinstance(version, str) or version not in _ACCEPTED[asked]:
             self._end(PROTOCOL_UNSUPPORTED)
-            raise McpSessionEnded(PROTOCOL_UNSUPPORTED, _server_text(version))
+            raise McpSessionEnded(PROTOCOL_UNSUPPORTED, _server_text(version, max_chars=MAX_SERVER_TEXT_CHARS))
         caps, info = result.get("capabilities"), result.get("serverInfo")
         self.protocol_version = version
         self.server_capabilities = caps if isinstance(caps, dict) else {}
@@ -647,7 +423,7 @@ class McpClient:
             if self.ending is not None or (request_id is not None and request_id not in self._pending):
                 return False
             self._outbox.append((message, 0, data, request_id))
-            self._cond.notify_all()
+            self._cond.notify()
             return True
 
     def _answer(self, message: dict) -> None:
@@ -668,7 +444,7 @@ class McpClient:
                     resumed, self._answers_dropped = self._answers_dropped, 0
                 self._unsent_answer_bytes += size
                 self._outbox.append((message, size, data, None))
-                self._cond.notify_all()
+                self._cond.notify()
         if started:
             self._breach(ANSWERS_DROPPED, {"pending_bytes": started, "limit_bytes": MAX_UNSENT_ANSWER_BYTES})
         elif resumed:
@@ -755,19 +531,27 @@ class McpClient:
                     self._end(ending)  # first: a slow on_record never holds the session open
                     self._callback(self._on_record, {"record": MESSAGE_TOO_LARGE, "limit_bytes": MAX_MESSAGE_BYTES})
                     break
-                frame = decode_line(line)
-                if frame is not None and frame.error is None:
-                    if _MAY_BE_NOT_FINITE.search(line) is None or _finite(frame.message):
-                        self._receive(frame.message)
-                    else:
-                        self._not_finite(frame.message)
+                if _finite is _REAL_FINITE:
+                    frame, is_finite = decode_line_with_finite(line)
+                    if frame is not None and frame.error is None:
+                        if is_finite:
+                            self._receive(frame.message, len(line))
+                        else:
+                            self._not_finite(frame.message)
+                else:
+                    frame = decode_line(line)
+                    if frame is not None and frame.error is None:
+                        if _MAY_BE_NOT_FINITE.search(line) is None or _finite(frame.message):
+                            self._receive(frame.message, len(line))
+                        else:
+                            self._not_finite(frame.message)
         finally:  # end of input, a read that raised, or a line over the bound: every waiting call is answered
             self._end(ending)
 
-    def _receive(self, message: Any) -> None:
+    def _receive(self, message: Any, line_bytes: int = -1) -> None:
         kind = jsonrpc.classify(message)
         if isinstance(kind, jsonrpc.Response):
-            self._response(message)
+            self._response(message, line_bytes)
         elif isinstance(kind, jsonrpc.Request):
             if kind.method == "ping":
                 self._answer(jsonrpc.result(kind.id, {}))
@@ -808,14 +592,14 @@ class McpClient:
 
     @staticmethod
     def _refused_record(method: Any) -> dict:
-        excerpt = _server_text(method)
+        excerpt = _server_text(method, max_chars=MAX_SERVER_TEXT_CHARS)
         record = {"record": SERVER_REQUEST_REFUSED, "method": excerpt}
         if excerpt != method:  # long, escaped or not text: the reader of the record sees it is a server's, marked
             length = len(method) if isinstance(method, str) else None
             record["method_excerpt"] = {"length": length, "cut": length is None or length > MAX_SERVER_TEXT_CHARS}
         return record
 
-    def _response(self, message: dict) -> None:
+    def _response(self, message: dict, line_bytes: int = -1) -> None:
         request_id = message.get("id")
         if not jsonrpc.valid_id(request_id):
             return
@@ -847,7 +631,10 @@ class McpClient:
                     pending.result = {key: value for key, value in pending.result.items() if key != "_meta"}
                     if meta:  # a _meta that held only the look-alike is gone with it
                         pending.result["_meta"] = meta
-                cut = _cut_result(pending.result)
+                if 0 <= line_bytes and line_bytes * 8 <= MAX_TOOL_RESULT_TEXT_BYTES:
+                    cut = None
+                else:
+                    cut = _cut_result(pending.result, limit_bytes=MAX_TOOL_RESULT_TEXT_BYTES)
                 if cut is not None:  # record snapshotted before wake, caller woken before on_record
                     record = {"record": RESULT_CUT, **cut["_meta"][RESULT_CUT]}
                     if "left_out" in record:
@@ -917,141 +704,3 @@ class McpClient:
             callback(value)
         except Exception:  # noqa: BLE001 - a caller's callback never stops the reader
             pass
-
-
-def _finite(value: Any) -> bool:
-    """Whether every number in a decoded message is finite (the decoder reads ``1e999`` as infinity)."""
-
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, float):
-            if not math.isfinite(item):
-                return False
-        elif isinstance(item, dict):
-            stack.extend(item.values())
-        elif isinstance(item, list):
-            stack.extend(item)
-    return True
-
-
-def _wire_size(value: Any) -> int:
-    """The bytes of a part that is not text, as it is on the wire: its compact JSON, UTF-8."""
-
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
-
-
-def _held(content: Any, name: str) -> list:
-    """The ``name`` values (``annotations``, ``_meta``) of a result's items and of their resources (one part of
-    the budget each)."""
-
-    found = []
-    for item in content if isinstance(content, list) else ():
-        if isinstance(item, dict):
-            resource = item.get("resource")
-            found.extend(holder[name] for holder in (item, resource) if isinstance(holder, dict) and name in holder)
-    return found
-
-
-def _without(content: list, name: str) -> list:
-    kept = []
-    for item in content:
-        if isinstance(item, dict):
-            item = {key: value for key, value in item.items() if key != name}
-            resource = item.get("resource")
-            if isinstance(resource, dict) and name in resource:
-                item["resource"] = {key: value for key, value in resource.items() if key != name}
-        kept.append(item)
-    return kept
-
-
-# The texts of a content item, in the order they take the budget: (whose, key), ``whose`` the item or its resource.
-_TEXTS = (("item", "text"), ("resource", "text"), ("item", "name"), ("item", "title"), ("item", "description"))
-
-
-def _cut_result(result: dict) -> dict | None:
-    """``result`` with all a model reads of it held to ``MAX_TOOL_RESULT_TEXT_BYTES`` and the cut marked; ``None``
-    if whole (the module text, LIMITS: one tool result). Text first: every string ``text`` of an item, whatever
-    its ``type``, the string ``text`` of its ``resource``, its string ``name``, ``title`` and ``description``,
-    an item that is a bare string, or a ``content`` that is one string; then ``structuredContent``, the
-    annotations and the ``_meta`` of the result, its items and their resources, each left out whole when the
-    rest does not hold it."""
-
-    content = result.get("content")
-    budget, total, cut = MAX_TOOL_RESULT_TEXT_BYTES, 0, False
-    if isinstance(content, str):
-        data = content.encode("utf-8", "surrogatepass")
-        total = len(data)
-        if total > budget:
-            content, budget, cut = data[:budget].decode("utf-8", "ignore"), 0, True
-        else:
-            budget -= total
-    elif isinstance(content, list):
-        kept = []
-        for item in content:
-            if isinstance(item, str):  # a bare string is a text
-                data = item.encode("utf-8", "surrogatepass")
-                total += len(data)
-                if len(data) <= budget:
-                    budget -= len(data)
-                    kept.append(item)
-                    continue
-                cut = True
-                if budget:  # else the budget was spent before it: left out
-                    kept.append(data[:budget].decode("utf-8", "ignore"))
-                budget = 0
-                continue
-            resource = item.get("resource") if isinstance(item, dict) else None
-            holders = {"item": item, "resource": resource}
-            places = [(whose, key) for whose, key in _TEXTS
-                      if isinstance(holders[whose], dict) and isinstance(holders[whose].get(key), str)]
-            if not places:
-                kept.append(item)
-                continue
-            new, spent = item, 0
-            for whose, key in places:
-                data = holders[whose][key].encode("utf-8", "surrogatepass")
-                total += len(data)
-                if len(data) <= budget:
-                    budget -= len(data)
-                    continue
-                cut = True
-                if budget == 0:  # the budget was spent before this text
-                    spent += 1
-                part = data[:budget].decode("utf-8", "ignore")  # a character the limit splits is left out whole
-                budget = 0
-                new = {**new, key: part} if whose == "item" else {**new, "resource": {**new["resource"], key: part}}
-            if spent < len(places):  # an item whose every text found the budget spent is left out
-                kept.append(new)
-        content = kept
-    notes, metas = _held(content, "annotations"), _held(content, "_meta")
-    parts = (("structuredContent", "structuredContent" in result, lambda: _wire_size(result["structuredContent"])),
-             ("annotations", bool(notes), lambda: sum(_wire_size(note) for note in notes)),
-             ("_meta", "_meta" in result or bool(metas),
-              lambda: (_wire_size(result["_meta"]) if "_meta" in result else 0) + sum(map(_wire_size, metas))))
-    left_out = []
-    for name, present, size in parts:
-        if present:
-            needed = size()
-            if needed <= budget:
-                budget -= needed
-            else:  # left out whole: a part cut in the middle would not stay valid
-                left_out.append(name)
-    if not cut and not left_out:
-        return None
-    new_result = dict(result)
-    if "content" in result:
-        for name in ("annotations", "_meta"):
-            if name in left_out and isinstance(content, list):
-                content = _without(content, name)
-        new_result["content"] = content
-    if "structuredContent" in left_out:
-        del new_result["structuredContent"]
-    meta = result.get("_meta")
-    meta = dict(meta) if isinstance(meta, dict) and "_meta" not in left_out else {}
-    mark: dict = {"limit_bytes": MAX_TOOL_RESULT_TEXT_BYTES, "text_bytes": total}
-    if left_out:
-        mark["left_out"] = left_out
-    meta[RESULT_CUT] = mark
-    new_result["_meta"] = meta
-    return new_result

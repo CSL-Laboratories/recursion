@@ -18,12 +18,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from recursion_core.sessions.store import (
-    ENGINE_FAMILIES,
-    MAX_MESSAGE_BYTES,
-    TERMINAL_SUBAGENT_STATUSES,
-    SessionError,
-    SessionRecord,
-    SubagentRecord,
+    ENGINE_FAMILIES, MAX_MESSAGE_BYTES, TERMINAL_SUBAGENT_STATUSES, SessionError, SessionRecord, SubagentRecord,
 )
 from recursion_core.sessions.subagents import CrossFamilyOrchestrator
 
@@ -286,7 +281,7 @@ class DaemonSessionsBridge:
         if stop_info is not None and stop_info.get("code") == "stopped":
             return {"run_id": child_run_id, "status": "stopped"}
         if "_early_result" in answer and self._run_daemon_is_terminal(child_run_id):
-            synthetic = self._build_result_run_view(child_run_id, answer["_early_result"])
+            synthetic = self._build_result_run_view(child_run_id, answer["_early_result"], normalized=True)
             terminal, res_val, err_val = _subagent_outcome_for_run(synthetic)
             if terminal is not None:
                 return {"run_id": child_run_id, "status": terminal, "result": res_val, "error": err_val}
@@ -596,10 +591,10 @@ class DaemonSessionsBridge:
             return False
         return row is not None and row is not False and getattr(row, "state", None) in ("terminated", "lost_reboot")
 
-    def _build_result_run_view(self, run_id: str, payload: Any) -> dict[str, Any]:
+    def _build_result_run_view(self, run_id: str, payload: Any, *, normalized: bool = False) -> dict[str, Any]:
         run_view: dict[str, Any] = {
             "run_id": run_id, "state": "ended", "observed": {"state": "terminated"},
-            "result": self._normalize_result_payload(payload),
+            "result": payload if normalized else self._normalize_result_payload(payload),
         }
         out_reader = getattr(self._control, "_output", None) if self._control is not None else None
         if callable(out_reader):
@@ -614,30 +609,34 @@ class DaemonSessionsBridge:
     def on_run_result(self, run_id: Any, result: Any) -> None:
         if type(run_id) is not str or not run_id:
             return
-        payload = self._normalize_result_payload(result)
         with self._lock:
             entry = self._managed_runs.get(run_id)
-            if entry is None:
-                if len(self._early_results) >= _MAX_EARLY_RESULTS:
-                    self._early_results.pop(next(iter(self._early_results)))
-                self._early_results[run_id] = payload
+            if entry is not None and (entry[0] != "subagent" or self._run_states.get(run_id) == "stopped"):
                 return
-            kind, target_id, _tenant = entry
-            if kind != "subagent" or self._run_states.get(run_id) == "stopped":
-                return
+        payload, normalized = (self._normalize_result_payload(result), True) if entry is None else (result, False)
+        if entry is None:
+            with self._lock:
+                entry = self._managed_runs.get(run_id)
+                if entry is None:
+                    if len(self._early_results) >= _MAX_EARLY_RESULTS:
+                        self._early_results.pop(next(iter(self._early_results)))
+                    self._early_results[run_id] = payload
+                    return
+                if entry[0] != "subagent" or self._run_states.get(run_id) == "stopped":
+                    return
+        target_id = entry[1]
         sub = self.orchestrator.store.get_subagent(target_id)
-        if (
-            sub is None or sub.target_engine not in _IN_PROCESS_SUBAGENT_ENGINES
-            or sub.status in TERMINAL_SUBAGENT_STATUSES or sub.status == "stopping"
-            or not self._run_daemon_is_terminal(run_id)
-        ):
+        if (sub is None or sub.target_engine not in _IN_PROCESS_SUBAGENT_ENGINES
+                or sub.status in TERMINAL_SUBAGENT_STATUSES or sub.status == "stopping"
+                or not self._run_daemon_is_terminal(run_id)):
             return
+        if not normalized:
+            payload = self._normalize_result_payload(result)
         with self._lock:
             if self._run_states.get(run_id) == "stopped":
                 return
             self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
-        run_view = self._build_result_run_view(run_id, payload)
-        terminal, res_val, err_val = _subagent_outcome_for_run(run_view)
+        terminal, res_val, err_val = _subagent_outcome_for_run(self._build_result_run_view(run_id, payload, normalized=True))
         if terminal is not None:
             self.orchestrator.store.complete_subagent(target_id, status=terminal, result=res_val, error=err_val)
 

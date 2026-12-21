@@ -179,31 +179,19 @@ def validate_ip_address(raw_ip: str) -> str | None:
     except ValueError:
         return "ip_malformed"
     if isinstance(addr, ipaddress.IPv6Address):
-        if any(addr in net for net in _METADATA_V6):
-            return "ssrf_metadata_refused"
-        if addr.ipv4_mapped is not None:
-            return validate_ip_address(str(addr.ipv4_mapped))
-        if addr.is_loopback:
-            return "ssrf_loopback_refused"
-        if any(addr in net for net in _NAT64_NETS):
-            return "ssrf_reserved_ip_refused"
-        if addr in _LINK_LOCAL_V6 or addr.is_link_local:
-            return "ssrf_link_local_refused"
-        if addr in _ULA_NET or addr.is_private:
-            return "ssrf_private_ip_refused"
+        if any(addr in net for net in _METADATA_V6): return "ssrf_metadata_refused"
+        if addr.ipv4_mapped is not None: return validate_ip_address(str(addr.ipv4_mapped))
+        if addr.is_loopback: return "ssrf_loopback_refused"
+        if any(addr in net for net in _NAT64_NETS): return "ssrf_reserved_ip_refused"
+        if addr in _LINK_LOCAL_V6 or addr.is_link_local: return "ssrf_link_local_refused"
+        if addr in _ULA_NET or addr.is_private: return "ssrf_private_ip_refused"
         return "ssrf_reserved_ip_refused" if (addr.is_unspecified or addr.is_multicast or addr.is_reserved or not addr.is_global) else None
-    if any(addr in net for net in _METADATA_V4):
-        return "ssrf_metadata_refused"
-    if addr in _LINK_LOCAL_V4 or addr.is_link_local:
-        return "ssrf_link_local_refused"
-    if addr in _CGNAT_NET:
-        return "ssrf_cgnat_refused"
-    if addr.is_loopback:
-        return "ssrf_loopback_refused"
-    if addr.is_unspecified:
-        return "ssrf_reserved_ip_refused"
-    if any(addr in net for net in _RFC1918_NETS) or addr.is_private:
-        return "ssrf_private_ip_refused"
+    if any(addr in net for net in _METADATA_V4): return "ssrf_metadata_refused"
+    if addr in _LINK_LOCAL_V4 or addr.is_link_local: return "ssrf_link_local_refused"
+    if addr in _CGNAT_NET: return "ssrf_cgnat_refused"
+    if addr.is_loopback: return "ssrf_loopback_refused"
+    if addr.is_unspecified: return "ssrf_reserved_ip_refused"
+    if any(addr in net for net in _RFC1918_NETS) or addr.is_private: return "ssrf_private_ip_refused"
     return "ssrf_reserved_ip_refused" if (addr.is_multicast or addr.is_reserved or not addr.is_global) else None
 
 
@@ -226,26 +214,30 @@ def _is_canonical_loopback(host: str) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and addr.is_loopback
 
 
+_PROXY_CHECKS = ((_policy.VALUE_URLS, ("http", "https")), (_policy.VALUE_ALL_PROXY, _policy._ALL_PROXY_SCHEMES))
+_PROXY_PROBE_KEYS = (*_policy.VALUE_URLS, *_policy.VALUE_ALL_PROXY, *_policy.NO_PROXY_NAMES)
+_WIN_PROXY_PROBE_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
 def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: str, *, is_loopback: bool) -> bool:
     """Validate proxy/NO_PROXY env; return True when an applicable proxy covers this destination."""
-    if not env:
-        return False
+    if not env: return False
+    probe = _WIN_PROXY_PROBE_KEYS if (os.name == "nt" and env is getattr(os, "environ", None)) else _PROXY_PROBE_KEYS
+    for var_key in probe:
+        if var_key in env: break
+    else: return False
     active_vars: set[str] = set()
-    for names, schemes in ((_policy.VALUE_URLS, ("http", "https")), (_policy.VALUE_ALL_PROXY, _policy._ALL_PROXY_SCHEMES)):
+    for names, schemes in _PROXY_CHECKS:
         for var_key in names:
             val = env.get(var_key)
-            if not val:
-                continue
-            if not isinstance(val, str) or "\0" in val:
-                raise EgressRefused("proxy_malformed", "proxy")
+            if not val: continue
+            if not isinstance(val, str) or "\0" in val: raise EgressRefused("proxy_malformed", "proxy")
             cause = _policy._unsafe_proxy(val, schemes)
-            if cause is not None:
-                raise EgressRefused(cause, "proxy")
+            if cause is not None: raise EgressRefused(cause, "proxy")
             active_vars.add(var_key.lower())
     no_proxy_lists: list[tuple[str, str]] = []
     for var_key in _policy.NO_PROXY_NAMES:
-        if var_key not in env:
-            continue
+        if var_key not in env: continue
         val = env[var_key]
         if not isinstance(val, str) or any("\0" in entry for entry in _policy._no_proxy_entries(val)):
             raise EgressRefused("no_proxy_unparseable", "no_proxy")
@@ -253,20 +245,17 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
     if active_vars and no_proxy_lists:
         hosts = () if (is_loopback or not target_host) else (target_host,)
         bypass = _policy._no_proxy_bypass(no_proxy_lists, hosts)
-        if bypass is not None:
-            raise EgressRefused(bypass.cause, "no_proxy")
+        if bypass is not None: raise EgressRefused(bypass.cause, "no_proxy")
         if target_host and not is_loopback:
             for _var_key, val in no_proxy_lists:
                 found = _policy._no_proxy_route_bypass(val, target_host)
-                if found is not None:
-                    raise EgressRefused(found[1], "no_proxy")
+                if found is not None: raise EgressRefused(found[1], "no_proxy")
     if scheme == "unix" or not active_vars or not (("all_proxy" in active_vars) or (f"{scheme}_proxy" in active_vars)):
         return False
     if is_loopback and target_host:
         for _var_key, val in no_proxy_lists:
             found = _policy._no_proxy_route_bypass(val, target_host)
-            if found is not None and found[1] == "no_proxy_route_host":
-                return False
+            if found is not None and found[1] == "no_proxy_route_host": return False
     return True
 
 
@@ -638,7 +627,7 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
     if timeout_s is not None and not (timeout_s > 0):
         raise EgressTimeout("egress write timeout")
     deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
-    _check_egress_control(cancel_event, deadline_at, clock, "write")
+    rem0 = _check_egress_control(cancel_event, deadline_at, clock, "write")
     if cancel_event is None or not callable(getattr(sock, "send", None)) or not _has_selectable_fd(sock):
         if deadline_at is not None and callable(getattr(sock, "settimeout", None)):
             sock.settimeout(max(0.001, _need_rem(cancel_event, deadline_at, clock, "write")))
@@ -652,21 +641,28 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
                 raise EgressCancelled("egress write cancelled") from None
             raise EgressTimeout("egress write timeout") from None
         return
-    prev_timeout = sock.gettimeout() if callable(getattr(sock, "gettimeout", None)) else None
-    sock.setblocking(False)
     view, sent, total = memoryview(data), 0, len(data)
+    if total == 0: return
+    prev_timeout = sock.gettimeout() if callable(getattr(sock, "gettimeout", None)) else None
+    if total <= 65536 and prev_timeout is not None and 0.0 < prev_timeout <= 0.05 and (rem0 is None or rem0 >= prev_timeout):
+        try: written = sock.send(view)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError, TimeoutError, socket.timeout): written = -1
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            if track_zero_send: raise StalePooledWriteError("pooled socket closed before write") from None
+            raise
+        if written == total: return
+        if written == 0:
+            if track_zero_send: raise StalePooledWriteError("pooled socket closed before write")
+            raise BrokenPipeError("socket connection broken during write")
+        if written > 0: sent = written
+    sock.setblocking(False)
     try:
         while sent < total:
             rem = _check_egress_control(cancel_event, deadline_at, clock, "write")
             wait_s = 0.02 if rem is None else min(0.02, rem)
-            try:
-                written = sock.send(view[sent:sent + 65536])
-            except ssl.SSLWantReadError:
-                _wait_socket(sock, selectors.EVENT_READ, wait_s)
-                continue
-            except (ssl.SSLWantWriteError, BlockingIOError):
-                _wait_socket(sock, selectors.EVENT_WRITE, wait_s)
-                continue
+            try: written = sock.send(view[sent:sent + 65536])
+            except ssl.SSLWantReadError: _wait_socket(sock, selectors.EVENT_READ, wait_s); continue
+            except (ssl.SSLWantWriteError, BlockingIOError): _wait_socket(sock, selectors.EVENT_WRITE, wait_s); continue
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 if sent == 0 and track_zero_send: raise StalePooledWriteError("pooled socket closed before write") from None
                 raise
@@ -676,10 +672,7 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
             sent += written
     finally:
         with contextlib.suppress(OSError):
-            if deadline_at is not None:
-                sock.settimeout(max(0.001, deadline_at - clock()))
-            else:
-                sock.settimeout(prev_timeout)
+            sock.settimeout(max(0.001, deadline_at - clock()) if deadline_at is not None else prev_timeout)
 
 
 class EgressBroker:

@@ -26,22 +26,7 @@ class RouteService:
             allowed_engines=self._allowed_engines,
         )
 
-    def handle(self, request: object) -> dict:
-        rid = request.get("request_id") if isinstance(request, Mapping) else None
-        rid = rid if isinstance(rid, str) else ""
-        try:
-            req = c.validate_request(request, allowed_engines=self._allowed_engines)
-            limits = (
-                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
-                if "limits" in req["route"]
-                else self._limits
-            )
-        except c.RouteError as err:
-            return c.result(rid, err.code, detail=err.detail)
-        # One absolute deadline for the request, shared by every fallback. A later attempt does not
-        # get a fresh deadline_s (11.2: the request stops at the deadline the caller set).
-        deadline_at = self._clock() + float(req["deadline_s"])
-        res = self._run(req, deadline_at)
+    def _finish_handle(self, req: dict, limits: dict, deadline_at: float, res: dict) -> dict:
         notice = lim.notice(res, req["route"], limits)
         if notice is None:
             return res
@@ -66,6 +51,81 @@ class RouteService:
             res["events"].extend(e for e in other["events"] if e["kind"] == "usage")
             res["events"].append(event)
         return res
+
+    def prepare_in_process(self, request: object) -> tuple[dict | None, Callable[[], dict] | None]:
+        """Validate, admit, and launch an in-process adapter synchronously; return ``(immediate_res, finish_fn)``."""
+        rid = request.get("request_id") if isinstance(request, Mapping) else None
+        rid = rid if isinstance(rid, str) else ""
+        try:
+            req = c.validate_request(request, allowed_engines=self._allowed_engines)
+            limits = (
+                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
+                if "limits" in req["route"]
+                else self._limits
+            )
+        except c.RouteError as err:
+            return c.result(rid, err.code, detail=err.detail), None
+        if limits["on_limit"] == "fallback" and limits["fallback"]:
+            return None, None
+        deadline_at = self._clock() + float(req["deadline_s"])
+        route = req["route"]
+        adapter = self._adapters.get(route["engine"])
+        prep_fn = getattr(adapter, "prepare_run", None) if adapter is not None else None
+        if not callable(prep_fn):
+            return None, None
+        connection, model, tenant = c.connection_key(route), route["model"], req["tenant"]
+        remaining = deadline_at - self._clock()
+        if remaining <= 0:
+            return self._finish_handle(req, limits, deadline_at, c.result(rid, c.DEADLINE_EXCEEDED, detail="recursion deadline")), None
+        admit = self._breaker.admit(connection, model, tenant, deadline_s=remaining)
+        if not admit["admitted"]:
+            denied = c.result(rid, admit["code"], detail=admit["key"], retry_at=admit["retry_at"])
+            return self._finish_handle(req, limits, deadline_at, denied), None
+        try:
+            early_res, exec_fn, abort_fn = prep_fn(req, deadline_at)
+        except BaseException:
+            self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
+            raise
+        if early_res is not None or exec_fn is None:
+            res = early_res if early_res is not None else c.result(rid, c.ENGINE_ERROR, detail="prepare_failed")
+            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
+            return self._finish_handle(req, limits, deadline_at, res), None
+
+        def _complete(*, abort: bool = False) -> dict:
+            if abort:
+                try:
+                    if callable(abort_fn):
+                        abort_fn()
+                finally:
+                    self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
+                return c.result(rid, c.ENGINE_ERROR, detail="worker_start_failed")
+            try:
+                res = exec_fn()
+            except BaseException:
+                self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
+                raise
+            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
+            return self._finish_handle(req, limits, deadline_at, res)
+
+        return None, _complete
+
+    def handle(self, request: object) -> dict:
+        rid = request.get("request_id") if isinstance(request, Mapping) else None
+        rid = rid if isinstance(rid, str) else ""
+        try:
+            req = c.validate_request(request, allowed_engines=self._allowed_engines)
+            limits = (
+                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
+                if "limits" in req["route"]
+                else self._limits
+            )
+        except c.RouteError as err:
+            return c.result(rid, err.code, detail=err.detail)
+        # One absolute deadline for the request, shared by every fallback. A later attempt does not
+        # get a fresh deadline_s (11.2: the request stops at the deadline the caller set).
+        deadline_at = self._clock() + float(req["deadline_s"])
+        res = self._run(req, deadline_at)
+        return self._finish_handle(req, limits, deadline_at, res)
 
     def _run(self, req: dict, deadline_at: float) -> dict:
         rid = req["request_id"]

@@ -40,20 +40,17 @@ from recursion_core.workspace._types import (
 )
 
 log = logging.getLogger(__name__)
-
 __all__ = [
     "BUNDLES_SUBDIR", "DEFAULT_FLIGHT_BUDGET_BYTES", "DEFAULT_LIST_LIMIT", "DEFAULT_MAX_CACHE_RAM_BYTES",
-    "FLIGHT_ENVELOPE_SCHEMA", "FLIGHT_METHODS", "FLIGHT_SUBDIR", "HMAC_KEY_FILENAME",
-    "MAX_BUNDLE_FILE_BYTES", "MAX_FLIGHT_BUDGET_BYTES", "MAX_LIST_LIMIT", "MAX_TRACKED_RUNS",
-    "MUTATING_FLIGHT_METHODS", "WORKSPACES_SUBDIR", "DaemonFlightController", "FlightBundleStore",
-    "validate_bundle_id", "validate_contained_workspace_dir",
+    "FLIGHT_ENVELOPE_SCHEMA", "FLIGHT_METHODS", "FLIGHT_SUBDIR", "HMAC_KEY_FILENAME", "MAX_BUNDLE_FILE_BYTES",
+    "MAX_FLIGHT_BUDGET_BYTES", "MAX_LIST_LIMIT", "MAX_TRACKED_RUNS", "MUTATING_FLIGHT_METHODS",
+    "WORKSPACES_SUBDIR", "DaemonFlightController", "FlightBundleStore", "validate_bundle_id",
+    "validate_contained_workspace_dir",
 ]
 
 
 def _can_use_sqlite_turnlog() -> bool:
-    if turnlog.fcntl is None and turnlog.msvcrt is None:
-        return False
-    return not events_db.sqlite_wal_affected(sqlite3.sqlite_version)
+    return (turnlog.fcntl is not None or turnlog.msvcrt is not None) and not events_db.sqlite_wal_affected(sqlite3.sqlite_version)
 
 
 class DaemonFlightController:
@@ -413,7 +410,8 @@ class DaemonFlightController:
                 return b, r, m, None
             store = self._store
         try:
-            loaded = store.read_bundle(bundle_id)
+            with self._store_lock:
+                loaded = store.read_bundle(bundle_id)
         except ValueError as exc:
             return None, None, None, {"code": "bundle_corrupt", "detail": str(exc), "bundle_id": bundle_id}
         except OSError as exc:
@@ -753,13 +751,19 @@ class DaemonFlightController:
                 self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
                 self._mark_finalized_locked(valid_id)
                 self._finalizing_runs.add(valid_id)
+            finalized_local = True
             try:
                 failed = self._apply_result_to_record(valid_id, record, result)
+                if not failed and record.get("engine") == "recursion_loop" and record.get("t0_snapshot") is None:
+                    if self._prelim.submit(valid_id, record, False, finalized=True):
+                        finalized_local = False
+                        return
                 self._attach_t1_diff(record)
                 self._build_run_bundle(valid_id, record, failed=failed)
             finally:
-                with self._lock:
-                    self._finalizing_runs.discard(valid_id)
+                if finalized_local:
+                    with self._lock:
+                        self._finalizing_runs.discard(valid_id)
         except Exception:  # noqa: BLE001 - fail-safe
             log.debug("daemon flight result observer skipped for %s", run_id, exc_info=True)
         finally:
@@ -772,18 +776,12 @@ class DaemonFlightController:
             detail = "daemon_closing" if getattr(self._service, "_stopping", False) else "service_starting"
             return {"code": "unavailable", "detail": detail}
         try:
-            if self._prelim.has_pending():
-                self._prelim.drain(timeout_s=2.0)
-            if method == "flight.status":
-                return self.handle_status(params)
-            if method == "flight.list":
-                return self.handle_list(params)
-            if method == "flight.record":
-                return self.handle_record(params)
-            if method == "flight.replay":
-                return self.handle_replay(params)
-            if method == "flight.grade":
-                return self.handle_grade(params)
+            if self._prelim.has_pending(): self._prelim.drain(timeout_s=2.0)
+            if method == "flight.status": return self.handle_status(params)
+            if method == "flight.list": return self.handle_list(params)
+            if method == "flight.record": return self.handle_record(params)
+            if method == "flight.replay": return self.handle_replay(params)
+            if method == "flight.grade": return self.handle_grade(params)
             return {"code": "method_unknown", "detail": str(method)}
         except RuntimeError as exc:
             if "not ready" in str(exc) or "shut down" in str(exc):

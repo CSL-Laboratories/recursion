@@ -31,7 +31,7 @@ from .control_adapter import (
     RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp,
     _wire_size, route_unbindable, route_unsupported,
 )
-from .launcher import RunContext
+from .launcher import RunContext, bound_run
 
 log = logging.getLogger(__name__)
 
@@ -320,18 +320,9 @@ def _get_win32_fs() -> dict[str, Any] | None:
         k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         ntdll.NtSetInformationFile.restype = ctypes.c_ulong
         ntdll.NtSetInformationFile.argtypes = [wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
-        k32_ng = ctypes.PyDLL("kernel32")
-        k32_ng.SetFileInformationByHandle.restype = wintypes.BOOL
-        k32_ng.SetFileInformationByHandle.argtypes = k32.SetFileInformationByHandle.argtypes
-        k32_ng.CloseHandle.restype = wintypes.BOOL
-        k32_ng.CloseHandle.argtypes = [wintypes.HANDLE]
-        ntdll_ng = ctypes.PyDLL("ntdll")
-        ntdll_ng.NtSetInformationFile.restype = ctypes.c_ulong
-        ntdll_ng.NtSetInformationFile.argtypes = ntdll.NtSetInformationFile.argtypes
         disp = _FILE_DISPOSITION_INFO(1)
         _WIN32_FS = {
             "ctypes": ctypes, "wintypes": wintypes, "wapi": wapi, "k32": k32, "ntdll": ntdll,
-            "k32_ng": k32_ng, "ntdll_ng": ntdll_ng,
             "invalid": wapi._INVALID, "rename_head": _FILE_RENAME_INFO_HEAD,
             "rename_offset": _FILE_RENAME_INFO_HEAD.FileName.offset, "rename_result": _FILE_RENAME_RESULT,
             "rename_result_size": ctypes.sizeof(_FILE_RENAME_RESULT), "disp": disp,
@@ -373,9 +364,9 @@ def _win32_atomic_write_result_rel(dir_handle: int, payload: bytes, *, preopened
     try:
         if _win32_write_all(k32, ctypes, wintypes, fh, payload):
             info = fs["rename_result"](1, dir_handle, fs["dst_len"], "result.json")
-            nt_set, close_h, byref = fs["ntdll_ng"].NtSetInformationFile, fs["k32_ng"].CloseHandle, ctypes.byref
-            if nt_set(fh, byref(iosb), byref(info), fs["rename_result_size"], 10) == 0:
-                close_h(fh)
+            byref = ctypes.byref
+            if ntdll.NtSetInformationFile(fh, byref(iosb), byref(info), fs["rename_result_size"], 10) == 0:
+                k32.CloseHandle(fh)
                 closed = True
                 return True
         ntdll.NtSetInformationFile(fh, ctypes.byref(iosb), ctypes.byref(fs["disp"]), fs["disp_size"], 13)
@@ -386,39 +377,32 @@ def _win32_atomic_write_result_rel(dir_handle: int, payload: bytes, *, preopened
 
 
 def _win32_atomic_write_result(path: Path, payload: bytes) -> bool:
-    """Single-handle Win32 atomic temp-create, write, rename-in-place, and close."""
-    full_dst = os.path.abspath(os.fspath(path))
-    full_tmp = os.path.abspath(os.fspath(path.with_name("result.json.tmp")))
-    if len(full_dst) >= 248 or len(full_tmp) >= 248:
-        return False
+    """Win32 atomic temp-create, write, close, and replace with FILE_SHARE_ALL."""
+    tmp_path = path.with_name("result.json.tmp")
     fs = _get_win32_fs()
     if fs is None:
         return False
     ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
-    handle = k32.CreateFileW(full_tmp, 0x40010000, 0, None, 1, 0x00200100, None)
+    handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
     if handle in (None, 0, fs["invalid"]):
         return False
-    ok = False
-    closed = False
-    try:
-        if _win32_write_all(k32, ctypes, wintypes, handle, payload):
-            raw_dst = full_dst.encode("utf-16-le")
-            hdr = fs["rename_head"]()
-            hdr.ReplaceIfExists = 1
-            hdr.RootDirectory = None
-            hdr.FileNameLength = len(raw_dst)
-            rename_bytes = bytes(hdr)[:fs["rename_offset"]] + raw_dst + b"\x00\x00"
-            rename_buf = ctypes.create_string_buffer(rename_bytes, len(rename_bytes))
-            ok = bool(fs["k32_ng"].SetFileInformationByHandle(handle, 3, rename_buf, len(rename_bytes)))
-            if ok:
-                fs["k32_ng"].CloseHandle(handle)
-                closed = True
-                return True
-        k32.SetFileInformationByHandle(handle, 4, ctypes.byref(fs["disp"]), fs["disp_size"])
+    wrote = _win32_write_all(k32, ctypes, wintypes, handle, payload)
+    k32.CloseHandle(handle)
+    if not wrote:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
         return False
-    finally:
-        if not closed:
-            k32.CloseHandle(handle)
+    try:
+        os.replace(tmp_path, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
 
 
 def _clone_json_value(value: Any) -> Any:
@@ -436,7 +420,7 @@ class _WorkerSlot:
     __slots__ = ("wake", "task")
 
     def __init__(self) -> None:
-        self.wake = threading.Event()
+        self.wake = threading.Semaphore(0)
         self.task: tuple[Any, tuple[Any, ...]] | None = None
 
 
@@ -457,7 +441,7 @@ class _RouteWorkerPool:
             if self._idle:
                 slot = self._idle.pop()
                 slot.task = (fn, args)
-                slot.wake.set()
+                slot.wake.release()
                 return
         threading.Thread(target=self._run, args=(fn, args), name="recursion-route-worker", daemon=True).start()
 
@@ -472,9 +456,8 @@ class _RouteWorkerPool:
                 if self._closed or len(self._idle) >= self._max_idle:
                     return
                 slot.task = None
-                slot.wake.clear()
                 self._idle.append(slot)
-            slot.wake.wait(self._idle_timeout_s)
+            slot.wake.acquire(timeout=self._idle_timeout_s)
             with self._lock:
                 if slot.task is not None:
                     fn, args = slot.task
@@ -490,7 +473,7 @@ class _RouteWorkerPool:
             idle = list(self._idle)
             self._idle.clear()
         for slot in idle:
-            slot.wake.set()
+            slot.wake.release()
 
 
 class _CrossOSRouteStarter(RouteStarter):
@@ -505,6 +488,38 @@ class _CrossOSRouteStarter(RouteStarter):
 
     def close(self) -> None:
         self._worker_pool.close()
+
+    def _drive_prepared(self, ctx, complete_fn):
+        interrupt = None
+        result = None
+        try:
+            try:
+                with bound_run(ctx):
+                    try:
+                        result = complete_fn()
+                    except Exception as exc:  # noqa: BLE001
+                        log.error("route request for %s failed (%s)", ctx.run_id, type(exc).__name__)
+                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
+                                                       detail=f"route failure: {type(exc).__name__}")
+                    except BaseException as exc:
+                        log.error("route request for %s was ended by %s", ctx.run_id, type(exc).__name__)
+                        interrupt = exc
+                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
+                                                       detail=f"route failure: {type(exc).__name__}")
+                self._after_route(ctx, result, interrupt)
+            except BaseException as exc:
+                if interrupt is None:
+                    log.error("route request for %s was ended by %s", ctx.run_id, type(exc).__name__)
+                    interrupt = exc
+                if result is None:
+                    result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
+                                                   detail=f"route failure: {type(exc).__name__}")
+                self._after_interrupt(ctx, result)
+        finally:
+            with self._lock:
+                self._active.pop(ctx.run_id, None)
+        if interrupt is not None:
+            raise interrupt
 
     def _start_in_process(self, params: Mapping[str, Any]) -> dict[str, str]:
         run_id, engine = params["run_id"], params["engine"]
@@ -548,11 +563,35 @@ class _CrossOSRouteStarter(RouteStarter):
                 self.failures.pop(run_id, None)
         if in_flight:
             raise self._refuse(run_id, "start_in_flight", "")
+        complete_fn = None
         try:
             if self._inproc_launcher is not None:
                 self._inproc_launcher.begin_pre_prep(run_id)
-            self._worker_pool.submit(self._drive, ctx, request)
+            if type(self._service) is RouteService:
+                with bound_run(ctx):
+                    early_res, complete_fn = self._service.prepare_in_process(request)
+                if early_res is not None:
+                    with self._lock:
+                        self._active.pop(run_id, None)
+                    if self._inproc_launcher is not None:
+                        self._inproc_launcher.discard_pre_prep(run_id)
+                    raise self._refuse(run_id, str(early_res.get("code") or "engine_exited"), str(early_res.get("detail") or ""))
+                if complete_fn is not None:
+                    self._worker_pool.submit(self._drive_prepared, ctx, complete_fn)
+                    if ctx.cgroup is not None:
+                        return {"cgroup": ctx.cgroup}
+                else:
+                    self._worker_pool.submit(self._drive, ctx, request)
+            else:
+                self._worker_pool.submit(self._drive, ctx, request)
+        except StartRefused:
+            raise
         except BaseException as exc:
+            if callable(complete_fn):
+                try:
+                    complete_fn(abort=True)
+                except Exception:  # noqa: BLE001
+                    pass
             if self._inproc_launcher is not None:
                 self._inproc_launcher.discard_pre_prep(run_id)
             with self._lock:
@@ -611,24 +650,24 @@ class _CrossOSRouteStarter(RouteStarter):
         opened = False
         try:
             raw = json.dumps(result, sort_keys=True).encode("utf-8")
+            path = self._state / "runs" / run_id / "result.json"
+            tmp = path.with_name("result.json.tmp")
             if is_native_win32():
                 dir_h, tmp_h = ctx.process.take_result_handles()
                 if dir_h is not None:
                     try:
                         if _win32_atomic_write_result_rel(dir_h, raw, preopened_tmp=tmp_h):
+                            ctx.process._result_written = True
                             return
                     finally:
                         _get_win32_fs()["k32"].CloseHandle(dir_h)
                 elif tmp_h is not None:
                     _win32_delete_and_close(tmp_h)
-                path = self._state / "runs" / run_id / "result.json"
                 if _win32_atomic_write_result(path, raw):
+                    ctx.process._result_written = True
                     return
-            else:
-                path = self._state / "runs" / run_id / "result.json"
-            tmp = path.with_name("result.json.tmp")
             _clear_result_temp(tmp)
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
             opened = True
             try:
                 view = memoryview(raw)
@@ -637,6 +676,7 @@ class _CrossOSRouteStarter(RouteStarter):
             finally:
                 os.close(fd)
             os.replace(tmp, path)
+            ctx.process._result_written = True
         except (OSError, TypeError, ValueError) as exc:
             log.error("route result for %s was not written (%s)", run_id, type(exc).__name__)
             if opened:

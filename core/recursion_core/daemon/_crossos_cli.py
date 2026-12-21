@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import os
 import posixpath
@@ -287,37 +288,44 @@ def run_local_serve_cli(
             out.flush()
             if args.once:
                 return EXIT_OK
-
+            froze_gc = False
             stop_event = threading.Event()
             prev_handlers: list[tuple[int, Any]] = []
-            if threading.current_thread() is threading.main_thread():
-                def _on_signal(_signum: int, _frame: Any) -> None:
-                    stop_event.set()
-
-                for sig_name in ("SIGINT", "SIGTERM"):
-                    sig_val = getattr(signal, sig_name, None)
-                    if sig_val is not None:
-                        try:
-                            prev = signal.signal(sig_val, _on_signal)
-                            prev_handlers.append((sig_val, prev))
-                        except (OSError, ValueError):
-                            pass
-            if _stdin_is_pipe(inp):
-                def _watch_stdin() -> None:
-                    try:
-                        while not stop_event.is_set():
-                            chunk = inp.read(64)
-                            if not chunk:
-                                break
-                    except OSError:
-                        pass
-                    stop_event.set()
-
-                threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
             try:
+                if stdout is None and stdin is None and threading.current_thread() is threading.main_thread():
+                    gc.collect()
+                    if hasattr(gc, "freeze"):
+                        gc.freeze()
+                        froze_gc = True
+                if threading.current_thread() is threading.main_thread():
+                    def _on_signal(_signum: int, _frame: Any) -> None:
+                        stop_event.set()
+
+                    for sig_name in ("SIGINT", "SIGTERM"):
+                        sig_val = getattr(signal, sig_name, None)
+                        if sig_val is not None:
+                            try:
+                                prev = signal.signal(sig_val, _on_signal)
+                                prev_handlers.append((sig_val, prev))
+                            except (OSError, ValueError):
+                                pass
+                if _stdin_is_pipe(inp):
+                    def _watch_stdin() -> None:
+                        try:
+                            while not stop_event.is_set():
+                                chunk = inp.read(64)
+                                if not chunk:
+                                    break
+                        except OSError:
+                            pass
+                        stop_event.set()
+
+                    threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
                 while not stop_event.wait(0.2):
                     pass
             finally:
+                if froze_gc and hasattr(gc, "unfreeze"):
+                    gc.unfreeze()
                 for sig_val, prev in prev_handlers:
                     with contextlib.suppress(OSError, ValueError):
                         signal.signal(sig_val, prev)

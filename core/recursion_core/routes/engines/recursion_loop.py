@@ -130,30 +130,31 @@ def _prompt_tokens(settings: pcp.PlanSettings) -> Callable[[sp.Prompt], int]:
 
 
 _HEAD_CACHE_LOCK = threading.Lock()
-_HEAD_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, pcp.CompiledHead, tuple[dict[str, Any], ...]]] = OrderedDict()
+_HEAD_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]] = OrderedDict()
 _HEAD_CACHE_MAX = 16
 
 
 def _cached_head_and_tools(
     system_prompt: str, rules: tuple[str, ...], settings: pcp.PlanSettings, tools_ref: tuple[dict[str, Any], ...],
-) -> tuple[pcp.CompiledHead, tuple[dict[str, Any], ...]]:
+) -> tuple[pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]:
     key = (system_prompt, rules, settings, id(tools_ref))
     with _HEAD_CACHE_LOCK:
         hit = _HEAD_CACHE.get(key)
         if hit is not None and hit[0] is tools_ref:
             _HEAD_CACHE.move_to_end(key)
-            return hit[1], hit[2]
+            return hit[1], hit[2], hit[3]
     blocks: list[tuple[str, Any]] = [("system", system_prompt)]
     blocks.extend(("tool", dict(tool)) for tool in tools_ref)
     blocks.extend(("policy", rule) for rule in rules)
     head = pcp.compile_head(blocks, settings=settings)
     oa_tools = tuple(openai_tools(tools_ref))
+    tools_json = json.dumps(oa_tools, separators=(",", ":"), ensure_ascii=False).encode("utf-8") if oa_tools else b""
     with _HEAD_CACHE_LOCK:
-        _HEAD_CACHE[key] = (tools_ref, head, oa_tools)
+        _HEAD_CACHE[key] = (tools_ref, head, oa_tools, tools_json)
         _HEAD_CACHE.move_to_end(key)
         while len(_HEAD_CACHE) > _HEAD_CACHE_MAX:
             _HEAD_CACHE.popitem(last=False)
-    return head, oa_tools
+    return head, oa_tools, tools_json
 
 
 class DirectLoopSession:
@@ -181,6 +182,7 @@ class DirectLoopSession:
         )
         self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools) if cfg.tools else ()
         self._openai_tools_cache: list[dict[str, Any]] | None = None
+        self._openai_tools_json: bytes | None = None
         self._tool_blocks_cache: tuple[tuple[str, dict[str, Any]], ...] | None = None
         self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
         self._mcp_bridge: DirectLoopMcpBridge | None = None
@@ -204,8 +206,7 @@ class DirectLoopSession:
         if not self._tools and self._tool_executor is None:
             self._tools = bridge.tools
             self._tool_executor = bridge.tool_executor
-            self._openai_tools_cache = None
-            self._tool_blocks_cache = None
+            self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
             return
         self.register_tool_provider(bridge.tools, bridge.tool_executor)
 
@@ -226,6 +227,7 @@ class DirectLoopSession:
             if provider_names:
                 self._tools = tuple(merged.values())
                 self._openai_tools_cache = None
+                self._openai_tools_json = None
                 self._tool_blocks_cache = None
             prev = self._tool_executor
             owned = frozenset(provider_names)
@@ -303,9 +305,10 @@ class DirectLoopSession:
             return None
         if self._tools and (self._mcp_bridge is None or self._tools is not self._mcp_bridge.tools):
             return None
-        head, oa_tools = _cached_head_and_tools(sys_prompt, rules, self._plan_settings, self._tools)
+        head, oa_tools, tools_json = _cached_head_and_tools(sys_prompt, rules, self._plan_settings, self._tools)
         if self._openai_tools_cache is None:
             self._openai_tools_cache = list(oa_tools)
+            self._openai_tools_json = tools_json or None
         return head
 
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
@@ -467,7 +470,10 @@ class DirectLoopSession:
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
                 if self._tools:
-                    payload["tools"] = self._cached_openai_tools()
+                    if self._openai_tools_json is not None:
+                        payload["tools"] = self._openai_tools_json
+                    else:
+                        payload["tools"] = self._cached_openai_tools()
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
                 round_finish_reason: str | None = None
@@ -688,97 +694,99 @@ class RecursionLoopAdapter(RouteAdapter):
 
         return bearer_auth_provider(fetch)
 
-    def run(self, request: dict, deadline_at: float) -> dict:
+    def prepare_run(self, request: dict, deadline_at: float):
+        """Validate and launch the in-process handle synchronously; return ``(early_res, exec_fn, abort_fn)``."""
         rid, route = request["request_id"], request["route"]
         model = route["model"]
         if not isinstance(model, str) or not model or model.startswith("-") or any(ch.isspace() for ch in model):
-            return c.result(rid, c.LAUNCH_REFUSED, detail="model")
+            return c.result(rid, c.LAUNCH_REFUSED, detail="model"), None, None
         endpoint = route.get("endpoint") or route.get("base_url") or self._endpoint
         if not isinstance(endpoint, str) or not endpoint:
-            return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing")
+            return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing"), None, None
         try:
             auth_provider = self._auth_provider_for(request)
             for_run = getattr(self._mcp_api, "for_run", None)
             default_api = for_run(rid) if callable(for_run) else self._mcp_api
             mcp_bridge = resolve_direct_loop_mcp(
-                request,
-                self._parent_env,
-                default_api=default_api,
-                default_socket=self._mcp_socket,
-                fallback_executor=self._tool_executor,
+                request, self._parent_env, default_api=default_api,
+                default_socket=self._mcp_socket, fallback_executor=self._tool_executor,
             )
         except c.RouteError as exc:
-            return c.result(rid, exc.code, detail=exc.detail)
+            return c.result(rid, exc.code, detail=exc.detail), None, None
         handle = None
-        caller_cancel = request.get("cancel_event")
         if getattr(self._launcher, "is_in_process", False):
-            try:
-                handle = self._launcher([ENGINE, "--model", model], env={}, shell=False, run_id=rid)
-            except c.RouteError as exc:
-                return c.result(rid, exc.code, detail=exc.detail)
-            except OSError as exc:
-                return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(exc).__name__}")
-        cancel_event = combine_cancel(caller_cancel, getattr(handle, "cancel_event", None) if handle is not None else None)
-        entered = False
-        session: DirectLoopSession | None = None
-        try:
-            cfg = DirectLoopConfig(
-                endpoint=endpoint,
-                local_engine=route.get("local_engine") or self._local_engine,
-                serving_profile=route.get("serving_profile") or self._serving_profile,
-                system_prompt=str(route.get("system_prompt") or self._system_prompt),
-                tools=tuple(route.get("tools", self._tools)),
-                rules=tuple(route.get("rules", self._rules)),
-                facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
-                watermarks=self._watermarks, plan_settings=self._plan_settings,
-                egress_policy=self._egress_policy, stream_limits=self._stream_limits,
-                max_turns=int(route.get("max_turns", self._max_turns)),
-            )
-            session = DirectLoopSession(
-                endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
-                tool_executor=self._tool_executor, clock=self._clock, wall_clock=self._wall,
-                stream_id=rid, mcp_bridge=mcp_bridge,
-            )
-            headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
-            caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
-            handle_delta = getattr(handle, "publish_delta", None) if handle is not None else None
-            if callable(caller_delta) and callable(handle_delta):
-                def _combined_delta(chunk: str) -> None:
-                    handle_delta(chunk)
-                    caller_delta(chunk)
-                on_delta: Callable[[str], None] | None = _combined_delta
-            elif callable(handle_delta):
-                on_delta = handle_delta
-            else:
-                on_delta = caller_delta
-            on_worker = getattr(handle, "track_worker", None) if handle is not None else None
-            on_worker_done = getattr(handle, "worker_done", None) if handle is not None else None
-            enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
-            if callable(enter_loop):
-                enter_loop()
-                entered = True
-            res = session.run_turn(
-                request["prompt"], request_id=rid, connection_id=c.connection_key(route),
-                deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
-                headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
-                on_worker=on_worker, on_worker_done=on_worker_done,
-            )
+            try: handle = self._launcher([ENGINE, "--model", model], env={}, shell=False, run_id=rid)
+            except c.RouteError as exc: return c.result(rid, exc.code, detail=exc.detail), None, None
+            except OSError as exc: return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(exc).__name__}"), None, None
+
+        def _release_handle() -> None:
             if handle is not None:
-                mark_done = getattr(handle, "mark_completed", None)
-                if callable(mark_done):
-                    mark_done(0 if res["code"] is None else (-15 if res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled" else 1))
-            return res
-        except ValueError as exc:
-            if handle is not None and callable(getattr(handle, "mark_completed", None)):
-                handle.mark_completed(1)
-            return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
-        finally:
-            if session is not None: session.close()
-            if handle is not None:
-                if entered and callable(getattr(handle, "exit_loop", None)): handle.exit_loop()
                 release = getattr(self._launcher, "release", None)
                 if callable(release): release(getattr(handle, "run_id", rid))
                 else: handle.close()
+
+        def _abort_handle() -> None:
+            if handle is not None:
+                handle.fence("start_abandoned")
+                writer = getattr(handle, "_output_writer", None)
+                if writer is not None:
+                    handle._output_writer = None
+                    writer.discard_unused()
+            _release_handle()
+
+        def _execute() -> dict:
+            cancel_event = combine_cancel(request.get("cancel_event"), getattr(handle, "cancel_event", None) if handle is not None else None)
+            entered, session = False, None
+            try:
+                cfg = DirectLoopConfig(
+                    endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
+                    serving_profile=route.get("serving_profile") or self._serving_profile,
+                    system_prompt=str(route.get("system_prompt") or self._system_prompt),
+                    tools=tuple(route.get("tools", self._tools)), rules=tuple(route.get("rules", self._rules)),
+                    facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
+                    watermarks=self._watermarks, plan_settings=self._plan_settings,
+                    egress_policy=self._egress_policy, stream_limits=self._stream_limits,
+                    max_turns=int(route.get("max_turns", self._max_turns)),
+                )
+                session = DirectLoopSession(
+                    endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
+                    tool_executor=self._tool_executor, clock=self._clock, wall_clock=self._wall,
+                    stream_id=rid, mcp_bridge=mcp_bridge,
+                )
+                headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
+                caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
+                handle_delta = getattr(handle, "publish_delta", None) if handle is not None else None
+                if callable(caller_delta) and callable(handle_delta):
+                    def on_delta(chunk: str) -> None: handle_delta(chunk); caller_delta(chunk)
+                else:
+                    on_delta = handle_delta if callable(handle_delta) else caller_delta
+                enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
+                if callable(enter_loop): enter_loop(); entered = True
+                res = session.run_turn(
+                    request["prompt"], request_id=rid, connection_id=c.connection_key(route),
+                    deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
+                    headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
+                    on_worker=getattr(handle, "track_worker", None) if handle is not None else None,
+                    on_worker_done=getattr(handle, "worker_done", None) if handle is not None else None,
+                )
+                mark_done = getattr(handle, "mark_completed", None) if handle is not None else None
+                if callable(mark_done):
+                    mark_done(0 if res["code"] is None else (-15 if res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled" else 1))
+                return res
+            except ValueError as exc:
+                mark_done = getattr(handle, "mark_completed", None) if handle is not None else None
+                if callable(mark_done): mark_done(1)
+                return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
+            finally:
+                if session is not None: session.close()
+                if handle is not None and entered and callable(getattr(handle, "exit_loop", None)): handle.exit_loop()
+                _release_handle()
+
+        return None, _execute, _abort_handle
+
+    def run(self, request: dict, deadline_at: float) -> dict:
+        early, exec_fn, _abort = self.prepare_run(request, deadline_at)
+        return early if early is not None or exec_fn is None else exec_fn()
 
 
 def recursion_loop_factory(launcher, clock: Callable[[], float], credentials: Credentials,

@@ -123,6 +123,7 @@ class CrossOSDaemonRegistry:
         self._registry, self._reconciler = registry, reconciler
         self._lock = threading.RLock()
         self._in_mem: dict[str, CrossOSObservedRow] = {}
+        self._pending_persist: set[str] = set()
 
     def get(self, run_id: str) -> CrossOSObservedRow:
         if self._registry is None:
@@ -171,26 +172,69 @@ class CrossOSDaemonRegistry:
     def state(self, run_id: str, new_state: str, detail: str = "", *,
               exit_code: int | None = None) -> CrossOSObservedRow:
         with self._lock:
-            row = replace(self.get(run_id), state=new_state, detail=detail, exit_code=exit_code)
+            cur_row = self.get(run_id)
+            eff_code = cur_row.exit_code if exit_code is None else exit_code
+            row = replace(cur_row, state=new_state, detail=detail, exit_code=eff_code)
             if in_process_run_id(row.unit) is not None:
-                if new_state in ("terminated", "lost_reboot", "unknown"):
+                if new_state == "terminated" and detail == "in_process_ended" and eff_code is None:
+                    meta = self._registry.get_meta(run_id) if self._registry is not None else None
+                    if isinstance(meta, dict) and meta.get("result") is not None:
+                        self._pending_persist.discard(run_id)
+                        self._registry.save_observation(run_id, observed=asdict(row), cgroup=row.unit)
+                        self._in_mem.pop(run_id, None)
+                    else:
+                        self._in_mem[run_id] = row
+                        self._pending_persist.add(run_id)
+                elif new_state in ("terminated", "lost_reboot", "unknown"):
+                    self._pending_persist.discard(run_id)
                     self._registry.save_process_meta(
                         run_id, pid=None, process_create_time=None, pgid=None,
                         cgroup=row.unit, observed=asdict(row),
                     )
-                    if exit_code is not None:
-                        self._registry.save_observation(run_id, observed=asdict(row), exit_code=exit_code)
+                    if eff_code is not None:
+                        self._registry.save_observation(run_id, observed=asdict(row), exit_code=eff_code)
                     self._in_mem.pop(run_id, None)
                 else:
                     self._in_mem[run_id] = row
             else:
-                self._registry.save_observation(run_id, observed=asdict(row), exit_code=exit_code)
+                self._registry.save_observation(run_id, observed=asdict(row), exit_code=eff_code)
             return row
+
+    def persist_in_process_result(self, run_id: str, result: dict[str, Any]) -> bool:
+        """Persist deferred terminal in-process observation + result in one combined SQLite write."""
+        if self._registry is None:
+            return False
+        with self._lock:
+            if run_id not in self._pending_persist:
+                return False
+            self._pending_persist.discard(run_id)
+            row = self._in_mem.pop(run_id, None)
+        if row is None:
+            return False
+        self._registry.save_observation(run_id, observed=asdict(row), result=result, cgroup=row.unit)
+        return True
+
+    def flush_pending(self) -> None:
+        """Persist any deferred terminal in-process observations before daemon shutdown."""
+        if self._registry is None:
+            return
+        with self._lock:
+            pending = list(self._pending_persist)
+            self._pending_persist.clear()
+            rows = [(rid, self._in_mem.pop(rid, None)) for rid in pending]
+        for rid, row in rows:
+            if row is not None:
+                with contextlib.suppress(Exception):
+                    self._registry.save_process_meta(
+                        rid, pid=None, process_create_time=None, pgid=None,
+                        cgroup=row.unit, observed=asdict(row),
+                    )
 
     def request_stop(self, run_id: str) -> None:
         with self._lock:
             row = replace(self.get(run_id), stop_requested=True)
             if in_process_run_id(row.unit) is not None:
+                self._pending_persist.discard(run_id)
                 self._in_mem[run_id] = row
                 self._registry.save_process_meta(
                     run_id, pid=None, process_create_time=None, pgid=None,
@@ -312,7 +356,9 @@ class CrossOSDaemon:
             kt.request_stop(group)
         if kt.confirm(group, 1.0) == EMPTY:
             with self.lock:
-                self.registry.state(run_id, "terminated", "stopped")
+                cur_row = self.registry.get(run_id)
+                if cur_row.state != "terminated":
+                    self.registry.state(run_id, "terminated", "stopped")
         return self.registry.get(run_id)
 
     def cgroup_clear(self, run_id, cgroup) -> bool | None:
@@ -327,3 +373,4 @@ class CrossOSDaemon:
     def close(self) -> None:
         with self.lock:
             self.closed = True
+        self.registry.flush_pending()

@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import sqlite3
-import stat
 import threading
 import time
 import uuid
@@ -29,23 +28,13 @@ from recursion_core.daemon._crossos_proc import (
     read_process_create_time, read_process_zombie_create_time, win32_job_active_processes,
     win32_open_verified_job_leader, win32_open_verified_tree_handles,
 )
-from recursion_core.daemon._crossos_store import (
-    _win32_check_existing_file, _win32_harden_file_dacl, _win32_open_verified_folder,
-)
+from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
 from recursion_core.hostos.persistence import is_native_win32
 
 log = logging.getLogger(__name__)
-RUNS_DB_FILE = "crossos_runs.sqlite3"
-_SCHEMA_SQL = (
-    "CREATE TABLE IF NOT EXISTS crossos_runs ("
-    "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL);"
-    "CREATE TABLE IF NOT EXISTS crossos_run_meta ("
-    "run_id TEXT PRIMARY KEY NOT NULL, pid INTEGER, process_create_time TEXT, pgid INTEGER, "
-    "cgroup TEXT, observed_json TEXT, result_json TEXT, exit_code INTEGER, member_pids_json TEXT, "
-    "updated_at REAL NOT NULL);"
-)
+
 
 @dataclass(frozen=True)
 class CrossOSObservedRow:
@@ -57,117 +46,6 @@ class CrossOSObservedRow:
     stop_requested: bool = False
     exit_code: int | None = None
 
-def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(crossos_run_meta)")}
-    if "member_pids_json" not in cols:
-        conn.execute("ALTER TABLE crossos_run_meta ADD COLUMN member_pids_json TEXT")
-        conn.commit()
-
-def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
-    uid = os.geteuid()
-    try:
-        dinfo = os.lstat(folder)
-    except OSError as exc:
-        raise events_db.StoreError("store_unavailable", f"state_dir_unreadable:{type(exc).__name__}") from None
-    if stat.S_ISLNK(dinfo.st_mode) or not stat.S_ISDIR(dinfo.st_mode):
-        raise events_db.StoreError("state_dir_not_a_folder")
-    if dinfo.st_uid != uid or (dinfo.st_mode & 0o077):
-        raise events_db.StoreError("store_unavailable", "state_dir_permissions_refused")
-    db_path = os.path.join(folder, db_name)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        cand = db_path + suffix
-        try:
-            info = os.lstat(cand)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            raise events_db.StoreError("store_unavailable", "runs_db_unreadable") from None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise events_db.StoreError("store_unavailable", "runs_db_not_regular")
-        if info.st_uid != uid or (info.st_mode & 0o077):
-            raise events_db.StoreError("store_unavailable", "runs_db_permissions_refused")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(db_path, flags, 0o600)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
-                raise events_db.StoreError("store_unavailable", "runs_db_invalid")
-            if info.st_mode & 0o077:
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    except events_db.StoreError:
-        raise
-    except OSError as exc:
-        raise events_db.StoreError("store_unavailable", f"runs_db_open:{type(exc).__name__}") from None
-    return db_path
-
-def _posix_tighten_sidecars(db_path: str) -> None:
-    uid = os.geteuid()
-    for suffix in ("", "-wal", "-shm"):
-        cand = db_path + suffix
-        try:
-            info = os.lstat(cand)
-        except OSError:
-            continue
-        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077):
-            with contextlib.suppress(OSError):
-                os.chmod(cand, 0o600)
-def _init_runs_conn(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-    try:
-        for stmt in (
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=FULL",
-            "PRAGMA busy_timeout=5000",
-            "PRAGMA wal_autocheckpoint=4000",
-        ):
-            conn.execute(stmt)
-        conn.executescript(_SCHEMA_SQL)
-        _ensure_meta_columns(conn)
-        conn.commit()
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connection, str]:
-    if events_db.fcntl is None and not is_native_win32():
-        raise events_db.StoreError("unsupported_platform")
-    events_db._refuse_sqlite_wal_bug()
-    try:
-        folder = os.path.abspath(os.fspath(state_dir))
-    except TypeError:
-        raise events_db.StoreError("state_dir_not_a_folder") from None
-    if not os.path.isdir(folder):
-        raise events_db.StoreError("state_dir_not_a_folder")
-
-    db_path = os.path.join(folder, RUNS_DB_FILE)
-    if is_native_win32():
-        real, dir_h, sid, allowed_owners, sddl = _win32_open_verified_folder(folder)
-        try:
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                _win32_check_existing_file(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, "store_path")
-            _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE, sid, allowed_owners, sddl, create_if_missing=True)
-            conn = _init_runs_conn(db_path)
-            for suffix in ("", "-wal", "-shm"):
-                _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
-            return conn, db_path
-        except events_db.StoreError:
-            raise
-        except sqlite3.Error as exc:
-            raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
-        finally:
-            real.release_handle(dir_h)
-
-    db_path = _posix_verify_and_prepare_runs_db(folder, RUNS_DB_FILE)
-    try:
-        conn = _init_runs_conn(db_path)
-    except sqlite3.Error as exc:
-        raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
-    _posix_tighten_sidecars(db_path)
-    return conn, db_path
 
 def adopt_persisted_process(
     *, run_id: str, cgroup: str, pid: int, create_time: str,
@@ -274,12 +152,15 @@ def adopt_persisted_process(
 class DurableLocalRunRegistry(InMemoryRunRegistry):
     """SQLite-backed durable ``RunRegistry`` preserving runs, client keys, and process metadata."""
 
-    def __init__(self, state_dir: str | os.PathLike[str], *, processes: Callable[[int], bool] | None = None) -> None:
+    def __init__(self, state_dir: str | os.PathLike[str], *, processes: Callable[[int], bool] | None = None,
+                 defer_ephemeral_runs: bool = False) -> None:
         self._db_lock = threading.RLock()
         self._ephemeral_sync_tls = threading.local()
         self._conn: sqlite3.Connection | None = None
         self._initialized = False
         self._meta: dict[str, dict[str, Any]] = {}
+        self._deferred_runs: dict[str, dict[str, Any]] = {}
+        self._defer_ephemeral_runs = bool(defer_ephemeral_runs)
         conn, db_path = _open_runs_sqlite(state_dir)
         self._db_path = db_path
         try:
@@ -372,23 +253,41 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def _store(self, rec: dict) -> None:
         if self._initialized:
+            rid, state = rec["run_id"], rec.get("state")
+            if (
+                self._defer_ephemeral_runs
+                and is_in_process_engine(rec.get("engine"))
+                and state in ("starting", "running")
+                and not rec.get("start_key")
+            ):
+                commit_now = False
+                with self._db_lock:
+                    if state == "running":
+                        obs = (self._meta.get(rid) or {}).get("observed")
+                        if isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot"):
+                            commit_now = True
+                        else:
+                            self._deferred_runs[rid] = _copy_record(rec)
+                    else:
+                        self._deferred_runs.pop(rid, None)
+                if not commit_now:
+                    super()._store(rec)
+                    return
             payload, now = json.dumps(rec, sort_keys=True), time.time()
-            ephemeral = (
-                is_in_process_engine(rec.get("engine"))
-                and rec.get("state") in ("starting", "running")
-                and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0)
-            )
+            ephemeral = (is_in_process_engine(rec.get("engine")) and state in ("starting", "running")
+                         and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0))
             with self._db_lock:
+                self._deferred_runs.pop(rid, None)
                 stopped_meta: dict[str, Any] | None = None
                 def _write_run() -> None:
                     nonlocal stopped_meta
                     self._conn.execute(
                         "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
                         "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
-                        (rec["run_id"], payload, now),
+                        (rid, payload, now),
                     )
-                    if rec.get("state") == "stopped":
-                        cur = dict(self._meta.get(rec["run_id"]) or {"run_id": rec["run_id"]})
+                    if state == "stopped":
+                        cur = dict(self._meta.get(rid) or {"run_id": rid})
                         cg = rec.get("cgroup") or cur.get("cgroup") or ""
                         cur["cgroup"] = cg
                         prev = cur.get("observed") if isinstance(cur.get("observed"), dict) else {}
@@ -397,11 +296,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                             if prev.get("state") in ("terminated", "lost_reboot")
                             else {"state": "terminated", "detail": "stopped", "unit": cg, "stop_requested": True}
                         )
-                        self._persist_meta_locked(rec["run_id"], cur, commit=False)
+                        self._persist_meta_locked(rid, cur, commit=False)
                         stopped_meta = cur
                 self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
-                if stopped_meta is not None:
-                    self._meta[rec["run_id"]] = _copy_record(stopped_meta)
+                if stopped_meta is not None: self._meta[rid] = _copy_record(stopped_meta)
         super()._store(rec)
 
     def save_process_meta(
@@ -436,20 +334,32 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             cur["clean_shutdown"] = bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
-    def save_observation(self, run_id: str, *, observed: dict[str, Any],
-                         result: dict[str, Any] | None = None, exit_code: int | None = None) -> None:
+    def save_observation(self, run_id: str, *, observed: dict[str, Any] | None = None,
+                         result: dict[str, Any] | None = None, exit_code: int | None = None,
+                         cgroup: str | None = None) -> None:
+        obs_copy = _copy_record(observed) if observed is not None else None
+        res_copy = _copy_record(result) if result is not None else None
+        obs_s = json.dumps(obs_copy, sort_keys=True) if obs_copy is not None else None
+        res_s = json.dumps(res_copy, sort_keys=True) if res_copy is not None else None
         with self._db_lock:
-            cur = dict(self._meta.get(run_id) or {"run_id": run_id})
-            cur["observed"] = _copy_record(observed)
-            if result is not None: cur["result"] = _copy_record(result)
+            existing = self._meta.get(run_id)
+            if obs_copy is None and (not isinstance(existing, dict) or not isinstance(existing.get("observed"), dict)):
+                return
+            cur = dict(existing or {"run_id": run_id})
+            if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
+            if obs_copy is not None: cur["observed"] = obs_copy
+            if res_copy is not None: cur["result"] = res_copy
             if exit_code is not None: cur["exit_code"] = int(exit_code)
-            self._persist_meta_locked(run_id, cur)
+            self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s, copy_cur=False)
 
-    def _persist_meta_locked(self, run_id: str, cur: dict[str, Any], *, commit: bool = True) -> None:
+    def _persist_meta_locked(
+        self, run_id: str, cur: dict[str, Any], *, commit: bool = True,
+        obs_s: str | None = None, res_s: str | None = None, copy_cur: bool = True,
+    ) -> None:
         if self._conn is None: return
         obs = cur.get("observed")
-        obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
-        res_s = json.dumps(cur["result"], sort_keys=True) if cur.get("result") is not None else None
+        if obs_s is None and obs is not None: obs_s = json.dumps(obs, sort_keys=True)
+        if res_s is None and cur.get("result") is not None: res_s = json.dumps(cur["result"], sort_keys=True)
         mem_list, clean_sd, job_name = (cur.get("member_pids") or []), bool(cur.get("clean_shutdown")), cur.get("job_name")
         mem_s: str | None = None
         if mem_list or clean_sd or job_name:
@@ -471,8 +381,18 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             return
         is_stop = isinstance(obs, dict) and bool(obs.get("stop_requested"))
         relax = in_process_run_id(cur.get("cgroup")) is not None and not is_stop
-        self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=lambda: self._conn.execute(sql, args))
-        self._meta[run_id] = _copy_record(cur)
+        deferred_run = self._deferred_runs.get(run_id)
+        def _write_both() -> None:
+            if deferred_run is not None:
+                self._conn.execute(
+                    "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
+                    (run_id, json.dumps(deferred_run, sort_keys=True), args[-1]),
+                )
+            self._conn.execute(sql, args)
+        self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=_write_both)
+        if deferred_run is not None: self._deferred_runs.pop(run_id, None)
+        self._meta[run_id] = _copy_record(cur) if copy_cur else cur
 
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._db_lock:
@@ -487,6 +407,19 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def close(self) -> None:
         with self._db_lock:
+            if self._conn is not None and self._deferred_runs:
+                now = time.time()
+                pending = list(self._deferred_runs.items())
+                self._deferred_runs.clear()
+                with contextlib.suppress(events_db.StoreError, sqlite3.Error):
+                    self._commit_with_sync_locked(
+                        relax=False, err_prefix="runs_db_close",
+                        write_fn=lambda: self._conn.executemany(
+                            "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
+                            "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
+                            [(rid, json.dumps(r, sort_keys=True), now) for rid, r in pending],
+                        ),
+                    )
             conn, self._conn = self._conn, None
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error): conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -786,7 +719,5 @@ class CrossOSObservationRegistry:
         )
 
 
-__all__ = [
-    "CrossOSExitReconciler", "CrossOSObservationRegistry", "CrossOSObservedRow",
-    "DurableLocalRunRegistry", "RUNS_DB_FILE", "adopt_persisted_process",
-]
+__all__ = ["CrossOSExitReconciler", "CrossOSObservationRegistry", "CrossOSObservedRow",
+           "DurableLocalRunRegistry", "RUNS_DB_FILE", "adopt_persisted_process"]

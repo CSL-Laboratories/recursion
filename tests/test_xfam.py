@@ -359,7 +359,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         state_dir, runtime_dir = root / "state", root / "runtime"
         routes_toml = _write_xfam_routes_toml(root)
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             self.assertIsInstance(rt.store, EventStore)
             self.assertGreaterEqual(rt.store.epoch, 1)
 
@@ -442,7 +442,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         if os.name != "nt":
             os.chmod(cfg_dir, 0o700)
 
-        with compose_local_runtime(state_dir, runtime_dir) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, config_dir=Path(tmp_dir) / "config") as rt:
             live_ep = rt.endpoint_path
             with prepare_engine_mcp(
                 "claude_code",
@@ -495,7 +495,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         state_dir, runtime_dir = root / "state", root / "runtime"
         routes_toml = _write_xfam_routes_toml(root)
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             run_ids: list[str] = []
             try:
                 with prepare_engine_mcp("claude_code", {"route": {"mcp_socket": rt.endpoint_path}}, {}) as mcp_inj:
@@ -601,7 +601,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         expected_reqs = 0
 
         # Real routes.toml (grok OS subprocess) + default wired recursion_loop SSE: zero injected starter!
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=bench_env) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=bench_env, config_dir=root_dir / "config") as rt:
             self.assertIsInstance(rt.store, EventStore)
             transport_kind = rt.transport_kind
             no_injected_starter = all(
@@ -717,7 +717,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         routes_toml = _write_xfam_routes_toml(root, stop_flag=stop_flag)
         state_dir, runtime_dir = root / "state", root / "runtime"
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             run_ids: list[str] = []
             try:
                 with rt.checked_api() as api:

@@ -26,6 +26,7 @@ from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp._ext_dispatch import AllowlistedMcpServer, ExtensionRuntime
 from recursion_core.control.mcp._ext_plugins import PluginToolRegistry, build_plugin_effect
 from recursion_core.control.mcp.client import McpClient
+from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.daemon.launcher import PlatformUnsupported
 from recursion_core.daemon.plugins import PluginHost
@@ -700,7 +701,10 @@ class HarnessExtensionsProbe(unittest.TestCase):
                 plugin_host_used = rt.plugins is not None and loaded_count > 0
 
             proc, client = _start_live_mcp_stdio(self, rt.endpoint_path)
-            if not FREE_THREADED:
+            if FREE_THREADED:
+                init_echo = client.call_tool("plugin_bench_ext_echo", {"v": "compose"})
+                self.assertEqual((init_echo["isError"], init_echo["structuredContent"]["result"]), (False, {"echo": "compose"}))
+            else:
                 stdio_refused = client.call_tool("recursion_plugin_tool_call", {
                     "plugin_id": "bench_ext", "tool_name": "echo", "arguments": {"v": "x"},
                 })
@@ -711,28 +715,36 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
             def _one_load(idx: int) -> float:
                 nonlocal tool_inventory_count, loaded_count
-                t0 = time.perf_counter()
-                if FREE_THREADED:
-                    active_host = rt.plugins if sys.platform.startswith("linux") else plugins_reg.plugin_host
-                    self.assertIsNotNone(active_host)
-                    self.assertIs(plugins_reg.plugin_host, active_host)
-                    if sys.platform.startswith("linux"):
-                        self.assertIs(active_host, rt.plugins)
-                    self.assertFalse(plugins_reg.has_unmanaged_tools())
-                    added = plugins_reg.bind_plugin_host(active_host)
-                    active_n = len(active_host.loader.active_plugins()) if active_host.loader is not None else 0
-                    self.assertGreaterEqual(added, 7)
-                    self.assertEqual((active_n, added), (2, 7))
-                    loaded_count = active_n
-                table = extension_tools.composed_extension_tool_table(rt.control)
-                polyglot_abi.admit(polyglot_abi.Declaration(needs=("plugin.tool",)),
-                                   polyglot_abi.HostGrant(capabilities=("plugin.read", "plugin.tool"))).check_use("plugin.tool")
-                listed = client.list_tools(deadline_s=5.0)
-                if FREE_THREADED:
-                    echo_ans = client.call_tool("plugin_bench_ext_echo", {"v": str(idx)})
-                    self.assertEqual((echo_ans["isError"], echo_ans["structuredContent"]["result"]), (False, {"echo": str(idx)}))
-                cm = client.call_tool("recursion_codemode_run_cell", {"source": "result = inputs['x'] + 1", "inputs": {"x": idx}, "grants": "kv.x"})
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                fresh_host = None
+                try:
+                    t0 = time.perf_counter()
+                    if FREE_THREADED:
+                        if sys.platform.startswith("linux"):
+                            fresh_host = build_crossos_plugin_host(state_dir, config_dir=plugin_cfg["config_dir"])
+                            assert fresh_host is not None and fresh_host.loader is not None
+                            added = plugins_reg.bind_plugin_host(fresh_host)
+                            active_n = len(fresh_host.loader.active_plugins())
+                        else:
+                            ldr, _loaded, added = _bind_nonlinux_loader_adapter(plugin_cfg, registry=plugins_reg)
+                            active_n = len(ldr.active_plugins())
+                        self.assertFalse(plugins_reg.has_unmanaged_tools())
+                        self.assertEqual((active_n, added), (2, 7))
+                        loaded_count = active_n
+                    table = extension_tools.composed_extension_tool_table(rt.control)
+                    polyglot_abi.admit(polyglot_abi.Declaration(needs=("plugin.tool",)),
+                                       polyglot_abi.HostGrant(capabilities=("plugin.read", "plugin.tool"))).check_use("plugin.tool")
+                    listed = client.list_tools(deadline_s=5.0)
+                    if FREE_THREADED:
+                        echo_ans = client.call_tool("plugin_bench_ext_echo", {"v": str(idx)})
+                        self.assertEqual((echo_ans["isError"], echo_ans["structuredContent"]["result"]), (False, {"echo": str(idx)}))
+                    cm = client.call_tool("recursion_codemode_run_cell", {"source": "result = inputs['x'] + 1", "inputs": {"x": idx}, "grants": "kv.x"})
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                finally:
+                    if fresh_host is not None:
+                        try:
+                            plugins_reg.bind_plugin_host(rt.plugins)
+                        finally:
+                            fresh_host.close()
                 tool_inventory_count = len(listed)
                 self.assertEqual(len(listed), len(table))
                 if FREE_THREADED:

@@ -95,7 +95,7 @@ class _CrossOSStarter:
         self._routes = dict(routes or {})
         self._kill_tree = kill_tree
         self._reconciler = reconciler
-        self._route_starter = self._state_dir = self._ensure_engine_mcp = None
+        self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = None
         self.results: dict[str, dict[str, Any]] = {}
         self.failures: dict[str, dict[str, Any]] = {}
         self._result_observers = ResultObserverRegistry()
@@ -125,6 +125,8 @@ class _CrossOSStarter:
             if run_id in self._notified_results:
                 return
             self._notified_results.add(run_id)
+        if callable(self._revoke_grant):
+            self._revoke_grant(run_id)
         if self._reconciler is not None:
             registry = self._reconciler._registry
             meta = registry.get_meta(run_id) or {}
@@ -623,6 +625,7 @@ def compose_local_runtime(
         )
 
         def _on_stop_settled(run_id: str) -> None:
+            engine_mcp_server.revoke_grant(run_id)
             ans = {"code": "stopped", "run_id": run_id, "state": "stopped", "repeat": True}
             control._flight_observers.notify("run.stop", {"run_id": run_id}, ans)
             control._run_observers.notify("run.stop", {"run_id": run_id}, ans)

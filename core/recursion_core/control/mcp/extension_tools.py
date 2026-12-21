@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -62,6 +63,7 @@ __all__ = [
     "PluginToolRegistry",
     "RegisteredPluginTool",
     "build_computer_use_effect",
+    "cached_direct_loop_tool_bundle",
     "composed_extension_tool_table",
     "computer_use_arguments_digest",
     "dispatch",
@@ -422,6 +424,54 @@ def composed_extension_tool_table(
             seen.add(tool.name)
             base.append(tool)
     return tuple(base)
+
+
+_DIRECT_BRIDGE_CACHE_LOCK = threading.Lock()
+_DIRECT_BRIDGE_CACHE: dict[
+    tuple[bool, bool], tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]],
+] = {}
+
+
+def cached_direct_loop_tool_bundle(
+    api: Any, *, is_socket: bool, extensions_enabled: bool, environ: Mapping[str, str] | None = None,
+) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
+    """Return ``(raw_tools, openai_defs, tool_names)``, caching immutable static tool sets."""
+    if not is_socket:
+        prov = _provider_for_api(api) if extensions_enabled else None
+        rt = getattr(prov, "runtime", None) if prov is not None else None
+        has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
+        if not has_dyn:
+            want_host = _host_tools_env_flag(environ) if extensions_enabled else False
+            if want_host is None and rt is not None and rt.host_tools_enabled:
+                want_host = True
+            key = (extensions_enabled, bool(want_host))
+            with _DIRECT_BRIDGE_CACHE_LOCK:
+                cached = _DIRECT_BRIDGE_CACHE.get(key)
+            if cached is not None:
+                return cached
+            raw_tools = (
+                composed_extension_tool_table(api, query_api=False, include_host_tools=bool(want_host), environ=environ)
+                if extensions_enabled
+                else mcp_table.tool_table()
+            )
+            openai_defs = tuple(
+                {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
+                for t in raw_tools
+            )
+            entry = (raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs))
+            with _DIRECT_BRIDGE_CACHE_LOCK:
+                _DIRECT_BRIDGE_CACHE.setdefault(key, entry)
+            return entry
+    raw_tools = (
+        composed_extension_tool_table(api, query_api=is_socket, environ=environ)
+        if extensions_enabled
+        else mcp_table.tool_table()
+    )
+    openai_defs = tuple(
+        {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
+        for t in raw_tools
+    )
+    return raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs)
 
 
 def _format_outcome(method: str, result: Any) -> dict[str, Any]:

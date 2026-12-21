@@ -73,25 +73,44 @@ def _line_writer(stderr: Any) -> Callable[[dict], None]:
     return lambda event: _stderr_line(stderr, event)
 
 
-_USAGE_DETAIL = "usage: python -m recursion_core.control.mcp [--socket <path>]"
+_USAGE_DETAIL = "usage: python -m recursion_core.control.mcp [--socket <path>] [--lineage-file <path>]"
 _MAX_SOCKET_ARG_LEN = 4096
 
 
-def _parse_argv(argv: list[str]) -> tuple[str | None, bool]:
-    """Parse optional ``--socket <path>``; return ``(socket_override, ok)``."""
-    if not argv:
-        return None, True
-    if len(argv) == 2 and argv[0] == "--socket":
-        target = argv[1]
-        if (
-            isinstance(target, str)
-            and target
-            and len(target) <= _MAX_SOCKET_ARG_LEN
-            and not target.startswith("-")
-            and not any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in target)
-        ):
-            return target, True
-    return None, False
+def _valid_path_arg(target: object) -> bool:
+    return (
+        isinstance(target, str)
+        and bool(target)
+        and len(target) <= _MAX_SOCKET_ARG_LEN
+        and not target.startswith("-")
+        and not any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in target)
+    )
+
+
+def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, bool]:
+    """Parse optional ``--socket <path>`` and ``--lineage-file <path>``; return ``(sock, lineage, ok)``."""
+    socket_override: str | None = None
+    lineage_file: str | None = None
+    idx = 0
+    while idx < len(argv):
+        flag = argv[idx]
+        if idx + 1 >= len(argv):
+            return None, None, False
+        val = argv[idx + 1]
+        if not _valid_path_arg(val):
+            return None, None, False
+        if flag == "--socket":
+            if socket_override is not None:
+                return None, None, False
+            socket_override = val
+        elif flag == "--lineage-file":
+            if lineage_file is not None:
+                return None, None, False
+            lineage_file = val
+        else:
+            return None, None, False
+        idx += 2
+    return socket_override, lineage_file, True
 
 
 def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None, stdin: Any = None,
@@ -99,7 +118,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     argv = sys.argv[1:] if argv is None else argv
     line = _line_writer(stderr)
     occupy_standard_fds()  # before any socket: a hole at fd 0, 1 or 2 would be taken by the next open
-    socket_override, argv_ok = _parse_argv(list(argv))
+    socket_override, lineage_file, argv_ok = _parse_argv(list(argv))
     if not argv_ok:
         line({"code": "usage", "detail": _USAGE_DETAIL})
         return EXIT_USAGE
@@ -112,12 +131,38 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
         merged[socket_check.ENV_CONTROL_SOCKET] = socket_override
         effective_env = merged
     try:  # an interrupt anywhere after the usage check, the socket check's read included, is status 130
-        return _run(effective_env, stdin, stdout, check, line)
+        return _run(effective_env, stdin, stdout, check, line, lineage_file=lineage_file)
     except KeyboardInterrupt:  # the client interrupted us: calls already sent to the daemon go on there
         return EXIT_INTERRUPTED
 
 
-def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line: Callable[[dict], None]) -> int:
+def _run(
+    environ: Mapping[str, str] | None,
+    stdin: Any,
+    stdout: Any,
+    check,
+    line: Callable[[dict], None],
+    *,
+    lineage_file: str | None = None,
+) -> int:
+    caller_grant: str | None = None
+    env_src = os.environ if environ is None else environ
+    env_lineage = env_src.get("RECURSION_MCP_LINEAGE_FILE")
+    if env_lineage is not None and env_lineage != "":
+        if lineage_file is not None and lineage_file != env_lineage:
+            line({"code": "socket_check_failed", "reason": "lineage_file_invalid", "detail": "lineage_file_conflict"})
+            return EXIT_REFUSED
+        lineage_file = env_lineage
+    if lineage_file is not None:
+        from recursion_core.daemon._mcp_grants import read_verified_lineage_grant
+        from recursion_core.routes._mcp_inject import McpInjectionError
+
+        try:
+            caller_grant = read_verified_lineage_grant(lineage_file)
+        except (McpInjectionError, OSError, ValueError) as exc:
+            detail = exc.detail if isinstance(exc, McpInjectionError) else type(exc).__name__
+            line({"code": "socket_check_failed", "reason": "lineage_file_invalid", "detail": detail})
+            return EXIT_REFUSED
     active_check = (
         _local_client.check_local
         if check is socket_check.check and (
@@ -128,7 +173,10 @@ def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line
         else check
     )
     try:
-        api = active_check(environ)
+        if caller_grant is not None and active_check in (_local_client.check_local, socket_check.check):
+            api = active_check(environ, caller_grant=caller_grant)
+        else:
+            api = active_check(environ)
     except socket_check.SocketCheckFailed as exc:
         line({"code": "socket_check_failed", "reason": exc.reason, "detail": exc.detail})
         return EXIT_REFUSED

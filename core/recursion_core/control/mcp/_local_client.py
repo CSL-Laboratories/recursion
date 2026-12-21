@@ -186,13 +186,24 @@ def check_local(
     *,
     make_api: Callable[[str], Any] | None = None,
     win32_api: object | None = None,
+    caller_grant: str | None = None,
 ) -> Any:
     """Verify the local control endpoint and run the canonical ``run.list`` liveness probe."""
     target = default_local_endpoint(environ)
     if target is None:
         if _is_crossos_default_platform():
             raise SocketCheckFailed("endpoint_unavailable", _missing_endpoint_detail())
-        return socket_check.check(environ) if make_api is None else socket_check.check(environ, make_api=make_api)
+        if make_api is None:
+            return (
+                socket_check.check(environ, caller_grant=caller_grant)
+                if caller_grant is not None
+                else socket_check.check(environ)
+            )
+        return (
+            socket_check.check(environ, make_api=make_api, caller_grant=caller_grant)
+            if caller_grant is not None
+            else socket_check.check(environ, make_api=make_api)
+        )
 
     if _has_bad_path_chars(target) or len(target) > 4096 or target.endswith(("/", "\\")):
         raise SocketCheckFailed("endpoint_insecure", "endpoint path is invalid")
@@ -215,10 +226,14 @@ def check_local(
 
     if info["transport"] == TRANSPORT_UNIX:
         socket_check.check_path(info["path"])
-        api = CheckedSocketAPI(info["path"]) if make_api is None else make_api(info["path"])
+        api = (
+            CheckedSocketAPI(info["path"], caller_grant=caller_grant)
+            if make_api is None
+            else make_api(info["path"])
+        )
     else:
         api = (
-            CheckedLocalControlAPI(info["path"], win32_api=win32_api)
+            CheckedLocalControlAPI(info["path"], win32_api=win32_api, caller_grant=caller_grant)
             if make_api is None
             else make_api(info["path"])
         )

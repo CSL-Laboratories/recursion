@@ -5,7 +5,11 @@ Python standard library only; pure 7-bit ASCII, zero external network calls.
 
 from __future__ import annotations
 
+import collections
+import logging
 import os
+import threading
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -44,12 +48,144 @@ from recursion_core.workspace._flight_schema import (
 from recursion_core.workspace._types import FlightBundle, canonical_json
 
 __all__ = [
+    "PrelimBundleQueue",
     "handle_grade",
     "handle_list",
     "handle_record",
     "handle_replay",
     "handle_status",
 ]
+
+_log = logging.getLogger(__name__)
+
+
+class PrelimBundleQueue:
+    """Bounded async writer for non-terminal in-process ``run.start`` preliminary bundles.
+
+    Skips preliminary disk writes whenever ``on_run_result`` has already finalized ``run_id``,
+    drains deterministically on flight queries, and closes cleanly with balanced flight ops.
+    """
+
+    def __init__(self, ctrl: Any, *, max_pending: int = 256, coalesce_s: float = 0.015) -> None:
+        self._ctrl = ctrl
+        self._max_pending = max_pending
+        self._coalesce_s = max(0.0, float(coalesce_s))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
+        self._pending = 0
+        self._draining = False
+        self._closed = False
+        self._worker: threading.Thread | None = None
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._pending > 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._closed = False
+            self._draining = False
+
+    def submit(self, valid_id: str, snapshot: dict[str, Any], failed: bool, *, finalized: bool = False) -> bool:
+        if not self._ctrl._service.enter_flight_op():
+            return False
+        ready_at = 0.0 if finalized else (time.monotonic() + self._coalesce_s)
+        with self._lock:
+            if self._closed or len(self._queue) >= self._max_pending:
+                self._ctrl._service.leave_flight_op()
+                return False
+            item = (valid_id, snapshot, failed, ready_at, finalized)
+            if finalized:
+                self._queue.appendleft(item)
+            else:
+                self._queue.append(item)
+            self._pending += 1
+            if self._worker is None or not self._worker.is_alive():
+                t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
+                self._worker = t
+                try:
+                    t.start()
+                except RuntimeError:
+                    if finalized:
+                        self._queue.popleft()
+                    else:
+                        self._queue.pop()
+                    self._pending -= 1
+                    self._worker = None
+                    self._ctrl._service.leave_flight_op()
+                    return False
+            self._cond.notify()
+            return True
+
+    def _run(self) -> None:
+        ctrl = self._ctrl
+        while True:
+            with self._lock:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if not self._queue and self._closed:
+                    self._worker = None
+                    return
+                if not self._closed and not self._draining and not self._queue[0][4]:
+                    wait_s = self._queue[0][3] - time.monotonic()
+                    if wait_s > 0:
+                        self._cond.wait(wait_s)
+                        continue
+                valid_id, snapshot, failed, _ready_at, finalized = self._queue.popleft()
+            try:
+                if finalized:
+                    ctrl._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=False)
+                else:
+                    with ctrl._lock:
+                        already_final = valid_id in ctrl._finalized_runs
+                    if not already_final:
+                        ctrl._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=True)
+            except Exception:  # noqa: BLE001 - fail-safe background preliminary commit
+                _log.debug("async prelim flight bundle skipped for %s", valid_id, exc_info=True)
+            finally:
+                if finalized:
+                    with ctrl._lock:
+                        ctrl._finalizing_runs.discard(valid_id)
+                ctrl._service.leave_flight_op()
+                with self._lock:
+                    self._pending = max(0, self._pending - 1)
+                    if self._pending == 0:
+                        self._draining = False
+                        self._cond.notify_all()
+
+    def drain(self, timeout_s: float = 2.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._lock:
+            if self._pending > 0:
+                self._draining = True
+                self._cond.notify_all()
+            while self._pending > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                self._cond.wait(rem)
+
+    def close(self) -> None:
+        with self._lock:
+            has_final = any(item[4] for item in self._queue)
+        if has_final:
+            self.drain(timeout_s=1.0)
+        with self._lock:
+            self._closed = True
+            dropped_items = list(self._queue)
+            dropped = len(dropped_items)
+            self._queue.clear()
+            self._pending = max(0, self._pending - dropped)
+            worker = self._worker
+            self._cond.notify_all()
+        for valid_id, _snap, _failed, _ready, finalized in dropped_items:
+            if finalized:
+                with self._ctrl._lock:
+                    self._ctrl._finalizing_runs.discard(valid_id)
+            self._ctrl._service.leave_flight_op()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2.0)
 
 
 def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str, Any]:

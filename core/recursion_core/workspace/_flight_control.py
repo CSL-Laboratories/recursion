@@ -103,6 +103,7 @@ class DaemonFlightController:
         self._in_memory_evicted = 0
         self._tbw1_rotations = 0
         self._recorder: flight_recorder.CausalFlightRecorder | None = None
+        self._prelim = flight_handlers.PrelimBundleQueue(self)
 
     @property
     def budget_bytes(self) -> int: return self._budget_bytes
@@ -134,6 +135,7 @@ class DaemonFlightController:
                          self._early_results, self._finalized_runs, self._pre_start_snapshots):
                 coll.clear()
             self._recorder = None
+        self._prelim.reset()
 
     def attach(self, context: Any) -> None:
         control = getattr(context, "control", None) if context is not None else None
@@ -163,6 +165,7 @@ class DaemonFlightController:
 
     def stop(self, context: Any = None) -> None:
         del context
+        self._prelim.close()
         with self._lock:
             control, self._control = self._control, None
             starter, self._starter = self._starter, None
@@ -401,6 +404,8 @@ class DaemonFlightController:
     def _load_bundle(
         self, bundle_id: str, *, cold_reload: bool = False,
     ) -> tuple[FlightBundle | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        if self._prelim.has_pending():
+            self._prelim.drain(timeout_s=2.0)
         with self._lock:
             if not cold_reload and bundle_id in self._bundles:
                 self._bundles.move_to_end(bundle_id)
@@ -673,6 +678,10 @@ class DaemonFlightController:
                         finalized_now = False
                     snapshot = {**record, "manifest": dict(record["manifest"]), "events": list(record["events"])}
                 try:
+                    if engine == "recursion_loop" and t0_snap is None and not failed:
+                        if self._prelim.submit(valid_id, snapshot, False, finalized=finalized_now):
+                            finalized_now = False
+                            return
                     if finalized_now and code != "start_failed":
                         self._attach_t1_diff(snapshot)
                     self._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=(not finalized_now))
@@ -763,6 +772,8 @@ class DaemonFlightController:
             detail = "daemon_closing" if getattr(self._service, "_stopping", False) else "service_starting"
             return {"code": "unavailable", "detail": detail}
         try:
+            if self._prelim.has_pending():
+                self._prelim.drain(timeout_s=2.0)
             if method == "flight.status":
                 return self.handle_status(params)
             if method == "flight.list":

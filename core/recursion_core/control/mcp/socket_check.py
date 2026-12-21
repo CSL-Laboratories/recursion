@@ -129,9 +129,10 @@ class CheckedSocketAPI:
     """``SocketAPI`` with steps 3 and 4 repeated before every call, and a frame the transport would refuse
     answered ``delivered: false`` before anything is written."""
 
-    def __init__(self, path: str, *, socket_api: Any = None) -> None:
+    def __init__(self, path: str, *, socket_api: Any = None, caller_grant: str | None = None) -> None:
         self.path = path
-        self._api = socket_api if socket_api is not None else SocketAPI(path)
+        self._caller_grant = caller_grant
+        self._api = socket_api if socket_api is not None else SocketAPI(path, caller_grant=caller_grant)
 
     def call(self, method: str, params: dict | None = None) -> dict:
         try:
@@ -140,8 +141,11 @@ class CheckedSocketAPI:
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"socket_check:{exc.reason}"}
         if params is not None and not isinstance(params, Mapping):
             return {"code": UNAVAILABLE, "delivered": False, "detail": "request:params_not_an_object"}
+        frame: dict[str, Any] = {"op": "control", "method": method, "params": dict(params or {})}
+        if self._caller_grant is not None:
+            frame["caller_grant"] = self._caller_grant
         try:  # the frame SocketAPI.call writes (control/client.py), encoded as the transport encodes it
-            encode_frame({"op": "control", "method": method, "params": dict(params or {})})
+            encode_frame(frame)
         except FrameError as exc:
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"request:{exc}"}
         except (ValueError, TypeError) as exc:  # a string UTF-8 cannot carry (a lone surrogate), a value JSON cannot
@@ -149,13 +153,21 @@ class CheckedSocketAPI:
         return self._api.call(method, params)
 
 
-def check(environ: Mapping[str, str] | None = None, *,
-          make_api: Callable[[str], Any] = CheckedSocketAPI) -> Any:
+def check(
+    environ: Mapping[str, str] | None = None,
+    *,
+    make_api: Callable[[str], Any] = CheckedSocketAPI,
+    caller_grant: str | None = None,
+) -> Any:
     """All five steps; returns the API the server forwards to, or raises ``SocketCheckFailed``."""
 
     path = locate(environ)
     check_path(path)
-    api = make_api(path)
+    api = (
+        CheckedSocketAPI(path, caller_grant=caller_grant)
+        if caller_grant is not None and make_api is CheckedSocketAPI
+        else make_api(path)
+    )
     answer = api.call(PROBE[0], dict(PROBE[1]))
     code = answer.get("code") if isinstance(answer, dict) else None
     if not isinstance(code, str) or code == UNAVAILABLE:

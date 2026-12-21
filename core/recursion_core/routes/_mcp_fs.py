@@ -12,7 +12,7 @@ ownership, protected DACL, and single hard-link count before returning.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
 import os
 import secrets
@@ -31,6 +31,7 @@ __all__ = [
     "read_verified_ephemeral_json",
     "render_grok_mcp_toml",
     "validate_ephemeral_grok_home",
+    "write_ephemeral_bundle",
     "write_ephemeral_config",
 ]
 
@@ -89,14 +90,14 @@ def _check_posix_base_stat(st: Any) -> None:
 
 
 def _posix_rollback(
-    base_fd: int, sub_fd: int, sub_name: str, file_name: str, sub_created: bool, file_created: bool,
+    base_fd: int, sub_fd: int, sub_name: str, created_files: list[str], sub_created: bool,
 ) -> int:
-    if file_created and sub_fd >= 0:
-        try:
-            os.unlink(file_name, dir_fd=sub_fd)
-        except OSError:
-            pass
     if sub_fd >= 0:
+        for fname in reversed(created_files):
+            try:
+                os.unlink(fname, dir_fd=sub_fd)
+            except OSError:
+                pass
         try:
             os.close(sub_fd)
         except OSError:
@@ -110,7 +111,33 @@ def _posix_rollback(
     return sub_fd
 
 
-def _write_posix_ephemeral_config(base_dir: str, file_name: str, payload: bytes) -> tuple[str, str]:
+def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[str]) -> None:
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_fd = os.open(name, file_flags, 0o600, dir_fd=sub_fd)
+    created_files.append(name)
+    try:
+        os.fchmod(file_fd, 0o600)
+        file_st = os.fstat(file_fd)
+        if not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != os.geteuid() or (file_st.st_mode & 0o077) != 0:
+            raise _err("mcp_config_file_mode_failed")
+        _write_all(file_fd, data)
+    finally:
+        os.close(file_fd)
+
+
+def _write_posix_ephemeral_bundle(
+    base_dir: str,
+    file_name: str,
+    render_payload: Callable[[str | None], bytes],
+    *,
+    lineage_grant: str | None = None,
+) -> tuple[str, str, str | None]:
     if len(base_dir) > _MAX_PATH_LEN or _has_bad_chars(base_dir) or not os.path.isabs(base_dir):
         raise _err("mcp_config_dir_invalid")
     if ".." in base_dir.split("/"):
@@ -129,8 +156,8 @@ def _write_posix_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
         raise _err("mcp_config_dir_open_failed") from None
     sub_name = ""
     sub_fd = -1
-    file_created = False
     sub_created = False
+    created_files: list[str] = []
     try:
         _check_posix_base_stat(os.fstat(base_fd))
         for _ in range(_MAX_CREATE_ATTEMPTS):
@@ -151,27 +178,18 @@ def _write_posix_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
         os.fchmod(sub_fd, 0o700)
         if (os.fstat(sub_fd).st_mode & 0o077) != 0:
             raise _err("mcp_config_dir_mode_failed")
-        file_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        file_fd = os.open(file_name, file_flags, 0o600, dir_fd=sub_fd)
-        file_created = True
-        try:
-            os.fchmod(file_fd, 0o600)
-            file_st = os.fstat(file_fd)
-            if not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != os.geteuid() or (file_st.st_mode & 0o077) != 0:
-                raise _err("mcp_config_file_mode_failed")
-            _write_all(file_fd, payload)
-        finally:
-            os.close(file_fd)
         run_dir = os.path.join(base_dir, sub_name)
-        return run_dir, os.path.join(run_dir, file_name)
+        lineage_path: str | None = None
+        if lineage_grant is not None:
+            from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
+
+            _write_posix_file(sub_fd, LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"), created_files)
+            lineage_path = os.path.join(run_dir, LINEAGE_GRANT_FILENAME)
+        payload = render_payload(lineage_path)
+        _write_posix_file(sub_fd, file_name, payload, created_files)
+        return run_dir, os.path.join(run_dir, file_name), lineage_path
     except BaseException as exc:
-        sub_fd = _posix_rollback(base_fd, sub_fd, sub_name, file_name, sub_created, file_created)
+        sub_fd = _posix_rollback(base_fd, sub_fd, sub_name, created_files, sub_created)
         if isinstance(exc, c.RouteError):
             raise
         if isinstance(exc, OSError):
@@ -192,7 +210,39 @@ def _win32_release_all(real: Any, *handles: Any) -> None:
                 pass
 
 
-def _write_win32_ephemeral_config(base_dir: str, file_name: str, payload: bytes) -> tuple[str, str]:
+def _write_win32_file(
+    real: Any, win32_paths: Any, sub_handle: Any, sid: str, sddl: str, run_dir: str, name: str, data: bytes,
+) -> str:
+    full_path = os.path.join(run_dir, name)
+    file_handle = real.open_lock(sub_handle, name, sddl)
+    try:
+        win32_paths.check_owned(real, file_handle, sid, sddl)
+        write_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+        fd = os.open(full_path, write_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise _err("mcp_config_file_untrusted")
+            _write_all(fd, data)
+            if os.fstat(fd).st_size != len(data):
+                raise _err("mcp_config_write_failed")
+        finally:
+            os.close(fd)
+        win32_paths.check_owned(real, file_handle, sid, sddl)
+        if real.links(file_handle) != 1:
+            raise _err("mcp_config_file_hardlinked")
+        return full_path
+    finally:
+        _win32_release_all(real, file_handle)
+
+
+def _write_win32_ephemeral_bundle(
+    base_dir: str,
+    file_name: str,
+    render_payload: Callable[[str | None], bytes],
+    *,
+    lineage_grant: str | None = None,
+) -> tuple[str, str, str | None]:
     from recursion_core.win32 import paths as win32_paths
 
     if len(base_dir) > _MAX_PATH_LEN or _has_bad_chars(base_dir):
@@ -208,7 +258,6 @@ def _write_win32_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
     root, parts = win32_paths.split_root(norm_base)
     base_handle: Any = None
     sub_handle: Any = None
-    file_handle: Any = None
     run_dir = ""
     config_path = ""
     try:
@@ -241,28 +290,21 @@ def _write_win32_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
         if sub_handle is None:
             raise _err("mcp_config_dir_create_failed")
         run_dir = os.path.join(norm_base, sub_name)
-        config_path = os.path.join(run_dir, file_name)
         win32_paths.check_owned(real, sub_handle, sid, sddl)
-        file_handle = real.open_lock(sub_handle, file_name, sddl)
-        win32_paths.check_owned(real, file_handle, sid, sddl)
-        write_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-        fd = os.open(config_path, write_flags)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise _err("mcp_config_file_untrusted")
-            _write_all(fd, payload)
-            if os.fstat(fd).st_size != len(payload):
-                raise _err("mcp_config_write_failed")
-        finally:
-            os.close(fd)
-        win32_paths.check_owned(real, file_handle, sid, sddl)
-        if real.links(file_handle) != 1:
-            raise _err("mcp_config_file_hardlinked")
-        return run_dir, config_path
+        lineage_path: str | None = None
+        if lineage_grant is not None:
+            from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
+
+            lineage_path = _write_win32_file(
+                real, win32_paths, sub_handle, sid, sddl, run_dir,
+                LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"),
+            )
+        payload = render_payload(lineage_path)
+        config_path = _write_win32_file(real, win32_paths, sub_handle, sid, sddl, run_dir, file_name, payload)
+        return run_dir, config_path, lineage_path
     except BaseException as exc:
-        _win32_release_all(real, file_handle, sub_handle, base_handle)
-        file_handle = sub_handle = base_handle = None
+        _win32_release_all(real, sub_handle, base_handle)
+        sub_handle = base_handle = None
         cleanup_ephemeral_paths(run_dir or None, config_path or None)
         if isinstance(exc, c.RouteError):
             raise
@@ -272,16 +314,35 @@ def _write_win32_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
             raise _err("mcp_config_write_failed") from None
         raise
     finally:
-        _win32_release_all(real, file_handle, sub_handle, base_handle)
+        _win32_release_all(real, sub_handle, base_handle)
+
+
+def write_ephemeral_bundle(
+    base_dir: str,
+    file_name: str,
+    render_payload: Callable[[str | None], bytes],
+    *,
+    lineage_grant: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Create an owner-only per-run directory, optional ``lineage.grant``, and rendered config file."""
+    if lineage_grant is not None:
+        from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME, is_valid_grant
+
+        if not is_valid_grant(lineage_grant):
+            raise _err("mcp_lineage_grant_invalid")
+        if file_name == LINEAGE_GRANT_FILENAME:
+            raise _err("mcp_config_path_invalid")
+    if _is_native_win32():
+        return _write_win32_ephemeral_bundle(base_dir, file_name, render_payload, lineage_grant=lineage_grant)
+    if _is_native_posix():
+        return _write_posix_ephemeral_bundle(base_dir, file_name, render_payload, lineage_grant=lineage_grant)
+    raise _err("mcp_config_platform_unsupported")
 
 
 def write_ephemeral_config(base_dir: str, file_name: str, payload: bytes) -> tuple[str, str]:
     """Write ``payload`` into an isolated owner-only per-run directory under ``base_dir``."""
-    if _is_native_win32():
-        return _write_win32_ephemeral_config(base_dir, file_name, payload)
-    if _is_native_posix():
-        return _write_posix_ephemeral_config(base_dir, file_name, payload)
-    raise _err("mcp_config_platform_unsupported")
+    run_dir, config_path, _ = write_ephemeral_bundle(base_dir, file_name, lambda _lp: payload)
+    return run_dir, config_path
 
 
 def _is_reparse_nt(path: str) -> bool:
@@ -376,6 +437,7 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
                 not stat.S_ISREG(st.st_mode)
                 or st.st_uid != os.geteuid()
                 or (st.st_mode & 0o077) != 0
+                or st.st_nlink != 1
                 or st.st_size > _MAX_VERIFY_BYTES
             ):
                 raise _err("mcp_config_untrusted")
@@ -648,8 +710,8 @@ def validate_ephemeral_grok_home(
 ) -> str:
     """Strictly validate an ephemeral ``GROK_HOME`` directory and its ``config.toml``."""
     from recursion_core.routes._mcp_inject import (
-        MCP_MODULE, MCP_SERVER_NAME, _EPHEMERAL_DIR_NAME, _validate_ephemeral_server_env,
-        validate_python_executable, validate_socket_path,
+        MCP_SERVER_NAME, _EPHEMERAL_DIR_NAME, _validate_ephemeral_server_env,
+        _validate_mcp_args, validate_python_executable, validate_socket_path,
     )
 
     checked_dir = validate_socket_path(grok_home)
@@ -670,13 +732,11 @@ def validate_ephemeral_grok_home(
     if not isinstance(rec, dict) or set(rec) != {"command", "args", "env"}:
         raise _err("mcp_grok_home_disallowed_keys")
     validate_python_executable(rec["command"])
-    args = rec["args"]
-    if not isinstance(args, list) or len(args) != 4 or args[0] != "-m" or args[1] != MCP_MODULE or args[2] != "--socket":
-        raise _err("mcp_grok_home_invalid_command")
-    sock = validate_socket_path(args[3])
+    sock = _validate_mcp_args(rec["args"], expected_dir=checked_dir, label="mcp_grok_home_invalid_command")
     if expected_socket is not None and sock != expected_socket:
         raise _err("mcp_grok_home_socket_mismatch")
     _validate_ephemeral_server_env(
-        rec["env"], sock, label="mcp_grok_home_invalid_env", expected_extensions=expected_extensions,
+        rec["env"], sock, label="mcp_grok_home_invalid_env",
+        expected_extensions=expected_extensions, expected_dir=checked_dir,
     )
     return checked_dir

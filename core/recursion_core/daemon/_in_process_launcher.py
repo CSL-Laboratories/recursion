@@ -64,23 +64,29 @@ def _ensure_in_process_run_dir(state_dir, run_id):
             return None
         runs_root = state_dir / 'runs'
         try:
-            os.mkdir(runs_root, 0o700)
-        except FileExistsError:
-            pass
-        rr_info = os.lstat(runs_root)
+            rr_info = os.lstat(runs_root)
+        except FileNotFoundError:
+            try:
+                os.mkdir(runs_root, 0o700)
+            except FileExistsError:
+                pass
+            rr_info = os.lstat(runs_root)
         if stat.S_ISLNK(rr_info.st_mode) or not stat.S_ISDIR(rr_info.st_mode):
             return None
         run_dir = runs_root / run_id
+        created_fresh = False
         try:
             os.mkdir(run_dir, 0o700)
+            created_fresh = True
         except FileExistsError:
             pass
-        info = os.lstat(run_dir)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return None
-        euid_fn = getattr(os, 'geteuid', None)
-        if euid_fn is not None and info.st_uid != euid_fn():
-            return None
+        if not created_fresh:
+            info = os.lstat(run_dir)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                return None
+            euid_fn = getattr(os, 'geteuid', None)
+            if euid_fn is not None and info.st_uid != euid_fn():
+                return None
         return run_dir
     except OSError:
         return None
@@ -108,12 +114,13 @@ class _BoundedOutputWriter:
         self._open_attempted = True
         if run_dir is None:
             return
-        path = Path(run_dir) / 'stdout.jsonl'
+        path = os.path.join(os.fspath(run_dir), 'stdout.jsonl')
         try:
-            if path.is_symlink():
+            no_follow = getattr(os, 'O_NOFOLLOW', 0)
+            if not no_follow and os.path.islink(path):
                 return
             flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                     | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+                     | no_follow | getattr(os, 'O_CLOEXEC', 0)
                      | getattr(os, 'O_NONBLOCK', 0))
             fd = os.open(path, flags, 0o600)
             try:
@@ -397,6 +404,7 @@ class InProcessHandle:
         self._drained_called = False
         self._stop_pending = False
         self._stop_returned = False
+        self._run_dir_ensured = False
 
     @property
     def cancel_event(self):
@@ -457,9 +465,12 @@ class InProcessHandle:
             self._loop_entered = True
 
     def _ensure_run_dir(self):
+        if self._run_dir_ensured:
+            return
         writer = self._output_writer
         if writer is not None and writer._state_dir is not None and not writer._open_attempted:
-            _ensure_in_process_run_dir(writer._state_dir, writer._run_id)
+            if _ensure_in_process_run_dir(writer._state_dir, writer._run_id) is not None:
+                self._run_dir_ensured = True
 
     def exit_loop(self):
         self._ensure_run_dir()

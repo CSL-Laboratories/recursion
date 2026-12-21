@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 
 _CORE_ROOT = str(Path(__file__).resolve().parents[1] / "core")
@@ -28,11 +29,7 @@ from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.events import db as events_db
 from recursion_core.events.db import EventStore
 from recursion_core.routes._mcp_inject import (
-    ENV_CONTROL_SOCKET,
-    MCP_MODULE,
-    apply_claude_mcp_argv,
-    apply_codex_mcp_argv,
-    prepare_engine_mcp,
+    ENV_CONTROL_SOCKET, MCP_MODULE, apply_claude_mcp_argv, apply_codex_mcp_argv, prepare_engine_mcp,
 )
 from recursion_core.routes.engines.recursion_loop import DirectLoopSession
 from recursion_core.sessions import CrossFamilyOrchestrator
@@ -52,10 +49,7 @@ def _sqlite_runtime_meta() -> tuple[str, bool]:
 
 
 def setUpModule() -> None:
-    if (
-        os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1"
-        and events_db.sqlite_wal_refusal() is not None
-    ):
+    if os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1" and events_db.sqlite_wal_refusal() is not None:
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
@@ -119,11 +113,8 @@ def _owner_only_write(path: Path, text: str) -> None:
 
 def _clean_env(**extra: str) -> dict[str, str]:
     if os.name == "nt":
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(_DROP_ENV_PREFIXES) and k.upper() not in _DROP_ENV_EXACT
-        }
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(_DROP_ENV_PREFIXES) and k.upper() not in _DROP_ENV_EXACT}
     else:
         env = {"PATH": "/usr/bin:/bin"}
     env.update(extra)
@@ -353,17 +344,13 @@ def _cleanup_subproc(test: unittest.TestCase, proc: subprocess.Popen[bytes]) -> 
                     stream.close()
                 except OSError:
                     pass
-
     test.addCleanup(_done)
 
 
 class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
     def setUp(self) -> None:
         if events_db.sqlite_wal_refusal() is not None:
-            self.skipTest(
-                f"host sqlite {sqlite3.sqlite_version} triggers intentional store_sqlite_wal_bug refusal "
-                "(set RECURSION_ALLOW_SQLITE_WAL_STUB=1 to override)"
-            )
+            self.skipTest(f"host sqlite {sqlite3.sqlite_version} triggers intentional store_sqlite_wal_bug refusal")
 
     def test_composition_sessions_hooks_daemon_bridge_and_real_subprocess_handoff(self) -> None:
         tmp_dir = _short_tempdir("gv11b-xfam-live-")
@@ -372,7 +359,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         state_dir, runtime_dir = root / "state", root / "runtime"
         routes_toml = _write_xfam_routes_toml(root)
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             self.assertIsInstance(rt.store, EventStore)
             self.assertGreaterEqual(rt.store.epoch, 1)
 
@@ -403,13 +390,10 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
                     run_ids.append(parent_id)
 
                     sub_prompt = "check cross-family handoff"
-                    spawned = api.call(
-                        "subagent.spawn",
-                        {
-                            "parent_run_id": parent_id, "thread_id": parent_id,
-                            "target_engine": "codex", "role": "auditor", "prompt": sub_prompt,
-                        },
-                    )
+                    spawned = api.call("subagent.spawn", {
+                        "parent_run_id": parent_id, "thread_id": parent_id,
+                        "target_engine": "codex", "role": "auditor", "prompt": sub_prompt,
+                    })
                     self.assertEqual(spawned["code"], "ok", spawned)
                     sub_id = spawned["subagent_id"]
                     if spawned.get("child_run_id"):
@@ -421,13 +405,10 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
                     self.assertEqual({a["engine"] for a in listed["agents"]}, {"grok", "codex"})
                     self.assertEqual({a["family"] for a in listed["agents"]}, {"xai", "openai"})
 
-                    sent = api.call(
-                        "thread.message.send",
-                        {
-                            "thread_id": parent_id, "from_agent_id": parent_id,
-                            "to_agent_id": sub_id, "body": "inspect slice gv11b",
-                        },
-                    )
+                    sent = api.call("thread.message.send", {
+                        "thread_id": parent_id, "from_agent_id": parent_id,
+                        "to_agent_id": sub_id, "body": "inspect slice gv11b",
+                    })
                     self.assertEqual(sent["code"], "ok", sent)
                     inbox = api.call("thread.message.recv", {"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500})
                     self.assertEqual(inbox["code"], "ok", inbox)
@@ -461,7 +442,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         if os.name != "nt":
             os.chmod(cfg_dir, 0o700)
 
-        with compose_local_runtime(state_dir, runtime_dir) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, config_dir=Path(tmp_dir) / "config") as rt:
             live_ep = rt.endpoint_path
             with prepare_engine_mcp(
                 "claude_code",
@@ -514,7 +495,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         state_dir, runtime_dir = root / "state", root / "runtime"
         routes_toml = _write_xfam_routes_toml(root)
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             run_ids: list[str] = []
             try:
                 with prepare_engine_mcp("claude_code", {"route": {"mcp_socket": rt.endpoint_path}}, {}) as mcp_inj:
@@ -595,12 +576,15 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
                 _wait_runs_settled(rt, *run_ids)
 
     def test_hyperopt_cross_family_handoff_ms_bound(self) -> None:
-        swarms = 5
-        handoffs_per_swarm = 10
+        swarms, handoffs_per_swarm, rounds = 5, 10, 1
         sample_count = swarms * handoffs_per_swarm
-        rounds = 1
         samples_ms: list[float] = []
+        observed_pairs: list[tuple[str, str, str, str]] = []
         transport_kind = ""
+        total_accepts = 0
+        recv_ok_count = 0
+        real_local_transport = False
+        no_injected_starter = False
 
         sse = _HandoffLoopSseServer()
         self.addCleanup(sse.shutdown)
@@ -609,64 +593,67 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
             RECURSION_LOOP_LOCAL_ENGINE="vllm",
             RECURSION_LOOP_MODEL="local-vllm",
         )
-        tmp_dir = _short_tempdir("gv11b-xfam-bench-")
+        tmp_dir = _short_tempdir("gv12b-xfam-bench-")
         self.addCleanup(_rmtree_strict, tmp_dir)
-        state_dir = Path(tmp_dir) / "state"
-        runtime_dir = Path(tmp_dir) / "runtime"
+        root_dir = Path(tmp_dir)
+        state_dir, runtime_dir = root_dir / "state", root_dir / "runtime"
+        routes_toml = _write_xfam_routes_toml(root_dir)
         expected_reqs = 0
 
-        # Zero custom routes and zero injected starter: default wired recursion_loop via environ!
-        with compose_local_runtime(state_dir, runtime_dir, environ=bench_env) as rt:
+        # Real routes.toml (grok OS subprocess) + default wired recursion_loop SSE: zero injected starter!
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=bench_env, config_dir=root_dir / "config") as rt:
             self.assertIsInstance(rt.store, EventStore)
             transport_kind = rt.transport_kind
+            no_injected_starter = all(
+                not callable(v.get("starter")) for v in rt.control._routes.values() if isinstance(v, Mapping)
+            ) and all(
+                not callable(v.get("starter")) for v in rt.control.starter._routes.values() if isinstance(v, Mapping)
+            )
+            self.assertTrue(no_injected_starter)
             all_rids: list[str] = []
             active_swarm_rids: list[str] = []
             try:
                 with rt.checked_api() as api, rt.checked_api() as recv_api:
                     for swarm_i in range(swarms):
                         sse.swarm_gate.clear()
-                        root = api.call(
-                            "run.start",
-                            {"tenant": "t1", "engine": "recursion_loop", "prompt": f"bench-root-{swarm_i}"},
-                        )
+                        root = api.call("run.start", {"tenant": "t1", "engine": "grok", "prompt": f"bench-root-{swarm_i}"})
                         self.assertEqual(root["code"], "started", root)
                         parent_id = root["run"]["run_id"]
                         swarm_rids = [parent_id]
                         active_swarm_rids = swarm_rids
                         all_rids.append(parent_id)
-                        expected_reqs += 1
 
                         def _one_handoff(tag: str) -> float:
+                            nonlocal recv_ok_count
                             t0 = time.perf_counter()
-                            sp = api.call(
-                                "subagent.spawn",
-                                {
-                                    "parent_run_id": parent_id, "thread_id": parent_id,
-                                    "target_engine": "recursion_loop", "target_family": "openai",
-                                    "role": "worker", "prompt": tag,
-                                },
-                            )
+                            sp = api.call("subagent.spawn", {
+                                "parent_run_id": parent_id, "thread_id": parent_id,
+                                "target_engine": "recursion_loop", "role": "worker", "prompt": tag,
+                            })
                             self.assertEqual(sp["code"], "ok", sp)
+                            pe, pf = sp["parent_engine"], sp["parent_family"]
+                            te, tf = sp["target_engine"], sp["target_family"]
+                            self.assertEqual((pe, pf, te, tf), ("grok", "xai", "recursion_loop", "recursion"), sp)
+                            self.assertNotEqual(pe, te)
+                            self.assertNotEqual(pf, tf)
                             sub_id = sp["subagent_id"]
                             if sp.get("child_run_id"):
                                 child_rid = str(sp["child_run_id"])
                                 swarm_rids.append(child_rid)
                                 all_rids.append(child_rid)
-                            msg = api.call(
-                                "thread.message.send",
-                                {
-                                    "thread_id": parent_id, "from_agent_id": parent_id,
-                                    "to_agent_id": sub_id, "body": f"payload-{tag}",
-                                },
-                            )
+                            msg = api.call("thread.message.send", {
+                                "thread_id": parent_id, "from_agent_id": parent_id,
+                                "to_agent_id": sub_id, "body": f"payload-{tag}",
+                            })
                             self.assertEqual(msg["code"], "ok", msg)
-                            inbox = recv_api.call(
-                                "thread.message.recv",
-                                {"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500},
-                            )
+                            inbox = recv_api.call("thread.message.recv", {
+                                "thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500,
+                            })
                             elapsed_ms = (time.perf_counter() - t0) * 1000.0
                             self.assertEqual(inbox["code"], "ok", inbox)
                             self.assertEqual(len(inbox["messages"]), 1)
+                            recv_ok_count += 1
+                            observed_pairs.append((pe, pf, te, tf))
                             return elapsed_ms
 
                         _one_handoff(f"warm-{swarm_i}")
@@ -677,10 +664,14 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
 
                         self.assertTrue(sse.wait_requests(expected_reqs), f"saw {len(sse.requests)}/{expected_reqs} SSE requests")
                         sse.swarm_gate.set()
+                        rt.control.call("run.stop", {"run_id": parent_id})
                         _wait_swarm_settled(rt, *swarm_rids)
                         active_swarm_rids = []
                     self.assertEqual(rt.server.accepted, 2)
                     total_accepts = rt.server.accepted
+                    real_local_transport = (
+                        isinstance(rt.store, EventStore) and total_accepts >= 2 and transport_kind in ("unix", "loopback_auth")
+                    )
             finally:
                 sse.swarm_gate.set()
                 for rid in reversed(active_swarm_rids):
@@ -688,33 +679,33 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
                 _wait_swarm_settled(rt, *all_rids)
 
         self.assertEqual(len(sse.requests), expected_reqs)
+        self.assertEqual(len(observed_pairs), sample_count + swarms)
+        distinct_pairs = set(observed_pairs)
+        self.assertEqual(len(distinct_pairs), 1, distinct_pairs)
+        obs_pe, obs_pf, obs_te, obs_tf = next(iter(distinct_pairs))
+        distinct_ef = bool(observed_pairs and all(pe != te and pf != tf for pe, pf, te, tf in observed_pairs))
+        recv_over_transport = recv_ok_count == sample_count + swarms and total_accepts >= 2
         samples_ms.sort()
         p95_ms = _percentile(samples_ms, 0.95)
         median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 25.0
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
+        passed = (p95_ms <= limit_ms) and distinct_ef and real_local_transport and no_injected_starter
         metrics = {
-            "probe": "cross_family_subagents_and_threads",
-            "metric": "handoff_ms",
-            "value": round(p95_ms, 3),
-            "p95_ms": round(p95_ms, 3),
-            "median_ms": round(median_ms, 3),
-            "limit": limit_ms,
-            "unit": "ms",
-            "samples": sample_count,
-            "warmups": swarms,
-            "rounds": rounds,
-            "real_local_transport": True,
-            "recv_over_transport": True,
-            "no_injected_starter": True,
-            "sse_requests_total": len(sse.requests),
-            "transport_kind": transport_kind,
-            "server_accepts_total": total_accepts,
-            "sqlite_version": sqlite_ver,
-            "sqlite_stubbed": sqlite_stubbed,
-            "passed": p95_ms <= limit_ms,
+            "probe": "cross_family_subagents_and_threads", "metric": "handoff_ms",
+            "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
+            "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": swarms, "rounds": rounds,
+            "parent_engine": obs_pe, "parent_family": obs_pf, "target_engine": obs_te, "target_family": obs_tf,
+            "distinct_engine_and_family": distinct_ef, "real_local_transport": real_local_transport,
+            "recv_over_transport": recv_over_transport, "no_injected_starter": no_injected_starter,
+            "sse_requests_total": len(sse.requests), "transport_kind": transport_kind,
+            "server_accepts_total": total_accepts, "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
+            "passed": passed,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
+        self.assertTrue(distinct_ef)
+        self.assertTrue(real_local_transport)
+        self.assertTrue(no_injected_starter)
         self.assertLessEqual(p95_ms, limit_ms, f"handoff_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
     def test_terminal_grandparent_blocks_nested_delegation_after_ancestor_refresh(self) -> None:
@@ -726,7 +717,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         routes_toml = _write_xfam_routes_toml(root, stop_flag=stop_flag)
         state_dir, runtime_dir = root / "state", root / "runtime"
 
-        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env()) as rt:
+        with compose_local_runtime(state_dir, runtime_dir, routes_config=routes_toml, environ=_clean_env(), config_dir=root / "config") as rt:
             run_ids: list[str] = []
             try:
                 with rt.checked_api() as api:

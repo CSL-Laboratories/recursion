@@ -5,23 +5,45 @@ from __future__ import annotations
 import hmac
 import http.client
 import json
+import os
 import shutil
 import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+_CORE_ROOT = str(REPO_ROOT / "core")
+if _CORE_ROOT not in sys.path:
+    sys.path.insert(0, _CORE_ROOT)
+
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon.gui import LoopbackGUI
+from recursion_core.events import db as events_db
 from recursion_core.gui import hooks as gui_hooks
 from recursion_core.gui import workspace_render
 from recursion_core.gui.client import ControlClient
 from recursion_core.gui.workspace_widgets import WorkspaceWidgets
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
 SECRET = "gv8b-live-surface-token"
+
+
+def _ui_child_env(*, allow_wal_stub: bool = False) -> tuple[dict[str, str], bool]:
+    env = dict(os.environ)
+    env["PYTHON"] = sys.executable
+    env.pop("RECURSION_ALLOW_SQLITE_WAL_STUB", None)
+    native_sqlite = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    needs_wal_stub = (
+        events_db.sqlite_wal_refusal() is not None
+        or events_db.sqlite_wal_affected(native_sqlite)
+    )
+    if allow_wal_stub and needs_wal_stub:
+        env["RECURSION_ALLOW_SQLITE_WAL_STUB"] = "1"
+    return env, needs_wal_stub
 
 
 def _doc(step: int, *, title: str = "Live telemetry", added: int = 2) -> dict:
@@ -356,10 +378,65 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
         if not node or not npm:
             self.skipTest("node/npm runtime unavailable")
 
+        strict_env, needs_wal_stub = _ui_child_env(allow_wal_stub=False)
+        run_env, _ = _ui_child_env(allow_wal_stub=True)
+        measure_script = REPO_ROOT / "desktop" / "tests" / "measure_surface_fps.mjs"
+        if needs_wal_stub:
+            # Default invocation on legacy WAL-bug SQLite MUST fail closed without silent stubbing.
+            probe_strict = subprocess.run(
+                [node, str(measure_script)],
+                cwd=str(REPO_ROOT),
+                env=strict_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(probe_strict.returncode, 0, probe_strict.stdout + probe_strict.stderr)
+            probe_lines = _json_lines(probe_strict.stdout)
+            self.assertTrue(probe_lines, probe_strict.stdout + probe_strict.stderr)
+            self.assertIs(probe_lines[-1]["passed"], False)
+            self.assertIs(probe_lines[-1]["sqlite_stubbed"], False)
+            self.assertEqual(probe_lines[-1]["reason"], "store_sqlite_wal_bug")
+
+            npm_strict = subprocess.run(
+                [npm, "run", "test:ui", "--", "--ci"],
+                cwd=str(REPO_ROOT),
+                env=strict_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertNotEqual(npm_strict.returncode, 0, npm_strict.stdout + npm_strict.stderr)
+            strict_lines = _json_lines(npm_strict.stdout)
+            self.assertGreaterEqual(len(strict_lines), 2, npm_strict.stdout)
+            self.assertIs(strict_lines[-2]["passed"], False)
+            self.assertFalse(strict_lines[-2].get("sqlite_stubbed", False))
+            self.assertEqual(strict_lines[-2]["reason"], "store_sqlite_wal_bug")
+            self.assertIs(strict_lines[-1]["passed"], False)
+            self.assertEqual(strict_lines[-1]["reason"], "store_sqlite_wal_bug")
+
+            req_browser_stub = subprocess.run(
+                [node, str(measure_script), "--require-browser"],
+                cwd=str(REPO_ROOT),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(req_browser_stub.returncode, 0, req_browser_stub.stdout + req_browser_stub.stderr)
+            req_lines = _json_lines(req_browser_stub.stdout)
+            self.assertTrue(req_lines, req_browser_stub.stdout + req_browser_stub.stderr)
+            self.assertIs(req_lines[-1]["passed"], False)
+            self.assertIs(req_lines[-1]["sqlite_stubbed"], False)
+
         # 1. Literal repo-root `npm run test:ui -- --ci` emits FPS metrics line before exact summary line.
         npm_run = subprocess.run(
             [npm, "run", "test:ui", "--", "--ci"],
             cwd=str(REPO_ROOT),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -379,6 +456,7 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
         self.assertEqual(fps_line["unit"], "hz")
         self.assertEqual(fps_line["fps_unit"], "hz")
         self.assertGreaterEqual(fps_line["frames"], 120)
+        self.assertIs(fps_line["sqlite_stubbed"], needs_wal_stub)
         if fps_line.get("surface_mode") == "real_browser_cdp":
             self.assertGreaterEqual(fps_line["reused_dom_nodes"], fps_line["frames"])
             self.assertGreaterEqual(fps_line["tail_append_frames"], fps_line["frames"] // 2)
@@ -390,15 +468,18 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
             self.assertEqual(fps_line["canvas_patch_frames"], 0)
             self.assertGreaterEqual(fps_line.get("http_patch_frames", 0), fps_line["frames"])
         self.assertTrue(fps_line["passed"])
-        self.assertEqual(summary_line, {
+        expected_npm_summary = {
             "probe": "interactive_agent_human_surface",
             "mode": "ci",
             "e2e_checked": 4,
             "js_suites": 12,
             "passed": True,
-        })
+        }
+        if needs_wal_stub:
+            expected_npm_summary["sqlite_stubbed"] = True
+        self.assertEqual(summary_line, expected_npm_summary)
 
-        # 2. Verify fail-closed enforcement (< 120 Hz, forged passed=true, passed=false with high fps, missing probe).
+        # 2. Verify fail-closed enforcement (< 120 Hz, forged passed=true, passed=false with high fps, stubbed without opt-in, missing probe).
         run_test_ui = (REPO_ROOT / "desktop" / "tests" / "run_test_ui.mjs").as_uri()
         root_runner = (REPO_ROOT / "tools" / "run_root_test_ui.mjs").as_uri()
         driver_script = "\n".join([
@@ -411,6 +492,7 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
             "});",
             "const forgedTrue = () => ({ ...low(), passed: true });",
             "const failedHigh = () => ({ ...low(), value: 240.0, fps: 240.0, passed: false });",
+            "const stubbedHigh = () => ({ ...low(), value: 240.0, fps: 240.0, passed: true, sqlite_stubbed: true });",
             "const deskLow = desk.runOfflineMode(['--ci'], { quiet: true, stdio: 'pipe', measureFps: low });",
             "const deskForged = desk.runOfflineMode(['--ci'], { quiet: true, stdio: 'pipe', measureFps: forgedTrue });",
             "const deskFailedHigh = desk.runOfflineMode(['--ci'], { quiet: true, stdio: 'pipe', measureFps: failedHigh });",
@@ -424,17 +506,24 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
             f"const rootForgedRc = root.runOfflineCi({json.dumps(str(REPO_ROOT))}, sForged, eForged, {{ measureFps: forgedTrue }});",
             "const sFailedHigh = makeStream(); const eFailedHigh = makeStream();",
             f"const rootFailedHighRc = root.runOfflineCi({json.dumps(str(REPO_ROOT))}, sFailedHigh, eFailedHigh, {{ measureFps: failedHigh }});",
+            "const prevStub = process.env.RECURSION_ALLOW_SQLITE_WAL_STUB;",
+            "delete process.env.RECURSION_ALLOW_SQLITE_WAL_STUB;",
+            "const sStubRefused = makeStream(); const eStubRefused = makeStream();",
+            f"const rootStubRefusedRc = root.runOfflineCi({json.dumps(str(REPO_ROOT))}, sStubRefused, eStubRefused, {{ measureFps: stubbedHigh }});",
+            "if (prevStub !== undefined) process.env.RECURSION_ALLOW_SQLITE_WAL_STUB = prevStub;",
             "process.stdout.write(JSON.stringify({",
             "  deskLow, deskForged, deskFailedHigh, deskMissing,",
             "  rootOkRc, rootOkOut: sOk.text(),",
             "  rootLowRc, rootLowOut: sLow.text(),",
             "  rootForgedRc, rootForgedOut: sForged.text(),",
             "  rootFailedHighRc, rootFailedHighOut: sFailedHigh.text(),",
+            "  rootStubRefusedRc, rootStubRefusedOut: sStubRefused.text(),",
             "}));",
         ])
         done = subprocess.run(
             [node, "--input-type=module", "-e", driver_script],
             cwd=str(REPO_ROOT),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -465,15 +554,19 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
         self.assertEqual(len(root_ok_lines), 2)
         self.assertGreaterEqual(root_ok_lines[0]["fps"], 120.0)
         self.assertTrue(root_ok_lines[0]["passed"])
-        self.assertEqual(root_ok_lines[1], {
+        self.assertIs(root_ok_lines[0]["sqlite_stubbed"], needs_wal_stub)
+        expected_root_summary = {
             "probe": "interactive_agent_human_surface",
             "mode": "ci",
             "e2e_checked": 4,
             "js_suites": 12,
             "passed": True,
-        })
+        }
+        if needs_wal_stub:
+            expected_root_summary["sqlite_stubbed"] = True
+        self.assertEqual(root_ok_lines[1], expected_root_summary)
 
-        # Standalone fallback fails closed on low FPS, forged passed=true, and high-fps passed=false.
+        # Standalone fallback fails closed on low FPS, forged passed=true, high-fps passed=false, and unopted stub.
         self.assertEqual(res["rootLowRc"], 1)
         root_low_lines = _json_lines(res["rootLowOut"])
         self.assertFalse(root_low_lines[0]["passed"])
@@ -490,6 +583,14 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
         self.assertFalse(root_fh_lines[0]["passed"])
         self.assertFalse(root_fh_lines[1]["passed"])
         self.assertEqual(root_fh_lines[1]["failures"][0]["reason"], "fps_probe_failed")
+
+        self.assertEqual(res["rootStubRefusedRc"], 1)
+        root_stub_lines = _json_lines(res["rootStubRefusedOut"])
+        self.assertIs(root_stub_lines[0]["passed"], False)
+        self.assertEqual(root_stub_lines[0]["reason"], "fps_probe_sqlite_stubbed")
+        self.assertIs(root_stub_lines[1]["passed"], False)
+        self.assertIs(root_stub_lines[1]["sqlite_stubbed"], True)
+        self.assertEqual(root_stub_lines[1]["failures"][0]["reason"], "fps_probe_sqlite_stubbed")
 
 
 if __name__ == "__main__":

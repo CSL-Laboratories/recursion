@@ -111,7 +111,7 @@ function readReadyMeta(readyFile) {
   }
 }
 
-export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbed = false } = {}) {
+export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbed = false, allowSqliteStub = null } = {}) {
   const limit = Number.isFinite(minFps) && minFps >= MIN_FPS ? minFps : MIN_FPS;
   const maxP50 = round3(1000.0 / limit);
   const endToEndFps = measured && typeof measured.end_to_end_fps === "number" ? measured.end_to_end_fps : Number.NaN;
@@ -186,7 +186,11 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbe
       && canvasPatchFrames === 0
     );
 
-  const runtimeOk = runtimeMode === "compose_local_runtime" && (!requireUnstubbed || !sqliteStubbed);
+  const envAllowsStub = typeof allowSqliteStub === "boolean"
+    ? allowSqliteStub
+    : String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
+  const stubAllowed = !requireUnstubbed && envAllowsStub;
+  const runtimeOk = runtimeMode === "compose_local_runtime" && (!sqliteStubbed || stubAllowed);
   const ok = Number.isFinite(fps) && fps >= limit
     && Number.isFinite(endToEndFps) && endToEndFps >= limit
     && Number.isFinite(serverFetchFps) && serverFetchFps >= limit
@@ -244,6 +248,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbe
   if (typeof measured?.ink_pixels === "number") report.ink_pixels = measured.ink_pixels;
   if (typeof measured?.dirty_pixels_changed === "boolean") report.dirty_pixels_changed = measured.dirty_pixels_changed;
   if (typeof measured?.reason === "string" && !ok) report.reason = measured.reason;
+  else if (!ok && sqliteStubbed && !stubAllowed) report.reason = "sqlite_wal_stubbed_refused";
   return report;
 }
 
@@ -336,7 +341,9 @@ async function verifyLiveServerAssets(server, deadlineAt) {
   return true;
 }
 
-async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, deadlineAt, requireUnstubbed = false }) {
+async function runRealBrowserCdp(server, browserInfo, {
+  frames, warmup, minFps, deadlineAt, requireUnstubbed = false, allowSqliteStub = null,
+}) {
   const remaining = () => {
     const left = deadlineAt - Date.now();
     if (left <= 0) throw new Error("Surface FPS probe exceeded internal deadline");
@@ -440,13 +447,15 @@ async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, 
       reused_dom_nodes: data.reusedDomNodes, tail_append_frames: data.tailAppendFrames,
       canvas_patch_frames: data.canvasPatchFrames,
       reason: cdpErrors.length ? cdpErrors[0] : undefined,
-    }, minFps, { requireUnstubbed });
+    }, minFps, { requireUnstubbed, allowSqliteStub });
   } finally {
     await session.close();
   }
 }
 
-async function runLiveLoopbackHttpFallback(server, { frames, warmup, minFps, deadlineAt, nativeViewsServed = false }) {
+async function runLiveLoopbackHttpFallback(server, {
+  frames, warmup, minFps, deadlineAt, nativeViewsServed = false, requireUnstubbed = false, allowSqliteStub = null,
+}) {
   // Honest browserless fallback: exercises live compose_local_runtime LoopbackGUI HTTP
   // surface.compile diffs at >= 120 Hz, and NEVER fabricates DOM or canvas counts.
   const headers = {
@@ -528,7 +537,7 @@ async function runLiveLoopbackHttpFallback(server, { frames, warmup, minFps, dea
     live_dom_verified: false, pixels_verified: false,
     reused_dom_nodes: 0, tail_append_frames: 0, canvas_patch_frames: 0,
     http_patch_frames: httpPatchFrames,
-  }, minFps);
+  }, minFps, { requireUnstubbed, allowSqliteStub });
 }
 
 export async function measureSurfaceFps({
@@ -559,10 +568,10 @@ export async function measureSurfaceFps({
   const readyDir = mkdtempSync(join(tmpdir(), "recursion-gui-ready-"));
   const readyFile = join(readyDir, "ready.json");
   const serverEnv = { ...env, RECURSION_GUI_READY_FILE: readyFile };
+  const allowSqliteStub = !mustHaveBrowser && String(env?.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
+  const requireUnstubbed = !allowSqliteStub;
   if (mustHaveBrowser) {
     delete serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB;
-  } else if (serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB === undefined) {
-    serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB = "1";
   }
   let server = null;
   try {
@@ -573,6 +582,22 @@ export async function measureSurfaceFps({
       });
     } catch (err) {
       const failMeta = readReadyMeta(readyFile);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (failMeta?.error === "store_sqlite_wal_bug" || failMeta?.reason === "store_sqlite_wal_bug"
+          || errMsg.includes("store_sqlite_wal_bug")) {
+        return evaluateSurfaceFps({
+          fps: 0, frame_mean_ms: 0, frame_p50_ms: 0, frame_p95_ms: 0, frame_p99_ms: 0,
+          server_fetch_fps: 0, end_to_end_fps: 0, frames: 0, samples: 0, rounds: HONEST_ROUNDS,
+          surface_mode: "error", browser_available: Boolean(browserInfo), browser_presented: false,
+          browser_presented_verified: false, production_transcript_verified: false,
+          native_views_served: false,
+          runtime_mode: typeof failMeta?.runtime_mode === "string" ? failMeta.runtime_mode : null,
+          sqlite_version: typeof failMeta?.sqlite_version === "string" ? failMeta.sqlite_version : null,
+          sqlite_stubbed: false,
+          live_server: false, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
+          reason: "store_sqlite_wal_bug",
+        }, minFps, { requireUnstubbed, allowSqliteStub });
+      }
       if (err instanceof Error && failMeta) {
         err.runtimeMode = typeof failMeta.runtime_mode === "string" ? failMeta.runtime_mode : null;
         err.sqliteVersion = typeof failMeta.sqlite_version === "string" ? failMeta.sqlite_version : null;
@@ -583,7 +608,8 @@ export async function measureSurfaceFps({
     if (!server.ready || typeof server.ready !== "object") {
       server.ready = readReadyMeta(readyFile) ?? {};
     }
-    if (mustHaveBrowser && (server.ready.sqlite_stubbed === true || server.ready.runtime_mode !== "compose_local_runtime")) {
+    if ((requireUnstubbed && server.ready.sqlite_stubbed === true)
+        || (mustHaveBrowser && server.ready.runtime_mode !== "compose_local_runtime")) {
       return evaluateSurfaceFps({
         fps: 0, frame_mean_ms: 0, frame_p50_ms: 0, frame_p95_ms: 0, frame_p99_ms: 0,
         server_fetch_fps: 0, end_to_end_fps: 0, frames: 0, samples: 0, rounds: HONEST_ROUNDS,
@@ -595,17 +621,18 @@ export async function measureSurfaceFps({
         sqlite_stubbed: Boolean(server.ready.sqlite_stubbed),
         live_server: true, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
         reason: server.ready.sqlite_stubbed === true ? "sqlite_wal_stubbed_refused" : "full_runtime_required",
-      }, minFps);
+      }, minFps, { requireUnstubbed, allowSqliteStub });
     }
     const nativeViewsServed = await verifyLiveServerAssets(server, deadlineAt);
     if (browserInfo) {
       return await runRealBrowserCdp(server, browserInfo, {
         frames: effectiveFrames, warmup: effectiveWarmup, minFps, deadlineAt,
-        requireUnstubbed: mustHaveBrowser,
+        requireUnstubbed, allowSqliteStub,
       });
     }
     return await runLiveLoopbackHttpFallback(server, {
       frames: effectiveFrames, warmup: effectiveWarmup, minFps, deadlineAt, nativeViewsServed,
+      requireUnstubbed, allowSqliteStub,
     });
   } finally {
     if (server) await server.close();

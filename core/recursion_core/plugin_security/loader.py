@@ -47,6 +47,7 @@ from .runtime import GilProbe
 __all__ = ["CoreHealth", "LoadedPlugin", "PluginLoader"]
 
 _RUNTIME_SANDBOXED = "python-sandboxed/1"
+_REAL_FILE_DIGEST = hashlib.file_digest
 
 PACKAGE_FILE_MISSING_TEXT = ("%s is listed in the signed manifest but is not a regular file in the plugin's folder: "
                              "install the package again from its source, or ask its developer for a whole package.")
@@ -297,6 +298,43 @@ class _FolderTree:
         self._fds.clear()
 
 
+def read_verified_posix_file(
+    tree: _FolderTree, rel: str, max_bytes: int, *, missing_ok: bool = False,
+) -> bytes | None:
+    """Read an operator-owned, non-symlink regular file relative to a held ``_FolderTree`` fd."""
+    try:
+        fd = tree.open_file(rel)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise Refused("plugin_file_missing", rel) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused("plugin_file_untrusted", f"{rel}: symbolic link refused") from None
+        raise Refused("plugin_file_unreadable", f"{rel}: {type(exc).__name__}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not _owned_by_operator(info):
+            raise Refused("plugin_file_untrusted", f"{rel}: untrusted or non-regular file")
+        if info.st_size > max_bytes:
+            raise Refused("plugin_file_too_large", f"{rel}: exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise Refused("plugin_file_too_large", f"{rel}: exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    except OSError as exc:
+        raise Refused("plugin_file_unreadable", f"{rel}: {type(exc).__name__}") from None
+    finally:
+        os.close(fd)
+
+
 _OS_SEP = os.sep
 _PATH_JOIN = os.path.join
 
@@ -412,18 +450,24 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path)
                 if not _owned_by_operator(info):
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
-                hasher = hashlib.sha256()
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                actual = hasher.hexdigest()
+                if hashlib.file_digest is _REAL_FILE_DIGEST:
+                    hasher = hashlib.sha256()
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                    actual = hasher.hexdigest()
+                else:
+                    with os.fdopen(fd, "rb") as handle:
+                        fd = -1
+                        actual = hashlib.file_digest(handle, "sha256").hexdigest()
             except OSError as exc:
                 raise Refused("package_file_unreadable",
                               PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
             finally:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
             if actual != digest:
                 raise Refused("package_file_digest_mismatch", PACKAGE_FILE_DIGEST_MISMATCH_TEXT % path)
         iter_entries = getattr(tree, "iter_entries", None)

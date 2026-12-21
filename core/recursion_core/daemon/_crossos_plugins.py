@@ -26,7 +26,6 @@ from recursion_core.daemon.plugins import (
     INSTALL_FILE,
     MANIFEST,
     MAX_INSTALL_BYTES,
-    OPEN_DIRECTORY,
     PLUGINS_DIR,
     SIGNATURE,
     SIGNER_KEY_ID_INVALID_TEXT,
@@ -34,14 +33,18 @@ from recursion_core.daemon.plugins import (
     PluginRefused,
     _GRANT_KEYS,
     _INSTALL_KEYS,
-    _read_owned,
     _registry_labels,
+    plugin_directory_verdict,
+    read_install,
 )
 from recursion_core.plugin_security import (
     ApprovalGate, ConnectionBreaker, CoreHealth, Grant, LoadedPlugin, PluginLoader,
     Refused as SecurityRefused, ReservedEffects, TrustStore, signing,
 )
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
+from recursion_core.plugin_security.loader import (
+    _FolderTree, _owned_by_operator, read_verified_posix_file,
+)
 from recursion_core.plugin_security.manifest import (
     GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS, parse_manifest,
 )
@@ -369,67 +372,69 @@ def _load_plugins_posix(
     plugins_root: str, health: CoreHealth, probe: GilProbe,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
     root_path = Path(plugins_root)
+    refusal = plugin_directory_verdict(root_path)
+    if refusal is not None:
+        raise SecurityRefused(refusal.code, refusal.detail)
     try:
-        opened_root = _read_owned(root_path, OPEN_DIRECTORY)
+        install = read_install(root_path)
     except PluginRefused as exc:
         raise SecurityRefused(exc.code, exc.detail) from None
-    assert opened_root is not None
+
+    trust = TrustStore(install["trusted_keys"])
+    labels: Mapping[str, str] = install["registry_labels"]
+    loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+    loaded_by_id: dict[str, LoadedPlugin] = {}
+
+    root_tree = _FolderTree(root_path)
     try:
         try:
-            raw_install = _read_owned(
-                root_path / INSTALL_FILE, MAX_INSTALL_BYTES, missing_ok=True, within=opened_root,
-            )
-        except PluginRefused as exc:
-            raise SecurityRefused(exc.code, exc.detail) from None
-        install = _parse_install_bytes(raw_install, str(root_path / INSTALL_FILE))
-        trust = TrustStore(install["trusted_keys"])
-        labels: Mapping[str, str] = install["registry_labels"]
-        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
-        loaded_by_id: dict[str, LoadedPlugin] = {}
-
+            root_info = root_tree.folder_info("")
+        except OSError as exc:
+            raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: {type(exc).__name__}") from None
+        if not _owned_by_operator(root_info):
+            raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: untrusted directory")
         try:
-            names = sorted(os.listdir(opened_root.fd))
+            names = root_tree.names("")
+            root_fd = root_tree.folder("")
         except OSError as exc:
             raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
 
         for dir_name in names:
             try:
-                mode = os.lstat(dir_name, dir_fd=opened_root.fd).st_mode
+                mode = os.lstat(dir_name, dir_fd=root_fd).st_mode
             except OSError as exc:
                 raise SecurityRefused("plugin_dir_unreadable", f"{dir_name}: {type(exc).__name__}") from None
             if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
                 continue
             pkg_path = root_path / dir_name
-            try:
-                opened_pkg = _read_owned(pkg_path, OPEN_DIRECTORY, within=opened_root)
-            except PluginRefused as exc:
-                raise SecurityRefused(exc.code, exc.detail) from None
-            assert opened_pkg is not None
+            pkg_refusal = plugin_directory_verdict(pkg_path)
+            if pkg_refusal is not None:
+                raise SecurityRefused(pkg_refusal.code, pkg_refusal.detail)
+            pkg_tree = _FolderTree(pkg_path)
             try:
                 try:
-                    manifest_bytes = _read_owned(pkg_path / MANIFEST, MAX_MANIFEST_BYTES, within=opened_pkg)
-                    sig_bytes = _read_owned(
-                        pkg_path / SIGNATURE, _MAX_SIGNATURE_BYTES, missing_ok=True, within=opened_pkg,
-                    )
-                except PluginRefused as exc:
-                    raise SecurityRefused(exc.code, exc.detail) from None
+                    pkg_info = pkg_tree.folder_info("")
+                    pkg_fd = pkg_tree.folder("")
+                except OSError as exc:
+                    raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {type(exc).__name__}") from None
+                if not _owned_by_operator(pkg_info):
+                    raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: untrusted directory")
+                manifest_bytes = read_verified_posix_file(pkg_tree, MANIFEST, MAX_MANIFEST_BYTES)
                 assert manifest_bytes is not None
+                sig_bytes = read_verified_posix_file(pkg_tree, SIGNATURE, _MAX_SIGNATURE_BYTES, missing_ok=True)
                 _parsed_manifest, sig = _decode_and_verify_signature(dir_name, manifest_bytes, sig_bytes, trust)
-                try:
-                    artifact_bytes = _read_owned(pkg_path / ARTIFACT, MAX_ARTIFACT_BYTES, within=opened_pkg)
-                except PluginRefused as exc:
-                    raise SecurityRefused(exc.code, exc.detail) from None
+                artifact_bytes = read_verified_posix_file(pkg_tree, ARTIFACT, MAX_ARTIFACT_BYTES)
                 assert artifact_bytes is not None
                 label = labels.get(hashlib.sha256(manifest_bytes).hexdigest()) if labels else None
                 loaded = loader.load(
-                    manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=opened_pkg.fd,
+                    manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=pkg_fd,
                 )
                 loaded_by_id[loaded.plugin_id] = loaded
             finally:
-                opened_pkg.close()
+                pkg_tree.close()
         return loader, loaded_by_id
     finally:
-        opened_root.close()
+        root_tree.close()
 
 
 class CrossOSPluginLoaderHost:

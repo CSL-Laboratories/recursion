@@ -316,8 +316,14 @@ class TestCrossOSPluginLoaderHost(unittest.TestCase):
         if os.name == "nt":
             with self.assertRaises(PlatformUnsupported):
                 PluginHost(self.root / "cfg", self.root / "state")
+            if not _NATIVE_WIN32 and signing.backend_available():
+                with self.assertRaises(SecurityRefused) as sim_err:
+                    xplug.load_crossos_signed_plugins(self.root / "cfg", require_free_threaded=False)
+                self.assertEqual(sim_err.exception.code, "platform_unsupported")
 
     def test_load_crossos_signed_plugins_live_or_gil_refusal(self) -> None:
+        if os.name == "nt" and not _NATIVE_WIN32:
+            self.skipTest("simulated windows lacks native Win32 kernel ACL backend")
         if not signing.backend_available():
             self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
         if events_db.sqlite_wal_refusal() is not None:
@@ -390,6 +396,8 @@ class TestCrossOSPluginLoaderHost(unittest.TestCase):
             self.assertEqual(registry.tool_descriptors(), ())
 
     def test_tampered_and_missing_signature_refused_before_exec(self) -> None:
+        if os.name == "nt" and not _NATIVE_WIN32:
+            self.skipTest("simulated windows lacks native Win32 kernel ACL backend")
         if not signing.backend_available():
             self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
         marker_file = self.root / "ran.marker"
@@ -413,6 +421,8 @@ class TestCrossOSPluginLoaderHost(unittest.TestCase):
             self.assertFalse(marker_file.exists())
 
     def test_strict_install_json_validation_and_kernel_acl_refusals(self) -> None:
+        if os.name == "nt" and not _NATIVE_WIN32:
+            self.skipTest("simulated windows lacks native Win32 kernel ACL backend")
         if not signing.backend_available():
             self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
         marker = self.root / "acl_ran.marker"

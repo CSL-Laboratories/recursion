@@ -39,6 +39,7 @@ from recursion_core.daemon.tests.test_gv14a_o1_start_rex_and_o2_scoped_spawn imp
     _wait_result_file,
     _wait_runs_settled,
 )
+from recursion_core.routes import contract as route_contract
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_THREAD_SUBAGENTS
 
@@ -109,10 +110,11 @@ class _ObserverStarter:
     def active(self, run_id: str) -> bool:
         return run_id in self._active
 
-    def emit_result(self, run_id: str, payload: dict) -> None:
+    def emit_result(self, run_id: str, payload: dict, *, terminal: bool = True) -> None:
         self.results[run_id] = dict(payload)
-        self._active.discard(run_id)
-        self._daemon.registry.set_row(run_id, "terminated", "exit 0")
+        if terminal:
+            self._active.discard(run_id)
+            self._daemon.registry.set_row(run_id, "terminated", "exit 0")
         for cb in list(self._observers):
             cb(run_id, dict(payload))
 
@@ -122,7 +124,12 @@ class _ObserverStarter:
         self._daemon.registry.set_row(rid, "running", "live")
         if params.get("engine") in self._early:
             # Simulate a subagent finishing BEFORE ControlAPI returns to DaemonSessionsBridge.
-            self.emit_result(rid, {"status": "ok", "code": "completed", "detail": "early-fast"})
+            early_term = params.get("prompt") != "early-undrained"
+            if params.get("prompt") == "early-oversized":
+                payload = route_contract.result(rid, None, text="X" * 1_100_000, events=[])
+            else:
+                payload = {"status": "ok", "code": "completed", "detail": "early-fast"}
+            self.emit_result(rid, payload, terminal=early_term)
         return {"cgroup": f"in-process:recursion-run-{rid}.service"}
 
 
@@ -309,6 +316,78 @@ class TestGV15aEventDrivenBridgeAndDedup(unittest.TestCase):
         bridge.detach()
         self.assertNotIn(bridge.on_run_result, starter._observers)
         self.assertEqual(bridge._early_results, {})
+
+    def test_event_driven_completion_bounds_large_results_and_defers_undrained_workers(self) -> None:
+        """Oversized (>1 MiB) results stay framed within RESULT_STATUS_BYTES; undrained workers stay running."""
+        from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_frame
+        from recursion_core.daemon.control_adapter import RESULT_STATUS_BYTES
+
+        tmp, _state_dir, hooks, control, starter, ctx = _build_observed_unit_harness(
+            early_complete_engines={"recursion_loop"},
+        )
+        self.addCleanup(_teardown_unit_harness, tmp, hooks, ctx)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root = control.call("run.start", {"tenant": "t1", "engine": "grok", "prompt": "root"})
+        root_id = root["run"]["run_id"]
+
+        # 1. Early oversized (>1.1 MiB) result is normalized & bounded before caching/returning.
+        sp_early_big = orch.spawn_subagent({
+            "parent_run_id": root_id, "thread_id": root_id,
+            "target_engine": "recursion_loop", "role": "big-early", "prompt": "early-oversized",
+        })
+        self.assertEqual((sp_early_big["code"], sp_early_big["status"]), ("ok", "completed"))
+        aw_early_big = orch.await_subagent({"subagent_id": sp_early_big["subagent_id"], "timeout_ms": 0})
+        self.assertEqual(aw_early_big["code"], "ok")
+        self.assertLessEqual(len(aw_early_big["result"]["text"]), RESULT_STATUS_BYTES)
+        encode_frame({"ok": True, "result": aw_early_big}, max_bytes=MAX_FRAME_BYTES)
+
+        # 2. Early result while in-process tool workers remain live (daemon row still running) defers completion.
+        sp_early_live = orch.spawn_subagent({
+            "parent_run_id": root_id, "thread_id": root_id,
+            "target_engine": "recursion_loop", "role": "undrained-early", "prompt": "early-undrained",
+        })
+        self.assertEqual((sp_early_live["code"], sp_early_live["status"]), ("ok", "running"))
+        active_ids = [s.subagent_id for s in orch.store.descendant_subagents(root_id, active_only=True)]
+        self.assertIn(sp_early_live["subagent_id"], active_ids)
+
+        # 3. Ordinary on_run_result with >1.1 MiB text + non-finite float stays bounded & frameable.
+        starter._early.clear()
+        sp_big = orch.spawn_subagent({
+            "parent_run_id": root_id, "thread_id": root_id,
+            "target_engine": "recursion_loop", "role": "big-normal", "prompt": "normal",
+        })
+        self.assertEqual(sp_big["code"], "ok", sp_big)
+        big_payload = route_contract.result(sp_big["child_run_id"], None, text="Y" * 1_100_000, events=[])
+        big_payload["extra"] = float("nan")
+        starter.emit_result(sp_big["child_run_id"], big_payload, terminal=True)
+        aw_big = orch.await_subagent({"subagent_id": sp_big["subagent_id"], "timeout_ms": 0})
+        self.assertEqual((aw_big["code"], aw_big["status"]), ("ok", "completed"))
+        self.assertGreater(len(aw_big["result"]["text"]), 0)
+        self.assertLessEqual(len(aw_big["result"]["text"]), RESULT_STATUS_BYTES)
+        encode_frame({"ok": True, "result": aw_big}, max_bytes=MAX_FRAME_BYTES)
+
+        # 4. Ordinary on_run_result while worker is still undrained (daemon row running) stays active
+        # so cascading session Stop still reaches it and swarm cap still counts it.
+        sp_live = orch.spawn_subagent({
+            "parent_run_id": root_id, "thread_id": root_id,
+            "target_engine": "recursion_loop", "role": "undrained-normal", "prompt": "hung-tool",
+        })
+        self.assertEqual(sp_live["code"], "ok", sp_live)
+        starter.emit_result(
+            sp_live["child_run_id"],
+            {"status": "error", "code": "timeout", "detail": "tool_timeout"},
+            terminal=False,
+        )
+        live_rec = orch.store.get_subagent(sp_live["subagent_id"])
+        self.assertIsNotNone(live_rec)
+        self.assertEqual(live_rec.status, "running")
+        active_ids2 = [s.subagent_id for s in orch.store.descendant_subagents(root_id, active_only=True)]
+        self.assertIn(sp_live["subagent_id"], active_ids2)
+        stopped = orch.stop_thread(root_id)
+        self.assertEqual(stopped["code"], "stopped", stopped)
+        self.assertIn(sp_live["subagent_id"], stopped["stopped_subagents"])
+        self.assertIn(sp_early_live["subagent_id"], stopped["stopped_subagents"])
 
 
 @unittest.skipUnless(_HAS_SAFE_SQLITE, "requires SQLite >= 3.46.0")

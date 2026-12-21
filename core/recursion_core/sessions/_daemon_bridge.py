@@ -283,7 +283,7 @@ class DaemonSessionsBridge:
         stop_info = answer.get("stop") if isinstance(answer.get("stop"), Mapping) else None
         if stop_info is not None and stop_info.get("code") == "stopped":
             return {"run_id": child_run_id, "status": "stopped"}
-        if "_early_result" in answer:
+        if "_early_result" in answer and self._run_daemon_is_terminal(child_run_id):
             synthetic = self._build_result_run_view(child_run_id, answer["_early_result"])
             terminal, res_val, err_val = _subagent_outcome_for_run(synthetic)
             if terminal is not None:
@@ -578,9 +578,26 @@ class DaemonSessionsBridge:
             if type(run_id) is str and run_id and code in ("stopped", "ended", "pending"):
                 self._apply_stop_code(run_id, code)
 
+    def _normalize_result_payload(self, payload: Any) -> Any:
+        if not isinstance(payload, Mapping):
+            return payload
+        from recursion_core.daemon.control_adapter import _frame_scalar, _status_result
+        return _status_result(_frame_scalar(dict(payload)))
+
+    def _run_daemon_is_terminal(self, run_id: str) -> bool:
+        row_fn = getattr(self._control, "_row", None) if self._control is not None else None
+        if not callable(row_fn):
+            return False
+        try:
+            row = row_fn(run_id)
+        except Exception:  # noqa: BLE001 - unreadable daemon state defers to refresh
+            return False
+        return row is not None and row is not False and getattr(row, "state", None) in ("terminated", "lost_reboot")
+
     def _build_result_run_view(self, run_id: str, payload: Any) -> dict[str, Any]:
         run_view: dict[str, Any] = {
-            "run_id": run_id, "state": "ended", "observed": {"state": "terminated"}, "result": payload,
+            "run_id": run_id, "state": "ended", "observed": {"state": "terminated"},
+            "result": self._normalize_result_payload(payload),
         }
         out_reader = getattr(self._control, "_output", None) if self._control is not None else None
         if callable(out_reader):
@@ -595,7 +612,7 @@ class DaemonSessionsBridge:
     def on_run_result(self, run_id: Any, result: Any) -> None:
         if type(run_id) is not str or not run_id:
             return
-        payload = dict(result) if isinstance(result, Mapping) else result
+        payload = self._normalize_result_payload(result)
         with self._lock:
             entry = self._managed_runs.get(run_id)
             if entry is None:
@@ -604,16 +621,13 @@ class DaemonSessionsBridge:
                 self._early_results[run_id] = payload
                 return
             kind, target_id, _tenant = entry
-            if kind != "subagent":
-                return
-            if self._run_states.get(run_id) == "stopped":
+            if kind != "subagent" or self._run_states.get(run_id) == "stopped":
                 return
         sub = self.orchestrator.store.get_subagent(target_id)
         if (
-            sub is None
-            or sub.target_engine not in _IN_PROCESS_SUBAGENT_ENGINES
-            or sub.status in TERMINAL_SUBAGENT_STATUSES
-            or sub.status == "stopping"
+            sub is None or sub.target_engine not in _IN_PROCESS_SUBAGENT_ENGINES
+            or sub.status in TERMINAL_SUBAGENT_STATUSES or sub.status == "stopping"
+            or not self._run_daemon_is_terminal(run_id)
         ):
             return
         with self._lock:

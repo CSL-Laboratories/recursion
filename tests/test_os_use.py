@@ -25,6 +25,7 @@ from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CORE_ROOT = str(_REPO_ROOT / "core")
+if str(_REPO_ROOT) not in sys.path: sys.path.insert(0, str(_REPO_ROOT))
 if _CORE_ROOT not in sys.path: sys.path.insert(0, _CORE_ROOT)
 
 from recursion_core.control.mcp import hooks as mcp_hooks
@@ -32,6 +33,7 @@ from recursion_core.control.mcp._ext_computer_use import COMPUTER_USE_CONNECTION
 from recursion_core.control.mcp.client import McpClient, McpServerError
 from recursion_core.control.mcp.extension_tools import HOST_TOOLS_ENV
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
+from tests._isolated_subproc import IsolatedSubprocess
 from recursion_core.daemon._local_transport import CheckedLocalControlAPI
 from recursion_core.events import db as events_db
 from recursion_core.events.db import EventStore
@@ -663,79 +665,38 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         sub_env.pop("PYTHONDONTWRITEBYTECODE", None)
         sub_env["PYTHONPYCACHEPREFIX"] = str(Path(tmp) / "pycache")
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
-        proc_io = {}
 
-        def _hard_crash(proc) -> None:
-            out_t, err_t = proc_io[proc][3], proc_io[proc][4]
-            try:
-                if proc.poll() is None:
-                    if os.name != "nt":
-                        with contextlib.suppress(OSError): os.killpg(proc.pid, 9)
-                    proc.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired): proc.wait(timeout=5.0)
-            finally:
-                for t in (out_t, err_t): t.join(timeout=0.3)
-                if out_t.is_alive() or err_t.is_alive():
-                    if os.name != "nt":
-                        with contextlib.suppress(OSError): os.killpg(proc.pid, 9)
-                    else:
-                        with contextlib.suppress(OSError, subprocess.SubprocessError):
-                            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
-                    for t in (out_t, err_t): t.join(timeout=0.3)
-                for stream, rdr in ((proc.stdin, None), (proc.stdout, out_t), (proc.stderr, err_t)):
-                    if stream is not None and not stream.closed and (rdr is None or not rdr.is_alive()):
-                        with contextlib.suppress(OSError): stream.close()
-
-        def _spawn_local_serve():
+        def _spawn_local_serve() -> IsolatedSubprocess:
             bootstrap = ("import sys; from recursion_core.events.tests import sqlite_wal_stub; "
                          "sqlite_wal_stub.setUpModule(); from recursion_core._entrypoints import main; "
                          "raise SystemExit(main(sys.argv[1:]))")
             launch = ["-c", bootstrap] if sqlite_stubbed else ["-m", "recursion_core._entrypoints"]
-            proc = subprocess.Popen([sys.executable, "-X", "utf8", *launch, "local-serve", "--state-dir", str(state_dir),
-                                     "--runtime-dir", str(runtime_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=sub_env, text=True, start_new_session=(os.name != "nt"))
-            stdout_q, stderr_chunks, err_lock = queue.Queue(), [], threading.Lock()
-            def _drain_stdout() -> None:
-                try:
-                    for line in proc.stdout: stdout_q.put(line)
-                except OSError: pass
-                finally: stdout_q.put(None)
-            def _drain_stderr() -> None:
-                captured = 0
-                try:
-                    while chunk := proc.stderr.read(1024):
-                        with err_lock:
-                            if captured < 8192:
-                                stderr_chunks.append(chunk[:8192 - captured])
-                                captured += len(stderr_chunks[-1])
-                except OSError: pass
-            out_t, err_t = threading.Thread(target=_drain_stdout, daemon=True), threading.Thread(target=_drain_stderr, daemon=True)
-            proc_io[proc] = (stdout_q, stderr_chunks, err_lock, out_t, err_t)
-            self.addCleanup(_hard_crash, proc)
-            out_t.start(); err_t.start()
-            return proc
+            sub = IsolatedSubprocess(
+                [sys.executable, "-X", "utf8", *launch, "local-serve", "--state-dir", str(state_dir),
+                 "--runtime-dir", str(runtime_dir)],
+                env=sub_env,
+            )
+            self.addCleanup(sub.hard_crash)
+            return sub
 
-        def _stderr_snippet(proc) -> str:
-            with proc_io[proc][2]: return "".join(proc_io[proc][1])
-
-        def _read_ready(proc, timeout_s: float = 15.0) -> dict:
-            try: line = proc_io[proc][0].get(timeout=timeout_s)
-            except queue.Empty: _hard_crash(proc); self.fail(f"local-serve readiness timed out after {timeout_s}s: {_stderr_snippet(proc)}")
-            if line is None or not line.strip(): _hard_crash(proc); self.fail(f"local-serve exited without readiness: {_stderr_snippet(proc)}")
+        def _read_ready(sub: IsolatedSubprocess, timeout_s: float = 15.0) -> dict:
+            try: line = sub.stdout_q.get(timeout=timeout_s)
+            except queue.Empty: sub.hard_crash(); self.fail(f"local-serve readiness timed out after {timeout_s}s: {sub.stderr_snippet()}")
+            if line is None or not line.strip(): sub.hard_crash(); self.fail(f"local-serve exited without readiness: {sub.stderr_snippet()}")
             try: ready = json.loads(line)
-            except ValueError as exc: _hard_crash(proc); self.fail(f"local-serve invalid readiness JSON ({exc}): {line!r}; stderr={_stderr_snippet(proc)}")
+            except ValueError as exc: sub.hard_crash(); self.fail(f"local-serve invalid readiness JSON ({exc}): {line!r}; stderr={sub.stderr_snippet()}")
             try:
                 self.assertIsInstance(ready, dict)
                 self.assertEqual(ready.get("code"), "ok", ready)
                 self.assertIsInstance(ready.get("endpoint_path"), str)
                 self.assertIsInstance(ready.get("state_dir"), str)
             except self.failureException:
-                _hard_crash(proc); raise
+                sub.hard_crash(); raise
             return ready
 
-        proc0 = _spawn_local_serve()
-        ready0 = _read_ready(proc0)
-        pid1 = proc0.pid
+        sub0 = _spawn_local_serve()
+        ready0 = _read_ready(sub0)
+        pid1 = sub0.proc.pid
         pids, prev_pid = [pid1], [pid1]
         with CheckedLocalControlAPI(ready0["endpoint_path"]) as api0:
             started = api0.call("run.start", {"tenant": "t1", "engine": "recursion_loop", "prompt": "persist across hard kill", "client_key": "k-gv19-o5-seed"})
@@ -743,28 +704,28 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         session_id = started["run"]["run_id"]
         seed_disk = _wait_result_file(Path(ready0["state_dir"]), session_id)
         self.assertEqual((seed_disk["status"], seed_disk["code"], seed_disk["text"]), ("ok", None, "ok"), seed_disk)
-        _hard_crash(proc0)
+        sub0.hard_crash()
 
         def _one_crash_restart(idx: int) -> float:
             t0 = time.perf_counter()
-            proc = _spawn_local_serve()
-            ready = _read_ready(proc)
+            sub = _spawn_local_serve()
+            ready = _read_ready(sub)
             with CheckedLocalControlAPI(ready["endpoint_path"]) as api:
                 st = api.call("session.status", {"session_id": session_id})
                 turn = api.call("session.turn", {"command_id": f"cmd-crash-{idx}", "session_id": session_id, "prompt": f"crash-turn-{idx}"})
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertNotEqual(proc.pid, prev_pid[0])
-            self.assertNotEqual(proc.pid, pid1)
-            self.assertNotEqual(proc.pid, os.getpid())
-            prev_pid[0] = proc.pid
-            pids.append(proc.pid)
+            self.assertNotEqual(sub.proc.pid, prev_pid[0])
+            self.assertNotEqual(sub.proc.pid, pid1)
+            self.assertNotEqual(sub.proc.pid, os.getpid())
+            prev_pid[0] = sub.proc.pid
+            pids.append(sub.proc.pid)
             self.assertEqual(st["code"], "ok", st)
             self.assertEqual(st["session"]["session_id"], session_id)
             self.assertEqual(turn["code"], "ok", turn)
             self.assertTrue(bool(turn.get("run_id")), turn)
             disk = _wait_result_file(Path(ready["state_dir"]), turn["run_id"])
             self.assertEqual((disk["status"], disk["code"], disk["text"]), ("ok", None, "ok"), disk)
-            _hard_crash(proc)
+            sub.hard_crash()
             return elapsed_ms
 
         warmups, sample_count = 1, 6

@@ -1,0 +1,88 @@
+"""Cross-OS isolated subprocess helper (Win32 Job Object / verified POSIX process group)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import queue
+import subprocess
+import threading
+
+from recursion_core.daemon._crossos_proc import close_win32_job, spawn_isolated_process, terminate_win32_job
+
+
+class IsolatedSubprocess:
+    """Spawn and hard-crash a subprocess tree via Win32 Job Object or verified POSIX process group."""
+
+    def __init__(self, cmd: list[str], *, env: dict[str, str] | None = None) -> None:
+        iso = spawn_isolated_process(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
+        )
+        self.proc, self._job, self._pgid = iso.claim()
+        self.stdout_q: queue.Queue[str | None] = queue.Queue()
+        self._stderr_chunks: list[str] = []
+        self._err_lock = threading.Lock()
+        self._crash_lock = threading.Lock()
+        self.out_t = threading.Thread(target=self._drain_stdout, daemon=True)
+        self.err_t = threading.Thread(target=self._drain_stderr, daemon=True)
+        self.out_t.start()
+        self.err_t.start()
+
+    def _drain_stdout(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                self.stdout_q.put(line)
+        except OSError:
+            pass
+        finally:
+            self.stdout_q.put(None)
+
+    def _drain_stderr(self) -> None:
+        captured = 0
+        try:
+            while chunk := self.proc.stderr.read(1024):
+                with self._err_lock:
+                    if captured < 8192:
+                        self._stderr_chunks.append(chunk[:8192 - captured])
+                        captured += len(self._stderr_chunks[-1])
+        except OSError:
+            pass
+
+    def stderr_snippet(self) -> str:
+        with self._err_lock:
+            return "".join(self._stderr_chunks)
+
+    def hard_crash(self) -> None:
+        with self._crash_lock:
+            job, self._job = self._job, None
+            try:
+                if job is not None:
+                    with contextlib.suppress(OSError):
+                        terminate_win32_job(job)
+                    if self.proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            self.proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        self.proc.wait(timeout=5.0)
+                elif self._pgid is not None and self.proc.returncode is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(self._pgid, 9)
+                    with contextlib.suppress(OSError):
+                        self.proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        self.proc.wait(timeout=5.0)
+            finally:
+                if job is not None:
+                    with contextlib.suppress(OSError):
+                        close_win32_job(job)
+                for t in (self.out_t, self.err_t):
+                    if t.ident is not None:
+                        t.join(timeout=1.0)
+                for stream, rdr in (
+                    (self.proc.stdin, None),
+                    (self.proc.stdout, self.out_t),
+                    (self.proc.stderr, self.err_t),
+                ):
+                    if stream is not None and not stream.closed and (rdr is None or not rdr.is_alive()):
+                        with contextlib.suppress(OSError):
+                            stream.close()

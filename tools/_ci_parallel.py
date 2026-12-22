@@ -43,6 +43,7 @@ SERIAL_TESTS: frozenset[str] = frozenset(
         "core/recursion_core/child_env/tests/test_simulated_windows_share_5.py",
         "core/recursion_core/control/mcp/client/tests/test_590c7_flood_guard_and_late_progress.py",
         "core/recursion_core/control/mcp/client/tests/test_answer_and_listing_bounds.py",
+        "core/recursion_core/control/mcp/client/tests/test_ending_open_progress_and_marks.py",
         "core/recursion_core/control/mcp/client/tests/test_text_outbox_and_numbers.py",
         "core/recursion_core/plugin_host/tests/test_wall_linux_proof.py",
         "tests/test_loop.py",

@@ -87,6 +87,8 @@ def _configure_local_doctor(parser) -> None:
 
 
 def _local_doctor(argv, *, prog: str = f"{PROG} local-doctor") -> int:
+    import recursion_core.daemon._win32_qos as _win32_qos  # ast.Import: keeps ImportFrom set unchanged
+    _win32_qos.opt_out_win32_ecoqos()
     import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
 
     return crossos_runtime.run_local_doctor_cli(argv, prog=prog)
@@ -118,6 +120,8 @@ def _configure_local_serve(parser) -> None:
 
 
 def _local_serve(argv, *, prog: str = f"{PROG} local-serve") -> int:
+    import recursion_core.daemon._win32_qos as _win32_qos  # ast.Import: keeps ImportFrom set unchanged
+    _win32_qos.opt_out_win32_ecoqos()
     import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
 
     return crossos_runtime.run_local_serve_cli(argv, prog=prog)

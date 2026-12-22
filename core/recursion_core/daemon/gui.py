@@ -33,9 +33,8 @@ import time
 from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
 from urllib.parse import unquote
 
-from recursion_core.gui import compose
+from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
 from recursion_core.gui.client import ControlClient, ControlError
-from recursion_core.gui.workspace import STOP_PATH as WORKSPACE_STOP_PATH
 
 
 def _unavailable(*_):
@@ -65,6 +64,7 @@ def _snapshot(plugin):
 MAX_REQUEST_THREADS = 16
 STOP_RESERVED_THREADS = 2  # beyond MAX_REQUEST_THREADS, for a POST to one of STOP_PATHS only
 # The operator page's Stop and the workspace's Stop (gui.workspace): both go to the control API's run Stop.
+WORKSPACE_STOP_PATH = "/api/workspace/stop"  # gui.workspace.STOP_PATH; literal keeps boot lazy
 STOP_PATHS = frozenset({"/stop", WORKSPACE_STOP_PATH})
 RECV_TIMEOUT_S = 2.0      # one read or write
 HEADER_DEADLINE_S = 5.0   # the request line and every header, from the accept
@@ -767,9 +767,12 @@ class LoopbackGUI:
         # Validate plugin panels before any bind, so a bad registry fails at startup
         # even when the port is occupied and the bind is retried later. Both compose()
         # calls read the same snapshot, so generator-backed panels are not lost.
+        from recursion_core.gui import compose
         compose(self.client, self.door, frozenset(), frozenset(), plugins=self.plugins)
 
     def __enter__(self):
+        opt_out_win32_ecoqos()
+        from recursion_core.gui import compose
         server = _Server(("127.0.0.1", self.port), _Handler)
         try:
             host = "127.0.0.1:%d" % server.server_port

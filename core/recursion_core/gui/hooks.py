@@ -5,11 +5,11 @@ Classic-Chatbot workspace (``gui.workspace``) may call through ``POST /v1/contro
 registers: it opens nothing, starts no thread and reads no state. It registers no method handler
 and no service, so the admission gate and every table answer stay what they were.
 
-Importing this module binds the S1 widget compiler (``gui.workspace_widgets.WorkspaceWidgets``
+This module exposes the S1 widget compiler (``gui.workspace_widgets.WorkspaceWidgets``
 and ``compile_widgets`` over ``gui.surface_ir``, ``gui.surface_render_plan`` with
-``diff_render_plans``, and ``tui.frame_budget.FrameScheduler``) into the daemon's composition:
-these modules are reached from the shipped entrypoints through this registrant and through
-``gui.surface``.
+``diff_render_plans``, and ``tui.frame_budget.FrameScheduler``) into the daemon's composition,
+resolved lazily on first attribute access (PEP 562). These modules are reached from the
+shipped entrypoints through this registrant and through ``gui.surface``.
 
 ``bind_page(client, control, hooks)`` is called once by the composition root
 (``daemon/__main__.py``), after ``compose_control`` and before the page is served. It wraps the
@@ -27,7 +27,6 @@ import logging
 from recursion_core.control.hooks import DEVICE
 
 from .client import PAGE_CONTROL
-from .workspace_widgets import WorkspaceWidgets, compile_widgets
 
 __all__ = [
     "PAGE_METHODS", "WIDGET_COMPILER", "WIDGET_TRACKER", "WorkspaceWidgets",
@@ -42,9 +41,21 @@ PAGE_METHODS = frozenset({
     "session.list", "session.start", "session.turn", "session.status",
     "run.list", "run.start", "run.status",
 })
-WIDGET_COMPILER = compile_widgets
-WIDGET_TRACKER = WorkspaceWidgets
 _MAX_PAGE_BODY = 1 << 20
+_LAZY_WIDGET_NAMES = frozenset({"WorkspaceWidgets", "WIDGET_COMPILER", "WIDGET_TRACKER"})
+
+
+def __getattr__(name: str):
+    """Bind the widget compiler on first access (PEP 562) so importing this module stays light."""
+    if name in _LAZY_WIDGET_NAMES:
+        from .workspace_widgets import WorkspaceWidgets, compile_widgets
+
+        ns = globals()
+        ns["WorkspaceWidgets"] = WorkspaceWidgets
+        ns["WIDGET_COMPILER"] = compile_widgets
+        ns["WIDGET_TRACKER"] = WorkspaceWidgets
+        return ns[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _page_methods() -> frozenset:

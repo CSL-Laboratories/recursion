@@ -28,23 +28,35 @@ import threading
 import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
-from recursion_core.control.client import socket_path
-from recursion_core.control.mcp import server, tools as mcp_table
-from recursion_core.control.mcp._ext_dispatch import MCP_EXTENSIONS_FILE, ExtensionRuntime
-from recursion_core.control.mcp._ext_host_config import ComputerUseConfig
-from recursion_core.control.mcp.tools import Tool, check_arguments, tool_table
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
-from recursion_core.control_transport import PlatformNotSupported
 from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
 from recursion_core.sessions.subagents import MAX_TIMEOUT_MS, CrossFamilyOrchestrator
 
+if TYPE_CHECKING:
+    from recursion_core.control.mcp import server
+    from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
+    from recursion_core.control.mcp.tools import Tool
+
 log = logging.getLogger(__name__)
+
+# Mirrors ``_ext_host_config.MCP_EXTENSIONS_FILE`` so importing the registrant loads no extension runtime.
+MCP_EXTENSIONS_FILE = "mcp-extensions.json"
+
+# Environment opt-ins read by ``ExtensionRuntime.apply_host_env``; any one forces runtime construction.
+_HOST_OPT_IN_ENVS = (
+    "RECURSION_MCP_HOST_TOOLS",
+    "RECURSION_MCP_COMPUTER_USE_OBSERVE",
+    "RECURSION_COMPUTER_USE",
+    "RECURSION_COMPUTER_USE_ENABLED",
+    "RECURSION_COMPUTER_USE_ALLOW_OBSERVE",
+    "RECURSION_COMPUTER_USE_ALLOW_HOST",
+)
 
 __all__ = [
     "CROSS_FAMILY_TOOLS",
@@ -186,6 +198,8 @@ _PROVIDERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 def cross_family_descriptors() -> list[dict[str, Any]]:
     """Return tools/list descriptors for the four cross-family orchestration tools."""
 
+    from recursion_core.control.mcp import tools as mcp_table
+
     out: list[dict[str, Any]] = []
     for entry in CROSS_FAMILY_TOOLS:
         annotations = {"title": entry["title"], **entry["annotations"]}
@@ -202,6 +216,8 @@ def cross_family_descriptors() -> list[dict[str, Any]]:
 
 
 def _build_cross_family_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    from recursion_core.control.mcp import tools as mcp_table
+
     descriptors = {item["name"]: item for item in cross_family_descriptors()}
     templates: list[tuple[str, str, dict[str, Any]]] = []
     for entry in CROSS_FAMILY_TOOLS:
@@ -214,21 +230,41 @@ def _build_cross_family_templates() -> tuple[tuple[str, str, dict[str, Any]], ..
 
 
 _DEFAULT_CROSS_TOOLS = CROSS_FAMILY_TOOLS
-_CACHED_CROSS_TEMPLATES = _build_cross_family_templates()
+_CACHED_CROSS_TEMPLATES: tuple[tuple[str, str, dict[str, Any]], ...] | None = None
+_CROSS_TEMPLATES_LOCK = threading.Lock()
+
+
+def _default_cross_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    global _CACHED_CROSS_TEMPLATES
+    cached = _CACHED_CROSS_TEMPLATES
+    if cached is None:
+        with _CROSS_TEMPLATES_LOCK:
+            cached = _CACHED_CROSS_TEMPLATES
+            if cached is None:
+                cached = _build_cross_family_templates()
+                _CACHED_CROSS_TEMPLATES = cached
+    return cached
 
 
 def cross_family_tool_table() -> tuple[Tool, ...]:
     """Build and schema-validate Tool entries for the four cross-family orchestration tools."""
 
+    from recursion_core.control.mcp import tools as mcp_table
+
     if CROSS_FAMILY_TOOLS is _DEFAULT_CROSS_TOOLS:
-        return tuple(Tool(name, method, mcp_table._clone_dict(desc)) for name, method, desc in _CACHED_CROSS_TEMPLATES)
-    return tuple(Tool(name, method, desc) for name, method, desc in _build_cross_family_templates())
+        return tuple(
+            mcp_table.Tool(name, method, mcp_table._clone_dict(desc))
+            for name, method, desc in _default_cross_templates()
+        )
+    return tuple(mcp_table.Tool(name, method, desc) for name, method, desc in _build_cross_family_templates())
 
 
 def composed_tool_table() -> tuple[Tool, ...]:
     """Return the additive eight-tool table: four legacy run tools plus four cross-family tools."""
 
-    return tool_table() + cross_family_tool_table()
+    from recursion_core.control.mcp import tools as mcp_table
+
+    return mcp_table.tool_table() + cross_family_tool_table()
 
 
 def _format_tool_outcome(method: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -252,17 +288,75 @@ class MCPOrchestrationService:
     ) -> None:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
+        self._lock = threading.RLock()
         self._explicit_runtime = runtime is not None
         self._applied_cu_on_start = False
-        self.runtime = ExtensionRuntime() if runtime is None else runtime
+        # The ExtensionRuntime is built on first use; bindings recorded before then are replayed in order.
+        self._runtime: Any = runtime
+        self._pending_control: Any = None
+        self._pending_host_persistence: Callable[[], dict[str, Any]] | None = None
+        self._pending_host_persistence_set = False
+        self._pending_plugin_security: tuple[Any, Any, bool] | None = None
         self._hooks = hooks
         self._extensions_config = None if extensions_config is None else os.fspath(extensions_config)
-        self._lock = threading.RLock()
         self._ready = False
-        self._cross_tools = {tool.name: tool for tool in cross_family_tool_table()}
+        self._cross_tools: dict[str, Any] | None = None
         self._attached_control: Any = None
         self._orig_answer: Callable[..., Any] | None = None
         self._wrapped_answer: Callable[..., Any] | None = None
+
+    @property
+    def runtime(self) -> ExtensionRuntime:
+        return self._ensure_runtime()
+
+    @runtime.setter
+    def runtime(self, value: Any) -> None:
+        with self._lock:
+            self._runtime = value
+
+    def _ensure_runtime(self) -> ExtensionRuntime:
+        rt = self._runtime
+        if rt is not None:
+            return rt
+        with self._lock:
+            if self._runtime is not None:
+                return self._runtime
+            from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
+
+            rt = ExtensionRuntime()
+            # Replay in startup order before publishing so no thread observes an unconfigured runtime.
+            if self._pending_host_persistence_set:
+                rt.bind_host_persistence(self._pending_host_persistence)
+            if self._pending_control is not None:
+                rt.bind_control(self._pending_control)
+            if self._pending_plugin_security is not None:
+                health, probe, req_ft = self._pending_plugin_security
+                if probe is None:
+                    from recursion_core.plugin_security.runtime import GilProbe
+
+                    probe = GilProbe()
+                rt.plugins.set_security(health=health, gil_probe=probe, require_free_threaded=req_ft)
+            self._runtime = rt
+            return rt
+
+    def configure_plugin_security(
+        self, *, health: Any = None, gil_probe: Any = None, require_free_threaded: bool = True,
+    ) -> None:
+        """Record plugin security settings; applied now if the runtime exists, else at construction."""
+
+        with self._lock:
+            self._pending_plugin_security = (health, gil_probe, bool(require_free_threaded))
+            rt = self._runtime
+            if rt is None:
+                return
+            probe = gil_probe
+            if probe is None:
+                from recursion_core.plugin_security.runtime import GilProbe
+
+                probe = GilProbe()
+            rt.plugins.set_security(
+                health=health, gil_probe=probe, require_free_threaded=bool(require_free_threaded),
+            )
 
     @property
     def ready(self) -> bool:
@@ -277,6 +371,7 @@ class MCPOrchestrationService:
             self._attached_control = None
             self._orig_answer = None
             self._wrapped_answer = None
+            self._pending_control = None
         if control is not None:
             if orig is not None and getattr(control, "_answer", None) is wrapped:
                 control._answer = orig
@@ -290,7 +385,11 @@ class MCPOrchestrationService:
         orig_answer = getattr(control, "_answer", None)
         if not callable(orig_answer):
             return
-        self.runtime.bind_control(control)
+        with self._lock:
+            self._pending_control = control
+            rt = self._runtime
+            if rt is not None:
+                rt.bind_control(control)
 
         def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
             if type(method) is not str or method not in SOCKET_METHODS:
@@ -321,11 +420,8 @@ class MCPOrchestrationService:
     def _load_extensions_configs(self, context: Any) -> None:
         """Load owner-only extension configs ambient -> explicit (explicit wins); fail-closed on invalid files."""
 
-        if self._applied_cu_on_start:
-            self.runtime.computer_use.apply_production_config(ComputerUseConfig(enabled=False))
-            self.runtime.enable_host_tools(False)
-            self._applied_cu_on_start = False
-        pre_configured = self._explicit_runtime and self.runtime.computer_use.is_configured
+        from recursion_core.control.client import socket_path
+        from recursion_core.control_transport import PlatformNotSupported
 
         candidates: list[str] = []
         if context is not None:
@@ -356,6 +452,23 @@ class MCPOrchestrationService:
             seen.add(path)
             deduped.append(path)
         deduped.reverse()
+
+        if (
+            not deduped
+            and not self._applied_cu_on_start
+            and not self._explicit_runtime
+            and not any(os.environ.get(k) for k in _HOST_OPT_IN_ENVS)
+        ):
+            # No config file and no opt-in: a fresh runtime already starts with host tools disabled.
+            return
+
+        from recursion_core.control.mcp._ext_host_config import ComputerUseConfig
+
+        if self._applied_cu_on_start:
+            self.runtime.computer_use.apply_production_config(ComputerUseConfig(enabled=False))
+            self.runtime.enable_host_tools(False)
+            self._applied_cu_on_start = False
+        pre_configured = self._explicit_runtime and self.runtime.computer_use.is_configured
 
         saw_computer_use = False
         config_failed = False
@@ -390,7 +503,12 @@ class MCPOrchestrationService:
             ctrl_hp = getattr(control, "host_persistence_status", None)
             if callable(ctrl_hp):
                 status_fn = ctrl_hp
-        self.runtime.bind_host_persistence(status_fn)
+        with self._lock:
+            self._pending_host_persistence = status_fn
+            self._pending_host_persistence_set = True
+            rt = self._runtime
+            if rt is not None:
+                rt.bind_host_persistence(status_fn)
         if control is not None:
             self._attach_control(control)
         with self._lock:
@@ -398,10 +516,14 @@ class MCPOrchestrationService:
 
     def stop(self, context=None) -> None:
         self._detach_control()
-        self.runtime.bind_host_persistence(None)
-        self.runtime.close()
         with self._lock:
+            self._pending_host_persistence = None
+            self._pending_host_persistence_set = False
+            rt = self._runtime
             self._ready = False
+        if rt is not None:
+            rt.bind_host_persistence(None)
+            rt.close()
 
     def dispatch_socket_method(
         self,
@@ -445,7 +567,16 @@ class MCPOrchestrationService:
     def call_tool(self, api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
         """Dispatch a composed MCP tool call across legacy run verbs and cross-family orchestration."""
 
-        tool = self._cross_tools.get(name) if type(name) is str else None
+        from recursion_core.control.mcp.tools import check_arguments
+
+        cross_tools = self._cross_tools
+        if cross_tools is None:
+            with self._lock:
+                cross_tools = self._cross_tools
+                if cross_tools is None:
+                    cross_tools = {tool.name: tool for tool in cross_family_tool_table()}
+                    self._cross_tools = cross_tools
+        tool = cross_tools.get(name) if type(name) is str else None
         if tool is None:
             return mcp_tools.call_tool(api, name, arguments)
         payload: Any = {} if arguments is None else dict(arguments) if isinstance(arguments, Mapping) else arguments
@@ -481,6 +612,8 @@ class MCPOrchestrationService:
     ) -> server.LegacySession:
         """Create a LegacySession wired with the composed eight-tool table and dispatch seam."""
 
+        from recursion_core.control.mcp import server
+
         return server.LegacySession(
             api,
             write,
@@ -497,6 +630,8 @@ class MCPOrchestrationService:
         **kwargs: Any,
     ) -> int:
         """Serve MCP stdio with the composed eight-tool table and cross-family dispatch seam."""
+
+        from recursion_core.control.mcp import server
 
         return server.serve(
             api,
@@ -515,6 +650,8 @@ class MCPOrchestrationService:
         **kwargs: Any,
     ) -> int:
         """Serve MCP stdio with the full extension tool table and live local/daemon dispatch."""
+
+        from recursion_core.control.mcp import server
 
         return server.serve(
             api,

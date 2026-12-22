@@ -25,7 +25,6 @@ from typing import Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
-from recursion_core.control.mcp._ext_computer_use import dispatch_host_persistence
 from recursion_core.control_transport.errors import TransportRefused
 from recursion_core.control_transport.handlers import TRANSPORT_VERSION
 from recursion_core.daemon._compose_lifecycle import start_composition_locks, teardown_composition
@@ -37,19 +36,14 @@ from recursion_core.daemon._crossos_killtree import (
     CrossOSKillTree, IsolatedProcess, TrackedRun, close_win32_job, read_process_create_time,
     spawn_isolated_process, terminate_win32_job, verify_posix_process_group,
 )
-from recursion_core.daemon._crossos_registry import (
-    CrossOSExitReconciler, DurableLocalRunRegistry, adopt_persisted_process,
-)
+from recursion_core.daemon._crossos_registry import CrossOSExitReconciler, DurableLocalRunRegistry, adopt_persisted_process
 from recursion_core.daemon._crossos_daemon import CrossOSDaemon
-from recursion_core.daemon._crossos_plugins import (
-    build_crossos_plugin_host, compose_crossos_hooks as _compose_crossos_hooks, wire_crossos_plugin_security,
-)
+from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host, compose_crossos_hooks as _compose_crossos_hooks, wire_crossos_plugin_security
 from recursion_core.daemon._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
-from recursion_core.daemon._local_endpoint import (
-    posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint,
-)
+from recursion_core.daemon._win32_qos import enter_daemon_gc_tuning, leave_daemon_gc_tuning, opt_out_win32_ecoqos
+from recursion_core.daemon._local_endpoint import posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint
 from recursion_core.daemon._local_transport import (
     CheckedLocalControlAPI, LocalControlClient, LocalControlServer, TRANSPORT_LOOPBACK_AUTH,
     TRANSPORT_UNIX, check_local_endpoint, local_endpoint_path, select_transport_kind,
@@ -58,15 +52,9 @@ from recursion_core.daemon.control_adapter import (
     DEVICE_COOKIE, DEVICE_TOKEN_FILE, RELAYED_FOR_UNREADABLE, RELAYED_PEER, DaemonControl,
     StartRefused, _wire_size, admit_peer, peer_is_engine, relayed_for,
 )
-from recursion_core.daemon.gui import LoopbackGUI
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
-from recursion_core.gui.client import ControlClient
-from recursion_core.gui.hooks import bind_page
-from recursion_core.hostos._computer_use_host import HostDesktopBackend
-from recursion_core.hostos.persistence import (
-    PersistenceRefused, is_native_win32, normalize_platform, persistence_for,
-)
+from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32, normalize_platform, persistence_for
 
 log = logging.getLogger(__name__)
 DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
@@ -76,9 +64,7 @@ DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
 # ancestry for grandchildren) from Linux cgroup-verified peers. On Linux, DaemonControl.handle
 # and admit_peer (/proc/<pid>/cgroup) are ALWAYS enforced unconditionally.
 CROSSOS_LOCAL_PRINCIPAL = control_hooks.Principal("owner", "crossos_local")
-_STRIPPED_CHILD_ENV_KEYS = frozenset({
-    "RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS",
-})
+_STRIPPED_CHILD_ENV_KEYS = frozenset({"RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS"})
 
 class _CrossOSStarter:
     """Local starter facade compatible with ``DaemonControl`` and ``WorkspaceFlightService``."""
@@ -437,7 +423,7 @@ class CrossOSDaemonRuntime:
         gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
         kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
         reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
-        plugins: Any = None,
+        plugins: Any = None, gc_tuned: bool = False,
     ) -> None:
         if sys.platform.startswith("linux") and server.transport_kind == TRANSPORT_LOOPBACK_AUTH:
             raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -449,7 +435,7 @@ class CrossOSDaemonRuntime:
         self._host_persistence_handler = host_persistence_handler
         self._close_lock = threading.Lock()
         self._closed = False
-        self._engine_mcp_server = None
+        self._engine_mcp_server, self._gc_tuned = None, gc_tuned
 
     @property
     def endpoint_path(self) -> str: return self.server.endpoint_path
@@ -493,35 +479,40 @@ class CrossOSDaemonRuntime:
             if self._closed:
                 return
             self._closed = True
-        self._daemon.close()
-        rs = getattr(getattr(self.control, "starter", None), "_route_starter", None)
-        for adapter in getattr(getattr(rs, "_service", None), "_adapters", {}).values():
-            close_ad = getattr(adapter, "close", None)
-            if callable(close_ad):
-                with contextlib.suppress(Exception): close_ad()
-        if self._engine_mcp_server is not None:
-            with contextlib.suppress(Exception):
-                self._engine_mcp_server.close()
         try:
-            if self._reconciler is not None:
+            self._daemon.close()
+            rs = getattr(getattr(self.control, "starter", None), "_route_starter", None)
+            for adapter in getattr(getattr(rs, "_service", None), "_adapters", {}).values():
+                close_ad = getattr(adapter, "close", None)
+                if callable(close_ad):
+                    with contextlib.suppress(Exception): close_ad()
+            if self._engine_mcp_server is not None:
                 with contextlib.suppress(Exception):
-                    self._reconciler.stop()
-                with contextlib.suppress(Exception):
-                    self._reconciler.snapshot_before_shutdown()
-            if self.gui is not None:
-                with contextlib.suppress(Exception):
-                    self.gui.__exit__(None, None, None)
+                    self._engine_mcp_server.close()
+            try:
+                if self._reconciler is not None:
+                    with contextlib.suppress(Exception):
+                        self._reconciler.stop()
+                    with contextlib.suppress(Exception):
+                        self._reconciler.snapshot_before_shutdown()
+                if self.gui is not None:
+                    with contextlib.suppress(Exception):
+                        self.gui.__exit__(None, None, None)
+            finally:
+                if self._host_persistence_handler is not None:
+                    with contextlib.suppress(Exception):
+                        self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
+                teardown_composition(
+                    hooks=self.hooks, context=self.context, server=self.server, door=self._door,
+                    plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service,
+                )
+                if self._kill_tree is not None:
+                    self._kill_tree.close()
+                self.store = None
         finally:
-            if self._host_persistence_handler is not None:
-                with contextlib.suppress(Exception):
-                    self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
-            teardown_composition(
-                hooks=self.hooks, context=self.context, server=self.server, door=self._door,
-                plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service,
-            )
-            if self._kill_tree is not None:
-                self._kill_tree.close()
-            self.store = None
+            if self._gc_tuned:
+                self._gc_tuned = False
+                leave_daemon_gc_tuning()
 
     def __enter__(self) -> CrossOSDaemonRuntime:
         return self
@@ -537,9 +528,7 @@ def compose_local_runtime(
     routes: Mapping[str, Any] | None = None,
     routes_config: str | os.PathLike[str] | None = None,
     credentials: Callable[..., str] | None = None,
-    with_gui: bool = False,
-    transport: str = "auto",
-    gui_port: int = 0,
+    with_gui: bool = False, transport: str = "auto", gui_port: int = 0,
     confirm_timeout_s: float = 5.0,
     workspace_roots: tuple[str | os.PathLike[str], ...] = (),
     config_dir: str | os.PathLike[str] | None = None,
@@ -548,6 +537,7 @@ def compose_local_runtime(
     clock: Callable[[], float] = time.monotonic,
 ) -> CrossOSDaemonRuntime:
     """Boot a live cross-OS Recursion local daemon runtime on Windows, macOS, or Linux."""
+    opt_out_win32_ecoqos()
     selected_kind = select_transport_kind(transport)
     if sys.platform.startswith("linux") and selected_kind == TRANSPORT_LOOPBACK_AUTH:
         raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -565,12 +555,7 @@ def compose_local_runtime(
             return {"ok": False, "error": {"code": "unavailable", "detail": "runtime_starting"}}
         return fn(message, conn)
 
-    server = LocalControlServer(
-        runtime_path,
-        _dispatch_frame,
-        transport=selected_kind,
-        admit=_make_admit_predicate(starter),
-    )
+    server = LocalControlServer(runtime_path, _dispatch_frame, transport=selected_kind, admit=_make_admit_predicate(starter))
     context = control_hooks.ServiceContext(
         daemon=daemon, registry=daemon.registry, control_registry=None, control=None,
         store=None, state_dir=state_path, clock=clock, closing=hooks.closing,
@@ -584,8 +569,13 @@ def compose_local_runtime(
     hp_handler: Callable[..., Any] | None = None
     plugin_host: Any = None
     engine_mcp_server = None
+    gc_tuned = False
 
     def _cleanup() -> None:
+        nonlocal gc_tuned
+        if gc_tuned:
+            gc_tuned = False
+            leave_daemon_gc_tuning()
         daemon.close()
         if engine_mcp_server is not None:
             with contextlib.suppress(Exception): engine_mcp_server.close()
@@ -602,6 +592,7 @@ def compose_local_runtime(
         kill_tree.close()
 
     try:
+        gc_tuned = enter_daemon_gc_tuning()
         hostos_svc = start_composition_locks(
             server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path,
         )
@@ -646,6 +637,7 @@ def compose_local_runtime(
         reconciler.start()
 
         def _host_persistence_method(_method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+            from recursion_core.control.mcp._ext_computer_use import dispatch_host_persistence
             body = dict(params) if isinstance(params, Mapping) else {}
             body.setdefault("action", "status")
             return dispatch_host_persistence(body, status_provider=control.host_persistence_status)
@@ -657,20 +649,22 @@ def compose_local_runtime(
         if selected_kind == TRANSPORT_UNIX or with_gui:
             door.publish()
         if with_gui:
+            from recursion_core.daemon.gui import LoopbackGUI
+            from recursion_core.gui.client import ControlClient
+            from recursion_core.gui.hooks import bind_page
             gui_client = ControlClient(control.gui_transport)
             bind_page(gui_client, control, hooks)
             gui = LoopbackGUI(gui_client, door, port=gui_port)
             gui.__enter__()
+        runtime = CrossOSDaemonRuntime(
+            state_dir=effective_state, runtime_dir=runtime_path, hooks=hooks, context=context,
+            control=control, daemon=daemon, server=server, hostos_svc=hostos_svc, store=store,
+            gui=gui, door=door, kill_tree=kill_tree, run_registry=registry, reconciler=reconciler,
+            host_persistence_handler=hp_handler, plugins=plugin_host, gc_tuned=gc_tuned,
+        )
     except BaseException:
         _cleanup()
         raise
-
-    runtime = CrossOSDaemonRuntime(
-        state_dir=effective_state, runtime_dir=runtime_path, hooks=hooks, context=context,
-        control=control, daemon=daemon, server=server, hostos_svc=hostos_svc, store=store,
-        gui=gui, door=door, kill_tree=kill_tree, run_registry=registry, reconciler=reconciler,
-        host_persistence_handler=hp_handler, plugins=plugin_host,
-    )
     runtime._engine_mcp_server = engine_mcp_server
     return runtime
 
@@ -711,9 +705,16 @@ def _doctor_transport(
     return _doctor_transport_impl(runtime_dir, native_win32=is_native_win32(), environ=environ)
 
 
+def __getattr__(name: str) -> Any:  # PEP 562: HostDesktopBackend loads lazily and stays patchable
+    if name != "HostDesktopBackend":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from recursion_core.hostos._computer_use_host import HostDesktopBackend
+    return globals().setdefault(name, HostDesktopBackend)
+
+
 def _doctor_desktop() -> dict[str, Any]:
     try:
-        caps = HostDesktopBackend(native_desktop=True).capabilities()
+        caps = __getattr__("HostDesktopBackend")(native_desktop=True).capabilities()
     except Exception as exc:  # noqa: BLE001
         return _check_row(
             "host.desktop",

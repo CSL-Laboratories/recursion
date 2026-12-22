@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import importlib.util
 import json
 import os
 import stat
@@ -11,47 +12,21 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from recursion_core.control import hooks as control_hooks
-from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control_transport.errors import InsecureSocketPath
-from recursion_core.daemon._crossos_store import open_crossos_event_store
 from recursion_core.daemon._local_endpoint import is_native_win32
-from recursion_core.daemon._local_endpoint_win32 import (
-    win32_list_verified_dir,
-    win32_open_verified_directory,
-    win32_open_verified_subdir,
-    win32_read_verified_file_in_dir,
-)
-from recursion_core.daemon.plugins import (
-    INSTALL_FILE,
-    MANIFEST,
-    MAX_INSTALL_BYTES,
-    PLUGINS_DIR,
-    SIGNATURE,
-    SIGNER_KEY_ID_INVALID_TEXT,
-    PluginHost,
-    PluginRefused,
-    _GRANT_KEYS,
-    _INSTALL_KEYS,
-    _registry_labels,
-    plugin_directory_verdict,
-    read_install,
-)
-from recursion_core.plugin_security import (
-    ApprovalGate, ConnectionBreaker, CoreHealth, Grant, LoadedPlugin, PluginLoader,
-    Refused as SecurityRefused, ReservedEffects, TrustStore, signing,
-)
-from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
-from recursion_core.plugin_security.loader import (
-    _FolderTree, _Win32PackageSnapshot, _owned_by_operator, read_verified_posix_file,
-)
-from recursion_core.plugin_security.manifest import (
-    GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS,
-)
-from recursion_core.plugin_security.runtime import GilProbe
-from recursion_core.win32.paths import Win32Refused
+
+if TYPE_CHECKING:
+    from recursion_core.plugin_security import (
+        ApprovalGate, ConnectionBreaker, CoreHealth, LoadedPlugin, PluginLoader,
+    )
+    from recursion_core.plugin_security.loader import _Win32PackageSnapshot
+
+# Resolved on first use so importing this module loads no plugin modules; tests may patch either.
+PluginHost: Any = None
+GilProbe: Any = None
 
 __all__ = [
     "CrossOSPluginLoaderHost",
@@ -170,17 +145,59 @@ def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) 
     return Path.home() / ".config" / "recursion"
 
 
+def _gil_probe_cls() -> Any:
+    probe_cls = GilProbe
+    if probe_cls is None:
+        from recursion_core.plugin_security.runtime import GilProbe as probe_cls
+    return probe_cls
+
+
+def _registrant_module_exists(mod_name: str) -> bool:
+    """Return False only when the registrant's parent package is on disk without the module.
+
+    Answers from the filesystem without importing the parent package. Every case it cannot
+    decide (non-filesystem loaders, missing ancestors) returns True so the guarded loader in
+    ``control/hooks.py`` makes the same decision it always did.
+    """
+    if mod_name in sys.modules:
+        return True
+    parent, sep, leaf = mod_name.rpartition(".")
+    if not sep or parent in sys.modules:
+        return True
+    try:
+        spec = importlib.util.find_spec(parent)
+    except ModuleNotFoundError:
+        return True
+    if spec is None:
+        return False
+    locations = spec.submodule_search_locations
+    if not locations or not any(os.path.isdir(loc) for loc in locations):
+        return True
+    return any(
+        os.path.isfile(os.path.join(loc, f"{leaf}.py"))
+        or os.path.isfile(os.path.join(loc, leaf, "__init__.py"))
+        for loc in locations
+    )
+
+
 def compose_crossos_hooks(
     *, workspace_roots: tuple[str | os.PathLike[str], ...] = (),
 ) -> control_hooks.Hooks:
     """Compose all installed ``control/hooks.py`` registrants plus ``recursion_loop`` and cross-OS EventStore."""
+    from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
+
+    opt_out_win32_ecoqos()
     hooks = control_hooks.Hooks()
     for name, load in control_hooks._LOADERS:
         try:
+            if not _registrant_module_exists(name):
+                continue
             module = load()
             if module is None:
                 continue
             if name == "recursion_core.events.hooks":
+                from recursion_core.daemon._crossos_store import open_crossos_event_store
+
                 hooks.set("event_store", open_crossos_event_store)
             elif name == "recursion_core.routes.driver_hooks":
                 module.register(hooks, include_direct_loop=True)
@@ -213,7 +230,10 @@ def build_crossos_plugin_host(
     dirs = tuple(plugin_dirs or ())
     if dirs or "plugin_dirs" not in opts:
         opts["plugin_dirs"] = dirs
-    return PluginHost(cfg_dir, state_path, **opts)
+    host_cls = PluginHost
+    if host_cls is None:
+        from recursion_core.daemon.plugins import PluginHost as host_cls
+    return host_cls(cfg_dir, state_path, **opts)
 
 
 def wire_crossos_plugin_security(
@@ -222,11 +242,19 @@ def wire_crossos_plugin_security(
     plugin_host: Any = None,
     gil_probe: Any = None,
 ) -> Any:
-    """Enforce ``require_free_threaded=True`` with a real ``GilProbe`` on the composed daemon runtime."""
+    """Enforce ``require_free_threaded=True`` with a real ``GilProbe`` on the composed daemon runtime.
+
+    With no explicit probe the provider substitutes a real ``GilProbe`` when it applies the
+    setting, either now (runtime already built) or when the extension runtime is constructed.
+    """
+    from recursion_core.control.mcp import hooks as mcp_hooks
+
     provider = mcp_hooks.provider_of(hooks)
-    probe = gil_probe if gil_probe is not None else (getattr(plugin_host, "_gil", None) or GilProbe())
+    probe = gil_probe if gil_probe is not None else getattr(plugin_host, "_gil", None)
+    if probe is None and GilProbe is not None:
+        probe = GilProbe()
     health = plugin_host.health if plugin_host is not None else None
-    provider.runtime.plugins.set_security(
+    provider.configure_plugin_security(
         health=health,
         gil_probe=probe,
         require_free_threaded=True,
@@ -236,6 +264,12 @@ def wire_crossos_plugin_security(
 
 def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
     """Parse and strictly validate ``install.json`` with full ``daemon.plugins.read_install`` parity."""
+    from recursion_core.daemon.plugins import (
+        SIGNER_KEY_ID_INVALID_TEXT, PluginRefused, _GRANT_KEYS, _INSTALL_KEYS, _registry_labels,
+    )
+    from recursion_core.plugin_security import Grant, Refused as SecurityRefused, ReservedEffects
+    from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
+
     if raw is None:
         return {
             "trusted_keys": {},
@@ -348,6 +382,10 @@ def _win32_read_plugin_file(
     real: Any, dir_h: object, leaf: str, sid: str, allowed_owners: frozenset[str],
     max_bytes: int, *, label: str, missing_ok: bool = False, vol_serial: int | None = None,
 ) -> bytes | None:
+    from recursion_core.daemon._local_endpoint_win32 import win32_read_verified_file_in_dir
+    from recursion_core.plugin_security import Refused as SecurityRefused
+    from recursion_core.win32.paths import Win32Refused
+
     try:
         return win32_read_verified_file_in_dir(
             real, dir_h, leaf, sid, allowed_owners, max_bytes,
@@ -370,6 +408,11 @@ def _win32_verify_and_read_package_files(
     allowed_owners: frozenset[str], *, vol_serial: int | None = None,
 ) -> tuple[bytes, _Win32PackageSnapshot]:
     """Kernel-verify owner, strict user-only DACL, non-reparse, and links == 1 for all package files on Win32."""
+    from recursion_core.daemon._local_endpoint_win32 import win32_list_verified_dir, win32_open_verified_subdir
+    from recursion_core.plugin_security import Refused as SecurityRefused
+    from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES
+    from recursion_core.plugin_security.loader import _Win32PackageSnapshot
+
     artifact_bytes: bytes | None = None
     files_bytes: dict[str, bytes] = {}
     dir_entries: dict[str, list[tuple[str, bool]]] = {}
@@ -423,6 +466,9 @@ def _win32_verify_and_read_package_files(
 def _decode_and_verify_signature(
     dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, loader: PluginLoader,
 ) -> tuple[Any, str]:
+    from recursion_core.daemon.plugins import SIGNATURE
+    from recursion_core.plugin_security import Refused as SecurityRefused
+
     if sig_bytes is None:
         raise SecurityRefused("signature_missing", f"{dir_name}: {SIGNATURE} is required")
     try:
@@ -440,6 +486,11 @@ def _win32_prepare_one_plugin(
     vol_serial: int | None, loader: PluginLoader, labels: Mapping[str, str],
 ) -> tuple[bytes, str, bytes, str | None, _Win32PackageSnapshot]:
     """Kernel-verify one plugin package directory, verify its Ed25519 signature, and snapshot its files."""
+    from recursion_core.daemon._local_endpoint_win32 import win32_open_verified_subdir
+    from recursion_core.daemon.plugins import MANIFEST, SIGNATURE
+    from recursion_core.plugin_security import Refused as SecurityRefused
+    from recursion_core.plugin_security.limits import MAX_MANIFEST_BYTES
+
     try:
         pkg_h = win32_open_verified_subdir(
             real, root_h, dir_name, sid, allowed_owners, verified_volume_serial=vol_serial, list_dir=True,
@@ -469,6 +520,10 @@ def _win32_prepare_one_plugin(
 def _load_plugins_win32(
     plugins_root: str, health: CoreHealth, probe: GilProbe,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    from recursion_core.daemon._local_endpoint_win32 import win32_list_verified_dir, win32_open_verified_directory
+    from recursion_core.daemon.plugins import INSTALL_FILE, MAX_INSTALL_BYTES
+    from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
+
     try:
         real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root, list_dir=True)
     except InsecureSocketPath as exc:
@@ -547,6 +602,13 @@ def _load_plugins_win32(
 def _load_plugins_posix(
     plugins_root: str, health: CoreHealth, probe: GilProbe,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    from recursion_core.daemon.plugins import (
+        MANIFEST, SIGNATURE, PluginRefused, plugin_directory_verdict, read_install,
+    )
+    from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
+    from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
+    from recursion_core.plugin_security.loader import _FolderTree, _owned_by_operator, read_verified_posix_file
+
     root_path = Path(plugins_root)
     refusal = plugin_directory_verdict(root_path)
     if refusal is not None:
@@ -658,8 +720,13 @@ def load_crossos_signed_plugins(
     executes, full ``PluginLoader`` package/manifest/digest/grant verification, and optional
     ``PluginToolRegistry`` binding.
     """
+    from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
+    from recursion_core.daemon.plugins import PLUGINS_DIR
+    from recursion_core.plugin_security import CoreHealth, Refused as SecurityRefused, signing
+
+    opt_out_win32_ecoqos()
     health = CoreHealth()
-    probe = GilProbe()
+    probe = _gil_probe_cls()()
     if require_free_threaded and probe.gil_enabled():
         health.poison("gil_enabled_before_load")
         raise SecurityRefused(

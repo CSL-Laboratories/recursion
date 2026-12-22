@@ -16,7 +16,7 @@ from typing import Any
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
 from recursion_core.hostos.persistence import is_native_win32
-from recursion_core.routes import ConnectionBreaker, RouteService, contract as route_contract, driver_hooks
+from recursion_core.routes import ConnectionBreaker, RouteService, contract as route_contract
 from . import RUN_ID
 from ._crossos_launcher import CrossOSProcessLauncher
 from ._crossos_store import (
@@ -214,6 +214,43 @@ class _LazyEngineMcpServer:
             self._grants.clear()
         if srv is not None:
             srv.close()
+
+
+class _LazyRouteAdapter:
+    """Thread-safe proxy that builds its engine adapter on first use; an unused proxy closes as a no-op."""
+
+    def __init__(self, build_fn, *, supports_prepare: bool) -> None:
+        self._build_fn = build_fn
+        self._supports_prepare = supports_prepare
+        self._lock = threading.Lock()
+        self._adapter: Any = None
+
+    def _ensure(self) -> Any:
+        adapter = self._adapter
+        if adapter is None:
+            with self._lock:
+                adapter = self._adapter
+                if adapter is None:
+                    adapter = self._build_fn()
+                    self._adapter = adapter
+        return adapter
+
+    def run(self, request: dict, deadline_at: float) -> dict:
+        return self._ensure().run(request, deadline_at)
+
+    def close(self) -> None:
+        adapter = self._adapter
+        if adapter is None:
+            return
+        close_fn = getattr(adapter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for names not set in __init__ or defined on the class.
+        if name.startswith("__") or (name == "prepare_run" and not self._supports_prepare):
+            raise AttributeError(name)
+        return getattr(self._ensure(), name)
 
 
 class _BoundScopedMcpAPI:
@@ -586,6 +623,12 @@ class _CrossOSRouteStarter(RouteStarter):
                 self.results[run_id] = result
 
 
+def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):
+    from recursion_core.routes import driver_hooks
+
+    return driver_hooks._make_cli_fleet_factory("grok_build")(launcher, clock, credentials, environ, **options)
+
+
 def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config, environ, credentials,
                                 hooks, daemon, kill_tree, reconciler, starter, control, clock,
                                 control_socket):
@@ -615,7 +658,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
             def credentials(_connection, _name):
                 raise KeyError("credential_not_supplied")
         factories = dict(hooks.engines.items())
-        factories["grok_build"] = driver_hooks._make_cli_fleet_factory("grok_build")
+        factories["grok_build"] = _lazy_grok_build_factory
         for engine, entry in configured.items():
             if engine not in factories:
                 raise RoutesUnreadable(f"engine_not_wired:{engine}")
@@ -634,10 +677,10 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 inproc_launcher = launcher
                 options = {k: _entry_option(entry, k) for k in ("endpoint", "local_engine", "serving_profile", "max_turns")
                            if _entry_option(entry, k) is not None} if isinstance(entry, Mapping) else {}
+                eager = bool(options)
                 options.update(mcp_api=scoped_api, mcp_socket=socket_path)
             else:
-                launcher = CrossOSProcessLauncher(engine, daemon, state_dir, kill_tree=kill_tree,
-                                                  reconciler=reconciler, starter=starter)
+                launcher = None
                 options = {"binary": entry["binary"]} if isinstance(entry, Mapping) and entry.get("binary") else {}
                 if engine in ("pi", "hermes"):
                     value = _entry_option(entry, "wrapper")
@@ -651,7 +694,20 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                     value = _entry_option(entry, "antigravity_pin", "pin")
                     if value is not None:
                         options["pin"] = value
-            adapters[engine] = factory(launcher, clock, credentials, env, **options)
+                eager = bool(options)
+
+            def _make_adapter(engine=engine, factory=factory, launcher=launcher, options=options):
+                if launcher is None:
+                    launcher = CrossOSProcessLauncher(engine, daemon, state_dir, kill_tree=kill_tree,
+                                                      reconciler=reconciler, starter=starter)
+                return factory(launcher, clock, credentials, env, **options)
+
+            # Operator-supplied options are validated at boot (fail closed); option-free adapters
+            # are built on first use so unused engines import and construct nothing.
+            if eager:
+                adapters[engine] = _make_adapter()
+            else:
+                adapters[engine] = _LazyRouteAdapter(_make_adapter, supports_prepare=(engine == "recursion_loop"))
         service = RouteService(adapters, ConnectionBreaker(clock), clock)
         route_starter = _CrossOSRouteStarter(
             service, configured, daemon, state_dir, environ=env, grants=grants, inproc_launcher=inproc_launcher,

@@ -6,27 +6,43 @@ import contextlib
 import os
 import queue
 import subprocess
+import sys
 import threading
+import time
+from pathlib import Path
 
-from recursion_core.daemon._crossos_proc import close_win32_job, spawn_isolated_process, terminate_win32_job
+_CORE_ROOT = str(Path(__file__).resolve().parents[1] / "core")
+if _CORE_ROOT not in sys.path:
+    sys.path.insert(0, _CORE_ROOT)
+
+from recursion_core.daemon._crossos_proc import (
+    close_win32_job,
+    spawn_isolated_process,
+    terminate_win32_job,
+    win32_job_active_processes,
+)
 
 
 class IsolatedSubprocess:
     """Spawn and hard-crash a subprocess tree via Win32 Job Object or verified POSIX process group."""
 
     def __init__(self, cmd: list[str], *, env: dict[str, str] | None = None) -> None:
-        iso = spawn_isolated_process(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
-        )
-        self.proc, self._job, self._pgid = iso.claim()
         self.stdout_q: queue.Queue[str | None] = queue.Queue()
         self._stderr_chunks: list[str] = []
         self._err_lock = threading.Lock()
         self._crash_lock = threading.Lock()
         self.out_t = threading.Thread(target=self._drain_stdout, daemon=True)
         self.err_t = threading.Thread(target=self._drain_stderr, daemon=True)
-        self.out_t.start()
-        self.err_t.start()
+        iso = spawn_isolated_process(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
+        )
+        self.proc, self._job, self._pgid = iso.claim()
+        try:
+            self.out_t.start()
+            self.err_t.start()
+        except BaseException:
+            self.hard_crash()
+            raise
 
     def _drain_stdout(self) -> None:
         try:
@@ -54,11 +70,19 @@ class IsolatedSubprocess:
 
     def hard_crash(self) -> None:
         with self._crash_lock:
-            job, self._job = self._job, None
+            job = self._job
+            terminated = False
             try:
                 if job is not None:
-                    with contextlib.suppress(OSError):
+                    try:
                         terminate_win32_job(job)
+                        terminated = True
+                    except OSError:
+                        terminated = False
+                    if terminated:
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and win32_job_active_processes(job) not in (None, 0):
+                            time.sleep(0.01)
                     if self.proc.poll() is None:
                         with contextlib.suppress(OSError):
                             self.proc.kill()
@@ -72,7 +96,8 @@ class IsolatedSubprocess:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         self.proc.wait(timeout=5.0)
             finally:
-                if job is not None:
+                if job is not None and terminated and self._job == job:
+                    self._job = None
                     with contextlib.suppress(OSError):
                         close_win32_job(job)
                 for t in (self.out_t, self.err_t):

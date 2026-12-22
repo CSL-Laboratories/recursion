@@ -464,6 +464,46 @@ class Gv18aTransportAndMcpTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:9999"}, clear=False):
             self.assertTrue(_check_proxy_env(os.environ, "api.example.com", "https", is_loopback=False))
 
+    def test_flight_control_records_daemon_run_stop_when_run_status_observes_stopped_first(self) -> None:
+        from types import SimpleNamespace
+        from recursion_core.workspace.hooks import WorkspaceFlightService
+
+        with tempfile.TemporaryDirectory(prefix="gv18a-flight-stop-") as td:
+            svc = WorkspaceFlightService()
+            ctx = SimpleNamespace(state_dir=Path(td), control=None)
+            svc.start(ctx)
+            try:
+                ctrl = svc._flight
+                for rid, state, stop_req, expected_tool in (
+                    ("stop-via-status-1", "stopped", True, "daemon.run.stop"),
+                    ("stop-pending-term-2", "stop_pending", True, "daemon.run.stop"),
+                    ("normal-finish-3", "ended", False, "daemon.run.finish"),
+                ):
+                    ctrl.on_run_event(
+                        "run.start",
+                        {"tenant": "t1", "engine": "graceful", "prompt": "p"},
+                        {"code": "started", "run": {"run_id": rid, "tenant": "t1", "engine": "graceful", "state": "running"}},
+                    )
+                    ctrl.on_run_event(
+                        "run.status",
+                        {"run_id": rid},
+                        {
+                            "code": "ok",
+                            "run": {
+                                "run_id": rid,
+                                "state": state,
+                                "observed": {"state": "terminated", "stop_requested": stop_req},
+                            },
+                        },
+                    )
+                    bundle, _r, _m, _sz = ctrl._bundles[rid]
+                    tools = [s.tool for s in bundle.steps]
+                    self.assertIn(expected_tool, tools, f"{rid}: expected {expected_tool} in {tools}")
+                    unexpected = "daemon.run.finish" if expected_tool == "daemon.run.stop" else "daemon.run.stop"
+                    self.assertNotIn(unexpected, tools)
+            finally:
+                svc.stop(ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

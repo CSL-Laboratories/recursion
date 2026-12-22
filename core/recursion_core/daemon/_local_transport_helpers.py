@@ -2,20 +2,60 @@
 
 from __future__ import annotations
 
+import contextlib
 import select
 import selectors
 import socket
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
-from recursion_core.control_transport.errors import FrameError
+from recursion_core.control_transport.errors import (
+    FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
+)
 from recursion_core.control_transport.framing import (
     HEADER, decode_body, read_frame, read_frame_buffered,
 )
 from recursion_core.control_transport.handlers import Message
 from recursion_core.control_transport.unix import _transport_refusal
+
+UNAVAILABLE = "control_api_unavailable"
+
+
+def _endpoint_fingerprint(info: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        info.get("transport"), info.get("path"), info.get("host"), info.get("port"),
+        info.get("token"), info.get("pid"), info.get("started_ns"), info.get("endpoint_identity"),
+    )
+
+
+def _close_clients(clients: list[Any]) -> None:
+    for client in clients:
+        with contextlib.suppress(OSError):
+            client.close()
+
+
+def _close_idle_bucket(idle: list[tuple[Any, ...]], lock: threading.Lock) -> None:
+    with lock:
+        clients = [entry[1] for entry in idle]
+        idle.clear()
+    _close_clients(clients)
+
+
+def _unavail(detail: str, delivered: bool | str = False) -> dict[str, Any]:
+    return {"code": UNAVAILABLE, "delivered": delivered, "detail": detail}
+
+
+def _map_call_err(err: BaseException, phase: str, delivered: bool | str = False) -> dict[str, Any]:
+    if isinstance(err, PlatformNotSupported):
+        return _unavail("platform_unsupported")
+    if isinstance(err, TransportBusy):
+        return _unavail("busy")
+    if isinstance(err, PeerNotAdmitted):
+        return _unavail("daemon:scope_refused")
+    return _unavail(f"{phase}:{type(err).__name__}", delivered=delivered)
 
 
 def _is_socket_idle_healthy(sock: socket.socket | None) -> bool:
@@ -42,10 +82,12 @@ def _is_socket_idle_healthy(sock: socket.socket | None) -> bool:
 
 
 def _read_frame_fast(
-    sock: socket.socket, buf: bytearray, *, max_bytes: int, timeout_s: float, deadline: float | None = None,
+    sock: socket.socket, buf: bytearray, *, max_bytes: int, timeout_s: float,
+    deadline: float | None = None, fallback_deadline: float | None = None,
 ) -> tuple[Message | None, bool]:
     """Read one frame reusing an already-configured socket timeout on the single-chunk fast path."""
     if deadline is None:
+        fb_dl = (time.monotonic() + timeout_s) if fallback_deadline is None else fallback_deadline
         if len(buf) < HEADER.size:
             chunk = sock.recv(65536)
             if not chunk:
@@ -63,7 +105,7 @@ def _read_frame_fast(
                 body = bytes(buf[HEADER.size:total])
                 del buf[:total]
                 return decode_body(body), False
-        deadline = time.monotonic() + timeout_s
+        deadline = fb_dl
     return read_frame_buffered(sock, buf, max_bytes=max_bytes, deadline=deadline), True
 
 

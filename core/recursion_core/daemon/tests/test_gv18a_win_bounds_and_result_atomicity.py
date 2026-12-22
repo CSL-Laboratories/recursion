@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -31,7 +32,7 @@ from recursion_core.daemon._local_transport import (
     LocalControlServer,
     TRANSPORT_LOOPBACK_AUTH,
 )
-from recursion_core.daemon._local_transport_helpers import _ConnWorkerPool
+from recursion_core.daemon._local_transport_helpers import _ConnWorkerPool, _read_frame_fast
 from recursion_core.events.db import sqlite_wal_refusal
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -316,6 +317,74 @@ class Gv18aTransportAndMcpTests(unittest.TestCase):
             self.assertFalse(t.is_alive())
         with self.assertRaises(RuntimeError):
             pool.submit(_work)
+
+    def test_read_frame_fast_preserves_absolute_deadline_across_delayed_partial_chunk(self) -> None:
+        from recursion_core.control_transport.framing import encode_frame, read_frame
+
+        frame = encode_frame({"ok": True, "result": {"code": "ok"}}, max_bytes=65536)
+        # 1) Direct _read_frame_fast: 2 bytes at 0.28s + rest at 0.56s must time out at 0.45s
+        #    rather than resetting the deadline to 0.28s + 0.45s = 0.73s.
+        a, b = socket.socketpair()
+        try:
+            a.settimeout(0.45)
+            if b.family == socket.AF_INET:
+                b.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            def _slow_peer() -> None:
+                time.sleep(0.28)
+                try:
+                    b.sendall(frame[:2])
+                    time.sleep(0.28)
+                    b.sendall(frame[2:])
+                except OSError:
+                    pass
+
+            peer = threading.Thread(target=_slow_peer, daemon=True)
+            peer.start()
+            with self.assertRaises(TimeoutError):
+                _read_frame_fast(a, bytearray(), max_bytes=65536, timeout_s=0.45)
+            peer.join(timeout=1.5)
+        finally:
+            a.close()
+            b.close()
+
+        # 2) LocalControlClient._request_encoded small-frame loopback path must likewise preserve
+        #    the absolute request deadline across an initial delayed partial chunk.
+        ca, cb = socket.socketpair()
+        try:
+            ca.settimeout(0.45)
+            cb.settimeout(2.0)
+            if cb.family == socket.AF_INET:
+                cb.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            client = object.__new__(LocalControlClient)
+            client._unix = None
+            client._sock = ca
+            client._rbuf = bytearray()
+            client._lock = threading.Lock()
+            client._timeout_s = 0.45
+            client._max_frame_bytes = 65536
+            client._sock_timeout_dirty = False
+            req = {"op": "control", "method": "ping", "params": {}}
+            encoded = encode_frame(req, max_bytes=65536)
+
+            def _slow_server() -> None:
+                try:
+                    read_frame(cb, max_bytes=65536, deadline=time.monotonic() + 2.0)
+                    time.sleep(0.28)
+                    cb.sendall(frame[:2])
+                    time.sleep(0.28)
+                    cb.sendall(frame[2:])
+                except OSError:
+                    pass
+
+            srv_t = threading.Thread(target=_slow_server, daemon=True)
+            srv_t.start()
+            with self.assertRaises(TimeoutError):
+                client._request_encoded(req, encoded, track_first=False)
+            srv_t.join(timeout=1.5)
+        finally:
+            ca.close()
+            cb.close()
 
     @unittest.skipUnless(is_native_win32(), "LoopbackAuthServer is native Win32/non-Linux transport")
     def test_loopback_server_fresh_clients_and_object_new_default(self) -> None:

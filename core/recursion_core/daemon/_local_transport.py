@@ -34,7 +34,8 @@ from ._local_endpoint import (
     validate_single_name, win32_acquire_endpoint_lock, win32_read_verified_endpoint, win32_write_endpoint,
 )
 from ._local_transport_helpers import (
-    _ConnWorkerPool, _check_reply, _is_socket_idle_healthy, _read_and_check_reply, _read_frame_fast,
+    _ConnWorkerPool, _check_reply, _close_clients, _close_idle_bucket, _endpoint_fingerprint,
+    _is_socket_idle_healthy, _map_call_err, _read_and_check_reply, _read_frame_fast, _unavail,
 )
 from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PeerRefused, PlatformNotSupported, RemoteBindRefused,
@@ -51,7 +52,7 @@ from recursion_core.control_transport.unix import (
     _send_quietly,
 )
 
-AUTH_OP, UNAVAILABLE = "auth", "control_api_unavailable"
+AUTH_OP = "auth"
 AUTH_MAX_BYTES, AUTH_TIMEOUT_S = 512, 2.0
 DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_AUTH_PENDING, _ACCEPT_POLL_S = 32, 64, 0.02
 DEFAULT_CHECKED_MAX_IDLE, DEFAULT_CHECKED_IDLE_TTL_S = 4, 20.0
@@ -61,36 +62,6 @@ _REAL_THREAD_CLS, _REAL_THREAD_START = threading.Thread, threading.Thread.start
 
 class _StaleBeforeSendError(ConnectionError):
     """Idle keep-alive socket closed by peer before a single request byte was sent."""
-
-
-def _endpoint_fingerprint(info: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (
-        info.get("transport"), info.get("path"), info.get("host"), info.get("port"),
-        info.get("token"), info.get("pid"), info.get("started_ns"), info.get("endpoint_identity"),
-    )
-
-
-def _close_clients(clients: list[LocalControlClient]) -> None:
-    for client in clients:
-        with contextlib.suppress(OSError): client.close()
-
-
-def _close_idle_bucket(idle: list[tuple[Any, ...]], lock: threading.Lock) -> None:
-    with lock:
-        clients = [entry[1] for entry in idle]
-        idle.clear()
-    _close_clients(clients)
-
-
-def _unavail(detail: str, delivered: bool | str = False) -> dict[str, Any]:
-    return {"code": UNAVAILABLE, "delivered": delivered, "detail": detail}
-
-
-def _map_call_err(err: BaseException, phase: str, delivered: bool | str = False) -> dict[str, Any]:
-    if isinstance(err, PlatformNotSupported): return _unavail("platform_unsupported")
-    if isinstance(err, TransportBusy): return _unavail("busy")
-    if isinstance(err, PeerNotAdmitted): return _unavail("daemon:scope_refused")
-    return _unavail(f"{phase}:{type(err).__name__}", delivered=delivered)
 
 
 class _AuthStaged:
@@ -572,7 +543,10 @@ class LocalControlClient:
             write_frame(sock, {"op": AUTH_OP, "nonce": nonce, "proof": c_proof}, max_bytes=AUTH_MAX_BYTES)
             dl = (t0 + self._timeout_s) if (time.monotonic() - t0) > 0.05 * self._timeout_s else None
             try:
-                raw_reply, self._sock_timeout_dirty = _read_frame_fast(sock, self._rbuf, max_bytes=MAX_FRAME_BYTES, timeout_s=self._timeout_s, deadline=dl)
+                raw_reply, self._sock_timeout_dirty = _read_frame_fast(
+                    sock, self._rbuf, max_bytes=MAX_FRAME_BYTES, timeout_s=self._timeout_s,
+                    deadline=dl, fallback_deadline=t0 + self._timeout_s,
+                )
                 reply = _check_reply(raw_reply)
             except TransportRefused: raise
             except ConnectionError: raise PeerRefused("auth_refused") from None
@@ -631,13 +605,20 @@ class LocalControlClient:
                             if refusal is not None: raise refusal from None
                         raise
                     return _read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id)
+                req_start = time.monotonic()
                 if self._sock_timeout_dirty:
                     sock.settimeout(self._timeout_s); self._sock_timeout_dirty = False
-                init_dl = (time.monotonic() + self._timeout_s) if len(encoded) > 32768 else None
+                init_dl = (req_start + self._timeout_s) if len(encoded) > 32768 else None
                 deadline = self._send_encoded(sock, encoded, track_first=track_first, deadline=init_dl)
                 rbuf = getattr(self, "_rbuf", None)
                 if rbuf is None: rbuf = self._rbuf = bytearray()
-                reply, r_dirty = _read_frame_fast(sock, rbuf, max_bytes=self._max_frame_bytes, timeout_s=self._timeout_s, deadline=deadline)
+                req_dl = req_start + self._timeout_s
+                if deadline is None and (time.monotonic() - req_start) > 0.05 * self._timeout_s:
+                    deadline = req_dl
+                reply, r_dirty = _read_frame_fast(
+                    sock, rbuf, max_bytes=self._max_frame_bytes, timeout_s=self._timeout_s,
+                    deadline=deadline, fallback_deadline=req_dl,
+                )
                 if r_dirty: self._sock_timeout_dirty = True
                 return _check_reply(reply, expected_id)
             except BaseException:

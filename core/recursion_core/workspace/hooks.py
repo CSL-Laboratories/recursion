@@ -16,27 +16,34 @@ and causal replay operations cleanly under both GIL and free-threaded runtimes.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from recursion_core.events import hooks as events_hooks
-from recursion_core.vfs import capture as vfs_capture
-from recursion_core.vfs import classify as vfs_classify
-from recursion_core.vfs import escalate as vfs_escalate
-from recursion_core.vfs import names as vfs_names
-from recursion_core.vfs import ops as vfs_ops
-from recursion_core.vfs import overlay as vfs_overlay
-from recursion_core.vfs import publish as vfs_publish
-from recursion_core.workspace import _flight_control as flight_control
-from recursion_core.workspace import flight_recorder, replay, split_rubric
-from recursion_core.workspace._flight_control import (
-    DEFAULT_FLIGHT_BUDGET_BYTES,
-    FLIGHT_METHODS,
-    MAX_FLIGHT_BUDGET_BYTES,
-    MUTATING_FLIGHT_METHODS,
-)
+if TYPE_CHECKING:
+    from recursion_core.vfs import overlay as vfs_overlay
+    from recursion_core.vfs import publish as vfs_publish
+    from recursion_core.workspace import flight_recorder, replay, split_rubric
+
+log = logging.getLogger(__name__)
+
+# Mirrors ``_flight_schema`` / ``_types`` so importing the registrant loads no flight or VFS modules.
+MAX_FLIGHT_BUDGET_BYTES = 500_000_000
+DEFAULT_FLIGHT_BUDGET_BYTES = MAX_FLIGHT_BUDGET_BYTES
+_MIN_FLIGHT_BUDGET_BYTES = 1024
+_DEFAULT_MAX_RAM_BYTES = 32 * 1024 * 1024
+FLIGHT_METHODS = frozenset({
+    "flight.status",
+    "flight.list",
+    "flight.record",
+    "flight.replay",
+    "flight.grade",
+})
+MUTATING_FLIGHT_METHODS = frozenset({"flight.record"})
 
 __all__ = [
     "DEFAULT_FLIGHT_BUDGET_BYTES",
@@ -66,6 +73,20 @@ class WorkspaceFlightService:
         workspace_roots: tuple[str | Path, ...] = (),
         max_cache_ram_bytes: int | None = None,
     ) -> None:
+        # Same checks and messages as ``DaemonFlightController.__init__``, applied before it is built.
+        if type(flight_budget_bytes) is not int or not (
+            _MIN_FLIGHT_BUDGET_BYTES <= flight_budget_bytes <= MAX_FLIGHT_BUDGET_BYTES
+        ):
+            raise ValueError(
+                f"flight_budget_bytes must be an int in [{_MIN_FLIGHT_BUDGET_BYTES}, {MAX_FLIGHT_BUDGET_BYTES}]"
+            )
+        if max_cache_ram_bytes is not None and (
+            type(max_cache_ram_bytes) is not int
+            or not (_MIN_FLIGHT_BUDGET_BYTES <= max_cache_ram_bytes <= _DEFAULT_MAX_RAM_BYTES)
+        ):
+            raise ValueError(
+                f"max_cache_ram_bytes must be an int in [{_MIN_FLIGHT_BUDGET_BYTES}, {_DEFAULT_MAX_RAM_BYTES}]"
+            )
         self._lock = threading.RLock()
         self._inflight_cond = threading.Condition(self._lock)
         self._inflight_ops = 0
@@ -75,12 +96,44 @@ class WorkspaceFlightService:
         self._mounts: dict[str, vfs_overlay.Mount] = {}
         self._checkpoints: dict[tuple[str, str], dict] = {}
         self._recorders: dict[str, flight_recorder.CausalFlightRecorder] = {}
-        self._flight = flight_control.DaemonFlightController(
-            self,
-            budget_bytes=flight_budget_bytes,
-            workspace_roots=workspace_roots,
-            max_cache_ram_bytes=max_cache_ram_bytes,
-        )
+        self._flight_budget_bytes = flight_budget_bytes
+        self._workspace_roots = tuple(workspace_roots)
+        self._max_cache_ram_bytes = max_cache_ram_bytes
+        # The DaemonFlightController is built on first flight use; the service owns control wiring.
+        self._flight_ctrl: Any = None
+        self._attached_control: Any = None
+        self._attached_starter: Any = None
+        self._start_context: Any = None
+        self._started = False
+
+    @property
+    def _flight(self) -> Any:
+        return self._ensure_flight()
+
+    @_flight.setter
+    def _flight(self, value: Any) -> None:
+        with self._lock:
+            self._flight_ctrl = value
+
+    def _ensure_flight(self) -> Any:
+        existing = self._flight_ctrl
+        if existing is not None:
+            return existing
+        from recursion_core.workspace import _flight_control as flight_control
+
+        with self._lock:
+            if self._flight_ctrl is not None:
+                return self._flight_ctrl
+            ctrl = flight_control.DaemonFlightController(
+                self,
+                budget_bytes=self._flight_budget_bytes,
+                workspace_roots=self._workspace_roots,
+                max_cache_ram_bytes=self._max_cache_ram_bytes,
+            )
+            if self._started:
+                ctrl.prepare(self._start_context)
+            self._flight_ctrl = ctrl
+            return ctrl
 
     @property
     def ready(self) -> bool:
@@ -104,29 +157,98 @@ class WorkspaceFlightService:
 
     @property
     def flight_dir(self) -> Path | None:
-        return self._flight.flight_dir
+        existing = self._flight_ctrl
+        if existing is not None:
+            return existing.flight_dir
+        with self._lock:
+            if not self._started or self._state_dir is None:
+                return None
+            return self._state_dir / "flight"
 
     @property
     def flight_budget_bytes(self) -> int:
-        return self._flight.budget_bytes
+        existing = self._flight_ctrl
+        if existing is not None:
+            return existing.budget_bytes
+        return self._flight_budget_bytes
+
+    def _attach_control_wiring(self, context: Any) -> None:
+        control = getattr(context, "control", None) if context is not None else None
+        starter = getattr(control, "starter", None) if control is not None else None
+        with self._lock:
+            self._attached_control = control
+            self._attached_starter = starter
+        if control is not None:
+            reg = getattr(control, "register_control_method", None)
+            if callable(reg):
+                for method in sorted(FLIGHT_METHODS):
+                    reg(method, self.dispatch, mutating=(method in MUTATING_FLIGHT_METHODS))
+            adder = getattr(control, "add_flight_observer", None)
+            if callable(adder):
+                adder(self._on_run_event)
+            pre_adder = getattr(control, "add_flight_pre_start_observer", None)
+            if callable(pre_adder):
+                pre_adder(self._on_run_pre_start)
+        if starter is not None:
+            add_res = getattr(starter, "add_result_observer", None)
+            if callable(add_res):
+                add_res(self._on_run_result)
+
+    def _detach_control_wiring(self) -> None:
+        with self._lock:
+            control, self._attached_control = self._attached_control, None
+            starter, self._attached_starter = self._attached_starter, None
+        if starter is not None:
+            rem_res = getattr(starter, "remove_result_observer", None)
+            if callable(rem_res):
+                try:
+                    rem_res(self._on_run_result)
+                except Exception:  # noqa: BLE001 - teardown stays idempotent
+                    log.debug("failed to detach flight result observer", exc_info=True)
+        if control is not None:
+            for attr, cb in (("remove_flight_pre_start_observer", self._on_run_pre_start),
+                             ("remove_flight_observer", self._on_run_event)):
+                fn = getattr(control, attr, None)
+                if callable(fn):
+                    try:
+                        fn(cb)
+                    except Exception:  # noqa: BLE001 - teardown stays idempotent
+                        log.debug("failed to detach %s", attr, exc_info=True)
+            unreg = getattr(control, "unregister_control_method", None)
+            if callable(unreg):
+                for method in sorted(FLIGHT_METHODS):
+                    try:
+                        unreg(method, self.dispatch)
+                    except Exception:  # noqa: BLE001 - teardown stays idempotent
+                        log.debug("failed to unregister flight method %s", method, exc_info=True)
 
     def start(self, context) -> None:
         """Bind daemon state directory, register live flight control methods, and attach run observer."""
+        self._detach_control_wiring()
         with self._lock:
             raw_dir = getattr(context, "state_dir", None)
             self._state_dir = Path(os.fspath(raw_dir)) if raw_dir is not None else None
             self._stopping = False
-        self._flight.prepare(context)
+            self._start_context = context
+            self._started = True
+            existing = self._flight_ctrl
+        if existing is not None:
+            existing.prepare(context)
         with self._lock:
             self._ready = True
-        self._flight.attach(context)
+        self._attach_control_wiring(context)
 
     def stop(self, context=None) -> None:
         """Detach live control wiring, drain in-flight ops, and shut down all flight recorders (idempotent)."""
         with self._lock:
             self._ready = False
             self._stopping = True
-        self._flight.stop(context)
+            self._started = False
+            self._start_context = None
+            existing = self._flight_ctrl
+        self._detach_control_wiring()
+        if existing is not None:
+            existing.stop(context)
         with self._lock:
             while self._inflight_ops > 0:
                 self._inflight_cond.wait()
@@ -135,9 +257,37 @@ class WorkspaceFlightService:
         for rec in recorders:
             rec.shutdown()
 
+    # -- Run lifecycle observers: build the flight controller only when there is work for it ------
+
+    def _on_run_event(self, method: str, params: Any = None, answer: Any = None) -> None:
+        if not isinstance(answer, Mapping) or not self.ready:
+            return
+        if self._flight_ctrl is None and method in ("run.status", "run.stop"):
+            return  # no controller yet means no live run is tracked
+        self._ensure_flight().on_run_event(method, params, answer)
+
+    def _on_run_pre_start(self, stage: str, token: str, params: Any = None) -> None:
+        if not self.ready:
+            return
+        if self._flight_ctrl is None and (
+            stage != "before"
+            or not isinstance(params, Mapping)
+            or ("workspace_dir" not in params and "cwd" not in params)
+        ):
+            return  # nothing to capture and no snapshot to release
+        self._ensure_flight().on_run_pre_start(stage, token, params)
+
+    def _on_run_result(self, run_id: str, result: Any = None) -> None:
+        if type(run_id) is not str or not self.ready:
+            return
+        self._ensure_flight().on_run_result(run_id, result)
+
     def dispatch(self, method: str, params=None) -> dict:
         """Dispatch one live causal flight control method (``flight.status/list/record/replay/grade``)."""
-        return self._flight.dispatch(method, params)
+        if not self.ready:
+            detail = "daemon_closing" if self._stopping else "service_starting"
+            return {"code": "unavailable", "detail": detail}
+        return self._ensure_flight().dispatch(method, params)
 
     # -- CoW VFS mounts, checkpoints (workspace.checkpoint), and diffs (workspace.diff) ----------
 
@@ -146,8 +296,13 @@ class WorkspaceFlightService:
         mount_id: str,
         root: str,
         *,
-        exclude=vfs_capture.DEFAULT_EXCLUDE,
+        exclude=_UNSET,
     ) -> vfs_overlay.Mount:
+        from recursion_core.vfs import capture as vfs_capture
+        from recursion_core.vfs import overlay as vfs_overlay
+
+        if exclude is _UNSET:
+            exclude = vfs_capture.DEFAULT_EXCLUDE
         base = vfs_capture.capture_tree(root, exclude=exclude)
         mount = vfs_overlay.Mount(base)
         with self._lock:
@@ -155,6 +310,9 @@ class WorkspaceFlightService:
         return mount
 
     def mount_files(self, mount_id: str, files: dict[str, bytes], *, root: str | None = None) -> vfs_overlay.Mount:
+        from recursion_core.vfs import capture as vfs_capture
+        from recursion_core.vfs import overlay as vfs_overlay
+
         base = vfs_capture.snapshot_from_files(files, root=root)
         mount = vfs_overlay.Mount(base)
         with self._lock:
@@ -196,6 +354,8 @@ class WorkspaceFlightService:
         target_branch_id: int = 0,
     ) -> dict:
         """Compute deterministic file diff between two branches backing ``workspace.diff``."""
+        from recursion_core.vfs import names as vfs_names
+
         mount = self.get_mount(mount_id)
         base_view = mount.branch(base_branch_id).view()
         target_view = mount.branch(target_branch_id).view()
@@ -227,9 +387,13 @@ class WorkspaceFlightService:
         }
 
     def read_file(self, mount_id: str, path: str, *, branch_id: int = 0) -> bytes:
+        from recursion_core.vfs import ops as vfs_ops
+
         return vfs_ops.cat(self.get_mount(mount_id).branch(branch_id), path)
 
     def classify_plan(self, plan: dict) -> tuple[str, str]:
+        from recursion_core.vfs import classify as vfs_classify
+
         return vfs_classify.classify(plan)
 
     def build_escalation(
@@ -241,6 +405,8 @@ class WorkspaceFlightService:
         grants,
         expected_writes=(),
     ) -> dict:
+        from recursion_core.vfs import escalate as vfs_escalate
+
         branch = self.get_mount(mount_id).branch(branch_id)
         return vfs_escalate.build_record(branch, plan, grants=grants, expected_writes=expected_writes)
 
@@ -252,15 +418,21 @@ class WorkspaceFlightService:
         *,
         record: dict | None = None,
     ) -> vfs_overlay.Branch:
+        from recursion_core.vfs import escalate as vfs_escalate
+
         mount = self.get_mount(mount_id)
         parent = mount.branch(parent_branch_id)
         return vfs_escalate.import_result(mount, parent, result_files, record=record)
 
     def prepare_publish(self, mount_id: str, branch_id: int, root: str) -> vfs_publish.PublishPlan:
+        from recursion_core.vfs import publish as vfs_publish
+
         mount = self.get_mount(mount_id)
         return vfs_publish.prepare_publish(mount, mount.branch(branch_id), root)
 
     def publish(self, plan: vfs_publish.PublishPlan, *, approved: bool) -> vfs_publish.PublishResult:
+        from recursion_core.vfs import publish as vfs_publish
+
         token = vfs_publish.issue_approval(plan, approved=approved)
         return vfs_publish.materialize(plan, token)
 
@@ -275,6 +447,9 @@ class WorkspaceFlightService:
         **kwargs,
     ) -> flight_recorder.CausalFlightRecorder:
         """Return or lazily construct a named ``CausalFlightRecorder``."""
+        from recursion_core.events import hooks as events_hooks
+        from recursion_core.workspace import flight_recorder
+
         key = str(session_id)
         with self._lock:
             if require_ready and (not self._ready or self._stopping):
@@ -316,6 +491,8 @@ class WorkspaceFlightService:
         corrected_claim: str = "",
         corrected_cot: str = "",
     ) -> replay.ReplayReport:
+        from recursion_core.workspace import replay
+
         return replay.replay_and_grade(
             bundle,
             rubric,
@@ -330,6 +507,8 @@ class WorkspaceFlightService:
         rubric: split_rubric.SplitRubric,
         **kwargs,
     ) -> replay.CounterfactualRLFixture:
+        from recursion_core.workspace import replay
+
         return replay.compile_counterfactual_rl_fixture(bundle, rubric, **kwargs)
 
     def load_bundle_from_turnlog(
@@ -340,6 +519,8 @@ class WorkspaceFlightService:
         inline_threshold: int = 4096,
         k: int = 9,
     ) -> flight_recorder.FlightBundle:
+        from recursion_core.workspace import flight_recorder
+
         return flight_recorder.load_bundle_from_turnlog(
             source,
             run_id,

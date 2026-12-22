@@ -26,6 +26,7 @@ from recursion_core.control_transport.errors import (
 from recursion_core.daemon._local_transport import (
     TRANSPORT_LOOPBACK_AUTH, check_local_endpoint, local_endpoint_path, select_transport_kind,
 )
+from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
 from recursion_core.events import db as events_db
 from recursion_core.events.db import StoreError
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32
@@ -239,6 +240,7 @@ def run_local_serve_cli(
     stdin: Any = None,
     environ: Mapping[str, str] | None = None,
 ) -> int:
+    opt_out_win32_ecoqos()
     from recursion_core.daemon.crossos_runtime import compose_local_runtime
     from recursion_core.daemon.control_adapter import RoutesUnreadable
 
@@ -345,6 +347,7 @@ def run_local_serve_cli(
 
 def cli_main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``python -m recursion_core.daemon.crossos_runtime``."""
+    opt_out_win32_ecoqos()
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         print("usage: python -m recursion_core.daemon.crossos_runtime {local-doctor,local-serve} [options]")

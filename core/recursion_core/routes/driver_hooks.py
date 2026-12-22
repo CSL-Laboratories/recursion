@@ -20,30 +20,66 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any
 
-from recursion_core.routes import _fleet_drivers as fleet
-from recursion_core.routes import _fleet_pins as pins
-from recursion_core.routes import _mcp_inject as mcp_inject
-from recursion_core.routes import contract as c
-from recursion_core.routes.engines import opencode as oc
-from recursion_core.routes.engines.recursion_loop import recursion_loop_factory
-from recursion_core.routes.profile_route import ProfileRouteAdapter
-from recursion_core.routes.wrapper_route import WrapperRouteAdapter
-from recursion_core.subscription_routes import WrapperInstall
+if TYPE_CHECKING:
+    from recursion_core.routes import _fleet_drivers as fleet
+    from recursion_core.routes.profile_route import ProfileRouteAdapter
+    from recursion_core.subscription_routes import WrapperInstall
 
-parse_wrapper_pin = pins.parse_wrapper_pin
-parse_antigravity_pin = pins.parse_antigravity_pin
-prepare_engine_mcp = mcp_inject.prepare_engine_mcp
-build_mcp_server_spec = mcp_inject.build_mcp_server_spec
-build_direct_loop_mcp_bridge = mcp_inject.build_direct_loop_mcp_bridge
-EphemeralMcpConfig = mcp_inject.EphemeralMcpConfig
-McpServerSpec = mcp_inject.McpServerSpec
-DirectLoopMcpBridge = mcp_inject.DirectLoopMcpBridge
-McpInjectionError = mcp_inject.McpInjectionError
+__all__ = [
+    "FLEET_ENGINES", "DIRECT_LOOP_ENGINES", "FACTORIES", "DIRECT_LOOP_FACTORIES",
+    "opencode_factory", "pi_factory", "hermes_factory", "cursor_factory", "antigravity_factory", "grok_factory",
+    "gemini_cli_factory", "devin_factory", "recursion_loop_factory", "register", "register_direct_loop",
+    "OPENCODE_CHILD_ENV", "parse_wrapper_pin", "parse_antigravity_pin", "prepare_engine_mcp",
+    "build_mcp_server_spec", "build_direct_loop_mcp_bridge", "EphemeralMcpConfig", "McpServerSpec",
+    "DirectLoopMcpBridge", "McpInjectionError",
+]
 
 FLEET_ENGINES = ("opencode", "grok", "antigravity", "cursor", "gemini_cli", "pi", "hermes", "devin")
 DIRECT_LOOP_ENGINES = ("recursion_loop",)
-OPENCODE_CHILD_ENV = oc.CHILD_ENV
+
+_PIN_EXPORTS = frozenset({"parse_wrapper_pin", "parse_antigravity_pin"})
+_MCP_EXPORTS = frozenset({
+    "prepare_engine_mcp",
+    "build_mcp_server_spec",
+    "build_direct_loop_mcp_bridge",
+    "EphemeralMcpConfig",
+    "McpServerSpec",
+    "DirectLoopMcpBridge",
+    "McpInjectionError",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the module-level re-exports on first access (PEP 562) and cache them."""
+    if name in _PIN_EXPORTS:
+        from recursion_core.routes import _fleet_pins as pins
+
+        value = getattr(pins, name)
+    elif name in _MCP_EXPORTS:
+        from recursion_core.routes import _mcp_inject as mcp_inject
+
+        value = getattr(mcp_inject, name)
+    elif name == "OPENCODE_CHILD_ENV":
+        from recursion_core.routes.engines import opencode as oc
+
+        value = oc.CHILD_ENV
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+def recursion_loop_factory(launcher, clock: Callable[[], float], credentials, environ: Mapping[str, str],
+                           **options) -> Any:
+    """EngineTable factory for the native ``recursion_loop`` adapter; imports the engine on first build."""
+    from recursion_core.routes.engines.recursion_loop import recursion_loop_factory as build
+
+    return build(launcher, clock, credentials, environ, **options)
 
 
 def _post_guard_env_launcher(launcher, extra_env: tuple[tuple[str, str], ...]):
@@ -59,6 +95,9 @@ def _post_guard_env_launcher(launcher, extra_env: tuple[tuple[str, str], ...]):
 
 
 def _opencode_argv(binary: str | None) -> Callable[[dict], list[str]]:
+    from recursion_core.routes import contract as c
+    from recursion_core.routes.engines import opencode as oc
+
     def build(request: dict) -> list[str]:
         try:
             return oc.build_argv(request["route"]["model"], binary=binary)
@@ -69,6 +108,9 @@ def _opencode_argv(binary: str | None) -> Callable[[dict], list[str]]:
 
 
 def _profile_argv(engine: str, binary: str | None, wrapper: WrapperInstall | None) -> Callable[[dict], list[str]]:
+    from recursion_core.routes import _fleet_drivers as fleet
+    from recursion_core.subscription_routes import WrapperInstall
+
     subcmd = ("--mode", "json") if engine == "pi" else ("run", "--format", "json")
 
     def build(request: dict) -> list[str]:
@@ -97,6 +139,10 @@ def opencode_factory(
     wall_clock: Callable[[], float] | None = None,
 ) -> ProfileRouteAdapter:
     """Build the OpenCode ``ProfileRouteAdapter`` backed by ``routes.engines.opencode``."""
+    from recursion_core.routes import _fleet_drivers as fleet
+    from recursion_core.routes.engines import opencode as oc
+    from recursion_core.routes.profile_route import ProfileRouteAdapter
+
     checked_binary = fleet.validate_binary(binary, oc.DEFAULT_EXECUTABLE) if binary is not None else None
     wall = wall_clock if wall_clock is not None else time.time
 
@@ -128,13 +174,16 @@ def _make_profile_factory(engine: str):
         wrapper=None,
         wall_clock: Callable[[], float] | None = None,
     ) -> ProfileRouteAdapter:
+        from recursion_core.routes import _fleet_drivers as fleet
+        from recursion_core.routes import _fleet_pins as pins
+
         checked_binary = fleet.validate_binary(binary, engine) if binary is not None else None
         wall = wall_clock if wall_clock is not None else time.time
         parsed_wrapper: WrapperInstall | None = None
         invalid_detail: str | None = None
         if wrapper is not None:
             try:
-                parsed_wrapper = parse_wrapper_pin(wrapper)
+                parsed_wrapper = pins.parse_wrapper_pin(wrapper)
             except ValueError:
                 invalid_detail = "wrapper_pin_malformed"
 
@@ -177,6 +226,10 @@ def _make_wrapper_factory(engine: str):
         pre_launch: Callable[[], None] | None = None,
         wall_clock: Callable[[], float] | None = None,
     ):
+        from recursion_core.routes import _fleet_drivers as fleet
+        from recursion_core.routes import _fleet_pins as pins
+        from recursion_core.routes.wrapper_route import WrapperRouteAdapter
+
         checked_binary = fleet.validate_binary(binary, engine) if binary is not None else None
         wall = wall_clock if wall_clock is not None else time.time
 
@@ -186,7 +239,7 @@ def _make_wrapper_factory(engine: str):
 
         if pin is not None:
             try:
-                parsed_pin = parse_wrapper_pin(pin) if engine == "cursor" else parse_antigravity_pin(pin)
+                parsed_pin = pins.parse_wrapper_pin(pin) if engine == "cursor" else pins.parse_antigravity_pin(pin)
             except ValueError:
                 return pins.PinnedWrapperProxy(
                     engine,
@@ -237,16 +290,22 @@ antigravity_factory = _make_wrapper_factory("antigravity")
 
 def grok_factory(launcher, clock, credentials, environ, *, binary: str | None = None,
                  wall_clock: Callable[[], float] | None = None) -> fleet.GrokAdapter:
+    from recursion_core.routes import _fleet_drivers as fleet
+
     return fleet.GrokAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
 
 
 def gemini_cli_factory(launcher, clock, credentials, environ, *, binary: str | None = None,
                        wall_clock: Callable[[], float] | None = None) -> fleet.GeminiCliAdapter:
+    from recursion_core.routes import _fleet_drivers as fleet
+
     return fleet.GeminiCliAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
 
 
 def devin_factory(launcher, clock, credentials, environ, *, binary: str | None = None,
                   wall_clock: Callable[[], float] | None = None) -> fleet.DevinAdapter:
+    from recursion_core.routes import _fleet_drivers as fleet
+
     return fleet.DevinAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
 
 
@@ -268,6 +327,7 @@ def _make_cli_fleet_factory(engine: str):
     """Construct the configured Grok Build variant without adding a fleet registration."""
     if engine != "grok_build":
         return FACTORIES[engine]
+    from recursion_core.routes import _fleet_drivers as fleet
 
     class GrokBuildAdapter(fleet.GrokAdapter):
         engine = "grok_build"

@@ -28,6 +28,10 @@ _CORE_ROOT = str(_REPO_ROOT / "core")
 if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
+from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
+
+opt_out_win32_ecoqos()
+
 from recursion_core.daemon.control_adapter import DEVICE_COOKIE
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.events import db as events_db

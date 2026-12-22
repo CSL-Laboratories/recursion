@@ -85,7 +85,6 @@ def _wait_runs_settled(rt, *run_ids: str, timeout_s: float = 8.0) -> None:
 def _owner_only_write(path: Path, text: str) -> None:
     if os.name == "nt":
         from recursion_core.daemon._local_endpoint import win32_write_endpoint
-
         win32_write_endpoint(str(path.parent), path.name, text.encode("utf-8"))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -358,17 +357,14 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         self.assertEqual(seeded.names(), ("claude_code", "codex"))
         self.assertEqual(len(driver_hooks.FLEET_ENGINES), 8)
         self.assertIn(rl.ENGINE, driver_hooks.FACTORIES)
-
         composed = control_hooks.compose()
         expected_fleet = ("claude_code", "codex", *driver_hooks.FLEET_ENGINES)
         self.assertEqual(composed.engines.names(), expected_fleet)
         self.assertEqual(len(composed.engines.names()), 10)
-
         direct_hooks = control_hooks.Hooks()
         driver_hooks.register(direct_hooks, include_direct_loop=True)
         self.assertEqual(len(direct_hooks.engines.names()), 11)
         self.assertIn(rl.ENGINE, direct_hooks.engines.names())
-
         ephemeral_key = "gv11b-ephemeral-token-001"
         seen_auth: list[str] = []
 
@@ -379,10 +375,8 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 usage={"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 75}},
             ))
             return True
-
         srv = _KeepAliveSseServer(_handler)
         self.addCleanup(srv.shutdown)
-
         launchers: dict[str, object] = {}
         base_factory = _fleet_compose.make_fleet_launcher(None, None, None, lambda *a: None, lambda *a: None)
 
@@ -390,7 +384,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             ln = base_factory(engine)
             launchers[engine] = ln
             return ln
-
         adapters = _fleet_compose.build_engine_adapters(
             direct_hooks,
             {rl.ENGINE: {"route": {"endpoint": srv.endpoint, "local_engine": "llama_server"}}},
@@ -401,7 +394,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         )
         self.assertIsInstance(launchers[rl.ENGINE], _fleet_launcher.InProcessLoopLauncher)
         self.assertIsInstance(adapters[rl.ENGINE], rl.RecursionLoopAdapter)
-
         svc = RouteService({rl.ENGINE: adapters[rl.ENGINE]}, ConnectionBreaker(time.monotonic), time.monotonic)
         res = svc.handle(_route_req(srv.endpoint, local_engine="llama_server"))
         self.assertEqual((res["status"], res["code"], res["text"]), ("ok", None, "Hello GV-11b loop"), res)
@@ -414,7 +406,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         tmp = _short_tempdir("gv11b-loop-rt-")
         self.addCleanup(_rmtree_strict, tmp)
         expected_transport = "loopback_auth" if os.name == "nt" else "unix"
-
         # 1. Default compose_local_runtime with ZERO routes refuses endpoint_missing fail-closed.
         with compose_local_runtime(Path(tmp) / "sa", Path(tmp) / "ra", environ=_clean_env()) as rt:
             self.assertEqual(rt.transport_kind, expected_transport)
@@ -423,7 +414,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             self.assertEqual(refused["code"], "start_failed", refused)
             self.assertEqual(refused["start_error"]["code"], "launch_refused", refused)
             self.assertEqual(refused["start_error"]["detail"], "endpoint_missing", refused)
-
         # 2. Live loopback SSE stream through default recursion_loop + EgressBroker + LocalControlServer.
         def _ok_handler(conn: socket.socket, _req: dict, _idx: int) -> bool:
             conn.sendall(_sse_response(
@@ -432,7 +422,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 keep_alive=False,
             ))
             return False
-
         srv_ok = _KeepAliveSseServer(_ok_handler)
         self.addCleanup(srv_ok.shutdown)
         env_ok = _clean_env(RECURSION_LOOP_ENDPOINT=srv_ok.endpoint, RECURSION_LOOP_LOCAL_ENGINE="llama_server", RECURSION_LOOP_MODEL="local-qwen")
@@ -455,7 +444,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 for r in reversed(run_ids):
                     rt.control.call("run.stop", {"run_id": r})
                 _wait_runs_settled(rt, *run_ids)
-
         # 3. Slow live stream cancelled truthfully by run.stop through LocalControlServer.
         slow_started = threading.Event()
         slow_release = threading.Event()
@@ -471,7 +459,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             except OSError:
                 pass
             return False
-
         srv_slow = _KeepAliveSseServer(_slow_handler)
         self.addCleanup(srv_slow.shutdown)
         self.addCleanup(slow_release.set)
@@ -503,11 +490,9 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         mcp_cfg_dir.mkdir(parents=True)
         if os.name != "nt":
             os.chmod(mcp_cfg_dir, 0o700)
-
         bin_dir = root / "bin"
         codex_bin = _make_cli_wrapper(bin_dir, "fake_codex", _CODEX_WORKER_CODE)
         grok_bin = _make_cli_wrapper(bin_dir, "fake_grok", _GROK_WORKER_CODE)
-
         routes_toml = root / "cfg" / "routes.toml"
         esc_cx = str(codex_bin).replace("\\", "\\\\")
         esc_gk = str(grok_bin).replace("\\", "\\\\")
@@ -545,11 +530,9 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             if (cid, env_name) == ("k-gk", "XAI_API_KEY"):
                 return "sk-xai-gv11b-ephemeral"
             return ""
-
         expected_transport = "loopback_auth" if os.name == "nt" else "unix"
         mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
         expected_mcp_ep = str(runtime_dir / mcp_name)
-
         with compose_local_runtime(
             state_dir, runtime_dir, routes_config=routes_toml, credentials=_creds, environ=_clean_env(),
         ) as rt:
@@ -570,7 +553,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                     gk_disk = _wait_result_file(rt.state_dir, gk_run_id)
                     _wait_runs_settled(rt, cx_run_id, gk_run_id)
                     self.assertEqual(rt.server.accepted, 1)
-
                 self.assertEqual((cx_disk["status"], cx_disk["code"]), ("ok", None), cx_disk)
                 self.assertEqual((gk_disk["status"], gk_disk["code"]), ("ok", None), gk_disk)
                 self.assertTrue((rt.state_dir / "runs" / cx_run_id / "stdout.jsonl").is_file())
@@ -581,7 +563,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 self.assertNotEqual(cx_info["pid"], gk_info["pid"])
                 self.assertEqual((cx_info["prompt"], gk_info["prompt"]), ("verify codex cli", "verify grok cli"))
                 self.assertTrue(cx_info["has_api_key"] and gk_info["has_api_key"])
-
                 # Verify real scoped engine-MCP endpoint injection into BOTH real OS child processes.
                 self.assertEqual(Path(cx_info["mcp_env_socket"]), Path(expected_mcp_ep))
                 self.assertNotEqual(Path(cx_info["mcp_env_socket"]), Path(rt.endpoint_path))
@@ -612,18 +593,15 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 validate_egress(url)
             self.assertEqual(ctx.exception.code, "address_refused")
             self.assertEqual(ctx.exception.cause, cause)
-
         permissive = EgressPolicy(allowed_https_hosts=frozenset({"metadata.google.internal", "169.254.169.254"}))
         for meta_url in ("https://metadata.google.internal/computeMetadata/v1", "https://169.254.169.254/latest"):
             with self.subTest(meta_url=meta_url), self.assertRaises(EgressRefused) as ctx:
                 validate_egress(meta_url, policy=permissive)
             self.assertEqual(ctx.exception.code, "address_refused")
             self.assertEqual(ctx.exception.cause, "ssrf_metadata_refused")
-
         with self.assertRaises(EgressRefused) as rebind:
             validate_egress("https://api.openai.com/v1", resolver=lambda _h, _p: ("10.0.0.4",))
         self.assertEqual((rebind.exception.code, rebind.exception.cause), ("address_refused", "ssrf_private_ip_refused"))
-
         secret = "tok-zero-custody-98765"
         with EgressBroker() as broker:
             provider = bearer_auth_provider(lambda: secret)
@@ -640,10 +618,8 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         def _handler(conn: socket.socket, _req: dict, idx: int) -> bool:
             conn.sendall(_sse_response([f"turn-{idx}-", "x" * 120], usage={"prompt_tokens": 110, "completion_tokens": 25}))
             return True
-
         srv = _KeepAliveSseServer(_handler)
         self.addCleanup(srv.shutdown)
-
         with local_uds.LocalUdsClient() as client:
             chunks = list(client.stream_chat_completion(
                 srv.endpoint, {"model": "local-vllm", "messages": [{"role": "user", "content": "ping"}]}, local_engine="vllm",
@@ -652,7 +628,6 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             self.assertTrue(text.startswith("turn-0-"), text)
             self.assertTrue(any(ch.kind == "usage" for ch in chunks))
             self.assertTrue(any(ch.kind == "done" for ch in chunks))
-
         ledger = cg.ConstraintLedger(b"g" * 32)
         pin = ledger.seal_and_add(
             source="system_l0", binding=cg.ConstraintBinding("egress", "allow", "loopback"),
@@ -686,14 +661,18 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         tmp = _short_tempdir("gv13b-o1-p99-")
         self.addCleanup(_rmtree_strict, tmp)
         env = _clean_env(RECURSION_LOOP_ENDPOINT=srv.endpoint, RECURSION_LOOP_LOCAL_ENGINE="vllm", RECURSION_LOOP_MODEL="local-vllm")
-
-        sessions_count, turns_per_session, warmup_per_session = 5, 20, 2
-        sample_count, warmups, rounds = sessions_count * turns_per_session, sessions_count * warmup_per_session, 1
-        live_starts = 5
+        sample_count, warmups = 100, 5
         run_start_samples_ms: list[float] = []
         samples_ms: list[float] = []
-        total_hits = 0
+        timed_rids: list[str] = []
         broker: EgressBroker | None = None
+
+        def _settle_fast(rt, rid, timeout_s=5.0):
+            deadline = time.monotonic() + timeout_s
+            while rt.control.starter.active(rid):
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"run did not settle within {timeout_s}s: {rid}")
+                time.sleep(0.0005)
 
         with compose_local_runtime(Path(tmp) / "state", Path(tmp) / "runtime", environ=env) as rt:
             no_injected_starter = (
@@ -704,60 +683,97 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             rs = rt.control.starter._route_starter
             adapter = rs._service._adapters[rl.ENGINE]
             self.assertIsInstance(adapter, rl.RecursionLoopAdapter)
-            live_rids: list[str] = []
-            with rt.checked_api() as api:
-                for idx in range(live_starts):
-                    ts0 = time.perf_counter()
-                    started = api.call("run.start", {"tenant": "gv13b", "engine": rl.ENGINE, "prompt": f"live-{idx}"})
-                    run_start_samples_ms.append((time.perf_counter() - ts0) * 1000.0)
-                    self.assertEqual(started["code"], "started", started)
-                    rid = started["run"]["run_id"]
-                    live_rids.append(rid)
-                    disk = _wait_result_file(rt.state_dir, rid)
-                    self.assertEqual((disk["status"], disk["code"], disk["text"]), ("ok", None, "ok"), disk)
-                    _wait_runs_settled(rt, rid)
+            done_rids: set[str] = set()
+            waiters: dict[str, threading.Event] = {}
+            result_lock = threading.Lock()
 
-                broker = adapter._shared_broker
-                shared_client = adapter._get_shared_client()
-                real_egress_broker = isinstance(broker, EgressBroker) and shared_client is not None and shared_client.broker is broker
-                self.assertTrue(real_egress_broker)
-                self.assertEqual(srv.accepts, 1, f"expected 1 pooled TCP accept across {live_starts} live runs, saw {srv.accepts}")
+            def _on_result(run_id, _res):
+                with result_lock:
+                    done_rids.add(run_id)
+                    waiter = waiters.pop(run_id, None)
+                    if waiter is not None:
+                        waiter.set()
 
-                probe_rid = live_rids[-1]
-                for sess_i in range(sessions_count):
-                    session = rl.DirectLoopSession(
-                        endpoint=srv.endpoint, model="local-vllm",
-                        config=rl.DirectLoopConfig(endpoint=srv.endpoint, local_engine="vllm", system_prompt="GV-13b live loop."),
-                        client=shared_client,
-                    )
-                    for warm_i in range(warmup_per_session):
-                        st_w = api.call("run.status", {"run_id": probe_rid})
-                        self.assertEqual(st_w["code"], "ok", st_w)
-                        warm = session.run_turn(f"warm-{sess_i}-{warm_i}", request_id=f"warm-{sess_i}-{warm_i}")
-                        self.assertEqual(warm["status"], "ok")
-                    for idx in range(turns_per_session):
+            def _wait_result_ready(rid: str, timeout_s: float = 15.0) -> None:
+                with result_lock:
+                    waiter = None if rid in done_rids else waiters.setdefault(rid, threading.Event())
+                if waiter is not None and not waiter.wait(timeout=timeout_s):
+                    raise AssertionError(f"timed out waiting for result observer: {rid}")
+
+            rs.add_result_observer(_on_result)
+            try:
+                with rt.checked_api() as api:
+                    for idx in range(warmups):
+                        started = api.call("run.start", {"tenant": "gv13b", "engine": rl.ENGINE, "prompt": f"warm-{idx}"})
+                        self.assertEqual(started["code"], "started", started)
+                        rid = started["run"]["run_id"]
+                        _wait_result_ready(rid)
+                        st = api.call("run.status", {"run_id": rid})
+                        self.assertEqual(st["code"], "ok", st)
+                        st_res = st["run"]["result"]
+                        self.assertEqual((st_res["status"], st_res["code"], st_res["text"]), ("ok", None, "ok"), st)
+                        _settle_fast(rt, rid)
+                    broker = adapter._shared_broker
+                    shared_client = adapter._get_shared_client()
+                    real_egress_broker = isinstance(broker, EgressBroker) and shared_client is not None and shared_client.broker is broker
+                    self.assertTrue(real_egress_broker)
+                    self.assertEqual(srv.accepts, 1, f"expected 1 pooled TCP accept across {warmups} live runs, saw {srv.accepts}")
+                    for idx in range(sample_count):
                         t0 = time.perf_counter()
-                        st = api.call("run.status", {"run_id": probe_rid})
-                        res = session.run_turn(f"ping-{sess_i}-{idx}", request_id=f"p99-{sess_i}-{idx}")
+                        started = api.call("run.start", {"tenant": "gv13b", "engine": rl.ENGINE, "prompt": f"e2e-{idx}"})
+                        run_start_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                        self.assertEqual(started["code"], "started", started)
+                        rid = started["run"]["run_id"]
+                        _wait_result_ready(rid)
+                        st = api.call("run.status", {"run_id": rid})
+                        self.assertEqual(st["code"], "ok", st)
+                        st_res = st["run"]["result"]
+                        self.assertEqual((st_res["status"], st_res["code"], st_res["text"]), ("ok", None, "ok"), st)
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                        self.assertEqual((st["code"], res["status"], res["text"]), ("ok", "ok", "ok"))
                         samples_ms.append(elapsed_ms)
-                    total_hits += session.cache_ledger.report()["hits"]
-
-            assert broker is not None
-            pool_stats = broker.pool.stats()
-            transport_kind = rt.transport_kind
-            server_accepted = rt.server.accepted
-            real_local_transport = isinstance(rt.store, EventStore) and server_accepted >= 1 and transport_kind in ("unix", "loopback_auth")
+                        timed_rids.append(rid)
+                        _settle_fast(rt, rid)
+                    self.assertEqual(len(timed_rids), sample_count)
+                    for trid in timed_rids:
+                        disk = json.loads((rt.state_dir / "runs" / trid / "result.json").read_text(encoding="utf-8"))
+                        self.assertEqual((disk["status"], disk["code"], disk["text"]), ("ok", None, "ok"), disk)
+                    assert broker is not None
+                    pool_stats = broker.pool.stats()
+                    # Preserve the former direct-session cache/status coverage outside all timings.
+                    sessions_count, turns_per_session, warmup_per_session = 5, 20, 2
+                    total_hits, probe_rid = 0, rid
+                    for sess_i in range(sessions_count):
+                        session = rl.DirectLoopSession(
+                            endpoint=srv.endpoint, model="local-vllm",
+                            config=rl.DirectLoopConfig(endpoint=srv.endpoint, local_engine="vllm", system_prompt="GV-13b live loop."),
+                            client=shared_client,
+                        )
+                        for warm_i in range(warmup_per_session):
+                            st_w = api.call("run.status", {"run_id": probe_rid})
+                            self.assertEqual(st_w["code"], "ok", st_w)
+                            warm = session.run_turn(f"warm-{sess_i}-{warm_i}", request_id=f"warm-{sess_i}-{warm_i}")
+                            self.assertEqual(warm["status"], "ok")
+                        for idx in range(turns_per_session):
+                            st = api.call("run.status", {"run_id": probe_rid})
+                            res = session.run_turn(f"ping-{sess_i}-{idx}", request_id=f"p99-{sess_i}-{idx}")
+                            self.assertEqual((st["code"], res["status"], res["text"]), ("ok", "ok", "ok"))
+                        total_hits += session.cache_ledger.report()["hits"]
+                legacy_pool_stats = broker.pool.stats()
+                transport_kind, server_accepted = rt.transport_kind, rt.server.accepted
+                real_local_transport = isinstance(rt.store, EventStore) and server_accepted >= 1 and transport_kind in ("unix", "loopback_auth")
+            finally:
+                rs.remove_result_observer(_on_result)
 
         self.assertIsNotNone(broker)
         assert broker is not None
         self.assertEqual(broker.pool.idle_count(), 0)
         self.assertGreaterEqual(total_hits, sample_count)
-        self.assertEqual(srv.accepts, 1, f"expected 1 keep-alive TCP accept across {live_starts + warmups + sample_count} turns, saw {srv.accepts}")
-        self.assertGreaterEqual(pool_stats["hits"], live_starts + warmups + sample_count - 1, pool_stats)
+        self.assertEqual(srv.accepts, 1, f"expected 1 keep-alive TCP accept across {warmups + sample_count} runs, saw {srv.accepts}")
+        self.assertGreaterEqual(pool_stats["hits"], warmups + sample_count - 1, pool_stats)
+        self.assertGreaterEqual(legacy_pool_stats["hits"], 5 + sessions_count * warmup_per_session + sample_count - 1, legacy_pool_stats)
+        self.assertEqual(server_accepted, 1)
         self.assertTrue(real_local_transport and real_egress_broker and no_injected_starter)
-
+        self.assertEqual(len(samples_ms), sample_count)
         samples_ms.sort()
         run_start_samples_ms.sort()
         p99_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.99 * len(samples_ms)) - 1))]
@@ -766,12 +782,12 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         limit_ms = 10.0
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
-            "probe": "multi_cli_and_direct_loop", "metric": "p99_ms",
+            "probe": "multi_cli_and_direct_loop", "metric": "p99_ms", "measured_path": "run.start->result.json->run.status",
             "value": round(p99_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "run_start_median_ms": round(run_start_samples_ms[len(run_start_samples_ms) // 2], 3),
-            "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups, "rounds": rounds,
-            "live_run_starts": live_starts, "pool_hits": pool_stats["hits"], "server_accepts": srv.accepts,
-            "transport_kind": transport_kind, "control_server_accepted": server_accepted,
+            "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups, "rounds": 1,
+            "live_run_starts": warmups + sample_count, "pool_hits": pool_stats["hits"], "server_accepts": srv.accepts,
+            "disk_results_verified": len(timed_rids), "transport_kind": transport_kind, "control_server_accepted": server_accepted,
             "real_local_transport": real_local_transport, "real_egress_broker": real_egress_broker,
             "no_injected_starter": no_injected_starter, "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": p99_ms <= limit_ms and real_local_transport and real_egress_broker and no_injected_starter,

@@ -510,6 +510,9 @@ function buildBrowserArgs(userDataDir, { noSandbox = false } = {}) {
     `--user-data-dir=${userDataDir}`,
   ];
   if (noSandbox) args.push("--no-sandbox");
+  if (process.platform === "win32") {
+    args.push("--disable-features=UseEcoQoSForBackgroundProcess");
+  }
   args.push("about:blank");
   return args;
 }

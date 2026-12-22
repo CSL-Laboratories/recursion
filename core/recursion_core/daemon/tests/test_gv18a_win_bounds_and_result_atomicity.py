@@ -504,6 +504,73 @@ class Gv18aTransportAndMcpTests(unittest.TestCase):
             finally:
                 svc.stop(ctx)
 
+    def test_surface_project_fast_admission_and_shown_address_cache_parity(self) -> None:
+        from recursion_core import shown_address as sa_mod
+        from recursion_core.gui import _surface_project as sp
+        from recursion_core.gui import surface_ir as ir
+
+        target = {"width": 44, "height": 44}
+        doc = {
+            "version": "s1.widgets/1",
+            "scope": "#workspace",
+            "theme": {
+                "background": "#ffffff", "text": "#1a1a1a", "large_text": "#595959",
+                "ui": "#767676", "large_pt": 18, "large_bold": False,
+            },
+            "widgets": [
+                {
+                    "type": "ComparisonTable", "id": "metrics", "title": "Live metrics", "live": "off",
+                    "columns": [
+                        {"id": "metric", "label": "Metric", "kind": "text", "action_id": "sort_m", "target": target},
+                        {"id": "val", "label": "Value", "kind": "number", "action_id": "sort_v", "target": target},
+                    ],
+                    "sort_key": "val", "direction": "asc",
+                    "rows": [{"id": "r1", "cells": ["Frame", 42], "provenance": "https://example.org/frame"}],
+                },
+            ],
+        }
+        snap, dig = sp.admit_document_with_digest(doc)
+        self.assertEqual(snap, ir.admit_document(doc))
+        self.assertEqual(dig, ir.document_digest(doc))
+        # Mutating caller input must not mutate private admitted snapshot.
+        doc["widgets"][0]["title"] = "Mutated"
+        self.assertEqual(snap["widgets"][0]["title"], "Live metrics")
+
+        # Adversarial S0 chrome words, markup, bool-as-int theme, and invalid URL paths must fail identically.
+        for bad_title in ("Host Verified", "air-gapped", "S0", "<script>", "line\nbreak"):
+            bad = json.loads(json.dumps(snap))
+            bad["widgets"][0]["title"] = bad_title
+            with self.assertRaises(ir.AdmissionError):
+                sp.admit_document_with_digest(bad)
+
+        bad_theme = json.loads(json.dumps(snap))
+        bad_theme["theme"]["large_pt"] = True
+        with self.assertRaises(ir.AdmissionError):
+            sp.admit_document_with_digest(bad_theme)
+
+        bad_url = json.loads(json.dumps(snap))
+        bad_url["widgets"][0]["rows"][0]["provenance"] = "http://insecure.example.org/x"
+        with self.assertRaises(ir.AdmissionError) as ctx_err:
+            sp.admit_document_with_digest(bad_url)
+        self.assertIn("$.widgets[0].rows[0].provenance", str(ctx_err.exception))
+
+        # Credential-bearing, query-bearing, and fragment-bearing URLs must NEVER enter _shown_plain_cached.
+        sa_mod._shown_plain_cached.cache_clear()
+        self.assertEqual(
+            sa_mod.shown_address("https://example.org/plain", schemes=("https",), plain_path=True),
+            "https://example.org/plain",
+        )
+        self.assertEqual(sa_mod._shown_plain_cached.cache_info().currsize, 1)
+        for sensitive in (
+            "https://user:secret@example.org/a",
+            "https://example.org/a?token=secret",
+            "https://example.org/a#canary_xyz",
+        ):
+            shown = sa_mod.shown_address(sensitive, schemes=("https",), plain_path=True)
+            self.assertNotIn("secret", shown)
+            self.assertNotIn("canary_xyz", shown)
+        self.assertEqual(sa_mod._shown_plain_cached.cache_info().currsize, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

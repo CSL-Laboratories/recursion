@@ -85,7 +85,8 @@ def _json_bytes(value) -> bytes:
         text = _STRICT_JSON_ENCODE(value)
     except ValueError:
         text = _STRICT_JSON_ENCODE(_finite(value))
-    text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    if "<" in text or ">" in text or "&" in text:
+        text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     return text.encode("ascii")
 
 

@@ -25,6 +25,7 @@ here opens a file or a socket.
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import re
 import threading
@@ -64,6 +65,13 @@ _SESSION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _MAX_COALESCE_BATCH = 64
 
 
+_KNOWN_DATA_ATTRS = frozenset({
+    "data-widget", "data-type", "data-key", "data-provenance", "data-action",
+    "data-min-w", "data-min-h", "data-bar", "data-artifact", "data-sha256",
+    "data-kind", "data-min", "data-max", "data-step", "data-index",
+})
+
+
 def _clean_node(node, depth, budget) -> dict | None:
     if type(node) is not dict or depth > MAX_NODE_DEPTH or budget[0] <= 0:
         return None
@@ -72,14 +80,29 @@ def _clean_node(node, depth, budget) -> dict | None:
         return None
     budget[0] -= 1
     text = node.get("textContent")
-    attrs = {}
-    for key, value in (node.get("attrs") or {}).items():
-        if type(key) is not str or type(value) not in (str, int):
-            continue
-        if _DATA_ATTR.fullmatch(key) or (key == "type" and value == "button"):
-            attrs[key] = value
-    aria = {k: v for k, v in (node.get("aria") or {}).items() if k in _ARIA and type(v) is str}
-    kids = [c for c in (_clean_node(k, depth + 1, budget) for k in node.get("children") or ()) if c is not None]
+    raw_attrs = node.get("attrs")
+    if raw_attrs:
+        attrs = {}
+        for key, value in raw_attrs.items():
+            tv = type(value)
+            if type(key) is not str or (tv is not str and tv is not int):
+                continue
+            if key in _KNOWN_DATA_ATTRS or (key == "type" and value == "button") or _DATA_ATTR.fullmatch(key):
+                attrs[key] = value
+    else:
+        attrs = {}
+    raw_aria = node.get("aria")
+    aria = {k: v for k, v in raw_aria.items() if k in _ARIA and type(v) is str} if raw_aria else {}
+    raw_kids = node.get("children")
+    if raw_kids:
+        kids = []
+        nd = depth + 1
+        for k in raw_kids:
+            cleaned = _clean_node(k, nd, budget)
+            if cleaned is not None:
+                kids.append(cleaned)
+    else:
+        kids = []
     return {"tag": tag, "text": text if type(text) is str else "", "attrs": attrs, "aria": aria, "children": kids}
 
 
@@ -103,6 +126,7 @@ def _reason(exc: Exception) -> str:
     return "document refused"
 
 
+@lru_cache(maxsize=256)
 def _namespaced_key(namespace: str, ident: str, slot: int | None = None) -> str:
     """Fixed-length collision-resistant LRU key separating surface compiles from run slots."""
     raw = "%s\x00%s" % (namespace, ident) if slot is None else "%s\x00%s\x00%d" % (namespace, ident, slot)

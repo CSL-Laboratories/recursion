@@ -139,6 +139,11 @@ class _BoundedOutputWriter:
             sd, rid, creator = self._state_dir, self._run_id, self._dir_creator
 
         def _do_tmp(dh):
+            with self._lock:
+                skip = self._tmp_ev is not tmp_ev or not self._keep_dir_handle
+            if skip:
+                tmp_ev.set()
+                return
             tmp_h = None
             try: tmp_h = _win32_create_result_tmp(dh)
             except Exception: tmp_h = None  # noqa: BLE001
@@ -153,31 +158,23 @@ class _BoundedOutputWriter:
         def _do():
             dh = pfd = rd = None
             fresh = False
-            dispatched_tmp = False
             try:
                 res = creator(rid) if callable(creator) else None
                 if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
                 rd, fresh, dh = res
                 if fresh and dh is not None:
-                    with self._lock:
-                        if self._dir_ev is dir_ev and self._keep_dir_handle and not self._closed:
-                            dispatched_tmp = True
-                    if dispatched_tmp:
-                        try: _submit_dir_prep(lambda d=dh: _do_tmp(d))
-                        except BaseException: dispatched_tmp = False
                     try: pfd = _win32_open_stdout_fd(dh)
                     except Exception: pfd = None  # noqa: BLE001
             except Exception:
-                if not dispatched_tmp: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
-                else: pfd = None
+                rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
             orphan_dh = orphan_pfd = orphan_rd = None
+            want_tmp = False
             with self._lock:
                 if self._dir_ev is dir_ev:
                     self._dir_res = (rd, fresh, dh, pfd)
-                    create_tmp = (not dispatched_tmp) and self._keep_dir_handle and dh is not None
+                    want_tmp = fresh and dh is not None and self._keep_dir_handle and not self._closed
                 else:
-                    orphan_dh = None if dispatched_tmp else dh
-                    orphan_pfd, orphan_rd, create_tmp = pfd, rd, False
+                    orphan_dh, orphan_pfd, orphan_rd = dh, pfd, rd
             dir_ev.set()
             if orphan_pfd is not None:
                 try: os.close(orphan_pfd)
@@ -186,7 +183,11 @@ class _BoundedOutputWriter:
                     try: os.unlink(os.path.join(os.fspath(orphan_rd), 'stdout.jsonl'))
                     except OSError: pass
             if orphan_dh is not None: _win32_close_handle(orphan_dh)
-            if not dispatched_tmp: (_do_tmp(dh) if create_tmp else tmp_ev.set())
+            if want_tmp:
+                try: _submit_dir_prep(lambda d=dh: _do_tmp(d))
+                except BaseException: _do_tmp(dh)
+            else:
+                tmp_ev.set()
 
         try: _submit_dir_prep(_do)
         except BaseException:

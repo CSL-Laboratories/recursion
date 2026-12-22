@@ -31,6 +31,8 @@ FAILURE).
 from __future__ import annotations
 
 import json
+import math
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -69,6 +71,28 @@ def _parse_int(digits: str) -> int:
     return int(digits)
 
 
+_GET_INT_MAX_STR_DIGITS = getattr(sys, "get_int_max_str_digits", None)
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_refuse_constant)
+_STRICT_INT_DECODER = json.JSONDecoder(parse_constant=_refuse_constant, parse_int=_parse_int)
+
+
+class _FiniteDecoderLocal(threading.local):
+    def __init__(self) -> None:
+        self.non_finite = False
+
+        def _check_float(raw: str) -> float:
+            val = float(raw)
+            if not math.isfinite(val):
+                self.non_finite = True
+            return val
+
+        self.fast = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_check_float)
+        self.safe = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_check_float, parse_int=_parse_int)
+
+
+_FINITE_TLS = _FiniteDecoderLocal()
+
+
 def decode_line(line: bytes) -> Frame | None:
     """One line (terminator included or not) as a ``Frame``; ``None`` for a blank line."""
 
@@ -82,12 +106,48 @@ def decode_line(line: bytes) -> Frame | None:
         return None
     try:
         if len(text) <= MAX_INT_DIGITS:
-            return Frame(message=json.loads(text, parse_constant=_refuse_constant))
-        return Frame(message=json.loads(text, parse_constant=_refuse_constant, parse_int=_parse_int))
+            return Frame(message=_STRICT_DECODER.decode(text))
+        if _GET_INT_MAX_STR_DIGITS is not None and _GET_INT_MAX_STR_DIGITS() == MAX_INT_DIGITS:
+            try:
+                return Frame(message=_STRICT_DECODER.decode(text))
+            except ValueError:
+                return Frame(message=_STRICT_INT_DECODER.decode(text))
+        return Frame(message=_STRICT_INT_DECODER.decode(text))
     except _NumberTooLong:
         return Frame(error=NUMBER_TOO_LONG)
     except (ValueError, RecursionError):
         return Frame(error=NOT_JSON)
+
+
+def decode_line_with_finite(line: bytes) -> tuple[Frame | None, bool]:
+    """Decode one line and report whether every parsed float was finite (zero regex or tree walk)."""
+
+    if line.endswith(b"\n"):
+        line = line[:-1]
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return Frame(error=NOT_UTF8), True
+    if not text.strip():
+        return None, True
+    tls = _FINITE_TLS
+    tls.non_finite = False
+    try:
+        if len(text) <= MAX_INT_DIGITS:
+            msg = tls.fast.decode(text)
+        elif _GET_INT_MAX_STR_DIGITS is not None and _GET_INT_MAX_STR_DIGITS() == MAX_INT_DIGITS:
+            try:
+                msg = tls.fast.decode(text)
+            except ValueError:
+                tls.non_finite = False
+                msg = tls.safe.decode(text)
+        else:
+            msg = tls.safe.decode(text)
+        return Frame(message=msg), not tls.non_finite
+    except _NumberTooLong:
+        return Frame(error=NUMBER_TOO_LONG), True
+    except (ValueError, RecursionError):
+        return Frame(error=NOT_JSON), True
 
 
 def read_frames(stream: BinaryIO, *, max_bytes: int = MAX_LINE_BYTES) -> Iterator[Frame]:
@@ -113,11 +173,13 @@ def read_frames(stream: BinaryIO, *, max_bytes: int = MAX_LINE_BYTES) -> Iterato
             yield frame
 
 
+_ENCODER = json.JSONEncoder(ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
 def encode(message: dict) -> bytes:
     """One message as one ASCII line ending in ``\\n``. Raises ``ValueError`` for a value JSON cannot hold."""
 
-    text = json.dumps(message, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
-    return (text + "\n").encode("ascii")
+    return (_ENCODER.encode(message) + "\n").encode("ascii")
 
 
 class FrameWriter:

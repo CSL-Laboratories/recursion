@@ -1,0 +1,291 @@
+"""Pure MCP client types, server-text escaping, finiteness check, and tool-result budget cutting.
+
+Split from ``control/mcp/client/session.py`` to keep both modules concise and readable.
+
+SERVER TEXT. A server's text is untrusted: it may be long, not text at all, or shaped to mislead
+whoever reads it. ``_server_text`` makes every excerpt of it the client keeps: only a ``str`` is
+taken (any other value is ``(not text: <its type>)``), it is cut to ``MAX_SERVER_TEXT_CHARS``
+characters first, and only then is each character that is not printable written as its backslash
+escape (``\\x1b``, ``\\t``, ``\\udfff``).
+
+ONE TOOL RESULT. Everything a model reads of a tool result shares ``MAX_TOOL_RESULT_TEXT_BYTES``.
+Its text comes first (UTF-8, cut on a whole character where the budget ends; an item whose every
+text finds the budget spent is left out). Then ``structuredContent``, annotations, and ``_meta``
+are measured as compact UTF-8 JSON and left out whole when what is left does not hold them.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .limits import MAX_SERVER_TEXT_CHARS, MAX_TOOL_RESULT_TEXT_BYTES
+
+LATEST_PROTOCOL = "2026-07-28"
+LEGACY_PROTOCOL = "2025-06-18"
+SERVER_REQUEST_REFUSED = "server_request_refused"
+
+# How a session ends (``McpClient.ending``, ``McpSessionEnded.code``).
+MESSAGE_TOO_LARGE = "mcp_message_too_large"
+SERVER_GONE = "mcp_server_gone"
+OUTPUT_FAILED = "mcp_output_failed"
+CLIENT_SHUT = "mcp_client_shut"
+PROTOCOL_UNSUPPORTED = "mcp_protocol_unsupported"
+INITIALIZE_REFUSED = "mcp_initialize_refused"
+SERVER_START_TIMEOUT = "mcp_server_start_timeout"
+SERVER_CUT_OFF = "mcp_server_cut_off"
+
+# How one request fails while the session goes on (``McpClientError.code``).
+CALL_TIMEOUT = "mcp_call_timeout"
+CALL_ABANDONED = "mcp_call_abandoned"
+SERVER_ERROR = "mcp_server_error"
+BAD_ANSWER = "mcp_bad_answer"
+SESSION_NOT_OPEN = "mcp_session_not_open"
+
+# A limit that cut what the server sent while the session goes on.
+RESULT_CUT = "mcp_result_cut"
+TOOL_LIST_CUT = "mcp_tool_list_cut"
+LIST_CUT_PAGES = "pages"
+LIST_CUT_TIME = "time"
+CALL_CUT_CEILING = "ceiling"
+ANSWERS_DROPPED = "mcp_answers_dropped"
+
+
+def _server_text(value: Any, *, max_chars: int | None = None) -> str:
+    """The excerpt of a server-chosen value that the client keeps (SERVER TEXT)."""
+
+    if not isinstance(value, str):
+        return f"(not text: {'null' if value is None else type(value).__name__})"
+    limit = MAX_SERVER_TEXT_CHARS if max_chars is None else max_chars
+    cut = value[:limit]  # first: nothing longer is ever escaped or printed
+    if cut.isprintable():
+        return cut
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in cut)
+
+
+class McpClientError(Exception):
+    """A request that did not get a usable answer; ``code`` says why."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+class McpSessionEnded(McpClientError):
+    """The session is over; ``code`` is its ending."""
+
+
+class McpServerError(McpClientError):
+    """The server answered the request with a JSON-RPC error, kept as sent as ``error`` (nothing prints it);
+    ``detail`` is the excerpt of its ``message``."""
+
+    def __init__(self, error: dict) -> None:
+        super().__init__(SERVER_ERROR, _server_text(error.get("message", "")))
+        self.error = error
+
+
+def _ignore(_value: Any) -> None:
+    pass
+
+
+class ToolList(list):
+    """The tools ``list_tools`` read; ``cut`` is ``TOOL_LIST_CUT`` when the list was listed to ``MAX_TOOLS`` or
+    the listing was ended by one of its bounds, which ``reason`` then names (``LIST_CUT_PAGES``, ``LIST_CUT_TIME``)."""
+
+    cut: str | None = None
+    reason: str | None = None
+
+
+def _marked_copy(tools: ToolList) -> ToolList:
+    copy = ToolList(tools)
+    copy.cut, copy.reason = tools.cut, tools.reason
+    return copy
+
+
+class _Pending:
+    __slots__ = ("done", "result", "failure", "on_progress", "method", "deadline", "limit_s", "ceiling",
+                 "at_limit", "cancel", "written", "progress")
+
+    def __init__(self, on_progress: Callable[[dict], Any] | None, method: str = "", deadline: float = math.inf,
+                 limit_s: float = 0.0, ceiling: float = math.inf, at_limit: bool = False,
+                 cancel: bool = True) -> None:
+        self.done = threading.Event()
+        self.result: dict | None = None
+        self.failure: McpClientError | None = None
+        self.on_progress = on_progress
+        self.method = method
+        self.deadline = deadline  # moved only by a progress report on a tools/call, never past the ceiling
+        self.limit_s = limit_s  # what each progress report gives the call again
+        self.ceiling = ceiling  # CALL_CEILING_S after the call was made
+        self.at_limit = at_limit  # the deadline is the client's own limit, not a shorter one asked for
+        self.cancel = cancel  # False for initialize: never cancelled, and its deadline is kept by open
+        self.written = False  # the writer has taken its bytes
+        self.progress: int | float | None = None  # the last sound progress value reported for it
+
+
+class ToolCall:
+    """One request in flight: ``wait`` for its result, or ``abandon`` it. The session holds its deadline: the
+    call ends at it whether or not anyone waits."""
+
+    def __init__(self, client: Any, request_id: int, pending: _Pending) -> None:
+        self._client, self._id, self._pending = client, request_id, pending
+
+    def wait(self) -> dict:
+        """The result object; raises ``McpClientError`` (a subclass for a server error or an ended session)."""
+
+        pending = self._pending
+        while not pending.done.wait(max(0.0, pending.deadline - time.monotonic())):
+            if self._client._time_out(self._id):  # ended here, or already settled; else a report moved it
+                break
+        pending.done.wait()  # set by the answer, the abandonment or the session's end, whichever was first
+        if self._pending.failure is not None:
+            raise self._pending.failure
+        return self._pending.result
+
+    def abandon(self) -> None:
+        """Answer the call with ``CALL_ABANDONED`` now, send ``notifications/cancelled`` and drop its answer."""
+
+        self._client._abandon(self._id, CALL_ABANDONED)
+
+
+def _finite(value: Any) -> bool:
+    """Whether every number in a decoded message is finite (the decoder reads ``1e999`` as infinity)."""
+
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
+
+
+def _wire_size(value: Any) -> int:
+    """The bytes of a part that is not text, as it is on the wire: its compact JSON, UTF-8."""
+
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
+def _held(content: Any, name: str) -> list:
+    """The ``name`` values (``annotations``, ``_meta``) of a result's items and of their resources (one part of
+    the budget each)."""
+
+    found = []
+    for item in content if isinstance(content, list) else ():
+        if isinstance(item, dict):
+            resource = item.get("resource")
+            found.extend(holder[name] for holder in (item, resource) if isinstance(holder, dict) and name in holder)
+    return found
+
+
+def _without(content: list, name: str) -> list:
+    kept = []
+    for item in content:
+        if isinstance(item, dict):
+            item = {key: value for key, value in item.items() if key != name}
+            resource = item.get("resource")
+            if isinstance(resource, dict) and name in resource:
+                item["resource"] = {key: value for key, value in resource.items() if key != name}
+        kept.append(item)
+    return kept
+
+
+# The texts of a content item, in the order they take the budget: (whose, key), ``whose`` the item or its resource.
+_TEXTS = (("item", "text"), ("resource", "text"), ("item", "name"), ("item", "title"), ("item", "description"))
+
+
+def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
+    """``result`` with all a model reads of it held to ``MAX_TOOL_RESULT_TEXT_BYTES`` and the cut marked; ``None``
+    if whole (LIMITS: one tool result). Text first: every string ``text`` of an item, whatever its ``type``, the
+    string ``text`` of its ``resource``, its string ``name``, ``title`` and ``description``, an item that is a
+    bare string, or a ``content`` that is one string; then ``structuredContent``, the annotations and the ``_meta``
+    of the result, its items and their resources, each left out whole when the rest does not hold it."""
+
+    limit = MAX_TOOL_RESULT_TEXT_BYTES if limit_bytes is None else limit_bytes
+    content = result.get("content")
+    budget, total, cut = limit, 0, False
+    if isinstance(content, str):
+        data = content.encode("utf-8", "surrogatepass")
+        total = len(data)
+        if total > budget:
+            content, budget, cut = data[:budget].decode("utf-8", "ignore"), 0, True
+        else:
+            budget -= total
+    elif isinstance(content, list):
+        kept = []
+        for item in content:
+            if isinstance(item, str):  # a bare string is a text
+                data = item.encode("utf-8", "surrogatepass")
+                total += len(data)
+                if len(data) <= budget:
+                    budget -= len(data)
+                    kept.append(item)
+                    continue
+                cut = True
+                if budget:  # else the budget was spent before it: left out
+                    kept.append(data[:budget].decode("utf-8", "ignore"))
+                budget = 0
+                continue
+            resource = item.get("resource") if isinstance(item, dict) else None
+            holders = {"item": item, "resource": resource}
+            places = [(whose, key) for whose, key in _TEXTS
+                      if isinstance(holders[whose], dict) and isinstance(holders[whose].get(key), str)]
+            if not places:
+                kept.append(item)
+                continue
+            new, spent = item, 0
+            for whose, key in places:
+                data = holders[whose][key].encode("utf-8", "surrogatepass")
+                total += len(data)
+                if len(data) <= budget:
+                    budget -= len(data)
+                    continue
+                cut = True
+                if budget == 0:  # the budget was spent before this text
+                    spent += 1
+                part = data[:budget].decode("utf-8", "ignore")  # a character the limit splits is left out whole
+                budget = 0
+                new = {**new, key: part} if whose == "item" else {**new, "resource": {**new["resource"], key: part}}
+            if spent < len(places):  # an item whose every text found the budget spent is left out
+                kept.append(new)
+        content = kept
+    notes, metas = _held(content, "annotations"), _held(content, "_meta")
+    parts = (("structuredContent", "structuredContent" in result, lambda: _wire_size(result["structuredContent"])),
+             ("annotations", bool(notes), lambda: sum(_wire_size(note) for note in notes)),
+             ("_meta", "_meta" in result or bool(metas),
+              lambda: (_wire_size(result["_meta"]) if "_meta" in result else 0) + sum(map(_wire_size, metas))))
+    left_out = []
+    for name, present, size in parts:
+        if present:
+            needed = size()
+            if needed <= budget:
+                budget -= needed
+            else:  # left out whole: a part cut in the middle would not stay valid
+                left_out.append(name)
+    if not cut and not left_out:
+        return None
+    new_result = dict(result)
+    if "content" in result:
+        for name in ("annotations", "_meta"):
+            if name in left_out and isinstance(content, list):
+                content = _without(content, name)
+        new_result["content"] = content
+    if "structuredContent" in left_out:
+        del new_result["structuredContent"]
+    meta = result.get("_meta")
+    meta = dict(meta) if isinstance(meta, dict) and "_meta" not in left_out else {}
+    mark: dict = {"limit_bytes": limit, "text_bytes": total}
+    if left_out:
+        mark["left_out"] = left_out
+    meta[RESULT_CUT] = mark
+    new_result["_meta"] = meta
+    return new_result

@@ -34,11 +34,16 @@ _SDDL_CACHE: dict[str, str] = {}
 _DACL_CACHE: dict[tuple[str | None, str], bool] = {}
 _NORM_DIR_CACHE: dict[str, tuple[str, str, bool]] = {}
 _PAYLOAD_CACHE: dict[tuple[Any, bytes], dict[str, Any]] = {}
+_FIXED_VOL_SERIAL_CACHE: dict[int, bool] = {}
+_DOS_DEV_CACHE: dict[tuple[str, int], str] = {}
 _CACHE_MAX = 64
 _PAYLOAD_CACHE_MAX = 16
+_VOL_CACHE_MAX = 16
 _FLAT_TYPES = (str, int, float, bool, type(None))
 _SHARED_API: Any = None
 _WAPI_MOD: Any = None
+_REAL_LOCAL_VOLUME: Any = None
+_REAL_FINAL_PATH_DOS: Any = None
 _CTYPES_MOD: Any = None
 _EP_MOD: Any = None
 _NT_EXTRA_INIT = False
@@ -52,11 +57,13 @@ _OBJECT_NAME_INFO_CLASS = 1
 
 
 def _get_wapi() -> Any:
-    global _WAPI_MOD
+    global _WAPI_MOD, _REAL_LOCAL_VOLUME, _REAL_FINAL_PATH_DOS
     mod = _WAPI_MOD
     if mod is None:
         from recursion_core.win32 import _api as wapi
 
+        _REAL_LOCAL_VOLUME = wapi.Api.local_volume
+        _REAL_FINAL_PATH_DOS = wapi.Api.final_path_dos
         _WAPI_MOD = wapi
         return wapi
     return mod
@@ -199,14 +206,53 @@ def _ensure_nt_extras(wapi: Any) -> tuple[Any, Any]:
     return ct, tls
 
 
-def _fast_final_path_dos(real: Any, wapi: Any, handle: object, drive: str) -> str | None:
-    """Resolve live DOS final path via ``NtQueryObject`` + ``QueryDosDeviceW``, falling back to ``final_path_dos``."""
-    if not getattr(wapi, "_NATIVE_WIN32_DLLS", False) or "final_path_dos" in getattr(real, "__dict__", ()):
+def _is_local_volume_cached(real: Any, wapi: Any, handle: object, vol_serial: int | None) -> bool:
+    """Verify fixed local volume, reusing cached positive verdicts only for unpatched native Win32."""
+    unpatched = (
+        vol_serial is not None
+        and vol_serial != 0
+        and getattr(wapi, "_NATIVE_WIN32_DLLS", False)
+        and type(real) is wapi.Api
+        and "local_volume" not in getattr(real, "__dict__", ())
+        and wapi.Api.local_volume is _REAL_LOCAL_VOLUME
+    )
+    if unpatched and vol_serial in _FIXED_VOL_SERIAL_CACHE:
+        return True
+    ok = bool(real.local_volume(handle))
+    if ok and unpatched:
+        with _CACHE_LOCK:
+            if vol_serial not in _FIXED_VOL_SERIAL_CACHE and len(_FIXED_VOL_SERIAL_CACHE) >= _VOL_CACHE_MAX:
+                _FIXED_VOL_SERIAL_CACHE.pop(next(iter(_FIXED_VOL_SERIAL_CACHE)))
+            _FIXED_VOL_SERIAL_CACHE[vol_serial] = True
+    return ok
+
+
+def _fast_final_path_dos(
+    real: Any, wapi: Any, handle: object, drive: str, vol_serial: int | None = None,
+) -> str | None:
+    """Resolve live DOS final path via ``NtQueryObject`` + cached ``QueryDosDeviceW``, falling back to ``final_path_dos``."""
+    if (
+        not getattr(wapi, "_NATIVE_WIN32_DLLS", False)
+        or type(real) is not wapi.Api
+        or "final_path_dos" in getattr(real, "__dict__", ())
+        or wapi.Api.final_path_dos is not _REAL_FINAL_PATH_DOS
+    ):
         return real.final_path_dos(handle)
     ct, tls = _ensure_nt_extras(wapi)
-    if len(drive) == 2 and drive[1] == ":" and wapi._kernel32.QueryDosDeviceW(drive, tls.dos_buf, 256):
-        dev = tls.dos_buf.value
-        if dev.startswith("\\Device\\"):
+    if len(drive) == 2 and drive[1] == ":":
+        dev_key = (drive.upper(), vol_serial) if (vol_serial is not None and vol_serial != 0) else None
+        dev = _DOS_DEV_CACHE.get(dev_key) if dev_key is not None else None
+        from_cache = dev is not None
+        if dev is None and wapi._kernel32.QueryDosDeviceW(drive, tls.dos_buf, 256):
+            cand = tls.dos_buf.value
+            if cand.startswith("\\Device\\"):
+                dev = cand
+                if dev_key is not None:
+                    with _CACHE_LOCK:
+                        if dev_key not in _DOS_DEV_CACHE and len(_DOS_DEV_CACHE) >= _VOL_CACHE_MAX:
+                            _DOS_DEV_CACHE.pop(next(iter(_DOS_DEV_CACHE)))
+                        _DOS_DEV_CACHE[dev_key] = dev
+        if dev is not None:
             st = wapi._ntdll.NtQueryObject(handle, _OBJECT_NAME_INFO_CLASS, tls.obj_buf, 1024, ct.byref(tls.obj_len))
             if st == 0:
                 us = tls.obj_us
@@ -215,6 +261,9 @@ def _fast_final_path_dos(real: Any, wapi: Any, handle: object, drive: str) -> st
                     dlen = len(dev)
                     if len(obj_name) > dlen and obj_name[dlen] == "\\" and obj_name[:dlen].lower() == dev.lower():
                         return "\\\\?\\" + drive + obj_name[dlen:]
+                    if from_cache and dev_key is not None:
+                        with _CACHE_LOCK:
+                            _DOS_DEV_CACHE.pop(dev_key, None)
     return real.final_path_dos(handle)
 
 
@@ -297,7 +346,7 @@ def fast_win32_read_verified_endpoint(
     try:
         try:
             dir_is_dir, dir_is_reparse, _dir_links, dir_vol_serial, _dir_sz = real.file_meta(dir_h)
-            final_path = _fast_final_path_dos(real, wapi, dir_h, drive)
+            final_path = _fast_final_path_dos(real, wapi, dir_h, drive, vol_serial=dir_vol_serial)
         except OSError:
             return None
         if dir_is_reparse or not dir_is_dir or not _final_path_matches(real, norm_dir, final_path):
@@ -306,9 +355,9 @@ def fast_win32_read_verified_endpoint(
         sid = real.current_user_sid()
         allowed_owners = cached_native_allowed_owners(sid)
         dir_owner, dir_dacl = real.read_security_cached(dir_h)
-        if (dir_owner or "").upper() not in allowed_owners:
+        if dir_owner not in allowed_owners and (dir_owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
-        if not real.local_volume(dir_h):
+        if not _is_local_volume_cached(real, wapi, dir_h, dir_vol_serial):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(dir_dacl, sid):
             raise InsecureSocketPath("win32_dir_refused:dacl_refused")
@@ -334,11 +383,11 @@ def fast_win32_read_verified_endpoint(
         if is_dir:
             raise InsecureSocketPath("endpoint_not_a_file")
         file_owner, file_dacl = real.read_security_cached(file_h)
-        if (file_owner or "").upper() not in allowed_owners:
+        if file_owner not in allowed_owners and (file_owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
         if links != 1:
             raise InsecureSocketPath("hard_linked")
-        if (ident[0] & 0xFFFFFFFF) != dir_vol_serial and not real.local_volume(file_h):
+        if (ident[0] & 0xFFFFFFFF) != dir_vol_serial and not _is_local_volume_cached(real, wapi, file_h, ident[0] & 0xFFFFFFFF):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(file_dacl, sid):
             raise InsecureSocketPath("dacl_refused")
@@ -397,7 +446,7 @@ def win32_open_verified_directory(
         try:
             try:
                 dir_is_dir, dir_is_reparse, _dir_links, vol_serial, _sz = real.file_meta(dir_h)
-                final_path = _fast_final_path_dos(real, wapi, dir_h, drive)
+                final_path = _fast_final_path_dos(real, wapi, dir_h, drive, vol_serial=vol_serial)
             except OSError:
                 final_path = None
                 dir_is_dir = False
@@ -409,7 +458,7 @@ def win32_open_verified_directory(
                 dir_owner, dir_dacl = real.read_security_cached(dir_h)
                 if (dir_owner or "").upper() not in allowed_owners:
                     raise InsecureSocketPath("owner_mismatch")
-                if not real.local_volume(dir_h):
+                if not _is_local_volume_cached(real, wapi, dir_h, vol_serial):
                     raise InsecureSocketPath("volume_not_local")
                 if not cached_user_only_dacl(dir_dacl, sid):
                     raise InsecureSocketPath("win32_dir_refused:dacl_refused")
@@ -473,9 +522,9 @@ def win32_open_verified_subdir(
         if not is_dir:
             raise InsecureSocketPath("not_a_directory")
         owner, dacl = real.read_security_cached(sub_h)
-        if (owner or "").upper() not in allowed_owners:
+        if owner not in allowed_owners and (owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
-        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not real.local_volume(sub_h):
+        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not _is_local_volume_cached(real, wapi, sub_h, vol_serial):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(dacl, user_sid):
             raise InsecureSocketPath("dacl_refused")
@@ -530,13 +579,13 @@ def win32_read_verified_file_in_dir(
         if links != 1:
             raise InsecureSocketPath("hard_linked")
         owner, dacl = real.read_security_cached(file_h)
-        if (owner or "").upper() not in allowed_owners:
+        if owner not in allowed_owners and (owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
-        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not real.local_volume(file_h):
+        if (verified_volume_serial is None or vol_serial != verified_volume_serial) and not _is_local_volume_cached(real, wapi, file_h, vol_serial):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(dacl, user_sid):
             raise InsecureSocketPath("dacl_refused")
-        return real.read_handle_bounded(file_h, max_bytes, hint_size=file_size, strict_limit=True)
+        return real.read_handle_bounded(file_h, max_bytes, hint_size=file_size, strict_limit=True, regular_file=True)
     finally:
         wapi._release(file_h)
 

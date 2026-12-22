@@ -19,6 +19,9 @@ from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import ConnectionBreaker, RouteService, contract as route_contract, driver_hooks
 from . import RUN_ID
 from ._crossos_launcher import CrossOSProcessLauncher
+from ._crossos_store import (
+    _get_win32_fs, _win32_atomic_write_result, _win32_atomic_write_result_rel, _win32_publish_result_file,
+)
 from ._fleet_compose import _entry_option, parse_routes_data
 from ._flight_bridge import current_start_workspace, resolve_launch_workspace
 from ._in_process_launcher import (
@@ -163,7 +166,6 @@ def ensure_default_recursion_loop_route(parsed_routes, *, environ=None):
     return parsed_routes
 
 
-
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -285,124 +287,6 @@ class _ScopedMcpAPI:
         if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
             return {"ok": False, "error": {"code": "scope_refused", "detail": "caller_lineage_unavailable"}}
         return {"ok": True, "result": self.call(method, params)}
-
-
-_WIN32_FS_LOCK = threading.Lock()
-_WIN32_FS: dict[str, Any] | None = None
-
-
-def _get_win32_fs() -> dict[str, Any] | None:
-    global _WIN32_FS
-    if _WIN32_FS is not None:
-        return _WIN32_FS
-    with _WIN32_FS_LOCK:
-        if _WIN32_FS is not None:
-            return _WIN32_FS
-        import ctypes
-        from ctypes import wintypes
-        from recursion_core.win32 import _api as wapi
-
-        class _FILE_RENAME_INFO_HEAD(ctypes.Structure):
-            _fields_ = [("ReplaceIfExists", wintypes.BOOLEAN), ("RootDirectory", wintypes.HANDLE),
-                        ("FileNameLength", wintypes.DWORD), ("FileName", ctypes.c_wchar * 1)]
-
-        class _FILE_RENAME_RESULT(ctypes.Structure):
-            _fields_ = [("ReplaceIfExists", wintypes.BOOLEAN), ("RootDirectory", wintypes.HANDLE),
-                        ("FileNameLength", wintypes.DWORD), ("FileName", ctypes.c_wchar * 11)]
-
-        class _FILE_DISPOSITION_INFO(ctypes.Structure):
-            _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
-
-        k32, ntdll = wapi._kernel32, wapi._ntdll
-        k32.WriteFile.restype = wintypes.BOOL
-        k32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-        k32.SetFileInformationByHandle.restype = wintypes.BOOL
-        k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        ntdll.NtSetInformationFile.restype = ctypes.c_ulong
-        ntdll.NtSetInformationFile.argtypes = [wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
-        disp = _FILE_DISPOSITION_INFO(1)
-        _WIN32_FS = {
-            "ctypes": ctypes, "wintypes": wintypes, "wapi": wapi, "k32": k32, "ntdll": ntdll,
-            "invalid": wapi._INVALID, "rename_head": _FILE_RENAME_INFO_HEAD,
-            "rename_offset": _FILE_RENAME_INFO_HEAD.FileName.offset, "rename_result": _FILE_RENAME_RESULT,
-            "rename_result_size": ctypes.sizeof(_FILE_RENAME_RESULT), "disp": disp,
-            "disp_size": ctypes.sizeof(disp), "dst_len": len("result.json".encode("utf-16-le")),
-        }
-        return _WIN32_FS
-
-
-def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool:
-    total = len(payload)
-    if total == 0:
-        return True
-    written_total, written = 0, wintypes.DWORD(0)
-    while written_total < total:
-        chunk = payload if written_total == 0 else payload[written_total:]
-        if not k32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), None) or written.value == 0:
-            return False
-        written_total += int(written.value)
-    return True
-
-
-def _win32_atomic_write_result_rel(dir_handle: int, payload: bytes, *, preopened_tmp: int | None = None) -> bool:
-    """Single-handle atomic write+rename+close relative to ``dir_handle`` with minimal sharing window."""
-    fs = _get_win32_fs()
-    if fs is None:
-        return False
-    ctypes, wintypes, wapi, k32, ntdll = fs["ctypes"], fs["wintypes"], fs["wapi"], fs["k32"], fs["ntdll"]
-    fh = preopened_tmp
-    if fh is None:
-        _st, fh = wapi._nt_open(
-            dir_handle, "result.json.tmp", 0x40110000, wapi.FILE_CREATE,
-            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-            attributes=0x100, share=wapi.FILE_SHARE_ALL,
-        )
-        if fh is None:
-            return False
-    iosb = wapi._IO_STATUS_BLOCK()
-    closed = False
-    try:
-        if _win32_write_all(k32, ctypes, wintypes, fh, payload):
-            info = fs["rename_result"](1, dir_handle, fs["dst_len"], "result.json")
-            byref = ctypes.byref
-            if ntdll.NtSetInformationFile(fh, byref(iosb), byref(info), fs["rename_result_size"], 10) == 0:
-                k32.CloseHandle(fh)
-                closed = True
-                return True
-        ntdll.NtSetInformationFile(fh, ctypes.byref(iosb), ctypes.byref(fs["disp"]), fs["disp_size"], 13)
-        return False
-    finally:
-        if not closed:
-            k32.CloseHandle(fh)
-
-
-def _win32_atomic_write_result(path: Path, payload: bytes) -> bool:
-    """Win32 atomic temp-create, write, close, and replace with FILE_SHARE_ALL."""
-    tmp_path = path.with_name("result.json.tmp")
-    fs = _get_win32_fs()
-    if fs is None:
-        return False
-    ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
-    handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
-    if handle in (None, 0, fs["invalid"]):
-        return False
-    wrote = _win32_write_all(k32, ctypes, wintypes, handle, payload)
-    k32.CloseHandle(handle)
-    if not wrote:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        return False
-    try:
-        os.replace(tmp_path, path)
-        return True
-    except OSError:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        return False
 
 
 def _clone_json_value(value: Any) -> Any:
@@ -643,27 +527,44 @@ class _CrossOSRouteStarter(RouteStarter):
             and isinstance(ctx.process, InProcessHandle)
             and in_process_run_id(ctx.cgroup) == run_id
         )
-        if not is_ephemeral_inproc:
+        native_win32 = is_native_win32()
+        if not is_ephemeral_inproc and not native_win32:
             super()._record_result(run_id, result)
             return
         tmp = None
         opened = False
         try:
-            raw = json.dumps(result, sort_keys=True).encode("utf-8")
             path = self._state / "runs" / run_id / "result.json"
             tmp = path.with_name("result.json.tmp")
-            if is_native_win32():
+            if not is_ephemeral_inproc:
+                _clear_result_temp(tmp)
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                opened = True
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(result, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _win32_publish_result_file(tmp, path)
+                return
+            raw = json.dumps(result, sort_keys=True).encode("utf-8")
+            if native_win32:
+                d_reg = getattr(self._daemon, "registry", None)
+                reg = getattr(d_reg, "_registry", None) or getattr(self._daemon, "_registry", None)
+                is_durable_fn = getattr(reg, "is_durable_inproc", None)
+                use_hardlink = bool(is_durable_fn(run_id)) if callable(is_durable_fn) else False
                 dir_h, tmp_h = ctx.process.take_result_handles()
                 if dir_h is not None:
                     try:
-                        if _win32_atomic_write_result_rel(dir_h, raw, preopened_tmp=tmp_h):
+                        if _win32_atomic_write_result_rel(
+                            dir_h, raw, preopened_tmp=tmp_h, path=path, publish_hardlink=use_hardlink,
+                        ):
                             ctx.process._result_written = True
                             return
                     finally:
                         _get_win32_fs()["k32"].CloseHandle(dir_h)
                 elif tmp_h is not None:
                     _win32_delete_and_close(tmp_h)
-                if _win32_atomic_write_result(path, raw):
+                if _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink):
                     ctx.process._result_written = True
                     return
             _clear_result_temp(tmp)
@@ -675,7 +576,7 @@ class _CrossOSRouteStarter(RouteStarter):
                     view = view[os.write(fd, view):]
             finally:
                 os.close(fd)
-            os.replace(tmp, path)
+            _win32_publish_result_file(tmp, path) if native_win32 else os.replace(tmp, path)
             ctx.process._result_written = True
         except (OSError, TypeError, ValueError) as exc:
             log.error("route result for %s was not written (%s)", run_id, type(exc).__name__)

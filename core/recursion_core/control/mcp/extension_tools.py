@@ -242,6 +242,7 @@ _CORE_EXTENSION_NAMES = frozenset(entry["name"] for entry in EXTENSION_TOOLS)
 _HOST_EXTENSION_NAMES = frozenset(entry["name"] for entry in HOST_EXTENSION_TOOLS)
 _LEGACY_NAMES = frozenset(entry["name"] for entry in mcp_tools.TOOLS)
 _CROSS_NAMES = frozenset(entry["name"] for entry in mcp_hooks.CROSS_FAMILY_TOOLS)
+_REAL_CHECK_ARGUMENTS = check_arguments
 
 
 def extension_descriptors() -> list[dict[str, Any]]:
@@ -475,10 +476,13 @@ def cached_direct_loop_tool_bundle(
     return raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs)
 
 
+_SORTED_ENCODER = json.JSONEncoder(sort_keys=True)
+
+
 def _format_outcome(method: str, result: Any) -> dict[str, Any]:
     body = result if isinstance(result, dict) else {"code": "control_api_unavailable", "delivered": "unknown"}
     return {
-        "content": [{"type": "text", "text": json.dumps(body, sort_keys=True)}],
+        "content": [{"type": "text", "text": _SORTED_ENCODER.encode(body)}],
         "structuredContent": body,
         "isError": mcp_tools.is_error(method, body),
     }
@@ -504,7 +508,9 @@ def make_dispatcher(
         runtime is None and orchestrator is None
     )
 
-    def _call(target_api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+    def _dispatch_core(
+        target_api: Any, name: str, arguments: Mapping[str, Any] | None, validated_schema: Any = None,
+    ) -> dict[str, Any]:
         active_api = api if target_api is None else target_api
         if type(name) is not str:
             return _format_outcome("unknown", {"code": "method_unknown", "detail": str(name)})
@@ -517,9 +523,15 @@ def make_dispatcher(
         payload: Any = (
             {} if arguments is None else dict(arguments) if isinstance(arguments, Mapping) else arguments
         )
-        problem = check_arguments(tool.input_schema, payload)
-        if problem is not None:
-            return _format_outcome(tool.method, {"code": "request_invalid", "detail": problem})
+        if (
+            validated_schema is None
+            or check_arguments is not _REAL_CHECK_ARGUMENTS
+            or validated_schema is not tool.input_schema
+            or type(payload) is not dict
+        ):
+            problem = check_arguments(tool.input_schema, payload)
+            if problem is not None:
+                return _format_outcome(tool.method, {"code": "request_invalid", "detail": problem})
 
         if name in _CROSS_NAMES:
             if not use_api_only and orchestrator is not None:
@@ -536,7 +548,7 @@ def make_dispatcher(
             return _format_outcome(tool.method, result)
 
         # Dynamic granted-plugin tool descriptor: extract optional control envelope fields.
-        tool_args = dict(payload) if isinstance(payload, Mapping) else {}
+        tool_args = payload if type(payload) is dict else {}
         wrapped: dict[str, Any] = {"mcp_name": name}
         for key in CONTROL_ENVELOPE_KEYS:
             if key in tool_args:
@@ -548,6 +560,10 @@ def make_dispatcher(
             result = active_api.call("ext.plugin.call", wrapped)
         return _format_outcome("ext.plugin.call", result)
 
+    def _call(target_api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+        return _dispatch_core(target_api, name, arguments)
+
+    _call._call_prevalidated = _dispatch_core  # type: ignore[attr-defined]
     return _call
 
 

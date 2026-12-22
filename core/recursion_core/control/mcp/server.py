@@ -138,6 +138,7 @@ _KNOWN_AFTER_INIT = frozenset({"tools/list", "tools/call"})
 WAITING, ADMITTED, SENT, ANSWERING = "waiting", "admitted", "sent", "answering"
 _REAL_THREAD_CLS = threading.Thread
 _REAL_THREAD_START = threading.Thread.start
+_REAL_CHECK_ARGUMENTS = check_arguments
 
 Log = Callable[[dict], None]
 
@@ -219,10 +220,9 @@ class LegacySession:
         self._reserved = 0
         self._output_lost = False
         self._max_pool = max_in_flight + reserved_stop
-        self._pool_cond = threading.Condition()
-        self._pool_tasks: collections.deque[_Call] = collections.deque()
+        self._pool_lock = threading.Lock()
+        self._pool_idle: list[list[Any]] = []
         self._workers: set[threading.Thread] = set()
-        self._idle_workers = 0
         self._pool_gen = 0
         self.initialized = False
 
@@ -448,48 +448,50 @@ class LegacySession:
         return started
 
     def _worker_loop(self, first_call: _Call, my_gen: int) -> None:
-        me = threading.current_thread()
-        with self._pool_cond:
-            self._workers.add(me)
+        me, call = threading.current_thread(), first_call
+        slot: list[Any] = [threading.Semaphore(0), None]
         try:
-            self._run(first_call)
             while True:
-                with self._pool_cond:
-                    if self._pool_tasks:
-                        next_call = self._pool_tasks.popleft()
-                    elif self._pool_gen != my_gen or self._output_lost or len(self._workers) > self._max_pool:
+                self._run(call)
+                call = None  # type: ignore[assignment]
+                with self._pool_lock:
+                    if self._pool_gen != my_gen or self._output_lost or len(self._workers) > self._max_pool:
                         return
-                    else:
-                        self._idle_workers += 1
-                        try:
-                            while not self._pool_tasks and self._pool_gen == my_gen and not self._output_lost:
-                                self._pool_cond.wait()
-                        finally:
-                            self._idle_workers -= 1
-                        if self._pool_tasks:
-                            next_call = self._pool_tasks.popleft()
-                        else:
-                            return
-                self._run(next_call)
+                    slot[1] = None
+                    self._pool_idle.append(slot)
+                slot[0].acquire()
+                with self._pool_lock:
+                    if slot[1] is not None:
+                        call = slot[1]
+                        slot[1] = None
+                        continue
+                    if slot in self._pool_idle:
+                        self._pool_idle.remove(slot)
+                    return
         finally:
-            with self._pool_cond:
+            with self._pool_lock:
                 self._workers.discard(me)
 
     def _start(self, call: _Call) -> None:
         patched = (threading.Thread is not _REAL_THREAD_CLS) or (threading.Thread.start is not _REAL_THREAD_START)
         if not patched:
-            with self._pool_cond:
-                if not self._output_lost and self._idle_workers > len(self._pool_tasks):
-                    self._pool_tasks.append(call)
-                    self._pool_cond.notify()
+            with self._pool_lock:
+                if not self._output_lost and self._pool_idle:
+                    slot = self._pool_idle.pop()
+                    slot[1] = call
+                    slot[0].release()
                     return
                 my_gen = self._pool_gen
-            worker = threading.Thread(target=self._worker_loop, args=(call, my_gen), name="mcp-tools-call", daemon=True)
+                worker = threading.Thread(target=self._worker_loop, args=(call, my_gen), name="mcp-tools-call", daemon=True)
+                self._workers.add(worker)
         else:
             worker = threading.Thread(target=self._run, args=(call,), name="mcp-tools-call", daemon=True)
         try:
             worker.start()
         except RuntimeError:  # no thread could be started: nothing was sent to the daemon
+            if not patched:
+                with self._pool_lock:
+                    self._workers.discard(worker)
             try:
                 self._reply(jsonrpc.error(call.request_id, jsonrpc.INTERNAL_ERROR, "Internal error: no worker for this call"))
             finally:  # an exit or an interrupt from that write goes on, but only after the slot and the id are back
@@ -504,7 +506,11 @@ class LegacySession:
             if send:
                 try:
                     caller = mcp_tools.call_tool if self._call_tool is None else self._call_tool
-                    outcome = caller(self._api, call.tool.name, call.arguments)
+                    preval = getattr(caller, "_call_prevalidated", None) if check_arguments is _REAL_CHECK_ARGUMENTS else None
+                    if preval is not None:
+                        outcome = preval(self._api, call.tool.name, call.arguments, call.tool.input_schema)
+                    else:
+                        outcome = caller(self._api, call.tool.name, call.arguments)
                 except BaseException as exc:  # noqa: BLE001 - an answer is owed; the call's effect is unknown
                     outcome = _unknown_outcome(exc)
                 with self._cond:
@@ -565,9 +571,12 @@ class LegacySession:
             for call in dropped:
                 self._in_flight.pop(call.request_id, None)
             self._cond.notify_all()
-        with self._pool_cond:
+        with self._pool_lock:
             self._pool_gen += 1
-            self._pool_cond.notify_all()
+            idle = list(self._pool_idle)
+            self._pool_idle.clear()
+        for slot in idle:
+            slot[0].release()
         self._log({"event": "output_lost", "dropped_unsent": len(dropped)})
 
     def in_flight(self) -> int:
@@ -580,10 +589,13 @@ class LegacySession:
         with self._cond:
             while self._in_flight:
                 self._cond.wait()
-        with self._pool_cond:
+        with self._pool_lock:
             self._pool_gen += 1
-            self._pool_cond.notify_all()
+            idle = list(self._pool_idle)
+            self._pool_idle.clear()
             workers = list(self._workers)
+        for slot in idle:
+            slot[0].release()
         me = threading.current_thread()
         for worker in workers:
             if worker is not me:

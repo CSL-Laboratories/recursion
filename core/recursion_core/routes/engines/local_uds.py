@@ -193,6 +193,7 @@ class _BoundedSocketReader:
         self._sock, self._limits, self._clock = sock, limits, clock
         self._cancel, self._deadline = cancel_event, deadline_at
         self._buf, self._eof = bytearray(), False
+        self._last_timeout: float | None = None
         self.http_version = ""
         self.framed = False
         self.body_complete = False
@@ -213,7 +214,10 @@ class _BoundedSocketReader:
         if self._eof:
             return False
         while True:
-            self._sock.settimeout(self._check_control())
+            to = self._check_control()
+            if self._last_timeout is None or abs(to - self._last_timeout) > 0.005 or to < self._limits.read_poll_s:
+                self._sock.settimeout(to)
+                self._last_timeout = to
             try:
                 data = self._sock.recv(max_chunk)
             except (TimeoutError, socket.timeout):
@@ -664,7 +668,6 @@ class LocalUdsClient:
         try:
             rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
             write_timeout = self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post)
-            sock.settimeout(write_timeout)
             req_path = _request_path(target, local_profile)
             _apply_stream_usage_option(body_dict, req_path, target.host, local_profile)
             raw_tools = body_dict.get("tools")
@@ -690,7 +693,6 @@ class LocalUdsClient:
                 )
                 rem_w = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
                 write_timeout = self._limits.connect_timeout_s if rem_w is None else min(self._limits.connect_timeout_s, rem_w)
-                sock.settimeout(write_timeout)
                 self._write_for_stream(
                     sock, target, req_path, req_headers, body_bytes, auth_provider=auth_provider,
                     cancel_event=cancel_event, write_timeout=write_timeout, track_zero_send=False,

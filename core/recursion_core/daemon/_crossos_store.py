@@ -6,7 +6,10 @@ import contextlib
 import os
 import sqlite3
 import stat
+import threading
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
@@ -385,6 +388,24 @@ def _win32_close_handle(handle: Any) -> None:
         wapi._kernel32.CloseHandle(handle)
 
 
+def _win32_handle_path(handle: Any) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+    from recursion_core.win32 import _api as wapi
+
+    k32 = wapi._kernel32
+    buf = ctypes.create_unicode_buffer(512)
+    n = k32.GetFinalPathNameByHandleW(wintypes.HANDLE(handle), buf, len(buf), 0)
+    if n <= 0:
+        return None
+    if n >= len(buf):
+        buf = ctypes.create_unicode_buffer(n + 1)
+        n = k32.GetFinalPathNameByHandleW(wintypes.HANDLE(handle), buf, len(buf), 0)
+        if n <= 0 or n >= len(buf):
+            return None
+    return buf.value
+
+
 def _win32_delete_and_close(handle: Any) -> None:
     global _WIN32_DISP_INFO
     if not handle:
@@ -403,10 +424,20 @@ def _win32_delete_and_close(handle: Any) -> None:
         ]
         _WIN32_DISP_INFO = (_DISP(1), ctypes.sizeof(_DISP))
     iosb = wapi._IO_STATUS_BLOCK()
+    fallback_path: str | None = None
     try:
-        wapi._ntdll.NtSetInformationFile(handle, ctypes.byref(iosb), ctypes.byref(_WIN32_DISP_INFO[0]), _WIN32_DISP_INFO[1], 13)
+        st = wapi._ntdll.NtSetInformationFile(
+            handle, ctypes.byref(iosb), ctypes.byref(_WIN32_DISP_INFO[0]), _WIN32_DISP_INFO[1], 13,
+        )
+        if st != 0:
+            fallback_path = _win32_handle_path(handle)
     finally:
         wapi._kernel32.CloseHandle(handle)
+    if fallback_path:
+        try:
+            os.unlink(fallback_path)
+        except OSError:
+            pass
 
 
 def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
@@ -431,14 +462,154 @@ def _win32_create_result_tmp(dir_handle: Any) -> Any:
     from recursion_core.win32 import _api as wapi
 
     return wapi._nt_open(
-        dir_handle, "result.json.tmp", 0x40110000, wapi.FILE_CREATE,
+        dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE,
         wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
         attributes=0x100, share=wapi.FILE_SHARE_ALL,
     )[1]
 
 
+def _win32_unlink_tmp(tmp_path: os.PathLike[str] | str) -> None:
+    for attempt in range(8):
+        try:
+            os.unlink(tmp_path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt < 7:
+                time.sleep(0 if attempt < 2 else 0.0005 * (attempt - 1))
+
+
+def _win32_replace_result_file(tmp_path: os.PathLike[str] | str, dst_path: os.PathLike[str] | str) -> None:
+    """Publish a closed temp result file atomically via C-level ``MoveFileExW`` with bounded retry."""
+    for attempt in range(8):
+        try:
+            os.replace(tmp_path, dst_path)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0 if attempt < 2 else 0.0005 * (attempt - 1))
+
+
+def _win32_publish_result_file(tmp_path: os.PathLike[str] | str, dst_path: os.PathLike[str] | str) -> None:
+    """Publish a closed durable temp result file via hardlink (zero DELETE access) with replace fallback."""
+    try:
+        os.link(tmp_path, dst_path)
+    except OSError:
+        _win32_replace_result_file(tmp_path, dst_path)
+        return
+    _win32_unlink_tmp(tmp_path)
+
+
+_WIN32_FS_LOCK = threading.Lock()
+_WIN32_FS: dict[str, Any] | None = None
+
+
+def _get_win32_fs() -> dict[str, Any] | None:
+    global _WIN32_FS
+    if _WIN32_FS is not None:
+        return _WIN32_FS
+    with _WIN32_FS_LOCK:
+        if _WIN32_FS is not None:
+            return _WIN32_FS
+        import ctypes
+        from ctypes import wintypes
+        from recursion_core.win32 import _api as wapi
+
+        k32 = wapi._kernel32
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        _WIN32_FS = {"ctypes": ctypes, "wintypes": wintypes, "wapi": wapi, "k32": k32, "invalid": wapi._INVALID}
+        return _WIN32_FS
+
+
+def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool:
+    total = len(payload)
+    if total == 0:
+        return True
+    written_total, written = 0, wintypes.DWORD(0)
+    while written_total < total:
+        chunk = payload if written_total == 0 else payload[written_total:]
+        if not k32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), None) or written.value == 0:
+            return False
+        written_total += int(written.value)
+    return True
+
+
+def _win32_atomic_write_result_rel(
+    dir_handle: int, payload: bytes, *, preopened_tmp: int | None = None, path: Path | None = None,
+    publish_hardlink: bool = False,
+) -> bool:
+    """Write temp without DELETE access, close handle first, then publish atomically."""
+    fs = _get_win32_fs()
+    if fs is None:
+        return False
+    ctypes, wintypes, wapi, k32 = fs["ctypes"], fs["wintypes"], fs["wapi"], fs["k32"]
+    fh = preopened_tmp
+    if fh is None:
+        _st, fh = wapi._nt_open(
+            dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE,
+            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            attributes=0x100, share=wapi.FILE_SHARE_ALL,
+        )
+        if fh is None:
+            return False
+    tmp_path: Path | str | None = path.with_name("result.json.tmp") if path is not None else None
+    dst_path: Path | str | None = path
+    try:
+        wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
+        if tmp_path is None:
+            tmp_path = _win32_handle_path(fh)
+            if tmp_path is not None:
+                dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+    finally:
+        k32.CloseHandle(fh)
+    if not wrote or tmp_path is None or dst_path is None:
+        if tmp_path is not None:
+            _win32_unlink_tmp(tmp_path)
+        return False
+    try:
+        if publish_hardlink:
+            _win32_publish_result_file(tmp_path, dst_path)
+        else:
+            _win32_replace_result_file(tmp_path, dst_path)
+        return True
+    except OSError:
+        _win32_unlink_tmp(tmp_path)
+        return False
+
+
+def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: bool = False) -> bool:
+    """Win32 atomic temp-create, write, close, and publish."""
+    tmp_path = path.with_name("result.json.tmp")
+    fs = _get_win32_fs()
+    if fs is None:
+        return False
+    ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
+    handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
+    if handle in (None, 0, fs["invalid"]):
+        return False
+    wrote = _win32_write_all(k32, ctypes, wintypes, handle, payload)
+    k32.CloseHandle(handle)
+    if not wrote:
+        _win32_unlink_tmp(tmp_path)
+        return False
+    try:
+        if publish_hardlink:
+            _win32_publish_result_file(tmp_path, path)
+        else:
+            _win32_replace_result_file(tmp_path, path)
+        return True
+    except OSError:
+        _win32_unlink_tmp(tmp_path)
+        return False
+
+
 __all__ = [
-    "CrossOSEventStore", "RUNS_DB_FILE", "_open_runs_sqlite", "_win32_close_handle",
-    "_win32_create_result_tmp", "_win32_delete_and_close", "_win32_open_stdout_fd",
-    "open_crossos_event_store",
+    "CrossOSEventStore", "RUNS_DB_FILE", "_get_win32_fs", "_open_runs_sqlite",
+    "_win32_atomic_write_result", "_win32_atomic_write_result_rel", "_win32_close_handle",
+    "_win32_create_result_tmp", "_win32_delete_and_close", "_win32_handle_path",
+    "_win32_open_stdout_fd", "_win32_publish_result_file", "_win32_replace_result_file",
+    "_win32_unlink_tmp", "open_crossos_event_store",
 ]

@@ -713,8 +713,10 @@ class DaemonFlightController:
                         record["claim"] = claim
                     if cot:
                         record["cot_trace"] = cot
+                    is_stop = (method == "run.stop" or term_state in ("stopped", "stop_pending")
+                               or (isinstance(run.get("observed"), Mapping) and bool(run["observed"].get("stop_requested"))))
                     record["events"].append({
-                        "tool": "daemon.run.stop" if method == "run.stop" else "daemon.run.finish",
+                        "tool": "daemon.run.stop" if is_stop else "daemon.run.finish",
                         "path": "/run/lifecycle.json", "args": {"method": method, "terminal_state": term_state},
                         "output": canonical_json({"run_id": valid_id, "state": term_state, "failed": failed}),
                         "exit_code": 1 if failed else 0,

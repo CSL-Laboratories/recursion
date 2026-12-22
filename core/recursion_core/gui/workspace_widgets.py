@@ -25,6 +25,7 @@ here opens a file or a socket.
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import re
 import threading
@@ -64,22 +65,50 @@ _SESSION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _MAX_COALESCE_BATCH = 64
 
 
-def _clean_node(node, depth, budget) -> dict | None:
-    if type(node) is not dict or depth > MAX_NODE_DEPTH or budget[0] <= 0:
+_KNOWN_DATA_ATTRS = frozenset({
+    "data-widget", "data-type", "data-key", "data-provenance", "data-action",
+    "data-min-w", "data-min-h", "data-bar", "data-artifact", "data-sha256",
+    "data-kind", "data-min", "data-max", "data-step", "data-index",
+})
+
+
+def _clean_node(
+    node, depth, budget,
+    _tags=_TAGS, _known=_KNOWN_DATA_ATTRS, _aria_ok=_ARIA, _max_depth=MAX_NODE_DEPTH, _data_re=_DATA_ATTR,
+) -> dict | None:
+    if type(node) is not dict or depth > _max_depth or budget[0] <= 0:
         return None
     tag = node.get("tag")
-    if type(tag) is not str or tag not in _TAGS:
+    if type(tag) is not str or tag not in _tags:
         return None
     budget[0] -= 1
     text = node.get("textContent")
-    attrs = {}
-    for key, value in (node.get("attrs") or {}).items():
-        if type(key) is not str or type(value) not in (str, int):
-            continue
-        if _DATA_ATTR.fullmatch(key) or (key == "type" and value == "button"):
-            attrs[key] = value
-    aria = {k: v for k, v in (node.get("aria") or {}).items() if k in _ARIA and type(v) is str}
-    kids = [c for c in (_clean_node(k, depth + 1, budget) for k in node.get("children") or ()) if c is not None]
+    raw_attrs = node.get("attrs")
+    if raw_attrs:
+        attrs = {}
+        for key, value in raw_attrs.items():
+            tv = type(value)
+            if type(key) is not str or (tv is not str and tv is not int):
+                continue
+            if key in _known or (key == "type" and value == "button") or _data_re.fullmatch(key):
+                attrs[key] = value
+    else:
+        attrs = {}
+    raw_aria = node.get("aria")
+    if raw_aria:
+        aria = {k: v for k, v in raw_aria.items() if k in _aria_ok and type(v) is str}
+    else:
+        aria = {}
+    raw_kids = node.get("children")
+    if raw_kids:
+        kids = []
+        nd = depth + 1
+        for k in raw_kids:
+            cleaned = _clean_node(k, nd, budget)
+            if cleaned is not None:
+                kids.append(cleaned)
+    else:
+        kids = []
     return {"tag": tag, "text": text if type(text) is str else "", "attrs": attrs, "aria": aria, "children": kids}
 
 
@@ -103,6 +132,7 @@ def _reason(exc: Exception) -> str:
     return "document refused"
 
 
+@lru_cache(maxsize=256)
 def _namespaced_key(namespace: str, ident: str, slot: int | None = None) -> str:
     """Fixed-length collision-resistant LRU key separating surface compiles from run slots."""
     raw = "%s\x00%s" % (namespace, ident) if slot is None else "%s\x00%s\x00%d" % (namespace, ident, slot)
@@ -164,6 +194,32 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
     return max(0, available - queued_ahead)
 
 
+class _DiffTask:
+    """Zero-closure callback pair for ``_schedule_diff`` (avoids per-frame closure/cell GC pressure)."""
+
+    __slots__ = ("curr_keyed", "op_charge", "op_key", "patch", "plan", "prev", "prev_keyed", "scheduler")
+
+    def __init__(self, scheduler, op_key, op_charge, prev, prev_keyed, plan, curr_keyed) -> None:
+        self.scheduler = scheduler
+        self.op_key = op_key
+        self.op_charge = op_charge
+        self.prev = prev
+        self.prev_keyed = prev_keyed
+        self.plan = plan
+        self.curr_keyed = curr_keyed
+        self.patch: DamagePatch | None = None
+
+    def reserve_ops(self, offset: int, count: int) -> None:
+        if offset + count == self.op_charge:
+            if diff_render_plans is _DEFAULT_DIFF_RENDER_PLANS:
+                self.patch = diff_render_plans_fast(self.prev, self.prev_keyed, self.plan, self.curr_keyed)
+            else:
+                self.patch = diff_render_plans(self.prev, self.plan)
+
+    def on_patch(self) -> None:
+        self.scheduler.offer(VIEWPORT, self.op_key, self.op_charge, self.reserve_ops)
+
+
 def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: FrameScheduler,
                    *, force_full: bool = False, prev_keyed=None, curr_keyed=None) -> tuple[DamagePatch | None, str | None]:
     """Run ``diff_render_plans`` inside ``scheduler``'s 120 Hz viewport lane.
@@ -188,37 +244,26 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
         return None, "STOPPED"
     effective_prev = None if force_full else prev_plan
     effective_prev_keyed = None if force_full else prev_keyed
-    patch_box: list[DamagePatch] = []
     op_key = object()
-
-    def _reserve_ops(offset: int, count: int) -> None:
-        if offset + count == op_charge:
-            if diff_render_plans is _DEFAULT_DIFF_RENDER_PLANS:
-                patch_box.append(diff_render_plans_fast(effective_prev, effective_prev_keyed, plan, curr_keyed))
-            else:
-                patch_box.append(diff_render_plans(effective_prev, plan))
-
-    def _on_patch() -> None:
-        scheduler.offer(VIEWPORT, op_key, op_charge, _reserve_ops)
-
-    scheduler.on_patch = _on_patch
+    task = _DiffTask(scheduler, op_key, op_charge, effective_prev, effective_prev_keyed, plan, curr_keyed)
+    scheduler.on_patch = task.on_patch
     try:
         scheduler.run_frame()
     finally:
         scheduler.on_patch = None
-        if not patch_box:
+        if task.patch is None:
             with scheduler._lock:
                 lane = scheduler._lanes[VIEWPORT]
                 if any(w.key is op_key for w in lane):
                     kept = [w for w in lane if w.key is not op_key]
                     lane.clear()
                     lane.extend(kept)
-    if not patch_box:
+    if task.patch is None:
         with scheduler._lock:
             if scheduler.active != start_epoch:
                 return None, "STOPPED"
         return None, "FRAME_BUDGET_EXHAUSTED"
-    return patch_box[0], None
+    return task.patch, None
 
 
 def _compile_core(doc, viewport, target, scroll_y):

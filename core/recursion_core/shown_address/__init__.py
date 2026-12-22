@@ -53,6 +53,7 @@ Standard library only, so every package of the product can call it.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import ipaddress
 import re
 import string
@@ -139,6 +140,11 @@ def holds_sign_in(value: object) -> bool:
         return True
 
 
+@lru_cache(maxsize=512)
+def _shown_plain_cached(text: str, schemes: tuple[str, ...] | None, plain_path: bool) -> str:
+    return _shown(text, schemes, plain_path)
+
+
 def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_path: bool = False) -> str:
     """The form of ``value`` that may be shown to a person or written to a log, by the rule of this module.
 
@@ -147,7 +153,13 @@ def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_
     is shown. ``plain_path`` shows a plain path; without it no path is shown. Never raises."""
 
     try:
-        return _shown(value, None if schemes is None else tuple(schemes), plain_path is True)
+        schemes_t = None if schemes is None else tuple(schemes)
+        pp = plain_path is True
+        if (type(value) is str and len(value) <= 256 and value.isascii()
+                and "@" not in value and "?" not in value and "#" not in value and "%" not in value
+                and (schemes_t is None or all(type(s) is str for s in schemes_t))):
+            return _shown_plain_cached(value, schemes_t, pp)
+        return _shown(value, schemes_t, pp)
     except Exception:  # never raises: an odd value is described, never shown
         return _UNREADABLE
 

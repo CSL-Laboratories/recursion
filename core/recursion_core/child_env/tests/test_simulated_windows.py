@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import importlib.util
 import inspect
 import json
 import os
@@ -384,6 +385,47 @@ def _sim_workers() -> int:
     return min(cap, os.cpu_count() or 1)
 
 
+def _load_serial_tests() -> frozenset[str]:
+    path = CORE.parent / "tools" / "_ci_parallel.py"
+    if not path.is_file():
+        return frozenset()
+    spec = importlib.util.spec_from_file_location("_recursion_ci_parallel_serial", path)
+    if spec is None or spec.loader is None:
+        return frozenset()
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    raw = getattr(mod, "SERIAL_TESTS", frozenset())
+    return frozenset(str(item) for item in raw)
+
+
+def _run_share_suites(
+    suites: tuple[Path, ...],
+    workers: int,
+    *,
+    runner=simulate,
+    serial_tests: frozenset[str] | None = None,
+) -> dict[Path, dict]:
+    """Run non-serial suites in the bounded pool, then SERIAL_TESTS suites alone one by one."""
+    serial_set = _load_serial_tests() if serial_tests is None else serial_tests
+    parallel_suites: list[Path] = []
+    serial_suites: list[Path] = []
+    for path in suites:
+        repo_rel = f"core/{path.relative_to(CORE).as_posix()}"
+        if repo_rel in serial_set:
+            serial_suites.append(path)
+        else:
+            parallel_suites.append(path)
+    results: dict[Path, dict] = {}
+    if parallel_suites:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {path: pool.submit(runner, str(path)) for path in parallel_suites}
+            for path, fut in futures.items():
+                results[path] = fut.result()
+    for path in serial_suites:
+        results[path] = runner(str(path))
+    return results
+
+
 def _log_sim_diag(label: str, workers: int, suites: int, elapsed_s: float) -> None:
     gil = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
     sys.stderr.write(
@@ -406,17 +448,16 @@ def share_case(share_file: str) -> type:
         SUITES = share_suites(index)
 
         def test_the_other_core_suites_have_no_error_or_failure_on_simulated_windows(self) -> None:
-            # The gate gives each file 180 s. Each child costs about 0.9 s of interpreter start, so the children
-            # run in a bounded pool; each has its own scratch folder, and each is still checked in its own subTest below.
+            # The gate gives each file 180 s. Each child costs about 0.9 s of interpreter start, so non-serial
+            # children run in a bounded pool, then SERIAL_TESTS suites run alone; each keeps its own subTest below.
             workers = _sim_workers()
             t0 = time.monotonic()
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {path: pool.submit(simulate, str(path)) for path in self.SUITES}
+            results = _run_share_suites(self.SUITES, workers)
             _log_sim_diag(f"share_{index}", workers, len(self.SUITES), time.monotonic() - t0)
             for path in self.SUITES:
                 suite = path.relative_to(CORE).as_posix()
                 with self.subTest(suite=suite):
-                    result = futures[path].result()
+                    result = results[path]
                     for kind in ("errors", "failures"):
                         result[kind] = [row for row in result[kind] if row["test"] not in HOST_LIMITED.get(suite, {})]
                     self._assert_clean(result)

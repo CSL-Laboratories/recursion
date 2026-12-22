@@ -124,10 +124,7 @@ def _get_win32_pool() -> _Win32PluginPool:
         with _WIN32_POOL_LOCK:
             pool = _WIN32_POOL
             if pool is None:
-                pool = _Win32PluginPool(
-                    max_workers=min(4, max(2, os.cpu_count() or 2)),
-                    idle_timeout_s=30.0,
-                )
+                pool = _Win32PluginPool(max_workers=min(4, max(2, os.cpu_count() or 2)), idle_timeout_s=30.0)
                 _WIN32_POOL = pool
     return pool
 
@@ -190,9 +187,36 @@ def build_crossos_plugin_host(
     plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
 ) -> PluginHost | None:
-    """Construct a real ``PluginHost`` on Linux, or ``None`` on Windows/macOS (Option A)."""
+    """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
-        return None
+        if os.name == "nt" and not is_native_win32():
+            return None
+        cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
+        plugins_root = cfg_dir / "plugins"
+        if not os.path.lexists(plugins_root):
+            return None
+        opts = dict(plugin_options or {})
+        gate, gil_probe = opts.get("gate"), opts.get("gil_probe")
+        from recursion_core.daemon.plugins import PluginRefused
+        from recursion_core.plugin_security import (
+            CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore,
+        )
+        try:
+            host, _loaded, _added = load_crossos_signed_plugins(
+                cfg_dir, gate=gate, require_free_threaded=True, gil_probe=gil_probe,
+            )
+            return host
+        except (SecurityRefused, PluginRefused) as exc:
+            health = CoreHealth()
+            if exc.code == "core_poisoned_gil_enabled":
+                health.poison("gil_enabled_after_load:crossos")
+            probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
+            empty_loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe)
+            detail = getattr(exc, "detail", "") or str(exc)
+            rec = {"source": str(plugins_root), "plugin_id": None, "state": "refused", "code": exc.code, "detail": detail,
+                   "findings": [{"stage": "daemon", "code": exc.code, "severity": "refuse", "detail": detail}]}
+            ver = f"unavailable: {detail}" if exc.code == "plugin_verification_unavailable" else "available"
+            return CrossOSPluginLoaderHost(empty_loader, health, probe, gate=gate, records=(rec,), verification=ver)
     state_path = Path(state_dir)
     cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
     opts = dict(plugin_options or {})
@@ -205,12 +229,7 @@ def build_crossos_plugin_host(
     return host_cls(cfg_dir, state_path, **opts)
 
 
-def wire_crossos_plugin_security(
-    hooks: control_hooks.Hooks,
-    *,
-    plugin_host: Any = None,
-    gil_probe: Any = None,
-) -> Any:
+def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any = None, gil_probe: Any = None) -> Any:
     """Enforce ``require_free_threaded=True`` with a real ``GilProbe`` on the composed daemon runtime.
 
     With no explicit probe the provider substitutes a real ``GilProbe`` when it applies the
@@ -223,11 +242,7 @@ def wire_crossos_plugin_security(
     if probe is None and GilProbe is not None:
         probe = GilProbe()
     health = plugin_host.health if plugin_host is not None else None
-    provider.configure_plugin_security(
-        health=health,
-        gil_probe=probe,
-        require_free_threaded=True,
-    )
+    provider.configure_plugin_security(health=health, gil_probe=probe, require_free_threaded=True)
     return provider
 
 
@@ -645,14 +660,11 @@ def _load_plugins_posix(
 
 
 class CrossOSPluginLoaderHost:
-    """Production in-process signed plugin loader host for non-Linux free-threaded runtimes."""
+    """Production in-process signed plugin loader host for non-Linux runtimes, with ``PluginHost`` reads."""
 
     def __init__(
-        self,
-        loader: PluginLoader,
-        health: CoreHealth,
-        gil_probe: GilProbe,
-        gate: ApprovalGate | None = None,
+        self, loader: PluginLoader, health: CoreHealth, gil_probe: GilProbe, gate: ApprovalGate | None = None,
+        *, records: Sequence[Mapping[str, Any]] = (), verification: str = "available",
     ) -> None:
         self.loader = loader
         self.health = health
@@ -660,6 +672,12 @@ class CrossOSPluginLoaderHost:
         self.gate = gate
         self.core = None
         self._call_lock = threading.Lock()
+        self.records: tuple[dict[str, Any], ...] = tuple(dict(r) for r in records)
+        self.registries: tuple[Any, ...] = ()
+        self.verification = verification
+
+    def close(self) -> None:
+        """Idempotent no-op: this host holds no OS handle once loading returned."""
 
     def _guarded(self, fn: Any, *args: Any) -> Any:
         with self._call_lock:
@@ -670,6 +688,48 @@ class CrossOSPluginLoaderHost:
                 if self._gil.gil_enabled():
                     self.health.poison("gil_enabled_after_plugin_call")
 
+    def inventory(self) -> dict[str, Any]:
+        plugins = []
+        for item in (dict(r) for r in self.records):
+            if item["state"] == "loaded" and self.loader is not None:
+                item["permissions"] = list(self.loader.permissions(item["plugin_id"]))
+            plugins.append(item)
+        return {"plugins": plugins, "verification": self.verification, "core_poisoned": self.health.poisoned,
+                "authority_profile": "not configured", "approvals_drawn": 0,
+                "approval_surface": "none: no surface can approve or veto yet, so no effect is authorized",
+                "containment": "none: plugins run in the daemon process and uid"}
+
+    def status(self, plugin_id: Any) -> dict[str, Any]:
+        if not isinstance(plugin_id, str) or not plugin_id:
+            return {"code": "request_invalid", "detail": "plugin_id"}
+        rows = [item for item in self.inventory()["plugins"] if item.get("plugin_id") == plugin_id]
+        if not rows:
+            return {"code": "plugin_unknown", "detail": plugin_id}
+        return {"code": "ok", "plugin": next((r for r in rows if r["state"] == "loaded"), rows[0])}
+
+    def route_records(self) -> list[dict[str, Any]]:
+        from recursion_core.daemon.plugins import _SAFE_ID, _SHOWN
+
+        rows = []
+        for record in self.records:
+            name = record.get("plugin_id") or Path(str(record.get("source", ""))).name
+            if record["state"] == "loaded":
+                note = "loaded %s; permissions: %s; provides: %s; in process, not contained" % (
+                    record.get("trust"), ", ".join(self.loader.permissions(record["plugin_id"])) or "none",
+                    ", ".join(record.get("provides") or ()) or "nothing")
+            else:
+                note = "refused: %s%s" % (record["code"], ": " + record["detail"] if record.get("detail") else "")
+            note += "; registry label: %s; a label, not a gate" % _SHOWN.get(record.get("registry_label"), "unlisted")
+            rows.append({"id": "plugin:" + _SAFE_ID.sub("_", name)[:80], "class": "plugin", "sign_in": "",
+                         "configured": record["state"] == "loaded", "maturity": "beta", "beta": True, "bars": {},
+                         "blocker": note})
+        return rows
+
+    def operator(self, command: Any) -> tuple[int, dict[str, Any]]:
+        if self.health.poisoned:
+            return 503, {"error": "unavailable: core_poisoned_restart_required"}
+        return 503, {"error": "unavailable: no loaded plugin serves the operator contract"}
+
 
 def load_crossos_signed_plugins(
     config_dir: str | os.PathLike[str],
@@ -678,6 +738,7 @@ def load_crossos_signed_plugins(
     gate: ApprovalGate | None = None,
     breaker: ConnectionBreaker | None = None,
     require_free_threaded: bool = True,
+    gil_probe: Any = None,
 ) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
     """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
 
@@ -695,7 +756,7 @@ def load_crossos_signed_plugins(
 
     opt_out_win32_ecoqos()
     health = CoreHealth()
-    probe = _gil_probe_cls()()
+    probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
     if require_free_threaded and probe.gil_enabled():
         health.poison("gil_enabled_before_load")
         raise SecurityRefused(
@@ -713,14 +774,15 @@ def load_crossos_signed_plugins(
     else:
         raise SecurityRefused("platform_unsupported", "kernel ownership verification unavailable on simulated platform")
 
-    host = CrossOSPluginLoaderHost(loader, health, probe, gate=gate)
+    records = tuple({
+        "source": os.path.join(plugins_root, lp.plugin_id), "plugin_id": lp.plugin_id, "state": "loaded", "code": None,
+        "trust": lp.trust, "signer_key_id": lp.signer_key_id, "registry_label": lp.registry_label,
+        "permissions": list(lp.permissions), "artifact_sha256": lp.artifact_sha256, "findings": list(lp.findings),
+        "provides": [], "containment": "in process, same uid: not contained",
+    } for lp in loaded_by_id.values())
+    host = CrossOSPluginLoaderHost(loader, health, probe, gate=gate, records=records)
     added = 0
     if registry is not None:
         added = registry.bind_plugin_host(host)
-        registry.set_security(
-            gate=gate,
-            breaker=breaker,
-            gil_probe=probe,
-            require_free_threaded=require_free_threaded,
-        )
+        registry.set_security(gate=gate, breaker=breaker, gil_probe=probe, require_free_threaded=require_free_threaded)
     return host, loaded_by_id, added

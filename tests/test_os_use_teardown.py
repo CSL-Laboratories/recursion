@@ -72,6 +72,74 @@ def _parent_exited_without_reap(pid: int) -> bool:
 
 
 class IsolatedSubprocessTeardownTests(unittest.TestCase):
+    @staticmethod
+    def _mock_posix_subprocess() -> IsolatedSubprocess:
+        sub = object.__new__(IsolatedSubprocess)
+        sub.proc = mock.Mock(returncode=0, stdin=None, stdout=None, stderr=None)
+        sub.proc.poll.return_value = 0
+        sub._job = None
+        sub._pgid = 4242
+        sub._crash_lock = threading.Lock()
+        sub.out_t = threading.Thread(target=lambda: None, daemon=True)
+        sub.err_t = threading.Thread(target=lambda: None, daemon=True)
+        return sub
+
+    def test_posix_hard_crash_drains_group_after_leader_reaped_and_is_idempotent(self) -> None:
+        sub = self._mock_posix_subprocess()
+        pgid = sub._pgid
+        with (
+            mock.patch.object(_isolated_subproc.os, "killpg", create=True,
+                              side_effect=[None, None, None, ProcessLookupError()]) as killpg,
+            mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=[0.0, 0.0, 0.01]),
+            mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
+        ):
+            self.assertEqual(sub.proc.returncode, 0)
+            self.assertTrue(sub.hard_crash())
+            self.assertEqual(killpg.call_args_list, [mock.call(pgid, _isolated_subproc._SIGKILL)] +
+                             [mock.call(pgid, 0)] * 3)
+            self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * 2)
+            self.assertIsNone(sub._pgid)
+            sub.proc.poll.assert_called_once_with()
+            sub.proc.kill.assert_not_called()
+            sub.proc.wait.assert_not_called()
+            killpg.reset_mock()
+            self.assertTrue(sub.hard_crash())
+            killpg.assert_not_called()
+
+    def test_posix_group_ownership_retained_until_confirmed_drained(self) -> None:
+        cases = (
+            ("timeout", [None, None, None], [0.0, 1.0, 3.0], False, 2, 1),
+            ("query_denied", [None, PermissionError()], [0.0], False, 1, 0),
+            ("kill_denied", [PermissionError()], [], False, 0, 0),
+            ("query_absent", [None, ProcessLookupError()], [0.0], True, 1, 0),
+            ("kill_absent", [ProcessLookupError()], [], True, 0, 0),
+        )
+        for name, signals, clock, expected, queries, sleeps in cases:
+            with self.subTest(name=name):
+                sub = self._mock_posix_subprocess()
+                pgid = sub._pgid
+                with (
+                    mock.patch.object(_isolated_subproc.os, "killpg", create=True, side_effect=signals) as killpg,
+                    mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=clock) as monotonic,
+                    mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
+                ):
+                    self.assertIs(sub.hard_crash(), expected)
+                    self.assertEqual(sub._pgid, None if expected else pgid)
+                    self.assertEqual(killpg.call_args_list, [mock.call(pgid, _isolated_subproc._SIGKILL)] +
+                                     [mock.call(pgid, 0)] * queries)
+                    self.assertEqual(monotonic.call_count, len(clock))
+                    self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * sleeps)
+                    if not expected:
+                        killpg.reset_mock(side_effect=True)
+                        killpg.side_effect = [None, ProcessLookupError()]
+                        monotonic.side_effect = [0.0]
+                        self.assertTrue(sub.hard_crash())
+                        self.assertIsNone(sub._pgid)
+                        self.assertEqual(killpg.call_args_list,
+                                         [mock.call(pgid, _isolated_subproc._SIGKILL), mock.call(pgid, 0)])
+                    sub.proc.kill.assert_not_called()
+                    sub.proc.wait.assert_not_called()
+
     def test_hard_crash_kills_orphaned_grandchild_holding_pipes_and_file_after_early_parent_exit(self) -> None:
         if not (NATIVE_WIN32 or POSIX_HOST):
             self.skipTest("requires native Win32 or POSIX process-tree isolation")

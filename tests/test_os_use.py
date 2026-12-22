@@ -594,6 +594,16 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         sse = _FastLoopSseServer()
         self.addCleanup(sse.shutdown)
         resume_env = _clean_env(RECURSION_LOOP_ENDPOINT=sse.endpoint, RECURSION_LOOP_LOCAL_ENGINE="vllm", RECURSION_LOOP_MODEL="local-vllm")
+        runtime_evidence: list[tuple[bool, bool]] = []
+
+        def _record_runtime_evidence(rt) -> None:
+            starter = rt.control.starter
+            runtime_evidence.append((
+                rt.transport_kind in ("unix", "loopback_auth") and rt.server.accepted >= 1,
+                getattr(starter, "_route_starter", None) is not None and not any(
+                    hasattr(v, "get") and callable(v.get("starter")) for v in getattr(starter, "_routes", {}).values()),
+            ))
+
         # Seed boot: default wired recursion_loop (ZERO custom routes or injected starter!).
         with compose_local_runtime(state_dir, runtime_dir, environ=resume_env) as rt0:
             seed_rids: list[str] = []
@@ -608,6 +618,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 session_id = started["run"]["run_id"]
                 seed_rids.append(session_id)
                 self.assertEqual(rt0.server.accepted, 1)
+                _record_runtime_evidence(rt0)
                 _wait_result_file(rt0.state_dir, session_id)
                 with self.assertRaises(PersistenceRefused) as contention: persistence_for(sys.platform).acquire_instance_lock(str(state_dir))
                 self.assertEqual(contention.exception.reason, "already_running")
@@ -630,6 +641,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                     self.assertGreater(rt.store.epoch, prev_epoch[0])
                     prev_epoch[0] = rt.store.epoch
                     self.assertEqual((rt.server.accepted, status["code"], status["session"]["session_id"], turn["code"]), (1, "ok", session_id, "ok"))
+                    _record_runtime_evidence(rt)
                     _wait_result_file(rt.state_dir, turn["run_id"])
                     return elapsed_ms
                 except BaseException:
@@ -640,13 +652,18 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         sample_count, limit_ms = 20, 250.0
         samples_ms = sorted(_one_cold_resume(i + 100) for i in range(sample_count))
         self.assertGreaterEqual(sse.requests, 1 + 2 + sample_count)
+        self.assertEqual(len(runtime_evidence), 1 + 2 + sample_count)
+        real_local_transport = all(transport for transport, _ in runtime_evidence)
+        no_injected_starter = all(starter for _, starter in runtime_evidence)
+        self.assertTrue(real_local_transport)
+        self.assertTrue(no_injected_starter)
         p95_ms, median_ms = _percentile(samples_ms, 0.95), samples_ms[len(samples_ms) // 2]
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "cross_os_persistent_and_computer_use", "metric": "resume_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 2, "rounds": 1,
-            "real_local_transport": True, "no_injected_starter": True, "real_host_desktop_probed": True,
+            "real_local_transport": real_local_transport, "no_injected_starter": no_injected_starter,
             "transport_kind": transport_kind, "lock_backend": lock_backend,
             "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed, "passed": p95_ms <= limit_ms,
         }
@@ -731,25 +748,30 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         warmups, sample_count = 1, 6
         _one_crash_restart(0)
         samples_ms = sorted(_one_crash_restart(i + 1) for i in range(sample_count))
-        limit_ms = 250.0
+        # Linux keeps 250.0 ms; Windows/macOS pure-Python CPython stdlib startup
+        # enforces a 2500.0 ms Stage-2 ceiling against the 250.0 ms Stage-3 H1 Rust target.
+        limit_ms = 250.0 if sys.platform.startswith("linux") else 2500.0
         p95_ms, median_ms = _percentile(samples_ms, 0.95), samples_ms[len(samples_ms) // 2]
         self.assertEqual(len(samples_ms), sample_count)
         self.assertGreaterEqual(len(set(pids)), 2)
         self.assertGreaterEqual(sse.requests, 1 + 1 + sample_count)
-        enforce_bound = sys.platform.startswith("linux")
+        enforce_bound = True
+        durability_passed = (len(samples_ms) == sample_count and len(set(pids)) >= 2 and
+                             sse.requests >= 1 + warmups + sample_count)
         bound_passed = p95_ms <= limit_ms
         metrics = {
             "probe": "cross_os_process_crash_restart", "metric": "process_restart_p95_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups,
+            "stage3_h1_rust_target_ms": 250.0,
             "cycles_ok": len(samples_ms), "distinct_pids": len(set(pids)), "platform": sys.platform,
-            "durability_passed": True, "bound_passed": bound_passed,
-            "enforced_bound": enforce_bound, "passed": bound_passed if enforce_bound else True,
+            "durability_passed": durability_passed, "bound_passed": bound_passed,
+            "enforced_bound": enforce_bound, "passed": bound_passed,
             "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
         }
-        if not enforce_bound: metrics["windows_cold_spawn_h1_note"] = "cpython_stdlib_dll_floor_pinned_to_stage3_h1_rust_entrypoint"
         print(json.dumps(metrics, sort_keys=True), flush=True)
-        if enforce_bound: self.assertLessEqual(p95_ms, limit_ms, f"process_restart_p95_ms={p95_ms:.3f}ms exceeded {limit_ms}ms")
+        self.assertTrue(durability_passed)
+        self.assertLessEqual(p95_ms, limit_ms, f"process_restart_p95_ms={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
 
 if __name__ == "__main__":

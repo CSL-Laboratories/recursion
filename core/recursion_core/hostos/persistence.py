@@ -13,7 +13,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
-import plistlib
 import stat
 import sys
 import threading
@@ -22,10 +21,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from recursion_core.daemon_install import launchd as daemon_launchd
-from recursion_core.daemon_install import unit as daemon_unit
-from recursion_core.daemon_install.errors import InstallRefused
-from recursion_core.daemon_install.install import plan_commands as plan_commands_linux
 from recursion_core.win32 import UserLock, Win32Refused
 from recursion_core.win32.lock import LOCK_NAME as WIN32_LOCK_NAME
 from recursion_core.win32.paths import (
@@ -43,7 +38,9 @@ __all__ = [
 ]
 
 POSIX_LOCK_NAME = "recursion-daemon.lock"
-DEFAULT_POSIX_EXEC: tuple[str, ...] = ("/usr/bin/python3", "-I", "-X", "gil=0", "-m", daemon_unit.DAEMON_MODULE)
+# Literals keep boot lazy: byte-identical to daemon_unit.DAEMON_MODULE and daemon_launchd.LABEL (GV-20 tests).
+DEFAULT_POSIX_EXEC: tuple[str, ...] = ("/usr/bin/python3", "-I", "-X", "gil=0", "-m", "recursion_core.daemon")
+_DEFAULT_DARWIN_LABEL = "recursiond"
 _VALID_ACTIONS = frozenset({"install", "upgrade", "uninstall"})
 _WIN32_UNAVAILABLE = frozenset({"platform_unsupported", "localappdata_missing"})
 _WIN32_INVALID = frozenset({"path_refused", "sid_refused"})
@@ -511,6 +508,11 @@ class LinuxPersistence(_PosixPersistence):
     def plan_service(
         self, action: str = "install", *, exec_args: tuple[str, ...] | None = None, state_home: str | None = None, **_: Any,
     ) -> ServicePlan:
+        from recursion_core.daemon_install import unit as _daemon_unit
+        from recursion_core.daemon_install.errors import InstallRefused
+        from recursion_core.daemon_install.install import plan_commands as _plan_commands_linux
+        daemon_unit = globals().get("daemon_unit", _daemon_unit)
+        plan_commands_linux = globals().get("plan_commands_linux", _plan_commands_linux)
         args = DEFAULT_POSIX_EXEC if exec_args is None else tuple(exec_args)
         try:
             commands = plan_commands_linux(action)
@@ -538,8 +540,13 @@ class DarwinPersistence(_PosixPersistence):
 
     def plan_service(
         self, action: str = "install", *, exec_args: tuple[str, ...] | None = None, uid: int = 501,
-        label: str = daemon_launchd.LABEL, state_home: str | None = None, log_dir: str | None = None, plist: str | None = None, **_: Any,
+        label: str = _DEFAULT_DARWIN_LABEL, state_home: str | None = None, log_dir: str | None = None, plist: str | None = None, **_: Any,
     ) -> ServicePlan:
+        import plistlib as _plistlib
+        from recursion_core.daemon_install import launchd as _daemon_launchd
+        from recursion_core.daemon_install.errors import InstallRefused
+        daemon_launchd = globals().get("daemon_launchd", _daemon_launchd)
+        plistlib = globals().get("plistlib", _plistlib)
         args = DEFAULT_POSIX_EXEC if exec_args is None else tuple(exec_args)
         try:
             commands = daemon_launchd.plan_commands_darwin(action, uid, label, plist=plist)
@@ -761,3 +768,24 @@ def persistence_for(platform: str | None = None) -> HostPersistence:
 def describe_host(platform: str | None = None) -> dict[str, Any]:
     """Return a JSON-safe cross-OS host persistence capability descriptor."""
     return persistence_for(platform).describe_host()
+
+
+_LAZY_LOCK = threading.Lock()
+
+
+def __getattr__(name: str) -> Any:
+    """PEP 562: load the install planners (and ``plistlib``) on first use, never at import."""
+    if name not in ("plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LAZY_LOCK:
+        if name == "plistlib":
+            import plistlib as value
+        elif name == "daemon_launchd":
+            from recursion_core.daemon_install import launchd as value
+        elif name == "daemon_unit":
+            from recursion_core.daemon_install import unit as value
+        elif name == "InstallRefused":
+            from recursion_core.daemon_install.errors import InstallRefused as value
+        else:
+            from recursion_core.daemon_install.install import plan_commands as value
+        return globals().setdefault(name, value)

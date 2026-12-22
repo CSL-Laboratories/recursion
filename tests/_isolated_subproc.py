@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -21,6 +22,8 @@ from recursion_core.daemon._crossos_proc import (
     terminate_win32_job,
     win32_job_active_processes,
 )
+
+_SIGKILL = getattr(signal, "SIGKILL", 9)
 
 
 class IsolatedSubprocess:
@@ -83,6 +86,7 @@ class IsolatedSubprocess:
     def hard_crash(self, *, force_close_job: bool = False) -> bool:
         with self._crash_lock:
             job = self._job
+            pgid = self._pgid
             terminated = False
             drained = False
             try:
@@ -110,21 +114,45 @@ class IsolatedSubprocess:
                             self.proc.kill()
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         self.proc.wait(timeout=5.0)
-                elif self._pgid is not None and self.proc.returncode is None:
-                    with contextlib.suppress(OSError):
-                        os.killpg(self._pgid, 9)
-                    with contextlib.suppress(OSError):
-                        self.proc.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        self.proc.wait(timeout=5.0)
-                    drained = True
+                elif pgid is not None:
+                    killpg = getattr(os, "killpg", None)
+                    if killpg is not None:
+                        try:
+                            killpg(pgid, _SIGKILL)
+                            terminated = True
+                        except ProcessLookupError:
+                            terminated = True
+                            drained = True
+                        except OSError:
+                            terminated = False
+                    if self.proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            self.proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            self.proc.wait(timeout=5.0)
+                    if killpg is not None and terminated and not drained:
+                        deadline = time.monotonic() + 3.0
+                        while True:
+                            try:
+                                killpg(pgid, 0)
+                            except ProcessLookupError:
+                                drained = True
+                                break
+                            except OSError:
+                                break
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.01)
                 else:
+                    terminated = True
                     drained = True
             finally:
                 if job is not None and ((terminated and drained) or force_close_job) and self._job == job:
                     self._job = None
                     with contextlib.suppress(OSError):
                         close_win32_job(job)
+                if pgid is not None and terminated and drained and self._pgid == pgid:
+                    self._pgid = None
                 for t in (self.out_t, self.err_t):
                     if t.ident is not None:
                         t.join(timeout=1.0)
@@ -136,4 +164,4 @@ class IsolatedSubprocess:
                     if stream is not None and not stream.closed and (rdr is None or not rdr.is_alive()):
                         with contextlib.suppress(OSError):
                             stream.close()
-            return job is None or (terminated and drained)
+            return bool(terminated and drained)

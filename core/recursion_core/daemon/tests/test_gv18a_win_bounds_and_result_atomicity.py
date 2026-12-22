@@ -591,24 +591,31 @@ class Gv18aTransportAndMcpTests(unittest.TestCase):
         self.assertTrue(p_swap.full)
         self.assertEqual(p_swap.reason, "order")
 
-        # Zero cyclic-closure GC growth across 150 incremental frames (prevents 3.14t STW GC pauses).
+        # Zero cyclic-closure garbage or GC runs across 150 steady-state frames (prevents 3.14t STW pauses).
         import gc
         from recursion_core.gui.workspace_widgets import WorkspaceWidgets
         ww = WorkspaceWidgets()
-        for w in range(10):
+        for w in range(70):
             frame_doc = json.loads(json.dumps(snap))
             frame_doc["widgets"][0]["rows"][0]["cells"][1] = w
             self.assertEqual(ww.compile(frame_doc, {"width": 720, "height": 300, "dpr_milli": 1000}, session_id="s-gc")["code"], "ok")
         gc.collect()
-        gc_before = gc.get_count()[0]
-        for step in range(10, 160):
-            frame_doc = json.loads(json.dumps(snap))
-            frame_doc["widgets"][0]["rows"][0]["cells"][1] = step
-            ans = ww.compile(frame_doc, {"width": 720, "height": 300, "dpr_milli": 1000}, session_id="s-gc")
-            self.assertEqual(ans["code"], "ok")
-            self.assertFalse(ans["render_patch"]["full"])
-        gc_delta = gc.get_count()[0] - gc_before
-        self.assertLess(gc_delta, 400, f"unexpected cyclic GC growth across 150 frames: {gc_delta}")
+        gc_runs = [0]
+        def _on_gc(phase, _info):
+            if phase == "start":
+                gc_runs[0] += 1
+        gc.callbacks.append(_on_gc)
+        try:
+            for step in range(70, 220):
+                frame_doc = json.loads(json.dumps(snap))
+                frame_doc["widgets"][0]["rows"][0]["cells"][1] = step
+                ans = ww.compile(frame_doc, {"width": 720, "height": 300, "dpr_milli": 1000}, session_id="s-gc")
+                self.assertEqual(ans["code"], "ok")
+                self.assertFalse(ans["render_patch"]["full"])
+        finally:
+            gc.callbacks.remove(_on_gc)
+        self.assertEqual(gc_runs[0], 0, f"unexpected GC run during 150 steady-state frames: {gc_runs[0]}")
+        self.assertEqual(gc.collect(), 0, "unexpected cyclic garbage from steady-state surface.compile frames")
 
 
 if __name__ == "__main__":

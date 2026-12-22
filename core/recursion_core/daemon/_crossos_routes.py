@@ -222,24 +222,42 @@ class _LazyRouteAdapter:
     def __init__(self, build_fn, *, supports_prepare: bool) -> None:
         self._build_fn = build_fn
         self._supports_prepare = supports_prepare
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # guards _adapter/_closed; never held across _build_fn()
+        self._build_lock = threading.Lock()  # serializes construction so at most one build runs
         self._adapter: Any = None
+        self._closed = False
 
     def _ensure(self) -> Any:
-        adapter = self._adapter
-        if adapter is None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("route_adapter_closed")
+            if self._adapter is not None:
+                return self._adapter
+        with self._build_lock:
             with self._lock:
-                adapter = self._adapter
-                if adapter is None:
-                    adapter = self._build_fn()
-                    self._adapter = adapter
-        return adapter
+                if self._closed:
+                    raise RuntimeError("route_adapter_closed")
+                if self._adapter is not None:
+                    return self._adapter
+            built = self._build_fn()
+            with self._lock:
+                if not self._closed:
+                    self._adapter = built
+                    return built
+                discard = built
+        # close() won the race while building: never publish; close the orphan outside all locks.
+        close_fn = getattr(discard, "close", None)
+        if callable(close_fn):
+            close_fn()
+        raise RuntimeError("route_adapter_closed")
 
     def run(self, request: dict, deadline_at: float) -> dict:
         return self._ensure().run(request, deadline_at)
 
     def close(self) -> None:
-        adapter = self._adapter
+        with self._lock:
+            self._closed = True
+            adapter, self._adapter = self._adapter, None
         if adapter is None:
             return
         close_fn = getattr(adapter, "close", None)

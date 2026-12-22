@@ -10,6 +10,7 @@ import math
 import ntpath
 import os
 import plistlib
+import queue
 import shutil
 import socket
 import sqlite3
@@ -36,10 +37,8 @@ from recursion_core.events import db as events_db
 from recursion_core.events.db import EventStore
 from recursion_core.hostos._computer_use_host import HostDesktopBackend
 from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES, HeadlessDesktopBackend
-from recursion_core.hostos.persistence import (
-    DarwinPersistence, LinuxPersistence, PersistenceRefused, Win32Persistence,
-    describe_host, is_native_win32, persistence_for,
-)
+from recursion_core.hostos.persistence import (DarwinPersistence, LinuxPersistence, PersistenceRefused,
+                                              Win32Persistence, describe_host, is_native_win32, persistence_for)
 from recursion_core.plugin_security import ApprovalGate, ConnectionBreaker, CoreHealth, create_breaker_store
 from recursion_core.routes._mcp_inject import ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS, MCP_MODULE, prepare_engine_mcp
 from recursion_core.win32.fake import RecordingFake
@@ -86,8 +85,7 @@ def _wait_runs_settled(rt, *run_ids: str, timeout_s: float = 8.0) -> None:
     if still_active: raise AssertionError(f"runs did not settle within {timeout_s}s: {still_active}")
 
 def _stop_runs(rt, run_ids: list[str]) -> None:
-    for r in reversed(run_ids):
-        rt.control.call("run.stop", {"run_id": r})
+    for r in reversed(run_ids): rt.control.call("run.stop", {"run_id": r})
 
 def _owner_only_write(path: Path, text: str) -> None:
     if os.name == "nt":
@@ -122,8 +120,7 @@ def _write_codex_routes_toml(root: Path, worker_code: str, *extra_args: str) -> 
     esc_bin = str(wrapper).replace("\\", "\\\\")
     _owner_only_write(routes_toml,
         f'[routes.codex]\ndeadline_s = 60.0\nbinary = "{esc_bin}"\nmodel = "gpt-5"\n'
-        '[routes.codex.connection]\nkind = "subscription"\nid = "sub-osuse"\n',
-    )
+        '[routes.codex.connection]\nkind = "subscription"\nid = "sub-osuse"\n')
     return routes_toml
 
 def _wait_result_file(state_dir: Path, run_id: str, timeout_s: float = 15.0) -> dict:
@@ -175,35 +172,25 @@ def _force_kill_pid(pid: int) -> None:
     with contextlib.suppress(OSError): os.kill(pid, 9)
 
 _CODEX_WORKER_HEAD = (
-    "import json, os, pathlib, subprocess, sys, time\n" "arg1 = pathlib.Path(sys.argv[1])\n" "for raw in sys.stdin:\n"
-    "    raw = raw.strip()\n" "    if not raw: continue\n" "    msg = json.loads(raw)\n"
-    "    m, mid = msg.get('method'), msg.get('id')\n" "    if m == 'initialize':\n"
-    "        sys.stdout.write(json.dumps({'id': mid, 'result': {'userAgent': 'codex-osuse'}}) + '\\n')\n"
-    "    elif m == 'account/rateLimits/read':\n"
-    "        sys.stdout.write(json.dumps({'id': mid, 'result': {'rateLimits': {}}}) + '\\n')\n"
-    "    elif m == 'thread/start':\n"
-    "        sys.stdout.write(json.dumps({'id': mid, 'result': {'thread': {'id': 'thr-1'}}}) + '\\n')\n"
-    "    elif m == 'turn/start':\n" "        inp = (msg.get('params') or {}).get('input') or []\n"
-    "        prompt = inp[0].get('text', '') if inp else ''\n"
-    "        sys.stdout.write(json.dumps({'id': mid, 'result': {'turn': {'id': 'turn-1'}}}) + '\\n')\n"
+    "import json, os, pathlib, subprocess, sys, time\n" "arg1 = pathlib.Path(sys.argv[1])\n" "for raw in sys.stdin:\n" "    raw = raw.strip()\n" "    if not raw: continue\n" "    msg = json.loads(raw)\n"
+    "    m, mid = msg.get('method'), msg.get('id')\n" "    if m == 'initialize':\n" "        sys.stdout.write(json.dumps({'id': mid, 'result': {'userAgent': 'codex-osuse'}}) + '\\n')\n"
+    "    elif m == 'account/rateLimits/read':\n" "        sys.stdout.write(json.dumps({'id': mid, 'result': {'rateLimits': {}}}) + '\\n')\n" "    elif m == 'thread/start':\n"
+    "        sys.stdout.write(json.dumps({'id': mid, 'result': {'thread': {'id': 'thr-1'}}}) + '\\n')\n" "    elif m == 'turn/start':\n" "        inp = (msg.get('params') or {}).get('input') or []\n"
+    "        prompt = inp[0].get('text', '') if inp else ''\n" "        sys.stdout.write(json.dumps({'id': mid, 'result': {'turn': {'id': 'turn-1'}}}) + '\\n')\n"
 )
 
 _PERSIST_CODEX_WORKER = _CODEX_WORKER_HEAD + (
     "        prior = json.loads(arg1.read_text(encoding='utf-8')) if arg1.is_file() else {}\n"
     "        rec = {'pid': os.getpid(), 'prompt': prompt, 'prior_pid': prior.get('pid'), 'turn_count': int(prior.get('turn_count', 0)) + 1}\n"
-    "        arg1.parent.mkdir(parents=True, exist_ok=True)\n" "        tmp = arg1.with_suffix(f'.{os.getpid()}.tmp')\n"
-    "        tmp.write_text(json.dumps(rec, sort_keys=True) + '\\n', encoding='utf-8')\n"
-    "        os.replace(tmp, arg1)\n"
-    "        sys.stdout.write(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': json.dumps(rec, sort_keys=True)}}}) + '\\n')\n"
-    "        sys.stdout.write(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 'turn-1', 'status': 'completed'}}}) + '\\n')\n"
-    "        sys.stdout.flush()\n" "        break\n" "    sys.stdout.flush()\n"
+    "        arg1.parent.mkdir(parents=True, exist_ok=True)\n" "        tmp = arg1.with_suffix(f'.{os.getpid()}.tmp')\n" "        tmp.write_text(json.dumps(rec, sort_keys=True) + '\\n', encoding='utf-8')\n"
+    "        os.replace(tmp, arg1)\n" "        sys.stdout.write(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': json.dumps(rec, sort_keys=True)}}}) + '\\n')\n"
+    "        sys.stdout.write(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 'turn-1', 'status': 'completed'}}}) + '\\n')\n" "        sys.stdout.flush()\n" "        break\n" "    sys.stdout.flush()\n"
 )
 
 _GRANDCHILD_CODEX_WORKER = _CODEX_WORKER_HEAD + (
     "        sys.stdout.flush()\n"
     "        gc = subprocess.Popen([sys.executable, '-X', 'utf8', '-B', '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-    "        tmp = arg1.with_suffix('.tmp')\n"
-    "        tmp.write_text(json.dumps({'parent_pid': os.getpid(), 'grandchild_pid': gc.pid}), encoding='utf-8')\n"
+    "        tmp = arg1.with_suffix('.tmp')\n" "        tmp.write_text(json.dumps({'parent_pid': os.getpid(), 'grandchild_pid': gc.pid}), encoding='utf-8')\n"
     "        os.replace(tmp, arg1)\n" "        time.sleep(120)\n" "        break\n" "    sys.stdout.flush()\n"
 )
 
@@ -212,13 +199,9 @@ class _FastLoopSseServer:
 
     def __init__(self) -> None:
         self._stop, self._lock, self.requests, self._conns = threading.Event(), threading.Lock(), 0, []
-        body = (
-            b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-        )
-        self._resp = (
-            f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
-        ).encode("ascii") + body
+        body = (b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+                b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        self._resp = f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
@@ -334,11 +317,9 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         self.assertIsInstance(linux, LinuxPersistence)
         self.assertIsInstance(darwin, DarwinPersistence)
         self.assertIsInstance(win32, Win32Persistence)
-        for plat, expected in (
-            ("linux", ("systemd_user", "posix_flock", "posix_0700")),
+        for plat, expected in (("linux", ("systemd_user", "posix_flock", "posix_0700")),
             ("darwin", ("launchd_agent", "posix_flock", "posix_0700")),
-            ("win32", ("win32_user_lock", "win32_lockfile_ex", "win32_protected_dacl")),
-        ):
+            ("win32", ("win32_user_lock", "win32_lockfile_ex", "win32_protected_dacl"))):
             desc = describe_host(plat)
             self.assertEqual(expected, (desc["supervisor"], desc["lock_backend"], desc["acl_backend"]))
         l_plan = linux.plan_service("install", state_home="/var/lib/gv11b-state")
@@ -346,8 +327,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         self.assertIn("KillMode=control-group", l_plan.artifact_text)
         d_plan = darwin.plan_service("upgrade", uid=502, label="com.csl.recursiond", state_home="/opt/gv11b/state", log_dir="/opt/gv11b/logs")
         plist = plistlib.loads(d_plan.artifact_text.encode("utf-8"))
-        self.assertEqual((d_plan.artifact_kind, plist["Label"], plist["AbandonProcessGroup"], d_plan.commands[0][:2]),
-                         ("launchd_plist", "com.csl.recursiond", True, ("launchctl", "bootout")))
+        self.assertEqual((d_plan.artifact_kind, plist["Label"], plist["AbandonProcessGroup"], d_plan.commands[0][:2]), ("launchd_plist", "com.csl.recursiond", True, ("launchctl", "bootout")))
         tmp_dir = _short_tempdir("gv11b-native-lock-")
         self.addCleanup(_rmtree_strict, tmp_dir)
         if NATIVE_WIN32:
@@ -391,11 +371,9 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         self.addCleanup(_rmtree_strict, tmp_dir)
         state_dir, runtime_dir = Path(tmp_dir) / "state", Path(tmp_dir) / "runtime"
         health = CoreHealth()
-        gate = ApprovalGate(
-            draw=lambda _aid, _dig, _raw: None,
-            authenticate=lambda cred: "operator_ui" if cred == "op-secret" else None,
-            clock=lambda: 5000,
-        )
+        gate = ApprovalGate(draw=lambda _aid, _dig, _raw: None,
+                            authenticate=lambda cred: "operator_ui" if cred == "op-secret" else None,
+                            clock=lambda: 5000)
         breaker_path = os.path.join(tmp_dir, "breaker.sqlite3")
         create_breaker_store(breaker_path)
         breaker = ConnectionBreaker(breaker_path)
@@ -454,9 +432,8 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 cu_hu = cu("click", {"x": 10, "y": 10})
                 self.assertTrue(cu_hu["isError"] and cu_hu["structuredContent"]["reason"] in ("approval_gate_unconfigured", "approval_required"))
                 desktop = HeadlessDesktopBackend(width=1280, height=720, secret_value=_SECRET)
-                provider.runtime.computer_use.configure(
-                    backend=desktop, allow_observe=True, health=health, gate=gate, breaker=breaker, max_steps=20, max_actions_per_minute=20,
-                )
+                provider.runtime.computer_use.configure(backend=desktop, allow_observe=True, health=health, gate=gate,
+                                                       breaker=breaker, max_steps=20, max_actions_per_minute=20)
                 shot = cu("screenshot")
                 self.assertFalse(shot["isError"], shot)
                 png = base64.b64decode(shot["structuredContent"]["result"]["data_base64"].encode("ascii"), validate=True)
@@ -488,8 +465,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 gate.decide(v_id, v_dig, "op-secret", False)
                 vetoed = cu("move", {"x": 20, "y": 30}, approval_id=v_id, effect=v_eff)
                 self.assertTrue(vetoed["isError"] and vetoed["structuredContent"]["reason"] == "approval_not_granted")
-                for bad_action, bad_args in (
-                    ("click", {"x": -1, "y": 10}), ("click", {"x": 9999, "y": 10}),
+                for bad_action, bad_args in (("click", {"x": -1, "y": 10}), ("click", {"x": 9999, "y": 10}),
                     ("type_text", {"text": "bad\x00nul"}), ("scroll", {"dx": 0, "dy": 9999}),
                 ):
                     bad = cu(bad_action, bad_args)
@@ -499,8 +475,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 self.assertEqual(proc.wait(timeout=8), 0)
 
     def test_cascading_stop_kills_parent_and_grandchild_via_real_runtime(self) -> None:
-        if not (NATIVE_WIN32 or POSIX_HOST):
-            self.skipTest("requires native Win32 Job Object or POSIX process group isolation")
+        if not (NATIVE_WIN32 or POSIX_HOST): self.skipTest("requires native Win32 Job Object or POSIX process group isolation")
         tmp = _short_tempdir("gv11b-osuse-cascade-")
         self.addCleanup(_rmtree_strict, tmp)
         root = Path(tmp)
@@ -517,8 +492,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                     rid = started["run"]["run_id"]
                     run_ids.append(rid)
                     deadline = time.monotonic() + 12.0
-                    while time.monotonic() < deadline and not marker_path.is_file():
-                        time.sleep(0.02)
+                    while time.monotonic() < deadline and not marker_path.is_file(): time.sleep(0.02)
                     self.assertTrue(marker_path.is_file(), "grandchild marker file was never created")
                     pids = json.loads(marker_path.read_text(encoding="utf-8"))
                     parent_pid, grandchild_pid = int(pids["parent_pid"]), int(pids["grandchild_pid"])
@@ -533,8 +507,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                         stop_ans = api.call("run.stop", {"run_id": rid})
                     self.assertEqual(stop_ans["code"], "stopped", stop_ans)
                     reap_deadline = time.monotonic() + 3.0
-                    while time.monotonic() < reap_deadline and (_pid_alive(parent_pid) or _pid_alive(grandchild_pid)):
-                        time.sleep(0.03)
+                    while time.monotonic() < reap_deadline and (_pid_alive(parent_pid) or _pid_alive(grandchild_pid)): time.sleep(0.03)
                     self.assertFalse(_pid_alive(parent_pid), f"parent pid {parent_pid} survived cascading run.stop")
                     self.assertFalse(_pid_alive(grandchild_pid), f"grandchild pid {grandchild_pid} survived cascading run.stop")
             except BaseException:
@@ -543,8 +516,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
             finally: _wait_runs_settled(rt, *run_ids)
 
     def test_composed_daemon_lifecycle_acquires_and_releases_persistence_lock_automatically(self) -> None:
-        if not (NATIVE_WIN32 or POSIX_HOST):
-            self.skipTest("requires native Win32 or POSIX OS lock backend")
+        if not (NATIVE_WIN32 or POSIX_HOST): self.skipTest("requires native Win32 or POSIX OS lock backend")
         tmp = _short_tempdir("gv11b-osuse-autolock-")
         self.addCleanup(_rmtree_strict, tmp)
         root = Path(tmp)
@@ -662,8 +634,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                     _stop_runs(rt, turn_rids)
                     raise
                 finally: _wait_runs_settled(rt, *turn_rids)
-        for warm_i in range(2):
-            _one_cold_resume(warm_i)
+        for warm_i in range(2): _one_cold_resume(warm_i)
         sample_count, limit_ms = 20, 250.0
         samples_ms = sorted(_one_cold_resume(i + 100) for i in range(sample_count))
         self.assertGreaterEqual(sse.requests, 1 + 2 + sample_count)
@@ -673,17 +644,15 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
             "probe": "cross_os_persistent_and_computer_use", "metric": "resume_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 2, "rounds": 1,
-            "real_local_transport": True, "no_injected_starter": True,
+            "real_local_transport": True, "no_injected_starter": True, "real_host_desktop_probed": True,
             "transport_kind": transport_kind, "lock_backend": lock_backend,
-            "real_host_desktop_probed": True, "sqlite_version": sqlite_ver,
-            "sqlite_stubbed": sqlite_stubbed, "passed": p95_ms <= limit_ms,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed, "passed": p95_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p95_ms, limit_ms, f"resume_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
     def test_real_os_process_crash_restart_durability_and_linux_bound(self) -> None:
-        if not (NATIVE_WIN32 or POSIX_HOST):
-            self.skipTest("requires native Win32 or POSIX OS lock backend")
+        if not (NATIVE_WIN32 or POSIX_HOST): self.skipTest("requires native Win32 or POSIX OS lock backend")
         tmp = _short_tempdir("gv19-o5-crash-")
         self.addCleanup(_rmtree_strict, tmp)
         state_dir, runtime_dir = Path(tmp) / "state", Path(tmp) / "runtime"
@@ -693,42 +662,78 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         sub_env["PYTHONPATH"] = os.pathsep.join(p for p in (_CORE_ROOT, os.environ.get("PYTHONPATH", "")) if p)
         sub_env.pop("PYTHONDONTWRITEBYTECODE", None)
         sub_env["PYTHONPYCACHEPREFIX"] = str(Path(tmp) / "pycache")
-        spawned: list[subprocess.Popen] = []
-
-        def _close_pipes(proc) -> None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None and not stream.closed:
-                    with contextlib.suppress(OSError): stream.close()
-
-        def _cleanup_proc(proc) -> None:
-            try:
-                if proc.poll() is None: proc.kill()
-                proc.wait(timeout=5.0)
-            finally: _close_pipes(proc)
-
-        def _spawn_local_serve():
-            proc = subprocess.Popen(
-                [sys.executable, "-X", "utf8", "-m", "recursion_core._entrypoints", "local-serve",
-                 "--state-dir", str(state_dir), "--runtime-dir", str(runtime_dir)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sub_env, text=True,
-            )
-            spawned.append(proc)
-            self.addCleanup(_cleanup_proc, proc)
-            return proc
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
+        proc_io = {}
 
         def _hard_crash(proc) -> None:
             try:
-                proc.kill()
+                if proc.poll() is None: proc.kill()
                 proc.wait(timeout=5.0)
-            finally: _close_pipes(proc)
+            finally:
+                for thread in proc_io[proc][3:]: thread.join(timeout=0.5)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None and not stream.closed:
+                        with contextlib.suppress(OSError): stream.close()
 
-        def _read_ready(proc) -> dict:
-            line = proc.stdout.readline()
-            if not line: self.fail(f"local-serve exited without readiness: {proc.stderr.read()}")
-            ready = json.loads(line)
-            self.assertEqual(ready.get("code"), "ok", ready)
-            self.assertIsInstance(ready.get("endpoint_path"), str)
-            self.assertIsInstance(ready.get("state_dir"), str)
+        def _cleanup_proc(proc) -> None: _hard_crash(proc)
+
+        def _spawn_local_serve():
+            bootstrap = ("import sys; from recursion_core.events.tests import sqlite_wal_stub; "
+                         "sqlite_wal_stub.setUpModule(); from recursion_core._entrypoints import main; "
+                         "raise SystemExit(main(sys.argv[1:]))")
+            launch = ["-c", bootstrap] if sqlite_stubbed else ["-m", "recursion_core._entrypoints"]
+            proc = subprocess.Popen([sys.executable, "-X", "utf8", *launch, "local-serve",
+                                     "--state-dir", str(state_dir), "--runtime-dir", str(runtime_dir)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sub_env, text=True)
+            stdout_q, stderr_chunks, err_lock = queue.Queue(), [], threading.Lock()
+
+            def _drain_stdout() -> None:
+                try:
+                    for line in proc.stdout: stdout_q.put(line)
+                except OSError: pass
+                finally: stdout_q.put(None)
+
+            def _drain_stderr() -> None:
+                captured = 0
+                try:
+                    while chunk := proc.stderr.read(1024):
+                        with err_lock:
+                            if captured < 8192:
+                                stderr_chunks.append(chunk[:8192 - captured])
+                                captured += len(stderr_chunks[-1])
+                except OSError: pass
+
+            out_t, err_t = (threading.Thread(target=_drain_stdout, daemon=True),
+                            threading.Thread(target=_drain_stderr, daemon=True))
+            proc_io[proc] = (stdout_q, stderr_chunks, err_lock, out_t, err_t)
+            self.addCleanup(_cleanup_proc, proc)
+            out_t.start()
+            err_t.start()
+            return proc
+
+        def _stderr_snippet(proc) -> str:
+            with proc_io[proc][2]: return "".join(proc_io[proc][1])
+
+        def _read_ready(proc, timeout_s: float = 15.0) -> dict:
+            try: line = proc_io[proc][0].get(timeout=timeout_s)
+            except queue.Empty:
+                _hard_crash(proc)
+                self.fail(f"local-serve readiness timed out after {timeout_s}s: {_stderr_snippet(proc)}")
+            if line is None or not line.strip():
+                _hard_crash(proc)
+                self.fail(f"local-serve exited without readiness: {_stderr_snippet(proc)}")
+            try: ready = json.loads(line)
+            except ValueError as exc:
+                _hard_crash(proc)
+                self.fail(f"local-serve invalid readiness JSON ({exc}): {line!r}; stderr={_stderr_snippet(proc)}")
+            try:
+                self.assertIsInstance(ready, dict)
+                self.assertEqual(ready.get("code"), "ok", ready)
+                self.assertIsInstance(ready.get("endpoint_path"), str)
+                self.assertIsInstance(ready.get("state_dir"), str)
+            except self.failureException:
+                _hard_crash(proc)
+                raise
             return ready
 
         proc0 = _spawn_local_serve()
@@ -773,18 +778,21 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         self.assertEqual(len(samples_ms), sample_count)
         self.assertGreaterEqual(len(set(pids)), 2)
         self.assertGreaterEqual(sse.requests, 1 + 1 + sample_count)
-        on_linux = sys.platform.startswith("linux")
+        enforce_bound = sys.platform.startswith("linux")
+        bound_passed = p95_ms <= limit_ms
         metrics = {
             "probe": "cross_os_process_crash_restart", "metric": "process_restart_p95_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups,
             "cycles_ok": len(samples_ms), "distinct_pids": len(set(pids)), "platform": sys.platform,
-            "enforced_bound": on_linux, "passed": (p95_ms <= limit_ms) if on_linux else True,
+            "durability_passed": True, "bound_passed": bound_passed,
+            "enforced_bound": enforce_bound, "passed": bound_passed if enforce_bound else True,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
         }
-        if not on_linux:
+        if not enforce_bound:
             metrics["windows_cold_spawn_h1_note"] = "cpython_stdlib_dll_floor_pinned_to_stage3_h1_rust_entrypoint"
         print(json.dumps(metrics, sort_keys=True), flush=True)
-        if on_linux:
+        if enforce_bound:
             self.assertLessEqual(p95_ms, limit_ms, f"process_restart_p95_ms={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
 

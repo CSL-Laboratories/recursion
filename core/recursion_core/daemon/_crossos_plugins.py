@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import collections
 import hashlib
-import importlib.util
 import json
 import os
 import stat
@@ -152,34 +151,6 @@ def _gil_probe_cls() -> Any:
     return probe_cls
 
 
-def _registrant_module_exists(mod_name: str) -> bool:
-    """Return False only when the registrant's parent package is on disk without the module.
-
-    Answers from the filesystem without importing the parent package. Every case it cannot
-    decide (non-filesystem loaders, missing ancestors) returns True so the guarded loader in
-    ``control/hooks.py`` makes the same decision it always did.
-    """
-    if mod_name in sys.modules:
-        return True
-    parent, sep, leaf = mod_name.rpartition(".")
-    if not sep or parent in sys.modules:
-        return True
-    try:
-        spec = importlib.util.find_spec(parent)
-    except ModuleNotFoundError:
-        return True
-    if spec is None:
-        return False
-    locations = spec.submodule_search_locations
-    if not locations or not any(os.path.isdir(loc) for loc in locations):
-        return True
-    return any(
-        os.path.isfile(os.path.join(loc, f"{leaf}.py"))
-        or os.path.isfile(os.path.join(loc, leaf, "__init__.py"))
-        for loc in locations
-    )
-
-
 def compose_crossos_hooks(
     *, workspace_roots: tuple[str | os.PathLike[str], ...] = (),
 ) -> control_hooks.Hooks:
@@ -190,8 +161,6 @@ def compose_crossos_hooks(
     hooks = control_hooks.Hooks()
     for name, load in control_hooks._LOADERS:
         try:
-            if not _registrant_module_exists(name):
-                continue
             module = load()
             if module is None:
                 continue

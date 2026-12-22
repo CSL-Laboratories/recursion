@@ -6,10 +6,6 @@ Lane ROUTING, first slice: the config (``config``: the ``routing.json`` file, it
 registered, nothing is launched, written or emitted. There is no learned router (grill Q45).
 """
 
-from recursion_core.routing.config import (CONFIG_FILE, ENGINES, VENDORS, Config, ConfigError, Login, Route, Rule,
-                                           RoutingUnreadable, catalog, load, load_config, read_routing_file)
-from recursion_core.routing.router import decide, route_decision, snapshot
-
 __all__ = [
     "CONFIG_FILE",
     "ENGINES",
@@ -28,3 +24,20 @@ __all__ = [
     "route_decision",
     "snapshot",
 ]
+
+_ROUTER_NAMES = frozenset({"decide", "route_decision", "snapshot"})
+
+
+def __getattr__(name: str):
+    """Resolve one public name on first access (PEP 562); publish only that name."""
+    if name in _ROUTER_NAMES:
+        from recursion_core.routing import router as _mod
+    elif name in __all__:
+        from recursion_core.routing import config as _mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, getattr(_mod, name))
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

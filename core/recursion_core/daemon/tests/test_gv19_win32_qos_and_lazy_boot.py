@@ -10,12 +10,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from recursion_core.daemon import _win32_qos
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 
 
 class TestWin32EcoQosOptOut(unittest.TestCase):
@@ -125,10 +128,10 @@ class TestDaemonGcTuning(unittest.TestCase):
 
     def test_compose_local_runtime_tunes_and_restores_on_close(self) -> None:
         from recursion_core.daemon.crossos_runtime import compose_local_runtime
-        with self._isolated() as base, tempfile.TemporaryDirectory() as td:
+        with self._isolated() as base, tempfile.TemporaryDirectory(
+            prefix="gv19-gc-", dir="/tmp" if sys.platform == "darwin" else None,
+        ) as td:
             s, r = Path(td, "s"), Path(td, "r")
-            for d in (s, r):
-                d.mkdir()
             with compose_local_runtime(s, r) as rt:
                 self._assert_tuned()
                 self.assertEqual(_win32_qos._GC_ACTIVE, 1)
@@ -237,10 +240,106 @@ class TestLazyBootInvariants(unittest.TestCase):
             import sys
             from recursion_core.daemon._crossos_plugins import compose_crossos_hooks
             hooks = compose_crossos_hooks()
-            assert "recursion_core.routing" not in sys.modules
+            for name in ("recursion_core.routing.config", "recursion_core.routing.router",
+                         "recursion_core.routing.privacy_cost_router"):
+                assert name not in sys.modules, name
             assert "recursion_loop" in hooks.engines.names()
             assert len(hooks.engines.names()) == 11
         """)
+
+    def test_pep562_sibling_override_preservation_and_dir_exports(self) -> None:
+        self._assert_fresh("""
+            import recursion_core.child_env as ce
+            s1 = object(); ce.BASE_NAMES = s1
+            _ = ce.ChildRoute
+            assert ce.BASE_NAMES is s1
+            import recursion_core.daemon_install as di
+            s2 = object(); di.MARKER = s2
+            _ = di.UNIT_NAME
+            assert di.MARKER is s2
+            import recursion_core.plugin_security as ps
+            s3 = object(); ps.HOST = s3
+            _ = ps.PROTOCOL
+            assert ps.HOST is s3
+            import recursion_core.gui as gui
+            assert {"Application", "compose"} <= set(dir(gui))
+            import recursion_core.routes.driver_hooks as dh
+            assert {"OPENCODE_CHILD_ENV", "prepare_engine_mcp", "parse_wrapper_pin"} <= set(dh.__all__)
+            assert set(dh.__all__) <= set(dir(dh))
+        """)
+
+    def test_lazy_route_adapter_close_and_concurrency(self) -> None:
+        from recursion_core.daemon._crossos_routes import _LazyRouteAdapter
+        adapter = SimpleNamespace(run=mock.Mock(return_value={"code": "ok"}), close=mock.Mock())
+        build = mock.Mock(return_value=adapter)
+        proxy = _LazyRouteAdapter(build, supports_prepare=False)
+        proxy.close()
+        self.assertEqual(build.call_count, 0)
+        for operation in (proxy._ensure, lambda: proxy.run({}, 0.0)):
+            with self.assertRaises(RuntimeError): operation()
+            self.assertEqual(build.call_count, 0)
+        self.assertEqual(adapter.close.call_count, 0)
+
+        proxy = _LazyRouteAdapter(build, supports_prepare=False)
+        self.assertEqual(proxy.run({}, 0.0), {"code": "ok"})
+        self.assertEqual(build.call_count, 1)
+        adapter.run.assert_called_once_with({}, 0.0)
+        proxy.close()
+        proxy.close()
+        self.assertEqual(adapter.close.call_count, 1)
+        with self.assertRaises(RuntimeError): proxy._ensure()
+        self.assertEqual(build.call_count, 1)
+
+        build.reset_mock()
+        adapter.close.reset_mock()
+        entered, release, errors = threading.Event(), threading.Event(), []
+
+        def build_blocked():
+            entered.set()
+            if not release.wait(5.0): raise TimeoutError("adapter build was not released")
+            return adapter
+
+        def invoke(fn, allow_closed=False):
+            try: fn()
+            except RuntimeError as exc:
+                if not allow_closed: errors.append(exc)
+            except BaseException as exc: errors.append(exc)
+
+        build.side_effect = build_blocked
+        proxy = _LazyRouteAdapter(build, supports_prepare=False)
+        builder = threading.Thread(target=invoke, args=(proxy._ensure, True), daemon=True)
+        closer = threading.Thread(target=invoke, args=(proxy.close,), daemon=True)
+        builder.start()
+        try:
+            self.assertTrue(entered.wait(5.0), "adapter build did not start")
+            closer.start()
+            time.sleep(0.02)
+        finally:
+            release.set()
+            builder.join(timeout=5.0)
+            if closer.ident is not None: closer.join(timeout=5.0)
+        self.assertFalse(builder.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual((build.call_count, adapter.close.call_count), (1, 1))
+        proxy.close()
+        self.assertEqual(adapter.close.call_count, 1)
+        with self.assertRaises(RuntimeError): proxy._ensure()
+        self.assertEqual(build.call_count, 1)
+
+    def test_lazy_mirror_constants_match_canonical_sources(self) -> None:
+        import recursion_core.workspace.hooks as ws_hooks
+        import recursion_core.workspace._flight_schema as flight_schema
+        import recursion_core.control.mcp.hooks as mcp_hooks
+        import recursion_core.control.mcp._ext_host_config as ext_host_config
+        import recursion_core.daemon.gui as daemon_gui
+        import recursion_core.gui.workspace as gui_workspace
+        self.assertEqual(ws_hooks.DEFAULT_FLIGHT_BUDGET_BYTES, flight_schema.DEFAULT_FLIGHT_BUDGET_BYTES)
+        self.assertEqual(ws_hooks.MAX_FLIGHT_BUDGET_BYTES, flight_schema.MAX_FLIGHT_BUDGET_BYTES)
+        self.assertEqual(ws_hooks.FLIGHT_METHODS, flight_schema.FLIGHT_METHODS)
+        self.assertEqual(ws_hooks.MUTATING_FLIGHT_METHODS, flight_schema.MUTATING_FLIGHT_METHODS)
+        self.assertEqual(mcp_hooks.MCP_EXTENSIONS_FILE, ext_host_config.MCP_EXTENSIONS_FILE)
+        self.assertEqual(daemon_gui.WORKSPACE_STOP_PATH, gui_workspace.STOP_PATH)
 
 
 if __name__ == "__main__":

@@ -13,11 +13,13 @@ def __getattr__(name: str):
     if name == "Application":
         from .surface import Application
 
-        globals()["Application"] = Application
-        return Application
+        return globals().setdefault(name, Application)
     if name == "compose":
         from .composition import compose
 
-        globals()["compose"] = compose
-        return compose
+        return globals().setdefault(name, compose)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

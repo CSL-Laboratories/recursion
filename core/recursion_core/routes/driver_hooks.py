@@ -27,6 +27,15 @@ if TYPE_CHECKING:
     from recursion_core.routes.profile_route import ProfileRouteAdapter
     from recursion_core.subscription_routes import WrapperInstall
 
+__all__ = [
+    "FLEET_ENGINES", "DIRECT_LOOP_ENGINES", "FACTORIES", "DIRECT_LOOP_FACTORIES",
+    "opencode_factory", "pi_factory", "hermes_factory", "cursor_factory", "antigravity_factory", "grok_factory",
+    "gemini_cli_factory", "devin_factory", "recursion_loop_factory", "register", "register_direct_loop",
+    "OPENCODE_CHILD_ENV", "parse_wrapper_pin", "parse_antigravity_pin", "prepare_engine_mcp",
+    "build_mcp_server_spec", "build_direct_loop_mcp_bridge", "EphemeralMcpConfig", "McpServerSpec",
+    "DirectLoopMcpBridge", "McpInjectionError",
+]
+
 FLEET_ENGINES = ("opencode", "grok", "antigravity", "cursor", "gemini_cli", "pi", "hermes", "devin")
 DIRECT_LOOP_ENGINES = ("recursion_loop",)
 
@@ -58,8 +67,11 @@ def __getattr__(name: str) -> Any:
         value = oc.CHILD_ENV
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = value
-    return value
+    return globals().setdefault(name, value)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def recursion_loop_factory(launcher, clock: Callable[[], float], credentials, environ: Mapping[str, str],

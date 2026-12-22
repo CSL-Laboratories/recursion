@@ -243,6 +243,8 @@ class WorkspaceFlightService:
         with self._lock:
             self._ready = False
             self._stopping = True
+            self._started = False
+            self._start_context = None
             existing = self._flight_ctrl
         self._detach_control_wiring()
         if existing is not None:
@@ -265,6 +267,8 @@ class WorkspaceFlightService:
         self._ensure_flight().on_run_event(method, params, answer)
 
     def _on_run_pre_start(self, stage: str, token: str, params: Any = None) -> None:
+        if not self.ready:
+            return
         if self._flight_ctrl is None and (
             stage != "before"
             or not isinstance(params, Mapping)

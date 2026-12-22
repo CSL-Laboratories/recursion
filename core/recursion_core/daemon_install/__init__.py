@@ -39,6 +39,8 @@ class _DaemonInstallModule(types.ModuleType):
             and isinstance(value, types.ModuleType)
             and value.__name__ == f"{self.__name__}.install"
         ):
+            if name in self.__dict__ and not isinstance(self.__dict__[name], types.ModuleType):
+                return  # keep an explicit override (or the already-bound function)
             fn = getattr(value, "install", None)
             if fn is not None:
                 super().__setattr__(name, fn)
@@ -67,9 +69,7 @@ def __getattr__(name: str):
         )
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    found = {key: value for key, value in locals().items() if key in __all__}
-    globals().update(found)
-    return found[name]
+    return globals().setdefault(name, locals()[name])
 
 
 def __dir__() -> list[str]:

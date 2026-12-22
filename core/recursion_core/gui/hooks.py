@@ -50,12 +50,13 @@ def __getattr__(name: str):
     if name in _LAZY_WIDGET_NAMES:
         from .workspace_widgets import WorkspaceWidgets, compile_widgets
 
-        ns = globals()
-        ns["WorkspaceWidgets"] = WorkspaceWidgets
-        ns["WIDGET_COMPILER"] = compile_widgets
-        ns["WIDGET_TRACKER"] = WorkspaceWidgets
-        return ns[name]
+        resolved = compile_widgets if name == "WIDGET_COMPILER" else WorkspaceWidgets
+        return globals().setdefault(name, resolved)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def _page_methods() -> frozenset:

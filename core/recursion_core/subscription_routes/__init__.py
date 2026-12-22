@@ -78,9 +78,7 @@ def __getattr__(name: str):
         )
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    found = {key: value for key, value in locals().items() if key in __all__}
-    globals().update(found)
-    return found[name]
+    return globals().setdefault(name, locals()[name])
 
 
 def __dir__() -> list[str]:

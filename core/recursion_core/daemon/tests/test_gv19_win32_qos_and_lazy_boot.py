@@ -292,40 +292,61 @@ class TestLazyBootInvariants(unittest.TestCase):
 
         build.reset_mock()
         adapter.close.reset_mock()
-        entered, release, errors = threading.Event(), threading.Event(), []
+        entered, close_done, release = threading.Event(), threading.Event(), threading.Event()
+        builder_errs, closer_errs = [], []
 
         def build_blocked():
             entered.set()
             if not release.wait(5.0): raise TimeoutError("adapter build was not released")
             return adapter
 
-        def invoke(fn, allow_closed=False):
-            try: fn()
-            except RuntimeError as exc:
-                if not allow_closed: errors.append(exc)
-            except BaseException as exc: errors.append(exc)
+        def run_builder():
+            try: proxy._ensure()
+            except BaseException as exc: builder_errs.append(exc)
+
+        def run_closer():
+            try: proxy.close()
+            except BaseException as exc: closer_errs.append(exc)
+            finally: close_done.set()
 
         build.side_effect = build_blocked
         proxy = _LazyRouteAdapter(build, supports_prepare=False)
-        builder = threading.Thread(target=invoke, args=(proxy._ensure, True), daemon=True)
-        closer = threading.Thread(target=invoke, args=(proxy.close,), daemon=True)
+        builder = threading.Thread(target=run_builder, daemon=True)
+        closer = threading.Thread(target=run_closer, daemon=True)
         builder.start()
         try:
             self.assertTrue(entered.wait(5.0), "adapter build did not start")
             closer.start()
-            time.sleep(0.02)
+            self.assertTrue(close_done.wait(5.0), "proxy.close() did not finish during build")
         finally:
             release.set()
             builder.join(timeout=5.0)
             if closer.ident is not None: closer.join(timeout=5.0)
         self.assertFalse(builder.is_alive())
         self.assertFalse(closer.is_alive())
-        self.assertEqual(errors, [])
+        self.assertEqual(closer_errs, [])
+        self.assertEqual([type(e) for e in builder_errs], [RuntimeError])
+        self.assertEqual(str(builder_errs[0]), "route_adapter_closed")
         self.assertEqual((build.call_count, adapter.close.call_count), (1, 1))
         proxy.close()
         self.assertEqual(adapter.close.call_count, 1)
         with self.assertRaises(RuntimeError): proxy._ensure()
         self.assertEqual(build.call_count, 1)
+
+    def test_collision_guards_preserve_module_type_overrides(self) -> None:
+        self._assert_fresh("""
+            import types
+            import recursion_core.daemon_install as di
+            import recursion_core.plugin_security as ps
+            mod_di = types.ModuleType("override_di")
+            mod_ps = types.ModuleType("override_ps")
+            di.install = mod_di
+            ps.canonical = mod_ps
+            import recursion_core.daemon_install.install
+            import recursion_core.plugin_security.canonical
+            assert di.install is mod_di
+            assert ps.canonical is mod_ps
+        """)
 
     def test_lazy_mirror_constants_match_canonical_sources(self) -> None:
         import recursion_core.workspace.hooks as ws_hooks

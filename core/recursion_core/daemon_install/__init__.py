@@ -39,11 +39,9 @@ class _DaemonInstallModule(types.ModuleType):
             and isinstance(value, types.ModuleType)
             and value.__name__ == f"{self.__name__}.install"
         ):
-            if name in self.__dict__ and not isinstance(self.__dict__[name], types.ModuleType):
-                return  # keep an explicit override (or the already-bound function)
             fn = getattr(value, "install", None)
             if fn is not None:
-                super().__setattr__(name, fn)
+                self.__dict__.setdefault(name, fn)
                 return
         super().__setattr__(name, value)
 

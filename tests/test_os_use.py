@@ -666,33 +666,40 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         proc_io = {}
 
         def _hard_crash(proc) -> None:
+            out_t, err_t = proc_io[proc][3], proc_io[proc][4]
             try:
-                if proc.poll() is None: proc.kill()
-                proc.wait(timeout=5.0)
+                if proc.poll() is None:
+                    if os.name != "nt":
+                        with contextlib.suppress(OSError): os.killpg(proc.pid, 9)
+                    proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired): proc.wait(timeout=5.0)
             finally:
-                for thread in proc_io[proc][3:]: thread.join(timeout=0.5)
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    if stream is not None and not stream.closed:
+                for t in (out_t, err_t): t.join(timeout=0.3)
+                if out_t.is_alive() or err_t.is_alive():
+                    if os.name != "nt":
+                        with contextlib.suppress(OSError): os.killpg(proc.pid, 9)
+                    else:
+                        with contextlib.suppress(OSError, subprocess.SubprocessError):
+                            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                    for t in (out_t, err_t): t.join(timeout=0.3)
+                for stream, rdr in ((proc.stdin, None), (proc.stdout, out_t), (proc.stderr, err_t)):
+                    if stream is not None and not stream.closed and (rdr is None or not rdr.is_alive()):
                         with contextlib.suppress(OSError): stream.close()
-
-        def _cleanup_proc(proc) -> None: _hard_crash(proc)
 
         def _spawn_local_serve():
             bootstrap = ("import sys; from recursion_core.events.tests import sqlite_wal_stub; "
                          "sqlite_wal_stub.setUpModule(); from recursion_core._entrypoints import main; "
                          "raise SystemExit(main(sys.argv[1:]))")
             launch = ["-c", bootstrap] if sqlite_stubbed else ["-m", "recursion_core._entrypoints"]
-            proc = subprocess.Popen([sys.executable, "-X", "utf8", *launch, "local-serve",
-                                     "--state-dir", str(state_dir), "--runtime-dir", str(runtime_dir)],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sub_env, text=True)
+            proc = subprocess.Popen([sys.executable, "-X", "utf8", *launch, "local-serve", "--state-dir", str(state_dir),
+                                     "--runtime-dir", str(runtime_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=sub_env, text=True, start_new_session=(os.name != "nt"))
             stdout_q, stderr_chunks, err_lock = queue.Queue(), [], threading.Lock()
-
             def _drain_stdout() -> None:
                 try:
                     for line in proc.stdout: stdout_q.put(line)
                 except OSError: pass
                 finally: stdout_q.put(None)
-
             def _drain_stderr() -> None:
                 captured = 0
                 try:
@@ -702,13 +709,10 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                                 stderr_chunks.append(chunk[:8192 - captured])
                                 captured += len(stderr_chunks[-1])
                 except OSError: pass
-
-            out_t, err_t = (threading.Thread(target=_drain_stdout, daemon=True),
-                            threading.Thread(target=_drain_stderr, daemon=True))
+            out_t, err_t = threading.Thread(target=_drain_stdout, daemon=True), threading.Thread(target=_drain_stderr, daemon=True)
             proc_io[proc] = (stdout_q, stderr_chunks, err_lock, out_t, err_t)
-            self.addCleanup(_cleanup_proc, proc)
-            out_t.start()
-            err_t.start()
+            self.addCleanup(_hard_crash, proc)
+            out_t.start(); err_t.start()
             return proc
 
         def _stderr_snippet(proc) -> str:
@@ -716,24 +720,17 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
 
         def _read_ready(proc, timeout_s: float = 15.0) -> dict:
             try: line = proc_io[proc][0].get(timeout=timeout_s)
-            except queue.Empty:
-                _hard_crash(proc)
-                self.fail(f"local-serve readiness timed out after {timeout_s}s: {_stderr_snippet(proc)}")
-            if line is None or not line.strip():
-                _hard_crash(proc)
-                self.fail(f"local-serve exited without readiness: {_stderr_snippet(proc)}")
+            except queue.Empty: _hard_crash(proc); self.fail(f"local-serve readiness timed out after {timeout_s}s: {_stderr_snippet(proc)}")
+            if line is None or not line.strip(): _hard_crash(proc); self.fail(f"local-serve exited without readiness: {_stderr_snippet(proc)}")
             try: ready = json.loads(line)
-            except ValueError as exc:
-                _hard_crash(proc)
-                self.fail(f"local-serve invalid readiness JSON ({exc}): {line!r}; stderr={_stderr_snippet(proc)}")
+            except ValueError as exc: _hard_crash(proc); self.fail(f"local-serve invalid readiness JSON ({exc}): {line!r}; stderr={_stderr_snippet(proc)}")
             try:
                 self.assertIsInstance(ready, dict)
                 self.assertEqual(ready.get("code"), "ok", ready)
                 self.assertIsInstance(ready.get("endpoint_path"), str)
                 self.assertIsInstance(ready.get("state_dir"), str)
             except self.failureException:
-                _hard_crash(proc)
-                raise
+                _hard_crash(proc); raise
             return ready
 
         proc0 = _spawn_local_serve()
@@ -789,11 +786,9 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
             "enforced_bound": enforce_bound, "passed": bound_passed if enforce_bound else True,
             "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
         }
-        if not enforce_bound:
-            metrics["windows_cold_spawn_h1_note"] = "cpython_stdlib_dll_floor_pinned_to_stage3_h1_rust_entrypoint"
+        if not enforce_bound: metrics["windows_cold_spawn_h1_note"] = "cpython_stdlib_dll_floor_pinned_to_stage3_h1_rust_entrypoint"
         print(json.dumps(metrics, sort_keys=True), flush=True)
-        if enforce_bound:
-            self.assertLessEqual(p95_ms, limit_ms, f"process_restart_p95_ms={p95_ms:.3f}ms exceeded {limit_ms}ms")
+        if enforce_bound: self.assertLessEqual(p95_ms, limit_ms, f"process_restart_p95_ms={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
 
 if __name__ == "__main__":

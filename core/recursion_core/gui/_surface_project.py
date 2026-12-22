@@ -143,28 +143,31 @@ def _table_fast(w: dict, path: str, actions: list) -> None:
         raise _ir.AdmissionError("duplicate row id")
 
 
-def _validate_and_copy(doc) -> tuple[object, bytes]:
-    """Single-pass S1 budget/type validation + private copy + canonical UTF-8 bytes (no json.loads roundtrip)."""
-    max_depth = _ir.MAX_DEPTH
-    max_nodes = _ir.MAX_NODES
-    max_bytes = _ir.MAX_BYTES
-    max_int = _ir.MAX_INT
-    isfinite = math.isfinite
-    admission_err = _ir.AdmissionError
-    nodes = 0
-    budget = 0
+class _BudgetWalker:
+    """Zero-closure, cycle-free single-pass S1 budget/type validator and deep copier."""
 
-    def _walk(value, depth: int):
-        nonlocal nodes, budget
+    __slots__ = ("budget", "nodes")
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.budget = 0
+
+    def walk(self, value, depth: int):
+        max_depth = _ir.MAX_DEPTH
+        max_nodes = _ir.MAX_NODES
+        max_bytes = _ir.MAX_BYTES
+        max_int = _ir.MAX_INT
+        isfinite = math.isfinite
+        admission_err = _ir.AdmissionError
         if depth > max_depth:
             raise admission_err("document: nesting deeper than the S1 limit")
         t = type(value)
         if t is dict:
-            nodes += 1
-            if nodes > max_nodes or len(value) > max_bytes:
+            self.nodes += 1
+            if self.nodes > max_nodes or len(value) > max_bytes:
                 raise admission_err("document: more nodes than the S1 limit")
-            budget += 1
-            if budget > max_bytes:
+            self.budget += 1
+            if self.budget > max_bytes:
                 raise admission_err("document: larger than the S1 byte limit")
             nd = depth + 1
             too_deep = nd > max_depth
@@ -172,39 +175,39 @@ def _validate_and_copy(doc) -> tuple[object, bytes]:
             for key, item in value.items():
                 if type(key) is not str:
                     raise admission_err("document: a key that is not exact text")
-                budget += len(key)
-                if budget > max_bytes:
+                self.budget += len(key)
+                if self.budget > max_bytes:
                     raise admission_err("document: larger than the S1 byte limit")
                 if too_deep:
                     raise admission_err("document: nesting deeper than the S1 limit")
                 ti = type(item)
                 if ti is str:
-                    budget += len(item) + 1
+                    self.budget += len(item) + 1
                 elif ti is int:
                     if item > max_int or item < -max_int:
                         raise admission_err("document: integer outside the exact JSON range")
-                    budget += 1
+                    self.budget += 1
                 elif item is None or ti is bool:
-                    budget += 1
+                    self.budget += 1
                 elif ti is dict or ti is list:
-                    out[key] = _walk(item, nd)
+                    out[key] = self.walk(item, nd)
                     continue
                 elif ti is float:
                     if not isfinite(item):
                         raise admission_err("document: non-finite number")
-                    budget += 1
+                    self.budget += 1
                 else:
                     raise admission_err("document: a value that is not an exact JSON type")
-                if budget > max_bytes:
+                if self.budget > max_bytes:
                     raise admission_err("document: larger than the S1 byte limit")
                 out[key] = item
             return out
         if t is list:
-            nodes += 1
-            if nodes > max_nodes or len(value) > max_bytes:
+            self.nodes += 1
+            if self.nodes > max_nodes or len(value) > max_bytes:
                 raise admission_err("document: more nodes than the S1 limit")
-            budget += 1
-            if budget > max_bytes:
+            self.budget += 1
+            if self.budget > max_bytes:
                 raise admission_err("document: larger than the S1 byte limit")
             nd = depth + 1
             if nd > max_depth and value:
@@ -214,51 +217,54 @@ def _validate_and_copy(doc) -> tuple[object, bytes]:
             for item in value:
                 ti = type(item)
                 if ti is str:
-                    budget += len(item) + 1
+                    self.budget += len(item) + 1
                 elif ti is int:
                     if item > max_int or item < -max_int:
                         raise admission_err("document: integer outside the exact JSON range")
-                    budget += 1
+                    self.budget += 1
                 elif item is None or ti is bool:
-                    budget += 1
+                    self.budget += 1
                 elif ti is dict or ti is list:
-                    append(_walk(item, nd))
+                    append(self.walk(item, nd))
                     continue
                 elif ti is float:
                     if not isfinite(item):
                         raise admission_err("document: non-finite number")
-                    budget += 1
+                    self.budget += 1
                 else:
                     raise admission_err("document: a value that is not an exact JSON type")
-                if budget > max_bytes:
+                if self.budget > max_bytes:
                     raise admission_err("document: larger than the S1 byte limit")
                 append(item)
             return out_list
         if t is str:
-            budget += len(value) + 1
+            self.budget += len(value) + 1
         elif t is int:
             if value > max_int or value < -max_int:
                 raise admission_err("document: integer outside the exact JSON range")
-            budget += 1
+            self.budget += 1
         elif t is float:
             if not isfinite(value):
                 raise admission_err("document: non-finite number")
-            budget += 1
+            self.budget += 1
         elif value is None or t is bool:
-            budget += 1
+            self.budget += 1
         else:
             raise admission_err("document: a value that is not an exact JSON type")
-        if budget > max_bytes:
+        if self.budget > max_bytes:
             raise admission_err("document: larger than the S1 byte limit")
         return value
 
-    snapshot = _walk(doc, 1)
+
+def _validate_and_copy(doc) -> tuple[object, bytes]:
+    """Single-pass S1 budget/type validation + private copy + canonical UTF-8 bytes (no json.loads roundtrip)."""
+    snapshot = _BudgetWalker().walk(doc, 1)
     try:
         data = _CANON_ENCODE(snapshot).encode("utf-8")
     except UnicodeEncodeError:
-        raise admission_err("document: a lone surrogate, not Unicode text") from None
-    if len(data) > max_bytes:
-        raise admission_err("document: larger than the S1 byte limit")
+        raise _ir.AdmissionError("document: a lone surrogate, not Unicode text") from None
+    if len(data) > _ir.MAX_BYTES:
+        raise _ir.AdmissionError("document: larger than the S1 byte limit")
     return snapshot, data
 
 
@@ -703,6 +709,12 @@ def compile_surface_plan_admitted(
     return plan, body, keyed
 
 
+def _make_patch(full, reason, regions, width, height, prev_digest, curr_digest):
+    return _srp.DamagePatch(
+        full, reason, tuple(tuple(r) for r in regions), width, height, prev_digest, curr_digest,
+    )
+
+
 def diff_render_plans_fast(
     prev: _srp.RenderPlan | None,
     prev_keyed: tuple[tuple[tuple, tuple[int, int, int, int]], ...] | None,
@@ -711,26 +723,21 @@ def diff_render_plans_fast(
     *,
     max_regions: int = _srp.MAX_SCISSOR_REGIONS,
 ) -> _srp.DamagePatch:
-    """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing)."""
+    """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing or closures)."""
     if prev is not None and prev_keyed is None:
         return _srp.diff_render_plans(prev, curr, max_regions=max_regions)
     width, height = curr.viewport.width, curr.viewport.height
     prev_digest = None if prev is None else prev.plan_digest
-
-    def patch(full, reason, regions):
-        return _srp.DamagePatch(
-            full, reason, tuple(tuple(r) for r in regions), width, height, prev_digest, curr.plan_digest,
-        )
-
+    curr_digest = curr.plan_digest
     reason = _srp._full_reason(prev, curr)
     if reason is not None:
-        return patch(True, reason, [(0, 0, width, height)])
+        return _make_patch(True, reason, [(0, 0, width, height)], width, height, prev_digest, curr_digest)
     assert prev_keyed is not None
     n = len(prev_keyed)
     if n == len(curr_keyed):
         mismatched = [i for i in range(n) if prev_keyed[i][0] != curr_keyed[i][0]]
         if not mismatched:
-            return patch(False, "none", [])
+            return _make_patch(False, "none", [], width, height, prev_digest, curr_digest)
         if len(mismatched) <= 4:
             p_mis = {prev_keyed[i][0] for i in mismatched}
             c_mis = {curr_keyed[i][0] for i in mismatched}
@@ -747,7 +754,10 @@ def diff_render_plans_fast(
                     bounds = [0, 0, width, height]
                     clamped = [_srp._clamp(prev_keyed[i][1], bounds) for i in mismatched]
                     clamped.extend(_srp._clamp(curr_keyed[i][1], bounds) for i in mismatched)
-                    return patch(False, "damage", _srp._coalesce(clamped, max_regions, height))
+                    return _make_patch(
+                        False, "damage", _srp._coalesce(clamped, max_regions, height),
+                        width, height, prev_digest, curr_digest,
+                    )
     budget: dict[tuple, int] = {}
     for key, _ in curr_keyed:
         budget[key] = budget.get(key, 0) + 1
@@ -770,9 +780,12 @@ def diff_render_plans_fast(
         else:
             dirty.append(rect)
     if common_old != common_new:
-        return patch(True, "order", [(0, 0, width, height)])
+        return _make_patch(True, "order", [(0, 0, width, height)], width, height, prev_digest, curr_digest)
     if not dirty:
-        return patch(False, "none", [])
+        return _make_patch(False, "none", [], width, height, prev_digest, curr_digest)
     bounds = [0, 0, width, height]
     clamped = [_srp._clamp(r, bounds) for r in dirty]
-    return patch(False, "damage", _srp._coalesce(clamped, max_regions, height))
+    return _make_patch(
+        False, "damage", _srp._coalesce(clamped, max_regions, height),
+        width, height, prev_digest, curr_digest,
+    )

@@ -194,6 +194,32 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
     return max(0, available - queued_ahead)
 
 
+class _DiffTask:
+    """Zero-closure callback pair for ``_schedule_diff`` (avoids per-frame closure/cell GC pressure)."""
+
+    __slots__ = ("curr_keyed", "op_charge", "op_key", "patch", "plan", "prev", "prev_keyed", "scheduler")
+
+    def __init__(self, scheduler, op_key, op_charge, prev, prev_keyed, plan, curr_keyed) -> None:
+        self.scheduler = scheduler
+        self.op_key = op_key
+        self.op_charge = op_charge
+        self.prev = prev
+        self.prev_keyed = prev_keyed
+        self.plan = plan
+        self.curr_keyed = curr_keyed
+        self.patch: DamagePatch | None = None
+
+    def reserve_ops(self, offset: int, count: int) -> None:
+        if offset + count == self.op_charge:
+            if diff_render_plans is _DEFAULT_DIFF_RENDER_PLANS:
+                self.patch = diff_render_plans_fast(self.prev, self.prev_keyed, self.plan, self.curr_keyed)
+            else:
+                self.patch = diff_render_plans(self.prev, self.plan)
+
+    def on_patch(self) -> None:
+        self.scheduler.offer(VIEWPORT, self.op_key, self.op_charge, self.reserve_ops)
+
+
 def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: FrameScheduler,
                    *, force_full: bool = False, prev_keyed=None, curr_keyed=None) -> tuple[DamagePatch | None, str | None]:
     """Run ``diff_render_plans`` inside ``scheduler``'s 120 Hz viewport lane.
@@ -218,37 +244,26 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
         return None, "STOPPED"
     effective_prev = None if force_full else prev_plan
     effective_prev_keyed = None if force_full else prev_keyed
-    patch_box: list[DamagePatch] = []
     op_key = object()
-
-    def _reserve_ops(offset: int, count: int) -> None:
-        if offset + count == op_charge:
-            if diff_render_plans is _DEFAULT_DIFF_RENDER_PLANS:
-                patch_box.append(diff_render_plans_fast(effective_prev, effective_prev_keyed, plan, curr_keyed))
-            else:
-                patch_box.append(diff_render_plans(effective_prev, plan))
-
-    def _on_patch() -> None:
-        scheduler.offer(VIEWPORT, op_key, op_charge, _reserve_ops)
-
-    scheduler.on_patch = _on_patch
+    task = _DiffTask(scheduler, op_key, op_charge, effective_prev, effective_prev_keyed, plan, curr_keyed)
+    scheduler.on_patch = task.on_patch
     try:
         scheduler.run_frame()
     finally:
         scheduler.on_patch = None
-        if not patch_box:
+        if task.patch is None:
             with scheduler._lock:
                 lane = scheduler._lanes[VIEWPORT]
                 if any(w.key is op_key for w in lane):
                     kept = [w for w in lane if w.key is not op_key]
                     lane.clear()
                     lane.extend(kept)
-    if not patch_box:
+    if task.patch is None:
         with scheduler._lock:
             if scheduler.active != start_epoch:
                 return None, "STOPPED"
         return None, "FRAME_BUDGET_EXHAUSTED"
-    return patch_box[0], None
+    return task.patch, None
 
 
 def _compile_core(doc, viewport, target, scroll_y):

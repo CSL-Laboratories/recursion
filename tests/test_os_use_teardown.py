@@ -174,43 +174,89 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
     def test_init_thread_start_failure_unwinds_and_cleans_up_claimed_process(self) -> None:
         if not (NATIVE_WIN32 or POSIX_HOST):
             self.skipTest("requires native Win32 or POSIX process-tree isolation")
-        orig_start = threading.Thread.start
-        calls = 0
+        for fail_on in (1, 2):
+            orig_start = threading.Thread.start
+            calls = 0
 
-        def _fail_second_start(th: threading.Thread) -> None:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise RuntimeError("injected_thread_start_failure")
-            orig_start(th)
+            def _fail_start(th: threading.Thread) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == fail_on:
+                    raise RuntimeError(f"injected_thread_start_failure_{fail_on}")
+                orig_start(th)
 
-        claimed: list[tuple[subprocess.Popen, int | None, int | None]] = []
-        orig_spawn = _isolated_subproc.spawn_isolated_process
+            claimed: list[tuple[subprocess.Popen, int | None, int | None]] = []
+            orig_spawn = _isolated_subproc.spawn_isolated_process
+            closed_jobs: list[int] = []
+            orig_close_job = _isolated_subproc.close_win32_job
 
-        def _tracking_spawn(cmd: list[str], **kw: object):
-            iso = orig_spawn(cmd, **kw)
-            orig_claim = iso.claim
+            def _tracking_spawn(cmd: list[str], **kw: object):
+                iso = orig_spawn(cmd, **kw)
+                orig_claim = iso.claim
 
-            def _claim():
-                res = orig_claim()
-                claimed.append(res)
-                return res
+                def _claim():
+                    res = orig_claim()
+                    claimed.append(res)
+                    return res
 
-            iso.claim = _claim
-            return iso
+                iso.claim = _claim
+                return iso
 
+            def _tracking_close_job(h: int) -> None:
+                closed_jobs.append(h)
+                orig_close_job(h)
+
+            with (
+                mock.patch.object(_isolated_subproc, "spawn_isolated_process", side_effect=_tracking_spawn),
+                mock.patch.object(_isolated_subproc, "close_win32_job", side_effect=_tracking_close_job),
+                mock.patch.object(threading.Thread, "start", autospec=True, side_effect=_fail_start),
+            ):
+                with self.assertRaisesRegex(RuntimeError, f"injected_thread_start_failure_{fail_on}"):
+                    IsolatedSubprocess([sys.executable, "-X", "utf8", "-B", "-c", "import time; time.sleep(60)"])
+            self.assertEqual(len(claimed), 1)
+            proc, job, _pgid = claimed[0]
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
+            if job is not None:
+                self.assertEqual(closed_jobs, [job])
+
+    def test_init_unwind_preserves_original_error_and_closes_job_on_cleanup_errors(self) -> None:
+        class _FakeStream:
+            closed = False
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeProc:
+            returncode = None
+            stdin, stdout, stderr = _FakeStream(), _FakeStream(), _FakeStream()
+            def poll(self):
+                return self.returncode
+            def kill(self) -> None:
+                self.returncode = 1
+            def wait(self, timeout=None):
+                self.returncode = 1
+                return 1
+
+        fake_proc = _FakeProc()
+
+        class _FakeIso:
+            def claim(self):
+                return fake_proc, 7777, None
+
+        closed_handles: list[int] = []
         with (
-            mock.patch.object(_isolated_subproc, "spawn_isolated_process", side_effect=_tracking_spawn),
-            mock.patch.object(threading.Thread, "start", autospec=True, side_effect=_fail_second_start),
+            mock.patch.object(_isolated_subproc, "spawn_isolated_process", return_value=_FakeIso()),
+            mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("original_start_error")),
+            mock.patch.object(_isolated_subproc, "terminate_win32_job", side_effect=PermissionError("term_denied")),
+            mock.patch.object(_isolated_subproc, "close_win32_job", side_effect=closed_handles.append),
         ):
-            with self.assertRaisesRegex(RuntimeError, "injected_thread_start_failure"):
-                IsolatedSubprocess([sys.executable, "-X", "utf8", "-B", "-c", "import time; time.sleep(60)"])
-        self.assertEqual(len(claimed), 1)
-        proc, _job, _pgid = claimed[0]
-        self.assertIsNotNone(proc.returncode)
-        self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
+            with self.assertRaisesRegex(RuntimeError, "original_start_error"):
+                IsolatedSubprocess(["dummy"])
+        self.assertEqual(closed_handles, [7777])
+        self.assertEqual(fake_proc.returncode, 1)
+        self.assertTrue(fake_proc.stdin.closed and fake_proc.stdout.closed and fake_proc.stderr.closed)
 
-    def test_win32_job_ownership_retained_until_termination_succeeds(self) -> None:
+    def test_win32_job_ownership_retained_until_confirmed_drained(self) -> None:
         class _FakeStream:
             closed = False
             def close(self) -> None:
@@ -237,6 +283,7 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
 
         term_calls = 0
         closed_handles: list[int] = []
+        active_seq = iter([OSError("query_err"), None, 0])
 
         def _flaky_term(h: int) -> None:
             nonlocal term_calls
@@ -244,22 +291,34 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
             if term_calls == 1:
                 raise PermissionError("transient_terminate_failure")
 
+        def _flaky_active(h: int):
+            nxt = next(active_seq)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        t_clock = [0.0]
+        def _fast_clock() -> float:
+            t_clock[0] += 4.0
+            return t_clock[0]
+
         with (
             mock.patch.object(_isolated_subproc, "terminate_win32_job", side_effect=_flaky_term),
-            mock.patch.object(_isolated_subproc, "win32_job_active_processes", return_value=0),
+            mock.patch.object(_isolated_subproc, "win32_job_active_processes", side_effect=_flaky_active),
             mock.patch.object(_isolated_subproc, "close_win32_job", side_effect=closed_handles.append),
+            mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=_fast_clock),
         ):
-            sub.hard_crash()
-            self.assertEqual(term_calls, 1)
-            self.assertEqual(sub._job, 4242)
-            self.assertEqual(closed_handles, [])
-            sub.hard_crash()
-            self.assertEqual(term_calls, 2)
-            self.assertIsNone(sub._job)
-            self.assertEqual(closed_handles, [4242])
-            sub.hard_crash()
-            self.assertEqual(term_calls, 2)
-            self.assertEqual(closed_handles, [4242])
+            self.assertFalse(sub.hard_crash())
+            self.assertEqual((term_calls, sub._job, closed_handles), (1, 4242, []))
+            self.assertEqual(sub.proc.returncode, 1)
+            self.assertFalse(sub.hard_crash())
+            self.assertEqual((term_calls, sub._job, closed_handles), (2, 4242, []))
+            self.assertFalse(sub.hard_crash())
+            self.assertEqual((term_calls, sub._job, closed_handles), (3, 4242, []))
+            self.assertTrue(sub.hard_crash())
+            self.assertEqual((term_calls, sub._job, closed_handles), (4, None, [4242]))
+            self.assertTrue(sub.hard_crash())
+            self.assertEqual((term_calls, sub._job, closed_handles), (4, None, [4242]))
 
 
 if __name__ == "__main__":

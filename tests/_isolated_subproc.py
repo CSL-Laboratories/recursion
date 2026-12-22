@@ -27,6 +27,8 @@ class IsolatedSubprocess:
     """Spawn and hard-crash a subprocess tree via Win32 Job Object or verified POSIX process group."""
 
     def __init__(self, cmd: list[str], *, env: dict[str, str] | None = None) -> None:
+        self._job: int | None = None
+        self._pgid: int | None = None
         self.stdout_q: queue.Queue[str | None] = queue.Queue()
         self._stderr_chunks: list[str] = []
         self._err_lock = threading.Lock()
@@ -41,8 +43,16 @@ class IsolatedSubprocess:
             self.out_t.start()
             self.err_t.start()
         except BaseException:
-            self.hard_crash()
+            with contextlib.suppress(BaseException):
+                self.hard_crash(force_close_job=True)
             raise
+
+    def __del__(self) -> None:
+        job = getattr(self, "_job", None)
+        if job is not None:
+            self._job = None
+            with contextlib.suppress(Exception):
+                close_win32_job(job)
 
     def _drain_stdout(self) -> None:
         try:
@@ -68,10 +78,11 @@ class IsolatedSubprocess:
         with self._err_lock:
             return "".join(self._stderr_chunks)
 
-    def hard_crash(self) -> None:
+    def hard_crash(self, *, force_close_job: bool = False) -> bool:
         with self._crash_lock:
             job = self._job
             terminated = False
+            drained = False
             try:
                 if job is not None:
                     try:
@@ -81,7 +92,16 @@ class IsolatedSubprocess:
                         terminated = False
                     if terminated:
                         deadline = time.monotonic() + 3.0
-                        while time.monotonic() < deadline and win32_job_active_processes(job) not in (None, 0):
+                        while True:
+                            try:
+                                active = win32_job_active_processes(job)
+                            except OSError:
+                                active = None
+                            if active == 0:
+                                drained = True
+                                break
+                            if time.monotonic() >= deadline:
+                                break
                             time.sleep(0.01)
                     if self.proc.poll() is None:
                         with contextlib.suppress(OSError):
@@ -95,8 +115,11 @@ class IsolatedSubprocess:
                         self.proc.kill()
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         self.proc.wait(timeout=5.0)
+                    drained = True
+                else:
+                    drained = True
             finally:
-                if job is not None and terminated and self._job == job:
+                if job is not None and ((terminated and drained) or force_close_job) and self._job == job:
                     self._job = None
                     with contextlib.suppress(OSError):
                         close_win32_job(job)
@@ -111,3 +134,4 @@ class IsolatedSubprocess:
                     if stream is not None and not stream.closed and (rdr is None or not rdr.is_alive()):
                         with contextlib.suppress(OSError):
                             stream.close()
+            return job is None or (terminated and drained)

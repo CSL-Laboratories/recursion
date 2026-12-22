@@ -149,65 +149,116 @@ def _validate_and_copy(doc) -> tuple[object, bytes]:
     max_nodes = _ir.MAX_NODES
     max_bytes = _ir.MAX_BYTES
     max_int = _ir.MAX_INT
+    isfinite = math.isfinite
+    admission_err = _ir.AdmissionError
     nodes = 0
     budget = 0
 
     def _walk(value, depth: int):
         nonlocal nodes, budget
         if depth > max_depth:
-            raise _ir.AdmissionError("document: nesting deeper than the S1 limit")
+            raise admission_err("document: nesting deeper than the S1 limit")
         t = type(value)
         if t is dict:
             nodes += 1
             if nodes > max_nodes or len(value) > max_bytes:
-                raise _ir.AdmissionError("document: more nodes than the S1 limit")
+                raise admission_err("document: more nodes than the S1 limit")
             budget += 1
             if budget > max_bytes:
-                raise _ir.AdmissionError("document: larger than the S1 byte limit")
+                raise admission_err("document: larger than the S1 byte limit")
             nd = depth + 1
+            too_deep = nd > max_depth
             out = {}
             for key, item in value.items():
                 if type(key) is not str:
-                    raise _ir.AdmissionError("document: a key that is not exact text")
+                    raise admission_err("document: a key that is not exact text")
                 budget += len(key)
                 if budget > max_bytes:
-                    raise _ir.AdmissionError("document: larger than the S1 byte limit")
-                out[key] = _walk(item, nd)
+                    raise admission_err("document: larger than the S1 byte limit")
+                if too_deep:
+                    raise admission_err("document: nesting deeper than the S1 limit")
+                ti = type(item)
+                if ti is str:
+                    budget += len(item) + 1
+                elif ti is int:
+                    if item > max_int or item < -max_int:
+                        raise admission_err("document: integer outside the exact JSON range")
+                    budget += 1
+                elif item is None or ti is bool:
+                    budget += 1
+                elif ti is dict or ti is list:
+                    out[key] = _walk(item, nd)
+                    continue
+                elif ti is float:
+                    if not isfinite(item):
+                        raise admission_err("document: non-finite number")
+                    budget += 1
+                else:
+                    raise admission_err("document: a value that is not an exact JSON type")
+                if budget > max_bytes:
+                    raise admission_err("document: larger than the S1 byte limit")
+                out[key] = item
             return out
         if t is list:
             nodes += 1
             if nodes > max_nodes or len(value) > max_bytes:
-                raise _ir.AdmissionError("document: more nodes than the S1 limit")
+                raise admission_err("document: more nodes than the S1 limit")
             budget += 1
             if budget > max_bytes:
-                raise _ir.AdmissionError("document: larger than the S1 byte limit")
+                raise admission_err("document: larger than the S1 byte limit")
             nd = depth + 1
-            return [_walk(item, nd) for item in value]
+            if nd > max_depth and value:
+                raise admission_err("document: nesting deeper than the S1 limit")
+            out_list = []
+            append = out_list.append
+            for item in value:
+                ti = type(item)
+                if ti is str:
+                    budget += len(item) + 1
+                elif ti is int:
+                    if item > max_int or item < -max_int:
+                        raise admission_err("document: integer outside the exact JSON range")
+                    budget += 1
+                elif item is None or ti is bool:
+                    budget += 1
+                elif ti is dict or ti is list:
+                    append(_walk(item, nd))
+                    continue
+                elif ti is float:
+                    if not isfinite(item):
+                        raise admission_err("document: non-finite number")
+                    budget += 1
+                else:
+                    raise admission_err("document: a value that is not an exact JSON type")
+                if budget > max_bytes:
+                    raise admission_err("document: larger than the S1 byte limit")
+                append(item)
+            return out_list
         if t is str:
             budget += len(value) + 1
         elif t is int:
-            if abs(value) > max_int:
-                raise _ir.AdmissionError("document: integer outside the exact JSON range")
+            if value > max_int or value < -max_int:
+                raise admission_err("document: integer outside the exact JSON range")
             budget += 1
         elif t is float:
-            if not math.isfinite(value):
-                raise _ir.AdmissionError("document: non-finite number")
+            if not isfinite(value):
+                raise admission_err("document: non-finite number")
             budget += 1
         elif value is None or t is bool:
             budget += 1
         else:
-            raise _ir.AdmissionError("document: a value that is not an exact JSON type")
+            raise admission_err("document: a value that is not an exact JSON type")
         if budget > max_bytes:
-            raise _ir.AdmissionError("document: larger than the S1 byte limit")
+            raise admission_err("document: larger than the S1 byte limit")
         return value
 
     snapshot = _walk(doc, 1)
     try:
         data = _CANON_ENCODE(snapshot).encode("utf-8")
     except UnicodeEncodeError:
-        raise _ir.AdmissionError("document: a lone surrogate, not Unicode text") from None
+        raise admission_err("document: a lone surrogate, not Unicode text") from None
     if len(data) > max_bytes:
-        raise _ir.AdmissionError("document: larger than the S1 byte limit")
+        raise admission_err("document: larger than the S1 byte limit")
     return snapshot, data
 
 
@@ -479,6 +530,103 @@ def render_desktop_admitted(doc: dict, leaves=None) -> list:
     return nodes
 
 
+class _FastEmitter:
+    """Bit-identical ``surface_render_plan._Emitter`` avoiding per-command ``.lower()`` and helper calls."""
+
+    __slots__ = ("commands", "text_runs", "theme_lower")
+
+    def __init__(self, theme: dict) -> None:
+        self.theme_lower = {k: v.lower() for k, v in theme.items() if type(v) is str}
+        self.commands: list[dict] = []
+        self.text_runs = 0
+
+    def add(self, kind, layer, widget, rect, scissor, color, extra) -> None:
+        cmds = self.commands
+        if len(cmds) >= _srp.MAX_DRAW_COMMANDS:
+            raise _srp.RenderPlanRefused("TOO_MANY_COMMANDS")
+        if kind == "text_run":
+            if self.text_runs >= _srp.MAX_TEXT_RUNS:
+                raise _srp.RenderPlanRefused("TOO_MANY_TEXT_RUNS")
+            self.text_runs += 1
+        cmd = {
+            "kind": kind, "layer": layer, "z": _srp.LAYER_ORDER[layer], "widget": widget,
+            "rect": rect, "scissor": scissor, "color": self.theme_lower[color],
+        }
+        if extra:
+            cmd.update(extra)
+        cmds.append(cmd)
+
+    def place(self, layer, widget, items, ox: int, oy: int, scissor: list[int]) -> None:
+        sx, sy, sw, sh = scissor
+        sx2, sy2 = sx + sw, sy + sh
+        z = _srp.LAYER_ORDER[layer]
+        theme_lower = self.theme_lower
+        cmds = self.commands
+        max_cmds, max_runs = _srp.MAX_DRAW_COMMANDS, _srp.MAX_TEXT_RUNS
+        for kind, rel, color, extra in items:
+            rx, ry, rw, rh = rel[0] + ox, rel[1] + oy, rel[2], rel[3]
+            if kind == "text_run" or kind == "diff_row":
+                if not (rx >= sx and ry >= sy and rx + rw <= sx2 and ry + rh <= sy2) or not rw or not rh:
+                    continue
+                rect = [rx, ry, rw, rh]
+            else:
+                x0 = rx if rx > sx else sx
+                y0 = ry if ry > sy else sy
+                x1 = rx + rw if rx + rw < sx2 else sx2
+                y1 = ry + rh if ry + rh < sy2 else sy2
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                rect = [x0, y0, x1 - x0, y1 - y0]
+            if kind == "bar_series":
+                rx0, ry0, rw0, rh0 = rect
+                rx1, ry1 = rx0 + rw0, ry0 + rh0
+                bars = []
+                for b in extra["bars"]:
+                    bx, by = b[0] + ox, b[1] + oy
+                    bx0 = bx if bx > rx0 else rx0
+                    by0 = by if by > ry0 else ry0
+                    bx1 = bx + b[2] if bx + b[2] < rx1 else rx1
+                    by1 = by + b[3] if by + b[3] < ry1 else ry1
+                    if bx1 > bx0 and by1 > by0:
+                        bars.append([bx0, by0, bx1 - bx0, by1 - by0])
+                if not bars:
+                    continue
+                if len(cmds) >= max_cmds:
+                    raise _srp.RenderPlanRefused("TOO_MANY_COMMANDS")
+                cmds.append({
+                    "kind": "bar_series", "layer": layer, "z": z, "widget": widget,
+                    "rect": rect, "scissor": [sx, sy, sw, sh], "color": theme_lower[color],
+                    "bars": bars, "style": extra["style"],
+                })
+                continue
+            if len(cmds) >= max_cmds:
+                raise _srp.RenderPlanRefused("TOO_MANY_COMMANDS")
+            if kind == "text_run":
+                if self.text_runs >= max_runs:
+                    raise _srp.RenderPlanRefused("TOO_MANY_TEXT_RUNS")
+                self.text_runs += 1
+                cmds.append({
+                    "kind": "text_run", "layer": layer, "z": z, "widget": widget,
+                    "rect": rect, "scissor": [sx, sy, sw, sh], "color": theme_lower[color],
+                    "text": extra["text"], "size": extra["size"],
+                })
+            elif kind == "diff_row":
+                cmds.append({
+                    "kind": "diff_row", "layer": layer, "z": z, "widget": widget,
+                    "rect": rect, "scissor": [sx, sy, sw, sh], "color": theme_lower[color],
+                    "added": extra["added"], "removed": extra["removed"],
+                    "added_w": extra["added_w"], "alt_color": theme_lower[extra["alt_color"]],
+                })
+            else:
+                cmd = {
+                    "kind": kind, "layer": layer, "z": z, "widget": widget,
+                    "rect": rect, "scissor": [sx, sy, sw, sh], "color": theme_lower[color],
+                }
+                if extra:
+                    cmd.update(extra)
+                cmds.append(cmd)
+
+
 def compile_surface_plan_admitted(
     snapshot: dict, viewport: _srp.Viewport, *, target: str = "canvas2d", scroll_y: int = 0,
     doc_digest: str | None = None,
@@ -498,23 +646,25 @@ def compile_surface_plan_admitted(
     card_w = max(0, vw - 2 * m.pad)
     laid = [(w, *_layout_fast(w, card_w, m, theme)) for w in widgets]
 
-    flow_region = _srp._clamp([0, 0, vw, vh], full)
+    flow_region = [0, 0, vw, vh]
     content_h = sum(h + m.gap for _, h, _ in laid) + m.gap
-    max_scroll = max(0, content_h - flow_region[3])
+    max_scroll = max(0, content_h - vh)
     scroll = min(scroll_y, max_scroll)
 
-    out = _srp._Emitter(theme)
+    out = _FastEmitter(theme)
     out.add("fill_rect", "chrome", "", list(full), list(full), "background", {})
     y = m.gap - scroll
     for w, h, items in laid:
-        rect = [m.pad, y, card_w, h]
         if y < vh and y + h > 0:
-            out.place("transcript", w["id"], items, m.pad, y, _srp._card_scissor(rect, flow_region))
+            sx = min(max(m.pad, 0), vw)
+            sy = min(max(y, 0), vh)
+            sx2 = max(min(m.pad + card_w, vw), sx)
+            sy2 = max(min(y + h, vh), sy)
+            out.place("transcript", w["id"], items, m.pad, y, [sx, sy, sx2 - sx, sy2 - sy])
         y += h + m.gap
-    if max_scroll and flow_region[3]:
-        region_h = flow_region[3]
-        thumb = max(min(m.line, region_h), region_h * region_h // content_h)
-        ty = (region_h - thumb) * scroll // max_scroll
+    if max_scroll and vh:
+        thumb = max(min(m.line, vh), vh * vh // content_h)
+        ty = (vh - thumb) * scroll // max_scroll
         rect = _srp._clamp([vw - m.bar, ty, m.bar, thumb], flow_region)
         if rect[2] and rect[3]:
             out.add("fill_rect", "overlays", "", rect, list(flow_region), "ui", {})
@@ -527,14 +677,15 @@ def compile_surface_plan_admitted(
     vp_dict = {"width": vw, "height": vh, "dpr_milli": viewport.dpr_milli}
     layers_list = list(_srp.LAYERS)
     # Keys strictly before "plan_digest" vs strictly after "plan_digest" in canonical sorted JSON:
-    # avoids serializing the entire commands list twice while remaining bit-identical to _canonical(body).
+    # avoids serializing commands twice and formats the 5-key scalar tail directly in ASCII.
     prefix_bytes = _ASCII_CANON_ENCODE({
         "commands": commands, "counts": counts, "doc_digest": resolved_doc_digest,
         "estimated_ops": ops, "fits_120hz_budget": fits, "layers": layers_list, "pinned": [],
     }).encode("ascii")[:-1]
-    tail_bytes = _ASCII_CANON_ENCODE({
-        "schema": _srp.SCHEMA, "scroll_y": scroll, "stop_epoch": 0, "target": target, "viewport": vp_dict,
-    }).encode("ascii")[1:]
+    tail_bytes = (
+        f'"schema":"{_srp.SCHEMA}","scroll_y":{scroll},"stop_epoch":0,"target":"{target}",'
+        f'"viewport":{{"dpr_milli":{viewport.dpr_milli},"height":{vh},"width":{vw}}}}}'
+    ).encode("ascii")
     digest = hashlib.sha256(prefix_bytes + b"," + tail_bytes).hexdigest()
     wire = prefix_bytes + b',"plan_digest":"' + digest.encode("ascii") + b'",' + tail_bytes
     if len(wire) > _srp.MAX_PLAN_BYTES:
@@ -575,6 +726,28 @@ def diff_render_plans_fast(
     if reason is not None:
         return patch(True, reason, [(0, 0, width, height)])
     assert prev_keyed is not None
+    n = len(prev_keyed)
+    if n == len(curr_keyed):
+        mismatched = [i for i in range(n) if prev_keyed[i][0] != curr_keyed[i][0]]
+        if not mismatched:
+            return patch(False, "none", [])
+        if len(mismatched) <= 4:
+            p_mis = {prev_keyed[i][0] for i in mismatched}
+            c_mis = {curr_keyed[i][0] for i in mismatched}
+            if p_mis.isdisjoint(c_mis):
+                mis_set = set(mismatched)
+                overlap = False
+                for j in range(n):
+                    if j not in mis_set:
+                        kj = prev_keyed[j][0]
+                        if kj in p_mis or kj in c_mis:
+                            overlap = True
+                            break
+                if not overlap:
+                    bounds = [0, 0, width, height]
+                    clamped = [_srp._clamp(prev_keyed[i][1], bounds) for i in mismatched]
+                    clamped.extend(_srp._clamp(curr_keyed[i][1], bounds) for i in mismatched)
+                    return patch(False, "damage", _srp._coalesce(clamped, max_regions, height))
     budget: dict[tuple, int] = {}
     for key, _ in curr_keyed:
         budget[key] = budget.get(key, 0) + 1

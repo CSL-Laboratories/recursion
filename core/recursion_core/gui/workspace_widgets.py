@@ -72,11 +72,14 @@ _KNOWN_DATA_ATTRS = frozenset({
 })
 
 
-def _clean_node(node, depth, budget) -> dict | None:
-    if type(node) is not dict or depth > MAX_NODE_DEPTH or budget[0] <= 0:
+def _clean_node(
+    node, depth, budget,
+    _tags=_TAGS, _known=_KNOWN_DATA_ATTRS, _aria_ok=_ARIA, _max_depth=MAX_NODE_DEPTH, _data_re=_DATA_ATTR,
+) -> dict | None:
+    if type(node) is not dict or depth > _max_depth or budget[0] <= 0:
         return None
     tag = node.get("tag")
-    if type(tag) is not str or tag not in _TAGS:
+    if type(tag) is not str or tag not in _tags:
         return None
     budget[0] -= 1
     text = node.get("textContent")
@@ -87,12 +90,15 @@ def _clean_node(node, depth, budget) -> dict | None:
             tv = type(value)
             if type(key) is not str or (tv is not str and tv is not int):
                 continue
-            if key in _KNOWN_DATA_ATTRS or (key == "type" and value == "button") or _DATA_ATTR.fullmatch(key):
+            if key in _known or (key == "type" and value == "button") or _data_re.fullmatch(key):
                 attrs[key] = value
     else:
         attrs = {}
     raw_aria = node.get("aria")
-    aria = {k: v for k, v in raw_aria.items() if k in _ARIA and type(v) is str} if raw_aria else {}
+    if raw_aria:
+        aria = {k: v for k, v in raw_aria.items() if k in _aria_ok and type(v) is str}
+    else:
+        aria = {}
     raw_kids = node.get("children")
     if raw_kids:
         kids = []

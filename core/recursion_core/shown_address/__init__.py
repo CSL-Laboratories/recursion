@@ -155,8 +155,8 @@ def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_
     try:
         schemes_t = None if schemes is None else tuple(schemes)
         pp = plain_path is True
-        if (type(value) is str and len(value) <= 256
-                and "@" not in value and "?" not in value and "#" not in value
+        if (type(value) is str and len(value) <= 256 and value.isascii()
+                and "@" not in value and "?" not in value and "#" not in value and "%" not in value
                 and (schemes_t is None or all(type(s) is str for s in schemes_t))):
             return _shown_plain_cached(value, schemes_t, pp)
         return _shown(value, schemes_t, pp)

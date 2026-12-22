@@ -462,6 +462,8 @@ class WorkspaceBridge:
             if params.get("confirm") != "explicit":
                 raise BadInput("confirm")
             return self.stop(_ident(params, "run_id", _RUN))
+        if op == "surface.compile":
+            return self.surface_compile(params)
         table = {
             "bootstrap": lambda p: self.bootstrap(), "engines": lambda p: self.engines(),
             "session.list": lambda p: self.sessions(), "session.start": self.session_start,

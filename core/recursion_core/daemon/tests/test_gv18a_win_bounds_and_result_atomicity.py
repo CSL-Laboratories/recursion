@@ -565,11 +565,31 @@ class Gv18aTransportAndMcpTests(unittest.TestCase):
             "https://user:secret@example.org/a",
             "https://example.org/a?token=secret",
             "https://example.org/a#canary_xyz",
+            "https://user%40secret.example.org/a",
+            "https://example.org/\uff20secret",
         ):
             shown = sa_mod.shown_address(sensitive, schemes=("https",), plain_path=True)
             self.assertNotIn("secret", shown)
             self.assertNotIn("canary_xyz", shown)
         self.assertEqual(sa_mod._shown_plain_cached.cache_info().currsize, 1)
+
+        # _FastEmitter + diff_render_plans_fast aligned fast-path & multiset fallback parity.
+        from recursion_core.gui import surface_render_plan as srp
+        vp = srp.Viewport(720, 300, 1000)
+        p1, _, k1 = sp.compile_surface_plan_admitted(snap, vp, target="canvas2d", scroll_y=0, doc_digest=dig)
+        self.assertEqual(p1, srp.compile_surface_plan(snap, vp, target="canvas2d", scroll_y=0))
+        snap2 = json.loads(json.dumps(snap))
+        snap2["widgets"][0]["rows"][0]["cells"][1] = 43
+        snap2_adm, dig2 = sp.admit_document_with_digest(snap2)
+        p2, _, k2 = sp.compile_surface_plan_admitted(snap2_adm, vp, target="canvas2d", scroll_y=0, doc_digest=dig2)
+        self.assertEqual(p2, srp.compile_surface_plan(snap2_adm, vp, target="canvas2d", scroll_y=0))
+        self.assertEqual(sp.diff_render_plans_fast(p1, k1, p2, k2), srp.diff_render_plans(p1, p2))
+        self.assertEqual(sp.diff_render_plans_fast(p1, k1, p1, k1), srp.diff_render_plans(p1, p1))
+        # Order swap on duplicate-free commands must fall back cleanly to full "order" patch.
+        swapped = (k1[1], k1[0], *k1[2:])
+        p_swap = sp.diff_render_plans_fast(p1, k1, p2, swapped)
+        self.assertTrue(p_swap.full)
+        self.assertEqual(p_swap.reason, "order")
 
 
 if __name__ == "__main__":

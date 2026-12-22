@@ -48,11 +48,13 @@ class IsolatedSubprocess:
             raise
 
     def __del__(self) -> None:
-        job = getattr(self, "_job", None)
-        if job is not None:
-            self._job = None
-            with contextlib.suppress(Exception):
+        try:
+            job = getattr(self, "_job", None)
+            if job is not None:
+                self._job = None
                 close_win32_job(job)
+        except Exception:
+            pass
 
     def _drain_stdout(self) -> None:
         try:

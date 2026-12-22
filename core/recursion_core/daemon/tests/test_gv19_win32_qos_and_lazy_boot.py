@@ -19,13 +19,14 @@ from unittest import mock
 
 from recursion_core.daemon import _win32_qos
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+from recursion_core.hostos.persistence import is_native_win32
 
 
 class TestWin32EcoQosOptOut(unittest.TestCase):
     def test_returns_bool_on_current_host(self) -> None:
         res = _win32_qos.opt_out_win32_ecoqos()
         self.assertIsInstance(res, bool)
-        if sys.platform == "win32" and os.name == "nt":
+        if is_native_win32():
             self.assertIs(res, True)
         else:
             self.assertIs(res, False)
@@ -101,16 +102,24 @@ class TestDaemonGcTuning(unittest.TestCase):
             gc.set_threshold(*saved[0])
             q._GC_ACTIVE, q._GC_SAVED_THRESHOLD, q._GC_MODIFIED = saved[1:]
 
-    def _assert_tuned(self) -> None:
+    def _assert_tuned(self, base: tuple[int, int, int]) -> None:
         self.assertIs(gc.isenabled(), True)
         t0, t1, t2 = gc.get_threshold()
         ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
-        self.assertTrue(t0 >= 50000 if ft else (t0 >= 10000 and t1 >= 20 and t2 >= 20), (t0, t1, t2))
+        if ft:
+            self.assertGreaterEqual(t0, 50000, (t0, t1, t2))
+            return
+        self.assertGreaterEqual(t0, 10000, (t0, t1, t2))
+        self.assertGreaterEqual(t1, 20, (t0, t1, t2))
+        if base[2] > 0:
+            self.assertGreaterEqual(t2, 20, (t0, t1, t2))
+        else:
+            self.assertEqual(t2, 0, (t0, t1, t2))
 
     def test_refcounted_enter_leave_restores_and_respects_zero(self) -> None:
         with self._isolated() as base:
             self.assertIs(_win32_qos.enter_daemon_gc_tuning(), True)
-            self._assert_tuned()
+            self._assert_tuned(base)
             tuned = gc.get_threshold()
             self.assertIs(_win32_qos.enter_daemon_gc_tuning(), True)
             _win32_qos.leave_daemon_gc_tuning()
@@ -126,14 +135,39 @@ class TestDaemonGcTuning(unittest.TestCase):
             _win32_qos.leave_daemon_gc_tuning()
             self.assertEqual(gc.get_threshold(), zero)
 
+    def test_gil_314_ignored_gen2_threshold_tuning_and_restore(self) -> None:
+        state = [700, 10, 0]
+
+        def fake_get() -> tuple[int, int, int]:
+            return (state[0], state[1], 0)
+
+        def fake_set(t0: int, t1: int = 10, t2: int = 0) -> None:
+            state[:] = [int(t0), int(t1), 0]
+
+        with (
+            self._isolated(),
+            mock.patch.object(sys, "_is_gil_enabled", return_value=True, create=True),
+            mock.patch.object(gc, "get_threshold", side_effect=fake_get),
+            mock.patch.object(gc, "set_threshold", side_effect=fake_set),
+        ):
+            base = gc.get_threshold()
+            self.assertEqual(base, (700, 10, 0))
+            self.assertIs(_win32_qos.enter_daemon_gc_tuning(), True)
+            self._assert_tuned(base)
+            self.assertEqual(gc.get_threshold(), (10000, 20, 0))
+            _win32_qos.leave_daemon_gc_tuning()
+            self.assertEqual(gc.get_threshold(), (700, 10, 0))
+
     def test_compose_local_runtime_tunes_and_restores_on_close(self) -> None:
+        if os.name == "nt" and not is_native_win32():
+            self.skipTest("compose_local_runtime requires native Win32 or POSIX OS locks")
         from recursion_core.daemon.crossos_runtime import compose_local_runtime
         with self._isolated() as base, tempfile.TemporaryDirectory(
             prefix="gv19-gc-", dir="/tmp" if sys.platform == "darwin" else None,
         ) as td:
             s, r = Path(td, "s"), Path(td, "r")
             with compose_local_runtime(s, r) as rt:
-                self._assert_tuned()
+                self._assert_tuned(base)
                 self.assertEqual(_win32_qos._GC_ACTIVE, 1)
             self.assertEqual((_win32_qos._GC_ACTIVE, gc.get_threshold()), (0, base))
             rt.close()

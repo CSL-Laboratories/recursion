@@ -722,14 +722,12 @@ class DaemonSessionsBridge:
         with self._lock:
             if self._pending_turn_sessions.get(session_id, 0) > 0:
                 return
-            run_ids = list(self._session_runs.get(session_id, ()))
-            cached = dict(self._run_states)
+            run_items = [(rid, self._run_states.get(rid)) for rid in self._session_runs.get(session_id, ())]
         ses = self.orchestrator.store.get_session(session_id)
         if ses is None:
             return
         states: list[str] = []
-        for rid in run_ids:
-            st: str | None = cached.get(rid)
+        for rid, st in run_items:
             found: Mapping[str, Any] | None = _observed.get(rid) if _observed is not None else None
             if found is None and self._registry is not None:
                 try:

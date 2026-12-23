@@ -52,6 +52,7 @@ from recursion_core.daemon.control_adapter import (
     DEVICE_COOKIE, DEVICE_TOKEN_FILE, RELAYED_FOR_UNREADABLE, RELAYED_PEER, DaemonControl,
     StartRefused, _wire_size, admit_peer, peer_is_engine, relayed_for,
 )
+from recursion_core.daemon._inproc_fastpath import CrossOSControlAPI, CrossOSDaemonControl, wire_crossos_inproc_fastpath
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32, normalize_platform, persistence_for
@@ -603,11 +604,11 @@ def compose_local_runtime(
         starter.set_reconciler(reconciler)
         daemon.bind(registry, kill_tree, reconciler)
         starter._daemon_registry = daemon.registry
-        api = ControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
+        api: ControlAPI = CrossOSControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
         plugin_host = build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
         )
-        control = DaemonControl(
+        control = CrossOSDaemonControl(
             api, registry, daemon, starter, effective_state,
             routes=dict(routes or {}), plugins=plugin_host, hooks=hooks, wired_engines=CROSSOS_WIRED_ENGINES,
         )
@@ -616,6 +617,7 @@ def compose_local_runtime(
             environ=environ, credentials=credentials, hooks=hooks, daemon=daemon, kill_tree=kill_tree,
             reconciler=reconciler, starter=starter, control=control, clock=clock, control_socket=server.path,
         )
+        wire_crossos_inproc_fastpath(api, control, _route_starter)
 
         def _on_stop_settled(run_id: str) -> None:
             engine_mcp_server.revoke_grant(run_id)

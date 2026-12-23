@@ -117,17 +117,64 @@ async function terminateProcessTree(child) {
   await waitChildExit(child, 1500);
 }
 
+const PYTHON_FT_CACHE = new Map();
+const PYTHON_PROBE_SRC = "import sys, sysconfig; sys.exit(1) if sys.version_info < (3, 11) else print(1 if sysconfig.get_config_var('Py_GIL_DISABLED') == 1 else 0)";
+
+function pythonCacheKey(command, args) {
+  return `${command}\0${(Array.isArray(args) ? args : []).join("\0")}`;
+}
+
 function probePythonCandidate(command, args) {
+  const baseArgs = Array.isArray(args) ? args : [];
   try {
     const res = spawnSync(
       command,
-      [...args, "-X", "utf8", "-B", "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"],
-      { stdio: "ignore", timeout: 8000 },
+      [...baseArgs, "-X", "utf8", "-B", "-c", PYTHON_PROBE_SRC],
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 8000, encoding: "utf8" },
     );
-    return !res.error && res.status === 0;
+    if (res.error || res.status !== 0) return false;
+    const lastLine = String(res.stdout ?? "").trim().split(/\r?\n/).pop() ?? "";
+    PYTHON_FT_CACHE.set(pythonCacheKey(command, baseArgs), lastLine.trim() === "1");
+    return true;
   } catch {
     return false;
   }
+}
+
+function isFreeThreadedPython(python) {
+  if (!python || typeof python.command !== "string") return false;
+  const key = pythonCacheKey(python.command, python.args);
+  if (!PYTHON_FT_CACHE.has(key)) {
+    // options.python may bypass findPythonExecutable; probe once and cache the answer.
+    if (!probePythonCandidate(python.command, Array.isArray(python.args) ? python.args : [])) {
+      PYTHON_FT_CACHE.set(key, false);
+    }
+  }
+  return PYTHON_FT_CACHE.get(key) === true;
+}
+
+function hasExplicitGilArg(args) {
+  if (!Array.isArray(args)) return false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = String(args[i]);
+    if (arg.startsWith("-Xgil=")) return true;
+    if (arg === "-X" && i + 1 < args.length && String(args[i + 1]).startsWith("gil=")) return true;
+  }
+  return false;
+}
+
+// Never pass -X gil=0 to a GIL-only build: CPython exits fatally in config_read_gil.
+export function resolvePythonGilArgs(python, env = process.env) {
+  if (hasExplicitGilArg(python?.args)) return [];
+  if (!isFreeThreadedPython(python)) return [];
+  const recGil = String(env.RECURSION_PYTHON_GIL ?? "").trim();
+  const pyGil = String(env.PYTHON_GIL ?? "").trim();
+  const forceFt = String(env.RECURSION_FREE_THREADED ?? "").trim() === "1";
+  if (recGil === "1" && !forceFt) return ["-X", "gil=1"];
+  if (recGil === "0" || forceFt) return ["-X", "gil=0"];
+  if (pyGil === "1") return [];
+  // Keep the child free-threaded even if an extension lacks Py_MOD_GIL_NOT_USED.
+  return ["-X", "gil=0"];
 }
 
 export function findPythonExecutable(env = process.env, platform = process.platform) {
@@ -145,7 +192,7 @@ export function findPythonExecutable(env = process.env, platform = process.platf
   }
   const seen = new Set();
   for (const cand of candidates) {
-    const key = `${cand.command}\0${cand.args.join("\0")}`;
+    const key = pythonCacheKey(cand.command, cand.args);
     if (seen.has(key)) continue;
     seen.add(key);
     if (probePythonCandidate(cand.command, cand.args)) {
@@ -171,7 +218,9 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
     PYTHONUTF8: "1",
     PYTHONDONTWRITEBYTECODE: "1",
   };
-  const child = spawn(python.command, [...python.args, "-X", "utf8", "-B", LIVE_GUI_SERVER], {
+  const baseArgs = Array.isArray(python.args) ? python.args : [];
+  const gilArgs = resolvePythonGilArgs(python, env);
+  const child = spawn(python.command, [...baseArgs, ...gilArgs, "-X", "utf8", "-B", LIVE_GUI_SERVER], {
     cwd: repoRoot,
     env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],
@@ -260,6 +309,9 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
     cookieName: typeof ready.cookie_name === "string" && ready.cookie_name ? ready.cookie_name : "recursion_device",
     platform: ready.platform,
     python: python.command,
+    gilEnabled: typeof ready.gil_enabled === "boolean" ? ready.gil_enabled : true,
+    pythonVersion: typeof ready.python_version === "string" ? ready.python_version : null,
+    ready,
     close,
   };
 }

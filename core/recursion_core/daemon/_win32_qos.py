@@ -81,7 +81,8 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
 def enter_daemon_gc_tuning() -> bool:
     """Raise GC thresholds for a live daemon; refcounted, pair with ``leave``.
 
-    A caller-set gen0 threshold of 0 is left untouched.
+    A caller-set gen0 threshold of 0 is left untouched. Free-threaded builds
+    raise gen0 to 250000 so stop-the-world cyclic passes stay out of RPC bursts.
     """
     global _GC_ACTIVE, _GC_SAVED_THRESHOLD, _GC_MODIFIED
     with _GC_LOCK:
@@ -91,7 +92,7 @@ def enter_daemon_gc_tuning() -> bool:
             t0, t1, t2 = _GC_SAVED_THRESHOLD
             if t0 > 0:
                 if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
-                    target = (max(t0, 50000), t1, t2)
+                    target = (max(t0, 250000), t1, t2)
                 else:
                     target = (max(t0, 10000), max(t1, 20), max(t2, 20))
                 if target != _GC_SAVED_THRESHOLD:

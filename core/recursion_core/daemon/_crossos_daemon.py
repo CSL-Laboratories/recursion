@@ -16,7 +16,7 @@ from recursion_core.control.registry import EMPTY
 from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
 from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
-from ._crossos_registry import CrossOSObservedRow
+from ._crossos_registry import CrossOSObservedRow, _read_field, _read_observed
 from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
 
 _RESULT_BYTES = 65536
@@ -134,19 +134,23 @@ class CrossOSDaemonRegistry:
                 return cached
         if self._reconciler is not None:
             self._reconciler.reconcile_run(run_id)
-        meta = self._registry.get_meta(run_id) or {}
-        obs = meta.get("observed")
-        if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
+        return self._get_observed(run_id)
+
+    def _get_observed(self, run_id: str) -> CrossOSObservedRow:
+        row = _read_observed(self._registry, run_id)
+        if row is None:
             raise KeyError(run_id)
-        return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")),
-                                  str(obs.get("unit") or meta.get("cgroup") or ""),
-                                  bool(obs.get("stop_requested")), obs.get("exit_code"))
+        return row
 
     def all(self) -> dict[str, CrossOSObservedRow]:
         rows: dict[str, CrossOSObservedRow] = {}
         with self._lock:
             rows.update(self._in_mem)
-        for rid in self._registry.all_meta() if self._registry is not None else ():
+        if self._registry is None:
+            return rows
+        ids = (self._registry.meta_run_ids() if callable(getattr(type(self._registry), "meta_run_ids", None))
+               else self._registry.all_meta())
+        for rid in ids:
             if rid not in rows:
                 with contextlib.suppress(KeyError):
                     rows[rid] = self.get(rid)
@@ -177,8 +181,11 @@ class CrossOSDaemonRegistry:
             row = replace(cur_row, state=new_state, detail=detail, exit_code=eff_code)
             if in_process_run_id(row.unit) is not None:
                 if new_state == "terminated" and detail == "in_process_ended" and eff_code is None:
-                    meta = self._registry.get_meta(run_id) if self._registry is not None else None
-                    if isinstance(meta, dict) and meta.get("result") is not None:
+                    if callable(getattr(type(self._registry), "has_meta_field", None)):
+                        has_result = self._registry.has_meta_field(run_id, "result")
+                    else:
+                        has_result = _read_field(self._registry, run_id, "result") is not None
+                    if has_result:
                         self._pending_persist.discard(run_id)
                         self._registry.save_observation(run_id, observed=asdict(row), cgroup=row.unit)
                         self._in_mem.pop(run_id, None)
@@ -207,11 +214,22 @@ class CrossOSDaemonRegistry:
         with self._lock:
             if run_id not in self._pending_persist:
                 return False
+            row = self._in_mem.get(run_id)
+            if row is None:
+                self._pending_persist.discard(run_id)
+                return False
+            observed = asdict(row)
+            enqueued = (
+                getattr(self._registry, "_defer_ephemeral_runs", False)
+                and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
+                and not self._registry.is_durable_inproc(run_id)
+                and self._registry.enqueue_ephemeral_observation(run_id, observed=observed, result=result, cgroup=row.unit)
+            )
             self._pending_persist.discard(run_id)
-            row = self._in_mem.pop(run_id, None)
-        if row is None:
-            return False
-        self._registry.save_observation(run_id, observed=asdict(row), result=result, cgroup=row.unit)
+            self._in_mem.pop(run_id)
+            if enqueued:
+                return True
+        self._registry.save_observation(run_id, observed=observed, result=result, cgroup=row.unit)
         return True
 
     def flush_pending(self) -> None:
@@ -248,10 +266,8 @@ class CrossOSDaemonRegistry:
             cached = self._in_mem.get(run_id)
             if cached is not None and cached.unit:
                 return run_id, cached.unit
-        meta = self._registry.get_meta(run_id) if self._registry is not None else None
-        if not meta or not meta.get("cgroup"):
-            return None
-        return run_id, meta["cgroup"]
+        cgroup = _read_field(self._registry, run_id, "cgroup") if self._registry is not None else None
+        return (run_id, cgroup) if cgroup else None
 
 
 class CrossOSProcessManager:
@@ -260,9 +276,16 @@ class CrossOSProcessManager:
         self._reconciler, self._observations = reconciler, observations
 
     def _run_id(self, unit: str) -> str:
-        for rid, meta in self._registry.all_meta().items():
-            if unit in (rid, meta.get("cgroup"), (meta.get("observed") or {}).get("unit")):
-                return rid
+        if callable(getattr(type(self._registry), "meta_run_ids", None)):
+            for rid in self._registry.meta_run_ids():
+                if rid == unit or _read_field(self._registry, rid, "cgroup") == unit:
+                    return rid
+                if (_read_field(self._registry, rid, "observed") or {}).get("unit") == unit:
+                    return rid
+        else:
+            for rid, meta in self._registry.all_meta().items():
+                if unit in (rid, meta.get("cgroup"), (meta.get("observed") or {}).get("unit")):
+                    return rid
         name = Path(unit).name
         if name.startswith("recursion-run-") and name.endswith(".service"):
             return name[len("recursion-run-"):-len(".service")]
@@ -270,11 +293,16 @@ class CrossOSProcessManager:
 
     def unit_identity(self, unit: str) -> tuple[str, int]:
         rid = self._run_id(unit)
-        meta = self._registry.get_meta(rid) or {}
+        if callable(getattr(type(self._registry), "get_meta_field", None)):
+            group = self._registry.get_meta_field(rid, "cgroup")
+            stored_pid = self._registry.get_meta_field(rid, "pid")
+        else:
+            meta = self._registry.get_meta(rid) or {}
+            group, stored_pid = meta.get("cgroup"), meta.get("pid")
         with self._kill_tree._lock:
             entry = next((e for e in self._kill_tree._runs.values() if e.run_id == rid or e.cgroup == unit), None)
             pid = getattr(entry.process, "pid", 0) if entry is not None else 0
-        return str(meta.get("cgroup") or (entry.cgroup if entry else "")), int(meta.get("pid") or pid or 0)
+        return str(group or (entry.cgroup if entry else "")), int(stored_pid or pid or 0)
 
     def pid_alive(self, pid: int) -> bool | None:
         if type(pid) is not int or pid <= 0:

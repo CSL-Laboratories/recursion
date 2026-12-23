@@ -345,6 +345,44 @@ class Win32RevocationStoreHardeningTests(unittest.TestCase):
         finally:
             host.close()
 
+    def _describe_file(self, path: Path):
+        from recursion_core.win32 import _api as wapi
+
+        real = wapi.Api()
+        fh = wapi._kernel32.CreateFileW(
+            str(path), wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL, wapi.FILE_SHARE_ALL, None,
+            wapi.OPEN_EXISTING, wapi.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        self.assertNotIn(fh, (None, 0, wapi._INVALID), str(path))
+        try:
+            return real.describe(fh), real.links(fh), real.current_user_sid()
+        finally:
+            real.release_handle(fh)
+
+    def _assert_sidecar_tamper_refused(self, name: str) -> None:
+        side = self.store_dir / name
+        link = self.state / (name.replace(".", "_") + "-link")
+        with self.subTest(side=name, tamper="widened_dacl"):
+            try:
+                _write_protected_file(self.store_dir, name, b"")
+                _icacls(side, "/grant", _EVERYONE + ":(R,W)")
+                self._assert_refused()
+            finally:
+                if side.exists():
+                    try:
+                        _icacls(side, "/remove:g", _EVERYONE)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                side.unlink(missing_ok=True)
+        with self.subTest(side=name, tamper="hard_linked"):
+            try:
+                _write_protected_file(self.store_dir, name, b"")
+                os.link(side, link)
+                self._assert_refused()
+            finally:
+                link.unlink(missing_ok=True)
+                side.unlink(missing_ok=True)
+
     def test_new_store_has_strict_user_only_dacl(self) -> None:
         from recursion_core.win32 import _api as wapi
         from recursion_core.win32 import paths as wpaths
@@ -397,6 +435,43 @@ class Win32RevocationStoreHardeningTests(unittest.TestCase):
         finally:
             link.unlink(missing_ok=True)
             side.unlink(missing_ok=True)
+
+    def test_tampered_wal_and_shm_sidecars_fail_closed(self) -> None:
+        for name in ("revoked.sqlite3-wal", "revoked.sqlite3-shm"):
+            self._assert_sidecar_tamper_refused(name)
+
+    def test_harden_crossos_revocation_sidecars_enforces_user_only_dacl(self) -> None:
+        from recursion_core.win32 import paths as wpaths
+
+        sidecars = (self.store_dir / "revoked.sqlite3-wal", self.store_dir / "revoked.sqlite3-shm")
+        host = self._build()  # keep open: SQLite holds -wal/-shm on disk only while connected
+        try:
+            for side in sidecars:
+                self.assertTrue(side.is_file(), side)
+                seen, links, sid = self._describe_file(side)
+                self.assertFalse(seen.is_reparse, side)
+                self.assertFalse(seen.is_dir, side)
+                self.assertEqual(links, 1, side)
+                self.assertTrue(wpaths.user_only_dacl(seen.dacl, sid), seen.dacl)
+        finally:
+            host.close()
+        # Regression catch: with hardening a no-op, raw SQLite-made side files fail user_only_dacl.
+        try:
+            with mock.patch.object(xplug, "harden_crossos_revocation_sidecars", return_value=None):
+                host = self._build()
+                try:
+                    for side in sidecars:
+                        self.assertTrue(side.is_file(), side)
+                        seen, _links, sid = self._describe_file(side)
+                        self.assertFalse(wpaths.user_only_dacl(seen.dacl, sid), seen.dacl)
+                finally:
+                    host.close()
+        finally:
+            for side in sidecars:
+                try:
+                    side.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

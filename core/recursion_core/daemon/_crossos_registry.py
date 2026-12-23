@@ -9,6 +9,7 @@ Win32 DACL / POSIX ``0600`` hardening. Emits ONLY canonical ``control/recovery.p
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -29,6 +30,9 @@ from recursion_core.daemon._crossos_proc import (
     win32_open_verified_job_leader, win32_open_verified_tree_handles,
 )
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
+from recursion_core.daemon._ephem_sqlite_flusher import (
+    EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _meta_row_args,
+)
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
 from recursion_core.hostos.persistence import is_native_win32
@@ -45,6 +49,27 @@ class CrossOSObservedRow:
     unit: str
     stop_requested: bool = False
     exit_code: int | None = None
+
+
+def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
+    obs = meta.get("observed") if isinstance(meta, dict) else None
+    if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
+        return None
+    return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
+                              bool(obs.get("stop_requested")), obs.get("exit_code"))
+
+
+def _read_observed(registry, run_id: str) -> CrossOSObservedRow | None:
+    if callable(getattr(type(registry), "get_meta_observed", None)):
+        return registry.get_meta_observed(run_id)
+    return _observed_row(registry.get_meta(run_id))
+
+
+def _read_field(registry, run_id: str, field: str) -> Any:
+    if callable(getattr(type(registry), "get_meta_field", None)):
+        return registry.get_meta_field(run_id, field)
+    meta = registry.get_meta(run_id)
+    return meta.get(field) if isinstance(meta, dict) else None
 
 
 def adopt_persisted_process(
@@ -156,6 +181,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                  defer_ephemeral_runs: bool = False) -> None:
         self._db_lock = threading.RLock()
         self._state_lock = threading.RLock()
+        self._closed = False
+        self._ephem_flusher = EphemeralSqliteFlusher(self._db_lock, self._flush_ephemeral_batch_locked)
         self._ephemeral_sync_tls = threading.local()
         self._conn: sqlite3.Connection | None = None
         self._initialized = False
@@ -254,65 +281,62 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                     with contextlib.suppress(sqlite3.Error): dead.close()
                     if not isinstance(rexc, sqlite3.Error): raise
 
-    def _store(self, rec: dict) -> None:
-        if self._initialized:
-            rid, state = rec["run_id"], rec.get("state")
-            is_ephem_scope = not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0
-            if (
-                self._defer_ephemeral_runs
-                and is_in_process_engine(rec.get("engine"))
-                and state in ("starting", "running")
-                and is_ephem_scope
-            ):
-                commit_now = False
+    @contextlib.contextmanager
+    def _durable_write(self, run_id: str):
+        # Fence this id before draining so no stale snapshot can follow the write.
+        with self._db_lock:
+            with self._state_lock:
+                cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+                self._committing_meta.add(run_id)
+            try:
+                self._drain_ephemeral_locked(relax=False)
+                yield cur
+            finally:
                 with self._state_lock:
+                    self._committing_meta.discard(run_id)
+
+    def _store(self, rec: dict) -> None:
+        if not self._initialized:
+            return super()._store(rec)
+        rid, state = rec["run_id"], rec.get("state")
+        active = is_in_process_engine(rec.get("engine")) and state in ("starting", "running")
+        ephemeral = active and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0)
+        if self._defer_ephemeral_runs and ephemeral:
+            with self._state_lock:
+                if self._closed:
+                    raise events_db.StoreError("store_closed")
+                obs = self._meta.get(rid, {}).get("observed")
+                terminal = isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot")
+                defer = state == "starting" or (rid not in self._committing_meta and not terminal)
+                if defer:
                     if state == "running":
-                        obs = (self._meta.get(rid) or {}).get("observed")
-                        if rid in self._committing_meta or (
-                            isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot")
-                        ):
-                            commit_now = True
-                        else:
-                            self._deferred_runs[rid] = _copy_record(rec)
+                        self._deferred_runs[rid] = _copy_record(rec)
                     else:
                         self._deferred_runs.pop(rid, None)
-                if not commit_now:
-                    super()._store(rec)
-                    return
-            payload, now = json.dumps(rec, sort_keys=True), time.time()
-            ephemeral = is_in_process_engine(rec.get("engine")) and state in ("starting", "running") and is_ephem_scope
-            with self._db_lock:
-                with self._state_lock:
-                    self._deferred_runs.pop(rid, None)
-                    if is_in_process_engine(rec.get("engine")) and state in ("starting", "running") and not is_ephem_scope:
-                        self._durable_inproc_runs.add(rid)
-                    else:
-                        self._durable_inproc_runs.discard(rid)
-                    base_meta = dict(self._meta.get(rid) or {"run_id": rid}) if state == "stopped" else None
-                stopped_meta: dict[str, Any] | None = None
-                def _write_run() -> None:
-                    nonlocal stopped_meta
-                    self._conn.execute(
-                        "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
-                        "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
-                        (rid, payload, now),
+            if defer:
+                return super()._store(rec)
+        payload = json.dumps(rec, sort_keys=True)
+        with self._durable_write(rid) as cur:
+            def _write_run() -> None:
+                self._conn.execute(_RUN_UPSERT, (rid, payload, time.time()))
+                if state == "stopped":
+                    cg = cur["cgroup"] = rec.get("cgroup") or cur.get("cgroup") or ""
+                    prev = cur.get("observed")
+                    cur["observed"] = (
+                        {**prev, "unit": cg or prev.get("unit", ""), "stop_requested": True}
+                        if isinstance(prev, dict) and prev.get("state") in ("terminated", "lost_reboot")
+                        else {"state": "terminated", "detail": "stopped", "unit": cg, "stop_requested": True}
                     )
-                    if state == "stopped":
-                        cur = dict(base_meta) if base_meta is not None else {"run_id": rid}
-                        cg = rec.get("cgroup") or cur.get("cgroup") or ""
-                        cur["cgroup"] = cg
-                        prev = cur.get("observed") if isinstance(cur.get("observed"), dict) else {}
-                        cur["observed"] = (
-                            {**prev, "unit": cg or prev.get("unit", ""), "stop_requested": True}
-                            if prev.get("state") in ("terminated", "lost_reboot")
-                            else {"state": "terminated", "detail": "stopped", "unit": cg, "stop_requested": True}
-                        )
-                        self._persist_meta_locked(rid, cur, commit=False)
-                        stopped_meta = cur
-                self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
-                if stopped_meta is not None:
-                    with self._state_lock:
-                        self._meta[rid] = _copy_record(stopped_meta)
+                    self._persist_meta_locked(rid, cur, commit=False)
+            self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
+            with self._state_lock:
+                self._deferred_runs.pop(rid, None)
+                if active and not ephemeral:
+                    self._durable_inproc_runs.add(rid)
+                else:
+                    self._durable_inproc_runs.discard(rid)
+                if state == "stopped":
+                    self._meta[rid] = cur
         super()._store(rec)
 
     def save_process_meta(
@@ -320,9 +344,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         cgroup: str | None, observed: dict[str, Any] | None = None,
         member_pids: list[tuple[int, str]] | None = None, job_name: str | None = None,
     ) -> None:
-        with self._db_lock:
-            with self._state_lock:
-                cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+        with self._durable_write(run_id) as cur:
             cur.update(pid=pid, process_create_time=process_create_time, pgid=pgid, cgroup=cgroup)
             prev_obs = cur.get("observed")
             if observed is not None and not (
@@ -330,101 +352,115 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             ):
                 cur["observed"] = _copy_record(observed)
             if member_pids is not None:
-                cur["member_pids"] = list(member_pids)
-                cur["clean_shutdown"] = False
+                cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(list(member_pids)), False
             if job_name is not None:
                 cur["job_name"] = job_name
             self._persist_meta_locked(run_id, cur)
 
     def save_member_pids(self, run_id: str, member_pids: list[tuple[int, str]], *, clean_shutdown: bool = False) -> None:
-        with self._db_lock:
+        with self._durable_write(run_id) as cur:
             norm, clean = list(member_pids), bool(clean_shutdown)
-            with self._state_lock:
-                existing = self._meta.get(run_id)
-                if existing is not None and "member_pids" in existing and existing["member_pids"] == norm and bool(existing.get("clean_shutdown")) == clean: return
-                cur = dict(existing or {"run_id": run_id})
-            cur["member_pids"], cur["clean_shutdown"] = norm, clean
+            if cur.get("member_pids") == norm and bool(cur.get("clean_shutdown")) == clean:
+                return
+            cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(norm), clean
             self._persist_meta_locked(run_id, cur)
+
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
-        with self._db_lock:
-            with self._state_lock:
-                cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+        with self._durable_write(run_id) as cur:
             cur["clean_shutdown"] = bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
+
     def save_observation(self, run_id: str, *, observed: dict[str, Any] | None = None,
                          result: dict[str, Any] | None = None, exit_code: int | None = None,
                          cgroup: str | None = None) -> None:
-        obs_copy = _copy_record(observed) if observed is not None else None
-        res_copy = _copy_record(result) if result is not None else None
-        obs_s = json.dumps(obs_copy, sort_keys=True) if obs_copy is not None else None
-        res_s = json.dumps(res_copy, sort_keys=True) if res_copy is not None else None
-        with self._db_lock:
-            with self._state_lock:
-                existing = self._meta.get(run_id)
-                if obs_copy is None and (not isinstance(existing, dict) or not isinstance(existing.get("observed"), dict)):
-                    return
-                cur = dict(existing or {"run_id": run_id})
+        obs = _copy_record(observed) if observed is not None else None
+        res = _copy_record(result) if result is not None else None
+        obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
+        res_s = json.dumps(res, sort_keys=True) if res is not None else None
+        with self._durable_write(run_id) as cur:
+            if obs is None and not isinstance(cur.get("observed"), dict):
+                return
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
-            if obs_copy is not None: cur["observed"] = obs_copy
-            if res_copy is not None: cur["result"] = res_copy
+            if obs is not None: cur["observed"] = obs
+            if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = int(exit_code)
-            self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s, copy_cur=False)
+            self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s)
 
-    def _persist_meta_locked(
-        self, run_id: str, cur: dict[str, Any], *, commit: bool = True,
-        obs_s: str | None = None, res_s: str | None = None, copy_cur: bool = True,
-    ) -> None:
+    def _persist_meta_locked(self, run_id: str, cur: dict, *, commit: bool = True,
+                             obs_s: str | None = None, res_s: str | None = None) -> None:
         if self._conn is None: return
-        obs = cur.get("observed")
-        if obs_s is None and obs is not None: obs_s = json.dumps(obs, sort_keys=True)
-        if res_s is None and cur.get("result") is not None: res_s = json.dumps(cur["result"], sort_keys=True)
-        mem_list, clean_sd, job_name = (cur.get("member_pids") or []), bool(cur.get("clean_shutdown")), cur.get("job_name")
-        mem_s: str | None = None
-        if mem_list or clean_sd or job_name:
-            payload_mem: dict[str, Any] = {"clean_shutdown": clean_sd, "members": [[int(p), str(ct)] for p, ct in mem_list]}
-            if isinstance(job_name, str) and job_name: payload_mem["job_name"] = job_name
-            mem_s = json.dumps(payload_mem, sort_keys=True)
-        sql = (
-            "INSERT INTO crossos_run_meta(run_id, pid, process_create_time, pgid, cgroup, "
-            "observed_json, result_json, exit_code, member_pids_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(run_id) DO UPDATE SET pid=excluded.pid, process_create_time=excluded.process_create_time, "
-            "pgid=excluded.pgid, cgroup=excluded.cgroup, observed_json=excluded.observed_json, "
-            "result_json=excluded.result_json, exit_code=excluded.exit_code, "
-            "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
-        )
-        args = (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
-                obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
+        args = _meta_row_args(run_id, cur, obs_s, res_s)
         if not commit:
-            self._conn.execute(sql, args)
+            self._conn.execute(_META_UPSERT, args)
             return
+        obs = cur.get("observed")
         is_stop = isinstance(obs, dict) and bool(obs.get("stop_requested"))
         relax = in_process_run_id(cur.get("cgroup")) is not None and not is_stop
         with self._state_lock:
-            self._committing_meta.add(run_id)
             deferred_run = self._deferred_runs.get(run_id)
-        committed = False
-        try:
-            def _write_both() -> None:
-                if deferred_run is not None:
-                    self._conn.execute(
-                        "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
-                        "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
-                        (run_id, json.dumps(deferred_run, sort_keys=True), args[-1]),
-                    )
-                self._conn.execute(sql, args)
-            self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=_write_both)
-            committed = True
-        finally:
-            with self._state_lock:
-                self._committing_meta.discard(run_id)
-                if committed:
-                    if deferred_run is not None and self._deferred_runs.get(run_id) is deferred_run:
-                        self._deferred_runs.pop(run_id, None)
-                    self._meta[run_id] = _copy_record(cur) if copy_cur else cur
-
-    def is_durable_inproc(self, run_id: str) -> bool:
+        def _write_both() -> None:
+            if deferred_run is not None:
+                self._conn.execute(_RUN_UPSERT, (run_id, json.dumps(deferred_run, sort_keys=True), args[-1]))
+            self._conn.execute(_META_UPSERT, args)
+        self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=_write_both)
         with self._state_lock:
-            return run_id in self._durable_inproc_runs
+            if deferred_run is not None and self._deferred_runs.get(run_id) is deferred_run:
+                self._deferred_runs.pop(run_id, None)
+            self._meta[run_id] = cur
+
+    def _flush_ephemeral_batch_locked(self, batch: list[_Entry], relax: bool) -> None:
+        def _write_batch() -> None:
+            now = time.time()
+            self._conn.executemany(_RUN_UPSERT, (
+                (rid, json.dumps(run, sort_keys=True), now) for rid, _, run in batch if run is not None
+            ))
+            self._conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
+        self._commit_with_sync_locked(relax=relax, err_prefix="runs_ephem_flush", write_fn=_write_batch)
+
+    def _drain_ephemeral_locked(self, *, relax: bool = False) -> None:
+        self._ephem_flusher.flush_locked(relax=relax)
+    def flush_ephemeral(self) -> None:
+        with self._db_lock: self._drain_ephemeral_locked(relax=False)
+
+    def enqueue_ephemeral_observation(self, run_id: str, *, observed: dict[str, Any],
+                                      result: dict[str, Any] | None = None, exit_code: int | None = None,
+                                      cgroup: str | None = None) -> bool:
+        obs, res = _copy_record(observed), (_copy_record(result) if result is not None else None)
+        with self._state_lock:
+            if not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs or run_id in self._committing_meta:
+                return False
+            if self._closed: raise events_db.StoreError("store_closed")
+            cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+            if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
+            cur["observed"] = obs
+            if res is not None: cur["result"] = res
+            if exit_code is not None: cur["exit_code"] = int(exit_code)
+            self._meta[run_id] = cur
+            def_run = self._deferred_runs.pop(run_id, None)
+            enqueued, need_start = self._ephem_flusher.enqueue_locked_state(run_id, cur, def_run)
+            if not enqueued:
+                if def_run is not None: self._deferred_runs[run_id] = def_run
+                raise events_db.StoreError("store_closed")
+        if need_start: self._ephem_flusher.ensure_worker_started()
+        return True
+
+    def get_meta_observed(self, run_id: str) -> CrossOSObservedRow | None:
+        with self._state_lock: return _observed_row(self._meta.get(run_id))
+    def get_meta_field(self, run_id: str, field: str, default: Any = None) -> Any:
+        with self._state_lock:
+            item = self._meta.get(run_id)
+            if item is None or field not in item: return default
+            value = item[field]
+            if value is None or isinstance(value, (str, int, float, bool)): return value
+            return _copy_record(value) if isinstance(value, dict) else copy.deepcopy(value)
+    def has_meta_field(self, run_id: str, field: str) -> bool:
+        with self._state_lock:
+            item = self._meta.get(run_id)
+            return item is not None and item.get(field) is not None
+    def meta_run_ids(self) -> tuple[str, ...]:
+        with self._state_lock: return tuple(self._meta)
+    def is_durable_inproc(self, run_id: str) -> bool:
+        with self._state_lock: return run_id in self._durable_inproc_runs
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._state_lock:
             item = self._meta.get(run_id)
@@ -437,27 +473,32 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             return any(rec.get("state") == "stop_pending" for rec in self._runs.values())
 
     def close(self) -> None:
-        with self._db_lock:
-            with self._state_lock:
-                pending = list(self._deferred_runs.items()) if self._conn is not None else []
-                if pending:
-                    self._deferred_runs.clear()
-                self._durable_inproc_runs.clear()
-            if self._conn is not None and pending:
-                now = time.time()
-                with contextlib.suppress(events_db.StoreError, sqlite3.Error):
-                    self._commit_with_sync_locked(
-                        relax=False, err_prefix="runs_db_close",
-                        write_fn=lambda: self._conn.executemany(
-                            "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
-                            "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
-                            [(rid, json.dumps(r, sort_keys=True), now) for rid, r in pending],
-                        ),
-                    )
-            conn, self._conn = self._conn, None
-            if conn is not None:
-                with contextlib.suppress(sqlite3.Error): conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                with contextlib.suppress(sqlite3.Error): conn.close()
+        worker = None
+        try:
+            with self._db_lock:
+                with self._state_lock:
+                    self._closed = True
+                    self._durable_inproc_runs.clear()
+                    pending = list(self._deferred_runs.items()) if self._conn is not None else []
+                worker = self._ephem_flusher.begin_close()
+                try:
+                    if self._conn is not None:
+                        with contextlib.suppress(events_db.StoreError, sqlite3.Error):
+                            self._drain_ephemeral_locked(relax=False)
+                        if pending:
+                            now = time.time()
+                            rows = [(rid, json.dumps(run, sort_keys=True), now) for rid, run in pending]
+                            with contextlib.suppress(events_db.StoreError, sqlite3.Error):
+                                self._commit_with_sync_locked(relax=False, err_prefix="runs_db_close",
+                                                              write_fn=lambda: self._conn.executemany(_RUN_UPSERT, rows))
+                                with self._state_lock: self._deferred_runs.clear()
+                finally:
+                    conn, self._conn = self._conn, None
+                    if conn is not None:
+                        with contextlib.suppress(sqlite3.Error): conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        with contextlib.suppress(sqlite3.Error): conn.close()
+        finally:
+            self._ephem_flusher.join(worker, timeout=2.0)
 
 
 class CrossOSExitReconciler:
@@ -591,9 +632,8 @@ class CrossOSExitReconciler:
             rec = self._registry.get(run_id)
             if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None:
                 return
-            meta = self._registry.get_meta(run_id)
-            obs_existing = meta.get("observed") if isinstance(meta, dict) else None
-            if isinstance(obs_existing, dict) and obs_existing.get("state") in ("terminated", "lost_reboot", "unknown"):
+            obs_existing = _read_observed(self._registry, run_id)
+            if obs_existing is not None and obs_existing.state in ("terminated", "lost_reboot", "unknown"):
                 return
             unk_obs = {"state": "unknown", "detail": "known handles exited; unverified tree", "unit": cgroup, "stop_requested": False}
             unk_res = {"status": "unknown", "detail": "known handles exited; unverified tree"}
@@ -607,9 +647,8 @@ class CrossOSExitReconciler:
             rec = self._registry.get(run_id)
             if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None:
                 return
-            meta = self._registry.get_meta(run_id)
-            obs_existing = meta.get("observed") if isinstance(meta, dict) else None
-            if isinstance(obs_existing, dict) and obs_existing.get("state") in ("terminated", "lost_reboot"):
+            obs_existing = _read_observed(self._registry, run_id)
+            if obs_existing is not None and obs_existing.state in ("terminated", "lost_reboot"):
                 return
             if exit_code == 0:
                 result: dict[str, Any] = {"status": "ok", "detail": "exit_code=0", "exit_code": 0}
@@ -696,8 +735,7 @@ class CrossOSExitReconciler:
     def reconcile_run(self, run_id: str) -> None:
         if self._reconcile_pending_record(self._registry.get(run_id)):
             return
-        meta = self._registry.get_meta(run_id)
-        cgroup = meta.get("cgroup") if isinstance(meta, dict) else None
+        cgroup = _read_field(self._registry, run_id, "cgroup")
         if isinstance(cgroup, str) and cgroup:
             self._kill_tree.poll_natural_exit(cgroup)
 
@@ -742,15 +780,10 @@ class CrossOSObservationRegistry:
 
     def get(self, run_id: str) -> CrossOSObservedRow:
         self._reconciler.reconcile_run(run_id)
-        meta = self._registry.get_meta(run_id)
-        obs = meta.get("observed") if isinstance(meta, dict) else None
-        if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
+        row = _read_observed(self._registry, run_id)
+        if row is None:
             raise KeyError(run_id)
-        return CrossOSObservedRow(
-            state=str(obs["state"]), detail=str(obs.get("detail", "")),
-            unit=str(obs.get("unit") or meta.get("cgroup") or ""),
-            stop_requested=bool(obs.get("stop_requested", False)), exit_code=obs.get("exit_code"),
-        )
+        return row
 
 
 __all__ = ["CrossOSExitReconciler", "CrossOSObservationRegistry", "CrossOSObservedRow",

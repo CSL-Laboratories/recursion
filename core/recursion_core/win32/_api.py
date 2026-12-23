@@ -62,6 +62,14 @@ _NATIVE_ADVAPI32 = isinstance(_advapi32, ctypes.CDLL)
 _NATIVE_WIN32_DLLS = _NATIVE_ADVAPI32 and isinstance(_ntdll, ctypes.CDLL) and isinstance(_kernel32, ctypes.CDLL)
 _UTF16_NAME_CACHE: dict[str, tuple[int, int, ctypes.Array]] = {}
 _UTF16_NAME_CACHE_MAX = 64
+_UTF16_TLS_MAX_BYTES = 508
+_HOT_UTF16_NAMES = frozenset({
+    "", "runs", "state", "runtime", "result.json", "result.json.tmp", "stdout.jsonl",
+    "control.endpoint.json", "control.endpoint.json.tmp", "crossos_runs.sqlite3", "crossos_runs.sqlite3-wal",
+    "crossos_runs.sqlite3-shm", "crossos_runs.sqlite3-journal", "events.sqlite3", "events.sqlite3-wal",
+    "events.sqlite3-shm", "events.sqlite3.lock", "manifest.json", "manifest.sig",
+})
+_DYNAMIC_UTF16_NAME = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{12,}", re.I)
 
 TOKEN_QUERY = 0x0008
 TokenUser = 1
@@ -243,6 +251,8 @@ _DEV_SIZE = ctypes.sizeof(_FILE_FS_DEVICE_INFORMATION)
 class _Scratch(threading.local):
     def __init__(self) -> None:
         self.us = _UNICODE_STRING()
+        self.name_buf = ctypes.create_string_buffer(512)
+        self.name_mv = memoryview(self.name_buf).cast("B")
         self.oa = _OBJECT_ATTRIBUTES(Length=_OA_SIZE, ObjectName=ctypes.pointer(self.us), Attributes=OBJ_CASE_INSENSITIVE)
         self.iosb = _IO_STATUS_BLOCK()
         self.handle = wintypes.HANDLE()
@@ -357,6 +367,13 @@ def _one_name(name: str) -> str:
     return name
 
 
+def _is_cacheable_utf16_name(name: str) -> bool:
+    return name in _HOT_UTF16_NAMES or (
+        len(name) <= 64 and "/" not in name and "\\" not in name
+        and not name.startswith(("run-", "run_", "flight-", "tmp", ".tmp")) and not _DYNAMIC_UTF16_NAME.search(name)
+    )
+
+
 def _utf16_name(name: str) -> tuple[int, int, ctypes.Array]:
     cached = _UTF16_NAME_CACHE.get(name)
     if cached is not None:
@@ -369,21 +386,26 @@ def _utf16_name(name: str) -> tuple[int, int, ctypes.Array]:
     maxbytes = nbytes + 2
     if maxbytes > 0xFFFF:
         raise Win32Refused("path_refused")
+    if not _is_cacheable_utf16_name(name):
+        if nbytes > _UTF16_TLS_MAX_BYTES:
+            return nbytes, maxbytes, ctypes.create_string_buffer(raw, maxbytes)
+        _TLS.name_mv[:nbytes] = raw
+        _TLS.name_mv[nbytes:maxbytes] = b"\x00\x00"
+        return nbytes, maxbytes, _TLS.name_buf
     entry = (nbytes, maxbytes, ctypes.create_string_buffer(raw, maxbytes))
-    if len(name) <= 128:
-        with _CACHE_LOCK:
-            if name not in _UTF16_NAME_CACHE and len(_UTF16_NAME_CACHE) >= _UTF16_NAME_CACHE_MAX:
-                _UTF16_NAME_CACHE.pop(next(iter(_UTF16_NAME_CACHE)))
-            _UTF16_NAME_CACHE[name] = entry
-    return entry
+    with _CACHE_LOCK:
+        if name not in _UTF16_NAME_CACHE and len(_UTF16_NAME_CACHE) >= _UTF16_NAME_CACHE_MAX:
+            victim = next((k for k in _UTF16_NAME_CACHE if k not in _HOT_UTF16_NAMES), None)
+            if victim is None:
+                return entry
+            del _UTF16_NAME_CACHE[victim]
+        return _UTF16_NAME_CACHE.setdefault(name, entry)
 
 
 def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
              sd: object = None, attributes: int = 0, share: int = FILE_SHARE_ALL) -> tuple[int, int | None]:
-    """``NtCreateFile`` of ``name`` relative to the handle ``root`` (no name: ``root`` itself again).
-
-    Returns ``(NTSTATUS, handle or None)``. The handle shares ``share`` (read, write and delete by default) and
-    is not inheritable.
+    """Open relative to root (empty name reopens root) with the given sharing flags.
+    Return (NTSTATUS, non-inheritable handle or None). The thread-local name is borrowed for one call.
     """
 
     if _NATIVE_WIN32_DLLS:

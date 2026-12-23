@@ -550,9 +550,7 @@ class _CrossOSRouteStarter(RouteStarter):
         except Exception:
             log.debug("control record unavailable for %s", run_id, exc_info=True)
         run["state"] = "ended"
-        obs = dict(run.get("observed") or {})
-        obs.update(state="terminated", detail="result_publish_failed")
-        run["observed"] = obs
+        run["observed"] = dict(run.get("observed") or {}, state="terminated", detail="result_publish_failed")
         run.pop("result", None)
         run.pop("output", None)
         # The lazy workspace service skips status events before its first run.start.
@@ -655,6 +653,7 @@ class _CrossOSRouteStarter(RouteStarter):
             if native_win32:
                 ok = self._publish_win32_inproc(ctx, path, raw)
             else:
+                durable = self._is_durable_inproc_ctx(ctx)
                 _clear_result_temp(tmp)
                 fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
                 opened = True
@@ -665,10 +664,18 @@ class _CrossOSRouteStarter(RouteStarter):
                         if n <= 0:
                             raise OSError("short_result_write")
                         view = view[n:]
+                    if durable:
+                        os.fsync(fd)
                 finally:
                     os.close(fd)
                 os.replace(tmp, path)
                 opened = False
+                if durable and hasattr(os, "O_DIRECTORY"):
+                    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+                    try:
+                        os.fsync(folder)
+                    finally:
+                        os.close(folder)
                 ok = True
             if ok:
                 ctx.process._result_written = True
@@ -729,8 +736,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
             for fb in (limits.get("fallback") if isinstance(limits, Mapping) else ()) or ():
                 if isinstance(fb, Mapping) and fb.get("engine") not in factories:
                     raise RoutesUnreadable(f"engine_not_wired:{fb.get('engine')}")
-        adapters = {}
-        inproc_launcher = None
+        adapters, inproc_launcher = {}, None
         for engine, factory in factories.items():
             entry = configured.get(engine)
             if engine == "recursion_loop":

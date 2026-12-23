@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import sqlite3
 import stat
@@ -20,6 +21,8 @@ from recursion_core.daemon._win32_result_publish import (
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import is_native_win32
+
+log = logging.getLogger("recursion_core.daemon.crossos_store")
 
 
 def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozenset[str], str]:
@@ -442,26 +445,78 @@ def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
         return None
 
 
+_WIN32_TRANSIENT_NTSTATUS = frozenset({0xC0000056, 0xC0000043, 0xC0000022, 0xC0000035})
+_WIN32_TRANSIENT_DOS_ERRORS = frozenset({5, 32, 33})
+_WIN32_CREATE_RETRY_DOS_ERRORS = frozenset({5, 32, 33, 80, 183})
+_WIN32_PUBLISH_DELAYS = (0.0, 0.0, 0.001, 0.002, 0.004, 0.008, 0.015, 0.025, 0.04, 0.06, 0.09, 0.12, 0.15)
+
+
+def _is_win32_transient_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _WIN32_TRANSIENT_DOS_ERRORS
+
+
 def _win32_create_result_tmp(dir_handle: Any) -> Any:
     from recursion_core.win32 import _api as wapi
 
-    return wapi._nt_open(
-        dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE,
-        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-        attributes=0x100, share=wapi.FILE_SHARE_ALL,
-    )[1]
+    opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
+    st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
+                          attributes=0x100, share=wapi.FILE_SHARE_ALL)
+    if h is not None:
+        return h
+    for delay in _WIN32_PUBLISH_DELAYS[:8]:
+        if st not in (0xC0000056, 0xC0000043, 0xC0000022):
+            break
+        time.sleep(delay)
+        st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
+                              attributes=0x100, share=wapi.FILE_SHARE_ALL)
+        if h is not None:
+            return h
+    log.warning("win32 result temp create failed (leaf=%s ntstatus=0x%08X)", "result.json.tmp", st)
+    return None
+
+
+_ORIG_WIN32_CREATE_RESULT_TMP = _win32_create_result_tmp
+
+
+def _win32_create_result_tmp_ex(dir_handle: Any) -> tuple[Any, str]:
+    """Use a fresh leaf if an outstanding reader pins the discarded slot."""
+    if _win32_create_result_tmp is not _ORIG_WIN32_CREATE_RESULT_TMP:
+        return _win32_create_result_tmp(dir_handle), "result.json.tmp"
+    from recursion_core.win32 import _api as wapi
+
+    leaf = "result.json.tmp"
+    opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
+    st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
+                          attributes=0x100, share=wapi.FILE_SHARE_ALL)
+    if h is not None:
+        return h, leaf
+    for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
+        if st not in _WIN32_TRANSIENT_NTSTATUS:
+            break
+        if st in (0xC0000056, 0xC0000035):  # STATUS_DELETE_PENDING or STATUS_OBJECT_NAME_COLLISION
+            leaf = f"result.durable.{attempt}.tmp"
+        if delay:
+            time.sleep(delay)
+        st, h = wapi._nt_open(dir_handle, leaf, 0x40100000, wapi.FILE_CREATE, opts,
+                              attributes=0x100, share=wapi.FILE_SHARE_ALL)
+        if h is not None:
+            return h, leaf
+    log.warning("win32 result temp create failed (leaf=%s ntstatus=0x%08X)", leaf, st)
+    return None, "result.json.tmp"
 
 
 def _win32_unlink_tmp(tmp_path: os.PathLike[str] | str) -> None:
-    for attempt in range(8):
+    delays = _WIN32_PUBLISH_DELAYS[:9]
+    for attempt in range(len(delays) + 1):
         try:
             os.unlink(tmp_path)
             return
         except FileNotFoundError:
             return
-        except PermissionError:
-            if attempt < 7:
-                time.sleep(0 if attempt < 2 else 0.0005 * (attempt - 1))
+        except OSError as exc:
+            if not _is_win32_transient_error(exc) or attempt == len(delays):
+                return
+            time.sleep(delays[attempt])
 
 
 def _win32_replace_result_file(
@@ -480,24 +535,31 @@ def _win32_replace_result_file(
         if not leaf or not rename_temp_handle_in_place(tmp_path.handle, leaf, replace_if_exists=False):
             raise OSError("in_handle_rename_failed")
         return
-    for attempt in range(8):
+    for attempt in range(len(_WIN32_PUBLISH_DELAYS) + 1):
         try:
             os.replace(tmp_path, dst_path)
             return
-        except PermissionError:
-            if attempt == 7:
+        except OSError as exc:
+            if not _is_win32_transient_error(exc) or attempt == len(_WIN32_PUBLISH_DELAYS):
                 raise
-            time.sleep(0 if attempt < 2 else 0.0005 * (attempt - 1))
+            time.sleep(_WIN32_PUBLISH_DELAYS[attempt])
 
 
 def _win32_publish_result_file(tmp_path: os.PathLike[str] | str, dst_path: os.PathLike[str] | str) -> None:
     """Publish a closed durable temp result file via hardlink (zero DELETE access) with replace fallback."""
-    try:
-        os.link(tmp_path, dst_path)
-    except OSError:
-        _win32_replace_result_file(tmp_path, dst_path)
-        return
-    _win32_unlink_tmp(tmp_path)
+    for attempt in range(len(_WIN32_PUBLISH_DELAYS) + 1):
+        try:
+            os.link(tmp_path, dst_path)
+        except FileExistsError:
+            break
+        except OSError as exc:
+            if not _is_win32_transient_error(exc) or attempt == len(_WIN32_PUBLISH_DELAYS):
+                break
+            time.sleep(_WIN32_PUBLISH_DELAYS[attempt])
+        else:
+            _win32_unlink_tmp(tmp_path)
+            return
+    _win32_replace_result_file(tmp_path, dst_path)
 
 
 _WIN32_FS_LOCK = threading.Lock()
@@ -518,7 +580,12 @@ def _get_win32_fs() -> dict[str, Any] | None:
         k32 = wapi._kernel32
         k32.WriteFile.restype = wintypes.BOOL
         k32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-        _WIN32_FS = {"ctypes": ctypes, "wintypes": wintypes, "wapi": wapi, "k32": k32, "invalid": wapi._INVALID}
+        flush_fn = getattr(k32, "FlushFileBuffers", None)
+        if flush_fn is not None:
+            flush_fn.restype = wintypes.BOOL
+            flush_fn.argtypes = [wintypes.HANDLE]
+        _WIN32_FS = {"ctypes": ctypes, "wintypes": wintypes, "wapi": wapi, "k32": k32,
+                     "invalid": wapi._INVALID, "flush": flush_fn}
         return _WIN32_FS
 
 
@@ -535,6 +602,14 @@ def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool
     return True
 
 
+def _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path, exc: OSError | None = None) -> None:
+    # Read the thread's last error before cleanup can overwrite it.
+    err = getattr(ctypes, "get_last_error", lambda: 0)() if exc is None else getattr(exc, "winerror", None)
+    log.warning("win32 result publish failed (phase=%s winerror=%s errno=%s error=%s tmp_leaf=%s dst=%s)",
+                phase, err, getattr(exc, "errno", None), type(exc).__name__ if exc is not None else None,
+                tmp_leaf, dst_path)
+
+
 def _win32_atomic_write_result_rel(
     dir_handle: int, payload: bytes, *, preopened_tmp: RenameCapableTempFile | int | None = None, path: Path | None = None,
     publish_hardlink: bool = False, published_slot: list[RenameCapableTempFile] | None = None,
@@ -542,36 +617,49 @@ def _win32_atomic_write_result_rel(
     """Consume a slot exactly once. Durable publication requires a conventional handle."""
     if publish_hardlink and isinstance(preopened_tmp, RenameCapableTempFile):
         _win32_delete_and_close(preopened_tmp)
+        log.warning("win32 result publish failed (phase=durable_slot_refused dst=%s)", path)
         return False
     fs = _get_win32_fs()
     if fs is None:
         if preopened_tmp is not None:
             _win32_delete_and_close(preopened_tmp)
+        log.warning("win32 result publish failed (phase=fs_unavailable dst=%s)", path)
         return False
+    tmp_leaf = "result.json.tmp"
     if preopened_tmp is None:
-        preopened_tmp = (_win32_create_result_tmp(dir_handle) if publish_hardlink
-                         else create_rename_capable_slot_tmp(dir_handle))
+        if publish_hardlink:
+            preopened_tmp, tmp_leaf = _win32_create_result_tmp_ex(dir_handle)
+        else:
+            preopened_tmp = create_rename_capable_slot_tmp(dir_handle)
+            if preopened_tmp is None:
+                log.warning("win32 result publish failed (phase=slot_create dst=%s)", path)
         if preopened_tmp is None:
             return False
     if not isinstance(preopened_tmp, RenameCapableTempFile):
-        return _win32_write_then_publish(fs, preopened_tmp, payload, path, publish_hardlink)
+        return _win32_write_then_publish(fs, preopened_tmp, payload, path, publish_hardlink, tmp_leaf=tmp_leaf)
 
     ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
     fh = preopened_tmp.handle
     renamed = closed_ok = False
     fallback_unlink = None
+    dst_path: Path | str | None = path
+    phase = "write"
     try:
-        wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
-        dst_path: Path | str | None = path
-        if wrote and dst_path is None:
+        if not _win32_write_all(k32, ctypes, wintypes, fh, payload):
+            _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path)
+            return False
+        if dst_path is None:
+            phase = "path"
             tmp_path = _win32_handle_path(fh)
-            if tmp_path is not None:
-                dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
-        if wrote and dst_path is not None:
-            _win32_replace_result_file(preopened_tmp, dst_path)
-            renamed = True
-    except OSError:
-        renamed = False
+            if tmp_path is None:
+                _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path)
+                return False
+            dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+        phase = "rename"
+        _win32_replace_result_file(preopened_tmp, dst_path)
+        renamed = True
+    except OSError as exc:
+        _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path, exc)
     finally:
         try:
             if not renamed and not mark_handle_delete_on_close(fh):
@@ -579,12 +667,14 @@ def _win32_atomic_write_result_rel(
         finally:
             try:
                 closed_ok = bool(k32.CloseHandle(fh))
-            except OSError:
-                pass
+                if not closed_ok:
+                    _win32_publish_warning(ctypes, "close", tmp_leaf, dst_path)
+            except OSError as exc:
+                _win32_publish_warning(ctypes, "close", tmp_leaf, dst_path, exc)
             finally:
                 if renamed and not closed_ok and not preopened_tmp.discard_renamed(dir_handle, path):
-                    import logging
-                    logging.getLogger(__name__).warning("renamed result file could not be rolled back after close failure")
+                    log.warning("renamed result file could not be rolled back after close failure (phase=rollback dst=%s)",
+                                dst_path)
         if fallback_unlink:
             _win32_unlink_tmp(fallback_unlink)
     if renamed and closed_ok and published_slot is not None:
@@ -594,30 +684,53 @@ def _win32_atomic_write_result_rel(
 
 def _win32_write_then_publish(
     fs: dict[str, Any], fh: int, payload: bytes, path: Path | None, publish_hardlink: bool,
+    *, tmp_leaf: str = "result.json.tmp",
 ) -> bool:
     """Close a conventional handle before exposing the file to readers."""
     ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
     tmp_path: Path | str | None = None
     dst_path: Path | str | None = path
     published = closed_ok = False
+    phase = "path"
     try:
         try:
-            tmp_path = path.with_name("result.json.tmp") if path is not None else _win32_handle_path(fh)
-            if tmp_path is not None and dst_path is None:
+            tmp_path = path.with_name(tmp_leaf) if path is not None else _win32_handle_path(fh)
+            if tmp_path is None:
+                _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path)
+                return False
+            if dst_path is None:
                 dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+            phase = "write"
             wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
+            if not wrote:
+                _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path)
+                return False
+            if publish_hardlink:
+                flush_fn = fs.get("flush")
+                if callable(flush_fn):
+                    phase = "flush"
+                    flushed = bool(flush_fn(fh))
+                    if not flushed:
+                        _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path)
+                        return False
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 closed_ok = bool(k32.CloseHandle(fh))
-        if not wrote or not closed_ok or tmp_path is None or dst_path is None:
+                if not closed_ok:
+                    _win32_publish_warning(ctypes, "close", tmp_leaf, dst_path)
+            except OSError as exc:
+                _win32_publish_warning(ctypes, "close", tmp_leaf, dst_path, exc)
+        if not closed_ok:
             return False
+        phase = "publish"
         if publish_hardlink:
             _win32_publish_result_file(tmp_path, dst_path)
         else:
             _win32_replace_result_file(tmp_path, dst_path)
         published = True
         return True
-    except OSError:
+    except OSError as exc:
+        _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path, exc)
         return False
     finally:
         if not published and tmp_path is not None:
@@ -626,21 +739,38 @@ def _win32_write_then_publish(
 
 def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: bool = False) -> bool:
     """Win32 atomic temp-create, write, close, and publish."""
-    tmp_path = path.with_name("result.json.tmp")
     fs = _get_win32_fs()
     if fs is None:
+        log.warning("win32 result publish failed (phase=fs_unavailable dst=%s)", path)
         return False
-    k32 = fs["k32"]
+    k32, ctypes = fs["k32"], fs["ctypes"]
+    leaf = "result.json.tmp"
+    tmp_path = path.with_name(leaf)
     handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
     if handle in (None, 0, fs["invalid"]):
-        return False
-    return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink)
+        err = getattr(ctypes, "get_last_error", lambda: 0)()
+        for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
+            if err not in _WIN32_CREATE_RETRY_DOS_ERRORS:
+                break
+            if err in (5, 80, 183):
+                leaf = f"result.durable.{attempt}.tmp"
+            if delay:
+                time.sleep(delay)
+            tmp_path = path.with_name(leaf)
+            handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
+            if handle not in (None, 0, fs["invalid"]):
+                break
+            err = getattr(ctypes, "get_last_error", lambda: 0)()
+        if handle in (None, 0, fs["invalid"]):
+            log.warning("win32 result temp create failed (leaf=%s winerror=%s dst=%s)", leaf, err, path)
+            return False
+    return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink, tmp_leaf=leaf)
 
 
 __all__ = [
     "CrossOSEventStore", "RUNS_DB_FILE", "_get_win32_fs", "_open_runs_sqlite",
     "_win32_atomic_write_result", "_win32_atomic_write_result_rel", "_win32_close_handle",
-    "_win32_create_result_tmp", "_win32_delete_and_close", "_win32_handle_path",
+    "_win32_create_result_tmp", "_win32_create_result_tmp_ex", "_win32_delete_and_close", "_win32_handle_path",
     "_win32_open_stdout_fd", "_win32_publish_result_file", "_win32_replace_result_file",
     "_win32_unlink_tmp", "open_crossos_event_store",
 ]

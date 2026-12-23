@@ -687,6 +687,15 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
 
                     self.assertEqual(rt.server.accepted, 1)
                     transport_kind = rt.transport_kind
+                    real_local_transport = transport_kind in ("unix", "loopback_auth") and rt.server.accepted >= 1
+                    starter = rt.control.starter
+                    no_injected_starter = getattr(starter, "_route_starter", None) is not None and not any(
+                        hasattr(v, "get") and callable(v.get("starter")) for v in getattr(starter, "_routes", {}).values())
+                    auto_exit_capture = bool(obs.state == "terminated" and obs.exit_code == 1 and
+                                             run_summary.get("promoted") and run_summary.get("source") == "daemon_run" and
+                                             st_live.get("tbw1_backend") == "sqlite_turnlog")
+                    event_store_backend = type(rt.store).__name__ if rt.store is not None else "none"
+                    kill_tree_backend = type(rt._kill_tree).__name__ if rt._kill_tree is not None else "none"
                     tbw1_path = rt.state_dir / "flight" / "daemon-flight_turns.tbw1.sqlite3"
                     self.assertTrue(tbw1_path.is_file())
             finally:
@@ -718,8 +727,17 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
         self.assertEqual(tbw1_rep.replayed_original_verdict.verdict, "FAIL")
         self.assertIsNotNone(tbw1_rep.corrected_verdict)
         self.assertEqual(tbw1_rep.corrected_verdict.verdict, "PASS")
+        tbw1_cold_verified = bool(tbw1_rep.detached_replay and tbw1_rep.replay_drift == 0.0 and
+                                  tbw1_rep.replayed_original_verdict.verdict == "FAIL" and
+                                  tbw1_rep.corrected_verdict is not None and tbw1_rep.corrected_verdict.verdict == "PASS")
         live_drifts.append(float(tbw1_rep.replay_drift))
 
+        self.assertTrue(real_local_transport)
+        self.assertTrue(no_injected_starter)
+        self.assertTrue(auto_exit_capture)
+        self.assertTrue(tbw1_cold_verified)
+        self.assertNotEqual(event_store_backend, "none")
+        self.assertNotEqual(kill_tree_backend, "none")
         max_live_drift = max(live_drifts)
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         live_metrics = {
@@ -729,13 +747,13 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
             "limit": 0.0,
             "unit": "err",
             "replays": len(live_drifts),
-            "real_local_transport": True,
-            "no_injected_starter": True,
-            "auto_exit_capture": True,
+            "real_local_transport": real_local_transport,
+            "no_injected_starter": no_injected_starter,
+            "auto_exit_capture": auto_exit_capture,
             "transport_kind": transport_kind,
-            "event_store_backend": "crossos_sqlite_event_store",
-            "kill_tree_backend": "crossos_kill_tree",
-            "tbw1_cold_verified": True,
+            "event_store_backend": event_store_backend,
+            "kill_tree_backend": kill_tree_backend,
+            "tbw1_cold_verified": tbw1_cold_verified,
             "sqlite_version": sqlite_ver,
             "sqlite_stubbed": sqlite_stubbed,
             "passed": max_live_drift == 0.0,

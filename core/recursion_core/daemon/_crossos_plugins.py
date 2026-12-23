@@ -6,6 +6,7 @@ import collections
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -15,6 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport.errors import InsecureSocketPath
+from recursion_core.daemon._crossos_plugin_host import (
+    CrossOSPluginLoaderHost, harden_crossos_revocation_sidecars, open_crossos_revocation_store,
+)
 from recursion_core.daemon._local_endpoint import is_native_win32
 
 if TYPE_CHECKING:
@@ -33,6 +37,7 @@ __all__ = [
     "compose_crossos_hooks",
     "default_crossos_plugin_config_dir",
     "load_crossos_signed_plugins",
+    "open_crossos_revocation_store",
     "wire_crossos_plugin_security",
 ]
 
@@ -124,10 +129,7 @@ def _get_win32_pool() -> _Win32PluginPool:
         with _WIN32_POOL_LOCK:
             pool = _WIN32_POOL
             if pool is None:
-                pool = _Win32PluginPool(
-                    max_workers=min(4, max(2, os.cpu_count() or 2)),
-                    idle_timeout_s=30.0,
-                )
+                pool = _Win32PluginPool(max_workers=min(4, max(2, os.cpu_count() or 2)), idle_timeout_s=30.0)
                 _WIN32_POOL = pool
     return pool
 
@@ -190,9 +192,36 @@ def build_crossos_plugin_host(
     plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
 ) -> PluginHost | None:
-    """Construct a real ``PluginHost`` on Linux, or ``None`` on Windows/macOS (Option A)."""
+    """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
-        return None
+        if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
+            return None
+        cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
+        plugins_root = cfg_dir / "plugins"
+        if not os.path.lexists(plugins_root):
+            return None
+        opts = dict(plugin_options or {})
+        gate, gil_probe = opts.get("gate"), opts.get("gil_probe")
+        from recursion_core.daemon.plugins import PluginRefused
+        from recursion_core.plugin_security import (
+            CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore,
+        )
+        try:
+            host, _loaded, _added = load_crossos_signed_plugins(
+                cfg_dir, state_dir=state_dir, gate=gate, require_free_threaded=True, gil_probe=gil_probe,
+            )
+            return host
+        except (SecurityRefused, PluginRefused) as exc:
+            health = CoreHealth()
+            if exc.code == "core_poisoned_gil_enabled":
+                health.poison("gil_enabled_after_load:crossos")
+            probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
+            empty_loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe)
+            detail = getattr(exc, "detail", "") or str(exc)
+            rec = {"source": str(plugins_root), "plugin_id": None, "state": "refused", "code": exc.code, "detail": detail,
+                   "findings": [{"stage": "daemon", "code": exc.code, "severity": "refuse", "detail": detail}]}
+            ver = f"unavailable: {detail}" if exc.code == "plugin_verification_unavailable" else "available"
+            return CrossOSPluginLoaderHost(empty_loader, health, probe, gate=gate, records=(rec,), verification=ver)
     state_path = Path(state_dir)
     cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
     opts = dict(plugin_options or {})
@@ -205,12 +234,7 @@ def build_crossos_plugin_host(
     return host_cls(cfg_dir, state_path, **opts)
 
 
-def wire_crossos_plugin_security(
-    hooks: control_hooks.Hooks,
-    *,
-    plugin_host: Any = None,
-    gil_probe: Any = None,
-) -> Any:
+def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any = None, gil_probe: Any = None) -> Any:
     """Enforce ``require_free_threaded=True`` with a real ``GilProbe`` on the composed daemon runtime.
 
     With no explicit probe the provider substitutes a real ``GilProbe`` when it applies the
@@ -223,11 +247,7 @@ def wire_crossos_plugin_security(
     if probe is None and GilProbe is not None:
         probe = GilProbe()
     health = plugin_host.health if plugin_host is not None else None
-    provider.configure_plugin_security(
-        health=health,
-        gil_probe=probe,
-        require_free_threaded=True,
-    )
+    provider.configure_plugin_security(health=health, gil_probe=probe, require_free_threaded=True)
     return provider
 
 
@@ -381,6 +401,7 @@ def _win32_verify_and_read_package_files(
     from recursion_core.plugin_security import Refused as SecurityRefused
     from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES
     from recursion_core.plugin_security.loader import _Win32PackageSnapshot
+    from recursion_core.win32.paths import Win32Refused
 
     artifact_bytes: bytes | None = None
     files_bytes: dict[str, bytes] = {}
@@ -399,7 +420,7 @@ def _win32_verify_and_read_package_files(
                         cached_h = win32_open_verified_subdir(
                             real, cur_h, seg, sid, allowed_owners, verified_volume_serial=vol_serial, list_dir=True,
                         )
-                    except InsecureSocketPath as exc:
+                    except (InsecureSocketPath, Win32Refused, OSError) as exc:
                         raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}/{'/'.join(prefix)}: {exc}") from None
                     open_subdirs[prefix] = cached_h
                 cur_h = cached_h
@@ -459,12 +480,13 @@ def _win32_prepare_one_plugin(
     from recursion_core.daemon.plugins import MANIFEST, SIGNATURE
     from recursion_core.plugin_security import Refused as SecurityRefused
     from recursion_core.plugin_security.limits import MAX_MANIFEST_BYTES
+    from recursion_core.win32.paths import Win32Refused
 
     try:
         pkg_h = win32_open_verified_subdir(
             real, root_h, dir_name, sid, allowed_owners, verified_volume_serial=vol_serial, list_dir=True,
         )
-    except InsecureSocketPath as exc:
+    except (InsecureSocketPath, Win32Refused, OSError) as exc:
         raise SecurityRefused("plugin_directory_untrusted", f"{dir_name}: {exc}") from None
     try:
         manifest_bytes = _win32_read_plugin_file(
@@ -487,16 +509,18 @@ def _win32_prepare_one_plugin(
 
 
 def _load_plugins_win32(
-    plugins_root: str, health: CoreHealth, probe: GilProbe,
-) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    plugins_root: str, health: CoreHealth, probe: GilProbe, *, revocation_store: str | None = None,
+) -> tuple[PluginLoader, dict[str, LoadedPlugin], Any]:
     from recursion_core.daemon._local_endpoint_win32 import win32_list_verified_dir, win32_open_verified_directory
     from recursion_core.daemon.plugins import INSTALL_FILE, MAX_INSTALL_BYTES
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
+    from recursion_core.win32.paths import Win32Refused
 
     try:
         real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root, list_dir=True)
-    except InsecureSocketPath as exc:
+    except (InsecureSocketPath, Win32Refused, OSError) as exc:
         raise SecurityRefused("plugin_directory_untrusted", f"{plugins_root}: {exc}") from None
+    trust: Any = None
     try:
         parallel = not probe.gil_enabled()
         raw_install = _win32_read_plugin_file(
@@ -504,7 +528,12 @@ def _load_plugins_win32(
             label=os.path.join(plugins_root, INSTALL_FILE), missing_ok=True, vol_serial=vol_serial,
         )
         install = _parse_install_bytes(raw_install, os.path.join(plugins_root, INSTALL_FILE))
-        trust = TrustStore(install["trusted_keys"])
+        try:
+            trust = TrustStore(install["trusted_keys"], revocation_store=revocation_store)
+        except (OSError, sqlite3.Error) as exc:
+            raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
+        # SQLite may have just made -wal/-shm with the token default DACL; protect them (``trust`` closes on refusal).
+        harden_crossos_revocation_sidecars(revocation_store)
         labels: Mapping[str, str] = install["registry_labels"]
         loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
         loaded_by_id: dict[str, LoadedPlugin] = {}
@@ -563,14 +592,18 @@ def _load_plugins_win32(
         for manifest_bytes, sig, artifact_bytes, label, snapshot in prepared:
             loaded = loader.load(manifest_bytes, sig, artifact_bytes, registry_label=label, package_dir=snapshot)
             loaded_by_id[loaded.plugin_id] = loaded
-        return loader, loaded_by_id
+        return loader, loaded_by_id, trust
+    except BaseException:
+        if trust is not None:
+            trust.close()  # no SQLite revocation handle outlives a refused load
+        raise
     finally:
         real.release_handle(root_h)
 
 
 def _load_plugins_posix(
-    plugins_root: str, health: CoreHealth, probe: GilProbe,
-) -> tuple[PluginLoader, dict[str, LoadedPlugin]]:
+    plugins_root: str, health: CoreHealth, probe: GilProbe, *, revocation_store: str | None = None,
+) -> tuple[PluginLoader, dict[str, LoadedPlugin], Any]:
     from recursion_core.daemon.plugins import (
         MANIFEST, SIGNATURE, PluginRefused, plugin_directory_verdict, read_install,
     )
@@ -587,12 +620,18 @@ def _load_plugins_posix(
     except PluginRefused as exc:
         raise SecurityRefused(exc.code, exc.detail) from None
 
-    trust = TrustStore(install["trusted_keys"])
-    labels: Mapping[str, str] = install["registry_labels"]
-    loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
-    loaded_by_id: dict[str, LoadedPlugin] = {}
-
-    root_tree = _FolderTree(root_path)
+    try:
+        trust = TrustStore(install["trusted_keys"], revocation_store=revocation_store)
+    except (OSError, sqlite3.Error) as exc:
+        raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
+    try:
+        labels: Mapping[str, str] = install["registry_labels"]
+        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+        loaded_by_id: dict[str, LoadedPlugin] = {}
+        root_tree = _FolderTree(root_path)
+    except BaseException:
+        trust.close()
+        raise
     try:
         try:
             root_info = root_tree.folder_info("")
@@ -639,45 +678,23 @@ def _load_plugins_posix(
                 loaded_by_id[loaded.plugin_id] = loaded
             finally:
                 pkg_tree.close()
-        return loader, loaded_by_id
+        return loader, loaded_by_id, trust
+    except BaseException:
+        trust.close()  # no SQLite revocation handle outlives a refused load
+        raise
     finally:
         root_tree.close()
-
-
-class CrossOSPluginLoaderHost:
-    """Production in-process signed plugin loader host for non-Linux free-threaded runtimes."""
-
-    def __init__(
-        self,
-        loader: PluginLoader,
-        health: CoreHealth,
-        gil_probe: GilProbe,
-        gate: ApprovalGate | None = None,
-    ) -> None:
-        self.loader = loader
-        self.health = health
-        self._gil = gil_probe
-        self.gate = gate
-        self.core = None
-        self._call_lock = threading.Lock()
-
-    def _guarded(self, fn: Any, *args: Any) -> Any:
-        with self._call_lock:
-            self.health.require_healthy()
-            try:
-                return fn(*args)
-            finally:
-                if self._gil.gil_enabled():
-                    self.health.poison("gil_enabled_after_plugin_call")
 
 
 def load_crossos_signed_plugins(
     config_dir: str | os.PathLike[str],
     *,
+    state_dir: str | os.PathLike[str] | None = None,
     registry: Any = None,
     gate: ApprovalGate | None = None,
     breaker: ConnectionBreaker | None = None,
     require_free_threaded: bool = True,
+    gil_probe: Any = None,
 ) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
     """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
 
@@ -695,7 +712,7 @@ def load_crossos_signed_plugins(
 
     opt_out_win32_ecoqos()
     health = CoreHealth()
-    probe = _gil_probe_cls()()
+    probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
     if require_free_threaded and probe.gil_enabled():
         health.poison("gil_enabled_before_load")
         raise SecurityRefused(
@@ -705,22 +722,33 @@ def load_crossos_signed_plugins(
     if not signing.backend_available():
         raise SecurityRefused("plugin_verification_unavailable", signing.unavailable_reason())
 
+    rev_path = open_crossos_revocation_store(state_dir, config_dir) if state_dir is not None else None
+
     plugins_root = os.path.join(os.fspath(config_dir), PLUGINS_DIR)
     if is_native_win32():
-        loader, loaded_by_id = _load_plugins_win32(plugins_root, health, probe)
-    elif os.name != "nt":
-        loader, loaded_by_id = _load_plugins_posix(plugins_root, health, probe)
+        loader, loaded_by_id, trust = _load_plugins_win32(plugins_root, health, probe, revocation_store=rev_path)
+    elif os.name != "nt" and sys.platform != "win32":
+        loader, loaded_by_id, trust = _load_plugins_posix(plugins_root, health, probe, revocation_store=rev_path)
     else:
         raise SecurityRefused("platform_unsupported", "kernel ownership verification unavailable on simulated platform")
 
-    host = CrossOSPluginLoaderHost(loader, health, probe, gate=gate)
-    added = 0
-    if registry is not None:
-        added = registry.bind_plugin_host(host)
-        registry.set_security(
-            gate=gate,
-            breaker=breaker,
-            gil_probe=probe,
-            require_free_threaded=require_free_threaded,
-        )
+    try:
+        records = tuple({
+            "source": os.path.join(plugins_root, lp.plugin_id), "plugin_id": lp.plugin_id, "state": "loaded",
+            "code": None, "trust": lp.trust, "signer_key_id": lp.signer_key_id, "registry_label": lp.registry_label,
+            "permissions": list(lp.permissions), "artifact_sha256": lp.artifact_sha256, "findings": list(lp.findings),
+            "provides": [], "containment": "in process, same uid: not contained",
+        } for lp in loaded_by_id.values())
+        host = CrossOSPluginLoaderHost(loader, health, probe, gate=gate, records=records, trust=trust)
+    except BaseException:
+        trust.close()
+        raise
+    try:
+        added = 0
+        if registry is not None:
+            added = registry.bind_plugin_host(host)
+            registry.set_security(gate=gate, breaker=breaker, gil_probe=probe, require_free_threaded=require_free_threaded)
+    except BaseException:
+        host.close()
+        raise
     return host, loaded_by_id, added

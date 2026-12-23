@@ -360,7 +360,8 @@ class GV12aPluginHostAndGilGateTests(unittest.TestCase):
             with self.assertRaises(PlatformUnsupported):
                 PluginHost(Path(tmp) / "win_cfg", state_dir, gil_probe=GilProbe())
 
-        with compose_local_runtime(state_dir, runtime_dir) as rt:
+        isolated_env = _clean_env(XDG_CONFIG_HOME=str(Path(tmp) / "no_xdg"), HOME=str(Path(tmp) / "no_home"))
+        with compose_local_runtime(state_dir, runtime_dir, environ=isolated_env) as rt:
             provider = mcp_hooks.provider_of(rt.hooks)
             plugins_reg = provider.runtime.plugins
             self.assertTrue(plugins_reg.require_free_threaded)
@@ -427,10 +428,13 @@ class GV12aPluginHostAndGilGateTests(unittest.TestCase):
                     self.assertEqual(plugins_reg.health.poisoned, "gil_enabled_on_plugin_register")
 
     def test_build_crossos_plugin_host_platform_dispatch(self) -> None:
+        absent_root = Path(tempfile.mkdtemp(prefix="gv12a-absent-env-"))
+        self.addCleanup(shutil.rmtree, absent_root, True)
+        absent_env = {"XDG_CONFIG_HOME": str(absent_root / "no_xdg"), "HOME": str(absent_root / "no_home")}
         with mock.patch.object(plugins_mod.sys, "platform", "win32"):
-            self.assertIsNone(plugins_mod.build_crossos_plugin_host(Path("unused")))
+            self.assertIsNone(plugins_mod.build_crossos_plugin_host(Path("unused"), environ=absent_env))
         with mock.patch.object(plugins_mod.sys, "platform", "darwin"):
-            self.assertIsNone(plugins_mod.build_crossos_plugin_host(Path("unused")))
+            self.assertIsNone(plugins_mod.build_crossos_plugin_host(Path("unused"), environ=absent_env))
 
         # Default config_dir resolution matches installer ($XDG_CONFIG_HOME/recursion or $HOME/.config/recursion).
         self.assertEqual(

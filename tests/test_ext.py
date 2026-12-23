@@ -26,9 +26,8 @@ from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp._ext_dispatch import AllowlistedMcpServer, ExtensionRuntime
 from recursion_core.control.mcp._ext_plugins import PluginToolRegistry, build_plugin_effect
 from recursion_core.control.mcp.client import McpClient
-from recursion_core.daemon._crossos_plugins import (
-    CrossOSPluginLoaderHost, build_crossos_plugin_host, load_crossos_signed_plugins,
-)
+from recursion_core.daemon._crossos_plugins import CrossOSPluginLoaderHost, build_crossos_plugin_host
+from recursion_core.daemon._local_endpoint import is_native_win32
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.daemon.launcher import PlatformUnsupported
 from recursion_core.daemon.plugins import PluginHost
@@ -274,6 +273,9 @@ def _assert_compose_plugin_binding(test: unittest.TestCase, rt, plugins_reg: Plu
     if sys.platform.startswith("linux"):
         test.assertIsInstance(rt.plugins, PluginHost)
         test.assertIs(plugins_reg.plugin_host, rt.plugins)
+    elif os.name != "nt" or is_native_win32():
+        test.assertIsInstance(rt.plugins, CrossOSPluginLoaderHost)
+        test.assertIs(plugins_reg.plugin_host, rt.plugins)
     else:
         test.assertIsNone(rt.plugins)
 
@@ -409,15 +411,10 @@ class HarnessExtensionsProbe(unittest.TestCase):
             _assert_compose_plugin_binding(self, rt, plugins_reg)
 
             if FREE_THREADED:
-                if sys.platform.startswith("linux"):
-                    assert rt.plugins is not None and rt.plugins.loader is not None
-                    loaded_map = {p.plugin_id: p for p in rt.plugins.loader.active_plugins()}
-                    self.assertEqual(set(loaded_map), {"inv", "loader_demo"})
-                else:
-                    crossos_host, loaded_map, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
-                    self.assertIsInstance(crossos_host, CrossOSPluginLoaderHost)
-                    self.assertIs(plugins_reg.plugin_host, crossos_host)
-                    self.assertEqual((added, len(crossos_host.loader.active_plugins())), (7, 2))
+                assert rt.plugins is not None and rt.plugins.loader is not None
+                loaded_map = {p.plugin_id: p for p in rt.plugins.loader.active_plugins()}
+                self.assertEqual(set(loaded_map), {"inv", "loader_demo"})
+                self.assertEqual(len(plugins_reg.export_descriptor_dicts()), 7)
                 for loaded in loaded_map.values():
                     self.assertEqual((loaded.trust, loaded.package_verified), ("signed", True))
                 self.assertFalse(plugins_reg.has_unmanaged_tools())
@@ -490,17 +487,11 @@ class HarnessExtensionsProbe(unittest.TestCase):
             _assert_compose_plugin_binding(self, rt, plugins_reg)
 
             if FREE_THREADED:
-                if sys.platform.startswith("linux"):
-                    assert rt.plugins is not None and rt.plugins.loader is not None
-                    plugins_reg.set_security(gate=gate, breaker=breaker)
-                    active = {p.plugin_id: p for p in rt.plugins.loader.active_plugins()}
-                    self.assertEqual(set(active), {"inv", "loader_demo", "ops"})
-                    seen_orders = active["ops"].module.SEEN
-                else:
-                    crossos_host, loaded_map, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, gate=gate, breaker=breaker, require_free_threaded=True)
-                    self.assertIsInstance(crossos_host, CrossOSPluginLoaderHost)
-                    self.assertEqual(added, 8)
-                    seen_orders = loaded_map["ops"].module.SEEN
+                assert rt.plugins is not None and rt.plugins.loader is not None
+                plugins_reg.set_security(gate=gate, breaker=breaker)
+                active = {p.plugin_id: p for p in rt.plugins.loader.active_plugins()}
+                self.assertEqual(set(active), {"inv", "loader_demo", "ops"})
+                seen_orders = active["ops"].module.SEEN
             else:
                 plugins_reg.set_security(gate=gate, breaker=breaker)
             self.assertFalse(plugins_reg.has_unmanaged_tools())
@@ -666,16 +657,10 @@ class HarnessExtensionsProbe(unittest.TestCase):
             _assert_compose_plugin_binding(self, rt, plugins_reg)
 
             if FREE_THREADED:
-                if sys.platform.startswith("linux"):
-                    assert rt.plugins is not None and rt.plugins.loader is not None
-                    loaded_count = len(rt.plugins.loader.active_plugins())
-                    self.assertEqual(loaded_count, 2)
-                else:
-                    init_host, _init_loaded, init_added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
-                    self.assertIsInstance(init_host, CrossOSPluginLoaderHost)
-                    loaded_count = len(init_host.loader.active_plugins())
-                    self.assertEqual((loaded_count, init_added), (2, 7))
-                plugin_host_used = rt.plugins is not None and loaded_count > 0
+                assert rt.plugins is not None and rt.plugins.loader is not None
+                loaded_count = len(rt.plugins.loader.active_plugins())
+                self.assertEqual(loaded_count, 2)
+                plugin_host_used = True
                 self.assertFalse(plugins_reg.has_unmanaged_tools())
             else:
                 with rt.checked_api() as api:
@@ -708,15 +693,12 @@ class HarnessExtensionsProbe(unittest.TestCase):
                 try:
                     t0 = time.perf_counter()
                     if FREE_THREADED:
-                        if sys.platform.startswith("linux"):
-                            fresh_host = build_crossos_plugin_host(state_dir, config_dir=plugin_cfg["config_dir"])
-                            assert fresh_host is not None and fresh_host.loader is not None
-                            added = plugins_reg.bind_plugin_host(fresh_host)
-                            active_n = len(fresh_host.loader.active_plugins())
-                        else:
-                            xhost, _loaded, added = load_crossos_signed_plugins(plugin_cfg["config_dir"], registry=plugins_reg, require_free_threaded=True)
-                            self.assertIsInstance(xhost, CrossOSPluginLoaderHost)
-                            active_n = len(xhost.loader.active_plugins())
+                        fresh_host = build_crossos_plugin_host(rt.state_dir, config_dir=plugin_cfg["config_dir"])
+                        assert fresh_host is not None and fresh_host.loader is not None
+                        if not sys.platform.startswith("linux"):
+                            self.assertIsInstance(fresh_host, CrossOSPluginLoaderHost)
+                        added = plugins_reg.bind_plugin_host(fresh_host)
+                        active_n = len(fresh_host.loader.active_plugins())
                         self.assertFalse(plugins_reg.has_unmanaged_tools())
                         self.assertEqual((active_n, added), (2, 7))
                         loaded_count = active_n
@@ -727,6 +709,12 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     if FREE_THREADED:
                         echo_ans = client.call_tool("plugin_bench_ext_echo", {"v": str(idx)})
                         self.assertEqual((echo_ans["isError"], echo_ans["structuredContent"]["result"]), (False, {"echo": str(idx)}))
+                    else:
+                        refused_ans = client.call_tool("recursion_plugin_tool_call", {
+                            "plugin_id": "bench_ext", "tool_name": "echo", "arguments": {"v": str(idx)},
+                        })
+                        self.assertTrue(refused_ans["isError"], refused_ans)
+                        self.assertEqual(refused_ans["structuredContent"]["code"], "scope_refused")
                     cm = client.call_tool("recursion_codemode_run_cell", {"source": "result = inputs['x'] + 1", "inputs": {"x": idx}, "grants": "kv.x"})
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 finally:
@@ -766,12 +754,18 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
         p95_ms, median_ms, limit_ms = _percentile(samples_ms, 0.95), samples_ms[len(samples_ms) // 2], 15.0
         plugin_loaded_from_disk = loaded_count > 0
-        expected_host = FREE_THREADED and sys.platform.startswith("linux")
+        expected_host = FREE_THREADED and (sys.platform.startswith("linux") or os.name != "nt" or is_native_win32())
         host_ok = plugin_host_used is expected_host
         passed = (p95_ms <= limit_ms) and sig_verified and host_ok and (not manual_tool_shortcut_used) and real_local_transport and real_gil_probe
+        if FREE_THREADED:
+            passed = passed and plugin_loaded_from_disk and compose_built_plugin_host and tool_inventory_count >= 17
+        else:
+            passed = passed and gil_refusal_verified and (not plugin_loaded_from_disk) and tool_inventory_count == 11
         sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
-            "probe": "model_consumes_harness_extensions", "metric": "load_ms",
+            "probe": "model_consumes_harness_extensions",
+            "metric": "load_ms" if FREE_THREADED else "gil_refusal_and_core_tools_ms",
+            "plugin_load_refused_by_gil_policy": not FREE_THREADED,
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 6, "rounds": rounds,
             "real_gil_probe": real_gil_probe, "gil_refusal_verified": gil_refusal_verified,
@@ -788,6 +782,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
         self.assertTrue(sig_verified and real_local_transport and (not manual_tool_shortcut_used))
         self.assertTrue(host_ok, f"plugin_host_used={plugin_host_used} expected={expected_host}")
         self.assertLessEqual(p95_ms, limit_ms, f"load_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
+        self.assertTrue(passed, metrics)
 
 
 if __name__ == "__main__":

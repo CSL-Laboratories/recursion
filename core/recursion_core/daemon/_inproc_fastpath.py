@@ -347,16 +347,16 @@ class _CoalescedStdoutFlusher:
         results: list[tuple[str, bool]] = []
         try:
             for key, entry in batch.items():
-                results.append((key, self._write_one(key, bytes(entry[0]), retired=bool(entry[3]))))
+                results.append((key, self._write_one(key, bytes(entry[0]), retired=False)))
             with self._cond:  # out of flight before its callback: finalize_run pins after it or not at all
-                for key, ok in results:  # finalized mid-write: its failure is retired, not active
-                    if not ok and batch[key][3] and key in self._active_failed: self._retire_failed_locked(key)
                 for key in batch: self._in_flight_keys.pop(key, None)
                 done = [(key, ok and not self._is_failed_locked(key), batch[key][2])  # once its last bytes land
                         for key, ok in results if not ok or key not in self._pending]
             self._notify_flushed(done)
         finally:
             with self._cond:  # _done_seq moves only after on_flushed: drain() also covers the cache
+                for key, ok in results:  # finalized mid-write: retired only once on_flushed invalidated its tail
+                    if not ok and batch[key][3] and key in self._active_failed: self._retire_failed_locked(key)
                 self._in_flight -= 1
                 for key in batch:
                     self._in_flight_keys.pop(key, None)
@@ -558,10 +558,9 @@ class _CoalescedStdoutFlusher:
                     self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
                     if key not in self._in_flight_keys: self._key_seq.pop(key, None)
                 notify = [(key, False, entry[2]) for key, entry in dropped.items()]
-                max_seq = max((seq for _key, _ok, seq in notify), default=0)
             self._notify_flushed(notify)  # outside _cond: invalidates and unpins every dropped tail
             with self._cond:
-                if max_seq > self._done_seq: self._done_seq = max_seq
+                self._advance_done_locked()
                 self._cond.notify_all()
             return
         try:

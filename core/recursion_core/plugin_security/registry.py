@@ -27,6 +27,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 
+from ._signature_policy import decode_signature_bytes
 from .errors import Refused
 from .limits import MAX_MANIFEST_BYTES
 from .manifest import MANIFEST_SCHEMA, parse_manifest
@@ -666,8 +667,7 @@ def _check_release_directory(report: Report, tree: _Tree, release_dir: str, entr
             report.error(manifest_path, "release_manifest_schema_mismatch")
     declared, declared_ok = _declared_signature(release)
     sig_path = os.path.join(release_dir, SIGNATURE_FILE)
-    signature_bytes = None
-    signature_text = None
+    signature_bytes = signature_text = None
     signature_ok = False
     if SIGNATURE_FILE in files:
         if "signature" in release and declared is None:
@@ -676,10 +676,10 @@ def _check_release_directory(report: Report, tree: _Tree, release_dir: str, entr
             signature_bytes = tree.read(sig_path, MAX_SIGNATURE_BYTES)
         except _TooLarge:
             report.error(sig_path, "signature_too_large")
-            signature_bytes = None
         if signature_bytes is not None:
-            signature_text = signature_bytes.decode("ascii", "replace").strip()
-            if _SIG.fullmatch(signature_text) is None:
+            try: signature_text = decode_signature_bytes(signature_bytes)
+            except Refused: signature_text = None
+            if signature_text is None or _SIG.fullmatch(signature_text) is None:
                 report.error(sig_path, "signature_malformed")
             else:
                 signature_ok = True
@@ -698,7 +698,6 @@ def _check_release_directory(report: Report, tree: _Tree, release_dir: str, entr
             artifact_bytes = tree.read(artifact_path, MAX_ARTIFACT_BYTES)
         except _TooLarge:
             report.error(artifact_path, "artifact_too_large")
-            artifact_bytes = None
         if artifact_bytes is not None and type(expected) is str and _sha256(artifact_bytes) != expected:
             report.error(artifact_path, "artifact_digest_mismatch")
     else:

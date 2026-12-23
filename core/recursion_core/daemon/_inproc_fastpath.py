@@ -14,6 +14,7 @@ from recursion_core.daemon import RUN_ID
 from recursion_core.daemon._crossos_store import (  # noqa: F401 - close/delete stay patchable slot-pool hooks
     _get_win32_fs, _win32_close_handle, _win32_delete_and_close, _win32_write_all,
 )
+from recursion_core.daemon._flight_bridge import _hold_publishing_run  # imports no control_adapter: no cycle
 from recursion_core.daemon._win32_run_slots import (  # noqa: F401 - re-exported slot pool and run-dir handle helpers
     _Win32RunSlotPool, _win32_create_slot_tmp, _win32_open_child_dir, _win32_open_dir_no_reparse,
     _win32_open_run_dir_under, _win32_plain_dir,
@@ -331,13 +332,16 @@ class _CoalescedStdoutFlusher:
                 log.exception("deferred stdout flush callback failed")
 
     def _flush_pending_locked(self, target: int | None = None, deadline: float | None = None) -> None:
-        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time, never past ``deadline``)."""
+        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time; with a ``deadline`` one
+        run a time, the deadline checked before every write)."""
         while True:
             with self._cond:
                 if (not self._pending or (target is not None and self._done_seq >= target)
                         or (deadline is not None and time.monotonic() >= deadline)):
                     return
-                if target is None:
+                if deadline is not None:
+                    batch = self._pop_oldest_locked(1)
+                elif target is None:
                     batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
                     self._first_ts = 0.0
                 else:
@@ -370,10 +374,11 @@ class _CoalescedStdoutFlusher:
 
     def _run(self) -> None:
         me = threading.current_thread()
-        while True:
+        while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:
                 while True:
-                    if self._closed or self._thread is not me: return
+                    if self._thread is not me or (self._closed and not self._pending): return
+                    if self._closed: break
                     if not self._pending:
                         if not self._cond.wait(self._idle_exit_s) and not self._pending and not self._closed:
                             self._thread = None
@@ -386,9 +391,11 @@ class _CoalescedStdoutFlusher:
                     self._cond.wait(max(0.0, min(self._last_ts + self._quiet_s, self._first_ts + self._max_wait_s) - now))
             with self._write_lock:  # taken only after the wait above: never held while sleeping
                 with self._cond:
-                    if self._closed or self._thread is not me: return  # close() writes whatever is still queued
+                    if self._thread is not me or (self._closed and not self._pending): return
                     if not self._pending: continue
-                    if self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
+                    if self._closed:  # one key per write: a close() that gave up never leaves a large batch behind
+                        batch = self._pop_oldest_locked(1)
+                    elif self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
                         batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
                         self._first_ts = 0.0  # drain() and backpressure write everything now
                     else:  # an ordinary background cycle stays short: the oldest dirs first, the rest next cycle
@@ -527,7 +534,8 @@ class _CoalescedStdoutFlusher:
         return done_ok and not had_failure
 
     def close(self, timeout_s: float = 2.0) -> None:
-        """Stop the worker and flush pending appends; one deadline bounds join and write lock (failures stay pinned)."""
+        """Stop the worker and flush pending appends under one deadline (join, write lock, every write). Past it,
+        nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed."""
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._cond:
             self._closed, worker = True, self._thread
@@ -535,23 +543,39 @@ class _CoalescedStdoutFlusher:
         if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, deadline - time.monotonic()))
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
-            stopped = self._thread is None
-        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):  # wedged: keep _dir_opener
-            with self._cond:  # queued bytes never land: fail them closed so no pinned complete tail outlives them
-                dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-                for key, entry in dropped.items():
-                    self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
-                    if key not in self._in_flight_keys: self._key_seq.pop(key, None)
-                notify = [(key, False, entry[2]) for key, entry in dropped.items()]
-            self._notify_flushed(notify)  # outside _cond: invalidates and unpins every dropped tail
-            with self._cond:
-                self._advance_done_locked()
-                self._cond.notify_all()
+            stopped, pending = self._thread is None, bool(self._pending)
+        if not stopped:  # wedged in I/O past the deadline: never block on its _write_lock, keep _dir_opener
+            self._fail_closed_pending(in_flight=True)
             return
-        try:
-            self._flush_pending_locked()
-            if stopped: self._dir_opener = None
-        finally: self._write_lock.release()
+        if pending:
+            rem = deadline - time.monotonic()
+            if rem > 0 and self._write_lock.acquire(timeout=rem):
+                try: self._flush_pending_locked(deadline=deadline)
+                finally: self._write_lock.release()
+            self._fail_closed_pending()  # whatever the deadline (or a busy lock) left queued
+        with self._cond: idle = not self._in_flight
+        rem = deadline - time.monotonic()
+        if idle and (self._write_lock.acquire(timeout=rem) if rem > 0 else self._write_lock.acquire(blocking=False)):
+            try: self._dir_opener = None
+            finally: self._write_lock.release()
+
+    def _fail_closed_pending(self, *, in_flight: bool = False) -> None:
+        """Fail closed every queued key (and every in-flight one with ``in_flight``) so no pinned complete tail
+        outlives bytes that never land; ``on_flushed(False)`` runs outside ``_cond``. Takes ``_cond`` itself."""
+        with self._cond:
+            dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
+            self._first_ts = 0.0
+            doomed = dict(self._in_flight_keys) if in_flight else {}
+            doomed.update(dropped)  # one entry per key: a queued entry carries the key's latest seq
+            for key, entry in doomed.items():
+                self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
+                if key not in self._in_flight_keys: self._key_seq.pop(key, None)
+            notify = [(key, False, entry[2]) for key, entry in doomed.items()]
+        if not notify: return
+        self._notify_flushed(notify)  # invalidates and unpins every dropped tail
+        with self._cond:
+            self._advance_done_locked()
+            self._cond.notify_all()
 
 
 class _OutputTailCache:
@@ -662,6 +686,11 @@ class CrossOSDaemonControl(DaemonControl):
         cached_fn = getattr(self._fastpath_launcher, "cached_output", None)
         cached = cached_fn(run_id, live) if callable(cached_fn) else None
         return cached if cached is not None else super()._output(run_id, live)
+
+    def _observe(self, run, *, full):
+        """``run.list`` and run observers hold a still-publishing in-process run too, as ``run.status`` does."""
+        super()._observe(run, full=full)
+        _hold_publishing_run(self, run, run.get("run_id"), full=full)
 
 
 def is_durable_inproc_run(daemon: Any, run_id: Any) -> bool:

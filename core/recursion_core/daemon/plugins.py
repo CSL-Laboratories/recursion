@@ -82,8 +82,7 @@ from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth,
                                             PluginLoader, Refused, ReservedEffects, TrustStore)
 from recursion_core.plugin_security._signature_policy import ALLOW_MISSING, REQUIRE_SIGNED, decode_signature_bytes
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
-from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
-from recursion_core.plugin_security.manifest import parse_manifest
+from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS, parse_manifest
 from recursion_core.plugin_security.signing import backend_available, unavailable_reason
 from recursion_core.plugin_security import stores
 
@@ -1153,28 +1152,23 @@ class PluginHost:
         if breaker is None:
             return  # no durable breaker store: there is no core boundary to hand a plugin
         self.core = CoreService(loader=self.loader, gate=self.gate, breaker=breaker, health=self.health,
-                                authority=self.authority, effect_permissions=EFFECT_PERMISSIONS,
-                                authority_required=AUTHORITY_REQUIRED)
+                                authority=self.authority, effect_permissions=EFFECT_PERMISSIONS, authority_required=AUTHORITY_REQUIRED)
 
     # -- one plugin -----------------------------------------------------------------------------
     def _load(self, source):
-        record = {'source': str(source), 'plugin_id': None, 'state': 'refused', 'code': None, 'detail': '',
-                  'findings': []}
+        record = {'source': str(source), 'plugin_id': None, 'state': 'refused', 'code': None, 'detail': '', 'findings': []}
         # Loads are serial (the constructor's loop; the loader holds its own lock), so the modules
         # that appear between here and the end of this load were first imported for this plugin.
         before = set(sys.modules)
         try:
-            refusal = self._directory_refusal(source)
-            if refusal is not None:
+            if (refusal := self._directory_refusal(source)) is not None:
                 raise refusal
             directory = self._open(source)
             manifest = _read_owned(source / MANIFEST, MAX_MANIFEST_BYTES, within=directory)
             artifact = _read_owned(source / ARTIFACT, MAX_ARTIFACT_BYTES, missing_ok=True, within=directory)
             signature = _read_owned(source / SIGNATURE, 4096, missing_ok=True, within=directory)
-            try:  # strict: present-but-empty or non-ASCII is signature_invalid, never absence
-                signature = decode_signature_bytes(signature)
-            except Refused as exc:  # PluginRefused: no stale loader findings from an earlier plugin
-                raise PluginRefused(exc.code, exc.detail) from None
+            try: signature = decode_signature_bytes(signature)
+            except Refused as exc: self.loader.refuse_invalid_signature(exc.code, exc.detail)
             # The label is for these manifest bytes. Any other digest is not this manifest's label.
             label = self._labels.get(hashlib.sha256(manifest).hexdigest())
             # The loader is handed the judged folder itself (its descriptor), never its path.
@@ -1182,15 +1176,13 @@ class PluginHost:
         except (PluginRefused, Refused) as exc:
             findings = list(self.loader.last_findings) if isinstance(exc, Refused) else []
             record.update(code=exc.code, detail=exc.detail,
-                          findings=findings + self._import_findings(before)
-                          + [_finding(exc.code, 'refuse', exc.detail)])
+                          findings=findings + self._import_findings(before) + [_finding(exc.code, 'refuse', exc.detail)])
             manifest_ok = next((f for f in findings if f.get('code') == 'manifest_ok'), None)
             if manifest_ok is not None:
                 record['plugin_id'] = manifest_ok.get('detail')
             repair = getattr(exc, 'repair', None)
             log.error('plugin at %s refused: %s%s; the daemon runs without it', source, exc,
-                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair
-                      else '')
+                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair else '')
             return record
         record.update(plugin_id=loaded.plugin_id, state='loaded', code=None, trust=loaded.trust,
                       signer_key_id=loaded.signer_key_id, registry_label=loaded.registry_label,

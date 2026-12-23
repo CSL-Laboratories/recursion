@@ -16,25 +16,24 @@ from typing import Any
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
 from recursion_core.hostos.persistence import is_native_win32
-from recursion_core.routes import ConnectionBreaker, RouteService, contract as route_contract
-from . import RUN_ID
+from recursion_core.routes import ConnectionBreaker, RouteService
 from ._crossos_launcher import CrossOSProcessLauncher
 from ._crossos_store import (
     _get_win32_fs, _win32_atomic_write_result, _win32_atomic_write_result_rel, _win32_publish_result_file,
 )
 from ._fleet_compose import _entry_option, parse_routes_data
-from ._flight_bridge import current_start_workspace, resolve_launch_workspace
 from ._in_process_launcher import (
     InProcessHandle, InProcessLoopLauncher, _win32_delete_and_close, in_process_run_id, is_in_process_engine,
 )
+from ._inproc_fastpath import is_durable_inproc_run
 from ._local_transport import LocalControlServer
-from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, EngineMcpHandler, RunLineageStore, prepare_route_mcp_request
+from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, EngineMcpHandler, RunLineageStore
 from ._mcp_grants import RunCallerGrantStore
 from ._win32_qos import apply_win32_worker_qos
 from ._win32_result_publish import RenameCapableTempFile
 from .control_adapter import (
     RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp,
-    _wire_size, route_unbindable, route_unsupported,
+    _wire_size,
 )
 from .launcher import RunContext, bound_run
 
@@ -387,7 +386,10 @@ class _RouteWorkerPool:
         threading.Thread(target=self._run, args=(fn, args), name="recursion-route-worker", daemon=True).start()
 
     def _run(self, first_fn, first_args) -> None:
-        apply_win32_worker_qos(elevate_priority=True)
+        try:
+            apply_win32_worker_qos(elevate_priority=True)
+        except Exception:  # Scheduling hints must never cost the first job.
+            pass
         fn, args = first_fn, first_args
         slot = _WorkerSlot()
         while True:
@@ -421,90 +423,37 @@ class _RouteWorkerPool:
 class _CrossOSRouteStarter(RouteStarter):
     """``RouteStarter`` with warm in-process workers, failed-start grant revocation, and fast ephemeral results."""
 
-    def __init__(self, *args, grants: RunCallerGrantStore | None = None, inproc_launcher=None, **kwargs) -> None:
+    def __init__(self, *args, grants: RunCallerGrantStore | None = None, inproc_launcher=None, control=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._grants = grants
         self._inproc_launcher = inproc_launcher
+        self._control = control
         self._worker_pool = _RouteWorkerPool(max_idle=4, idle_timeout_s=30.0)
         weakref.finalize(self, self._worker_pool.close)
 
+    @property
+    def _control(self):
+        ref = self._control_ref
+        return ref() if isinstance(ref, weakref.ReferenceType) else ref
+
+    @_control.setter
+    def _control(self, value) -> None:
+        # DaemonControl owns the starter. Keep the return link weak.
+        try:
+            self._control_ref = weakref.ref(value) if value is not None else None
+        except TypeError:  # Some test stubs do not support weak references.
+            self._control_ref = value
+
     def close(self) -> None:
+        self._control = None
         self._worker_pool.close()
 
-    def _drive_prepared(self, ctx, complete_fn):
-        interrupt = None
-        result = None
-        try:
-            try:
-                with bound_run(ctx):
-                    try:
-                        result = complete_fn()
-                    except Exception as exc:  # noqa: BLE001
-                        log.error("route request for %s failed (%s)", ctx.run_id, type(exc).__name__)
-                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                       detail=f"route failure: {type(exc).__name__}")
-                    except BaseException as exc:
-                        log.error("route request for %s was ended by %s", ctx.run_id, type(exc).__name__)
-                        interrupt = exc
-                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                       detail=f"route failure: {type(exc).__name__}")
-                self._after_route(ctx, result, interrupt)
-            except BaseException as exc:
-                if interrupt is None:
-                    log.error("route request for %s was ended by %s", ctx.run_id, type(exc).__name__)
-                    interrupt = exc
-                if result is None:
-                    result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                   detail=f"route failure: {type(exc).__name__}")
-                self._after_interrupt(ctx, result)
-        finally:
-            with self._lock:
-                self._active.pop(ctx.run_id, None)
-        if interrupt is not None:
-            raise interrupt
-
     def _start_in_process(self, params: Mapping[str, Any]) -> dict[str, str]:
-        run_id, engine = params["run_id"], params["engine"]
-        if not RUN_ID.fullmatch(run_id):
-            raise self._refuse(run_id, "request_invalid", "run_id")
-        entry = self._routes.get(engine)
-        if entry is None:
-            raise self._refuse(run_id, "route_not_configured", engine)
-        unsupported = route_unsupported(entry)
-        if unsupported is not None:
-            raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, unsupported)
-        if self._breaker_unavailable is not None:
-            raise self._refuse(run_id, "breaker_store_unavailable", self._breaker_unavailable)
-        unbindable = route_unbindable(entry, self._breaker)
-        if unbindable is not None:
-            raise self._refuse(run_id, *unbindable)
-        raw_ws = current_start_workspace()
-        ws_dir = None
-        if raw_ws is not None:
-            ws_dir = resolve_launch_workspace(raw_ws, state_dir=self._state, require_unit_safe=(os.name != "nt"))
-            if ws_dir is None:
-                raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, "workspace_dir_invalid")
-        request = {
-            "contract": route_contract.CONTRACT_VERSION, "request_id": run_id,
-            "tenant": params["tenant"], "prompt": params["prompt"],
-            "deadline_s": entry["deadline_s"], "route": _clone_json_value(entry["route"]),
-        }
-        if ws_dir is not None:
-            request["workspace_dir"] = str(ws_dir)
-        mcp_err = prepare_route_mcp_request(
-            request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
-            control_socket=self._control_socket, environ=self._environ, lineage=self._lineage,
-        )
-        if mcp_err is not None:
-            raise self._refuse(run_id, *mcp_err)
+        request, ws_dir = self._route_request(params, _clone_json_value)
+        run_id = request["request_id"]
         ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
-        with self._lock:
-            in_flight = run_id in self._active
-            if not in_flight:
-                self._active[run_id] = ctx
-                self.failures.pop(run_id, None)
-        if in_flight:
-            raise self._refuse(run_id, "start_in_flight", "")
+        ctx._inproc_durable = self._query_durable_inproc(run_id)  # stop_pending can clear the registry flag
+        self._claim_run(ctx)
         complete_fn = None
         try:
             if self._inproc_launcher is not None:
@@ -518,12 +467,10 @@ class _CrossOSRouteStarter(RouteStarter):
                     if self._inproc_launcher is not None:
                         self._inproc_launcher.discard_pre_prep(run_id)
                     raise self._refuse(run_id, str(early_res.get("code") or "engine_exited"), str(early_res.get("detail") or ""))
-                if complete_fn is not None:
-                    self._worker_pool.submit(self._drive_prepared, ctx, complete_fn)
-                    if ctx.cgroup is not None:
-                        return {"cgroup": ctx.cgroup}
-                else:
-                    self._worker_pool.submit(self._drive, ctx, request)
+            if complete_fn is not None:
+                self._worker_pool.submit(self._drive_prepared, ctx, complete_fn)
+                if ctx.cgroup is not None:
+                    return {"cgroup": ctx.cgroup}
             else:
                 self._worker_pool.submit(self._drive, ctx, request)
         except StartRefused:
@@ -543,26 +490,7 @@ class _CrossOSRouteStarter(RouteStarter):
             if isinstance(exc, Exception):
                 raise StartRefused("worker_start_failed", type(exc).__name__) from None
             raise
-        if ctx.wait_started(self._start_timeout_s):
-            return {"cgroup": ctx.cgroup}
-        with ctx.changed:
-            cgroup, result = ctx.cgroup, ctx.result
-        if cgroup is not None:
-            return {"cgroup": cgroup}
-        if result is None:
-            if not ctx.abandon():
-                with ctx.changed:
-                    cgroup = ctx.cgroup
-                return {"cgroup": cgroup}
-            with ctx.changed:
-                result = ctx.result
-            if result is None:
-                if self._inproc_launcher is not None:
-                    self._inproc_launcher.discard_pre_prep(run_id)
-                raise self._refuse(run_id, "launch_timeout", "")
-        if self._inproc_launcher is not None:
-            self._inproc_launcher.discard_pre_prep(run_id)
-        raise self._refuse(run_id, str(result.get("code") or "engine_exited"), str(result.get("detail") or ""))
+        return self._wait_for_launch(ctx, getattr(self._inproc_launcher, "discard_pre_prep", None))
 
     def __call__(self, params):
         rid = params.get("run_id") if isinstance(params, Mapping) else None
@@ -577,9 +505,19 @@ class _CrossOSRouteStarter(RouteStarter):
                 self._grants.revoke(rid)
             raise
 
+    def _query_durable_inproc(self, run_id) -> bool:
+        return is_durable_inproc_run(self._daemon, run_id)
+
+    def _is_durable_inproc_ctx(self, ctx) -> bool:
+        durable = getattr(ctx, "_inproc_durable", None)
+        return bool(durable) if durable is not None else self._query_durable_inproc(ctx.run_id)
+
+    def _is_in_process_ctx(self, ctx) -> bool:
+        return (ctx is not None and isinstance(ctx.process, InProcessHandle)
+                and in_process_run_id(ctx.cgroup) == ctx.run_id)
+
     def _keep_unpublished_result(self, ctx):
-        return not (ctx is not None and isinstance(ctx.process, InProcessHandle)
-                    and in_process_run_id(ctx.cgroup) == ctx.run_id)
+        return not self._is_in_process_ctx(ctx) or self._is_durable_inproc_ctx(ctx)
 
     def _on_result_publish_failed(self, run_id):
         try:
@@ -588,18 +526,113 @@ class _CrossOSRouteStarter(RouteStarter):
         except Exception:  # noqa: BLE001
             log.exception("caller grant revocation for %s failed", run_id)
 
+        marked = False
+        try:
+            mark_failed = getattr(self._inproc_launcher, "mark_publish_failed", None)
+            marked = callable(mark_failed) and mark_failed(run_id) is not False
+        except Exception:
+            log.exception("launcher could not mark publication failure for %s", run_id)
+        if not marked:
+            try:
+                state_fn = getattr(getattr(self._daemon, "registry", None), "state", None)
+                if callable(state_fn):
+                    state_fn(run_id, "terminated", "result_publish_failed")
+            except KeyError:
+                pass
+            except Exception:
+                log.exception("registry could not mark publication failure for %s", run_id)
+        control = self._control
+        if control is None:
+            return
+        run = {"run_id": run_id}
+        try:
+            lookup = getattr(getattr(control, "registry", None), "get", None)
+            if callable(lookup):
+                run.update(lookup(run_id) or {})
+        except Exception:
+            log.debug("control record unavailable for %s", run_id, exc_info=True)
+        run["state"] = "ended"
+        obs = dict(run.get("observed") or {})
+        obs.update(state="terminated", detail="result_publish_failed")
+        run["observed"] = obs
+        run.pop("result", None)
+        run.pop("output", None)
+        # The lazy workspace service skips status events before its first run.start.
+        hooks = getattr(control, "_hooks", None)
+        if hooks is not None:
+            try:
+                from recursion_core.workspace.hooks import service_of
+                service = service_of(hooks)
+                if service.ready:
+                    service._ensure_flight()
+            except KeyError:
+                pass  # No workspace service in this composition.
+            except Exception:
+                log.exception("could not prepare flight observer for %s", run_id)
+        for name in ("_run_observers", "_flight_observers"):
+            try:
+                getattr(control, name).notify("run.status", {"run_id": run_id}, {"code": "ok", "run": run})
+            except Exception:
+                log.exception("could not notify %s of publication failure for %s", name, run_id)
+
+    def _publish_win32_inproc(self, ctx, path, raw) -> bool:
+        use_hardlink = self._is_durable_inproc_ctx(ctx)
+        launcher = self._inproc_launcher if self._inproc_launcher is not None else getattr(self, "_launcher", None)
+        pool = getattr(launcher, "_slot_pool", None)
+        begin, end = getattr(pool, "begin_publish", None), getattr(pool, "end_publish", None)
+        release_debt = getattr(pool, "release_debt", None)
+        entered = False
+        try:
+            if callable(begin) and callable(end):
+                begin()
+                entered = True
+            dir_h, tmp_h = ctx.process.take_result_handles()
+            if dir_h is None:
+                if tmp_h is not None:
+                    _win32_delete_and_close(tmp_h)
+                return _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink)
+            try:
+                if use_hardlink and isinstance(tmp_h, RenameCapableTempFile):
+                    _win32_delete_and_close(tmp_h)
+                    tmp_h = None
+                published_slot = []
+                rel_kwargs = dict(preopened_tmp=tmp_h, path=path, publish_hardlink=use_hardlink)
+                if not use_hardlink and tmp_h is None:
+                    rel_kwargs["published_slot"] = published_slot
+                ok = _win32_atomic_write_result_rel(dir_h, raw, **rel_kwargs)
+            finally:
+                try:
+                    dir_closed = bool(_get_win32_fs()["k32"].CloseHandle(dir_h))
+                except OSError:
+                    dir_closed = False
+            if ok and not dir_closed:
+                slot = tmp_h if isinstance(tmp_h, RenameCapableTempFile) else (published_slot[0] if published_slot else None)
+                if slot is not None:
+                    slot.discard_renamed(None, path)
+                    return False
+                if not use_hardlink and tmp_h is None:
+                    return False
+                log.warning("result for %s committed but directory close failed", ctx.run_id)
+            return ok
+        finally:
+            if entered:
+                end()
+            if callable(release_debt):
+                release_debt(ctx.run_id)
+
     def _record_result(self, run_id, result) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        is_ephemeral_inproc = not self._keep_unpublished_result(ctx)
+        is_inproc = self._is_in_process_ctx(ctx)
+        keep_unpublished = self._keep_unpublished_result(ctx)
         native_win32 = is_native_win32()
-        if not is_ephemeral_inproc and not native_win32:
+        if not is_inproc and not native_win32:
             return super()._record_result(run_id, result)
         opened = False
         try:
             path = self._state / "runs" / run_id / "result.json"
             tmp = path.with_name("result.json.tmp")
-            if not is_ephemeral_inproc:
+            if not is_inproc:
                 _clear_result_temp(tmp)
                 fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 opened = True
@@ -608,52 +641,11 @@ class _CrossOSRouteStarter(RouteStarter):
                     handle.flush()
                     os.fsync(handle.fileno())
                 _win32_publish_result_file(tmp, path)
+                opened = False
                 return True
             raw = json.dumps(result, sort_keys=True).encode("utf-8")
             if native_win32:
-                d_reg = getattr(self._daemon, "registry", None)
-                reg = getattr(d_reg, "_registry", None) or getattr(self._daemon, "_registry", None)
-                is_durable_fn = getattr(reg, "is_durable_inproc", None)
-                use_hardlink = bool(is_durable_fn(run_id)) if callable(is_durable_fn) else False
-                launcher = self._inproc_launcher if self._inproc_launcher is not None else getattr(self, "_launcher", None)
-                slot_pool = getattr(launcher, "_slot_pool", None)
-                begin_pub = getattr(slot_pool, "begin_publish", None)
-                end_pub = getattr(slot_pool, "end_publish", None)
-                release_debt = getattr(slot_pool, "release_debt", None)
-                pub_entered = False
-                try:
-                    if callable(begin_pub) and callable(end_pub):
-                        begin_pub()
-                        pub_entered = True
-                    dir_h, tmp_h = ctx.process.take_result_handles()
-                    if dir_h is not None:
-                        try:
-                            if use_hardlink and isinstance(tmp_h, RenameCapableTempFile):
-                                _win32_delete_and_close(tmp_h)
-                                tmp_h = None
-                            ok = _win32_atomic_write_result_rel(
-                                dir_h, raw, preopened_tmp=tmp_h, path=path, publish_hardlink=use_hardlink,
-                            )
-                        finally:
-                            try:
-                                dir_closed = bool(_get_win32_fs()["k32"].CloseHandle(dir_h))
-                            except OSError:
-                                dir_closed = False
-                        if ok and not dir_closed and isinstance(tmp_h, RenameCapableTempFile):
-                            tmp_h.discard_renamed(None, path)
-                        ok = ok and dir_closed
-                    else:
-                        if tmp_h is not None:
-                            _win32_delete_and_close(tmp_h)
-                        ok = _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink)
-                finally:
-                    if pub_entered:
-                        end_pub()
-                    if callable(release_debt):
-                        release_debt(run_id)
-                if not ok:
-                    log.error("route result for %s was not written (%s)", run_id, "Win32PublishError")
-                    return False
+                ok = self._publish_win32_inproc(ctx, path, raw)
             else:
                 _clear_result_temp(tmp)
                 fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
@@ -668,18 +660,23 @@ class _CrossOSRouteStarter(RouteStarter):
                 finally:
                     os.close(fd)
                 os.replace(tmp, path)
-            ctx.process._result_written = True
-            return True
+                opened = False
+                ok = True
+            if ok:
+                ctx.process._result_written = True
+                return True
+            log.error("route result for %s was not written (Win32PublishError)", run_id)
         except Exception as exc:  # An in-process publication error must never trigger a retry by pathname.
-            if not is_ephemeral_inproc and not isinstance(exc, (OSError, TypeError, ValueError)):
+            if not is_inproc and not isinstance(exc, (OSError, TypeError, ValueError)):
                 raise
             log.error("route result for %s was not written (%s)", run_id, type(exc).__name__)
+        finally:
             if opened:
                 _discard_opened_result_temp(tmp)
-            if not is_ephemeral_inproc:
-                with self._lock:
-                    self.results[run_id] = result
-            return False
+        if keep_unpublished:
+            with self._lock:
+                self.results[run_id] = result
+        return False
 
 
 def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):
@@ -769,7 +766,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 adapters[engine] = _LazyRouteAdapter(_make_adapter, supports_prepare=(engine == "recursion_loop"))
         service = RouteService(adapters, ConnectionBreaker(clock), clock)
         route_starter = _CrossOSRouteStarter(
-            service, configured, daemon, state_dir, environ=env, grants=grants, inproc_launcher=inproc_launcher,
+            service, configured, daemon, state_dir, environ=env, grants=grants, inproc_launcher=inproc_launcher, control=control,
         )
         def _close_route_resources() -> None:
             route_starter.close()

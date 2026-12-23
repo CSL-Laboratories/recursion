@@ -21,10 +21,14 @@ from recursion_core.daemon import _crossos_routes as routes, _crossos_store as s
 from recursion_core.daemon import _win32_qos as qos, _win32_result_publish as publish
 from recursion_core.daemon._in_process_launcher import InProcessHandle, _BoundedOutputWriter
 from recursion_core.daemon._mcp_grants import RunCallerGrantStore
-from recursion_core.daemon.control_adapter import RouteStarter
+from recursion_core.daemon.control_adapter import DaemonControl, RouteStarter
 from recursion_core.daemon.crossos_runtime import _CrossOSStarter
 from recursion_core.daemon.launcher import RunContext
 from recursion_core.hostos.persistence import is_native_win32
+from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge, _subagent_outcome_for_run
+from recursion_core.sessions.subagents import CrossFamilyOrchestrator
+from recursion_core.workspace import hooks as workspace
+from recursion_core.workspace._flight_schema import _run_terminal_state
 
 if is_native_win32():
     from recursion_core.win32 import _api as wapi
@@ -40,9 +44,7 @@ class RoutePublicationTests(unittest.TestCase):
         self.tmp = self.dst.with_name("result.json.tmp")
         self.grants = RunCallerGrantStore()
         self.token = self.grants.issue(self.rid)
-        self.starter = routes._CrossOSRouteStarter(
-            None, {}, SimpleNamespace(), self.root, exit_grace_s=0, grants=self.grants,
-        )
+        self.starter = routes._CrossOSRouteStarter(None, {}, SimpleNamespace(), self.root, exit_grace_s=0, grants=self.grants)
         self.addCleanup(self.starter.close)
         self.ctx = RunContext(self.rid)
         self.proc = InProcessHandle(self.rid, "recursion_loop")
@@ -57,14 +59,13 @@ class RoutePublicationTests(unittest.TestCase):
         self.starter.add_result_observer(self.observer)
         self.result = {"status": "ok", "text": "complete"}
 
-    def _attach_slot(self):
+    def _attach_slot(self, mint=True):
         if is_native_win32():
             dh = wapi.Api().open_root(str(self.dst.parent))
-            slot = publish.create_rename_capable_slot_tmp(dh)
-            self.proc._output_writer = _BoundedOutputWriter(
-                pre_minted=(self.dst.parent, dh, slot), keep_dir_handle=True,
-            )
-            self.assertIsInstance(slot, publish.RenameCapableTempFile)
+            slot = publish.create_rename_capable_slot_tmp(dh) if mint else None
+            self.proc._output_writer = _BoundedOutputWriter(pre_minted=(self.dst.parent, dh, slot), keep_dir_handle=True)
+            if mint:
+                self.assertIsInstance(slot, publish.RenameCapableTempFile)
             return dh, slot
 
     def _check_unpublished(self):
@@ -81,25 +82,66 @@ class RoutePublicationTests(unittest.TestCase):
         self.assertFalse(self.tmp.exists())
 
     def _fail_route(self, interrupt=None):
-        record = self.starter._record_result
-        outcomes = []
-
-        def capture(*args):
-            outcomes.append(record(*args))
-            return outcomes[-1]
-
-        with mock.patch.object(self.starter, "_record_result", capture), self.assertLogs(routes.log, "ERROR"):
+        with (mock.patch.object(self.starter, "_record_result", wraps=self.starter._record_result) as record,
+              self.assertLogs(routes.log, "ERROR")):
             self.starter._after_route(self.ctx, self.result, interrupt)
-        self.assertEqual(len(outcomes), 1)
-        self.assertIs(outcomes[0], False)
+        record.assert_called_once_with(self.rid, self.result)
+        self.assertIs(self.ctx._publish_ok, False)
         self._check_unpublished()
 
     def test_write_failure(self):
+        detail, hooks, orch = "result_publish_failed", routes.control_hooks.Hooks(), CrossFamilyOrchestrator()
+        flight = workspace.install(hooks, workspace.WorkspaceFlightService())
+        run = dict(run_id=self.rid, state="running", tenant="t", engine="recursion_loop", start_key={"client_key": "k"})
+        self.result = dict(status="error", code="engine_error", text="unpublished")
+        daemon = self.starter._daemon
+        daemon.registry = SimpleNamespace(state=mock.Mock())
+        registry = {self.rid: dict(run, result=self.result)}
+        control = self.starter._control = DaemonControl(None, registry, daemon, self.starter, self.root, hooks=hooks)
+        flight.start(SimpleNamespace(control=control))
+        self.addCleanup(flight.stop)
+        bridge = DaemonSessionsBridge(orch, control=control)
+        seen = mock.Mock(wraps=bridge.on_run_event)
+        control.add_run_observer(seen)
+        self.addCleanup(control.remove_run_observer, seen)
+        root = orch.store.create_session(engine="codex", tenant="t")
+        sub = orch.store.register_subagent(parent_run_id=root.session_id, parent_thread_id=root.thread_id,
+                                           target_engine=run["engine"], role="worker", prompt="go")
+
+        def start(method, params):
+            self.assertEqual(method, "run.start")
+            self._fail_route()
+            return {"code": "started", "run": run}
+
+        control.call = start
+        self.addCleanup(delattr, control, "call")
         self._attach_slot()
         fail = (mock.patch.object(store, "_win32_write_all", return_value=False) if is_native_win32()
                 else mock.patch.object(os, "write", side_effect=OSError))
         with fail:
-            self._fail_route()
+            bridge._call_run_start(tenant="t", engine=run["engine"], prompt="go", client_key="k",
+                                   owner=("subagent", sub.subagent_id, "t"))
+        daemon.registry.state.assert_called_once_with(self.rid, "terminated", detail)
+        seen.assert_called_once()
+        view = seen.call_args.args[2]["run"]
+        self.assertNotIn("result", view)
+        self.assertEqual(bridge._run_states[self.rid], "ended")
+        sub = orch.store.get_subagent(sub.subagent_id)
+        self.assertEqual((sub.status, sub.result, sub.error), ("failed", None, detail))
+        self.assertEqual(_subagent_outcome_for_run(dict(view, output="tail")), ("failed", None, detail))
+        self.assertEqual(_run_terminal_state("run.status", {"run": view}), (detail, True))
+        for rid in (self.rid, "live", "observed"):
+            entry = dict(view if rid == "observed" else run, run_id=rid)
+            control._flight_observers.notify("run.start", {}, dict(code="started", run=entry))
+            if rid == "live":
+                flight._flight.on_run_event("run.status", {}, {"run": dict(view, run_id=rid, result=self.result)})
+            bundle = flight._flight._bundles[rid][0]
+            finish = bundle.steps[-1]
+            self.assertEqual((bundle.outcome, finish.tool, finish.exit_code), ("fail", "daemon.run.finish", 1))
+            self.assertEqual(finish.args["terminal_state"], detail)
+            self.assertTrue(json.loads(finish.output)["failed"])
+            self.assertNotIn("/run/result.json", bundle.boundary.write_set)
+            self.assertNotIn("unpublished", repr(bundle))
 
     def test_rename_failure_on_interrupted_route(self):
         self._attach_slot()
@@ -112,7 +154,36 @@ class RoutePublicationTests(unittest.TestCase):
     def test_bad_json_closes_unused_slot(self):
         self._attach_slot()
         self.result["text"] = object()
+        self.starter._inproc_launcher = SimpleNamespace(mark_publish_failed=mock.Mock(return_value=None))
         self._fail_route()
+        self.starter._inproc_launcher.mark_publish_failed.assert_called_once_with(self.rid)
+
+    def test_interrupt_during_publication_never_retries(self):
+        s = self.starter
+        with (mock.patch.object(routes, "is_native_win32", return_value=False),
+              mock.patch.object(os, "replace", side_effect=KeyboardInterrupt),
+              mock.patch.object(s, "_on_result_publish_failed", wraps=s._on_result_publish_failed) as failed,
+              mock.patch.object(s, "_record_result", wraps=s._record_result) as write,
+              self.assertLogs(level="ERROR"), self.assertRaises(KeyboardInterrupt)):
+            s._drive_prepared(self.ctx, lambda: self.result)
+        write.assert_called_once()
+        failed.assert_called_once_with(self.rid)
+        self._check_unpublished()
+
+    def test_interrupt_after_publication_notifies_once(self):
+        self._attach_slot()
+        with (mock.patch.object(self.ctx, "finished", wraps=self.ctx.finished, side_effect=[KeyboardInterrupt, mock.DEFAULT]),
+              mock.patch.object(self.starter, "_record_result", wraps=self.starter._record_result) as write,
+              self.assertLogs(level="ERROR"), self.assertRaises(KeyboardInterrupt)):
+            self.starter._drive_prepared(self.ctx, lambda: self.result)
+        write.assert_called_once()
+        self.assertIs(self.ctx.result, self.result)
+        self._check_notified()
+
+    def _check_notified(self):
+        self.assertEqual(self.facade.results[self.rid], self.result)
+        self.observer.assert_called_once_with(self.rid, self.result)
+        self.forwarded.assert_called_once_with(self.rid, self.result)
 
     def test_interrupt_recovery_rejects_unpublished_result(self):
         self._attach_slot()
@@ -126,11 +197,9 @@ class RoutePublicationTests(unittest.TestCase):
             self.grants.revoke(rid)
             raise KeyboardInterrupt
 
-        with (
-            mock.patch.object(self.starter, "_record_result", return_value=False),
-            mock.patch.object(self.starter, "_on_result_publish_failed", side_effect=revoke_then_interrupt),
-            self.assertLogs(level="ERROR"),
-        ):
+        with (mock.patch.object(self.starter, "_record_result", return_value=False),
+              mock.patch.object(self.starter, "_on_result_publish_failed", side_effect=revoke_then_interrupt),
+              self.assertLogs(level="ERROR")):
             self.starter._after_interrupt(self.ctx, self.result)
         self._check_unpublished()
 
@@ -142,14 +211,39 @@ class RoutePublicationTests(unittest.TestCase):
                 self.assertIn(self.rid, starter.results)
                 self.assertFalse(self.tmp.exists())
 
+    def _check_fallback(self):
+        self.assertFalse(self.ctx._publish_ok)
+        self.assertEqual(self.starter.results[self.rid], self.result)
+        self._check_notified()
+
+    def test_ordinary_write_error_reaches_facade(self):
+        self.ctx.cgroup = "/external"
+        with mock.patch.object(os, "fsync", side_effect=OSError), self.assertLogs(level="ERROR"):
+            self.starter._after_route(self.ctx, self.result, None)
+        self._check_fallback()
+
+    def test_durable_fallback_after_stop_pending(self):
+        s, durable = self.starter, {self.rid}
+        s._active.clear()
+        s._daemon._registry = SimpleNamespace(is_durable_inproc=durable.__contains__)
+        s._routes["recursion_loop"] = {"deadline_s": 1, "route": {"engine": "recursion_loop"}}
+        with mock.patch.object(s._worker_pool, "submit", lambda _, ctx, req: ctx.launched(self.ctx.cgroup, self.proc)):
+            s._start_in_process(dict(run_id=self.rid, tenant="t", engine="recursion_loop", prompt="go"))
+        self.ctx = s._active[self.rid]
+        durable.clear()
+        with self._publication_window(ok=False), self.assertLogs(routes.log, "ERROR"):
+            s._after_route(self.ctx, self.result, None)
+            self.assertTrue(routes._win32_atomic_write_result_rel.call_args.kwargs["publish_hardlink"])
+            routes._win32_atomic_write_result.assert_not_called()
+        self._check_fallback()
+
     def test_success_notifies_only_after_readable_publication(self):
         self._attach_slot()
         observed = []
         self.starter.add_result_observer(lambda *_: observed.append((self.proc._result_written, self.dst.read_bytes())))
         self.starter._after_route(self.ctx, self.result, None)
         self.assertEqual(observed, [(True, json.dumps(self.result, sort_keys=True).encode())])
-        self.observer.assert_called_once_with(self.rid, self.result)
-        self.forwarded.assert_called_once_with(self.rid, self.result)
+        self._check_notified()
         self.assertTrue(self.proc.closed)
         self.assertFalse(self.tmp.exists())
 
@@ -158,10 +252,7 @@ class RoutePublicationTests(unittest.TestCase):
         events = []
         pool = SimpleNamespace(begin_publish=lambda: events.append("begin"), end_publish=lambda: events.append("end"))
         launcher = SimpleNamespace(_slot_pool=pool)
-        if fallback:
-            self.starter._launcher = launcher
-        else:
-            self.starter._inproc_launcher = launcher
+        setattr(self.starter, "_launcher" if fallback else "_inproc_launcher", launcher)
         self.starter.add_result_observer(lambda *_: events.append("notify"))
 
         def write(dh, raw, **kwargs):
@@ -175,13 +266,11 @@ class RoutePublicationTests(unittest.TestCase):
             events.append("close")
             return dir_closed
 
-        with (
-            mock.patch.object(routes, "is_native_win32", return_value=True),
-            mock.patch.object(self.proc, "take_result_handles", side_effect=lambda: (None if self.proc.closed else 42, None)),
-            mock.patch.object(routes, "_get_win32_fs", return_value={"k32": SimpleNamespace(CloseHandle=close)}),
-            mock.patch.object(routes, "_win32_atomic_write_result_rel", side_effect=write),
-            mock.patch.object(routes, "_win32_atomic_write_result", side_effect=AssertionError("path fallback")),
-        ):
+        with (mock.patch.object(routes, "is_native_win32", return_value=True),
+              mock.patch.object(self.proc, "take_result_handles", side_effect=lambda: (None if self.proc.closed else 42, None)),
+              mock.patch.object(routes, "_get_win32_fs", return_value={"k32": SimpleNamespace(CloseHandle=close)}),
+              mock.patch.object(routes, "_win32_atomic_write_result_rel", side_effect=write),
+              mock.patch.object(routes, "_win32_atomic_write_result", side_effect=AssertionError("path fallback"))):
             yield pool, events
 
     def test_window_ends_after_dir_close_before_observers(self):
@@ -208,60 +297,61 @@ class RoutePublicationTests(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_path_write_refusal_has_no_os_open_fallback(self):
-        with (
-            mock.patch.object(routes, "is_native_win32", return_value=True),
-            mock.patch.object(routes, "_win32_atomic_write_result", return_value=False) as write,
-            mock.patch.object(os, "open", side_effect=AssertionError("unexpected pathname retry")),
-        ):
+        with (mock.patch.object(routes, "is_native_win32", return_value=True),
+              mock.patch.object(routes, "_win32_atomic_write_result", return_value=False) as write,
+              mock.patch.object(os, "open", side_effect=AssertionError("unexpected pathname retry"))):
             self._fail_route()
         write.assert_called_once()
 
-    @unittest.skipUnless(is_native_win32(), "native CloseHandle")
-    def test_path_close_failure_revokes_and_removes_temp(self):
-        close = wapi._kernel32.CloseHandle
-
-        def fail_after_close(h):
-            self.assertTrue(close(h))
-            return 0
-
-        with mock.patch.object(wapi._kernel32, "CloseHandle", side_effect=fail_after_close) as spy:
-            self._fail_route()
-        spy.assert_called_once()
-
-    def _fail_slot_close(self, *, directory):
-        dh, slot = self._attach_slot()
-        target = dh if directory else slot.handle
-        close = wapi._kernel32.CloseHandle
-        failed = []
-
+    @contextmanager
+    def _close_failure(self, target=None):
+        close, failed = wapi._kernel32.CloseHandle, []
         def fail_once(h):
             status = close(h)
-            if h == target and not failed:
+            if target is None or (h == target and not failed):
                 self.assertTrue(status)
                 failed.append(h)
                 return 0
             return status
 
         with mock.patch.object(wapi._kernel32, "CloseHandle", side_effect=fail_once):
+            yield
+        self.assertEqual(len(failed), 1)
+
+    @unittest.skipUnless(is_native_win32(), "native CloseHandle")
+    def test_path_close_failure_revokes_and_removes_temp(self):
+        with self._close_failure():
             self._fail_route()
-        self.assertEqual(failed, [target])
 
     @unittest.skipUnless(is_native_win32(), "native post-rename file close")
     def test_slot_close_failure_revokes_and_removes_result(self):
-        self._fail_slot_close(directory=False)
+        with self._close_failure(self._attach_slot()[1].handle):
+            self._fail_route()
 
     @unittest.skipUnless(is_native_win32(), "native post-rename directory close")
     def test_directory_close_failure_revokes_and_removes_result(self):
-        self._fail_slot_close(directory=True)
+        with self._close_failure(self._attach_slot()[0]):
+            self._fail_route()
+
+    @unittest.skipUnless(is_native_win32(), "native directory close")
+    def test_internal_slot_directory_close_failure(self):
+        with self._close_failure(self._attach_slot(False)[0]):
+            self._fail_route()
+
+    @unittest.skipUnless(is_native_win32(), "native directory close")
+    def test_committed_hardlink_directory_close_failure(self):
+        self.ctx._inproc_durable = True
+        with self._close_failure(self._attach_slot(False)[0]), self.assertLogs(routes.log, "WARNING"):
+            self.starter._after_route(self.ctx, self.result, None)
+        self.assertTrue(self.ctx._publish_ok)
+        self.assertEqual(json.loads(self.dst.read_bytes()), self.result)
 
     @unittest.skipUnless(is_native_win32(), "native durable publication")
     def test_durable_route_discards_rename_slot_before_opening_conventional_temp(self):
         dh, slot = self._attach_slot()
         self.starter._daemon._registry = SimpleNamespace(is_durable_inproc=lambda rid: rid == self.rid)
-        with (
-            mock.patch.object(routes, "_win32_delete_and_close", wraps=store._win32_delete_and_close) as discard,
-            mock.patch.object(routes, "_win32_atomic_write_result_rel", wraps=store._win32_atomic_write_result_rel) as write,
-        ):
+        with (mock.patch.object(routes, "_win32_delete_and_close", wraps=store._win32_delete_and_close) as discard,
+              mock.patch.object(routes, "_win32_atomic_write_result_rel", wraps=store._win32_atomic_write_result_rel) as write):
             self.starter._after_route(self.ctx, self.result, None)
         discard.assert_called_once_with(slot)
         write.assert_called_once_with(dh, self.dst.read_bytes(), preopened_tmp=None, path=self.dst, publish_hardlink=True)
@@ -333,6 +423,18 @@ class NativeResultTests(unittest.TestCase):
             store._win32_close_handle(slot)
         self.assertEqual(self.dst.read_bytes(), b"")
 
+    def test_short_leaf_and_string_rollback(self):
+        slot = self._slot()
+        try:
+            self.assertTrue(publish.rename_temp_handle_in_place(slot, "a"))
+            self.assertTrue((self.root / "a").exists())
+            self.assertTrue(publish.rename_temp_handle_in_place(slot))
+        finally:
+            store._win32_close_handle(slot)
+        self.assertTrue(self.dst.exists())
+        slot.discard_renamed(None, str(self.dst))
+        self.assertFalse(self.dst.exists())
+
     def test_existing_result_is_never_overwritten(self):
         self.dst.write_bytes(b"original")
         slot = self._slot()
@@ -342,9 +444,7 @@ class NativeResultTests(unittest.TestCase):
         finally:
             store._win32_delete_and_close(slot)
         slot = self._slot()
-        self.assertFalse(store._win32_atomic_write_result_rel(
-            self.dh, b"replacement", preopened_tmp=slot, path=self.dst,
-        ))
+        self.assertFalse(store._win32_atomic_write_result_rel(self.dh, b"replacement", preopened_tmp=slot, path=self.dst))
         self._assert_closed(slot.handle)
         self.assertEqual(self.dst.read_bytes(), b"original")
         self.assertFalse(self.tmp.exists())
@@ -393,13 +493,9 @@ class NativeResultTests(unittest.TestCase):
     def test_write_failure_and_disposition_fallback(self):
         for disposition in (publish.mark_handle_delete_on_close, lambda _: False):
             slot = self._slot()
-            with (
-                mock.patch.object(store, "_win32_write_all", return_value=False),
-                mock.patch.object(store, "mark_handle_delete_on_close", side_effect=disposition),
-            ):
-                self.assertFalse(store._win32_atomic_write_result_rel(
-                    self.dh, b"data", preopened_tmp=slot, path=self.dst,
-                ))
+            with (mock.patch.object(store, "_win32_write_all", return_value=False),
+                  mock.patch.object(store, "mark_handle_delete_on_close", side_effect=disposition)):
+                self.assertFalse(store._win32_atomic_write_result_rel(self.dh, b"data", preopened_tmp=slot, path=self.dst))
             self._assert_closed(slot.handle)
             self.assertFalse(self.tmp.exists())
             self.assertFalse(self.dst.exists())
@@ -447,21 +543,15 @@ class NativeResultTests(unittest.TestCase):
         self._assert_closed(slot.handle)
         self.assertFalse(self.tmp.exists())
         self.assertFalse(self.dst.exists())
-        with (
-            mock.patch.object(wapi, "_nt_open", wraps=wapi._nt_open) as opened,
-            mock.patch.object(store, "create_rename_capable_slot_tmp", side_effect=AssertionError("DELETE access")),
-            mock.patch.object(store, "_win32_publish_result_file", wraps=store._win32_publish_result_file) as linked,
-        ):
+        with (mock.patch.object(wapi, "_nt_open", wraps=wapi._nt_open) as opened,
+              mock.patch.object(store, "create_rename_capable_slot_tmp", side_effect=AssertionError("DELETE access")),
+              mock.patch.object(store, "_win32_publish_result_file", wraps=store._win32_publish_result_file) as linked):
             self.assertTrue(store._win32_atomic_write_result_rel(self.dh, b"keyed", path=self.dst, publish_hardlink=True))
         self.assertEqual(opened.call_args.args[2:4], (0x40100000, wapi.FILE_CREATE))
         self.assertEqual(opened.call_args.kwargs, {"attributes": 0x100, "share": wapi.FILE_SHARE_ALL})
         linked.assert_called_once_with(self.tmp, self.dst)
         self.assertEqual(self.dst.read_bytes(), b"keyed")
         self.assertFalse(self.tmp.exists())
-
-    def _read_python(self):
-        with open(self.dst, "rb") as stream:
-            return stream.read()
 
     def _read_shared(self):
         h = wapi._kernel32.CreateFileW(
@@ -475,7 +565,7 @@ class NativeResultTests(unittest.TestCase):
             self.api.release_handle(h)
 
     def _stress(self, count, *, shared=False, after_return=False, durable=False):
-        read = self._read_shared if shared else self._read_python
+        read = self._read_shared if shared else self.dst.read_bytes
 
         def spin(ready):
             deadline = time.monotonic() + 5
@@ -506,17 +596,10 @@ class NativeResultTests(unittest.TestCase):
                 self.assertFalse(self.tmp.exists())
                 self.dst.unlink()
 
-    def test_read_immediately_after_return(self):
-        self._stress(200, after_return=True)
-
-    def test_spinning_share_all_reader(self):
-        self._stress(150, shared=True)
-
-    def test_spinning_python_reader_with_bounded_sharing_retry(self):
-        self._stress(150)
-
-    def test_spinning_durable_reader_without_sharing_retry(self):
-        self._stress(60, durable=True)
+    def test_read_immediately_after_return(self): self._stress(200, after_return=True)
+    def test_spinning_share_all_reader(self): self._stress(150, shared=True)
+    def test_spinning_python_reader_with_bounded_sharing_retry(self): self._stress(150)
+    def test_spinning_durable_reader_without_sharing_retry(self): self._stress(60, durable=True)
 
     def test_read_handle_bounded(self):
         def read(limit, **kwargs):
@@ -563,12 +646,10 @@ class NativeResultTests(unittest.TestCase):
 class WorkerQosTests(unittest.TestCase):
     @contextmanager
     def _windows(self, kernel):
-        with (
-            mock.patch.object(sys, "platform", "win32"),
-            mock.patch.object(os, "name", "nt"),
-            mock.patch.object(ctypes, "windll", object(), create=True),
-            mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True) as dll,
-        ):
+        with (mock.patch.object(sys, "platform", "win32"),
+              mock.patch.object(os, "name", "nt"),
+              mock.patch.object(ctypes, "windll", object(), create=True),
+              mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True) as dll):
             yield dll
 
     def test_platform_and_loader_guards(self):
@@ -627,6 +708,13 @@ class WorkerQosTests(unittest.TestCase):
             self.assertIs(qos.process_qos_applied(), True)
         self.assertEqual(kernel.SetProcessInformation.call_count, 2)
 
+    def test_qos_argument_error_still_runs_first_task(self):
+        pool, ran = routes._RouteWorkerPool(), threading.Event()
+        self.addCleanup(pool.close)
+        with mock.patch.object(routes, "apply_win32_worker_qos", side_effect=ctypes.ArgumentError):
+            pool.submit(ran.set)
+            self.assertTrue(ran.wait(5))
+
     def test_qos_applies_once_before_first_job_across_worker_reuse(self):
         pool = routes._RouteWorkerPool()
         self.addCleanup(pool.close)
@@ -640,10 +728,8 @@ class WorkerQosTests(unittest.TestCase):
                 pool.close()
 
         slot.wake = SimpleNamespace(acquire=wake, release=lambda: None)
-        with (
-            mock.patch.object(routes, "_WorkerSlot", return_value=slot),
-            mock.patch.object(routes, "apply_win32_worker_qos", side_effect=lambda **_: events.append("qos")) as apply,
-        ):
+        with (mock.patch.object(routes, "_WorkerSlot", return_value=slot),
+              mock.patch.object(routes, "apply_win32_worker_qos", side_effect=lambda **_: events.append("qos")) as apply):
             pool._run(events.append, ("first",))
         apply.assert_called_once_with(elevate_priority=True)
         self.assertEqual(events, ["qos", "first", "second"])
@@ -669,15 +755,13 @@ class DaemonGcFloorTests(unittest.TestCase):
             # A two-generation collector always reports zero for the ignored third threshold.
             current[:] = (t0, t1, t2 if base[2] else 0)
 
-        with (
-            mock.patch.multiple(qos, _GC_ACTIVE=0, _GC_SAVED_THRESHOLD=None, _GC_MODIFIED=False),
-            mock.patch.object(sys, "platform", "win32" if windows else "linux"),
-            mock.patch.object(os, "name", "nt" if windows else "posix"),
-            mock.patch.object(sys, "version_info", (*version, 16, "final", 0)),
-            mock.patch.object(sys, "_is_gil_enabled", return_value=gil, create=True),
-            mock.patch.object(gc, "get_threshold", side_effect=lambda: tuple(current)),
-            mock.patch.object(gc, "set_threshold", side_effect=set_threshold) as setter,
-        ):
+        with (mock.patch.multiple(qos, _GC_ACTIVE=0, _GC_SAVED_THRESHOLD=None, _GC_MODIFIED=False),
+              mock.patch.object(sys, "platform", "win32" if windows else "linux"),
+              mock.patch.object(os, "name", "nt" if windows else "posix"),
+              mock.patch.object(sys, "version_info", (*version, 16, "final", 0)),
+              mock.patch.object(sys, "_is_gil_enabled", return_value=gil, create=True),
+              mock.patch.object(gc, "get_threshold", side_effect=lambda: tuple(current)),
+              mock.patch.object(gc, "set_threshold", side_effect=set_threshold) as setter):
             self.assertTrue(qos.enter_daemon_gc_tuning())
             self.assertEqual(gc.get_threshold(), expected)
             self.assertEqual(qos._GC_MODIFIED, expected != base)

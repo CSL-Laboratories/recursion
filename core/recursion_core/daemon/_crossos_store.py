@@ -467,7 +467,11 @@ def _win32_unlink_tmp(tmp_path: os.PathLike[str] | str) -> None:
 def _win32_replace_result_file(
     tmp_path: RenameCapableTempFile | os.PathLike[str] | str, dst_path: os.PathLike[str] | str,
 ) -> None:
-    """Rename a live slot without replacement, or replace from a closed conventional temp."""
+    """Rename a live slot without replacement, or replace from a closed conventional temp.
+
+    A RenameCapableTempFile stays in its own directory. Only
+    os.path.basename(os.fspath(dst_path)) is used, ignoring the destination directory.
+    """
     if isinstance(tmp_path, RenameCapableTempFile):
         try:
             leaf = os.path.basename(os.fspath(dst_path))
@@ -533,7 +537,7 @@ def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool
 
 def _win32_atomic_write_result_rel(
     dir_handle: int, payload: bytes, *, preopened_tmp: RenameCapableTempFile | int | None = None, path: Path | None = None,
-    publish_hardlink: bool = False,
+    publish_hardlink: bool = False, published_slot: list[RenameCapableTempFile] | None = None,
 ) -> bool:
     """Consume a slot exactly once. Durable publication requires a conventional handle."""
     if publish_hardlink and isinstance(preopened_tmp, RenameCapableTempFile):
@@ -554,7 +558,7 @@ def _win32_atomic_write_result_rel(
 
     ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
     fh = preopened_tmp.handle
-    renamed = False
+    renamed = closed_ok = False
     fallback_unlink = None
     try:
         wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
@@ -576,11 +580,14 @@ def _win32_atomic_write_result_rel(
             try:
                 closed_ok = bool(k32.CloseHandle(fh))
             except OSError:
-                closed_ok = False
+                pass
+            finally:
+                if renamed and not closed_ok:
+                    preopened_tmp.discard_renamed(dir_handle, path)
         if fallback_unlink:
             _win32_unlink_tmp(fallback_unlink)
-    if renamed and not closed_ok:
-        preopened_tmp.discard_renamed(dir_handle, path)
+    if renamed and closed_ok and published_slot is not None:
+        published_slot.append(preopened_tmp)
     return renamed and closed_ok
 
 
@@ -591,31 +598,29 @@ def _win32_write_then_publish(
     ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
     tmp_path: Path | str | None = None
     dst_path: Path | str | None = path
+    published = closed_ok = False
     try:
-        tmp_path = path.with_name("result.json.tmp") if path is not None else _win32_handle_path(fh)
-        if tmp_path is not None and dst_path is None:
-            dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
-        wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
-    except OSError:
-        wrote = False
-    finally:
         try:
-            closed_ok = bool(k32.CloseHandle(fh))
-        except OSError:
-            closed_ok = False
-    if not wrote or not closed_ok or tmp_path is None or dst_path is None:
-        if tmp_path is not None:
-            _win32_unlink_tmp(tmp_path)
-        return False
-    try:
+            tmp_path = path.with_name("result.json.tmp") if path is not None else _win32_handle_path(fh)
+            if tmp_path is not None and dst_path is None:
+                dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+            wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
+        finally:
+            with contextlib.suppress(OSError):
+                closed_ok = bool(k32.CloseHandle(fh))
+        if not wrote or not closed_ok or tmp_path is None or dst_path is None:
+            return False
         if publish_hardlink:
             _win32_publish_result_file(tmp_path, dst_path)
         else:
             _win32_replace_result_file(tmp_path, dst_path)
+        published = True
         return True
     except OSError:
-        _win32_unlink_tmp(tmp_path)
         return False
+    finally:
+        if not published and tmp_path is not None:
+            _win32_unlink_tmp(tmp_path)
 
 
 def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: bool = False) -> bool:

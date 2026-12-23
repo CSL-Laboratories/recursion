@@ -2,19 +2,7 @@
 
 from __future__ import annotations
 
-import ipaddress
-import itertools
-import json
-import os
-import select
-import shutil
-import socket
-import sqlite3
-import sys
-import tempfile
-import threading
-import time
-import unittest
+import ipaddress, itertools, json, os, select, shutil, socket, sqlite3, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -26,6 +14,7 @@ from recursion_core.control_transport.errors import FrameError
 from recursion_core.daemon import _crossos_store as cs
 from recursion_core.daemon import _ephem_sqlite_flusher as ef
 from recursion_core.daemon import _flight_bridge as fb
+from recursion_core.daemon import _in_process_launcher as ipl
 from recursion_core.daemon import _inproc_fastpath as fp
 from recursion_core.daemon import _local_transport_helpers as lth
 from recursion_core.daemon import _win32_run_slots as slots
@@ -116,28 +105,34 @@ class SlotPoolPacingTests(unittest.TestCase):
         self.assertGreater(pool._last_publish_end, 0.0)
 
     def test_acquire_notifies_only_at_low_water_and_debt_release_is_idempotent(self) -> None:
-        pool, hooks = self._pool(size=3)
+        pool, hooks = self._pool(size=4, low_water=1)
         pool._activated = True  # no refill thread: decisions only
-        for _ in range(3):
+        for _ in range(4):
             rid = f"run-{next(hooks.counter)}"
             d, _fresh, dh = hooks.creator(rid)
             pool._ready.append((rid, d, dh, hooks.create_tmp(dh)))
         with mock.patch.object(pool._cond, "notify_all", wraps=pool._cond.notify_all) as spy:
-            first = pool.acquire()
-            self.assertEqual(spy.call_count, 0, "above low water the wakeup is deferred")
-            second = pool.acquire()
-            self.assertEqual(spy.call_count, 1, "a low-water acquire wakes the replenisher")
-            self.assertEqual(set(pool._in_flight), {first[0], second[0]})
-            pool.release_debt(first[0])
-            pool.release_debt(first[0])
-            pool.release_debt("")
-            self.assertEqual(set(pool._in_flight), {second[0]})
-            self.assertEqual(spy.call_count, 3)  # below size: a repeat release still nudges, state is unchanged
-            self.assertTrue(pool.discard(second[0]))
-            self.assertFalse(pool.discard(second[0]))
-            self.assertEqual((pool._in_flight, spy.call_count), ({}, 4))
-        self.assertFalse((hooks.tmp / second[0]).exists(), "a discarded slot dir is removed")
-        self.assertIsNotNone(pool.take(first[0]))
+            first = pool.acquire()[0]
+            self.assertEqual(spy.call_count, 1, "leaving full (size -> size-1) arms the bounded refill timer")
+            second = pool.acquire()[0]
+            self.assertEqual(spy.call_count, 1, "between full and low water the wakeup is deferred")
+            third = pool.acquire()[0]
+            self.assertEqual(spy.call_count, 2, "a low-water acquire wakes the replenisher")
+            pool.release_debt(first); pool.release_debt(first); pool.release_debt("")
+            self.assertEqual((set(pool._in_flight), spy.call_count), ({second, third}, 4))  # a repeat still nudges
+            self.assertIsNotNone(pool.take(second))
+            self.assertFalse(pool.discard(second), "after take() the taker owns the slot and its refill debt")
+            self.assertEqual((second in pool._in_flight, (hooks.tmp / second).exists(), spy.call_count), (True, True, 4))
+            pool.release_debt(second)
+            self.assertEqual((pool.discard(third), pool.discard(third), pool._in_flight, spy.call_count), (True, False, {}, 6))
+        self.assertFalse((hooks.tmp / third).exists(), "a discarded slot dir is removed")
+
+    def test_leaving_full_wakes_replenisher_after_debt_window(self) -> None:
+        pool, _ = self._pool(size=3, low_water=1, debt_defer_s=0.03, quiet_window_s=0.0)
+        pool.activate(); self.assertTrue(_wait_for(lambda: len(pool._ready) == 3))
+        rid = pool.acquire()[0]
+        self.assertTrue(_wait_for(lambda: len(pool._ready) == 3, 1.0), "refills after debt_defer_s, no second acquire")
+        self.assertIn(rid, pool._in_flight)
 
     def test_publish_pauses_refill_then_end_publish_resumes(self) -> None:
         pool, _ = self._pool(size=3, publish_defer_s=5.0, debt_defer_s=0.0, quiet_window_s=0.0)
@@ -320,6 +315,23 @@ class BoundedStdoutFlushTests(unittest.TestCase):
         for key in keys[:4]: self.assertIs(bp.enqueue(key, b"p"), True)
         self.assertEqual(bp.batches[0], keys[:3], "backpressure drains every queued dir, not one per cycle")
 
+    def test_close_past_deadline_fails_closed_and_invalidates_tails(self) -> None:
+        cache, entered, seen = fp._OutputTailCache(), threading.Event(), []
+        def slow(key, _payload, _opener=None): seen.append(key); entered.set(); time.sleep(0.15); return True
+        flusher = self._flusher(quiet_s=0.001, max_wait_s=0.002, on_flushed=cache.on_flushed)
+        k1, k2 = self._keys(2)
+        cache.put(os.path.basename(k1), 1, ["a"], pinned=True)
+        with mock.patch.object(fp, "_write_stdout_safe", slow):
+            self.assertTrue(flusher.enqueue(k1, b"a") and entered.wait(2.0))
+            flusher.finalize_run(k2, b"b", cache=cache, run_id=os.path.basename(k2), total=1, lines=["b"])
+            worker, t0 = flusher._thread, time.monotonic()
+            flusher.close(timeout_s=0.01)
+            self.assertLess(time.monotonic() - t0, 0.08, "never blocks on the wedged worker's write lock")
+            self.assertTrue(flusher.has_failed(k1) and flusher.has_failed(k2), "in-flight and queued keys fail closed")
+            self.assertEqual((cache.get(os.path.basename(k1)), cache.get(os.path.basename(k2)), cache._pinned), (None, None, {}))
+            worker.join(2.0)
+        self.assertEqual(seen, [k1], "the dropped queued key is never written after close")
+
 
 def _meta_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
@@ -451,6 +463,28 @@ class ReconcilerAndBridgeTests(unittest.TestCase):
         run = fresh()
         fb._observe_started_run(ctl, run)
         self.assertEqual(run["state"], "ended")
+        result[0], active[0], ctl.api = None, True, SimpleNamespace(call=lambda m, p: {"code": "ok", "runs": [fresh()]})
+        listed = fb.dispatch_run_api(ctl, "run.list", {})["runs"][0]
+        self.assertEqual((listed["state"], listed["observed"]["detail"]), ("running", "in_process_publishing"))
+
+    def test_crossos_observe_holds_and_reobserves_a_late_outcome_once(self) -> None:
+        rid = "run-gv22-race"
+        fresh = lambda: {"run_id": rid, "cgroup": f"/in-process/recursion-run-{rid}.service", "state": "running"}  # noqa: E731
+        def control(on_active):  # the real DaemonControl._observe over a stub row/result; active() runs the race
+            st = {"row": ("terminated", "in_process_ended", False), "result": None}
+            ctl = object.__new__(fp.CrossOSDaemonControl)
+            ctl._row = lambda _r: SimpleNamespace(state=st["row"][0], detail=st["row"][1], unit="u", stop_requested=st["row"][2])
+            ctl._result, ctl.starter = lambda _r: st["result"], SimpleNamespace(results={}, active=lambda _r: on_active(st))
+            return ctl
+        def published(st): st["result"] = {"status": "ok", "code": "ok", "detail": "done"}; return False
+        def failed(st): st["row"] = ("terminated", "result_publish_failed", False); return False
+        control(lambda st: True)._observe(run := fresh(), full=False)  # run.list and _run_observers path
+        self.assertEqual((run["state"], run["observed"]["detail"]), ("running", "in_process_publishing"))
+        for on_active, want in ((published, ("in_process_ended", "ok")), (failed, ("result_publish_failed", None))):
+            with self.subTest(want=want):
+                control(on_active)._observe(run := fresh(), full=False)
+                self.assertEqual((run["state"], run["recorded_state"], run["observed"]["detail"],
+                                  (run.get("result") or {}).get("status")), ("ended", "running", *want))
 
     def test_dispatch_skips_uuid_without_workspace_and_restores_ctx(self) -> None:
         seen = []
@@ -671,6 +705,52 @@ class LocalUdsReaderTimeoutTests(unittest.TestCase):
         self.assertTrue(self._reader(sock2, deadline_at=time.monotonic() + 0.02)._fill())
         self.assertEqual(len(sock2.timeouts), 1)
         self.assertLess(sock2.timeouts[0], poll)
+        sock3 = _FakeSock([b"data"], timeout=poll + 0.004)  # e.g. a pooled 54 ms socket with a 50 ms poll
+        self.assertEqual((self._reader(sock3)._fill(), sock3.timeouts), (True, [poll]), "any tightening is applied")
+
+
+class LateWorkerAndPublishFailureTests(unittest.TestCase):
+    def test_late_conn_worker_keeps_wake_r_until_it_exits(self) -> None:
+        srv, (wake_r, wake_w), (a, b) = object.__new__(_LoopbackAuthServer), socket.socketpair(), socket.socketpair()
+        for s in (wake_r, wake_w, a, b): self.addCleanup(s.close)
+        release = threading.Event()
+        srv._lock, srv._stop, srv._worker_pool = threading.Lock(), threading.Event(), mock.Mock(close_and_list=list)
+        srv._sock = srv._address = srv._thread = srv._endpoint_identity = None
+        srv._wake_r, srv._wake_w, srv._token_bytes, srv._conns = wake_r, wake_w, b"", {a}
+        srv._idle_timeout_s, srv._wake_users, srv._closing_wake_r = -0.95, 1, False  # close() joins for 50 ms
+        worker = threading.Thread(target=lambda: (release.wait(5.0), srv._release_wake_user(worker, a)), daemon=True)
+        srv._workers = {worker}; worker.start()
+        srv.close(release_lock=False)
+        self.assertEqual((worker.is_alive(), srv._wake_r is wake_r, wake_r.fileno() != -1), (True, True, True),
+                         "a worker alive past the join deadline still selects on _wake_r")
+        release.set(); worker.join(2.0)
+        self.assertEqual((srv._wake_r, wake_r.fileno(), srv._wake_users, srv._workers), (None, -1, 0, set()))
+
+    def test_stalled_tmp_create_never_hands_off_dh_and_closes_both_itself(self) -> None:
+        gate, entered, closed, deleted = threading.Event(), threading.Event(), [], []
+        def stalled(_dh): entered.set(); gate.wait(5.0); return 77
+        with mock.patch.object(ipl, "is_native_win32", lambda: True), mock.patch.object(ipl, "_win32_create_result_tmp", stalled), \
+                mock.patch.object(ipl, "_win32_close_handle", closed.append), mock.patch.object(ipl, "_win32_delete_and_close", deleted.append), \
+                mock.patch.object(ipl._BoundedOutputWriter, "_TMP_WAIT_S", 0.02):
+            w = ipl._BoundedOutputWriter(state_dir=Path(tempfile.gettempdir()), run_id="run-gv22-tmp", keep_dir_handle=True,
+                                         defer_disk_stdout=True, dir_creator=lambda rid: (Path("unused") / rid, True, 55))
+            w.start_async_dir_prep()
+            self.assertTrue(entered.wait(2.0))
+            self.assertEqual(w.take_result_handles(), (None, None), "times out without handing off dh")
+            self.assertEqual((closed, deleted), ([], []), "dh is never closed under the running create")
+            gate.set(); self.assertTrue(_wait_for(lambda: (closed, deleted) == ([55], [77])), "the late hop releases both, once")
+            self.assertEqual(w.take_result_handles(), (None, None))
+
+    def test_mark_publish_failed_and_reconcile_keep_the_detail(self) -> None:
+        rid, reg, obs = "run-gv22-pubfail", mock.Mock(), mock.Mock()
+        daemon = SimpleNamespace(registry=reg)
+        launcher = ipl.InProcessLoopLauncher(daemon=daemon, manager=SimpleNamespace(_observations=obs))
+        self.addCleanup(launcher.close)
+        launcher.mark_publish_failed(rid); launcher.mark_publish_failed("../not-a-run")
+        for target in (reg, obs): target.state.assert_called_once_with(rid, "terminated", "result_publish_failed")
+        run = SimpleNamespace(run_id=rid, state="terminated", detail="result_publish_failed", stop_requested=False)
+        self.assertIs(ipl.in_process_reconcile(daemon, run, cgroup=f"/in-process/recursion-run-{rid}.service"), True)
+        self.assertEqual(reg.state.call_count, 1, "never rewritten back to in_process_ended")
 
 
 def _old_is_canonical_loopback(host):

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 from ctypes import wintypes
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from recursion_core.hostos.persistence import is_native_win32
@@ -59,7 +61,7 @@ class RenameCapableTempFile:
             if dir_handle is None:
                 from ._inproc_fastpath import _win32_open_dir_no_reparse
 
-                opened_dir = dir_handle = _win32_open_dir_no_reparse(str(path.parent))
+                opened_dir = dir_handle = _win32_open_dir_no_reparse(str(Path(os.fspath(path)).parent))
                 if not dir_handle:
                     return
             _, candidate = wapi._nt_open(
@@ -69,7 +71,7 @@ class RenameCapableTempFile:
             )
             if candidate and _file_id(candidate) == self._identity:
                 mark_handle_delete_on_close(candidate)
-        except (OSError, wapi.Win32Refused):
+        except (OSError, TypeError, ValueError, wapi.Win32Refused):
             pass
         finally:
             wapi._release(candidate)
@@ -144,9 +146,9 @@ def rename_temp_handle_in_place(
     if raw_h == wapi._INVALID:
         return False
     filename_offset = _FileRenameInfoHead.FileName.offset
-    buf_len = filename_offset + len(utf16_bytes)
+    # Even a single WCHAR needs the full padded structure. FileNameLength excludes padding.
+    buf_len = max(ctypes.sizeof(_FileRenameInfoHead), filename_offset + len(utf16_bytes))
     buf = ctypes.create_string_buffer(buf_len)
-    # A one-character leaf can make the entire request shorter than the padded structure.
     head = _FileRenameInfoHead(1 if replace_if_exists else 0, None, len(utf16_bytes))
     ctypes.memmove(buf, ctypes.byref(head), filename_offset)
     ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))

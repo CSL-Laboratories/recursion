@@ -361,9 +361,8 @@ def _number(number) -> str:
 # A lone surrogate has no RFC 8785 text. Searched for only in text that is not ASCII (``str.isascii`` is O(1)).
 _SURROGATE = re.compile('[\ud800-\udfff]')
 # Built once: ``json.dumps`` builds a new encoder on every call that passes a non-default argument. With
-# ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape
-# for every other control, and every other character as itself (DEL, U+2028 and U+2029 included). A test holds
-# the two equal over every code point.
+# ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape for
+# every other control, and every other character as itself (DEL, U+2028, U+2029 too). A test holds the two equal.
 _TEXT = json.JSONEncoder(ensure_ascii=False)
 
 
@@ -621,9 +620,8 @@ class MethodTable:
         enclosing = scope.command   # the command this read is nested in, whose transaction is open; or None
         owner = enclosing if enclosing is not None else scope
         ctx = Context(principal, None, self.closing, nested, scope, owner)
-        # A dispatch that does not reach ``succeeded`` contributes no callbacks, however it left: a refusal, an
-        # error, or an interruption that passes through here and is caught further out. Nothing is deleted from
-        # the list it shares with its siblings.
+        # A dispatch that does not reach ``succeeded`` contributes no callbacks, however it left: a refusal, an error,
+        # or an interruption caught further out. Nothing is deleted from the list it shares with its siblings.
         scope.active = True
         try:
             answer = handler(ctx, params)

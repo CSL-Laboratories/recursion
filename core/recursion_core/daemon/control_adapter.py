@@ -166,52 +166,29 @@ def _frame_scalar(value):
     return _frame_scalar_impl(value, surrogate=_SURROGATE)
 
 
-def _fit_chars(short, key, *, force=False):
-    """Shorten ``short[key]`` to the longest head that lets ``short`` fit the status budget.
-
-    Without ``force``, a member that is still over budget even when empty is left unchanged: some
-    other member is what does not fit, and emptying this one would only throw away a short value.
-    """
-    text = short.get(key)
-    if not isinstance(text, str) or _wire_size(short) <= RESULT_STATUS_BYTES:
+def _fit_prefix(short, key, kind, empty, *, force=False):
+    """Keep the longest prefix that fits. Unless forced, preserve a value if even emptying it cannot help."""
+    value = short.get(key)
+    if not isinstance(value, kind) or _wire_size(short) <= RESULT_STATUS_BYTES:
         return
     if not force:
-        short[key] = ''
+        short[key] = empty
         if _wire_size(short) > RESULT_STATUS_BYTES:
-            short[key] = text
+            short[key] = value
             return
-    lo, hi, best = 0, len(text), 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        short[key] = text[:mid]
+    lo, hi = 0, len(value)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        short[key] = value[:mid]
         if _wire_size(short) <= RESULT_STATUS_BYTES:
-            best = mid
-            lo = mid + 1
+            lo = mid
         else:
             hi = mid - 1
-    short[key] = text[:best]
+    short[key] = value[:lo]
 
 
-def _fit_items(short, key, *, force=False):
-    """Keep the longest prefix of ``short[key]`` that lets ``short`` fit the status budget."""
-    items = short.get(key)
-    if not isinstance(items, list) or _wire_size(short) <= RESULT_STATUS_BYTES:
-        return
-    if not force:
-        short[key] = []
-        if _wire_size(short) > RESULT_STATUS_BYTES:
-            short[key] = items
-            return
-    lo, hi, best = 0, len(items), 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        short[key] = items[:mid]
-        if _wire_size(short) <= RESULT_STATUS_BYTES:
-            best = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    short[key] = items[:best]
+def _fit_chars(short, key, *, force=False): _fit_prefix(short, key, str, '', force=force)
+def _fit_items(short, key, *, force=False): _fit_prefix(short, key, list, [], force=force)
 
 
 def _drop_if_that_fits(short, key):
@@ -322,9 +299,8 @@ def _clear_result_temp(tmp):
 def _discard_opened_result_temp(tmp):
     """Remove a result temp this write opened, after that write failed.
 
-    A regular file or a symlink is unlinked. A directory is left in place, so a
-    planted directory and its entries stay. The result stays in memory either way.
-    A failure to remove the temp does not replace that in-memory result.
+    Leave directories and their contents intact. Cleanup is best-effort so it
+    cannot mask the publication error or interrupt.
     """
     try:
         info = os.lstat(tmp)
@@ -565,7 +541,7 @@ class RouteStarter:
         with self._lock:
             return run_id in self._active
 
-    def __call__(self, params):
+    def _route_request(self, params, clone):
         run_id, engine = params['run_id'], params['engine']
         if not RUN_ID.fullmatch(run_id):
             raise self._refuse(run_id, 'request_invalid', 'run_id')
@@ -589,7 +565,7 @@ class RouteStarter:
                 raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, 'workspace_dir_invalid')
         request = {'contract': route_contract.CONTRACT_VERSION, 'request_id': run_id,
                    'tenant': params['tenant'], 'prompt': params['prompt'],
-                   'deadline_s': entry['deadline_s'], 'route': json.loads(json.dumps(entry['route']))}
+                   'deadline_s': entry['deadline_s'], 'route': clone(entry['route'])}
         if ws_dir is not None:
             request['workspace_dir'] = str(ws_dir)
         mcp_err = prepare_route_mcp_request(
@@ -597,25 +573,27 @@ class RouteStarter:
             control_socket=self._control_socket, environ=self._environ, lineage=self._lineage)
         if mcp_err is not None:
             raise self._refuse(run_id, *mcp_err)
-        ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
+        return request, ws_dir
+
+    def _claim_run(self, ctx):
+        run_id = ctx.run_id
         with self._lock:
-            in_flight = run_id in self._active
-            if not in_flight:
+            if run_id not in self._active:
                 self._active[run_id] = ctx
                 self.failures.pop(run_id, None)
-        if in_flight:
-            # Refused once the lock is released: ``_refuse`` takes it to record the refusal, and it is
-            # not reentrant. Refusing inside the block left this thread waiting on itself, and every
-            # later start, every worker's cleanup and ``active()`` waiting behind it.
-            raise self._refuse(run_id, 'start_in_flight', '')
+                return
+        raise self._refuse(run_id, 'start_in_flight', '')  # _refuse also takes the lock
+
+    def __call__(self, params):
+        request, ws_dir = self._route_request(params, lambda route: json.loads(json.dumps(route)))
+        run_id = request['request_id']
+        ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
+        self._claim_run(ctx)
         try:
             threading.Thread(target=self._drive, args=(ctx, request), name=f'recursion-run-{run_id}',
                              daemon=True).start()
         except BaseException as exc:
-            # No worker will ever run: nothing else would take the run out of ``_active``, and every retry
-            # would answer ``start_in_flight`` until the daemon restarted (E04). The refusal is recorded
-            # in the same lock that gives the run up. Recording it afterwards let a second start take the
-            # id and then wear this attempt's error.
+            # Release and record failure atomically so a retry cannot inherit this attempt's error.
             with self._lock:
                 self._active.pop(run_id, None)
                 if isinstance(exc, Exception):
@@ -623,6 +601,9 @@ class RouteStarter:
             if isinstance(exc, Exception):
                 raise StartRefused('worker_start_failed', type(exc).__name__) from None
             raise
+        return self._wait_for_launch(ctx)
+
+    def _wait_for_launch(self, ctx, on_refused=None):
         if ctx.wait_started(self._start_timeout_s):
             return {'cgroup': ctx.cgroup}
         with ctx.changed:
@@ -636,9 +617,11 @@ class RouteStarter:
                 return {'cgroup': cgroup}  # published as the wait ran out: the run started
             with ctx.changed:
                 result = ctx.result
-            if result is None:
-                raise self._refuse(run_id, 'launch_timeout', '')
-        raise self._refuse(run_id, str(result.get('code') or 'engine_exited'), str(result.get('detail') or ''))
+        if on_refused is not None:
+            on_refused(ctx.run_id)
+        if result is None:
+            raise self._refuse(ctx.run_id, 'launch_timeout', '')
+        raise self._refuse(ctx.run_id, str(result.get('code') or 'engine_exited'), str(result.get('detail') or ''))
 
     def _refuse(self, run_id, code, detail):
         with self._lock:
@@ -646,29 +629,26 @@ class RouteStarter:
         return StartRefused(code, detail)
 
     def _drive(self, ctx, request):
-        interrupt = None
-        result = None
+        self._drive_prepared(ctx, lambda: self._service.handle(request))
+
+    def _drive_prepared(self, ctx, complete_fn):
+        interrupt = result = None
         try:
             try:
                 with bound_run(ctx):
                     try:
-                        result = self._service.handle(request)
-                    except Exception as exc:  # noqa: BLE001 - a route bug must not leave the start waiting
-                        log.error('route request for %s failed (%s)', ctx.run_id, type(exc).__name__)
-                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                       detail=f'route failure: {type(exc).__name__}')
-                    except BaseException as exc:  # an interrupt or SystemExit from the callback (E34)
-                        # The published child must not outlive the worker that drove it: end it and release the
-                        # start below as for any route failure, then let the interrupt go on.
-                        log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
-                        interrupt = exc
+                        result = complete_fn()
+                    except BaseException as exc:
+                        if isinstance(exc, Exception):
+                            log.error('route request for %s failed (%s)', ctx.run_id, type(exc).__name__)
+                        else:
+                            log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
+                            interrupt = exc
                         result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
                                                        detail=f'route failure: {type(exc).__name__}')
                 self._after_route(ctx, result, interrupt)
             except BaseException as exc:
-                # An interrupt in the result write, in finished, or in the settle is outside the callback
-                # handler. The published child was left running, with both descriptors open. Do the same
-                # release one step further out, on a best-effort basis, then let the interrupt go on.
+                # Interrupts in publication, finished or settle must still release and fence the child.
                 if interrupt is None:
                     log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
                     interrupt = exc
@@ -682,13 +662,20 @@ class RouteStarter:
         if interrupt is not None:
             raise interrupt
 
+    def _finalize_publish_outcome(self, ctx, result):
+        if getattr(ctx, '_publish_ok', False) or self._keep_unpublished_result(ctx):
+            if not getattr(ctx, '_result_notified', False):
+                ctx._result_notified = True
+                self._notify_result(ctx.run_id, result)
+        elif not getattr(ctx, '_publish_failed_handled', False):
+            ctx._publish_failed_handled = True
+            self._on_result_publish_failed(ctx.run_id)
+
     def _after_route(self, ctx, result, interrupt):
         closing = getattr(self._daemon, 'closed', False)  # shutdown: the run is left to the next daemon
-        published = False
         if ctx.process is not None and not closing:
-            published = self._record_result(ctx.run_id, result) is not False
-            if not published:
-                self._on_result_publish_failed(ctx.run_id)
+            ctx._publish_started = True
+            ctx._publish_ok = self._record_result(ctx.run_id, result) is not False
             if self._breaker is not None and result.get('code') is not None:
                 self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
         ctx.finished(result)
@@ -699,8 +686,7 @@ class RouteStarter:
             return
         if interrupt is not None:
             self._settle(ctx, grace_s=0.0, reason='route_interrupted')
-        if published:
-            self._notify_result(ctx.run_id, result)
+        self._finalize_publish_outcome(ctx, result)
         if interrupt is None:
             self._settle(ctx)
 
@@ -708,17 +694,20 @@ class RouteStarter:
         """Record, release and fence after an interrupt that landed past the route callback."""
         closing = getattr(self._daemon, 'closed', False)
         if ctx.process is not None and not closing:
+            # An interrupted attempt may have consumed its handles or already committed the file.
+            if not getattr(ctx, '_publish_started', False):
+                try:
+                    ctx._publish_started = True
+                    ctx._publish_ok = self._record_result(ctx.run_id, result) is not False
+                except BaseException:
+                    log.error('route result for %s was not written after an interrupt', ctx.run_id)
+            if not getattr(ctx, '_publish_ok', False) and self._keep_unpublished_result(ctx):
+                with self._lock:
+                    self.results.setdefault(ctx.run_id, result)
             try:
-                published = self._record_result(ctx.run_id, result) is not False
+                self._finalize_publish_outcome(ctx, result)
             except BaseException:
-                published = False
-                log.error('route result for %s was not written after an interrupt', ctx.run_id)
-                if self._keep_unpublished_result(ctx):
-                    with self._lock:
-                        self.results.setdefault(ctx.run_id, result)
-            if not published:
-                try: self._on_result_publish_failed(ctx.run_id)
-                except BaseException: log.error('result cleanup for %s failed after an interrupt', ctx.run_id)
+                log.error('result notification for %s failed after an interrupt', ctx.run_id)
         if ctx.result is None:
             try:
                 ctx.finished(result)
@@ -753,6 +742,7 @@ class RouteStarter:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
+            opened = False
             if hasattr(os, 'O_DIRECTORY'):
                 folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
                 try:
@@ -762,11 +752,12 @@ class RouteStarter:
             return True
         except (OSError, TypeError, ValueError) as exc:
             log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
-            if opened:
-                _discard_opened_result_temp(tmp)
             with self._lock:
                 self.results[run_id] = result
             return False
+        finally:
+            if opened:
+                _discard_opened_result_temp(tmp)
 
     def _settle(self, ctx, *, grace_s=None, reason='result_recorded'):
         """After the route result: give the engine a moment to exit, then end what is left of its tree."""

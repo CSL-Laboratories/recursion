@@ -31,6 +31,8 @@ from recursion_core.plugin_security import (
 from recursion_core.plugin_security import _signature_policy as sigpol
 from recursion_core.plugin_security import manifest as manifest_module
 from recursion_core.plugin_security.signing import key_id
+from recursion_core.plugin_security.install import InstallRefused
+from recursion_core.plugin_security.tests import test_plugin_cli_install as cli
 from recursion_core.plugin_security.tests.support import FakeGilProbe, Key
 
 _LINUX = sys.platform.startswith("linux")
@@ -231,6 +233,38 @@ class SignaturePolicyUnitTests(unittest.TestCase):
         self.assertEqual((err2.exception.code, err2.exception.detail), ("signature_invalid", "signer_key_id_collision"))
         self.assertFalse(m2.exists())
 
+    def test_poisoned_loader_never_reports_previous_candidate_findings(self) -> None:  # P2-04
+        if not signing.backend_available():
+            self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
+        key = Key()
+        raw_a, sig_a, _ = _signed_v1(key, b"A = 1\n", plugin_id="aaa.first")
+        raw_b, sig_b, _ = _signed_v1(key, b"B = 1\n", plugin_id="bbb.second")
+        loader = PluginLoader(TrustStore({"dev": key.public}), {}, ReservedEffects(), CoreHealth(),
+                              FakeGilProbe([True]), signature_policy=sigpol.REQUIRE_SIGNED)
+        self.assertRaises(Refused, loader.load, raw_a, _flip_hex(sig_a), b"A = 1\n")
+        self.assertIn("manifest_ok", [f["code"] for f in loader.last_findings])
+        with self.assertRaises(Refused) as err:
+            loader.load(raw_b, sig_b, b"B = 1\n")
+        self.assertEqual((err.exception.code, loader.last_findings), ("core_poisoned_restart_required", ()))
+
+    def test_refuse_invalid_signature_runs_health_and_gil_gates(self) -> None:  # P2-05
+        def make(states):
+            health = CoreHealth()
+            return health, PluginLoader(TrustStore({}), {}, ReservedEffects(), health, FakeGilProbe(states))
+        health, loader = make([False])
+        loader.last_findings = ({"code": "manifest_ok", "detail": "stale"},)
+        with self.assertRaises(Refused) as err:
+            loader.refuse_invalid_signature("signature_invalid", "signature is empty")
+        self.assertEqual((err.exception.code, err.exception.detail), ("signature_invalid", "signature is empty"))
+        self.assertEqual((loader.last_findings, health.poisoned), ((), None))
+        health, loader = make([True])
+        with self.assertRaises(Refused) as err:
+            loader.refuse_invalid_signature("signature_invalid", "signature is not ASCII")
+        self.assertEqual((err.exception.code, err.exception.detail), ("core_poisoned_gil_enabled", "refused_load"))
+        self.assertEqual((err.exception.__cause__.code, err.exception.__cause__.detail), ("signature_invalid", "signature is not ASCII"))
+        self.assertEqual((health.poisoned, [f["code"] for f in loader.last_findings]),
+                         ("gil_enabled_after_load:refused_load", ["gil_enabled_after_load"]))
+
 
 class CrossOSComposedSignatureEnforcementTests(unittest.TestCase):
     """Cross-OS compose_local_runtime signature enforcement tests (Windows Win32 + Linux)."""
@@ -408,10 +442,8 @@ class CrossOSComposedSignatureEnforcementTests(unittest.TestCase):
         ts = TrustStore({}, revocation_store=xplug.open_crossos_revocation_store(eff_state, cfg["config_dir"]))
         ts.revoke(dev_kid)
         ts.close()
-        with compose_local_runtime(
-            state_dir, self.root / "runtime_rev", config_dir=cfg["config_dir"],
-            plugin_options={"gil_probe": FakeGilProbe([False])},
-        ) as rt:
+        with compose_local_runtime(state_dir, self.root / "runtime_rev", config_dir=cfg["config_dir"],
+                                   plugin_options={"gil_probe": FakeGilProbe([False])}) as rt:
             self._assert_refused(rt, marker, "signature_invalid", detail_substr="signer_key_revoked")
         self.assertFalse(marker.exists())
 
@@ -423,14 +455,9 @@ class CrossOSComposedSignatureEnforcementTests(unittest.TestCase):
                 manifest_obj = json.loads(cfg["manifest_path"].read_bytes().decode("utf-8"))
                 dev_kid = key_id(manifest_obj["developer_key"])
                 install = json.loads(cfg["install_path"].read_text(encoding="utf-8"))
-                install["grants"] = [{
-                    "plugin_id": "demo_signed",
-                    "artifact_sha256": manifest_obj["artifact_sha256"],
-                    "signer_key_id": None,
-                    "developer_key_id": dev_kid,
-                    "permissions": ["read", "tool"],
-                    "unsigned_order_acknowledged": True,
-                }]
+                install["grants"] = [{"plugin_id": "demo_signed", "artifact_sha256": manifest_obj["artifact_sha256"],
+                                      "signer_key_id": None, "developer_key_id": dev_kid, "permissions": ["read", "tool"],
+                                      "unsigned_order_acknowledged": True}]
                 _write_install_json(cfg, install)
                 if drop_sig:
                     cfg["sig_path"].unlink()
@@ -515,10 +542,8 @@ class CrossOSComposedSignatureEnforcementTests(unittest.TestCase):
                     _tamper_sig(cfg)
                 else:
                     _write_protected_file(cfg["pkg_dir"], "manifest.sig", b"\xff\xfe\n")
-                with compose_local_runtime(
-                    sub / "state", sub / "runtime", config_dir=cfg["config_dir"],
-                    plugin_options={"gil_probe": FakeGilProbe([False])},
-                ) as rt:
+                with compose_local_runtime(sub / "state", sub / "runtime", config_dir=cfg["config_dir"],
+                                           plugin_options={"gil_probe": FakeGilProbe([False])}) as rt:
                     self.assertEqual(_active(rt.plugins), [])
                     self.assertFalse(marker.exists())
                 shutil.rmtree(sub)
@@ -603,12 +628,8 @@ class LinuxPluginHostSignatureEnforcementTests(unittest.TestCase):
         src = f"open({str(marker)!r}, 'w').close()\n".encode() + fx.OPERATOR_SOURCE
         dev_kid = key_id(self.key.public)
         fx.write_install(self.config, trusted={"dev": self.key.public}, grants=[{
-            "plugin_id": "fixture.operator",
-            "artifact_sha256": hashlib.sha256(src).hexdigest(),
-            "signer_key_id": None,
-            "developer_key_id": dev_kid,
-            "permissions": ["read", "panel"],
-        }])
+            "plugin_id": "fixture.operator", "artifact_sha256": hashlib.sha256(src).hexdigest(),
+            "signer_key_id": None, "developer_key_id": dev_kid, "permissions": ["read", "panel"]}])
         fx.write_plugin(self.plugins / "fixture", src, key=self.key, signature=None)
         self.assertFalse((self.plugins / "fixture" / "manifest.sig").exists())
         rev_path = fx.ensure_revocation_store(self.state)
@@ -637,9 +658,8 @@ class LinuxPluginHostSignatureEnforcementTests(unittest.TestCase):
         daemon = Daemon(Registry(self.state), _IdleUnitManager(), boot_id=lambda: "gv22-boot")
         self.addCleanup(daemon.close)
         with self.assertLogs("recursion_core.daemon.plugins", "ERROR"):
-            composed = control_adapter.compose_control(
-                daemon, self.state, environ=env, routes={}, plugin_options={"gil_probe": FakeGilProbe([False])},
-            )
+            composed = control_adapter.compose_control(daemon, self.state, environ=env, routes={},
+                                                       plugin_options={"gil_probe": FakeGilProbe([False])})
         self.addCleanup(composed.close)
         record, = composed.plugins.records
         self.assertEqual((record["state"], record["code"], record["detail"]),
@@ -660,10 +680,8 @@ class LinuxPluginHostSignatureEnforcementTests(unittest.TestCase):
                 fx.write_plugin(extra, src, key=self.key, plugin_id="demo_signed", permissions=("read", "panel"),
                                 signature="00" * 64 if with_bad_sig else None)
                 expected = "signature_invalid" if with_bad_sig else "signature_missing"
-                with compose_local_runtime(
-                    sub / "state", sub / "runtime", config_dir=cfg, plugin_dirs=(extra,),
-                    plugin_options={"gil_probe": FakeGilProbe([False])},
-                ) as rt:
+                with compose_local_runtime(sub / "state", sub / "runtime", config_dir=cfg, plugin_dirs=(extra,),
+                                           plugin_options={"gil_probe": FakeGilProbe([False])}) as rt:
                     self.assertFalse(marker.exists())
                     self.assertEqual(_active(rt.plugins), [])
                     record, = rt.plugins.records
@@ -706,10 +724,8 @@ class LinuxPluginHostSignatureEnforcementTests(unittest.TestCase):
         with self.assertLogs("recursion_core.daemon.plugins", "ERROR"):
             host = self._host(require_signed=True)
         bad_rec, good_rec = host.records
-        self.assertEqual((bad_rec["state"], bad_rec["code"], bad_rec["plugin_id"]),
-                         ("refused", "signature_invalid", "aaa.bad"))
-        self.assertEqual((good_rec["state"], good_rec["trust"], good_rec["plugin_id"]),
-                         ("loaded", "signed", "zzz.good"))
+        self.assertEqual((bad_rec["state"], bad_rec["code"], bad_rec["plugin_id"]), ("refused", "signature_invalid", "aaa.bad"))
+        self.assertEqual((good_rec["state"], good_rec["trust"], good_rec["plugin_id"]), ("loaded", "signed", "zzz.good"))
         self.assertFalse(bad_marker.exists())
         self.assertEqual(host.operator(o7_command(_READ, "gui", False))[0], 200)
 
@@ -725,6 +741,55 @@ class LinuxPluginHostSignatureEnforcementTests(unittest.TestCase):
         for fd in fds:
             with self.assertRaises(OSError):
                 os.fstat(fd)
+
+    def _two(self, first: bytes, second: bytes, states: list, bad_sig: bytes | None = None) -> PluginHost:
+        fx.write_install(self.config, trusted={"dev": self.key.public}, grants=[
+            fx.grant_for(src, key=self.key, plugin_id=pid, permissions=("read",))
+            for pid, src in (("aaa.first", first), ("bbb.second", second))])
+        for pid, src in (("aaa.first", first), ("bbb.second", second)):
+            fx.write_plugin(self.plugins / pid.replace(".", "_"), src, key=self.key, plugin_id=pid, permissions=("read",))
+        if bad_sig is not None:
+            (self.plugins / "bbb_second" / "manifest.sig").write_bytes(bad_sig)
+        with self.assertLogs("recursion_core.daemon.plugins", "ERROR"):
+            return self._host(gil_probe=FakeGilProbe(states))
+
+    def test_poisoned_core_refusal_carries_no_earlier_candidate_findings(self) -> None:  # P2-04
+        host = self._two(b"A = 1\n", b"B = 1\n", [True])
+        first, second = host.records
+        self.assertEqual((first["code"], first["plugin_id"]), ("core_poisoned_gil_enabled", "aaa.first"))
+        self.assertEqual((second["code"], second["plugin_id"]), ("core_poisoned_restart_required", None))
+        self.assertFalse([f for f in second["findings"] if f.get("detail") == "aaa.first"
+                          or f.get("code") == "manifest_ok"], second["findings"])
+
+    def test_undecodable_signature_goes_through_gil_gate(self) -> None:  # P2-05
+        for idx, bad_sig in enumerate((b"\xff\xfe\n", b"")):
+            with self.subTest(bad_sig=bad_sig):
+                self.config, self.plugins = self.tmp / f"gil{idx}", self.tmp / f"gil{idx}" / "plugins"
+                host = self._two(b"A = 1\n", b"B = 1\n", [False, True], bad_sig)
+                first, second = host.records
+                self.assertEqual((first["state"], second["code"]), ("loaded", "core_poisoned_gil_enabled"))
+                self.assertEqual(host.health.poisoned, "gil_enabled_after_load:refused_load")
+                self.assertIn("gil_enabled_after_load", [f.get("code") for f in second["findings"]])
+                self.assertEqual((host.loader._active, host.loader.active_plugins()), ({}, ()))
+
+
+@unittest.skipUnless(_LINUX, "Linux-only: install writes an owner-only profile")
+class RegistrySignatureStrictDecodeTests(cli.ProfileCase):  # P2-06
+    def test_whitespace_wrapped_signature_is_malformed_and_installs_nothing(self) -> None:
+        if not signing.backend_available():
+            self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
+        key = Key()
+        for wrap in (lambda s: b" " + s + b"\n", lambda s: s + b" \n", lambda s: s + b"\n\n", lambda s: s + b"\t\n"):
+            with self.subTest(sig=wrap(b"<hex>")):
+                shutil.rmtree(self.registry, ignore_errors=True)
+                self.write_registry(key=key, signature="real")
+                sig_path = self.registry / "registry" / "fixture.unsigned" / "1.0.0" / "manifest.sig"
+                sig_path.write_bytes(wrap(sig_path.read_bytes().strip()))
+                self.assertEqual(self.codes_of(self.registry), ["signature_malformed"])
+                with self.assertRaises(InstallRefused) as err:
+                    self.install()
+                self.assertEqual(err.exception.code, "signature_malformed")
+                self.assertFalse(any((self.config / name).exists() for name in ("plugins", "plugin-generations")))
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

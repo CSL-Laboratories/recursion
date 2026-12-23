@@ -24,6 +24,7 @@ from recursion_core.daemon._in_process_launcher import _find_active_launcher_han
 
 log = logging.getLogger(__name__)
 _START_CTX = threading.local()
+_HOLD_GUARD = threading.local()  # ids of runs _hold_publishing_run is re-observing on this thread
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _UNIT_PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
 _DAEMON_INTERNAL_SUBDIRS = ('flight', 'runs', 'homes', 'plugins', 'breaker')
@@ -430,13 +431,41 @@ def _observe_started_run(control, run: dict) -> None:
                     'stop_requested': row.stop_requested,
                 }
                 return
-    control._observe(run, full=True)
-    _hold_publishing_run(control, run, rid)
+    _observe_run(control, run, full=True)
 
 
-def _hold_publishing_run(control, run: dict, rid) -> None:
+def _observe_run(control, run: dict, *, full: bool) -> None:
+    """``control._observe`` followed by the in-process publishing hold (``run.status`` and ``run.list``)."""
+    control._observe(run, full=full)
+    _hold_publishing_run(control, run, run.get('run_id'), full=full)
+
+
+def _late_outcome(control, rid: str, obs: dict) -> bool:
+    """A result written, or the daemon row changed (publish failed, stop requested), since ``obs`` was taken."""
+    result_fn = getattr(control, '_result', None)
+    try:
+        if callable(result_fn):
+            late = result_fn(rid)
+        else:
+            results = getattr(getattr(control, 'starter', None), 'results', None)
+            late = results.get(rid) if isinstance(results, Mapping) else None
+    except Exception:  # noqa: BLE001 - an unreadable result keeps the observed end
+        late = None
+    if late is not None:
+        return True
+    row_fn = getattr(control, '_row', None)
+    try: row = row_fn(rid) if callable(row_fn) else None
+    except Exception: row = None  # noqa: BLE001
+    if row is None or row is False:
+        return False
+    seen = (obs.get('state'), obs.get('detail'), obs.get('stop_requested'))
+    return (getattr(row, 'state', None), getattr(row, 'detail', None), getattr(row, 'stop_requested', None)) != seen
+
+
+def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
     """``_finalize_run`` marks the daemon row terminated just before the route worker publishes the result;
-    while that worker is still active and no result exists, the run is still publishing, never ended."""
+    while that worker is still active and no result exists, the run is still publishing, never ended. Once the
+    worker is gone, a result or row change that landed after the observation is re-observed, exactly once."""
     if not (isinstance(rid, str) and in_process_run_id(run.get('cgroup')) == rid and run.get('result') is None
             and run.get('state') == 'ended' and run.get('recorded_state') in ('running', 'starting')):
         return
@@ -447,12 +476,23 @@ def _hold_publishing_run(control, run: dict, rid) -> None:
     active_fn = getattr(getattr(control, 'starter', None), 'active', None)
     try: publishing = callable(active_fn) and active_fn(rid) is True
     except Exception: publishing = False  # noqa: BLE001 - an unreadable starter keeps the observed end
-    if not publishing:
+    if publishing:
+        run['state'] = run.pop('recorded_state')
+        obs['state'], obs['detail'] = 'running', 'in_process_publishing'
+        if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+            run['output']['complete'] = False
         return
-    run['state'] = run.pop('recorded_state')
-    obs['state'], obs['detail'] = 'running', 'in_process_publishing'
-    if isinstance(run.get('output'), dict) and 'complete' in run['output']:
-        run['output']['complete'] = False
+    guard = getattr(_HOLD_GUARD, 'runs', None)
+    if guard is None:
+        guard = _HOLD_GUARD.runs = set()
+    if id(run) in guard or not _late_outcome(control, rid, obs):
+        return
+    guard.add(id(run))  # re-observed once: a nested hold from ``control._observe`` never recurses here
+    try:
+        run['state'] = run.pop('recorded_state')
+        control._observe(run, full=full)
+    finally:
+        guard.discard(id(run))
 
 
 def dispatch_run_api(control, method: str, params) -> dict:
@@ -465,7 +505,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):
-                    control._observe(run, full=False)
+                    _observe_run(control, run, full=False)
         if method in ('run.status', 'run.stop'):
             control._run_observers.notify(method, params, answer)
             control._flight_observers.notify(method, params, answer)
@@ -507,7 +547,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):
-                    control._observe(run, full=False)
+                    _observe_run(control, run, full=False)
         control._run_observers.notify(method, params, answer)
         control._flight_observers.notify(method, params, answer)
         return answer

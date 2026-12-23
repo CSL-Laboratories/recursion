@@ -1,9 +1,10 @@
 """Pre-minted Win32 run slots for the in-process ``recursion_loop`` fast path.
 
 A slot is ``(run_id, run dir handle, result.json.tmp handle)`` minted off the hot path. Replenishment is
-paced around result publication: discretionary minting above the low-water mark yields to an active
-publish (bounded by ``publish_defer_s``), to fresh refill debt (bounded by ``debt_defer_s``), and to a
-short quiet window after the last acquire or publish, while a pool at or below low water refills at once.
+paced around result publication: active-publish deferral (bounded by ``publish_defer_s``) is evaluated
+first, ahead of ``low_water``; above low water minting also yields to fresh refill debt (bounded by
+``debt_defer_s``) and a short quiet window after the last acquire or publish (``quiet_window_s``), while at
+or below ``low_water`` the pool bypasses ``debt_defer_s`` and ``quiet_window_s`` and refills at once.
 Also hosts the handle-relative, reparse-refusing run-dir open helpers (re-exported by ``_inproc_fastpath``)."""
 
 from __future__ import annotations
@@ -226,7 +227,8 @@ class _Win32RunSlotPool:
             if len(self._in_flight) > _DEBT_PRUNE_AT:
                 stale = now - max(self._debt_defer_s, 1.0)
                 for rid in [rid for rid, at in self._in_flight.items() if at < stale]: del self._in_flight[rid]
-            if len(self._ready) <= self._low_water: self._cond.notify_all()  # demand: refill now
+            left = len(self._ready)  # low water: refill now; size-1: arm the bounded debt/quiet timer
+            if left <= self._low_water or left == self._size - 1: self._cond.notify_all()
         return run_id, dir_h, tmp_h
 
     def take(self, run_id: str) -> tuple[Path, Any, Any] | None:
@@ -235,8 +237,9 @@ class _Win32RunSlotPool:
     def discard(self, run_id: str) -> bool:
         with self._cond:
             slot = self._claimed.pop(run_id, None)
-            owed = self._in_flight.pop(run_id, None) is not None
-            if slot is not None or owed: self._cond.notify_all()
+            if slot is not None:  # after take() the taker owns the debt; it retires via release_debt()
+                self._in_flight.pop(run_id, None)
+                self._cond.notify_all()
         if slot is not None: self._cleanup_slot(*slot)
         return slot is not None
 

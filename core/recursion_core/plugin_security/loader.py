@@ -181,8 +181,7 @@ def _package_file_present(directory: Path, path: str) -> bool:
 
 
 def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bool:
-    flags = (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-             | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     opened: list[int] = []
     try:
         opened.append(os.dup(directory) if isinstance(directory, int) else os.open(directory, flags))  # held: a copy
@@ -280,9 +279,7 @@ class _FolderTree:
         self._fds.clear()
 
 
-def read_verified_posix_file(
-    tree: _FolderTree, rel: str, max_bytes: int, *, missing_ok: bool = False,
-) -> bytes | None:
+def read_verified_posix_file(tree: _FolderTree, rel: str, max_bytes: int, *, missing_ok: bool = False) -> bytes | None:
     """Read an operator-owned, non-symlink regular file relative to a held ``_FolderTree`` fd."""
     try:
         fd = tree.open_file(rel)
@@ -426,10 +423,8 @@ def _compile_artifact(plugin_id: str, artifact: bytes) -> types.CodeType:
     return code
 
 
-def _verify_snapshot(
-    snapshot: _Win32PackageSnapshot, files: tuple, listed: dict, folders: set[str],
-    verified_entry: bytes | None = None,
-) -> None:
+def _verify_snapshot(snapshot: _Win32PackageSnapshot, files: tuple, listed: dict, folders: set[str],
+                     verified_entry: bytes | None = None) -> None:
     for path, digest in files:
         data = snapshot.files_bytes.get(path)
         if data is None:
@@ -444,9 +439,7 @@ def _verify_snapshot(
     _check_unlisted(listed, folders, _snap_entries)
 
 
-def _verify_package(
-    directory: Path | int | _Win32PackageSnapshot, files: tuple, *, verified_entry: bytes | None = None,
-) -> None:
+def _verify_package(directory: Path | int | _Win32PackageSnapshot, files: tuple, *, verified_entry: bytes | None = None) -> None:
     """Refuse a signed version 1 package unless its folder holds exactly what the manifest lists, unchanged.
 
     Runs after the presence check and before any plugin code. Every listed file is read through a walk that
@@ -505,8 +498,7 @@ def _verify_package(
                         fd = -1
                         actual = hashlib.file_digest(handle, "sha256").hexdigest()
             except OSError as exc:
-                raise Refused("package_file_unreadable",
-                              PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
+                raise Refused("package_file_unreadable", PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -520,8 +512,7 @@ def _verify_package(
                 names = tree.names(rel)
             except OSError as exc:
                 _refuse_out_of_files(exc)
-                raise Refused("package_file_untrusted",
-                              PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
+                raise Refused("package_file_untrusted", PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
             out: list[tuple[str, bool]] = []
             for name in names:
                 child = rel + "/" + name if rel else name
@@ -610,8 +601,7 @@ class PluginLoader:
             if plugin.developer_key_id == kid and "order" in plugin.permissions:
                 perms = tuple(p for p in plugin.permissions if p != "order")
                 finding = _finding("active", "signer_key_revoked_order_off", "warn", kid)
-                self._active[plugin_id] = replace(plugin, permissions=perms,
-                                                  findings=plugin.findings + (finding,))
+                self._active[plugin_id] = replace(plugin, permissions=perms, findings=plugin.findings + (finding,))
                 turned_off.append(plugin_id)
         return turned_off
 
@@ -626,8 +616,7 @@ class PluginLoader:
         try:
             self._verify_admit(manifest_bytes, signature, artifact, registry_label, findings, package_dir)
         except Refused as exc:
-            findings.append(_finding(findings[-1]["stage"] if findings else "verify",
-                                     exc.code, "refuse", exc.detail))
+            findings.append(_finding(findings[-1]["stage"] if findings else "verify", exc.code, "refuse", exc.detail))
         return findings
 
     def _verify_admit(self, manifest_bytes, signature, artifact, registry_label, findings, package_dir, *, enforce_policy=False):
@@ -685,8 +674,7 @@ class PluginLoader:
         if artifact is None:
             raise Refused("plugin_file_missing", ENTRY_FILE)
         label = registry_label if registry_label in ("verified", "non_verified") else "unlisted"
-        findings.append(_finding("verify", "registry_label", "info",
-                                 label + " (a label, not a gate)"))
+        findings.append(_finding("verify", "registry_label", "info", label + " (a label, not a gate)"))
         for dest in manifest.network_destinations:
             if self._reserved.host_reserved(dest):
                 raise Refused("reserved_destination", dest)
@@ -706,11 +694,9 @@ class PluginLoader:
             raise Refused("grant_unbound", GRANT_UNBOUND_TEXT)
         for perm in ("process", "network", "credential"):
             if perm in perms:
-                findings.append(_finding("admit", perm + "_granted", "warn",
-                                         "in-process code is not confined to this grant"))
+                findings.append(_finding("admit", perm + "_granted", "warn", "in-process code is not confined to this grant"))
         if manifest.install_scripts:
-            findings.append(_finding("admit", "install_scripts_present", "warn",
-                                     "re-consent on change; scripts are not run by the loader"))
+            findings.append(_finding("admit", "install_scripts_present", "warn", "re-consent on change; scripts are not run by the loader"))
         if manifest.dependency_lock_sha256 is None:
             findings.append(_finding("admit", "no_dependency_lock", "warn"))
         findings.append(_finding("admit", "effective_permissions", "info", ",".join(perms)))
@@ -731,6 +717,7 @@ class PluginLoader:
         ``__pycache__`` in its package. The loader's ``signature_policy`` is enforced here, before compile.
         """
         with self._lock:
+            self.last_findings = ()  # a refusal below never reports an earlier candidate's findings
             self._health.require_healthy()
             findings: list[dict] = []
             try:
@@ -753,6 +740,18 @@ class PluginLoader:
                 # checked source. The setting is the interpreter's and stays on: later plugin imports are its own.
                 sys.dont_write_bytecode = True
             return self._activate(manifest, trust, kid, label, perms, code, findings, package_verified, dev_kid)
+
+    def refuse_invalid_signature(self, code: str, detail: str = "") -> None:
+        """Route a pre-decode signature refusal through the health and GIL gates without running plugin code."""
+        with self._lock:
+            self.last_findings = ()
+            self._health.require_healthy()
+            findings: list[dict] = []
+            exc = Refused(code, detail)
+            if self._gil_gate("refused_load", findings):
+                raise Refused("core_poisoned_gil_enabled", "refused_load") from exc
+            self.last_findings = tuple(findings)
+            raise exc
 
     def _gil_gate(self, name: str, findings: list) -> bool:
         """Read the GIL; if it is on, poison the core and drop every active plugin."""

@@ -223,7 +223,8 @@ class _BoundedSocketReader:
             return False
         while True:
             to = self._check_control()
-            if self._last_timeout is None or abs(to - self._last_timeout) > 0.005 or to < self._limits.read_poll_s:
+            if (self._last_timeout is None or to < self._last_timeout or (to - self._last_timeout) > 0.005
+                    or to < self._limits.read_poll_s):
                 self._sock.settimeout(to)
                 self._last_timeout = to
             try:

@@ -5,10 +5,17 @@ breaker (O11), and installer-signed authority profiles (lane K3). Candidate code
 reviewed or accepted. The user daemon calls it (see "Called by the daemon" below).
 
 - `loader.PluginLoader` checks a signed `csl-plugin-manifest/vNext` and the artifact
-  bytes, grants requested ∩ granted permissions bound to the artifact digest and signer
-  key, refuses reserved (effect-owner) credentials and destinations, and reports
-  findings at `verify`, `admit`, `stage` and `active`. A bad or untrusted signature loads
-  as unsigned; verified is a label, not a gate. After every load attempt it reads
+  bytes, grants the intersection of requested and granted permissions bound to the
+  artifact digest and signer key, refuses reserved (effect-owner) credentials and
+  destinations, and reports findings at `verify`, `admit`, `stage` and `active`.
+  `TrustStore.classify()` classes a bad, untrusted or revoked signature unsigned with its
+  reason. Whether that code may run is the loader's `signature_policy`
+  (`_signature_policy`): `CLASSIFY_ONLY` (the standalone default: a finding only),
+  `ALLOW_MISSING` (no `manifest.sig` loads unsigned; a present signature that fails, or a
+  revoked or colliding developer key, is refused `signature_invalid`) or `REQUIRE_SIGNED`
+  (only a signature that verifies under a trusted, non-revoked key runs; none is
+  `signature_missing`). `doctor()` never refuses on it. Verified is a label, not a
+  gate. After every load attempt it reads
   `sys._is_gil_enabled()` and poisons the core if the GIL is on. A key revoked while
   plugins run (host op `key.revoke`) turns off `order` for every active plugin under
   that key at once (PRODUCT.md 4.4). The
@@ -104,9 +111,15 @@ the daemon reads each installed plugin as bytes and never imports one by name.
 - A plugin the loader refuses (bad manifest, artifact digest mismatch, reserved credential
   or destination, compile or import failure) is kept out. Its typed code and findings are
   in the inventory (`plugin.list` on the control socket, and a `plugin:<id>` row on the
-  GUI's route table), and the daemon keeps running without it. A plugin with a bad or
-  untrusted signature loads as unsigned, as section 4.3 says, and a grant bound to a signer
-  then grants it nothing.
+  GUI's route table), and the daemon keeps running without it.
+- Signature policy by path. The direct Linux `PluginHost` and `compose_control` use
+  `ALLOW_MISSING`: a genuinely unsigned plugin (no `manifest.sig`) still loads as unsigned
+  under a bound manual grant, but a present signature that fails (bad, untrusted, empty,
+  non-ASCII) or a revoked developer key is refused before any plugin code runs.
+  `PluginHost(require_signed=True)` selects `REQUIRE_SIGNED`. The cross-OS
+  `compose_local_runtime` always uses `REQUIRE_SIGNED` on every OS, and no
+  `plugin_options` value weakens it. No manual grant or registry label overrides a
+  signature refusal.
 - **No verification, no load.** If `cryptography` cannot be imported, no signature can be
   checked, so the daemon refuses every installed plugin with
   `plugin_verification_unavailable: cryptography missing; install recipe in

@@ -3,8 +3,8 @@
 Stages, each reporting findings the developer sees (Q16 accept item 2):
 
 * ``verify``: manifest bytes are canonical and well formed; the artifact bytes match the
-  manifest's SHA-256; the signature is classified signed or unsigned against this
-  install's trusted list. A bad signature is a finding, not a refusal (4.3).
+  manifest's SHA-256; the signature is classified signed or unsigned against this install's trusted list,
+  a finding by default (``CLASSIFY_ONLY``); ``load()`` enforces an explicit ``signature_policy``, ``doctor()`` never.
 * ``admit``: requested & granted permissions, bound to digest and key; no reserved
   (effect-owner) credential or destination; process, network and install-script grants
   reported.
@@ -36,6 +36,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ._signature_policy import CLASSIFY_ONLY, enforce_signature_policy, validate_signature_policy
 from .errors import Refused
 from .manifest import (
     ENTRY_FILE, RUNTIME_INPROCESS_RETIRING, Grant, Manifest, ReservedEffects, TrustStore,
@@ -84,9 +85,8 @@ PACKAGE_COMPILED_FILE_PREFIX_TEXT = ("the interpreter keeps its compiled files o
                                      "and none of its code ran: start the daemon without that setting (unset "
                                      "PYTHONPYCACHEPREFIX, drop -X pycache_prefix), then load the plugin again.")
 # The package's own names that a manifest cannot list: the signature's envelope, at the top of the folder only.
-# The entry (plugin.py) is listed in every version 1 manifest, so it needs no exemption. Nothing else is exempt:
-# not a dot-file (a listed path never starts with a dot) and not __pycache__, whose compiled files Python would
-# import in place of the checked source.
+# The entry (plugin.py) is listed in every version 1 manifest, so needs no exemption. Nothing else is exempt: not
+# a dot-file (no listed path starts with a dot), not __pycache__ (Python imports it in place of checked source).
 PACKAGE_ENVELOPE = ("manifest.json", "manifest.sig")
 GRANT_UNBOUND_TEXT = ("The grant for this plugin in install.json names no developer key ID (developer_key_id), so the "
                       "plugin was not loaded and none of its code ran. Make the grant again with developer_key_id set "
@@ -543,7 +543,8 @@ _REAL_VERIFY_PACKAGE = _verify_package
 
 class PluginLoader:
     def __init__(self, trust: TrustStore, grants: dict[str, Grant], reserved: ReservedEffects,
-                 health: CoreHealth, gil_probe: GilProbe | None = None) -> None:
+                 health: CoreHealth, gil_probe: GilProbe | None = None, *, signature_policy: str = CLASSIFY_ONLY) -> None:
+        self._signature_policy = validate_signature_policy(signature_policy)
         self._trust = trust
         self._grants = dict(grants)
         self._reserved = reserved
@@ -573,12 +574,11 @@ class PluginLoader:
         ``order_after_revoked_key``, then a load; never this call. The first revocation is
         generation 1, and naming the key is enough for that one. Each later call advances
         the generation, and the new grant has to set ``order_after_revocation_generation``
-        to the value ``revoke`` stored. The revocation is stored
-        durably (``TrustStore``), so a restart keeps the key revoked, and every later load
-        keeps order off for a grant that does not cite the current generation, signed or
-        manual, on the trusted list or not. Order is turned off before the durable write,
-        so if that write fails the running plugins are already off and
-        ``revocation_not_durable`` is raised.
+        to the value ``revoke`` stored. The revocation is stored durably (``TrustStore``), so a
+        restart keeps the key revoked, and every later load keeps order off for a grant that does
+        not cite the current generation, signed or manual, on the trusted list or not. Order is
+        turned off before the durable write, so if that write fails the running plugins are
+        already off and ``revocation_not_durable`` is raised.
         """
         if type(kid) is not str or not kid.startswith("ed25519:"):
             raise Refused("invalid_key_id")
@@ -630,7 +630,7 @@ class PluginLoader:
                                      exc.code, "refuse", exc.detail))
         return findings
 
-    def _verify_admit(self, manifest_bytes, signature, artifact, registry_label, findings, package_dir):
+    def _verify_admit(self, manifest_bytes, signature, artifact, registry_label, findings, package_dir, *, enforce_policy=False):
         if isinstance(package_dir, (str, os.PathLike)):
             package_dir = Path(package_dir)
         package_verified = False
@@ -646,8 +646,7 @@ class PluginLoader:
                                      "python-inprocess/1 retires and is refused from 1.1.0; until then it runs "
                                      "the same way as python-sandboxed/1, in the daemon's own process"))
         if manifest.runtime == _RUNTIME_SANDBOXED:
-            # The host that contains a python-sandboxed/1 plugin is not in this build. The warning only says
-            # so: no manifest field changes it, and it changes no verdict.
+            # No host contains a python-sandboxed/1 plugin in this build; the warning says so and changes no verdict.
             findings.append(_finding("verify", "runtime_not_yet_contained", "warn",
                                      "python-sandboxed/1 is not contained in this build: the plugin runs in "
                                      "the daemon's own process, with the daemon's rights, until the host that "
@@ -656,6 +655,9 @@ class PluginLoader:
             raise Refused("artifact_digest_mismatch")
         trust, kid, reason = self._trust.classify(manifest, signature) if cached_trust is None else cached_trust
         findings.append(_finding("verify", reason, "info" if trust == "signed" else "warn", trust))
+        if enforce_policy:
+            enforce_signature_policy(policy=self._signature_policy, signature_present=signature is not None,
+                                     trust_state=trust, reason=reason)
         if trust == "signed":
             is_snap = isinstance(package_dir, _Win32PackageSnapshot)
             if package_dir is not None and not is_snap and not _package_folder_present(package_dir):
@@ -670,8 +672,7 @@ class PluginLoader:
                     present = (path != ENTRY_FILE or artifact is not None) and _package_file_present(package_dir, path)
                 if not present:
                     raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path)
-            # Presence first, as before, so a missing file is still named first; then the content of every
-            # listed file and nothing unlisted, all before any plugin code runs.
+            # Presence first, so a missing file is named first; then content and no unlisted file, before any code runs.
             if package_dir is not None and manifest.names_every_file:
                 if is_snap and _verify_package is _REAL_VERIFY_PACKAGE:
                     _verify_package(package_dir, manifest.files, verified_entry=artifact)
@@ -725,16 +726,16 @@ class PluginLoader:
         then read through copies of it and never look the folder up by a path. For a signed version 1
         manifest every listed file must be there, unchanged and the operator's alone, and nothing
         unlisted may stand in the folder (``_verify_package``), and the interpreter may keep no compiled
-        files outside it (``_compiled_file_prefix``). With a package folder the
-        interpreter writes no compiled file from then on (``sys.dont_write_bytecode``), so the
-        plugin's own imports leave no ``__pycache__`` in its package.
+        files outside it (``_compiled_file_prefix``). With a package folder the interpreter writes no
+        compiled file from then on (``sys.dont_write_bytecode``), so the plugin's own imports leave no
+        ``__pycache__`` in its package. The loader's ``signature_policy`` is enforced here, before compile.
         """
         with self._lock:
             self._health.require_healthy()
             findings: list[dict] = []
             try:
                 manifest, trust, kid, label, perms, package_verified, dev_kid = self._verify_admit(
-                    manifest_bytes, signature, artifact, registry_label, findings, package_dir)
+                    manifest_bytes, signature, artifact, registry_label, findings, package_dir, enforce_policy=True)
                 if manifest.plugin_id in self._active:
                     raise Refused("plugin_already_active", manifest.plugin_id)
                 code = _compile_artifact(manifest.plugin_id, artifact)
@@ -748,9 +749,8 @@ class PluginLoader:
                     raise
                 raise Refused("plugin_compile_failed", type(exc).__name__) from None
             if package_dir is not None:
-                # A compiled file written into the package would be unlisted at the next load, and Python
-                # would import it in place of the checked source. The setting is the interpreter's own and
-                # stays on for the process: the plugin's later imports are its own, outside this call.
+                # A compiled file written into the package would be unlisted next load and imported in place of the
+                # checked source. The setting is the interpreter's and stays on: later plugin imports are its own.
                 sys.dont_write_bytecode = True
             return self._activate(manifest, trust, kid, label, perms, code, findings, package_verified, dev_kid)
 

@@ -288,17 +288,21 @@ class LoaderPathTests(HostCase):
                          [('refused', 'manifest_fields'), ('refused', 'plugin_file_missing')])
 
     def test_a_bad_signature_loads_as_unsigned_and_the_signed_grant_gives_it_nothing(self):
-        # 4.3: "A plugin that fails the check loads as unsigned", and the grant is bound to the signer.
-        self.install(signature='00' * 64)
-        host = self.host()
+        # GV-22: a present signature that fails the check is refused before any plugin code runs;
+        # the name is kept for history. Only a genuinely absent manifest.sig loads as unsigned.
+        marker = self.tmp / 'bad-sig-ran'
+        source = f'open({str(marker)!r}, "w").close()\n'.encode() + fx.OPERATOR_SOURCE
+        self.install(source, signature='00' * 64)
+        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR'):
+            host = self.host()
         record, = host.records
-        self.assertEqual((record['state'], record['trust'], record['permissions']), ('loaded', 'unsigned', []))
+        self.assertEqual((record['state'], record['code'], record['detail'], record['plugin_id']),
+                         ('refused', 'signature_invalid', 'signature_invalid', 'fixture.operator'))
         self.assertIn('signature_invalid', codes(record))
-        self.assertIn('grant_signer_mismatch', codes(record))
-        self.assertIn('panel_permission_required', codes(record))
-        self.assertIn('read_permission_required', codes(record))
-        self.assertEqual((record['provides'], host.registries), ([], ()))
+        self.assertEqual(host.loader.active_plugins(), ())
+        self.assertEqual(host.registries, ())
         self.assertEqual(self.read(host)[0], 503)
+        self.assertFalse(marker.exists(), 'plugin code ran behind a bad signature')
 
     def test_what_a_plugin_offers_needs_its_permission(self):
         self.install(granted=('read',))

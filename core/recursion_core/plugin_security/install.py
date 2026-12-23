@@ -215,7 +215,7 @@ _DEVELOPER_CHECKS = (
     "An untrusted plugin config folder refuses every plugin.",
     "A missing revocation store reads as empty: no key counts as revoked.",
     "The registry label is a label, not a gate.",
-    "A signature that fails this install's trusted-key check loads as unsigned.",
+    "A plugin without a signature loads as unsigned only where unsigned plugins are supported; present signatures must verify under a trusted, non-revoked key, and the cross-OS runtime requires a signature.",
     "Signed order is asked once. This command does not grant it.",
     "Unsigned order is by hand, behind a warning. This command does not grant it.",
     "A yes writes one grant for the requested permissions except order, "

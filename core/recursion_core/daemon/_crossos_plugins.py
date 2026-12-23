@@ -206,6 +206,7 @@ def build_crossos_plugin_host(
         from recursion_core.plugin_security import (
             CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore,
         )
+        from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
         try:
             host, _loaded, _added = load_crossos_signed_plugins(
                 cfg_dir, state_dir=state_dir, gate=gate, require_free_threaded=True, gil_probe=gil_probe,
@@ -216,7 +217,8 @@ def build_crossos_plugin_host(
             if exc.code == "core_poisoned_gil_enabled":
                 health.poison("gil_enabled_after_load:crossos")
             probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
-            empty_loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe)
+            empty_loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe,
+                                        signature_policy=REQUIRE_SIGNED)
             detail = getattr(exc, "detail", "") or str(exc)
             rec = {"source": str(plugins_root), "plugin_id": None, "state": "refused", "code": exc.code, "detail": detail,
                    "findings": [{"stage": "daemon", "code": exc.code, "severity": "refuse", "detail": detail}]}
@@ -225,6 +227,7 @@ def build_crossos_plugin_host(
     state_path = Path(state_dir)
     cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
     opts = dict(plugin_options or {})
+    opts['require_signed'] = True  # forced, never setdefault: no caller option weakens the composed runtime
     dirs = tuple(plugin_dirs or ())
     if dirs or "plugin_dirs" not in opts:
         opts["plugin_dirs"] = dirs
@@ -456,18 +459,17 @@ def _win32_verify_and_read_package_files(
 def _decode_and_verify_signature(
     dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, loader: PluginLoader,
 ) -> tuple[Any, str]:
-    from recursion_core.daemon.plugins import SIGNATURE
-    from recursion_core.plugin_security import Refused as SecurityRefused
+    from recursion_core.plugin_security._signature_policy import (
+        REQUIRE_SIGNED, decode_signature_bytes, enforce_signature_policy,
+    )
 
-    if sig_bytes is None:
-        raise SecurityRefused("signature_missing", f"{dir_name}: {SIGNATURE} is required")
-    try:
-        sig = sig_bytes.decode("ascii").strip()
-    except UnicodeDecodeError:
-        raise SecurityRefused("signature_invalid", f"{dir_name}: signature is not ASCII") from None
+    if sig_bytes is None:  # signature_missing precedence: no verify call without a signature
+        enforce_signature_policy(policy=REQUIRE_SIGNED, signature_present=False, trust_state="unsigned",
+                                 reason="signature_missing", label=dir_name)
+    sig = decode_signature_bytes(sig_bytes, label=dir_name)
     parsed_manifest, trust_state, _kid, reason = loader.verify_signed_manifest(manifest_bytes, sig)
-    if trust_state != "signed":
-        raise SecurityRefused("signature_invalid", f"{dir_name}: {reason}")
+    enforce_signature_policy(policy=REQUIRE_SIGNED, signature_present=True, trust_state=trust_state,
+                             reason=reason, label=dir_name)
     return parsed_manifest, sig
 
 
@@ -514,6 +516,7 @@ def _load_plugins_win32(
     from recursion_core.daemon._local_endpoint_win32 import win32_list_verified_dir, win32_open_verified_directory
     from recursion_core.daemon.plugins import INSTALL_FILE, MAX_INSTALL_BYTES
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
+    from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
     from recursion_core.win32.paths import Win32Refused
 
     try:
@@ -535,7 +538,8 @@ def _load_plugins_win32(
         # SQLite may have just made -wal/-shm with the token default DACL; protect them (``trust`` closes on refusal).
         harden_crossos_revocation_sidecars(revocation_store)
         labels: Mapping[str, str] = install["registry_labels"]
-        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe,
+                              signature_policy=REQUIRE_SIGNED)
         loaded_by_id: dict[str, LoadedPlugin] = {}
 
         try:
@@ -608,6 +612,7 @@ def _load_plugins_posix(
         MANIFEST, SIGNATURE, PluginRefused, plugin_directory_verdict, read_install,
     )
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
+    from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
     from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
     from recursion_core.plugin_security.loader import _FolderTree, _owned_by_operator, read_verified_posix_file
 
@@ -626,7 +631,8 @@ def _load_plugins_posix(
         raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
     try:
         labels: Mapping[str, str] = install["registry_labels"]
-        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
+        loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe,
+                              signature_policy=REQUIRE_SIGNED)
         loaded_by_id: dict[str, LoadedPlugin] = {}
         root_tree = _FolderTree(root_path)
     except BaseException:

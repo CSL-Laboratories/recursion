@@ -112,6 +112,12 @@ class _CrossOSStarter:
             self.results[run_id] = dict(result)
             return True
 
+    def unclaim_result(self, run_id: str, result: Mapping[str, Any]) -> None:
+        with self._result_lock:
+            if (run_id not in self._notified_results and run_id not in self._notifying_results
+                    and self.results.get(run_id) == result):
+                self.results.pop(run_id, None)
+
     def record_result_and_notify(self, run_id: str, result: Mapping[str, Any]) -> None:
         payload, notified = dict(result), False
         with self._result_lock:
@@ -739,17 +745,13 @@ def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, A
     lock_ready = events_db.fcntl is not None or is_native_win32()
     lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if is_native_win32() else "none")
     data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
-    if wal_affected:
-        return _check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
-    if not lock_ready:
-        return _check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
-    if state_dir is None:
-        return _check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
+    if wal_affected: return _check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
+    if not lock_ready: return _check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+    if state_dir is None: return _check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
     folder = os.path.abspath(os.fspath(state_dir))
     if is_native_win32() and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
         candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
-    else:
-        candidate = os.path.join(folder, events_hooks.STORE_FILE)
+    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
     data["store_path"] = candidate
     try:
         st = os.lstat(candidate)

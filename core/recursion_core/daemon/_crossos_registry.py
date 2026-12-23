@@ -686,7 +686,13 @@ class CrossOSExitReconciler:
                     or getattr(self._starter, "claim_result", lambda _r, _res: True)(run_id, result) is False):
                 self._registry.save_observation(run_id, observed=observed, exit_code=exit_code)
                 return
-            self._registry.save_observation(run_id, observed=observed, result=result, exit_code=exit_code)
+            try:
+                self._registry.save_observation(run_id, observed=observed, result=result, exit_code=exit_code)
+            except BaseException:
+                unclaim = getattr(self._starter, "unclaim_result", None)
+                if callable(unclaim):
+                    unclaim(run_id, result)
+                raise
         self._starter.record_result_and_notify(run_id, result)
 
     def _settle_pending_stop(self, run_id: str, cgroup: str, exit_code: int | None) -> bool:
@@ -731,33 +737,27 @@ class CrossOSExitReconciler:
         return settled
 
     def _reconcile_pending_record(self, rec: dict[str, Any] | None) -> bool:
-        if not isinstance(rec, dict) or rec.get("state") != "stop_pending":
-            return False
+        if not isinstance(rec, dict) or rec.get("state") != "stop_pending": return False
         stop_info, cgroup = rec.get("stop"), rec.get("cgroup")
-        if not isinstance(stop_info, dict) or not stop_info.get("requested") or not isinstance(cgroup, str) or not cgroup:
-            return False
+        if not isinstance(stop_info, dict) or not stop_info.get("requested") or not isinstance(cgroup, str) or not cgroup: return False
         settled, rc = self._kill_tree.poll_pending_stop(cgroup)
         return self._settle_pending_stop(rec["run_id"], cgroup, rc) if settled else False
 
     def reconcile_run(self, run_id: str) -> None:
         fast = getattr(self._registry, "is_terminal_inproc_no_stop", None)
         if callable(fast) and fast(run_id): return  # proven-terminal in-process run: nothing left to poll
-        if self._reconcile_pending_record(self._registry.get(run_id)):
-            return
+        if self._reconcile_pending_record(self._registry.get(run_id)): return
         cgroup = _read_field(self._registry, run_id, "cgroup")
-        if isinstance(cgroup, str) and cgroup:
-            self._kill_tree.poll_natural_exit(cgroup)
+        if isinstance(cgroup, str) and cgroup: self._kill_tree.poll_natural_exit(cgroup)
 
     def reconcile_all(self) -> None:
         self._kill_tree.poll_all_natural_exits()
-        if not self._registry.has_stop_pending():
-            return
+        if not self._registry.has_stop_pending(): return
         for rec in self._registry.list():
             if rec.get("state") == "stop_pending": self._reconcile_pending_record(rec)
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
+        if self._thread is not None: return
         self._stop_event.clear()
         def _loop() -> None:
             tick = 0

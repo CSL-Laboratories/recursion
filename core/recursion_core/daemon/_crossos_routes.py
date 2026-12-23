@@ -487,7 +487,7 @@ class _CrossOSRouteStarter(RouteStarter):
     def is_inproc_publishing(self, run_id: str) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        if ctx is None:
+        if ctx is None or bool(getattr(ctx, "_publish_failed_handled", False)):
             return False
         proc = getattr(ctx, "process", None)
         return isinstance(proc, InProcessHandle) and not bool(getattr(proc, "_result_written", False))
@@ -575,7 +575,6 @@ class _CrossOSRouteStarter(RouteStarter):
         release_debt = getattr(pool, "release_debt", None)
         dir_h = tmp_h = close_exc = None
         entered = tmp_consumed = ok = False
-        published_slot = []
 
         def consume_tmp():
             nonlocal tmp_consumed
@@ -593,10 +592,9 @@ class _CrossOSRouteStarter(RouteStarter):
                     tmp_h = None
                 if dir_h is None:
                     return _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink)
-                kwargs = dict(path=path, publish_hardlink=use_hardlink)
-                if not use_hardlink and tmp_h is None:
-                    kwargs["published_slot"] = published_slot
-                ok = _win32_atomic_write_result_rel(dir_h, raw, preopened_tmp=consume_tmp(), **kwargs)
+                ok = _win32_atomic_write_result_rel(
+                    dir_h, raw, preopened_tmp=consume_tmp(), path=path, publish_hardlink=use_hardlink,
+                )
             finally:
                 if dir_h is not None:
                     try:
@@ -606,19 +604,9 @@ class _CrossOSRouteStarter(RouteStarter):
                         if not isinstance(exc, Exception):
                             close_exc = exc
                     if ok and not dir_closed:
-                        slot = tmp_h if isinstance(tmp_h, RenameCapableTempFile) else (published_slot[0] if published_slot else None)
-                        try:
-                            rolled_back = slot is not None and bool(slot.discard_renamed(None, path))
-                        except BaseException as exc:
-                            rolled_back = False
-                            if not isinstance(exc, Exception):
-                                close_exc = close_exc or exc
-                        if rolled_back:
-                            ok = ctx._publish_ok = False
-                        else:
-                            log.warning("result for %s committed but directory close failed", ctx.run_id)
-                            if close_exc is not None:
-                                ctx.process._result_written = ctx._publish_ok = True
+                        log.warning("result for %s committed but directory close failed", ctx.run_id)
+                        if close_exc is not None:
+                            ctx.process._result_written = ctx._publish_ok = True
                     if close_exc is not None:
                         raise close_exc
             return ok

@@ -371,14 +371,17 @@ def _pin_in_mem_publish_failed(target, run_id):
             cur = CrossOSObservedRow('terminated', 'result_publish_failed', f'{IN_PROCESS_CGROUP_PREFIX}recursion-run-{run_id}.service')
         with lock: in_mem[run_id] = dataclasses.replace(in_mem.get(run_id) or cur, state='terminated', detail='result_publish_failed')
     except Exception: log.exception('in-process publish-failure pin failed for %s', run_id)  # noqa: BLE001
-def _state_or_pin(target, run_id, state_val, detail):
+def _state_or_pin(target, run_id, state_val, detail, *, daemon=None):
     try: target.state(run_id, state_val, detail)
     except Exception:  # noqa: BLE001 - persistence failure: the sticky launcher set and in-memory pin stay truthful
         log.exception('in-process daemon state update failed for %s', run_id)
         if detail == 'result_publish_failed': _pin_in_mem_publish_failed(target, run_id)
+    if detail != 'result_publish_failed' and daemon is not None and _is_publish_failed(daemon, run_id): _state_or_pin(target, run_id, 'terminated', 'result_publish_failed')
 def _mark_daemon_state(daemon, run_id, state_val, detail):
     reg = _daemon_registry(daemon)
-    if reg is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id): _state_or_pin(reg, run_id, state_val, detail)
+    if reg is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
+        if detail != 'result_publish_failed' and _is_publish_failed(daemon, run_id): state_val, detail = 'terminated', 'result_publish_failed'
+        _state_or_pin(reg, run_id, state_val, detail, daemon=daemon)
 def _mark_daemon_stop(daemon, run_id):
     req_stop = getattr(_daemon_registry(daemon), 'request_stop', None)  # None when no registry
     if callable(req_stop) and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
@@ -446,7 +449,9 @@ def in_process_reconcile(daemon, run, *, cgroup=None):
         state, detail = 'terminated', 'result_publish_failed' if kept else ('in_process_stopped' if run.stop_requested else 'in_process_ended')
     if (state, detail[:500]) != (run.state, run.detail):
         if detail == 'result_publish_failed': _state_or_pin(daemon.registry, run.run_id, state, detail)
-        else: daemon.registry.state(run.run_id, state, detail)
+        else:
+            daemon.registry.state(run.run_id, state, detail)
+            if _is_publish_failed(daemon, run.run_id, launcher): _state_or_pin(daemon.registry, run.run_id, 'terminated', 'result_publish_failed')
     stop_resend = getattr(daemon, '_stop_resend', None)
     if isinstance(stop_resend, dict): stop_resend.pop(run.run_id, None)
     return True
@@ -593,26 +598,23 @@ class InProcessHandle:
             uncompleted = self._exit_code is None
             if not self._has_live_workers_locked(): self._closed, self._on_drained, self._on_fence = True, None, None
         if uncompleted: self._cancel.set()
-
 class InProcessLoopLauncher:
     """In-process launch seam for ``recursion_loop`` requiring no external CLI binary."""
     is_in_process = True
     def __init__(self, engine='recursion_loop', daemon=None, manager=None, state_dir=None, *,
                  max_output_bytes=MAX_IN_PROCESS_OUTPUT_BYTES, cache_runs_handle=False):
-        if not isinstance(engine, str) or not _ENGINE_NAME_RE.fullmatch(engine) or engine not in IN_PROCESS_ENGINES:
-            raise ValueError(engine)
+        if not isinstance(engine, str) or not _ENGINE_NAME_RE.fullmatch(engine) or engine not in IN_PROCESS_ENGINES: raise ValueError(engine)
         if type(max_output_bytes) is not int or max_output_bytes < 1: raise ValueError('max_output_bytes must be a positive int')
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir) if state_dir is not None else None
         self._max_output_bytes, self._cache_runs_handle = max_output_bytes, bool(cache_runs_handle)
         self._runs_lock, self._runs_handle, self._runs_root, self._closed = threading.Lock(), None, None, False
         self._lock, self._active, self._prepped = threading.Lock(), {}, {}
-        self._publish_failed: set[str] = set(); self._pf_order: collections.deque[str] = collections.deque()  # bounded FIFO
+        self._publish_failed: set[str] = set(); self._pf_order: collections.deque[str] = collections.deque()
         self._defer_disk_stdout = self._cache_runs_handle and is_native_win32() and self._state is not None
         self._slot_pool = self._stdout_flusher = self._tail_cache = None
         if self._defer_disk_stdout:  # every helper starts dormant: no thread, no runs/ directory yet
-            from ._win32_run_slots import _Win32RunSlotPool
-            fp = _fastpath()
+            from ._win32_run_slots import _Win32RunSlotPool; fp = _fastpath()
             self._slot_pool, self._tail_cache = _Win32RunSlotPool(self._win32_make_run_dir, size=3), fp._OutputTailCache(maxsize=256)
             self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative, on_flushed=self._tail_cache.on_flushed,
                                                               publish_busy=self._slot_pool.is_publishing)
@@ -633,16 +635,20 @@ class InProcessLoopLauncher:
 
     def is_publish_failed(self, run_id: str) -> bool:
         with self._lock: return run_id in self._publish_failed
-    def mark_publish_failed(self, run_id: str) -> None:
+    def mark_publish_failed(self, run_id: str) -> bool:
         """Mark an in-process run's terminal observation detail as 'result_publish_failed' without exposing payload."""
-        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return False
         with self._lock:  # sticky first, before any I/O: a failed SQLite write below never loses the failure
             if run_id not in self._publish_failed:
-                if len(self._publish_failed) >= _PUBLISH_FAILED_MAX: self._publish_failed.discard(self._pf_order.popleft())
+                while len(self._publish_failed) >= _PUBLISH_FAILED_MAX and self._pf_order:
+                    old = self._pf_order.popleft()
+                    if old in self._active: self._pf_order.append(old); break
+                    self._publish_failed.discard(old)
                 self._publish_failed.add(run_id); self._pf_order.append(run_id)
         reg, obs = _daemon_registry(self._daemon), getattr(self._manager, '_observations', None)
         for target in (reg, obs if obs is not None and obs is not reg and callable(getattr(obs, 'state', None)) else None):
             if target is not None: _state_or_pin(target, run_id, 'terminated', 'result_publish_failed')
+        return True
     def _release_slot_debt(self, run_id):
         if self._slot_pool is not None and run_id: self._slot_pool.release_debt(run_id)
     def _new_writer(self, run_id):
@@ -722,12 +728,10 @@ class InProcessLoopLauncher:
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'in_process_env_denied:{name}')
         ctx, inproc_cgroup = _current_run_context(), None
         if ctx is not None:
-            _prepare_in_process_context(ctx, self.engine)
-            effective_id, unit = ctx.run_id, f'recursion-run-{ctx.run_id}.service'
+            _prepare_in_process_context(ctx, self.engine); effective_id, unit = ctx.run_id, f'recursion-run-{ctx.run_id}.service'
             if not UNIT.fullmatch(unit): raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_id')
             inproc_cgroup = f'{IN_PROCESS_CGROUP_PREFIX}{unit}'
-        else:
-            effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
+        else: effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
         if self._tail_cache is not None: self._tail_cache.invalidate(effective_id)
         handle = InProcessHandle(effective_id, self.engine, on_fence=on_fence,
                                  working_directory=getattr(ctx, 'working_directory', None) if ctx is not None else None)
@@ -738,8 +742,7 @@ class InProcessLoopLauncher:
         try: registered = _register_daemon_run(self._daemon, effective_id)
         except Exception as exc:  # noqa: BLE001 - unreadable daemon registry refuses launch
             with self._lock: self._active.pop(effective_id, None)
-            handle.close()
-            raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'daemon_registry_failed:{type(exc).__name__}') from None
+            handle.close(); raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'daemon_registry_failed:{type(exc).__name__}') from None
         try:
             if self._state is not None:
                 if ctx is not None:
@@ -747,8 +750,7 @@ class InProcessLoopLauncher:
                     handle._output_writer = writer if writer is not None else self._new_writer(effective_id)
                 else:
                     run_dir, created_fresh = _ensure_in_process_run_dir_ex(self._state, effective_id)
-                    if run_dir is not None:
-                        handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes, created_fresh=created_fresh)
+                    if run_dir is not None: handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes, created_fresh=created_fresh)
             if ctx is not None:
                 ctx.launches += 1
                 if not ctx.launched(inproc_cgroup, handle):
@@ -760,8 +762,7 @@ class InProcessLoopLauncher:
             with self._lock:
                 if self._active.get(effective_id) is handle: self._active.pop(effective_id, None)
             if handle._output_writer is not None: handle._output_writer.discard_unused()
-            handle.close(); self._release_slot_debt(effective_id)
-            raise
+            handle.close(); self._release_slot_debt(effective_id); raise
         return handle
 
     def _finalize_run(self, run_id, handle):

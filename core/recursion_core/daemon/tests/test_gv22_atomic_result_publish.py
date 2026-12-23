@@ -1,15 +1,7 @@
 """GV-22 regression coverage for result visibility, native publication, worker QoS and GC."""
-import ctypes
-import gc
-import json
-import os
-import sys
-import tempfile
-import threading
-import time
-import unittest
+import ctypes, gc, json, os, sys, tempfile, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -324,7 +316,10 @@ class RoutePublicationTests(unittest.TestCase):
         self.assertEqual(events, ["begin", "write", "close", "end"])
 
     def test_window_ends_after_failed_write_no_path_fallback(self): self._failed_window(ok=False, fallback=True)
-    def test_window_ends_after_directory_close_failure(self): self._failed_window(dir_closed=False)
+    def test_window_ends_after_directory_close_failure(self):
+        with self._publication_window(dir_closed=False) as (_, events), self.assertLogs(routes.log, "WARNING"):
+            self.starter._after_route(self.ctx, self.result, None)
+        self.assertEqual(events, ["begin", "write", "close", "end", "notify"])
 
     def test_failed_begin_has_no_end(self):
         with self._publication_window() as (pool, events):
@@ -382,15 +377,13 @@ class RoutePublicationTests(unittest.TestCase):
             self._check_unpublished()
     def test_path_close_failure_revokes_and_removes_temp(self): self._rollback(None)
     def test_slot_close_failure_revokes_and_removes_result(self): self._rollback("slot")
-    def test_directory_close_failure_revokes_and_removes_result(self): self._rollback("dir")
-    def test_internal_slot_directory_close_failure(self): self._rollback("internal")
-    def test_interrupted_directory_close_rolls_back(self): self._rollback("dir", KeyboardInterrupt)
 
     @unittest.skipUnless(is_native_win32(), "native directory close")
-    def _committed(self, durable, error=None, *, conventional=False):
+    def _committed(self, durable, error=None, *, conventional=False, preopened=True, unknown_id=False):
         self.ctx._inproc_durable = durable
-        with mock.patch.object(publish, "_file_id", return_value=None):
-            dh, _ = self._attach_slot(not durable, conventional=conventional)
+        cm = mock.patch.object(publish, "_file_id", return_value=None) if unknown_id else nullcontext()
+        with cm:
+            dh, _ = self._attach_slot(preopened and not durable, conventional=conventional)
         with self._close_failure(dh, error), self.assertLogs(routes.log, "WARNING") as logs:
             if error is KeyboardInterrupt: self._drive_interrupted()
             else: self.starter._after_route(self.ctx, self.result, None)
@@ -398,13 +391,25 @@ class RoutePublicationTests(unittest.TestCase):
         self.assertTrue(self.ctx._publish_ok and self.proc._result_written)
         self.assertEqual(json.loads(self.dst.read_bytes()), self.result)
         self._check_notified()
+    def test_directory_close_failure_keeps_committed_result(self): self._committed(False)
+    def test_internal_slot_directory_close_failure(self): self._committed(False, preopened=False)
+    def test_interrupted_directory_close_keeps_committed_result(self): self._committed(False, KeyboardInterrupt)
     def test_conventional_ephemeral_directory_close_failure(self): self._committed(False, conventional=True)
     def test_committed_hardlink_directory_close_failure(self): self._committed(True)
     def test_interrupted_committed_hardlink(self): self._committed(True, KeyboardInterrupt)
-    def test_unknown_identity_directory_close_failure(self): self._committed(False)
-    def test_unknown_identity_directory_close_exception(self): self._committed(False, RuntimeError)
-    def test_unknown_identity_interrupted_close(self): self._committed(False, KeyboardInterrupt)
+    def test_unknown_identity_directory_close_failure(self): self._committed(False, unknown_id=True)
+    def test_unknown_identity_directory_close_exception(self): self._committed(False, RuntimeError, unknown_id=True)
+    def test_unknown_identity_interrupted_close(self): self._committed(False, KeyboardInterrupt, unknown_id=True)
 
+    def test_natural_exit_persistence_error_unclaims_for_retry(self):
+        st, res = _CrossOSStarter(), {"status": "ok", "exit_code": 0}
+        self.assertTrue(st.claim_result(self.rid, res))
+        st.unclaim_result(self.rid, res)
+        self.assertFalse(st.has_recorded_result(self.rid))
+        self.assertTrue(st.claim_result(self.rid, res))
+    def test_is_inproc_publishing_false_after_publish_failure_handled(self):
+        self.ctx._publish_failed_handled = True
+        self.assertFalse(self.starter.is_inproc_publishing(self.rid))
     @unittest.skipUnless(is_native_win32(), "native durable publication")
     def test_durable_route_discards_rename_slot_before_opening_conventional_temp(self):
         dh, slot = self._attach_slot()
@@ -415,13 +420,11 @@ class RoutePublicationTests(unittest.TestCase):
         discard.assert_called_once_with(slot)
         write.assert_called_once_with(dh, self.dst.read_bytes(), preopened_tmp=None, path=self.dst, publish_hardlink=True)
         self.assertTrue(self.proc._result_written)
-
 @unittest.skipUnless(is_native_win32(), "native Windows handles")
 class NativeResultTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gv22-nt-")))
-        self.api = wapi.Api()
-        self.dh = self.api.open_root(str(self.root))
+        self.api = wapi.Api(); self.dh = self.api.open_root(str(self.root))
         self.addCleanup(self.api.release_handle, self.dh)
         self.dst, self.tmp = self.root / "result.json", self.root / "result.json.tmp"
 
@@ -784,17 +787,13 @@ class DaemonGcFloorTests(unittest.TestCase):
             self.assertEqual((qos._GC_ACTIVE, qos._GC_SAVED_THRESHOLD, qos._GC_MODIFIED), (0, None, False))
 
     def test_native_312_floor_and_preserved_caller_settings(self):
-        self._exercise((700, 10, 10), (250000, 20, 20))
-        self._exercise((0, 10, 10), (0, 10, 10))
-        self._exercise((300000, 30, 30), (300000, 30, 30))
-        self._exercise((300000, 10, 25), (300000, 20, 25))
-
+        for b, e in (((700, 10, 10), (250000, 20, 20)), ((0, 10, 10), (0, 10, 10)),
+                     ((300000, 30, 30), (300000, 30, 30)), ((300000, 10, 25), (300000, 20, 25))):
+            self._exercise(b, e)
     def test_other_collectors_and_platforms(self):
         self._exercise((700, 10, 10), (250000, 10, 10), gil=False)
         self._exercise((700, 10, 10), (10000, 20, 20), windows=False)
         self._exercise((700, 10, 10), (10000, 20, 20), version=(3, 13))
         self._exercise((700, 10, 0), (10000, 20, 0))
         self._exercise((700, 10, 0), (10000, 20, 0), version=(3, 14))
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()

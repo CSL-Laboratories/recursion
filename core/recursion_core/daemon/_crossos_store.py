@@ -582,8 +582,9 @@ def _win32_atomic_write_result_rel(
             except OSError:
                 pass
             finally:
-                if renamed and not closed_ok:
-                    preopened_tmp.discard_renamed(dir_handle, path)
+                if renamed and not closed_ok and not preopened_tmp.discard_renamed(dir_handle, path):
+                    import logging
+                    logging.getLogger(__name__).warning("renamed result file could not be rolled back after close failure")
         if fallback_unlink:
             _win32_unlink_tmp(fallback_unlink)
     if renamed and closed_ok and published_slot is not None:

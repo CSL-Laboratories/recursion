@@ -486,16 +486,19 @@ def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
     if not isinstance(rid, str):
         return
     obs = run.get('observed')
+    if isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed':
+        return
     starter = getattr(control, 'starter', None)
     is_pub_fn = getattr(starter, 'is_inproc_publishing', None)
     if callable(is_pub_fn):
         try: is_pub = is_pub_fn(rid) is True  # strict: a Mock starter's truthy child Mock is not True
         except Exception: is_pub = False  # noqa: BLE001 - an unreadable starter keeps the observed state
-        if is_pub:  # result.json may already be on disk before the publish commits (or rolls back): never shown
-            run.pop('result', None)
+        if is_pub:  # result.json may already be on disk before the publish commits: never shown early
+            had_result = run.pop('result', None) is not None
             if isinstance(run.get('output'), dict) and 'complete' in run['output']:
                 run['output']['complete'] = False
-            if run.get('state') in ('ended', 'running', 'starting') and not (isinstance(obs, dict) and obs.get('stop_requested')):
+            ended = run.get('state') == 'ended' or (isinstance(obs, dict) and obs.get('state') == 'terminated')
+            if (ended or had_result) and not (isinstance(obs, dict) and obs.get('stop_requested')):
                 _mark_publishing(run, rid, obs)
             return
     if not (_is_inproc_view(run, rid, obs) and run.get('result') is None and run.get('state') == 'ended'

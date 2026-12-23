@@ -202,15 +202,18 @@ def _parse_ip(bare_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address |
         return None
 
 
-def _is_canonical_loopback(host: str) -> bool:
+def _is_canonical_loopback(host: str, *, parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None,
+                           _parsed_bare: str | None = None) -> bool:
+    """``parsed_ip`` is ``_parse_ip(_parsed_bare)``, reused only when the text parsed here is exactly ``_parsed_bare``."""
     lowered = host.lower()
     if lowered.startswith("[") and lowered.endswith("]"):
-        addr = _parse_ip(lowered[1:-1])
+        inner = lowered[1:-1]
+        addr = parsed_ip if _parsed_bare is not None and inner == _parsed_bare else _parse_ip(inner)
         return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
     bare = lowered[:-1] if lowered.endswith(".") else lowered
     if bare == "localhost":
         return True
-    addr = _parse_ip(bare)
+    addr = parsed_ip if _parsed_bare is not None and bare == _parsed_bare else _parse_ip(bare)
     return isinstance(addr, ipaddress.IPv4Address) and addr.is_loopback
 
 
@@ -403,7 +406,7 @@ def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
     if canonical_ip is None and _policy._host_addresses(bare_host):
         raise _egress_err("host_obfuscated", shown)
     if scheme == "http":
-        if not _is_canonical_loopback(host_lower):
+        if not _is_canonical_loopback(host_lower, parsed_ip=canonical_ip, _parsed_bare=bare_host):
             raise _egress_err("plaintext_http_refused", shown)
         if not policy.allow_loopback_http:
             raise _egress_err("loopback_http_disabled", shown)

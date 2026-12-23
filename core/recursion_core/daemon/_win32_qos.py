@@ -20,11 +20,16 @@ import os
 import sys
 import threading
 
-__all__ = ["enter_daemon_gc_tuning", "leave_daemon_gc_tuning", "opt_out_win32_ecoqos"]
+__all__ = [
+    "apply_win32_worker_qos", "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
+    "opt_out_win32_ecoqos", "process_qos_applied",
+]
 
 _PROCESS_POWER_THROTTLING = 4
 _PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+_THREAD_POWER_THROTTLING = 3
+_THREAD_PRIORITY_ABOVE_NORMAL = 1
 
 _LOCK = threading.Lock()
 _APPLIED: bool | None = None
@@ -35,7 +40,7 @@ _GC_SAVED_THRESHOLD: tuple[int, int, int] | None = None
 _GC_MODIFIED = False
 
 
-class _ProcessPowerThrottlingState(ctypes.Structure):
+class _PowerThrottlingState(ctypes.Structure):
     _fields_ = (
         ("Version", ctypes.c_uint32),
         ("ControlMask", ctypes.c_uint32),
@@ -66,7 +71,7 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
             set_info = kernel32.SetProcessInformation
             set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
             set_info.restype = ctypes.c_int
-            state = _ProcessPowerThrottlingState(
+            state = _PowerThrottlingState(
                 _PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
                 0,
@@ -78,11 +83,54 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
         return ok
 
 
+def process_qos_applied() -> bool | None:
+    """Return the last process opt-out outcome, or None before the first attempt."""
+    with _LOCK:
+        return _APPLIED
+
+
+def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
+    """Best-effort opt-out of EcoQoS (ThreadPowerThrottling) + optional THREAD_PRIORITY_ABOVE_NORMAL
+    for a dedicated worker thread. No-op returning False on non-Windows or on API error; never raises."""
+    if sys.platform != "win32" or os.name != "nt":
+        return False
+    if getattr(ctypes, "windll", None) is None or getattr(ctypes, "WinDLL", None) is None:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current = kernel32.GetCurrentThread
+        get_current.argtypes = ()
+        get_current.restype = ctypes.c_void_p
+        handle = get_current()
+        if not handle:
+            return False
+    except (OSError, AttributeError, ValueError):
+        return False
+    try:
+        set_info = kernel32.SetThreadInformation
+        set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        set_info.restype = ctypes.c_int
+        state = _PowerThrottlingState(1, 1, 0)
+        qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
+    except (OSError, AttributeError, ValueError):
+        qos_ok = False
+    if not elevate_priority:
+        return qos_ok
+    try:
+        set_priority = kernel32.SetThreadPriority
+        set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        set_priority.restype = ctypes.c_int
+        prio_ok = bool(set_priority(handle, _THREAD_PRIORITY_ABOVE_NORMAL))
+    except (OSError, AttributeError, ValueError):
+        prio_ok = False
+    return qos_ok and prio_ok
+
+
 def enter_daemon_gc_tuning() -> bool:
     """Raise GC thresholds for a live daemon; refcounted, pair with ``leave``.
 
-    A caller-set gen0 threshold of 0 is left untouched. Free-threaded builds
-    raise gen0 to 250000 so stop-the-world cyclic passes stay out of RPC bursts.
+    A caller-set gen0 threshold of 0 is left untouched. Free-threaded builds and
+    native Windows before 3.13 with three generations raise gen0 to at least 250000.
     """
     global _GC_ACTIVE, _GC_SAVED_THRESHOLD, _GC_MODIFIED
     with _GC_LOCK:
@@ -93,6 +141,8 @@ def enter_daemon_gc_tuning() -> bool:
             if t0 > 0:
                 if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
                     target = (max(t0, 250000), t1, t2)
+                elif sys.platform == "win32" and os.name == "nt" and sys.version_info[:2] < (3, 13) and t2 > 0:
+                    target = (max(t0, 250000), max(t1, 20), max(t2, 20))
                 else:
                     target = (max(t0, 10000), max(t1, 20), max(t2, 20))
                 if target != _GC_SAVED_THRESHOLD:

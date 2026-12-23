@@ -431,6 +431,28 @@ def _observe_started_run(control, run: dict) -> None:
                 }
                 return
     control._observe(run, full=True)
+    _hold_publishing_run(control, run, rid)
+
+
+def _hold_publishing_run(control, run: dict, rid) -> None:
+    """``_finalize_run`` marks the daemon row terminated just before the route worker publishes the result;
+    while that worker is still active and no result exists, the run is still publishing, never ended."""
+    if not (isinstance(rid, str) and in_process_run_id(run.get('cgroup')) == rid and run.get('result') is None
+            and run.get('state') == 'ended' and run.get('recorded_state') in ('running', 'starting')):
+        return
+    obs = run.get('observed')
+    if not isinstance(obs, dict) or obs.get('state') != 'terminated' or obs.get('detail') != 'in_process_ended' \
+            or obs.get('stop_requested'):
+        return
+    active_fn = getattr(getattr(control, 'starter', None), 'active', None)
+    try: publishing = callable(active_fn) and active_fn(rid) is True
+    except Exception: publishing = False  # noqa: BLE001 - an unreadable starter keeps the observed end
+    if not publishing:
+        return
+    run['state'] = run.pop('recorded_state')
+    obs['state'], obs['detail'] = 'running', 'in_process_publishing'
+    if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+        run['output']['complete'] = False
 
 
 def dispatch_run_api(control, method: str, params) -> dict:
@@ -461,7 +483,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
     reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
     if key_err is not None:
         return key_err
-    token = f'st-{uuid.uuid4().hex}'
+    token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
     prev_ws = getattr(_START_CTX, 'workspace', None)
     _START_CTX.workspace = ws_hint
     try:

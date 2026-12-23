@@ -558,6 +558,8 @@ class RouteStarter:
     def add_result_observer(self, observer): self._result_observers.add(observer)
     def remove_result_observer(self, observer): self._result_observers.remove(observer)
     def _notify_result(self, run_id, result): self._result_observers.notify(run_id, result)
+    def _on_result_publish_failed(self, run_id): pass
+    def _keep_unpublished_result(self, ctx): return True
 
     def active(self, run_id):
         with self._lock:
@@ -682,21 +684,24 @@ class RouteStarter:
 
     def _after_route(self, ctx, result, interrupt):
         closing = getattr(self._daemon, 'closed', False)  # shutdown: the run is left to the next daemon
+        published = False
         if ctx.process is not None and not closing:
-            self._record_result(ctx.run_id, result)
+            published = self._record_result(ctx.run_id, result) is not False
+            if not published:
+                self._on_result_publish_failed(ctx.run_id)
             if self._breaker is not None and result.get('code') is not None:
                 self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
         ctx.finished(result)
-        if ctx.process is not None and not closing and interrupt is None:
-            self._notify_result(ctx.run_id, result)
         if ctx.process is None:
             return
         if closing:
             ctx.process.close()
-        elif interrupt is not None:
+            return
+        if interrupt is not None:
             self._settle(ctx, grace_s=0.0, reason='route_interrupted')
+        if published:
             self._notify_result(ctx.run_id, result)
-        else:
+        if interrupt is None:
             self._settle(ctx)
 
     def _after_interrupt(self, ctx, result):
@@ -704,11 +709,16 @@ class RouteStarter:
         closing = getattr(self._daemon, 'closed', False)
         if ctx.process is not None and not closing:
             try:
-                self._record_result(ctx.run_id, result)
+                published = self._record_result(ctx.run_id, result) is not False
             except BaseException:
+                published = False
                 log.error('route result for %s was not written after an interrupt', ctx.run_id)
-                with self._lock:
-                    self.results.setdefault(ctx.run_id, result)
+                if self._keep_unpublished_result(ctx):
+                    with self._lock:
+                        self.results.setdefault(ctx.run_id, result)
+            if not published:
+                try: self._on_result_publish_failed(ctx.run_id)
+                except BaseException: log.error('result cleanup for %s failed after an interrupt', ctx.run_id)
         if ctx.result is None:
             try:
                 ctx.finished(result)
@@ -718,9 +728,7 @@ class RouteStarter:
         if process is None:
             return
         try:
-            # `fence` records its reason before `stop` returns, so a non-empty `fenced` is not
-            # proof the child was stopped. An interrupt inside `stop` leaves that list set and
-            # the child running; only a fence call that returned is done.
+            # Only a returned fence proves the child stopped. An interrupt can leave `fenced` set.
             if closing or getattr(process, '_stop_returned', False):
                 process.close()
             else:
@@ -732,15 +740,11 @@ class RouteStarter:
                 log.error('handles for %s stayed open after an interrupt', ctx.run_id)
 
     def _record_result(self, run_id, result):
-        tmp = None
-        opened = False
+        tmp, opened = None, False
         try:
             path = self._state / 'runs' / run_id / 'result.json'
             tmp = path.with_name('result.json.tmp')
-            # A stale or planted file is replaced: opening a FIFO here would wait for a reader.
-            # An empty planted directory is removed too. The result is durable only when this write
-            # succeeds; otherwise it is kept in memory. A temp this write opened is removed on that
-            # failure when it is a regular file or a symlink. A directory at that name is left.
+            # Remove stale entries before opening so a planted FIFO cannot block the writer.
             _clear_result_temp(tmp)
             fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
             opened = True
@@ -755,12 +759,14 @@ class RouteStarter:
                     os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
                 finally:
                     os.close(folder)
+            return True
         except (OSError, TypeError, ValueError) as exc:
             log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
             if opened:
                 _discard_opened_result_temp(tmp)
             with self._lock:
                 self.results[run_id] = result
+            return False
 
     def _settle(self, ctx, *, grace_s=None, reason='result_recorded'):
         """After the route result: give the engine a moment to exit, then end what is left of its tree."""
@@ -1359,6 +1365,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     the daemon has no credential custody for (``route_unsupported``) is logged here and refused
     ``launch_refused`` at each start; the other routes are not affected.
 
+    Linux retains ``ALLOW_MISSING`` for unsigned plugin compatibility here, while ``compose_local_runtime()`` is signed-only.
     Operator plugins under ``$XDG_CONFIG_HOME/recursion/plugins`` and in ``plugin_dirs`` are
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword

@@ -1,0 +1,179 @@
+"""Handle-relative publication of ephemeral Win32 results, without reopening the temp file."""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+from ctypes import wintypes
+from dataclasses import dataclass, field
+from typing import Any
+
+from recursion_core.hostos.persistence import is_native_win32
+
+__all__ = [
+    "WIN32_EPHEM_RESULT_ACCESS", "FILE_RENAME_INFORMATION", "FILE_DISPOSITION_INFORMATION",
+    "RenameCapableTempFile", "create_rename_capable_slot_tmp", "unwrap_win32_handle",
+    "ensure_nt_set_information_file", "rename_temp_handle_in_place", "mark_handle_delete_on_close",
+]
+
+WIN32_EPHEM_RESULT_ACCESS = 0x40110000  # GENERIC_WRITE | SYNCHRONIZE | DELETE
+FILE_RENAME_INFORMATION = 10
+FILE_DISPOSITION_INFORMATION = 13
+_BIND_LOCK = threading.RLock()
+_BOUND_SET_INFO = None
+
+
+def _file_id(handle: int) -> bytes | None:
+    """Capture volume and file ID while the slot still excludes rename and deletion."""
+    from recursion_core.win32 import _api as wapi
+
+    fid = wapi._FILE_ID_INFO()
+    if wapi._kernel32.GetFileInformationByHandleEx(handle, wapi.FILE_ID_INFO, ctypes.byref(fid), wapi._FID_SIZE):
+        return bytes(fid)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class RenameCapableTempFile:
+    """Distinguish a DELETE-capable slot from a conventional durable temp handle."""
+
+    handle: int
+    _identity: bytes | None = field(init=False, default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Minted off the publication path. A failed close can be reported after rename.
+        if is_native_win32() and isinstance(self.handle, int) and not isinstance(self.handle, bool) and self.handle:
+            try:
+                object.__setattr__(self, "_identity", _file_id(self.handle))
+            except (OSError, TypeError, ctypes.ArgumentError):
+                pass
+
+    def discard_renamed(self, dir_handle: Any, path: Any) -> None:
+        """Best-effort rollback after a failed close. Never unlink a replacement by name."""
+        if self._identity is None or (dir_handle is None and path is None):
+            return
+        from recursion_core.win32 import _api as wapi
+
+        opened_dir = candidate = None
+        try:
+            if dir_handle is None:
+                from ._inproc_fastpath import _win32_open_dir_no_reparse
+
+                opened_dir = dir_handle = _win32_open_dir_no_reparse(str(path.parent))
+                if not dir_handle:
+                    return
+            _, candidate = wapi._nt_open(
+                dir_handle, "result.json", 0x00010000 | wapi.SYNCHRONIZE, wapi.FILE_OPEN,
+                wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+                share=wapi.FILE_SHARE_NO_DELETE,
+            )
+            if candidate and _file_id(candidate) == self._identity:
+                mark_handle_delete_on_close(candidate)
+        except (OSError, wapi.Win32Refused):
+            pass
+        finally:
+            wapi._release(candidate)
+            wapi._release(opened_dir)
+
+
+class _FileRenameInfoHead(ctypes.Structure):
+    _fields_ = [
+        ("ReplaceIfExists", wintypes.BOOLEAN),
+        ("RootDirectory", wintypes.HANDLE),
+        ("FileNameLength", ctypes.c_ulong),
+        ("FileName", ctypes.c_wchar * 1),
+    ]
+
+
+class _FileDispositionInfo(ctypes.Structure):
+    _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+
+def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | None:
+    if not dir_handle:
+        return None
+    from recursion_core.win32 import _api as wapi
+
+    try:
+        _, h = wapi._nt_open(
+            dir_handle, "result.json.tmp", WIN32_EPHEM_RESULT_ACCESS, wapi.FILE_CREATE,
+            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            attributes=0x100, share=wapi.FILE_SHARE_NO_DELETE,
+        )
+    except (OSError, wapi.Win32Refused):
+        return None
+    return RenameCapableTempFile(handle=h) if h is not None and h not in (0, wapi._INVALID) else None
+
+
+def unwrap_win32_handle(handle: Any) -> int | None:
+    return handle.handle if isinstance(handle, RenameCapableTempFile) else handle
+
+
+def ensure_nt_set_information_file(wapi: Any) -> Any:
+    """Bind once per Win32 backend. Never share a request buffer or I/O status block."""
+    global _BOUND_SET_INFO
+    with _BIND_LOCK:
+        fn = wapi._ntdll.NtSetInformationFile
+        if fn is not _BOUND_SET_INFO:
+            fn.restype = ctypes.c_ulong
+            fn.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p,
+                ctypes.c_ulong, ctypes.c_int,
+            ]
+            _BOUND_SET_INFO = fn
+        return fn
+
+
+def rename_temp_handle_in_place(
+    handle: int, target_leaf: str = "result.json", *, replace_if_exists: bool = False,
+) -> bool:
+    """Rename within the same directory. A null RootDirectory requires a single leaf."""
+    raw_h = unwrap_win32_handle(handle)
+    if not raw_h or not isinstance(target_leaf, str) or target_leaf in ("", ".", ".."):
+        return False
+    if any(ch in target_leaf for ch in "\\/\0:"):
+        return False
+    try:
+        utf16_bytes = target_leaf.encode("utf-16-le")
+    except UnicodeEncodeError:
+        return False
+    if not 0 < len(utf16_bytes) <= 0xFFFF:
+        return False
+    from recursion_core.win32 import _api as wapi
+
+    if raw_h == wapi._INVALID:
+        return False
+    filename_offset = _FileRenameInfoHead.FileName.offset
+    buf_len = filename_offset + len(utf16_bytes)
+    buf = ctypes.create_string_buffer(buf_len)
+    # A one-character leaf can make the entire request shorter than the padded structure.
+    head = _FileRenameInfoHead(1 if replace_if_exists else 0, None, len(utf16_bytes))
+    ctypes.memmove(buf, ctypes.byref(head), filename_offset)
+    ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))
+    iosb = wapi._IO_STATUS_BLOCK()
+    set_info = ensure_nt_set_information_file(wapi)
+    try:
+        status = set_info(raw_h, ctypes.byref(iosb), buf, buf_len, FILE_RENAME_INFORMATION)
+    except OSError:
+        return False
+    return (int(status) & 0x80000000) == 0
+
+
+def mark_handle_delete_on_close(handle: Any) -> bool:
+    raw_h = unwrap_win32_handle(handle)
+    if not raw_h:
+        return False
+    from recursion_core.win32 import _api as wapi
+
+    if raw_h == wapi._INVALID:
+        return False
+    info = _FileDispositionInfo(1)
+    iosb = wapi._IO_STATUS_BLOCK()
+    set_info = ensure_nt_set_information_file(wapi)
+    try:
+        status = set_info(
+            raw_h, ctypes.byref(iosb), ctypes.byref(info), ctypes.sizeof(info), FILE_DISPOSITION_INFORMATION,
+        )
+    except OSError:
+        return False
+    return (int(status) & 0x80000000) == 0

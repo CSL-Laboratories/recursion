@@ -32,8 +32,8 @@ from recursion_core.daemon._crossos_proc import (
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
     EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
-    _meta_row_args, _nonblocking_sqlite, _prepare_observation, _retry_close, _shutdown_locks,
-    _valid_exit_code, _validate_exit_codes, _validate_run_record, _write_rows,
+    _freeze_meta_row, _freeze_run_record, _meta_row_args, _nonblocking_sqlite, _prepare_observation,
+    _retry_close, _run_record_json, _shutdown_locks, _valid_exit_code, _validate_exit_codes, _write_rows,
 )
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
@@ -62,8 +62,7 @@ def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
         return None
     ec = _valid_exit_code(obs.get("exit_code"))
-    if ec is None:
-        ec = _valid_exit_code(meta.get("exit_code"))
+    if ec is None: ec = _valid_exit_code(meta.get("exit_code"))
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
                               bool(obs.get("stop_requested")), ec)
 
@@ -198,7 +197,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         self._conn: sqlite3.Connection | None = None
         self._initialized = False
         self._meta: dict[str, dict[str, Any]] = {}
-        self._deferred_runs: dict[str, dict[str, Any]] = {}
+        self._deferred_runs: dict[str, Any] = {}  # run_id -> frozen, already-validated run JSON
         self._committing_meta: set[str] = set()
         self._durable_inproc_runs: set[str] = set()
         self._defer_ephemeral_runs = bool(defer_ephemeral_runs)
@@ -297,11 +296,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                     raise events_db.StoreError("store_closed")
                 terminal = _terminal_observation(self._meta.get(rid, {}).get("observed"))
                 if state == "starting" or (rid not in self._committing_meta and not terminal):
-                    _validate_run_record(rid, rec)
-                    if state == "running":
-                        self._deferred_runs[rid] = _copy_record(rec)
-                    else:
-                        self._deferred_runs.pop(rid, None)
+                    frozen = _freeze_run_record(rid, rec)  # validated and serialized exactly once
+                    if state == "running": self._deferred_runs[rid] = frozen
+                    else: self._deferred_runs.pop(rid, None)
                     return super()._store(rec)
         payload = json.dumps(rec, sort_keys=True)
         with self._durable_write(rid) as cur:
@@ -319,10 +316,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
             with self._state_lock:
                 self._deferred_runs.pop(rid, None)
-                if active and not ephemeral:
-                    self._durable_inproc_runs.add(rid)
-                else:
-                    self._durable_inproc_runs.discard(rid)
+                if active and not ephemeral: self._durable_inproc_runs.add(rid)
+                else: self._durable_inproc_runs.discard(rid)
                 if state == "stopped":
                     self._meta[rid] = cur
         super()._store(rec)
@@ -387,7 +382,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             deferred_run = self._deferred_runs.get(run_id)
         def _write_both() -> None:
             if deferred_run is not None:
-                self._conn.execute(_RUN_UPSERT, (run_id, _validate_run_record(run_id, deferred_run), args[-1]))
+                self._conn.execute(_RUN_UPSERT, (run_id, _run_record_json(run_id, deferred_run), args[-1]))
             self._conn.execute(_META_UPSERT, args)
         self._commit_with_sync_locked(relax=relax, err_prefix="runs_meta_write", write_fn=_write_both)
         with self._state_lock:
@@ -432,9 +427,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
             def_run = self._deferred_runs.get(run_id)
-            _meta_row_args(run_id, cur, obs_s if cur["observed"] is obs else None, res_s)
+            frozen_meta = _freeze_meta_row(run_id, cur, obs_s if cur["observed"] is obs else None, res_s)
             enqueued, need_start = self._ephem_flusher.enqueue_locked_state(
-                run_id, cur, def_run, durable=durable or must_sync)
+                run_id, frozen_meta, def_run, durable=durable or must_sync)
             if not enqueued:
                 raise events_db.StoreError("store_closed")
             self._meta[run_id] = cur
@@ -461,6 +456,17 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._state_lock: return tuple(self._meta)
     def is_durable_inproc(self, run_id: str) -> bool:
         with self._state_lock: return run_id in self._durable_inproc_runs
+    def is_terminal_inproc_no_stop(self, run_id: str) -> bool:
+        """True only for a proven-terminal in-process run with no stop pending and no PID: nothing to reconcile."""
+        with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is None or rec.get("state") == "stop_pending" or rec.get("stop") is not None: return False
+        with self._state_lock:
+            meta = self._meta.get(run_id)
+            if not isinstance(meta, dict) or meta.get("pid") is not None: return False
+            obs = meta.get("observed")
+            return (isinstance(obs, dict) and obs.get("state") == "terminated" and not obs.get("stop_requested")
+                    and in_process_run_id(meta.get("cgroup")) == run_id)
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._state_lock:
             item = self._meta.get(run_id)
@@ -669,10 +675,8 @@ class CrossOSExitReconciler:
             else:
                 result = {"status": "failed", "code": "engine_exited", "detail": f"exit_code={exit_code}", "exit_code": exit_code}
                 detail_obs = f"exited:{exit_code}"
-            observed = {
-                "state": "terminated", "detail": detail_obs, "unit": cgroup,
-                "stop_requested": False, "exit_code": exit_code,
-            }
+            observed = {"state": "terminated", "detail": detail_obs, "unit": cgroup,
+                        "stop_requested": False, "exit_code": exit_code}
             if getattr(self._starter, "has_active_route_worker", lambda _rid: False)(run_id) is True:
                 self._registry.save_observation(run_id, observed=observed, exit_code=exit_code)
                 return
@@ -704,13 +708,8 @@ class CrossOSExitReconciler:
                 new_stop["checks"] = int(new_stop.get("checks", 0)) + 1
                 new_stop["reason"] = None
                 members = rec.get("members") or []
-                proof = {
-                    "proof": "empty",
-                    "cgroup": rec.get("cgroup"),
-                    "cgroup_marker": rec.get("cgroup_marker"),
-                    "member_ids": sorted(m["member_id"] for m in members),
-                    "generation": rec["generation"],
-                }
+                proof = {"proof": "empty", "cgroup": rec.get("cgroup"), "cgroup_marker": rec.get("cgroup_marker"),
+                         "member_ids": sorted(m["member_id"] for m in members), "generation": rec["generation"]}
                 updated = {**rec, "state": "stopped", "stop": new_stop, "stop_attestation": proof}
                 try:
                     self._registry.put(updated)
@@ -719,10 +718,8 @@ class CrossOSExitReconciler:
                 except (StopUnattested, events_db.StoreError):
                     return False
                 if exit_code is not None:
-                    obs = {
-                        "state": "terminated", "detail": "stopped", "unit": cgroup,
-                        "stop_requested": True, "exit_code": exit_code,
-                    }
+                    obs = {"state": "terminated", "detail": "stopped", "unit": cgroup,
+                           "stop_requested": True, "exit_code": exit_code}
                     with contextlib.suppress(events_db.StoreError):
                         self._registry.save_observation(run_id, observed=obs, exit_code=exit_code)
                 settled = True
@@ -743,6 +740,8 @@ class CrossOSExitReconciler:
         return self._settle_pending_stop(rec["run_id"], cgroup, rc) if settled else False
 
     def reconcile_run(self, run_id: str) -> None:
+        fast = getattr(self._registry, "is_terminal_inproc_no_stop", None)
+        if callable(fast) and fast(run_id): return  # proven-terminal in-process run: nothing left to poll
         if self._reconcile_pending_record(self._registry.get(run_id)):
             return
         cgroup = _read_field(self._registry, run_id, "cgroup")

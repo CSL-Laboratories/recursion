@@ -30,6 +30,8 @@ from ._in_process_launcher import (
 from ._local_transport import LocalControlServer
 from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, EngineMcpHandler, RunLineageStore, prepare_route_mcp_request
 from ._mcp_grants import RunCallerGrantStore
+from ._win32_qos import apply_win32_worker_qos
+from ._win32_result_publish import RenameCapableTempFile
 from .control_adapter import (
     RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp,
     _wire_size, route_unbindable, route_unsupported,
@@ -385,6 +387,7 @@ class _RouteWorkerPool:
         threading.Thread(target=self._run, args=(fn, args), name="recursion-route-worker", daemon=True).start()
 
     def _run(self, first_fn, first_args) -> None:
+        apply_win32_worker_qos(elevate_priority=True)
         fn, args = first_fn, first_args
         slot = _WorkerSlot()
         while True:
@@ -574,19 +577,24 @@ class _CrossOSRouteStarter(RouteStarter):
                 self._grants.revoke(rid)
             raise
 
-    def _record_result(self, run_id, result):
+    def _keep_unpublished_result(self, ctx):
+        return not (ctx is not None and isinstance(ctx.process, InProcessHandle)
+                    and in_process_run_id(ctx.cgroup) == ctx.run_id)
+
+    def _on_result_publish_failed(self, run_id):
+        try:
+            if self._grants is not None:
+                self._grants.revoke(run_id)
+        except Exception:  # noqa: BLE001
+            log.exception("caller grant revocation for %s failed", run_id)
+
+    def _record_result(self, run_id, result) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        is_ephemeral_inproc = (
-            ctx is not None
-            and isinstance(ctx.process, InProcessHandle)
-            and in_process_run_id(ctx.cgroup) == run_id
-        )
+        is_ephemeral_inproc = not self._keep_unpublished_result(ctx)
         native_win32 = is_native_win32()
         if not is_ephemeral_inproc and not native_win32:
-            super()._record_result(run_id, result)
-            return
-        tmp = None
+            return super()._record_result(run_id, result)
         opened = False
         try:
             path = self._state / "runs" / run_id / "result.json"
@@ -600,45 +608,78 @@ class _CrossOSRouteStarter(RouteStarter):
                     handle.flush()
                     os.fsync(handle.fileno())
                 _win32_publish_result_file(tmp, path)
-                return
+                return True
             raw = json.dumps(result, sort_keys=True).encode("utf-8")
             if native_win32:
                 d_reg = getattr(self._daemon, "registry", None)
                 reg = getattr(d_reg, "_registry", None) or getattr(self._daemon, "_registry", None)
                 is_durable_fn = getattr(reg, "is_durable_inproc", None)
                 use_hardlink = bool(is_durable_fn(run_id)) if callable(is_durable_fn) else False
-                dir_h, tmp_h = ctx.process.take_result_handles()
-                if dir_h is not None:
-                    try:
-                        if _win32_atomic_write_result_rel(
-                            dir_h, raw, preopened_tmp=tmp_h, path=path, publish_hardlink=use_hardlink,
-                        ):
-                            ctx.process._result_written = True
-                            return
-                    finally:
-                        _get_win32_fs()["k32"].CloseHandle(dir_h)
-                elif tmp_h is not None:
-                    _win32_delete_and_close(tmp_h)
-                if _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink):
-                    ctx.process._result_written = True
-                    return
-            _clear_result_temp(tmp)
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
-            opened = True
-            try:
-                view = memoryview(raw)
-                while view:
-                    view = view[os.write(fd, view):]
-            finally:
-                os.close(fd)
-            _win32_publish_result_file(tmp, path) if native_win32 else os.replace(tmp, path)
+                launcher = self._inproc_launcher if self._inproc_launcher is not None else getattr(self, "_launcher", None)
+                slot_pool = getattr(launcher, "_slot_pool", None)
+                begin_pub = getattr(slot_pool, "begin_publish", None)
+                end_pub = getattr(slot_pool, "end_publish", None)
+                release_debt = getattr(slot_pool, "release_debt", None)
+                pub_entered = False
+                try:
+                    if callable(begin_pub) and callable(end_pub):
+                        begin_pub()
+                        pub_entered = True
+                    dir_h, tmp_h = ctx.process.take_result_handles()
+                    if dir_h is not None:
+                        try:
+                            if use_hardlink and isinstance(tmp_h, RenameCapableTempFile):
+                                _win32_delete_and_close(tmp_h)
+                                tmp_h = None
+                            ok = _win32_atomic_write_result_rel(
+                                dir_h, raw, preopened_tmp=tmp_h, path=path, publish_hardlink=use_hardlink,
+                            )
+                        finally:
+                            try:
+                                dir_closed = bool(_get_win32_fs()["k32"].CloseHandle(dir_h))
+                            except OSError:
+                                dir_closed = False
+                        if ok and not dir_closed and isinstance(tmp_h, RenameCapableTempFile):
+                            tmp_h.discard_renamed(None, path)
+                        ok = ok and dir_closed
+                    else:
+                        if tmp_h is not None:
+                            _win32_delete_and_close(tmp_h)
+                        ok = _win32_atomic_write_result(path, raw, publish_hardlink=use_hardlink)
+                finally:
+                    if pub_entered:
+                        end_pub()
+                    if callable(release_debt):
+                        release_debt(run_id)
+                if not ok:
+                    log.error("route result for %s was not written (%s)", run_id, "Win32PublishError")
+                    return False
+            else:
+                _clear_result_temp(tmp)
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+                opened = True
+                try:
+                    view = memoryview(raw)
+                    while view:
+                        n = os.write(fd, view)
+                        if n <= 0:
+                            raise OSError("short_result_write")
+                        view = view[n:]
+                finally:
+                    os.close(fd)
+                os.replace(tmp, path)
             ctx.process._result_written = True
-        except (OSError, TypeError, ValueError) as exc:
+            return True
+        except Exception as exc:  # An in-process publication error must never trigger a retry by pathname.
+            if not is_ephemeral_inproc and not isinstance(exc, (OSError, TypeError, ValueError)):
+                raise
             log.error("route result for %s was not written (%s)", run_id, type(exc).__name__)
             if opened:
                 _discard_opened_result_temp(tmp)
-            with self._lock:
-                self.results[run_id] = result
+            if not is_ephemeral_inproc:
+                with self._lock:
+                    self.results[run_id] = result
+            return False
 
 
 def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):

@@ -106,6 +106,28 @@ def read_frame(
     return decode_body(body)
 
 
+def try_decode_chunk(
+    chunk: bytes, buf: bytearray, *, max_bytes: int = MAX_FRAME_BYTES
+) -> tuple[bool, dict[str, Any] | None]:
+    """Decode the first frame straight out of ``chunk`` when ``buf`` is empty and ``chunk`` holds it whole.
+
+    Returns ``(True, message)`` with any bytes past that frame appended to ``buf``; otherwise ``chunk`` is
+    appended to ``buf`` and ``(False, None)`` is returned. An oversized header refuses before any byte is kept.
+    """
+    if len(chunk) >= HEADER.size:
+        (length,) = HEADER.unpack_from(chunk)
+        if length > max_bytes:
+            raise FrameError("frame_too_large")
+        total = HEADER.size + length
+        if len(chunk) == total:
+            return True, decode_body(chunk[HEADER.size:])
+        if len(chunk) > total:
+            buf.extend(chunk[total:])
+            return True, decode_body(chunk[HEADER.size:total])
+    buf.extend(chunk)
+    return False, None
+
+
 def read_frame_buffered(
     sock: socket.socket, buf: bytearray, *, max_bytes: int = MAX_FRAME_BYTES, deadline: float | None = None
 ) -> dict[str, Any] | None:
@@ -121,7 +143,12 @@ def read_frame_buffered(
             if not buf:
                 return None
             raise FrameError("frame_truncated")
-        buf.extend(chunk)
+        if buf:
+            buf.extend(chunk)
+            continue
+        done, message = try_decode_chunk(chunk, buf, max_bytes=max_bytes)
+        if done:
+            return message
     (length,) = HEADER.unpack_from(buf)
     if length > max_bytes:
         buf.clear()

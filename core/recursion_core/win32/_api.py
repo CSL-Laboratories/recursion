@@ -642,19 +642,19 @@ class Api:
             got = read.value
             if got > max_bytes and strict_limit:
                 raise Win32Refused("file_too_large")
-            return buf.raw[:got]
+            return buf[:got]
         if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
             buf_len = min(limit, len(buf), max(hint_size + 1, 64))
             if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None):
                 raise _last_error("ReadFile")
             got = read.value
             if got <= hint_size and got < buf_len:
-                return buf.raw[:got]
+                return buf[:got]
             if got > max_bytes:
                 if strict_limit:
                     raise Win32Refused("file_too_large")
-                return buf.raw[:limit]
-            chunks, total = [buf.raw[:got]], got
+                return buf[:limit]
+            chunks, total = [buf[:got]], got
         else:
             chunks, total = [], 0
         while total < limit:
@@ -664,7 +664,7 @@ class Api:
             got = int(read.value)
             if got == 0:
                 break
-            chunks.append(buf.raw[:got])
+            chunks.append(buf[:got])
             total += got
             if total > max_bytes and strict_limit:
                 raise Win32Refused("file_too_large")
@@ -737,7 +737,7 @@ class Api:
                 s.sd_buf, 512, ctypes.byref(s.sd_len),
             )
             if st == 0 and s.sd_len.value >= _SD_MIN_LENGTH:
-                raw_nt = s.sd_buf.raw[:s.sd_len.value]
+                raw_nt = s.sd_buf[:s.sd_len.value]
                 if raw_nt[3] & _SELF_RELATIVE_FLAG:
                     cached = _SD_CACHE.get(raw_nt)
                     if cached is not None:

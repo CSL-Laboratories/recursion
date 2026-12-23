@@ -393,15 +393,24 @@ class _LoopbackAuthServer:
                     self._conns.discard(conn)
                 self._slots.release(); _close_quietly(conn)
 
-    def _serve_one(self, conn: socket.socket, connection: Connection, buf: bytearray, timeout_dirty: bool) -> tuple[bool, bool]:
+    def _restore_timeout(self, conn: socket.socket) -> None:
+        with contextlib.suppress(OSError): conn.settimeout(self._idle_timeout_s)
+
+    def _serve_one(self, conn: socket.socket, connection: Connection, buf: bytearray, timeout_dirty: bool,
+                   *, nonblocking: bool = False) -> tuple[bool, bool]:
+        # nonblocking (Win32): the caller's select() is the only readiness wait; a partial frame falls back to a
+        # bounded timeout read (timeout_dirty), and the reply restores non-blocking mode once it is written.
         try:
-            if timeout_dirty:
+            if timeout_dirty and not nonblocking:
                 conn.settimeout(self._idle_timeout_s)
                 timeout_dirty = False
             request, timeout_dirty = _read_frame_fast(
-                conn, buf, max_bytes=self._max_frame_bytes, timeout_s=self._idle_timeout_s,
+                conn, buf, max_bytes=self._max_frame_bytes, timeout_s=self._idle_timeout_s, nonblocking=nonblocking,
             )
+        except (BlockingIOError, InterruptedError):  # nonblocking: spurious readiness, back to select()
+            return (True, False) if nonblocking else (False, timeout_dirty)
         except FrameError as exc:
+            if nonblocking or timeout_dirty: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "request_invalid", "detail": str(exc)}})
             return False, timeout_dirty
         except OSError:
@@ -417,27 +426,40 @@ class _LoopbackAuthServer:
         if echo and "id" not in response: response = {**response, **echo}
         try:
             if timeout_dirty:
-                conn.settimeout(self._idle_timeout_s)
-                timeout_dirty = False
-            write_frame(conn, response, max_bytes=self._max_frame_bytes)
+                conn.settimeout(self._idle_timeout_s); timeout_dirty = False
+                write_frame(conn, response, max_bytes=self._max_frame_bytes)
+                if nonblocking: conn.setblocking(False)
+            elif nonblocking:  # one send() of the encoded frame; only a short write waits (bounded) for the rest
+                frame = encode_frame(response, max_bytes=self._max_frame_bytes)
+                try: sent = conn.send(frame)
+                except (BlockingIOError, InterruptedError): sent = 0
+                if sent < len(frame):
+                    conn.settimeout(self._idle_timeout_s)
+                    conn.sendall(frame[sent:])
+                    conn.setblocking(False)
+            else:
+                write_frame(conn, response, max_bytes=self._max_frame_bytes)
             return True, False
         except FrameError:
+            if nonblocking: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "reply_too_large"}, **echo})
         except (TypeError, ValueError):
+            if nonblocking: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "internal_error"}, **echo})
-        except OSError:
-            pass
+        except OSError: pass
         return False, timeout_dirty
 
     def _serve(self, conn: socket.socket, connection: Connection, auth_ok_frame: bytes) -> None:
         wake_r, buf, dirty = self._wake_r, bytearray(), False
-        sel = None if sys.platform == "win32" else selectors.DefaultSelector()
+        win_nb = sys.platform == "win32"  # select() below is then the only readiness wait on recv and send
+        sel = None if win_nb else selectors.DefaultSelector()
         try:
             try:
                 if auth_ok_frame:
                     conn.settimeout(self._auth_timeout_s)
                     conn.sendall(auth_ok_frame)
-                conn.settimeout(self._idle_timeout_s)
+                if win_nb: conn.setblocking(False)
+                else: conn.settimeout(self._idle_timeout_s)
                 if sel is not None:
                     sel.register(conn, selectors.EVENT_READ, conn)
                     if wake_r is not None: sel.register(wake_r, selectors.EVENT_READ, _WAKE)
@@ -453,7 +475,7 @@ class _LoopbackAuthServer:
                             ready = sel.select(self._idle_timeout_s)
                             if not ready or self._stop.is_set() or any(k.data is _WAKE for k, _ in ready): return
                     except (OSError, ValueError): return
-                ok, dirty = self._serve_one(conn, connection, buf, dirty)
+                ok, dirty = self._serve_one(conn, connection, buf, dirty, nonblocking=win_nb)
                 if not ok: return
         finally:
             if sel is not None:

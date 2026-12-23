@@ -43,9 +43,7 @@ def _prepare_in_process_context(ctx, engine):
         ctx.bound = True
         if ctx.cancelled: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
 
-def _win32_api():
-    from recursion_core.win32 import _api as wapi
-    return wapi
+def _win32_api(): from recursion_core.win32 import _api as wapi; return wapi
 
 def _fastpath(): from . import _inproc_fastpath as fp; return fp  # lazy: a top-level import cycles via control_adapter
 
@@ -74,8 +72,7 @@ def _submit_dir_prep(fn):
                     started += 1
             except BaseException:
                 if started == 0: raise
-            _PREP_WORKERS += started
-            _PREP_Q = q
+            _PREP_WORKERS, _PREP_Q = _PREP_WORKERS + started, q
         _PREP_Q.put(fn)
 
 def _verified_runs_root(state_dir):
@@ -104,8 +101,7 @@ def _ensure_in_process_run_dir_ex(state_dir, run_id):
             euid_fn = getattr(os, 'geteuid', None)
             if euid_fn is not None and info.st_uid != euid_fn(): return None, False
         return Path(run_dir), created_fresh
-    except OSError:
-        return None, False
+    except OSError: return None, False
 
 def _ensure_in_process_run_dir(state_dir, run_id): return _ensure_in_process_run_dir_ex(state_dir, run_id)[0]
 
@@ -115,11 +111,12 @@ class _BoundedOutputWriter:
 
     def __init__(self, run_dir=None, *, state_dir=None, run_id=None, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES,
                  created_fresh=False, keep_dir_handle=False, dir_creator=None, defer_disk_stdout=False,
-                 stdout_flusher=None, tail_cache=None, pre_minted=None):
+                 stdout_flusher=None, tail_cache=None, pre_minted=None, on_release_debt=None):
         self._lock, self._max_bytes, self._fd, self._written, self._capped = threading.Lock(), max_bytes, None, 0, False
         self._closed, self._open_attempted, self._preopened_stdout, self._prep_started = False, False, False, False
         self._state_dir = state_dir if isinstance(state_dir, Path) else (Path(state_dir) if state_dir is not None else None)
         self._run_id, self._keep_dir_handle, self._dir_creator = run_id, bool(keep_dir_handle), dir_creator
+        self._on_release_debt = on_release_debt  # slot-pool refill debt: released once the result handles go
         self._dir_handle, self._tmp_handle, self._run_dir_path = None, None, None
         self._dir_ev, self._tmp_ev, self._dir_res = None, None, None
         self._defer_disk_stdout, self._stdout_flusher, self._tail_cache = bool(defer_disk_stdout), stdout_flusher, tail_cache
@@ -138,12 +135,8 @@ class _BoundedOutputWriter:
             sd, rid, creator = self._state_dir, self._run_id, self._dir_creator
 
         def _do_tmp(dh):
-            with self._lock:
-                skip = self._tmp_ev is not tmp_ev or not self._keep_dir_handle
-            if skip:
-                tmp_ev.set()
-                return
-            tmp_h = None
+            with self._lock: skip = self._tmp_ev is not tmp_ev or not self._keep_dir_handle
+            if skip: tmp_ev.set(); return
             try: tmp_h = _win32_create_result_tmp(dh)
             except Exception: tmp_h = None  # noqa: BLE001
             orphan_tmp = None
@@ -155,8 +148,7 @@ class _BoundedOutputWriter:
             if orphan_tmp is not None: _win32_delete_and_close(orphan_tmp)
 
         def _do():
-            dh = pfd = rd = None
-            fresh = False
+            dh = pfd = rd = None; fresh = False
             try:
                 res = creator(rid) if callable(creator) else None
                 if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
@@ -164,10 +156,8 @@ class _BoundedOutputWriter:
                 if fresh and dh is not None and not self._defer_disk_stdout:
                     try: pfd = _win32_open_stdout_fd(dh)
                     except Exception: pfd = None  # noqa: BLE001
-            except Exception:
-                rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
-            orphan_dh = orphan_pfd = orphan_rd = None
-            want_tmp = False
+            except Exception: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
+            orphan_dh = orphan_pfd = orphan_rd = None; want_tmp = False
             with self._lock:
                 if self._dir_ev is dir_ev:
                     self._dir_res = (rd, fresh, dh, pfd)
@@ -228,15 +218,15 @@ class _BoundedOutputWriter:
             if self._dir_ev is not None: self._consume_dir_locked()
         if tmp_ev is not None: tmp_ev.wait(5.0)
         with self._lock:
-            self._tmp_ev = None
-            dh, self._dir_handle = self._dir_handle, None
-            th, self._tmp_handle = self._tmp_handle, None
+            dh, th, self._dir_handle, self._tmp_handle, self._tmp_ev = self._dir_handle, self._tmp_handle, None, None, None
             return dh, th
 
     def close_result_handles(self):
         dh, th = self.take_result_handles()
         if th is not None: _win32_delete_and_close(th)
         if dh is not None: _win32_close_handle(dh)
+        release, self._on_release_debt = self._on_release_debt, None  # idempotent: the pool pops it once
+        if release is not None: release(self._run_id)
 
     def _open_locked(self, run_dir, *, created_fresh=False, dir_handle=None):
         self._open_attempted = True
@@ -624,9 +614,11 @@ class InProcessLoopLauncher:
         self._defer_disk_stdout = self._cache_runs_handle and is_native_win32() and self._state is not None
         self._slot_pool = self._stdout_flusher = self._tail_cache = None
         if self._defer_disk_stdout:  # every helper starts dormant: no thread, no runs/ directory yet
+            from ._win32_run_slots import _Win32RunSlotPool
             fp = _fastpath()
-            self._slot_pool, self._tail_cache = fp._Win32RunSlotPool(self._win32_make_run_dir, size=3), fp._OutputTailCache(maxsize=256)
-            self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative, on_flushed=self._tail_cache.on_flushed)
+            self._slot_pool, self._tail_cache = _Win32RunSlotPool(self._win32_make_run_dir, size=3), fp._OutputTailCache(maxsize=256)
+            self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative, on_flushed=self._tail_cache.on_flushed,
+                                                              publish_busy=self._slot_pool.is_publishing)
         _attach_in_process_launcher(daemon, self)
 
     @property
@@ -644,6 +636,9 @@ class InProcessLoopLauncher:
         if snap is None and fl is not None and rdir is not None and not fl.flush_run(rdir): return {'unavailable': 'stdout_flush_failed'}
         return snap
 
+    def _release_slot_debt(self, run_id):
+        if self._slot_pool is not None and run_id: self._slot_pool.release_debt(run_id)
+
     def _new_writer(self, run_id):
         pre = self._slot_pool.take(run_id) if self._slot_pool is not None else None
         try:
@@ -651,9 +646,11 @@ class InProcessLoopLauncher:
             return _BoundedOutputWriter(None, state_dir=self._state, run_id=run_id, max_bytes=self._max_output_bytes,
                                         keep_dir_handle=True, dir_creator=self._win32_make_run_dir, pre_minted=pre,
                                         defer_disk_stdout=defer, stdout_flusher=self._stdout_flusher if defer else None,
-                                        tail_cache=self._tail_cache if defer else None)
+                                        tail_cache=self._tail_cache if defer else None,
+                                        on_release_debt=self._release_slot_debt if self._slot_pool is not None else None)
         except BaseException:
             if pre is not None: self._slot_pool._cleanup_slot(*pre)
+            self._release_slot_debt(run_id)
             raise
 
     def begin_pre_prep(self, run_id):
@@ -672,6 +669,7 @@ class InProcessLoopLauncher:
     def discard_pre_prep(self, run_id):
         with self._lock: writer = self._prepped.pop(run_id, None)
         if writer is not None: writer.discard_unused()
+        self._release_slot_debt(run_id)
 
     def _win32_make_run_dir(self, run_id):
         if self._state is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return None
@@ -758,7 +756,7 @@ class InProcessLoopLauncher:
             with self._lock:
                 if self._active.get(effective_id) is handle: self._active.pop(effective_id, None)
             if handle._output_writer is not None: handle._output_writer.discard_unused()
-            handle.close()
+            handle.close(); self._release_slot_debt(effective_id)
             raise
         return handle
 
@@ -767,6 +765,8 @@ class InProcessLoopLauncher:
         with self._lock:
             if self._active.get(run_id) is handle: self._active.pop(run_id, None)
         _mark_daemon_state(self._daemon, run_id, 'terminated', 'in_process_stopped' if handle.stopped else 'in_process_ended')
+        # A run about to publish keeps its refill debt until begin/end_publish; an aborted or slotless one frees it now.
+        if handle.stopped or handle._result_written or getattr(handle._output_writer, '_dir_handle', None) is None: self._release_slot_debt(run_id)
         if self._slot_pool is not None and not self._closed: self._slot_pool.activate()
 
     def _reap_if_drained(self, run_id, handle):

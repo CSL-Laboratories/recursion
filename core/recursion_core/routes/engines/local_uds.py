@@ -185,6 +185,14 @@ def _check_cancel_and_deadline(
     return remaining
 
 
+def _current_timeout(sock: socket.socket) -> float | None:
+    """``sock``'s finite positive timeout, else None, so ``_fill`` skips a ``settimeout`` that changes nothing."""
+    try: current = sock.gettimeout()
+    except (OSError, AttributeError): return None
+    if isinstance(current, bool) or not isinstance(current, (int, float)): return None
+    return float(current) if math.isfinite(current) and current > 0 else None
+
+
 class _BoundedSocketReader:
     """Poll-friendly raw socket reader enforcing cancel_event, deadlines, and byte caps."""
 
@@ -193,7 +201,7 @@ class _BoundedSocketReader:
         self._sock, self._limits, self._clock = sock, limits, clock
         self._cancel, self._deadline = cancel_event, deadline_at
         self._buf, self._eof = bytearray(), False
-        self._last_timeout: float | None = None
+        self._last_timeout: float | None = _current_timeout(sock)  # a pooled socket already has read_poll_s
         self.http_version = ""
         self.framed = False
         self.body_complete = False

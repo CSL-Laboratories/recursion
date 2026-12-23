@@ -514,28 +514,31 @@ class _CrossOSRouteStarter(RouteStarter):
     def _on_result_publish_failed(self, run_id):
         marked = False
         try:
-            mark_failed = getattr(self._inproc_launcher, "mark_publish_failed", None)
-            marked = callable(mark_failed) and mark_failed(run_id) is not False
-        except Exception:
-            log.exception("launcher could not mark publication failure for %s", run_id)
-        if not marked:
             try:
-                state_fn = getattr(getattr(self._daemon, "registry", None), "state", None)
-                if callable(state_fn):
-                    state_fn(run_id, "terminated", "result_publish_failed")
-            except KeyError:
-                pass
+                mark_failed = getattr(self._inproc_launcher, "mark_publish_failed", None)
+                marked = callable(mark_failed) and mark_failed(run_id) is not False
             except Exception:
-                log.exception("registry could not mark publication failure for %s", run_id)
-        with self._lock:
-            ctx = self._active.get(run_id)
-        if ctx is not None:
-            ctx._publish_failed_marked = True  # only after sticky failure is observable (Dekker order)
-        try:
-            if self._grants is not None:
-                self._grants.revoke(run_id)
-        except Exception:  # noqa: BLE001
-            log.exception("caller grant revocation for %s failed", run_id)
+                log.exception("launcher could not mark publication failure for %s", run_id)
+            if not marked:
+                try:
+                    state_fn = getattr(getattr(self._daemon, "registry", None), "state", None)
+                    if callable(state_fn):
+                        state_fn(run_id, "terminated", "result_publish_failed")
+                except KeyError:
+                    pass
+                except Exception:
+                    log.exception("registry could not mark publication failure for %s", run_id)
+            if marked:
+                with self._lock:
+                    ctx = self._active.get(run_id)
+                if ctx is not None:
+                    ctx._publish_failed_marked = True  # only after sticky failure is observable (Dekker order)
+        finally:
+            try:
+                if self._grants is not None:
+                    self._grants.revoke(run_id)
+            except Exception:  # noqa: BLE001
+                log.exception("caller grant revocation for %s failed", run_id)
         control = self._control
         if control is None:
             return

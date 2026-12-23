@@ -47,6 +47,8 @@ def _win32_api():
     from recursion_core.win32 import _api as wapi
     return wapi
 
+def _fastpath(): from . import _inproc_fastpath as fp; return fp  # lazy: a top-level import cycles via control_adapter
+
 def _submit_dir_prep(fn):
     global _PREP_Q, _PREP_WORKERS
     with _PREP_LOCK:
@@ -108,7 +110,9 @@ def _ensure_in_process_run_dir_ex(state_dir, run_id):
 def _ensure_in_process_run_dir(state_dir, run_id): return _ensure_in_process_run_dir_ex(state_dir, run_id)[0]
 
 class _BoundedOutputWriter:
-    """Bounded, immediately visible JSONL delta writer for ``runs/<run_id>/stdout.jsonl``."""
+    """Bounded JSONL delta writer for ``runs/<run_id>/stdout.jsonl``. Synchronous by default (and always for
+    durable/keyed runs): each delta is on disk before ``write_delta`` returns. Opt-in deferred mode (ephemeral
+    native-Win32 runs only) keeps deltas in memory; ``_CoalescedStdoutFlusher`` appends them in FIFO order."""
 
     def __init__(self, run_dir=None, *, state_dir=None, run_id=None, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES,
                  created_fresh=False, keep_dir_handle=False, dir_creator=None, defer_disk_stdout=False,
@@ -120,8 +124,7 @@ class _BoundedOutputWriter:
         self._dir_handle, self._tmp_handle, self._run_dir_path = None, None, None
         self._dir_ev, self._tmp_ev, self._dir_res = None, None, None
         self._defer_disk_stdout, self._stdout_flusher, self._tail_cache = bool(defer_disk_stdout), stdout_flusher, tail_cache
-        if self._defer_disk_stdout: from ._inproc_fastpath import _DeferredStdoutBuffer  # lazy: import cycle via control_adapter
-        self._deferred_buf = _DeferredStdoutBuffer(max_bytes=max_bytes) if self._defer_disk_stdout else None
+        self._deferred_buf = _fastpath()._DeferredStdoutBuffer(max_bytes=max_bytes) if self._defer_disk_stdout else None
         if pre_minted is not None:  # (run_dir, dir_h, tmp_h) minted off the hot path by _Win32RunSlotPool
             self._run_dir_path, self._dir_handle, self._tmp_handle, self._prep_started = Path(pre_minted[0]), *pre_minted[1:], True
         if run_dir is not None: self._open_locked(Path(run_dir), created_fresh=created_fresh)
@@ -279,16 +282,8 @@ class _BoundedOutputWriter:
         if not isinstance(text, str) or not text: return False
         raw = (json.dumps({'method': 'item/agentMessage/delta', 'params': {'itemId': item_id, 'delta': text}},
                           separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
-        if self._deferred_buf is not None:  # in memory; the disk append happens off the hot path
-            spill = None
-            with self._lock:
-                if self._closed or self._capped: return False
-                buf = self._deferred_buf; ok = buf.append(raw); self._written, self._capped = buf.written, buf.capped
-                if ok and self._stdout_flusher is not None and buf.should_spill():
-                    if self._dir_ev is not None: self._consume_dir_locked()
-                    if not self._closed and self._run_dir_path is not None: spill = (self._run_dir_path, buf.take_pending())
-            if spill is not None and spill[1]: self._stdout_flusher.enqueue(*spill)
-            return ok
+        if self._deferred_buf is not None:  # in memory; a spill is enqueued atomically under self._lock
+            with self._lock: return self._deferred_buf.write_locked(self, raw)
         with self._lock:
             if self._closed or self._capped: return False
             if self._fd is None:
@@ -314,20 +309,16 @@ class _BoundedOutputWriter:
                 self._capped = True; self._close_locked(); return False
 
     def close(self):
-        unlink_empty = pending = None
+        unlink_empty = None
         with self._lock:
             first, self._closed = not self._closed, True
             if self._dir_ev is not None: self._consume_dir_locked()
             self._close_locked()
-            if first and self._deferred_buf is not None: total, lines, pending = self._deferred_buf.finish()
-            if pending is not None and total > 0 and self._tail_cache is not None and self._run_id:
-                self._tail_cache.put(self._run_id, total, lines)
+            if first and self._deferred_buf is not None: self._deferred_buf.close_locked(self)  # FIFO after spills
             if self._preopened_stdout and self._written == 0 and self._run_dir_path is not None:
                 unlink_empty = os.path.join(os.fspath(self._run_dir_path), 'stdout.jsonl')
                 self._preopened_stdout = False
-            keep, rd = self._keep_dir_handle, self._run_dir_path
-        if pending and self._stdout_flusher is not None:
-            self._stdout_flusher.enqueue(rd if rd is not None else _ensure_in_process_run_dir(self._state_dir, self._run_id), pending)
+            keep = self._keep_dir_handle
         if unlink_empty is not None:
             try: os.unlink(unlink_empty)
             except OSError: pass
@@ -369,12 +360,9 @@ def _daemon_registry(daemon):
 
 def _daemon_boot_id(daemon):
     boot_fn = getattr(daemon, 'boot_id', None)
-    if callable(boot_fn):
-        try:
-            val = boot_fn()
-            if isinstance(val, str) and val: return val
-        except Exception: pass  # noqa: BLE001 - fallback label when synthetic daemon lacks boot_id
-    return 'in-process'
+    try: val = boot_fn() if callable(boot_fn) else None
+    except Exception: val = None  # noqa: BLE001 - fallback label when synthetic daemon lacks boot_id
+    return val if isinstance(val, str) and val else 'in-process'
 
 def _register_daemon_run(daemon, run_id):
     reg = _daemon_registry(daemon)
@@ -639,9 +627,9 @@ class InProcessLoopLauncher:
         self._defer_disk_stdout = self._cache_runs_handle and is_native_win32() and self._state is not None
         self._slot_pool = self._stdout_flusher = self._tail_cache = None
         if self._defer_disk_stdout:  # every helper starts dormant: no thread, no runs/ directory yet
-            from ._inproc_fastpath import _CoalescedStdoutFlusher, _OutputTailCache, _Win32RunSlotPool
-            self._slot_pool, self._stdout_flusher = _Win32RunSlotPool(self._win32_make_run_dir, size=3), _CoalescedStdoutFlusher()
-            self._tail_cache = _OutputTailCache(maxsize=256)
+            fp = _fastpath()
+            self._slot_pool, self._tail_cache = fp._Win32RunSlotPool(self._win32_make_run_dir, size=3), fp._OutputTailCache(maxsize=256)
+            self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative, on_flushed=self._tail_cache.on_flushed)
         _attach_in_process_launcher(daemon, self)
 
     @property
@@ -650,14 +638,23 @@ class InProcessLoopLauncher:
     def cached_output(self, run_id, live=False):
         with self._lock: writer = getattr(self._active.get(run_id), '_output_writer', None)
         snap = writer.tail_snapshot(live) if writer is not None else None
-        return snap if snap is not None or self._tail_cache is None else self._tail_cache.get(run_id, live)
+        if snap is not None or self._tail_cache is None: return snap
+        snap = self._tail_cache.get(run_id, live)
+        if snap is None and self._stdout_flusher is not None and self._state is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
+            self._stdout_flusher.flush_run(os.path.join(os.fspath(self._state), 'runs', run_id))  # disk is whole now
+        return snap
 
     def _new_writer(self, run_id):
         pre = self._slot_pool.take(run_id) if self._slot_pool is not None else None
-        return _BoundedOutputWriter(None, state_dir=self._state, run_id=run_id, max_bytes=self._max_output_bytes,
-                                    keep_dir_handle=True, dir_creator=self._win32_make_run_dir, pre_minted=pre,
-                                    defer_disk_stdout=self._defer_disk_stdout, stdout_flusher=self._stdout_flusher,
-                                    tail_cache=self._tail_cache)
+        try:
+            defer = self._defer_disk_stdout and not _fastpath().is_durable_inproc_run(self._daemon, run_id)
+            return _BoundedOutputWriter(None, state_dir=self._state, run_id=run_id, max_bytes=self._max_output_bytes,
+                                        keep_dir_handle=True, dir_creator=self._win32_make_run_dir, pre_minted=pre,
+                                        defer_disk_stdout=defer, stdout_flusher=self._stdout_flusher if defer else None,
+                                        tail_cache=self._tail_cache if defer else None)
+        except BaseException:
+            if pre is not None: self._slot_pool._cleanup_slot(*pre)
+            raise
 
     def begin_pre_prep(self, run_id):
         if not is_native_win32() or self._state is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
@@ -685,8 +682,9 @@ class InProcessLoopLauncher:
                 try: rr = _verified_runs_root(self._state)
                 except OSError: return None
                 if rr is None: return None
-                share = wapi.FILE_SHARE_NO_DELETE if self._cache_runs_handle else wapi.FILE_SHARE_ALL
-                rh = wapi._kernel32.CreateFileW(rr, 0x00100006, share, None, 3, 0x02200000, None)
+                if self._cache_runs_handle:  # held runs/ never traverses a junctioned ancestor and cannot be swapped
+                    rh = _fastpath()._win32_open_dir_no_reparse(rr, access=0x00100086, share=wapi.FILE_SHARE_NO_DELETE)
+                else: rh = wapi._kernel32.CreateFileW(rr, 0x00100006, wapi.FILE_SHARE_ALL, None, 3, 0x02200000, None)
                 if rh in (None, 0, wapi._INVALID): return None
                 if not self._cache_runs_handle:
                     try:
@@ -698,6 +696,9 @@ class InProcessLoopLauncher:
             _st, dh = wapi._nt_open(self._runs_handle, run_id, 0x00100002, wapi.FILE_CREATE,
                                     wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT)
             return (Path(os.path.join(self._runs_root, run_id)), True, dh) if dh is not None else None
+
+    def _win32_open_run_dir_relative(self, run_dir_str):
+        with self._runs_lock: return _fastpath()._win32_open_run_dir_under(self._runs_handle, self._runs_root, run_dir_str)
 
     def close(self):
         with self._lock: self._closed, prepped, self._prepped = True, list(self._prepped.values()), {}

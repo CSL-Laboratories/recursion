@@ -5,7 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -117,40 +117,101 @@ async function terminateProcessTree(child) {
   await waitChildExit(child, 1500);
 }
 
+const PYTHON_CACHE_MAX = 128;
+// `${realpath(sys.executable)}\0${command}` -> Py_GIL_DISABLED.
 const PYTHON_FT_CACHE = new Map();
-const PYTHON_PROBE_SRC = "import sys, sysconfig; sys.exit(1) if sys.version_info < (3, 11) else print(1 if sysconfig.get_config_var('Py_GIL_DISABLED') == 1 else 0)";
+// (command, args, PATH, PATHEXT, cwd, venv/launcher selectors) -> realpath(sys.executable).
+const PYTHON_LOOKUP_CACHE = new Map();
+const PYTHON_PROBE_SRC = "import json, os, sys, sysconfig; sys.exit(1) if sys.version_info < (3, 11) else print(json.dumps({'exe': os.path.realpath(sys.executable), 'ft': sysconfig.get_config_var('Py_GIL_DISABLED') == 1}))";
 
 function pythonCacheKey(command, args) {
   return `${command}\0${(Array.isArray(args) ? args : []).join("\0")}`;
 }
 
-function probePythonCandidate(command, args) {
+// Windows env names are case-insensitive; { ...process.env, PATH } can hold both Path and PATH.
+function envValue(env, name) {
+  if (!env) return undefined;
+  if (process.platform !== "win32") return env[name];
+  const want = name.toLowerCase();
+  let value;
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === want) value = v;
+  }
+  return value;
+}
+
+function envPathValue(env) {
+  return String(envValue(env, "PATH") ?? "");
+}
+
+function normalizeCwd(cwdOrOpts) {
+  if (typeof cwdOrOpts === "string" && cwdOrOpts.length > 0) return cwdOrOpts;
+  if (cwdOrOpts && typeof cwdOrOpts.cwd === "string" && cwdOrOpts.cwd.length > 0) return cwdOrOpts.cwd;
+  return process.cwd();
+}
+
+function setBounded(map, key, value) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= PYTHON_CACHE_MAX) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+function pythonLookupKey(command, baseArgs, env, cwd) {
+  const abs = isAbsolute(command);
+  return JSON.stringify([
+    command,
+    baseArgs.map(String),
+    abs ? "" : envPathValue(env),
+    abs ? "" : String(envValue(env, "PATHEXT") ?? ""),
+    abs ? "" : resolve(cwd),
+    String(env.VIRTUAL_ENV ?? ""),
+    String(env.PY_PYTHON ?? ""),
+    String(env.PY_PYTHON3 ?? ""),
+    String(env.PYENV_VERSION ?? ""),
+  ]);
+}
+
+// Returns { exe, ft } for a usable Python >= 3.11, else null. Does not touch the caches.
+function probePythonCandidate(command, args, env = process.env, cwd = process.cwd()) {
   const baseArgs = Array.isArray(args) ? args : [];
   try {
     const res = spawnSync(
       command,
       [...baseArgs, "-X", "utf8", "-B", "-c", PYTHON_PROBE_SRC],
-      { stdio: ["ignore", "pipe", "ignore"], timeout: 8000, encoding: "utf8" },
+      { env, cwd, stdio: ["ignore", "pipe", "ignore"], timeout: 8000, encoding: "utf8" },
     );
-    if (res.error || res.status !== 0) return false;
-    const lastLine = String(res.stdout ?? "").trim().split(/\r?\n/).pop() ?? "";
-    PYTHON_FT_CACHE.set(pythonCacheKey(command, baseArgs), lastLine.trim() === "1");
-    return true;
+    if (res.error || res.status !== 0) return null;
+    const lines = String(res.stdout ?? "").split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const parsed = JSON.parse(lines.pop() ?? "");
+    if (!parsed || typeof parsed.exe !== "string" || parsed.exe.length === 0) return null;
+    return { exe: parsed.exe, ft: parsed.ft === true };
   } catch {
-    return false;
+    return null;
   }
 }
 
-function isFreeThreadedPython(python) {
-  if (!python || typeof python.command !== "string") return false;
-  const key = pythonCacheKey(python.command, python.args);
-  if (!PYTHON_FT_CACHE.has(key)) {
-    // options.python may bypass findPythonExecutable; probe once and cache the answer.
-    if (!probePythonCandidate(python.command, Array.isArray(python.args) ? python.args : [])) {
-      PYTHON_FT_CACHE.set(key, false);
-    }
+// Cached probe keyed on everything that can change which interpreter `command` resolves to.
+// Failed probes are never cached, so neither cache is poisoned.
+function lookupPython(command, args, env = process.env, cwd = process.cwd()) {
+  const baseArgs = Array.isArray(args) ? args : [];
+  const lookupKey = pythonLookupKey(command, baseArgs, env, cwd);
+  if (PYTHON_LOOKUP_CACHE.has(lookupKey)) {
+    const exe = PYTHON_LOOKUP_CACHE.get(lookupKey);
+    const ftKey = `${exe}\0${command}`;
+    if (PYTHON_FT_CACHE.has(ftKey)) return { exe, ft: PYTHON_FT_CACHE.get(ftKey) === true };
   }
-  return PYTHON_FT_CACHE.get(key) === true;
+  const probed = probePythonCandidate(command, baseArgs, env, cwd);
+  if (!probed) return null;
+  setBounded(PYTHON_FT_CACHE, `${probed.exe}\0${command}`, probed.ft);
+  setBounded(PYTHON_LOOKUP_CACHE, lookupKey, probed.exe);
+  return probed;
+}
+
+function isFreeThreadedPython(python, env = process.env, cwd = process.cwd()) {
+  if (!python || typeof python.command !== "string") return false;
+  // options.python may bypass findPythonExecutable; probe with the child's env/cwd and cache.
+  const hit = lookupPython(python.command, python.args, env ?? process.env, normalizeCwd(cwd));
+  return Boolean(hit?.ft);
 }
 
 function hasExplicitGilArg(args) {
@@ -164,9 +225,10 @@ function hasExplicitGilArg(args) {
 }
 
 // Never pass -X gil=0 to a GIL-only build: CPython exits fatally in config_read_gil.
-export function resolvePythonGilArgs(python, env = process.env) {
+export function resolvePythonGilArgs(python, env = process.env, cwdOrOpts = process.cwd()) {
+  env = env ?? process.env;
   if (hasExplicitGilArg(python?.args)) return [];
-  if (!isFreeThreadedPython(python)) return [];
+  if (!isFreeThreadedPython(python, env, normalizeCwd(cwdOrOpts))) return [];
   const recGil = String(env.RECURSION_PYTHON_GIL ?? "").trim();
   const pyGil = String(env.PYTHON_GIL ?? "").trim();
   const forceFt = String(env.RECURSION_FREE_THREADED ?? "").trim() === "1";
@@ -177,7 +239,9 @@ export function resolvePythonGilArgs(python, env = process.env) {
   return ["-X", "gil=0"];
 }
 
-export function findPythonExecutable(env = process.env, platform = process.platform) {
+export function findPythonExecutable(env = process.env, platform = process.platform, cwd = process.cwd()) {
+  env = env ?? process.env;
+  const probeCwd = normalizeCwd(cwd);
   const candidates = [];
   if (typeof env.PYTHON === "string" && env.PYTHON.trim().length > 0) {
     candidates.push({ command: env.PYTHON.trim(), args: [] });
@@ -195,7 +259,8 @@ export function findPythonExecutable(env = process.env, platform = process.platf
     const key = pythonCacheKey(cand.command, cand.args);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (probePythonCandidate(cand.command, cand.args)) {
+    // lookupPython -> probePythonCandidate(cmd, args, env, cwd); success warms both caches.
+    if (lookupPython(cand.command, cand.args, env, probeCwd)) {
       return cand;
     }
   }
@@ -205,10 +270,6 @@ export function findPythonExecutable(env = process.env, platform = process.platf
 export async function startLiveGuiServer(repoRoot, options = {}) {
   ensureCleanupHooks();
   const env = options.env ?? process.env;
-  const python = options.python ?? findPythonExecutable(env);
-  if (!python) {
-    throw new Error("Python >= 3.11 executable not found (checked PYTHON, python3, python, py -3)");
-  }
   const coreDir = resolve(repoRoot, "core");
   const priorPyPath = typeof env.PYTHONPATH === "string" && env.PYTHONPATH.length > 0 ? env.PYTHONPATH : "";
   const pythonPath = priorPyPath ? `${coreDir}${delimiter}${priorPyPath}` : coreDir;
@@ -218,8 +279,13 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
     PYTHONUTF8: "1",
     PYTHONDONTWRITEBYTECODE: "1",
   };
+  // Probe with the exact env/cwd spawn() uses so PATH/venv resolution matches the real child.
+  const python = options.python ?? findPythonExecutable(childEnv, process.platform, repoRoot);
+  if (!python) {
+    throw new Error("Python >= 3.11 executable not found (checked PYTHON, python3, python, py -3)");
+  }
   const baseArgs = Array.isArray(python.args) ? python.args : [];
-  const gilArgs = resolvePythonGilArgs(python, env);
+  const gilArgs = resolvePythonGilArgs(python, childEnv, repoRoot);
   const child = spawn(python.command, [...baseArgs, ...gilArgs, "-X", "utf8", "-B", LIVE_GUI_SERVER], {
     cwd: repoRoot,
     env: childEnv,

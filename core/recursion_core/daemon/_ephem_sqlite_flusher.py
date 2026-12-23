@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
+
+from recursion_core.events import db as events_db
 
 log = logging.getLogger(__name__)
 
 _Record = dict[str, Any]
 _Entry = tuple[str, _Record, _Record | None]
+_DATA_ERRORS = (TypeError, ValueError, OverflowError)
 
 _RUN_UPSERT = (
     "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
@@ -28,20 +34,89 @@ _META_UPSERT = (
 )
 
 
+def _retry_close(write: Callable[[], None], deadline: float) -> None:
+    """Share one shutdown deadline across the queue drain and deferred runs."""
+    delay = 0.01
+    while True:
+        try:
+            write()
+            return
+        except (sqlite3.OperationalError, events_db.StoreError) as exc:
+            if isinstance(exc, events_db.StoreError) and exc.code != "store_unavailable":
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+
+def _int64(value: Any, field: str) -> int:
+    if type(value) is not int:
+        raise TypeError(field)
+    if not -(1 << 63) <= value < (1 << 63):
+        raise OverflowError(field)
+    return value
+
+
+def _sqlite_text(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(field)
+    value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
+    return value
+
+
 def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, res_s: str | None = None) -> tuple:
+    _sqlite_text(run_id, "run_id")
+    for field in ("pid", "pgid", "exit_code"):
+        if cur.get(field) is not None:
+            _int64(cur[field], field)
+    for field in ("process_create_time", "cgroup"):
+        if cur.get(field) is not None:
+            _sqlite_text(cur[field], field)
     if obs_s is None and cur.get("observed") is not None:
         obs_s = json.dumps(cur["observed"], sort_keys=True)
     if res_s is None and cur.get("result") is not None:
         res_s = json.dumps(cur["result"], sort_keys=True)
-    members, clean, job = cur.get("member_pids") or [], bool(cur.get("clean_shutdown")), cur.get("job_name")
+    members, clean, job = cur.get("member_pids"), cur.get("clean_shutdown"), cur.get("job_name")
+    if members is not None and not isinstance(members, (list, tuple)):
+        raise TypeError("member_pids")
+    if clean is not None and type(clean) is not bool:
+        raise TypeError("clean_shutdown")
+    if job is not None and not isinstance(job, str):
+        raise TypeError("job_name")
     mem_s = None
     if members or clean or job:
-        payload: dict[str, Any] = {"clean_shutdown": clean, "members": [[int(p), str(ct)] for p, ct in members]}
-        if isinstance(job, str) and job:
+        pairs = []
+        for member in members or ():
+            if not isinstance(member, (list, tuple)) or len(member) != 2:
+                raise TypeError("member_pids")
+            pid, ct = member
+            pairs.append([_int64(pid, "member_pid"), _sqlite_text(ct, "member_create_time")])
+        payload: dict[str, Any] = {"clean_shutdown": bool(clean), "members": pairs}
+        if job:
             payload["job_name"] = job
         mem_s = json.dumps(payload, sort_keys=True)
     return (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
             obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
+
+
+def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bool) -> None:
+    # The worker can reschedule a busy writer. Waiting in SQLite here would
+    # hold the database lock past the close deadline before the drain starts.
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0] if background else 0
+    if timeout:
+        conn.execute("PRAGMA busy_timeout=0")
+    try:
+        now = time.time()
+        conn.executemany(_RUN_UPSERT, (
+            (rid, json.dumps(run, sort_keys=True), now) for rid, _, run in batch if run is not None
+        ))
+        conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
+    finally:
+        if timeout:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
 
 
 class EphemeralSqliteFlusher:
@@ -64,6 +139,7 @@ class EphemeralSqliteFlusher:
         self._q_lock = threading.Lock()
         self._cond = threading.Condition(self._q_lock)
         self._pending: dict[str, _Entry] = {}
+        self._quarantined: deque[str] = deque(maxlen=64)
         self._deadline = self._idle_until = self._retry_at = 0.0
         self._last_error: BaseException | None = None
         self._closed = False
@@ -143,6 +219,28 @@ class EphemeralSqliteFlusher:
                     log.debug("ephemeral sqlite flush failed; retrying", exc_info=True)
                     continue
 
+    def _quarantine(self, run_id: str, exc: Exception) -> None:
+        self._quarantined.append(run_id)
+        log.warning("Quarantined ephemeral SQLite snapshot for %r (%s)", run_id, type(exc).__name__)
+
+    def _write_or_isolate(self, pending: dict[str, _Entry], relax: bool) -> None:
+        batch = list(pending.values())
+        try:
+            self._write_batch(batch, relax)
+            return
+        except _DATA_ERRORS as exc:
+            if len(batch) == 1:
+                self._quarantine(batch[0][0], exc)
+                return
+        # The failed transaction rolled back. Retire each row only after its
+        # own commit or quarantine, leaving the uncommitted tail for retry.
+        for entry in batch:
+            try:
+                self._write_batch([entry], relax)
+            except _DATA_ERRORS as exc:
+                self._quarantine(entry[0], exc)
+            del pending[entry[0]]
+
     def flush_locked(self, *, relax: bool) -> None:
         """Drain under the caller's database lock. Producers can enqueue during I/O."""
         caller = threading.current_thread() if relax else None
@@ -155,7 +253,7 @@ class EphemeralSqliteFlusher:
                 return
             pending, self._pending = self._pending, {}
         try:
-            self._write_batch(list(pending.values()), relax)
+            self._write_or_isolate(pending, relax)
         except BaseException as exc:
             with self._cond:
                 # Replay concurrent updates over the older insertion order.

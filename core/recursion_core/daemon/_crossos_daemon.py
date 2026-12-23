@@ -278,9 +278,14 @@ class CrossOSProcessManager:
     def _run_id(self, unit: str) -> str:
         if callable(getattr(type(self._registry), "meta_run_ids", None)):
             for rid in self._registry.meta_run_ids():
-                if rid == unit or _read_field(self._registry, rid, "cgroup") == unit:
+                if rid == unit:
                     return rid
-                if (_read_field(self._registry, rid, "observed") or {}).get("unit") == unit:
+                if callable(getattr(type(self._registry), "get_meta_fields", None)):
+                    group, observed = self._registry.get_meta_fields(rid, ("cgroup", "observed"))
+                else:
+                    meta = self._registry.get_meta(rid) or {}
+                    group, observed = meta.get("cgroup"), meta.get("observed")
+                if group == unit or (isinstance(observed, dict) and observed.get("unit") == unit):
                     return rid
         else:
             for rid, meta in self._registry.all_meta().items():
@@ -293,9 +298,8 @@ class CrossOSProcessManager:
 
     def unit_identity(self, unit: str) -> tuple[str, int]:
         rid = self._run_id(unit)
-        if callable(getattr(type(self._registry), "get_meta_field", None)):
-            group = self._registry.get_meta_field(rid, "cgroup")
-            stored_pid = self._registry.get_meta_field(rid, "pid")
+        if callable(getattr(type(self._registry), "get_meta_fields", None)):
+            group, stored_pid = self._registry.get_meta_fields(rid, ("cgroup", "pid"))
         else:
             meta = self._registry.get_meta(rid) or {}
             group, stored_pid = meta.get("cgroup"), meta.get("pid")

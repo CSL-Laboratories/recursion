@@ -31,7 +31,7 @@ from recursion_core.daemon._crossos_proc import (
 )
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
-    EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _meta_row_args,
+    EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _meta_row_args, _retry_close, _sqlite_text, _write_rows,
 )
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
@@ -55,8 +55,9 @@ def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     obs = meta.get("observed") if isinstance(meta, dict) else None
     if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
         return None
+    raw_ec = obs.get("exit_code")
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
-                              bool(obs.get("stop_requested")), obs.get("exit_code"))
+                              bool(obs.get("stop_requested")), raw_ec if raw_ec is None or type(raw_ec) is int else None)
 
 
 def _read_observed(registry, run_id: str) -> CrossOSObservedRow | None:
@@ -409,13 +410,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             self._meta[run_id] = cur
 
     def _flush_ephemeral_batch_locked(self, batch: list[_Entry], relax: bool) -> None:
-        def _write_batch() -> None:
-            now = time.time()
-            self._conn.executemany(_RUN_UPSERT, (
-                (rid, json.dumps(run, sort_keys=True), now) for rid, _, run in batch if run is not None
-            ))
-            self._conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
-        self._commit_with_sync_locked(relax=relax, err_prefix="runs_ephem_flush", write_fn=_write_batch)
+        self._commit_with_sync_locked(relax=relax, err_prefix="runs_ephem_flush",
+                                      write_fn=lambda: _write_rows(self._conn, batch, background=relax))
 
     def _drain_ephemeral_locked(self, *, relax: bool = False) -> None:
         self._ephem_flusher.flush_locked(relax=relax)
@@ -425,7 +421,12 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def enqueue_ephemeral_observation(self, run_id: str, *, observed: dict[str, Any],
                                       result: dict[str, Any] | None = None, exit_code: int | None = None,
                                       cgroup: str | None = None) -> bool:
+        if not isinstance(observed, dict) or (result is not None and not isinstance(result, dict)):
+            raise TypeError("observed and result must be records")
+        if cgroup is not None: _sqlite_text(cgroup, "cgroup")
         obs, res = _copy_record(observed), (_copy_record(result) if result is not None else None)
+        obs_s = json.dumps(obs, sort_keys=True)
+        res_s = json.dumps(res, sort_keys=True) if res is not None else None
         with self._state_lock:
             if not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs or run_id in self._committing_meta:
                 return False
@@ -434,25 +435,30 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
             cur["observed"] = obs
             if res is not None: cur["result"] = res
-            if exit_code is not None: cur["exit_code"] = int(exit_code)
-            self._meta[run_id] = cur
-            def_run = self._deferred_runs.pop(run_id, None)
+            if exit_code is not None: cur["exit_code"] = exit_code
+            def_run = self._deferred_runs.get(run_id)
+            _meta_row_args(run_id, cur, obs_s, res_s)
+            if def_run is not None:
+                json.dumps(def_run, sort_keys=True)
             enqueued, need_start = self._ephem_flusher.enqueue_locked_state(run_id, cur, def_run)
             if not enqueued:
-                if def_run is not None: self._deferred_runs[run_id] = def_run
                 raise events_db.StoreError("store_closed")
+            self._meta[run_id] = cur
+            self._deferred_runs.pop(run_id, None)
         if need_start: self._ephem_flusher.ensure_worker_started()
         return True
 
     def get_meta_observed(self, run_id: str) -> CrossOSObservedRow | None:
         with self._state_lock: return _observed_row(self._meta.get(run_id))
     def get_meta_field(self, run_id: str, field: str, default: Any = None) -> Any:
+        return self.get_meta_fields(run_id, (field,), default)[0]
+    def get_meta_fields(self, run_id: str, fields: tuple[str, ...] | list[str], default: Any = None) -> tuple[Any, ...]:
+        def safe_copy(value: Any) -> Any:
+            if value is None or type(value) in (str, int, float, bool): return value
+            return _copy_record(value) if type(value) is dict else copy.deepcopy(value)
         with self._state_lock:
-            item = self._meta.get(run_id)
-            if item is None or field not in item: return default
-            value = item[field]
-            if value is None or isinstance(value, (str, int, float, bool)): return value
-            return _copy_record(value) if isinstance(value, dict) else copy.deepcopy(value)
+            item = self._meta.get(run_id, {})
+            return tuple(safe_copy(item[field]) if field in item else default for field in fields)
     def has_meta_field(self, run_id: str, field: str) -> bool:
         with self._state_lock:
             item = self._meta.get(run_id)
@@ -477,21 +483,24 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         try:
             with self._db_lock:
                 with self._state_lock:
+                    if self._closed: return
                     self._closed = True
                     self._durable_inproc_runs.clear()
-                    pending = list(self._deferred_runs.items()) if self._conn is not None else []
+                    pending = list(self._deferred_runs.items())
                 worker = self._ephem_flusher.begin_close()
                 try:
-                    if self._conn is not None:
-                        with contextlib.suppress(events_db.StoreError, sqlite3.Error):
-                            self._drain_ephemeral_locked(relax=False)
-                        if pending:
-                            now = time.time()
-                            rows = [(rid, json.dumps(run, sort_keys=True), now) for rid, run in pending]
-                            with contextlib.suppress(events_db.StoreError, sqlite3.Error):
-                                self._commit_with_sync_locked(relax=False, err_prefix="runs_db_close",
-                                                              write_fn=lambda: self._conn.executemany(_RUN_UPSERT, rows))
-                                with self._state_lock: self._deferred_runs.clear()
+                    if self._conn is None: return
+                    self._conn.execute("PRAGMA busy_timeout=0")
+                    deadline = time.monotonic() + 2.0
+                    _retry_close(lambda: self._drain_ephemeral_locked(relax=False), deadline)
+                    if pending:
+                        now = time.time()
+                        rows = [(rid, json.dumps(run, sort_keys=True), now) for rid, run in pending]
+                        def commit_pending() -> None:
+                            self._commit_with_sync_locked(relax=False, err_prefix="runs_db_close",
+                                                          write_fn=lambda: self._conn.executemany(_RUN_UPSERT, rows))
+                        _retry_close(commit_pending, deadline)
+                        with self._state_lock: self._deferred_runs.clear()
                 finally:
                     conn, self._conn = self._conn, None
                     if conn is not None:

@@ -128,6 +128,8 @@ class CrossOSDaemonRegistry:
         self._lock = threading.RLock()
         self._in_mem: dict[str, CrossOSObservedRow] = {}
         self._pending_persist: set[str] = set()
+        self._shutting_down = False
+        self._shutdown_rows: dict[str, CrossOSObservedRow] = {}
 
     def get(self, run_id: str) -> CrossOSObservedRow:
         if self._registry is None:
@@ -191,13 +193,28 @@ class CrossOSDaemonRegistry:
                         has_result = _read_field(self._registry, run_id, "result") is not None
                     if has_result:
                         self._pending_persist.discard(run_id)
+                        self._shutdown_rows.pop(run_id, None)
                         self._registry.save_observation(run_id, observed=asdict(row), cgroup=row.unit)
+                        self._in_mem.pop(run_id, None)
+                    elif self._shutting_down:
+                        if self._enqueue_shutdown(run_id, row):
+                            self._shutdown_rows[run_id] = row
+                        else:
+                            try:
+                                self._save_pending(run_id, row)
+                            except Exception:
+                                self._in_mem[run_id] = row
+                                self._pending_persist.add(run_id)
+                                raise
+                            self._shutdown_rows.pop(run_id, None)
+                        self._pending_persist.discard(run_id)
                         self._in_mem.pop(run_id, None)
                     else:
                         self._in_mem[run_id] = row
                         self._pending_persist.add(run_id)
                 elif new_state in ("terminated", "lost_reboot", "unknown"):
                     self._pending_persist.discard(run_id)
+                    self._shutdown_rows.pop(run_id, None)
                     self._registry.save_process_meta(
                         run_id, pid=None, process_create_time=None, pgid=None,
                         cgroup=row.unit, observed=asdict(row),
@@ -208,6 +225,8 @@ class CrossOSDaemonRegistry:
                 else:
                     self._in_mem[run_id] = row
             else:
+                if new_state in ("terminated", "lost_reboot", "unknown"):
+                    self._shutdown_rows.pop(run_id, None)
                 self._registry.save_observation(run_id, observed=asdict(row), exit_code=eff_code)
             return row
 
@@ -217,28 +236,54 @@ class CrossOSDaemonRegistry:
             return False
         with self._lock:
             if run_id not in self._pending_persist:
-                return False
-            row = self._in_mem.get(run_id)
-            if row is None:
-                self._pending_persist.discard(run_id)
-                return False
-            observed = asdict(row)
-            enqueued = (
-                getattr(self._registry, "_defer_ephemeral_runs", False)
-                and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
-                and not self._registry.is_durable_inproc(run_id)
-                and self._registry.enqueue_ephemeral_observation(run_id, observed=observed, result=result, cgroup=row.unit)
-            )
-            if enqueued:
-                self._pending_persist.discard(run_id)
-                self._in_mem.pop(run_id)
-                return True
+                if not self._shutting_down or run_id not in self._shutdown_rows:
+                    return False
+                row = self._shutdown_rows[run_id]
+                if self._enqueue_shutdown(run_id, row, result=result):
+                    self._shutdown_rows.pop(run_id, None)
+                    return True
+                observed = asdict(row)
+            else:
+                row = self._in_mem.get(run_id)
+                if row is None:
+                    self._pending_persist.discard(run_id)
+                    return False
+                observed = asdict(row)
+                enqueued = (
+                    getattr(self._registry, "_defer_ephemeral_runs", False)
+                    and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
+                    and not self._registry.is_durable_inproc(run_id)
+                    and self._registry.enqueue_ephemeral_observation(
+                        run_id, observed=observed, result=result, cgroup=row.unit,
+                    )
+                )
+                if enqueued:
+                    self._pending_persist.discard(run_id)
+                    self._in_mem.pop(run_id)
+                    return True
         self._registry.save_observation(run_id, observed=observed, result=result, cgroup=row.unit)
         with self._lock:
+            if self._shutdown_rows.get(run_id) is row:
+                self._shutdown_rows.pop(run_id, None)
             if self._in_mem.get(run_id) is row:
                 self._pending_persist.discard(run_id)
                 self._in_mem.pop(run_id)
         return True
+
+    def _is_durable_run(self, run_id: str) -> bool:
+        return not getattr(self._registry, "_defer_ephemeral_runs", False) or (
+            callable(getattr(type(self._registry), "is_durable_inproc", None))
+            and self._registry.is_durable_inproc(run_id)
+        )
+
+    def _enqueue_shutdown(self, run_id: str, row: CrossOSObservedRow, *,
+                          result: dict[str, Any] | None = None) -> bool:
+        if not callable(getattr(type(self._registry), "enqueue_shutdown_observation", None)):
+            return False
+        return self._registry.enqueue_shutdown_observation(
+            run_id, observed=asdict(row), result=result, exit_code=row.exit_code,
+            cgroup=row.unit, durable=self._is_durable_run(run_id),
+        )
 
     def _save_pending(self, rid: str, row: CrossOSObservedRow) -> None:
         shutdown_write = getattr(type(self._registry), "_shutdown_write", None)
@@ -249,12 +294,11 @@ class CrossOSDaemonRegistry:
 
     def flush_pending(self) -> None:
         """Hand terminal observations to the registry for its shutdown drain."""
-        if self._registry is None:
-            return
         with self._lock:
+            self._shutting_down = True
+            if self._registry is None:
+                return
             pending = list(self._pending_persist)
-        can_enqueue = callable(getattr(type(self._registry), "enqueue_shutdown_observation", None))
-        tracks_durable = callable(getattr(type(self._registry), "is_durable_inproc", None))
         deadline = time.monotonic() + 2.0
         for rid in pending:
             try:
@@ -265,16 +309,11 @@ class CrossOSDaemonRegistry:
                     if row is None:
                         self._pending_persist.discard(rid)
                         continue
-                    if can_enqueue:
-                        is_dur = not getattr(self._registry, "_defer_ephemeral_runs", False) or (
-                            tracks_durable and self._registry.is_durable_inproc(rid)
-                        )
-                        if self._registry.enqueue_shutdown_observation(
-                            rid, observed=asdict(row), exit_code=row.exit_code, cgroup=row.unit, durable=is_dur,
-                        ):
-                            self._pending_persist.discard(rid)
-                            self._in_mem.pop(rid, None)
-                            continue
+                    if self._enqueue_shutdown(rid, row):
+                        self._pending_persist.discard(rid)
+                        self._in_mem.pop(rid, None)
+                        self._shutdown_rows[rid] = row
+                        continue
                 _retry_close(lambda: self._save_pending(rid, row), deadline)
             except Exception as exc:
                 log.warning("Could not persist terminal observation for %r (%s)", rid, type(exc).__name__)
@@ -287,6 +326,7 @@ class CrossOSDaemonRegistry:
     def request_stop(self, run_id: str) -> None:
         with self._lock:
             row = replace(self.get(run_id), stop_requested=True)
+            self._shutdown_rows.pop(run_id, None)
             if in_process_run_id(row.unit) is not None:
                 self._pending_persist.discard(run_id)
                 self._in_mem[run_id] = row

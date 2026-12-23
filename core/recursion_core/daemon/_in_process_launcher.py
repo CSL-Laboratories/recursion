@@ -636,10 +636,12 @@ class InProcessLoopLauncher:
         with self._lock: writer = getattr(self._active.get(run_id), '_output_writer', None)
         snap = writer.tail_snapshot(live) if writer is not None else None
         if snap is not None or self._tail_cache is None: return snap
-        snap, fl = self._tail_cache.get(run_id, live), self._stdout_flusher
-        if snap is None and fl is not None and self._state is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
-            rdir = os.path.join(os.fspath(self._state), 'runs', run_id)  # disk is whole now, or answered unavailable
-            if fl.has_failed(rdir) or fl.has_failed(run_id) or not fl.flush_run(rdir): return {'unavailable': 'stdout_flush_failed'}
+        fl, valid = self._stdout_flusher, isinstance(run_id, str) and bool(RUN_ID.fullmatch(run_id))
+        rdir = os.path.join(os.fspath(self._state), 'runs', run_id) if valid and self._state is not None else None
+        if fl is not None and valid and (fl.has_failed(run_id) or (rdir is not None and fl.has_failed(rdir))):
+            return {'unavailable': 'stdout_flush_failed'}  # a failed write outranks any cached tail, even before on_flushed
+        snap = self._tail_cache.get(run_id, live)
+        if snap is None and fl is not None and rdir is not None and not fl.flush_run(rdir): return {'unavailable': 'stdout_flush_failed'}
         return snap
 
     def _new_writer(self, run_id):

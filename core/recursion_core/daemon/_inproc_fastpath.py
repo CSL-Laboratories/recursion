@@ -25,8 +25,7 @@ def compute_output_tail(tail_bytes, total_bytes, *, live=False, aligned_start=Tr
                         max_bytes=OUTPUT_TAIL_BYTES, max_lines=OUTPUT_TAIL_LINES) -> dict[str, Any]:
     """Tail of a stream ending in ``tail_bytes``, as ``DaemonControl._output`` reads it; ``aligned_start`` says
     whether ``tail_bytes[0]`` begins a line (used only when the byte before the window is not in ``tail_bytes``)."""
-    data = bytes(tail_bytes)
-    total = max(0, int(total_bytes))
+    data, total = bytes(tail_bytes), max(0, int(total_bytes))
     offset = max(0, total - len(data))  # stream offset of data[0]
     start = max(0, total - max_bytes)
     if start > offset:
@@ -45,8 +44,7 @@ class _DeferredStdoutBuffer:
     """In-memory ``stdout.jsonl`` for one run: bounded pending chunks plus an O(64 KiB) rolling tail."""
 
     def __init__(self, *, max_bytes: int) -> None:
-        self._lock = threading.Lock()
-        self.max_bytes, self.written, self.capped = int(max_bytes), 0, False
+        self._lock, self.max_bytes, self.written, self.capped = threading.Lock(), int(max_bytes), 0, False
         self._chunks: list[bytes] = []
         self.pending_bytes = 0
         self._tail, self._tail_cap, self._tail_aligned_start = bytearray(), OUTPUT_TAIL_BYTES + 1, True
@@ -131,8 +129,7 @@ def _win32_plain_dir(real: Any, handle: Any) -> bool:
 
 def _win32_open_child_dir(wapi: Any, real: Any, parent: Any, name: str, access: int, share: int) -> Any:
     """``name`` opened relative to ``parent`` without following it: a local, non-reparse directory, else None."""
-    _st, handle = wapi._nt_open(parent, name, access, wapi.FILE_OPEN,
-                                wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT, share=share)
+    _st, handle = wapi._nt_open(parent, name, access, wapi.FILE_OPEN, wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT, share=share)
     try:
         if handle is not None and _win32_plain_dir(real, handle) and real.local_volume(handle):
             handle, out = None, handle
@@ -158,8 +155,7 @@ def _win32_open_dir_no_reparse(directory: str, *, access: int = 0x00100082, shar
             wapi._release(parent)
             parent = child
             if parent is None or not _win32_plain_dir(real, parent): return None
-        return _win32_open_child_dir(wapi, real, parent, names[-1], access,
-                                     wapi.FILE_SHARE_ALL if share is None else share)
+        return _win32_open_child_dir(wapi, real, parent, names[-1], access, wapi.FILE_SHARE_ALL if share is None else share)
     except Exception: return None  # noqa: BLE001 - any refusal or OS error yields no handle
     finally:
         if parent is not None: wapi._release(parent)
@@ -236,8 +232,7 @@ def _posix_write_stdout(run_dir_str: str, payload: bytes) -> bool:
         view = memoryview(payload)
         while view: view = view[os.write(fd, view):]
         return True
-    finally:
-        os.close(fd)
+    finally: os.close(fd)
 
 
 def _write_stdout_safe(run_dir_str: str, payload: bytes, dir_opener: Any = None) -> bool:
@@ -359,13 +354,7 @@ class _CoalescedStdoutFlusher:
                 for key in batch: self._in_flight_keys.pop(key, None)
                 done = [(key, ok and not self._is_failed_locked(key), batch[key][2])  # once its last bytes land
                         for key, ok in results if not ok or key not in self._pending]
-            callback = self._on_flushed
-            wants_seq = getattr(callback, "_accepts_seq", False)
-            for key, ok, seq in done if callback is not None else ():
-                try:
-                    callback(key, ok, seq) if wants_seq else callback(key, ok)
-                except Exception:  # noqa: BLE001 - a cache callback never stops the flusher
-                    log.exception("deferred stdout flush callback failed")
+            self._notify_flushed(done)
         finally:
             with self._cond:  # _done_seq moves only after on_flushed: drain() also covers the cache
                 self._in_flight -= 1
@@ -376,9 +365,16 @@ class _CoalescedStdoutFlusher:
                 self._cond.notify_all()
         return len(results) == len(batch) and all(ok for _key, ok in results)
 
+    def _notify_flushed(self, done: Sequence[tuple[str, bool, int]]) -> None:
+        """Run ``on_flushed`` per ``(key, ok, seq)``; never under ``_cond``; one callback error never skips the rest."""
+        callback, wants_seq = self._on_flushed, getattr(self._on_flushed, "_accepts_seq", False)
+        for key, ok, seq in done if callback is not None else ():
+            try: callback(key, ok, seq) if wants_seq else callback(key, ok)
+            except Exception:  # noqa: BLE001 - a cache callback never stops the flusher
+                log.exception("deferred stdout flush callback failed")
+
     def _flush_pending_locked(self, target: int | None = None, deadline: float | None = None) -> None:
-        """Write queued batches in FIFO order (bounded ones: up to ``target``, ``batch_size`` runs at a time,
-        never past ``deadline``); the caller holds ``_write_lock``."""
+        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time, never past ``deadline``)."""
         while True:
             with self._cond:
                 if (not self._pending or (target is not None and self._done_seq >= target)
@@ -555,7 +551,19 @@ class _CoalescedStdoutFlusher:
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
             stopped = self._thread is None
-        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())): return  # wedged: keep _dir_opener
+        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):  # wedged: keep _dir_opener
+            with self._cond:  # queued bytes never land: fail them closed so no pinned complete tail outlives them
+                dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
+                for key, entry in dropped.items():
+                    self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
+                    if key not in self._in_flight_keys: self._key_seq.pop(key, None)
+                notify = [(key, False, entry[2]) for key, entry in dropped.items()]
+                max_seq = max((seq for _key, _ok, seq in notify), default=0)
+            self._notify_flushed(notify)  # outside _cond: invalidates and unpins every dropped tail
+            with self._cond:
+                if max_seq > self._done_seq: self._done_seq = max_seq
+                self._cond.notify_all()
+            return
         try:
             self._flush_pending_locked()
             if stopped: self._dir_opener = None
@@ -636,8 +644,7 @@ class _Win32RunSlotPool:
     no ``runs/``) until ``activate()``, then a refill thread keeps up to ``size`` slots ready off the hot path."""
 
     def __init__(self, dir_creator: Any, size: int = 3) -> None:
-        self._creator, self._size = dir_creator, max(0, int(size))
-        self._cond = threading.Condition(threading.Lock())
+        self._creator, self._size, self._cond = dir_creator, max(0, int(size)), threading.Condition(threading.Lock())
         self._ready: collections.deque[tuple[str, Path, Any, Any]] = collections.deque()
         self._claimed: dict[str, tuple[Path, Any, Any]] = {}
         self._activated = self._closed = False
@@ -711,8 +718,7 @@ class _Win32RunSlotPool:
 
     def close(self, timeout_s: float = 5.0) -> None:
         with self._cond:
-            self._closed = True
-            worker = self._thread
+            self._closed, worker = True, self._thread
             self._cond.notify_all()
         if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, float(timeout_s)))
         with self._cond:
@@ -732,12 +738,10 @@ class CrossOSControlAPI(ControlAPI):
         self._slot_pool, self._mint_tls = slot_pool, threading.local()
         self._base_new_run_id, self._new_run_id = self._new_run_id, self._mint_run_id
 
-    def set_slot_pool(self, slot_pool: _Win32RunSlotPool | None) -> None:
-        self._slot_pool = slot_pool
+    def set_slot_pool(self, slot_pool: _Win32RunSlotPool | None) -> None: self._slot_pool = slot_pool
 
     def start(self, params: Mapping) -> dict:
-        # One snapshot is inspected and started: a concurrently mutated dict never routes a slot to a keyed run.
-        snap = dict(params) if isinstance(params, Mapping) else params
+        snap = dict(params) if isinstance(params, Mapping) else params  # one snapshot: never a slot for a keyed run
         tls, pool = self._mint_tls, self._slot_pool
         prev = getattr(tls, "state", None)
         eligible = (pool is not None and isinstance(snap, Mapping)
@@ -766,13 +770,11 @@ class CrossOSDaemonControl(DaemonControl):
         super().__init__(*args, **kwargs)
         self._fastpath_launcher = inproc_launcher
 
-    def set_inproc_launcher(self, launcher: Any) -> None:
-        self._fastpath_launcher = launcher
+    def set_inproc_launcher(self, launcher: Any) -> None: self._fastpath_launcher = launcher
 
     def _output(self, run_id, live):
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return None
-        launcher = self._fastpath_launcher
-        cached_fn = getattr(launcher, "cached_output", None) if launcher is not None else None
+        cached_fn = getattr(self._fastpath_launcher, "cached_output", None)
         cached = cached_fn(run_id, live) if callable(cached_fn) else None
         return cached if cached is not None else super()._output(run_id, live)
 
@@ -795,5 +797,4 @@ def wire_crossos_inproc_fastpath(api: Any, control: Any, route_starter: Any) -> 
     if callable(set_launcher): set_launcher(inproc)
 
 
-__all__ = ["CrossOSControlAPI", "CrossOSDaemonControl", "compute_output_tail", "is_durable_inproc_run",
-           "wire_crossos_inproc_fastpath"]
+__all__ = ["CrossOSControlAPI", "CrossOSDaemonControl", "compute_output_tail", "is_durable_inproc_run", "wire_crossos_inproc_fastpath"]

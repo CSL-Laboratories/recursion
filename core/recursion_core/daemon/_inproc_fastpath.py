@@ -221,6 +221,7 @@ class _CoalescedStdoutFlusher:
         self._pending: dict[str, list[Any]] = {}  # key -> [bytes, first_seq, last_seq, finalized, first_ts], FIFO
         self._key_seq: dict[str, int] = {}  # key -> latest seq while queued or in flight
         self._in_flight_keys: dict[str, list[Any]] = {}  # key -> its in-flight entry
+        self._inflight_flush_keys: set[str] = set()  # keys a flush_run() caller is writing under _write_lock
         self._failed_keys: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._active_failed: set[str] = set()  # failed runs not yet finalized: never LRU-evicted
         self._fail_count = self._count = self._pending_bytes = self._in_flight = self._drain_waiters = 0
@@ -496,8 +497,13 @@ class _CoalescedStdoutFlusher:
                 self._count, self._pending_bytes, batch = len(self._pending), self._pending_bytes - len(entry[0]), {key: entry}
                 self._refresh_first_ts_locked()
                 self._start_locked(batch)
+                self._inflight_flush_keys.add(key)  # close() waits for (or fails closed) this caller's write
             return self._write_batch_locked(batch) and not self.has_failed(key)
-        finally: self._write_lock.release()
+        finally:
+            with self._cond:  # still under _write_lock: lock order _write_lock -> _cond
+                self._inflight_flush_keys.discard(key)
+                self._cond.notify_all()
+            self._write_lock.release()
 
     def drain(self, timeout_s: float = 5.0) -> bool:
         """Block until everything enqueued before the call is on disk; False on timeout (an inline write that
@@ -535,28 +541,32 @@ class _CoalescedStdoutFlusher:
 
     def close(self, timeout_s: float = 2.0) -> None:
         """Stop the worker and flush pending appends under one deadline (join, write lock, every write). Past it,
-        nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed."""
+        nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed. Queued bytes
+        are only ever written by a (daemon) worker: the closing thread never starts a disk write itself."""
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._cond:
-            self._closed, worker = True, self._thread
+            self._closed = True
+            if self._thread is not None and not self._thread.is_alive(): self._thread = None  # exited prematurely
+            if self._thread is None and self._pending and time.monotonic() < deadline:
+                self._ensure_worker_locked()  # _run() drains what is queued, one key a cycle, then exits
+            worker = self._thread
             self._cond.notify_all()
         if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, deadline - time.monotonic()))
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
+            if self._thread is None and (self._in_flight or self._inflight_flush_keys):  # an inline or flush_run() writer
+                rem = deadline - time.monotonic()
+                if rem > 0: self._cond.wait_for(lambda: not self._in_flight and not self._inflight_flush_keys, rem)
             stopped, pending = self._thread is None, bool(self._pending)
-        if not stopped:  # wedged in I/O past the deadline: never block on its _write_lock, keep _dir_opener
+            still_in_flight = bool(self._in_flight or self._in_flight_keys or self._inflight_flush_keys)
+        if not stopped or still_in_flight or pending:
             self._fail_closed_pending(in_flight=True)
-            return
-        if pending:
-            rem = deadline - time.monotonic()
-            if rem > 0 and self._write_lock.acquire(timeout=rem):
-                try: self._flush_pending_locked(deadline=deadline)
-                finally: self._write_lock.release()
-            self._fail_closed_pending()  # whatever the deadline (or a busy lock) left queued
-        with self._cond: idle = not self._in_flight
+            if not stopped or still_in_flight: return  # wedged writer: never block on its _write_lock, keep _dir_opener
         rem = deadline - time.monotonic()
-        if idle and (self._write_lock.acquire(timeout=rem) if rem > 0 else self._write_lock.acquire(blocking=False)):
-            try: self._dir_opener = None
+        if self._write_lock.acquire(timeout=rem) if rem > 0 else self._write_lock.acquire(blocking=False):
+            try:
+                with self._cond: idle = not self._in_flight and not self._inflight_flush_keys
+                if idle: self._dir_opener = None
             finally: self._write_lock.release()
 
     def _fail_closed_pending(self, *, in_flight: bool = False) -> None:
@@ -566,6 +576,8 @@ class _CoalescedStdoutFlusher:
             dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
             self._first_ts = 0.0
             doomed = dict(self._in_flight_keys) if in_flight else {}
+            for key in self._inflight_flush_keys if in_flight else ():  # a concurrent flush_run() write fails closed too
+                if key not in doomed: doomed[key] = [b"", 0, self._key_seq.get(key, 0), True]
             doomed.update(dropped)  # one entry per key: a queued entry carries the key's latest seq
             for key, entry in doomed.items():
                 self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active

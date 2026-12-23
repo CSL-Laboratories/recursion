@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, logging, os, queue, re, stat, sys, threading, time, uuid, weakref
+import collections, contextlib, dataclasses, json, logging, os, queue, re, stat, sys, threading, time, uuid, weakref
 from pathlib import Path
 
 from recursion_core.child_env import policy as _env_policy
@@ -21,7 +21,7 @@ _ENGINE_NAME_RE = re.compile(r'[a-z][a-z0-9_]*')
 IN_PROCESS_ENGINES, IN_PROCESS_CGROUP_PREFIX, MAX_IN_PROCESS_OUTPUT_BYTES = frozenset({'recursion_loop'}), '/in-process/', 1024 * 1024 * 1024
 _DAEMON_LAUNCHERS_LOCK, _DAEMON_LAUNCHERS = threading.Lock(), weakref.WeakKeyDictionary()
 _HAS_GIL, _DAEMON_LAUNCHER_MOD = getattr(sys, '_is_gil_enabled', lambda: True)(), None
-_PREP_LOCK, _PREP_Q, _PREP_WORKERS = threading.Lock(), None, 0
+_PREP_LOCK, _PREP_Q, _PREP_WORKERS, _PUBLISH_FAILED_MAX = threading.Lock(), None, 0, 4096
 
 def is_in_process_engine(engine):
     """True when ``engine`` runs natively in-process without spawning an external CLI binary."""
@@ -46,9 +46,7 @@ def _prepare_in_process_context(ctx, engine):
 def _quietly(fn, *args):
     try: fn(*args)
     except OSError: pass  # best-effort fd close / unlink / rmdir
-
 def _win32_api(): from recursion_core.win32 import _api as wapi; return wapi
-
 def _fastpath(): from . import _inproc_fastpath as fp; return fp  # lazy: a top-level import cycles via control_adapter
 
 def _submit_dir_prep(fn):
@@ -68,7 +66,7 @@ def _submit_dir_prep(fn):
                                 return
                         continue
                     try: task()
-                    except Exception: pass  # noqa: BLE001
+                    except BaseException: pass  # noqa: BLE001 - one bad task never kills a shared prep worker
             started = 0
             try:
                 for idx in range(2):
@@ -105,14 +103,12 @@ def _ensure_in_process_run_dir_ex(state_dir, run_id):
             if (euid_fn := getattr(os, 'geteuid', None)) is not None and info.st_uid != euid_fn(): return None, False
         return Path(run_dir), created_fresh
     except OSError: return None, False
-
 def _ensure_in_process_run_dir(state_dir, run_id): return _ensure_in_process_run_dir_ex(state_dir, run_id)[0]
 
 class _BoundedOutputWriter:
     """Bounded JSONL delta writer for ``runs/<run_id>/stdout.jsonl``: synchronous by default (always for keyed runs);
     opt-in deferred mode (ephemeral native-Win32 runs) keeps deltas in memory for ``_CoalescedStdoutFlusher``."""
     _TMP_WAIT_S = 5.0  # take_result_handles' bound on an in-progress result.json.tmp create
-
     def __init__(self, run_dir=None, *, state_dir=None, run_id=None, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES,
                  created_fresh=False, keep_dir_handle=False, dir_creator=None, defer_disk_stdout=False,
                  stdout_flusher=None, tail_cache=None, pre_minted=None, on_release_debt=None):
@@ -144,43 +140,48 @@ class _BoundedOutputWriter:
                 skip = self._tmp_ev is not tmp_ev or not self._keep_dir_handle
                 if not skip: self._tmp_busy = True
             if skip: tmp_ev.set(); return
-            try: tmp_h = _win32_create_result_tmp(dh)
-            except Exception: tmp_h = None  # noqa: BLE001
-            orphan_tmp = orphan_dh = None
-            with self._lock:
-                self._tmp_busy = False
-                if self._dh_close_deferred: self._dh_close_deferred, orphan_tmp, orphan_dh = False, tmp_h, dh  # we own both
-                elif tmp_h is not None:
-                    if self._tmp_ev is tmp_ev and self._keep_dir_handle: self._tmp_handle = tmp_h
-                    else: orphan_tmp = tmp_h
-            tmp_ev.set()
-            if orphan_tmp is not None: _win32_delete_and_close(orphan_tmp)
-            if orphan_dh is not None: _win32_close_handle(orphan_dh)
+            tmp_h = orphan_tmp = orphan_dh = None
+            try:
+                try: tmp_h = _win32_create_result_tmp(dh)
+                except Exception: tmp_h = None  # noqa: BLE001
+            finally:  # even on BaseException: _tmp_busy clears, a deferred dh is closed here, tmp_ev always fires
+                with self._lock:
+                    self._tmp_busy = False
+                    if self._dh_close_deferred: self._dh_close_deferred, orphan_tmp, orphan_dh = False, tmp_h, dh  # we own both
+                    elif tmp_h is not None:
+                        if self._tmp_ev is tmp_ev and self._keep_dir_handle: self._tmp_handle = tmp_h
+                        else: orphan_tmp = tmp_h
+                tmp_ev.set()
+                with contextlib.ExitStack() as stack:  # LIFO: tmp first, and a failing tmp close still closes dh
+                    if orphan_dh is not None: stack.callback(_win32_close_handle, orphan_dh)
+                    if orphan_tmp is not None: stack.callback(_win32_delete_and_close, orphan_tmp)
 
         def _do():
-            dh = pfd = rd = None; fresh = False
+            dh = pfd = rd = None; fresh = owned = want_tmp = False
             try:
-                res = creator(rid) if callable(creator) else None
-                if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
-                rd, fresh, dh = res
-                if fresh and dh is not None and not self._defer_disk_stdout:
-                    try: pfd = _win32_open_stdout_fd(dh)
-                    except Exception: pfd = None  # noqa: BLE001
-            except Exception: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
-            orphan_dh = orphan_pfd = orphan_rd = None; want_tmp = False
-            with self._lock:
-                if self._dir_ev is dir_ev:
-                    self._dir_res = (rd, fresh, dh, pfd)
-                    want_tmp = fresh and dh is not None and self._keep_dir_handle and not self._closed
-                else:
-                    orphan_dh, orphan_pfd, orphan_rd = dh, pfd, rd
-            dir_ev.set()
-            if orphan_pfd is not None:
-                _quietly(os.close, orphan_pfd)
-                if orphan_rd is not None: _quietly(os.unlink, os.path.join(os.fspath(orphan_rd), 'stdout.jsonl'))
-            if orphan_dh is not None: _win32_close_handle(orphan_dh)
+                try:
+                    res = creator(rid) if callable(creator) else None
+                    if res is None: rd, fresh = _ensure_in_process_run_dir_ex(sd, rid); res = (rd, fresh, None)
+                    rd, fresh, dh = res
+                    if fresh and dh is not None and not self._defer_disk_stdout:
+                        try: pfd = _win32_open_stdout_fd(dh)
+                        except Exception: pfd = None  # noqa: BLE001
+                except Exception: rd, fresh, dh, pfd = None, False, None, None  # noqa: BLE001
+                with self._lock:
+                    if self._dir_ev is dir_ev:
+                        self._dir_res, owned = (rd, fresh, dh, pfd), True
+                        want_tmp = fresh and dh is not None and self._keep_dir_handle and not self._closed
+            finally:
+                dir_ev.set()
+                if not owned:  # superseded, or a BaseException before the hand-off: never leak dh or pfd
+                    try:
+                        if pfd is not None:
+                            _quietly(os.close, pfd)
+                            if rd is not None: _quietly(os.unlink, os.path.join(os.fspath(rd), 'stdout.jsonl'))
+                    finally:
+                        if dh is not None: _win32_close_handle(dh)
+                if not want_tmp: tmp_ev.set()
             if want_tmp: _do_tmp(dh)  # single hop: already on a prep worker
-            else: tmp_ev.set()
 
         try: _submit_dir_prep(_do)
         except BaseException:
@@ -223,17 +224,21 @@ class _BoundedOutputWriter:
         waited = True if tmp_ev is None else tmp_ev.wait(self._TMP_WAIT_S)
         with self._lock:
             if not waited and self._tmp_busy:  # never hand off a dh a stalled tmp create still uses: it closes both
-                self._dh_close_deferred, self._dir_handle, self._tmp_handle, self._tmp_ev = self._dir_handle is not None, None, None, None
+                if self._tmp_ev is tmp_ev and self._dir_handle is not None: self._dh_close_deferred = True  # monotonic
+                self._dir_handle, self._tmp_handle, self._tmp_ev = None, None, None
                 return None, None
             dh, th, self._dir_handle, self._tmp_handle, self._tmp_ev = self._dir_handle, self._tmp_handle, None, None, None
             return dh, th
 
-    def close_result_handles(self):
-        dh, th = self.take_result_handles()
-        if th is not None: _win32_delete_and_close(th)
-        if dh is not None: _win32_close_handle(dh)
+    def _release_debt(self):
         release, self._on_release_debt = self._on_release_debt, None  # idempotent: the pool pops it once
         if release is not None: release(self._run_id)
+    def close_result_handles(self):
+        with contextlib.ExitStack() as stack:  # LIFO, every step runs: a BaseException closing th never leaks dh or debt
+            stack.callback(self._release_debt)
+            dh, th = self.take_result_handles()
+            if dh is not None: stack.callback(_win32_close_handle, dh)
+            if th is not None: stack.callback(_win32_delete_and_close, th)
 
     def _open_locked(self, run_dir, *, created_fresh=False, dir_handle=None):
         self._open_attempted = True
@@ -265,13 +270,10 @@ class _BoundedOutputWriter:
     @property
     def capped(self):
         with self._lock: return self._capped
-
     def _close_locked(self):
         fd, self._fd = self._fd, None
         if fd is not None: _quietly(os.close, fd)
-
     def tail_snapshot(self, live=True): return self._deferred_buf.tail_snapshot(live) if self._deferred_buf is not None else None
-
     def write_delta(self, text, *, item_id='direct-main'):
         if not isinstance(text, str) or not text: return False
         raw = (json.dumps({'method': 'item/agentMessage/delta', 'params': {'itemId': item_id, 'delta': text}},
@@ -334,7 +336,6 @@ def _attach_in_process_launcher(daemon, launcher):
             try: setattr(daemon, '_in_process_launchers', bucket)
             except (AttributeError, TypeError): return
         bucket.add(launcher)
-
 def _launchers_for_daemon(daemon):
     if daemon is None: return ()
     with _DAEMON_LAUNCHERS_LOCK:
@@ -342,35 +343,47 @@ def _launchers_for_daemon(daemon):
         except TypeError: bucket = None
         if bucket is None: bucket = getattr(daemon, '_in_process_launchers', None)
         return tuple(bucket) if bucket is not None else ()
-
 def _daemon_registry(daemon):
     reg = getattr(daemon, 'registry', None)
     return reg if reg is not None and callable(getattr(reg, 'add', None)) and callable(getattr(reg, 'state', None)) else None
-
 def _daemon_boot_id(daemon):
     boot_fn = getattr(daemon, 'boot_id', None)
     try: val = boot_fn() if callable(boot_fn) else None
     except Exception: val = None  # noqa: BLE001 - fallback label when synthetic daemon lacks boot_id
     return val if isinstance(val, str) and val else 'in-process'
-
 def _register_daemon_run(daemon, run_id):
     reg = _daemon_registry(daemon)
     if reg is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return False
     reg.add(run_id, _daemon_boot_id(daemon)); reg.state(run_id, 'running', 'in_process')
     return True
-
+def _pin_in_mem_publish_failed(target, run_id):
+    """A failed (e.g. ``query_only``) SQLite write leaves ``_in_mem`` stale: pin the publish failure in memory."""
+    in_mem = getattr(target, '_in_mem', None)
+    if not isinstance(in_mem, dict): return
+    try:
+        lock = getattr(target, '_lock', None) or contextlib.nullcontext()
+        with lock: cur = in_mem.get(run_id)
+        if cur is None:
+            try: cur = target.get(run_id)
+            except Exception: cur = None  # noqa: BLE001
+        if cur is None:
+            from ._crossos_registry import CrossOSObservedRow
+            cur = CrossOSObservedRow('terminated', 'result_publish_failed', f'{IN_PROCESS_CGROUP_PREFIX}recursion-run-{run_id}.service')
+        with lock: in_mem[run_id] = dataclasses.replace(in_mem.get(run_id) or cur, state='terminated', detail='result_publish_failed')
+    except Exception: log.exception('in-process publish-failure pin failed for %s', run_id)  # noqa: BLE001
+def _state_or_pin(target, run_id, state_val, detail):
+    try: target.state(run_id, state_val, detail)
+    except Exception:  # noqa: BLE001 - persistence failure: the sticky launcher set and in-memory pin stay truthful
+        log.exception('in-process daemon state update failed for %s', run_id)
+        if detail == 'result_publish_failed': _pin_in_mem_publish_failed(target, run_id)
 def _mark_daemon_state(daemon, run_id, state_val, detail):
     reg = _daemon_registry(daemon)
-    if reg is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
-    try: reg.state(run_id, state_val, detail)
-    except Exception: log.exception('in-process daemon state update failed for %s', run_id)  # noqa: BLE001
-
+    if reg is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id): _state_or_pin(reg, run_id, state_val, detail)
 def _mark_daemon_stop(daemon, run_id):
     req_stop = getattr(_daemon_registry(daemon), 'request_stop', None)  # None when no registry
     if callable(req_stop) and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
         try: req_stop(run_id)
         except KeyError: return
-
 def in_process_run_id(cgroup):
     """Extract ``run_id`` from an ``/in-process/recursion-run-<id>.service`` cgroup path, or None."""
     if not isinstance(cgroup, str) or not cgroup.startswith(IN_PROCESS_CGROUP_PREFIX) or '\x00' in cgroup: return None
@@ -389,17 +402,20 @@ def in_process_request_stop(daemon, cgroup):
     for launcher in _launchers_for_daemon(daemon):
         if (handle := launcher.get_active_handle(run_id)) is not None:
             handle.fence('stop')
-            if not handle.is_running: _mark_daemon_state(daemon, run_id, 'terminated', 'in_process_stopped')
+            if not handle.is_running: _mark_daemon_state(daemon, run_id, 'terminated', _stopped_detail(daemon, run_id, launcher))
             return True
     return True
-
 def _find_active_launcher_handle(daemon, run_id):
     for launcher in _launchers_for_daemon(daemon):
         if (handle := launcher.get_active_handle(run_id)) is not None: return launcher, handle
     return None, None
-
+def _is_publish_failed(daemon, run_id, launcher=None):
+    lns = (launcher, *_launchers_for_daemon(daemon)) if launcher is not None else _launchers_for_daemon(daemon)
+    return any(getattr(ln, 'is_publish_failed', lambda _r: False)(run_id) is True for ln in lns)
+def _stopped_detail(daemon, run_id, launcher=None):
+    return 'result_publish_failed' if _is_publish_failed(daemon, run_id, launcher) else 'in_process_stopped'
 def _is_in_process_run(daemon, run, cgroup, handle):
-    if handle is not None or in_process_run_id(cgroup) == run.run_id: return True
+    if handle is not None or run.run_id in (in_process_run_id(cgroup), in_process_run_id(getattr(run, 'unit', None))): return True
     if isinstance(run.detail, str) and run.detail.startswith('in_process'): return True
     ctrl_id = getattr(getattr(daemon, 'registry', None), 'control_identity', None)
     if callable(ctrl_id):
@@ -408,27 +424,29 @@ def _is_in_process_run(daemon, run, cgroup, handle):
             if in_process_run_id(group) == run.run_id: return True
         except Exception: pass  # noqa: BLE001 - unreadable control record falls back to normal reconcile
     return False
-
 def owns_in_process_run(daemon, run, *, cgroup=None):
     """Return True when ``run`` belongs to an in-process launcher on ``daemon`` (never query systemd)."""
     return _is_in_process_run(daemon, run, cgroup, _find_active_launcher_handle(daemon, run.run_id)[1])
-
 def in_process_reconcile(daemon, run, *, cgroup=None):
     """Reconcile an in-process run during ``Daemon.sweep`` / ``Daemon.reconcile`` without calling systemd."""
     launcher, handle = _find_active_launcher_handle(daemon, run.run_id)
-    if not _is_in_process_run(daemon, run, cgroup, handle): return False
+    pub_failed = _is_publish_failed(daemon, run.run_id, launcher)  # sticky: outranks live workers and stale rows
+    if not pub_failed and not _is_in_process_run(daemon, run, cgroup, handle): return False
     if handle is not None:
         if run.stop_requested and not handle.stopped: handle.fence('stop')
-        if handle.is_running:
+        running = handle.is_running
+        if not running and launcher is not None: launcher._reap_if_drained(run.run_id, handle)
+        if pub_failed: state, detail = 'terminated', 'result_publish_failed'
+        elif running:
             state, detail = ('stopping', 'in_process_worker_alive' if handle.has_live_workers else 'in_process_stopping') \
                 if run.stop_requested else ('running', 'in_process')
-        else:
-            if launcher is not None: launcher._reap_if_drained(run.run_id, handle)
-            state, detail = 'terminated', 'in_process_stopped' if (run.stop_requested or handle.stopped) else 'in_process_ended'
+        else: state, detail = 'terminated', 'in_process_stopped' if (run.stop_requested or handle.stopped) else 'in_process_ended'
     else:
-        state, detail = 'terminated', 'in_process_stopped' if run.stop_requested else 'in_process_ended'
-        if (run.state, run.detail) == ('terminated', 'result_publish_failed'): detail = 'result_publish_failed'  # kept
-    if (state, detail[:500]) != (run.state, run.detail): daemon.registry.state(run.run_id, state, detail)
+        kept = pub_failed or (run.state, run.detail) == ('terminated', 'result_publish_failed')  # even after a failed write
+        state, detail = 'terminated', 'result_publish_failed' if kept else ('in_process_stopped' if run.stop_requested else 'in_process_ended')
+    if (state, detail[:500]) != (run.state, run.detail):
+        if detail == 'result_publish_failed': _state_or_pin(daemon.registry, run.run_id, state, detail)
+        else: daemon.registry.state(run.run_id, state, detail)
     stop_resend = getattr(daemon, '_stop_resend', None)
     if isinstance(stop_resend, dict): stop_resend.pop(run.run_id, None)
     return True
@@ -440,7 +458,7 @@ def in_process_confirm(daemon, cgroup, timeout_s):
     for launcher in _launchers_for_daemon(daemon):
         if (handle := launcher.get_active_handle(run_id)) is not None:
             if handle.stop('stop', timeout_s=timeout_s):
-                _mark_daemon_state(daemon, run_id, 'terminated', 'in_process_stopped')
+                _mark_daemon_state(daemon, run_id, 'terminated', _stopped_detail(daemon, run_id, launcher))
                 launcher._reap_if_drained(run_id, handle)
                 return EMPTY
             _mark_daemon_state(daemon, run_id, 'stopping', 'in_process_worker_alive')
@@ -450,12 +468,11 @@ def in_process_confirm(daemon, cgroup, timeout_s):
         try: row = reg.get(run_id)
         except KeyError: return UNKNOWN
         if getattr(row, 'state', None) not in TERMINAL:
-            _mark_daemon_state(daemon, run_id, 'terminated', 'in_process_stopped')
+            _mark_daemon_state(daemon, run_id, 'terminated', _stopped_detail(daemon, run_id))
     return EMPTY
 
 class InProcessHandle:
     """Cancellable run handle for an in-process ``recursion_loop`` execution with truthful Stop."""
-
     def __init__(self, run_id, engine, *, on_fence=None, output_writer=None, working_directory=None):
         self.run_id, self.engine, self.working_directory = run_id, engine, working_directory
         self._cancel, self._finished, self._lock = threading.Event(), threading.Event(), threading.Lock()
@@ -477,15 +494,12 @@ class InProcessHandle:
     @property
     def stop_pending(self):
         with self._lock: return self._stop_pending
-
     def _has_live_workers_locked(self):
         self._workers = [w for w in self._workers if w in self._live_workers or w.is_alive()]
         return bool(self._live_workers) or any(w.is_alive() for w in self._workers)
-
     @property
     def has_live_workers(self):
         with self._lock: return self._has_live_workers_locked()
-
     @property
     def is_running(self):
         with self._lock:
@@ -493,7 +507,6 @@ class InProcessHandle:
                 self._closed or self._release_requested or self._cancel.is_set()
             )
             return loop_live or self._has_live_workers_locked()
-
     def output_limit(self): return None
     @property
     def has_written_output(self): return self._output_writer is not None and self._output_writer._written > 0
@@ -501,26 +514,20 @@ class InProcessHandle:
         if self._output_writer is not None: self._output_writer.write_delta(text)
     def _close_output(self):
         if self._output_writer is not None: self._output_writer.close()
-
     def enter_loop(self):
         with self._lock: self._loop_entered = True
         if self._output_writer is not None: self._output_writer.start_async_dir_prep()
-
     def take_result_handles(self):
         return self._output_writer.take_result_handles() if self._output_writer is not None else (None, None)
-
     def _ensure_run_dir(self):
         if not self._run_dir_ensured and self._output_writer is not None and self._output_writer._state_dir is not None:
             if self._output_writer.ensure_dir_ready(): self._run_dir_ensured = True
-
     def exit_loop(self):
         self._ensure_run_dir(); self._close_output(); self._finished.set()
-
     def track_worker(self, worker):
         with self._lock:
             self._workers = [w for w in self._workers if w in self._live_workers or w.is_alive()]
             self._workers.append(worker); self._live_workers.add(worker)
-
     def worker_done(self, worker):
         """Record completion of a tracked tool worker and fire deferred drain once all workers finish."""
         drain_cb = None
@@ -549,7 +556,6 @@ class InProcessHandle:
         self._ensure_run_dir()
         with self._lock:
             if not self.fenced and self._exit_code is None: self._exit_code = int(code)
-
     def fence(self, reason):
         with self._lock:
             self.fenced.append(str(reason))
@@ -590,9 +596,7 @@ class InProcessHandle:
 
 class InProcessLoopLauncher:
     """In-process launch seam for ``recursion_loop`` requiring no external CLI binary."""
-
     is_in_process = True
-
     def __init__(self, engine='recursion_loop', daemon=None, manager=None, state_dir=None, *,
                  max_output_bytes=MAX_IN_PROCESS_OUTPUT_BYTES, cache_runs_handle=False):
         if not isinstance(engine, str) or not _ENGINE_NAME_RE.fullmatch(engine) or engine not in IN_PROCESS_ENGINES:
@@ -603,6 +607,7 @@ class InProcessLoopLauncher:
         self._max_output_bytes, self._cache_runs_handle = max_output_bytes, bool(cache_runs_handle)
         self._runs_lock, self._runs_handle, self._runs_root, self._closed = threading.Lock(), None, None, False
         self._lock, self._active, self._prepped = threading.Lock(), {}, {}
+        self._publish_failed: set[str] = set(); self._pf_order: collections.deque[str] = collections.deque()  # bounded FIFO
         self._defer_disk_stdout = self._cache_runs_handle and is_native_win32() and self._state is not None
         self._slot_pool = self._stdout_flusher = self._tail_cache = None
         if self._defer_disk_stdout:  # every helper starts dormant: no thread, no runs/ directory yet
@@ -612,10 +617,8 @@ class InProcessLoopLauncher:
             self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative, on_flushed=self._tail_cache.on_flushed,
                                                               publish_busy=self._slot_pool.is_publishing)
         _attach_in_process_launcher(daemon, self)
-
     @property
     def slot_pool(self): return self._slot_pool
-
     def cached_output(self, run_id, live=False):
         with self._lock: writer = getattr(self._active.get(run_id), '_output_writer', None)
         snap = writer.tail_snapshot(live) if writer is not None else None
@@ -628,18 +631,20 @@ class InProcessLoopLauncher:
         if snap is None and fl is not None and rdir is not None and not fl.flush_run(rdir): return {'unavailable': 'stdout_flush_failed'}
         return snap
 
+    def is_publish_failed(self, run_id: str) -> bool:
+        with self._lock: return run_id in self._publish_failed
     def mark_publish_failed(self, run_id: str) -> None:
         """Mark an in-process run's terminal observation detail as 'result_publish_failed' without exposing payload."""
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return
-        _mark_daemon_state(self._daemon, run_id, 'terminated', 'result_publish_failed')
-        obs = getattr(self._manager, '_observations', None)
-        if obs is not None and obs is not _daemon_registry(self._daemon) and callable(getattr(obs, 'state', None)):
-            try: obs.state(run_id, 'terminated', 'result_publish_failed')
-            except Exception: log.exception('in-process publish-failure mark failed for %s', run_id)  # noqa: BLE001
-
+        with self._lock:  # sticky first, before any I/O: a failed SQLite write below never loses the failure
+            if run_id not in self._publish_failed:
+                if len(self._publish_failed) >= _PUBLISH_FAILED_MAX: self._publish_failed.discard(self._pf_order.popleft())
+                self._publish_failed.add(run_id); self._pf_order.append(run_id)
+        reg, obs = _daemon_registry(self._daemon), getattr(self._manager, '_observations', None)
+        for target in (reg, obs if obs is not None and obs is not reg and callable(getattr(obs, 'state', None)) else None):
+            if target is not None: _state_or_pin(target, run_id, 'terminated', 'result_publish_failed')
     def _release_slot_debt(self, run_id):
         if self._slot_pool is not None and run_id: self._slot_pool.release_debt(run_id)
-
     def _new_writer(self, run_id):
         pre = self._slot_pool.take(run_id) if self._slot_pool is not None else None
         try:
@@ -671,7 +676,6 @@ class InProcessLoopLauncher:
         with self._lock: writer = self._prepped.pop(run_id, None)
         if writer is not None: writer.discard_unused()
         self._release_slot_debt(run_id)
-
     def _win32_make_run_dir(self, run_id):
         if self._state is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return None
         wapi = _win32_api()
@@ -695,10 +699,8 @@ class InProcessLoopLauncher:
             _st, dh = wapi._nt_open(self._runs_handle, run_id, 0x00100002, wapi.FILE_CREATE,
                                     wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT)
             return (Path(os.path.join(self._runs_root, run_id)), True, dh) if dh is not None else None
-
     def _win32_open_run_dir_relative(self, run_dir_str):
         with self._runs_lock: return _fastpath()._win32_open_run_dir_under(self._runs_handle, self._runs_root, run_dir_str)
-
     def close(self):
         with self._lock: self._closed, prepped, self._prepped = True, list(self._prepped.values()), {}
         if self._slot_pool is not None: self._slot_pool.close()  # while _runs_handle is still valid
@@ -732,6 +734,7 @@ class InProcessLoopLauncher:
         with self._lock:
             if effective_id in self._active: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')
             self._active[effective_id] = handle
+            if effective_id in self._publish_failed: self._publish_failed.discard(effective_id); self._pf_order.remove(effective_id)
         try: registered = _register_daemon_run(self._daemon, effective_id)
         except Exception as exc:  # noqa: BLE001 - unreadable daemon registry refuses launch
             with self._lock: self._active.pop(effective_id, None)
@@ -765,34 +768,31 @@ class InProcessLoopLauncher:
         handle._close_output()
         with self._lock:
             if self._active.get(run_id) is handle: self._active.pop(run_id, None)
-        _mark_daemon_state(self._daemon, run_id, 'terminated', 'in_process_stopped' if handle.stopped else 'in_process_ended')
+            pub_failed = run_id in self._publish_failed  # never overwritten by a late in_process_ended / _stopped
+        _mark_daemon_state(self._daemon, run_id, 'terminated', 'result_publish_failed' if pub_failed
+                           else ('in_process_stopped' if handle.stopped else 'in_process_ended'))
         # A run about to publish keeps its refill debt until begin/end_publish; an aborted or slotless one frees it now.
-        if handle.stopped or handle._result_written or getattr(handle._output_writer, '_dir_handle', None) is None: self._release_slot_debt(run_id)
+        if pub_failed or handle.stopped or handle._result_written or getattr(handle._output_writer, '_dir_handle', None) is None:
+            self._release_slot_debt(run_id)
         if self._slot_pool is not None and not self._closed: self._slot_pool.activate()
-
     def _reap_if_drained(self, run_id, handle):
         if handle._release_requested and not handle.is_running:
             handle.close(); self._finalize_run(run_id, handle)
-
     def _reap_drained_all(self):
         with self._lock: items = list(self._active.items())
         for rid, handle in items: self._reap_if_drained(rid, handle)
-
     def get_active_handle(self, run_id):
         self._reap_drained_all()
         with self._lock: return self._active.get(run_id)
-
     def stop(self, run_id, reason='stop', *, timeout_s=1.0):
         """Cancel an active in-process run truthfully and return True only when stopped."""
         if (handle := self.get_active_handle(run_id)) is None: return False
         done = handle.stop(reason, timeout_s=timeout_s)
         if done: self._reap_if_drained(run_id, handle)
         return done
-
     def active_run_ids(self):
         self._reap_drained_all()
         with self._lock: return tuple(sorted(self._active))
-
     def release(self, run_id):
         with self._lock: handle = self._active.get(run_id)
         if handle is None: return

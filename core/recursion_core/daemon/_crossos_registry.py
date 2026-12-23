@@ -658,7 +658,6 @@ class CrossOSExitReconciler:
 
     def _record_natural_exit(self, run_id: str, cgroup: str, exit_code: int | None) -> None:
         from ._crossos_daemon import enrich_natural_exit_result
-        result_to_notify: dict[str, Any] | None = None
         with self._lock:
             rec = self._registry.get(run_id)
             if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None:
@@ -666,28 +665,29 @@ class CrossOSExitReconciler:
             obs_existing = _read_observed(self._registry, run_id)
             if obs_existing is not None and obs_existing.state in ("terminated", "lost_reboot"):
                 return
-            if exit_code == 0:
-                result: dict[str, Any] = {"status": "ok", "detail": "exit_code=0", "exit_code": 0}
-                detail_obs = "exited:0"
-            elif exit_code is None:
-                result = {"status": "unknown", "detail": "exit_code=unknown"}
-                detail_obs = "exited:unknown"
-            else:
-                result = {"status": "failed", "code": "engine_exited", "detail": f"exit_code={exit_code}", "exit_code": exit_code}
-                detail_obs = f"exited:{exit_code}"
-            observed = {"state": "terminated", "detail": detail_obs, "unit": cgroup,
+            code = "unknown" if exit_code is None else str(exit_code)
+            observed = {"state": "terminated", "detail": f"exited:{code}", "unit": cgroup,
                         "stop_requested": False, "exit_code": exit_code}
-            if getattr(self._starter, "has_active_route_worker", lambda _rid: False)(run_id) is True:
+            if (getattr(self._starter, "has_active_route_worker", lambda _r: False)(run_id) is True
+                    or getattr(self._starter, "has_recorded_result", lambda _r: False)(run_id) is True
+                    or isinstance(_read_field(self._registry, run_id, "result"), dict)):
                 self._registry.save_observation(run_id, observed=observed, exit_code=exit_code)
                 return
+            result: dict[str, Any] = {"status": "unknown", "detail": f"exit_code={code}"}
+            if exit_code is not None:
+                result.update(status="ok" if exit_code == 0 else "failed", exit_code=exit_code)
+                if exit_code != 0:
+                    result["code"] = "engine_exited"
             with self._kill_tree._lock:
                 entry = self._kill_tree._runs.get(cgroup)
                 stdout = entry.stdout_bytes if entry is not None else None
             result = enrich_natural_exit_result(getattr(self._starter, "_state_dir", None), run_id, result, stdout_bytes=stdout)
+            if (isinstance(_read_field(self._registry, run_id, "result"), dict)
+                    or getattr(self._starter, "claim_result", lambda _r, _res: True)(run_id, result) is False):
+                self._registry.save_observation(run_id, observed=observed, exit_code=exit_code)
+                return
             self._registry.save_observation(run_id, observed=observed, result=result, exit_code=exit_code)
-            result_to_notify = result
-        if result_to_notify is not None:
-            self._starter.record_result_and_notify(run_id, result_to_notify)
+        self._starter.record_result_and_notify(run_id, result)
 
     def _settle_pending_stop(self, run_id: str, cgroup: str, exit_code: int | None) -> bool:
         settled = False

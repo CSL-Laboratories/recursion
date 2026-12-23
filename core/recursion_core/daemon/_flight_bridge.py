@@ -462,26 +462,57 @@ def _late_outcome(control, rid: str, obs: dict) -> bool:
     return (getattr(row, 'state', None), getattr(row, 'detail', None), getattr(row, 'stop_requested', None)) != seen
 
 
+def _is_inproc_view(run: dict, rid, obs) -> bool:
+    """An in-process run: its cgroup names it, or (a ``cgroup=None`` launch intent) its observed unit does."""
+    if in_process_run_id(run.get('cgroup')) == rid:
+        return True
+    return run.get('cgroup') is None and isinstance(obs, dict) and in_process_run_id(obs.get('unit')) == rid
+
+
+def _mark_publishing(run: dict, rid: str, obs) -> None:
+    run.pop('recorded_state', None)
+    run['state'] = 'running'
+    if isinstance(obs, dict):
+        obs['state'], obs['detail'] = 'running', 'in_process_publishing'
+    else:
+        run['observed'] = {'state': 'running', 'detail': 'in_process_publishing',
+                           'unit': f'/in-process/recursion-run-{rid}.service', 'stop_requested': False}
+
+
 def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
     """``_finalize_run`` marks the daemon row terminated just before the route worker publishes the result;
     while that worker is still active and no result exists, the run is still publishing, never ended. Once the
     worker is gone, a result or row change that landed after the observation is re-observed, exactly once."""
-    if not (isinstance(rid, str) and in_process_run_id(run.get('cgroup')) == rid and run.get('result') is None
-            and run.get('state') == 'ended' and run.get('recorded_state') in ('running', 'starting')):
+    if not isinstance(rid, str):
         return
     obs = run.get('observed')
-    if not isinstance(obs, dict) or obs.get('state') != 'terminated' or obs.get('detail') != 'in_process_ended' \
-            or obs.get('stop_requested'):
+    starter = getattr(control, 'starter', None)
+    is_pub_fn = getattr(starter, 'is_inproc_publishing', None)
+    if callable(is_pub_fn):
+        try: is_pub = is_pub_fn(rid) is True  # strict: a Mock starter's truthy child Mock is not True
+        except Exception: is_pub = False  # noqa: BLE001 - an unreadable starter keeps the observed state
+        if is_pub:  # result.json may already be on disk before the publish commits (or rolls back): never shown
+            run.pop('result', None)
+            if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+                run['output']['complete'] = False
+            if run.get('state') in ('ended', 'running', 'starting') and not (isinstance(obs, dict) and obs.get('stop_requested')):
+                _mark_publishing(run, rid, obs)
+            return
+    if not (_is_inproc_view(run, rid, obs) and run.get('result') is None and run.get('state') == 'ended'
+            and run.get('recorded_state') in ('running', 'starting')):
         return
-    active_fn = getattr(getattr(control, 'starter', None), 'active', None)
-    try: publishing = callable(active_fn) and active_fn(rid) is True
-    except Exception: publishing = False  # noqa: BLE001 - an unreadable starter keeps the observed end
-    if publishing:
-        run['state'] = run.pop('recorded_state')
-        obs['state'], obs['detail'] = 'running', 'in_process_publishing'
-        if isinstance(run.get('output'), dict) and 'complete' in run['output']:
-            run['output']['complete'] = False
+    if not (isinstance(obs, dict) and obs.get('state') == 'terminated' and obs.get('detail') == 'in_process_ended'
+            and not obs.get('stop_requested')):
         return
+    if not callable(is_pub_fn):  # a starter without is_inproc_publishing: an active route worker is still publishing
+        active_fn = getattr(starter, 'active', None)
+        try: publishing = callable(active_fn) and active_fn(rid) is True
+        except Exception: publishing = False  # noqa: BLE001 - an unreadable starter keeps the observed end
+        if publishing:
+            _mark_publishing(run, rid, obs)
+            if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+                run['output']['complete'] = False
+            return
     guard = getattr(_HOLD_GUARD, 'runs', None)
     if guard is None:
         guard = _HOLD_GUARD.runs = set()

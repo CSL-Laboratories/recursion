@@ -50,32 +50,42 @@ class RenameCapableTempFile:
             except (OSError, TypeError, ctypes.ArgumentError):
                 pass
 
-    def discard_renamed(self, dir_handle: Any, path: Any) -> None:
-        """Best-effort rollback after a failed close. Never unlink a replacement by name."""
+    def discard_renamed(self, dir_handle: Any, path: Any) -> bool:
+        """Confirm rollback only after closing the verified file with deletion pending."""
         if self._identity is None or (dir_handle is None and path is None):
-            return
+            return False
         from recursion_core.win32 import _api as wapi
 
         opened_dir = candidate = None
+        marked = closed = False
         try:
-            if dir_handle is None:
-                from ._inproc_fastpath import _win32_open_dir_no_reparse
+            try:
+                if dir_handle is None:
+                    from ._inproc_fastpath import _win32_open_dir_no_reparse
 
-                opened_dir = dir_handle = _win32_open_dir_no_reparse(str(Path(os.fspath(path)).parent))
-                if not dir_handle:
-                    return
-            _, candidate = wapi._nt_open(
-                dir_handle, "result.json", 0x00010000 | wapi.SYNCHRONIZE, wapi.FILE_OPEN,
-                wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-                share=wapi.FILE_SHARE_NO_DELETE,
-            )
-            if candidate and _file_id(candidate) == self._identity:
-                mark_handle_delete_on_close(candidate)
-        except (OSError, TypeError, ValueError, wapi.Win32Refused):
-            pass
-        finally:
-            wapi._release(candidate)
-            wapi._release(opened_dir)
+                    opened_dir = dir_handle = _win32_open_dir_no_reparse(str(Path(os.fspath(path)).parent))
+                if not dir_handle or dir_handle == wapi._INVALID:
+                    return False
+                _, candidate = wapi._nt_open(
+                    dir_handle, "result.json", 0x00010000 | wapi.SYNCHRONIZE, wapi.FILE_OPEN,
+                    wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+                    share=wapi.FILE_SHARE_NO_DELETE,
+                )
+                if candidate and candidate != wapi._INVALID and _file_id(candidate) == self._identity:
+                    marked = mark_handle_delete_on_close(candidate) is True
+            finally:
+                try:
+                    if candidate and candidate != wapi._INVALID:
+                        closed = bool(wapi._kernel32.CloseHandle(candidate))
+                finally:
+                    if opened_dir and opened_dir != wapi._INVALID:
+                        try:
+                            wapi._kernel32.CloseHandle(opened_dir)
+                        except OSError:
+                            pass
+        except (OSError, TypeError, ValueError, ctypes.ArgumentError, wapi.Win32Refused):
+            return False
+        return marked and closed
 
 
 class _FileRenameInfoHead(ctypes.Structure):

@@ -237,10 +237,10 @@ class _LoopbackAuthServer:
         _close_quietly(conn)
 
     def _accept_loop(self) -> None:
-        sock, wake_r = self._sock, self._wake_r
-        assert sock is not None and wake_r is not None
-        selector = selectors.DefaultSelector()
+        sock, wake_r, selector = self._sock, self._wake_r, None
         try:
+            assert sock is not None and wake_r is not None
+            selector = selectors.DefaultSelector()  # may raise OSError(EMFILE): the finally still releases _wake_r
             selector.register(sock, selectors.EVENT_READ, None)
             selector.register(wake_r, selectors.EVENT_READ, _WAKE)
             while not self._stop.is_set():
@@ -260,10 +260,12 @@ class _LoopbackAuthServer:
                         self._read_auth_staged(key.data, selector)
                 self._expire_auth(selector)
         finally:
-            for staged in list(self._auth_stage.values()):
-                self._drop_auth(staged, selector)
-            selector.close()
-            self._release_wake_user()
+            try:
+                if selector is not None:
+                    for staged in list(self._auth_stage.values()):
+                        with contextlib.suppress(Exception): self._drop_auth(staged, selector)  # one never skips the rest
+                    with contextlib.suppress(OSError, ValueError): selector.close()
+            finally: self._release_wake_user()  # even on OSError(EMFILE) or a failing _drop_auth / selector.close()
 
     def _accept_one(self, sock: socket.socket, selector: selectors.BaseSelector) -> None:
         try: conn, addr = sock.accept()
@@ -451,9 +453,10 @@ class _LoopbackAuthServer:
     def _serve(self, conn: socket.socket, connection: Connection, auth_ok_frame: bytes) -> None:
         wake_r, buf, dirty = self._wake_r, bytearray(), False
         win_nb = sys.platform == "win32"  # select() below is then the only readiness wait on recv and send
-        sel = None if win_nb else selectors.DefaultSelector()
+        sel = None
         try:
             try:
+                if not win_nb: sel = selectors.DefaultSelector()  # OSError(EMFILE) still releases slot and wake user
                 if auth_ok_frame:
                     conn.settimeout(self._auth_timeout_s)
                     conn.sendall(auth_ok_frame)
@@ -477,10 +480,12 @@ class _LoopbackAuthServer:
                 ok, dirty = self._serve_one(conn, connection, buf, dirty, nonblocking=win_nb)
                 if not ok: return
         finally:
-            if sel is not None:
-                with contextlib.suppress(OSError, ValueError): sel.close()
-            self._slots.release(); _close_quietly(conn)
-            self._release_wake_user(threading.current_thread(), conn)
+            try:
+                if sel is not None:
+                    with contextlib.suppress(OSError, ValueError): sel.close()
+                _close_quietly(conn)
+            finally:
+                self._slots.release(); self._release_wake_user(threading.current_thread(), conn)
 
 
 class LocalControlServer:

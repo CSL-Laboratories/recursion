@@ -639,7 +639,7 @@ class InProcessLoopLauncher:
         snap, fl = self._tail_cache.get(run_id, live), self._stdout_flusher
         if snap is None and fl is not None and self._state is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
             rdir = os.path.join(os.fspath(self._state), 'runs', run_id)  # disk is whole now, or answered unavailable
-            if not fl.flush_run(rdir) or fl.has_failed(rdir) or fl.has_failed(run_id): return {'unavailable': 'stdout_flush_failed'}
+            if fl.has_failed(rdir) or fl.has_failed(run_id) or not fl.flush_run(rdir): return {'unavailable': 'stdout_flush_failed'}
         return snap
 
     def _new_writer(self, run_id):

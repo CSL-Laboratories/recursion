@@ -67,6 +67,17 @@ def _int64(value: Any, field: str) -> int:
     return value
 
 
+def _valid_exit_code(value: Any) -> int | None:
+    return value if type(value) is int and -(1 << 63) <= value < (1 << 63) else None
+
+
+def _validate_exit_codes(obs: _Record | None, exit_code: int | None) -> None:
+    if exit_code is not None:
+        _int64(exit_code, "exit_code")
+    if obs is not None and obs.get("exit_code") is not None:
+        _int64(obs["exit_code"], "observed.exit_code")
+
+
 def _sqlite_text(value: Any, field: str) -> str:
     if not isinstance(value, str):
         raise TypeError(field)
@@ -87,13 +98,21 @@ def _prepare_observation(
         raise TypeError("observed and result must be records")
     if cgroup is not None:
         _sqlite_text(cgroup, "cgroup")
-    if exit_code is not None:
-        _int64(exit_code, "exit_code")
-    if observed.get("exit_code") is not None:
-        _int64(observed["exit_code"], "observed.exit_code")
     obs = _copy_record(observed)
+    _validate_exit_codes(obs, exit_code)
     res = _copy_record(result) if result is not None else None
     return obs, res, json.dumps(obs, sort_keys=True), json.dumps(res, sort_keys=True) if res is not None else None
+
+
+@contextlib.contextmanager
+def _shutdown_locks(db_lock: threading.RLock, state_lock: threading.RLock, committing: set[str], run_id: str):
+    with state_lock:
+        if run_id not in committing:
+            yield
+            return
+    # Wait for the writer without holding the state lock it needs to publish.
+    with db_lock, state_lock:
+        yield
 
 
 def _flush_deferred_close(
@@ -332,7 +351,7 @@ class EphemeralSqliteFlusher:
         self._quarantined.append(run_id)
         log.warning("Quarantined ephemeral SQLite snapshot for %r (%s)", run_id, type(exc).__name__)
 
-    def _write_or_isolate(self, pending: dict[str, _Entry], relax: bool) -> None:
+    def _write_or_isolate(self, pending: dict[str, _Entry], relax: bool, popped_durable: set[str]) -> None:
         batch = list(pending.values())
         try:
             self._write_batch(batch, relax)
@@ -341,18 +360,26 @@ class EphemeralSqliteFlusher:
             if not _is_data_error(exc):
                 raise
             if len(batch) == 1:
+                if batch[0][0] in popped_durable:
+                    raise
                 self._quarantine(batch[0][0], exc)
                 return
         # The failed transaction rolled back. Retire each row only after its
         # own commit or quarantine, leaving the uncommitted tail for retry.
+        durable_error: Exception | None = None
         for entry in batch:
             try:
                 self._write_batch([entry], relax)
             except Exception as exc:
                 if not _is_data_error(exc):
                     raise
+                if entry[0] in popped_durable:
+                    durable_error = exc
+                    continue
                 self._quarantine(entry[0], exc)
             del pending[entry[0]]
+        if durable_error is not None:
+            raise durable_error
 
     def flush_locked(self, *, relax: bool) -> None:
         """Drain under the caller's database lock. Producers can enqueue during I/O."""
@@ -367,7 +394,7 @@ class EphemeralSqliteFlusher:
             popped_durable, self._durable_ids = self._durable_ids, set()
         try:
             effective_relax = relax and not popped_durable
-            self._write_or_isolate(pending, effective_relax)
+            self._write_or_isolate(pending, effective_relax, popped_durable)
         except BaseException as exc:
             with self._cond:
                 self._durable_ids.update(rid for rid in popped_durable if rid in pending)

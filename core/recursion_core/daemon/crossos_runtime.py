@@ -485,10 +485,8 @@ class CrossOSDaemonRuntime:
                 with contextlib.suppress(Exception): self._engine_mcp_server.close()
             try:
                 if self._reconciler is not None:
-                    with contextlib.suppress(Exception):
-                        self._reconciler.stop()
-                    with contextlib.suppress(Exception):
-                        self._reconciler.snapshot_before_shutdown()
+                    with contextlib.suppress(Exception): self._reconciler.stop()
+                    with contextlib.suppress(Exception): self._reconciler.snapshot_before_shutdown()
                 if self.gui is not None:
                     with contextlib.suppress(Exception):
                         self.gui.__exit__(None, None, None)
@@ -496,6 +494,10 @@ class CrossOSDaemonRuntime:
                 if self._host_persistence_handler is not None:
                     with contextlib.suppress(Exception):
                         self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
+                # a terminal observation landing during adapter/launcher teardown still reaches registry.close()
+                flush_fn = getattr(self._daemon, "flush_pending", None) or getattr(getattr(self._daemon, "registry", None), "flush_pending", None)
+                if callable(flush_fn):
+                    with contextlib.suppress(Exception): flush_fn()
                 teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
                     teardown_composition(

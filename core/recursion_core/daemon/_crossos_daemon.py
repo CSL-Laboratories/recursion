@@ -229,11 +229,15 @@ class CrossOSDaemonRegistry:
                 and not self._registry.is_durable_inproc(run_id)
                 and self._registry.enqueue_ephemeral_observation(run_id, observed=observed, result=result, cgroup=row.unit)
             )
-            self._pending_persist.discard(run_id)
-            self._in_mem.pop(run_id)
             if enqueued:
+                self._pending_persist.discard(run_id)
+                self._in_mem.pop(run_id)
                 return True
         self._registry.save_observation(run_id, observed=observed, result=result, cgroup=row.unit)
+        with self._lock:
+            if self._in_mem.get(run_id) is row:
+                self._pending_persist.discard(run_id)
+                self._in_mem.pop(run_id)
         return True
 
     def _save_pending(self, rid: str, row: CrossOSObservedRow) -> None:

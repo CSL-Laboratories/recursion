@@ -437,7 +437,7 @@ class _CoalescedStdoutFlusher:
 
     def _mark_failed_locked(self, key: str, *, retired: bool = False) -> None:
         self._retire_failed_locked(key)
-        if not retired: self._active_failed.add(key)  # pinned until finalize_run or close
+        if not retired: self._active_failed.add(key)  # pinned until finalize_run
         self._fail_count, self._fail_seq = self._fail_count + 1, self._fail_seq + 1
 
     def _is_failed_locked(self, key: str) -> bool:
@@ -494,20 +494,22 @@ class _CoalescedStdoutFlusher:
             if ok and total > 0: cache.put(run_id, total, lines)
             else: cache.invalidate(run_id)
 
-    def flush_run(self, run_dir: Any) -> bool:
-        """Write ``run_dir``'s queued bytes now, after any in-flight write of it; False once any write of it failed."""
+    def flush_run(self, run_dir: Any, *, timeout_s: float = 0.25) -> bool:
+        """Write ``run_dir``'s queued bytes now; False once any write of it failed or the lock stays busy past ``timeout_s``."""
         if run_dir is None: return False
         key = os.fspath(run_dir)
         with self._cond:
-            if key not in self._pending and key not in self._in_flight_keys: return not self._is_failed_locked(key)
-        with self._write_lock:  # waits out an in-flight write of ``key``
+            if self._is_failed_locked(key): return False
+            if key not in self._pending and key not in self._in_flight_keys: return True
+        if not self._write_lock.acquire(timeout=max(0.0, float(timeout_s))): return False  # waits out an in-flight write
+        try:
             with self._cond:
                 entry = self._pending.pop(key, None)
                 if entry is None: return not self._is_failed_locked(key)
-                self._count, self._pending_bytes = len(self._pending), self._pending_bytes - len(entry[0])
-                batch = {key: entry}
+                self._count, self._pending_bytes, batch = len(self._pending), self._pending_bytes - len(entry[0]), {key: entry}
                 self._start_locked(batch)
             return self._write_batch_locked(batch) and not self.has_failed(key)
+        finally: self._write_lock.release()
 
     def drain(self, timeout_s: float = 5.0) -> bool:
         """Block until everything enqueued before the call is on disk; False on timeout (an inline write that
@@ -543,21 +545,21 @@ class _CoalescedStdoutFlusher:
                 had_failure = self._fail_seq > start_fail
         return done_ok and not had_failure
 
-    def close(self, timeout_s: float = 5.0) -> None:
-        """Stop the worker and write every pending append before returning."""
+    def close(self, timeout_s: float = 2.0) -> None:
+        """Stop the worker and flush pending appends; one deadline bounds join and write lock (failures stay pinned)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._cond:
-            self._closed = True
-            worker = self._thread
+            self._closed, worker = True, self._thread
             self._cond.notify_all()
-        if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, float(timeout_s)))
+        if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, deadline - time.monotonic()))
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
             stopped = self._thread is None
-        with self._write_lock:
+        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())): return  # wedged: keep _dir_opener
+        try:
             self._flush_pending_locked()
             if stopped: self._dir_opener = None
-        with self._cond:  # active failures retire into the bounded LRU
-            for key in list(self._active_failed): self._retire_failed_locked(key)
+        finally: self._write_lock.release()
 
 
 class _OutputTailCache:

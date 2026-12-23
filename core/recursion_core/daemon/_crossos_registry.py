@@ -32,7 +32,8 @@ from recursion_core.daemon._crossos_proc import (
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
     EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
-    _meta_row_args, _nonblocking_sqlite, _prepare_observation, _retry_close, _validate_run_record, _write_rows,
+    _meta_row_args, _nonblocking_sqlite, _prepare_observation, _retry_close, _shutdown_locks,
+    _valid_exit_code, _validate_exit_codes, _validate_run_record, _write_rows,
 )
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
@@ -60,10 +61,9 @@ def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     obs = meta.get("observed") if isinstance(meta, dict) else None
     if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
         return None
-    raw_ec = obs.get("exit_code")
-    if type(raw_ec) is not int:
-        raw_ec = meta.get("exit_code")
-    ec = raw_ec if type(raw_ec) is int else None
+    ec = _valid_exit_code(obs.get("exit_code"))
+    if ec is None:
+        ec = _valid_exit_code(meta.get("exit_code"))
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
                               bool(obs.get("stop_requested")), ec)
 
@@ -359,6 +359,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                          result: dict[str, Any] | None = None, exit_code: int | None = None,
                          cgroup: str | None = None) -> None:
         obs = _copy_record(observed) if observed is not None else None
+        _validate_exit_codes(obs, exit_code)
         res = _copy_record(result) if result is not None else None
         obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
         res_s = json.dumps(res, sort_keys=True) if res is not None else None
@@ -368,15 +369,13 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
             if obs is not None: cur["observed"] = obs
             if res is not None: cur["result"] = res
-            if exit_code is not None: cur["exit_code"] = int(exit_code)
+            if exit_code is not None: cur["exit_code"] = exit_code
             self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s)
 
     def _persist_meta_locked(self, run_id: str, cur: dict, *, commit: bool = True,
                              obs_s: str | None = None, res_s: str | None = None) -> None:
-        if self._conn is None:
-            if self._store_dead:
-                raise events_db.StoreError("store_closed")
-            return
+        if self._closed or self._conn is None:
+            raise events_db.StoreError("store_closed", "runs_db_closed")
         args = _meta_row_args(run_id, cur, obs_s, res_s)
         if not commit:
             self._conn.execute(_META_UPSERT, args)
@@ -419,11 +418,12 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def _enqueue_observation(self, run_id: str, observed: dict, result: dict | None, exit_code: int | None,
                              cgroup: str | None, *, shutdown: bool, durable: bool = False) -> bool:
         obs, res, obs_s, res_s = _prepare_observation(observed, result, exit_code, cgroup)
-        with self._state_lock:
+        with (_shutdown_locks(self._db_lock, self._state_lock, self._committing_meta, run_id)
+              if shutdown else self._state_lock):
             if self._closed or self._store_dead:
                 raise events_db.StoreError("store_closed")
             must_sync = not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs
-            if run_id in self._committing_meta or (must_sync and not shutdown):
+            if not shutdown and (must_sync or run_id in self._committing_meta):
                 return False
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup

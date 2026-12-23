@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
 import threading
-from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,10 +21,46 @@ FILE_RENAME_INFORMATION = 10
 FILE_DISPOSITION_INFORMATION = 13
 _BIND_LOCK = threading.RLock()
 _BOUND_SET_INFO = None
+_CT_CACHE = None
+
+
+def _ct_types():
+    """Load ctypes and Win32 struct definitions lazily so cold imports stay ctypes-free."""
+    global _CT_CACHE
+    if _CT_CACHE is not None:
+        return _CT_CACHE
+    with _BIND_LOCK:
+        if _CT_CACHE is not None:
+            return _CT_CACHE
+        import ctypes
+        from ctypes import wintypes
+
+        class _FileRenameInfoHead(ctypes.Structure):
+            _fields_ = [
+                ("ReplaceIfExists", wintypes.BOOLEAN),
+                ("RootDirectory", wintypes.HANDLE),
+                ("FileNameLength", ctypes.c_ulong),
+                ("FileName", ctypes.c_wchar * 1),
+            ]
+
+        class _FileDispositionInfo(ctypes.Structure):
+            _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+        _CT_CACHE = (ctypes, wintypes, _FileRenameInfoHead, _FileDispositionInfo)
+        return _CT_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_FileRenameInfoHead":
+        return _ct_types()[2]
+    if name == "_FileDispositionInfo":
+        return _ct_types()[3]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _file_id(handle: int) -> bytes | None:
     """Capture volume and file ID while the slot still excludes rename and deletion."""
+    ctypes = _ct_types()[0]
     from recursion_core.win32 import _api as wapi
 
     fid = wapi._FILE_ID_INFO()
@@ -45,6 +79,7 @@ class RenameCapableTempFile:
     def __post_init__(self) -> None:
         # Minted off the publication path. A failed close can be reported after rename.
         if is_native_win32() and isinstance(self.handle, int) and not isinstance(self.handle, bool) and self.handle:
+            ctypes = _ct_types()[0]
             try:
                 object.__setattr__(self, "_identity", _file_id(self.handle))
             except (OSError, TypeError, ctypes.ArgumentError):
@@ -54,6 +89,7 @@ class RenameCapableTempFile:
         """Confirm rollback only after closing the verified file with deletion pending."""
         if self._identity is None or (dir_handle is None and path is None):
             return False
+        ctypes = _ct_types()[0]
         from recursion_core.win32 import _api as wapi
 
         opened_dir = candidate = None
@@ -88,19 +124,6 @@ class RenameCapableTempFile:
         return marked and closed
 
 
-class _FileRenameInfoHead(ctypes.Structure):
-    _fields_ = [
-        ("ReplaceIfExists", wintypes.BOOLEAN),
-        ("RootDirectory", wintypes.HANDLE),
-        ("FileNameLength", ctypes.c_ulong),
-        ("FileName", ctypes.c_wchar * 1),
-    ]
-
-
-class _FileDispositionInfo(ctypes.Structure):
-    _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
-
-
 def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | None:
     if not dir_handle:
         return None
@@ -124,6 +147,7 @@ def unwrap_win32_handle(handle: Any) -> int | None:
 def ensure_nt_set_information_file(wapi: Any) -> Any:
     """Bind once per Win32 backend. Never share a request buffer or I/O status block."""
     global _BOUND_SET_INFO
+    ctypes, wintypes, _, _ = _ct_types()
     with _BIND_LOCK:
         fn = wapi._ntdll.NtSetInformationFile
         if fn is not _BOUND_SET_INFO:
@@ -151,15 +175,16 @@ def rename_temp_handle_in_place(
         return False
     if not 0 < len(utf16_bytes) <= 0xFFFF:
         return False
+    ctypes, _, rename_head_cls, _ = _ct_types()
     from recursion_core.win32 import _api as wapi
 
     if raw_h == wapi._INVALID:
         return False
-    filename_offset = _FileRenameInfoHead.FileName.offset
+    filename_offset = rename_head_cls.FileName.offset
     # Even a single WCHAR needs the full padded structure. FileNameLength excludes padding.
-    buf_len = max(ctypes.sizeof(_FileRenameInfoHead), filename_offset + len(utf16_bytes))
+    buf_len = max(ctypes.sizeof(rename_head_cls), filename_offset + len(utf16_bytes))
     buf = ctypes.create_string_buffer(buf_len)
-    head = _FileRenameInfoHead(1 if replace_if_exists else 0, None, len(utf16_bytes))
+    head = rename_head_cls(1 if replace_if_exists else 0, None, len(utf16_bytes))
     ctypes.memmove(buf, ctypes.byref(head), filename_offset)
     ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))
     iosb = wapi._IO_STATUS_BLOCK()
@@ -175,11 +200,12 @@ def mark_handle_delete_on_close(handle: Any) -> bool:
     raw_h = unwrap_win32_handle(handle)
     if not raw_h:
         return False
+    ctypes, _, _, disp_cls = _ct_types()
     from recursion_core.win32 import _api as wapi
 
     if raw_h == wapi._INVALID:
         return False
-    info = _FileDispositionInfo(1)
+    info = disp_cls(1)
     iosb = wapi._IO_STATUS_BLOCK()
     set_info = ensure_nt_set_information_file(wapi)
     try:

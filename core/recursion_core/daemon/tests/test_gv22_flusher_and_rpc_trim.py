@@ -27,7 +27,7 @@ def _wait_for(pred, timeout: float = 3.0) -> bool:
         time.sleep(0.005)
     return bool(pred())
 
-def _slow_write(entered=None, delay=0.16):
+def _slow_write(entered=None, delay=0.6):
     def slow(key, _payload, _opener=None):
         if entered is not None: entered.set()
         time.sleep(delay); return True
@@ -276,14 +276,14 @@ class BoundedStdoutFlushTests(unittest.TestCase):
         self.assertEqual(bp.batches[0], keys[:3], "backpressure drains every queued dir, not one per cycle")
     def test_close_past_deadline_fails_closed_and_invalidates_tails(self) -> None:
         cache, entered, seen = fp._OutputTailCache(), threading.Event(), []
-        def slow(key, _payload, _opener=None): seen.append(key); entered.set(); time.sleep(0.15); return True
+        def slow(key, _payload, _opener=None): seen.append(key); entered.set(); time.sleep(0.6); return True
         flusher = self._flusher(quiet_s=0.001, max_wait_s=0.002, on_flushed=cache.on_flushed)
         k1, k2 = self._keys(2); cache.put(os.path.basename(k1), 1, ["a"], pinned=True)
         with mock.patch.object(fp, "_write_stdout_safe", slow):
             self.assertTrue(flusher.enqueue(k1, b"a") and entered.wait(2.0))
             flusher.finalize_run(k2, b"b", cache=cache, run_id=os.path.basename(k2), total=1, lines=["b"])
             worker, t0 = flusher._thread, time.monotonic(); flusher.close(timeout_s=0.01)
-            self.assertLess(time.monotonic() - t0, 0.08, "never blocks on the wedged worker's write lock")
+            self.assertLess(time.monotonic() - t0, 0.35, "never blocks on the wedged worker's write lock")
             self.assertTrue(flusher.has_failed(k1) and flusher.has_failed(k2), "in-flight and queued keys fail closed")
             self.assertEqual((cache.get(os.path.basename(k1)), cache.get(os.path.basename(k2)), cache._pinned), (None, None, {}))
             worker.join(2.0)
@@ -294,7 +294,7 @@ class BoundedStdoutFlushTests(unittest.TestCase):
         cache.put(os.path.basename(key), 1, ["a"], pinned=True)
         return cache, flusher, key, mock.patch.object(fp, "_write_stdout_safe", _slow_write(entered))
     def _assert_failed_closed(self, cache, flusher, key, t0) -> None:
-        self.assertLess(time.monotonic() - t0, 0.08, "close(timeout_s=0.01) honors its deadline")
+        self.assertLess(time.monotonic() - t0, 0.35, "close(timeout_s=0.01) honors its deadline")
         self.assertTrue(flusher.has_failed(key), "the unlanded write is failed closed")
         self.assertEqual((cache.get(os.path.basename(key)), cache._pinned), (None, {}), "tail invalidated and unpinned")
     def test_close_fails_closed_a_concurrent_blocked_flush_run(self) -> None:

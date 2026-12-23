@@ -168,34 +168,24 @@ class CrossOSPluginComposeWiring(unittest.TestCase):
                 else:
                     tampered = cfg["artifact_path"].read_bytes() + b"# tampered\n"
                     _write_protected_file(cfg["pkg_dir"], "plugin.py", tampered)
-                # Linux PluginHost contract: a bad signature loads the plugin unsigned with zero permissions.
-                linux_unsigned = _LINUX and expected == "signature_invalid"
+                # GV-22: every OS refuses a present-but-invalid signature before any plugin code runs.
                 with self._compose(cfg["config_dir"], {"gil_probe": FakeGilProbe([False])}, tag=f"_{idx}") as rt:
                     plugins_reg = self._assert_binding(rt)
                     self.assertIsNone(rt.plugins.health.poisoned)
-                    if linux_unsigned:
-                        loaded = _active(rt.plugins)
-                        self.assertEqual(len(loaded), 1, loaded)
-                        self.assertEqual((loaded[0].trust, tuple(loaded[0].permissions)), ("unsigned", ()))
-                    else:
-                        self.assertFalse(marker.exists(), "tampered plugin code executed")
-                        self.assertEqual(_active(rt.plugins), [])
+                    self.assertFalse(marker.exists(), "tampered plugin code executed")
+                    self.assertEqual(_active(rt.plugins), [])
                     with rt.checked_api() as api:
-                        if not linux_unsigned:
-                            inv = api.call("plugin.list", {})
-                            refused = [p for p in inv["plugins"] if p["state"] == "refused"]
-                            self.assertTrue(refused, inv)
-                            self.assertFalse(any(p["state"] == "loaded" for p in inv["plugins"]), inv)
-                            rows = _plugin_rows(api.call("route.list", {}))
-                            self.assertTrue(rows and not any(r["configured"] for r in rows), rows)
-                            if not _LINUX:
-                                self.assertEqual([p["code"] for p in refused], [expected], refused)
-                                self.assertTrue(any(f"refused: {expected}" in r["blocker"] for r in rows), rows)
+                        inv = api.call("plugin.list", {})
+                        refused = [p for p in inv["plugins"] if p["state"] == "refused"]
+                        self.assertEqual([p["code"] for p in refused], [expected], inv)
+                        self.assertFalse(any(p["state"] == "loaded" for p in inv["plugins"]), inv)
+                        rows = _plugin_rows(api.call("route.list", {}))
+                        self.assertTrue(rows and not any(r["configured"] for r in rows), rows)
+                        self.assertTrue(any(f"refused: {expected}" in r["blocker"] for r in rows), rows)
                         self._assert_refused_live(api)
                         self._assert_codemode_ok(api)
                     self.assertFalse(plugins_reg.has_unmanaged_tools())
-                if not linux_unsigned:
-                    self.assertFalse(marker.exists())
+                self.assertFalse(marker.exists())
                 self.assertEqual(_win32_qos._GC_ACTIVE, 0)
 
     def test_revoked_developer_key_refuses_before_exec(self) -> None:
@@ -219,16 +209,14 @@ class CrossOSPluginComposeWiring(unittest.TestCase):
                                    plugin_options={"gil_probe": FakeGilProbe([False])}) as rt:
             self.assertEqual(os.path.normcase(os.path.abspath(rt.state_dir)), os.path.normcase(os.path.abspath(eff_state)))
             self._assert_binding(rt)
-            if _LINUX:
-                loaded = _active(rt.plugins)
-                self.assertEqual(len(loaded), 1, loaded)
-                self.assertEqual((loaded[0].trust, tuple(loaded[0].permissions)), ("unsigned", ()))
-            else:
-                self.assertEqual(tuple(rt.plugins.loader.active_plugins()), ())
-                self.assertIn("signer_key_revoked", rt.plugins.records[0]["detail"])
-                self.assertFalse(marker.exists(), "revoked plugin code executed")
+            self.assertEqual(_active(rt.plugins), [])
+            self.assertEqual(rt.plugins.records[0]["state"], "refused", rt.plugins.records)
+            self.assertEqual(rt.plugins.records[0]["code"], "signature_invalid", rt.plugins.records)
+            self.assertIn("signer_key_revoked", rt.plugins.records[0]["detail"])
+            self.assertFalse(marker.exists(), "revoked plugin code executed")
             with rt.checked_api() as api:
                 self._assert_refused_live(api)
+        self.assertFalse(marker.exists(), "revoked plugin code executed")
         self.assertEqual(_win32_qos._GC_ACTIVE, 0)
 
     def test_missing_revocation_store_after_published_generation_refuses(self) -> None:

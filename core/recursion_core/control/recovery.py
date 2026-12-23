@@ -2108,33 +2108,30 @@ CATALOGUE = {
             "K6",
         ),
     ),
+    "signature_missing": (
+        _O,
+        "This runtime requires a signed plugin. The signature file is missing, so the plugin was refused.",
+        ("say:Get a signed release of the plugin from a developer whose key is in trusted_keys.",),
+    ),
     "signature_invalid": (
         _O,
-        "A plugin's signature does not verify against its key, so it was not loaded as signed.",
-        (
-            "say:Reinstall the plugin from its signed package.",
-        ),
+        "The plugin signature could not establish trusted execution, so the daemon refused the plugin.",
+        ("say:Reinstall the plugin from its signed package.",),
     ),
     "signer_not_on_trusted_list": (
         _O,
-        "The plugin's signing key is not in trusted_keys, so it was not loaded as signed.",
-        (
-            "say:Install only plugins signed by a key in trusted_keys of the plugin install.json.",
-        ),
+        "The developer key is outside this installation's trusted keys, so the daemon refused the signed package.",
+        ("say:Install only plugins signed by a key in trusted_keys of the plugin install.json.",),
     ),
     "signer_key_revoked": (
         _O,
-        "The plugin's signing key is revoked, so it was not loaded as signed.",
-        (
-            "say:Get a release signed by a key that is not revoked.",
-        ),
+        "The developer key has been revoked, so the daemon refused to load code under that key.",
+        ("say:Get a release signed by a key that is not revoked.",),
     ),
     "signer_key_id_collision": (
         _O,
-        "A trusted key shares the plugin key's id but is another key, so the plugin was not loaded as signed.",
-        (
-            "say:Compare trusted_keys in the plugin install.json with the developer's published key.",
-        ),
+        "The declared developer key differs from the trusted key with the same id, so the daemon refused the package.",
+        ("say:Compare trusted_keys in the plugin install.json with the developer's published key.",),
     ),
     "commit_outcome_unknown": (
         _O,
@@ -3013,6 +3010,7 @@ INDIRECT = {
     "state_home_elsewhere": "control/commands/setup.py",
     "breaker_connection_unrepresentable": "daemon/control_adapter.py",
     "breaker_model_unrepresentable": "daemon/control_adapter.py",
+    "signature_missing": "plugin_security/_signature_policy.py",
     "signature_invalid": "plugin_security/manifest.py",
     "signer_not_on_trusted_list": "plugin_security/manifest.py",
     "signer_key_revoked": "plugin_security/manifest.py",

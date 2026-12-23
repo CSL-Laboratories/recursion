@@ -384,11 +384,16 @@ class SignedPackageContentTests(HostCase):
         os.chmod(self.package / 'lib' / 'data.txt', 0o666)
         loaded = self.load(trusted=False)
         self.assertEqual((loaded.trust, loaded.package_verified, loaded.module.VALUE), ('unsigned', False, 'changed'))
+        # GV-22: the daemon host refuses a present signature that does not verify under a trusted key
+        # (here: no key is trusted) before any of the package's code runs.
+        self.marker.unlink()
         self.forget()
         fx.write_install(self.config, trusted={})
-        record, = self.host().records
-        self.assertEqual((record['state'], record['trust'], record['verified']),
-                         ('loaded', 'unsigned', plugins.VERIFIED_ENTRY_UNSIGNED))
+        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR'):
+            record, = self.host().records
+        self.assertEqual((record['state'], record['code'], record['detail']),
+                         ('refused', 'signature_invalid', 'signer_not_on_trusted_list'))
+        self.assertFalse(self.marker.exists(), 'plugin code ran behind an untrusted signature')
 
     def test_a_signed_manifest_that_lists_no_file_says_only_plugin_py_was_checked(self):
         shutil.rmtree(self.package)

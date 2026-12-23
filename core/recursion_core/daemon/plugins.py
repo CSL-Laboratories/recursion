@@ -2,8 +2,9 @@
 
 Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 4.1 (plugins run in the daemon's process, with
 checks the developer sees), 4.2 (approval gate and breaker), 4.3 (signed means signed by a key on
-this install's trusted list; a plugin that fails the signature check loads as unsigned; grants are
-bound to the artifact digest and the signing key) and 3.5 (plugins contribute panels).
+this install's trusted list; by default (``ALLOW_MISSING``) a plugin with no signature loads unsigned, while a
+failed present signature or a revoked developer key is refused; ``require_signed=True`` selects
+``REQUIRE_SIGNED``; grants are bound to the artifact digest and the signing key) and 3.5 (panels).
 
 The daemon never imports a plugin module by name. ``PluginHost`` reads each installed plugin as
 bytes and hands them to ``plugin_security.PluginLoader``, which checks the manifest, the artifact
@@ -17,7 +18,7 @@ the root, owned by this user or by root and not group- or other-writable (``plug
 
     $XDG_CONFIG_HOME/recursion/plugins/install.json      trusted keys, grants, reserved effects
     $XDG_CONFIG_HOME/recursion/plugins/<name>/manifest.json   canonical csl-plugin-manifest/vNext bytes
-    $XDG_CONFIG_HOME/recursion/plugins/<name>/manifest.sig    hex Ed25519 signature (absent: unsigned)
+    $XDG_CONFIG_HOME/recursion/plugins/<name>/manifest.sig    hex Ed25519 signature (absent: unsigned, or refused under require_signed)
     $XDG_CONFIG_HOME/recursion/plugins/<name>/plugin.py       the artifact the manifest's digest names
     $XDG_CONFIG_HOME/recursion/plugins/<name>/<listed path>   csl-plugin-manifest/1: every other listed file, nothing else
 
@@ -79,9 +80,9 @@ from recursion_core.gui.client import ACTIONS, READS
 from recursion_core.gui.panels import panel_registry
 from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth, CoreService, GilProbe, Grant,
                                             PluginLoader, Refused, ReservedEffects, TrustStore)
+from recursion_core.plugin_security._signature_policy import ALLOW_MISSING, REQUIRE_SIGNED, decode_signature_bytes
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
-from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
-from recursion_core.plugin_security.manifest import parse_manifest
+from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS, parse_manifest
 from recursion_core.plugin_security.signing import backend_available, unavailable_reason
 from recursion_core.plugin_security import stores
 
@@ -912,7 +913,9 @@ class PluginHost:
 
     def __init__(self, config_dir, state_dir, breaker=None, *, plugin_dirs=(), verification_available=None,
                  gil_probe=None, clock=time.time, operator_deadline_s=OPERATOR_DEADLINE_S,
-                 operator_turn_wait_s=OPERATOR_TURN_WAIT_S):
+                 operator_turn_wait_s=OPERATOR_TURN_WAIT_S, require_signed=False):
+        if type(require_signed) is not bool:
+            raise ValueError('require_signed must be a bool')
         require_launcher_platform()  # Windows: typed PlatformUnsupported; no plugin file is opened
         self._config, self._state = Path(config_dir) / PLUGINS_DIR, Path(state_dir)
         self._gil = gil_probe if gil_probe is not None else GilProbe()
@@ -996,7 +999,8 @@ class PluginHost:
             log.error('no plugin can load: revocation_store_invalid: %s', type(exc).__name__)
             self._refuse_all(sources, 'revocation_store_invalid', type(exc).__name__)
             return
-        self.loader = PluginLoader(self._trust, install['grants'], install['reserved'], self.health, self._gil)
+        self.loader = PluginLoader(self._trust, install['grants'], install['reserved'], self.health, self._gil,
+                                   signature_policy=REQUIRE_SIGNED if require_signed else ALLOW_MISSING)
         self._compose_core(install, breaker)
         for source in sources:
             self.records.append(self._load(source))
@@ -1148,25 +1152,23 @@ class PluginHost:
         if breaker is None:
             return  # no durable breaker store: there is no core boundary to hand a plugin
         self.core = CoreService(loader=self.loader, gate=self.gate, breaker=breaker, health=self.health,
-                                authority=self.authority, effect_permissions=EFFECT_PERMISSIONS,
-                                authority_required=AUTHORITY_REQUIRED)
+                                authority=self.authority, effect_permissions=EFFECT_PERMISSIONS, authority_required=AUTHORITY_REQUIRED)
 
     # -- one plugin -----------------------------------------------------------------------------
     def _load(self, source):
-        record = {'source': str(source), 'plugin_id': None, 'state': 'refused', 'code': None, 'detail': '',
-                  'findings': []}
+        record = {'source': str(source), 'plugin_id': None, 'state': 'refused', 'code': None, 'detail': '', 'findings': []}
         # Loads are serial (the constructor's loop; the loader holds its own lock), so the modules
         # that appear between here and the end of this load were first imported for this plugin.
         before = set(sys.modules)
         try:
-            refusal = self._directory_refusal(source)
-            if refusal is not None:
+            if (refusal := self._directory_refusal(source)) is not None:
                 raise refusal
             directory = self._open(source)
             manifest = _read_owned(source / MANIFEST, MAX_MANIFEST_BYTES, within=directory)
             artifact = _read_owned(source / ARTIFACT, MAX_ARTIFACT_BYTES, missing_ok=True, within=directory)
             signature = _read_owned(source / SIGNATURE, 4096, missing_ok=True, within=directory)
-            signature = None if signature is None else signature.decode('ascii', 'replace').strip()
+            try: signature = decode_signature_bytes(signature)
+            except Refused as exc: self.loader.refuse_invalid_signature(exc.code, exc.detail)
             # The label is for these manifest bytes. Any other digest is not this manifest's label.
             label = self._labels.get(hashlib.sha256(manifest).hexdigest())
             # The loader is handed the judged folder itself (its descriptor), never its path.
@@ -1174,15 +1176,13 @@ class PluginHost:
         except (PluginRefused, Refused) as exc:
             findings = list(self.loader.last_findings) if isinstance(exc, Refused) else []
             record.update(code=exc.code, detail=exc.detail,
-                          findings=findings + self._import_findings(before)
-                          + [_finding(exc.code, 'refuse', exc.detail)])
+                          findings=findings + self._import_findings(before) + [_finding(exc.code, 'refuse', exc.detail)])
             manifest_ok = next((f for f in findings if f.get('code') == 'manifest_ok'), None)
             if manifest_ok is not None:
                 record['plugin_id'] = manifest_ok.get('detail')
             repair = getattr(exc, 'repair', None)
             log.error('plugin at %s refused: %s%s; the daemon runs without it', source, exc,
-                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair
-                      else '')
+                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair else '')
             return record
         record.update(plugin_id=loaded.plugin_id, state='loaded', code=None, trust=loaded.trust,
                       signer_key_id=loaded.signer_key_id, registry_label=loaded.registry_label,

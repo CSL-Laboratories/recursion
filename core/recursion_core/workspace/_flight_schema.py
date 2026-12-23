@@ -688,14 +688,17 @@ def _extract_run_id(params: Any, answer: Mapping[str, Any]) -> str | None:
 
 def _run_terminal_state(method: str, answer: Mapping[str, Any]) -> tuple[str | None, bool]:
     code = answer.get("code")
+    run = answer.get("run")
+    observed = run.get("observed") if isinstance(run, Mapping) else None
+    obs_detail = observed.get("detail") if isinstance(observed, Mapping) else None
+    if obs_detail == "result_publish_failed":
+        return "result_publish_failed", True
     if method == "run.start" and code == "start_failed":
         return "start_failed", True
     if method == "run.stop" and code == "stopped":
         return "stopped", False
-    run = answer.get("run")
     if isinstance(run, Mapping):
         state = run.get("state")
-        observed = run.get("observed")
         obs_state = observed.get("state") if isinstance(observed, Mapping) else None
         result = run.get("result")
         result_error = isinstance(result, Mapping) and result.get("status") == "error"

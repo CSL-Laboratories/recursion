@@ -1,9 +1,4 @@
-"""Cross-OS live local daemon runtime and native doctor for Windows, macOS, and Linux.
-
-Composes a real local Recursion daemon natively without Linux systemd/cgroup v2:
-* Durable WAL ``EventStore`` (``open_crossos_event_store``) and ``HostPersistenceService`` lock.
-* Live ``LocalControlServer`` (``AF_UNIX`` on POSIX; authenticated ``127.0.0.1`` + Win32 DACL).
-* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``."""
+"""Native local daemon runtime and read-only doctor for Windows, macOS, and Linux."""
 
 from __future__ import annotations
 
@@ -68,13 +63,8 @@ class _CrossOSStarter:
 
     supports_workspace_dir = True
 
-    def __init__(
-        self,
-        routes: Mapping[str, Any] | None = None,
-        *,
-        kill_tree: CrossOSKillTree | None = None,
-        reconciler: CrossOSExitReconciler | None = None,
-    ) -> None:
+    def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: CrossOSKillTree | None = None,
+                 reconciler: CrossOSExitReconciler | None = None) -> None:
         self._routes = dict(routes or {})
         self._kill_tree = kill_tree
         self._reconciler = reconciler
@@ -84,6 +74,7 @@ class _CrossOSStarter:
         self._result_observers = ResultObserverRegistry()
         self._result_lock = threading.Lock()
         self._notified_results: set[str] = set()
+        self._notifying_results: set[str] = set()
         self._pid_lock = threading.Lock()
         self._active_pids: set[int] = set()
 
@@ -101,22 +92,64 @@ class _CrossOSStarter:
             self.results[run_id] = dict(result)
             self._notified_results.add(run_id)
 
-    def record_result_and_notify(self, run_id: str, result: Mapping[str, Any]) -> None:
-        payload = dict(result)
+    def _has_recorded_result_locked(self, run_id: str) -> bool:
+        if run_id in self._notified_results or run_id in self._notifying_results or run_id in self.results:
+            return True
+        rs = self._route_starter
+        if rs is None:
+            return False
+        with getattr(rs, "_lock", contextlib.nullcontext()):
+            return run_id in getattr(rs, "results", ())
+
+    def has_recorded_result(self, run_id: str) -> bool:
         with self._result_lock:
-            self.results[run_id] = payload
-            if run_id in self._notified_results:
+            return self._has_recorded_result_locked(run_id)
+
+    def claim_result(self, run_id: str, result: Mapping[str, Any]) -> bool:
+        with self._result_lock:
+            if self.has_active_route_worker(run_id) or self._has_recorded_result_locked(run_id):
+                return False
+            self.results[run_id] = dict(result)
+            return True
+
+    def unclaim_result(self, run_id: str, result: Mapping[str, Any]) -> None:
+        with self._result_lock:
+            if (run_id not in self._notified_results and run_id not in self._notifying_results
+                    and self.results.get(run_id) == result):
+                self.results.pop(run_id, None)
+
+    def record_result_and_notify(self, run_id: str, result: Mapping[str, Any]) -> None:
+        payload, notified = dict(result), False
+        with self._result_lock:
+            if run_id in self._notified_results or run_id in self._notifying_results:
                 return
-            self._notified_results.add(run_id)
-        if callable(self._revoke_grant):
-            self._revoke_grant(run_id)
-        persisted = (
-            self._daemon_registry.persist_in_process_result(run_id, payload)
-            if self._daemon_registry is not None else False
-        )
-        if not persisted and self._reconciler is not None:
-            self._reconciler._registry.save_observation(run_id, observed=None, result=payload)
-        self._result_observers.notify(run_id, payload)
+            self.results.setdefault(run_id, payload)
+            payload = self.results[run_id]
+            self._notifying_results.add(run_id)
+        try:
+            try:
+                if callable(self._revoke_grant):
+                    self._revoke_grant(run_id)
+            except Exception:
+                log.warning("grant revocation failed for %s", run_id, exc_info=True)
+            try:
+                reg = self._daemon_registry
+                persisted = reg is not None and reg.persist_in_process_result(run_id, payload)
+                if not persisted and self._reconciler is not None:
+                    self._reconciler._registry.save_observation(run_id, observed=None, result=payload)
+            except Exception:
+                log.warning("result metadata write failed for %s", run_id, exc_info=True)
+            self._result_observers.notify(run_id, payload)
+            notified = True
+        finally:
+            with self._result_lock:
+                self._notifying_results.discard(run_id)
+                if notified:
+                    self._notified_results.add(run_id)
+
+    def is_inproc_publishing(self, run_id: str) -> bool:
+        fn = getattr(self._route_starter, "is_inproc_publishing", None)
+        return callable(fn) and fn(run_id) is True
 
     def has_active_route_worker(self, run_id: str) -> bool:
         return self._route_starter is not None and self._route_starter.active(run_id)
@@ -149,14 +182,10 @@ class _CrossOSStarter:
             if ws_hint is not None and "workspace_dir" not in safe_params:
                 safe_params["workspace_dir"] = ws_hint
             if isinstance(safe_params.get("env"), Mapping):
-                safe_params["env"] = {
-                    k: v for k, v in safe_params["env"].items() if k not in _STRIPPED_CHILD_ENV_KEYS
-                }
+                safe_params["env"] = {k: v for k, v in safe_params["env"].items() if k not in _STRIPPED_CHILD_ENV_KEYS}
             launched = dict(launcher(safe_params))
-            iso = launched.pop("isolated", None)
-            proc = launched.pop("process", None)
-            term_primary = launched.pop("terminate", None)
-            term_fallback = launched.pop("request_stop", None)
+            iso, proc = launched.pop("isolated", None), launched.pop("process", None)
+            term_primary, term_fallback = launched.pop("terminate", None), launched.pop("request_stop", None)
             term_fn = term_primary or term_fallback
             alive_fn = launched.pop("is_alive", None)
             if isinstance(iso, IsolatedProcess) and proc is None:
@@ -175,24 +204,16 @@ class _CrossOSStarter:
                     owned_job: int | None = None
                     job_name: str | None = None
                     verified_pgid: int | None = None
-                    claimed = False
-                    os_registered = False
+                    claimed = os_registered = False
                     create_time: str | None = None
                     try:
                         if isinstance(iso, IsolatedProcess):
                             proc, owned_job, _iso_pgid = iso.claim()
                             claimed = True
-                            create_time = iso.create_time
-                            job_name = iso.job_name
-                            if is_native_win32():
-                                if owned_job is None:
-                                    raise RuntimeError("isolated_job_required")
-                            elif os.name != "nt":
-                                verified_pgid = verify_posix_process_group(proc)
-                            else:
-                                raise RuntimeError("process_tree_isolation_unavailable")
-                        elif is_native_win32():
-                            raise RuntimeError("isolated_job_required")
+                            create_time, job_name = iso.create_time, iso.job_name
+                        if is_native_win32():
+                            if owned_job is None:
+                                raise RuntimeError("isolated_job_required")
                         elif os.name != "nt":
                             verified_pgid = verify_posix_process_group(proc)
                         else:
@@ -364,11 +385,7 @@ def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
 def _make_control_handler(
     control: DaemonControl, transport_kind: str, reconciler: CrossOSExitReconciler | None = None,
 ):
-    """Cross-OS transport handler forwarding ``ping``/``health``/``control`` frames to ``DaemonControl``.
-
-    On Linux every ``control`` frame goes through ``control.handle`` (``peer_is_engine`` is never bypassed);
-    on Windows/macOS owner-only peers run as ``CROSSOS_LOCAL_PRINCIPAL`` (``RELAYED_PEER`` when relayed).
-    """
+    """Use Linux peer checks for every control frame. Off Linux use the local owner or relayed peer."""
 
     def _pre_reconcile(method: Any, params: Any) -> None:
         if reconciler is None:
@@ -456,12 +473,9 @@ class CrossOSDaemonRuntime:
 
     def status(self) -> dict[str, Any]:
         return {
-            "closed": self.closed,
-            "platform": normalize_platform(sys.platform),
-            "transport_kind": self.transport_kind,
-            "endpoint_path": self.server.path,
-            "state_dir": str(self.state_dir),
-            "runtime_dir": str(self.runtime_dir),
+            "closed": self.closed, "platform": normalize_platform(sys.platform),
+            "transport_kind": self.transport_kind, "endpoint_path": self.server.path,
+            "state_dir": str(self.state_dir), "runtime_dir": str(self.runtime_dir),
             "event_store_open": self.store is not None and not self.closed,
             "host_persistence": self.control.host_persistence_status(),
             "services": [{"name": svc.name, "ready": bool(svc.ready)} for svc in getattr(self.hooks, "_services", ())],
@@ -523,13 +537,9 @@ class CrossOSDaemonRuntime:
         self.close()
 
 def compose_local_runtime(
-    state_dir: str | os.PathLike[str],
-    runtime_dir: str | os.PathLike[str],
-    *,
-    environ: Mapping[str, str] | None = None,
-    routes: Mapping[str, Any] | None = None,
-    routes_config: str | os.PathLike[str] | None = None,
-    credentials: Callable[..., str] | None = None,
+    state_dir: str | os.PathLike[str], runtime_dir: str | os.PathLike[str], *,
+    environ: Mapping[str, str] | None = None, routes: Mapping[str, Any] | None = None,
+    routes_config: str | os.PathLike[str] | None = None, credentials: Callable[..., str] | None = None,
     with_gui: bool = False, transport: str = "auto", gui_port: int = 0,
     confirm_timeout_s: float = 5.0,
     workspace_roots: tuple[str | os.PathLike[str], ...] = (),
@@ -720,12 +730,8 @@ def _doctor_desktop() -> dict[str, Any]:
     try:
         caps = __getattr__("HostDesktopBackend")(native_desktop=True).capabilities()
     except Exception as exc:  # noqa: BLE001
-        return _check_row(
-            "host.desktop",
-            "fail",
-            f"desktop probe failed ({type(exc).__name__})",
-            {"display_available": False, "error": type(exc).__name__},
-        )
+        return _check_row("host.desktop", "fail", f"desktop probe failed ({type(exc).__name__})",
+                          {"display_available": False, "error": type(exc).__name__})
     disp = bool(caps.get("display_available"))
     detail = (
         f"{caps['desktop_backend']} display ready ({caps['width']}x{caps['height']})"
@@ -739,17 +745,13 @@ def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, A
     lock_ready = events_db.fcntl is not None or is_native_win32()
     lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if is_native_win32() else "none")
     data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
-    if wal_affected:
-        return _check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
-    if not lock_ready:
-        return _check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
-    if state_dir is None:
-        return _check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
+    if wal_affected: return _check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
+    if not lock_ready: return _check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+    if state_dir is None: return _check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
     folder = os.path.abspath(os.fspath(state_dir))
     if is_native_win32() and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
         candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
-    else:
-        candidate = os.path.join(folder, events_hooks.STORE_FILE)
+    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
     data["store_path"] = candidate
     try:
         st = os.lstat(candidate)
@@ -764,12 +766,9 @@ def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, A
     return _check_row("storage.event_store", "ok", "EventStore file present and ready", data)
 
 
-def run_crossos_doctor(
-    state_dir: str | os.PathLike[str] | None = None,
-    runtime_dir: str | os.PathLike[str] | None = None,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
+def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
+                       runtime_dir: str | os.PathLike[str] | None = None, *,
+                       environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return a strictly read-only, structured JSON doctor report natively on Windows, macOS, and Linux."""
     checks = [
         _doctor_platform(), _doctor_python(), _doctor_sqlite(),

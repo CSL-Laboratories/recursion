@@ -16,7 +16,7 @@ from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
 )
 from recursion_core.control_transport.framing import (
-    HEADER, decode_body, read_frame, read_frame_buffered,
+    HEADER, decode_body, read_frame, read_frame_buffered, try_decode_chunk,
 )
 from recursion_core.control_transport.handlers import Message
 from recursion_core.control_transport.unix import _transport_refusal
@@ -83,28 +83,38 @@ def _is_socket_idle_healthy(sock: socket.socket | None) -> bool:
 
 def _read_frame_fast(
     sock: socket.socket, buf: bytearray, *, max_bytes: int, timeout_s: float,
-    deadline: float | None = None, fallback_deadline: float | None = None,
+    deadline: float | None = None, fallback_deadline: float | None = None, nonblocking: bool = False,
 ) -> tuple[Message | None, bool]:
-    """Read one frame reusing an already-configured socket timeout on the single-chunk fast path."""
+    """Read one frame reusing an already-configured socket timeout on the single-chunk fast path.
+
+    The second element is True once the slow path set a per-read socket timeout (the caller restores its own).
+    With ``nonblocking`` a buffered partial header never recvs here: the bounded slow path sets a timeout first.
+    """
     if deadline is None:
         fb_dl = (time.monotonic() + timeout_s) if fallback_deadline is None else fallback_deadline
-        if len(buf) < HEADER.size:
+        if not buf:
             chunk = sock.recv(65536)
             if not chunk:
-                if not buf:
-                    return None, False
-                raise FrameError("frame_truncated")
-            buf.extend(chunk)
-        if len(buf) >= HEADER.size:
-            (length,) = HEADER.unpack_from(buf)
-            if length > max_bytes:
-                buf.clear()
-                raise FrameError("frame_too_large")
-            total = HEADER.size + length
-            if len(buf) >= total:
-                body = bytes(buf[HEADER.size:total])
-                del buf[:total]
-                return decode_body(body), False
+                return None, False
+            done, msg = try_decode_chunk(chunk, buf, max_bytes=max_bytes)
+            if done:
+                return msg, False
+        else:
+            if len(buf) < HEADER.size and not nonblocking:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise FrameError("frame_truncated")
+                buf.extend(chunk)
+            if len(buf) >= HEADER.size:
+                (length,) = HEADER.unpack_from(buf)
+                if length > max_bytes:
+                    buf.clear()
+                    raise FrameError("frame_too_large")
+                total = HEADER.size + length
+                if len(buf) >= total:
+                    body = bytes(buf[HEADER.size:total])
+                    del buf[:total]
+                    return decode_body(body), False
         deadline = fb_dl
     return read_frame_buffered(sock, buf, max_bytes=max_bytes, deadline=deadline), True
 
@@ -131,6 +141,19 @@ def _read_and_check_reply(
         else read_frame(sock, max_bytes=max_bytes, deadline=deadline)
     )
     return _check_reply(reply, expected_id)
+
+
+def _apply_worker_qos() -> None:
+    """Best-effort Win32 worker QoS for a connection worker thread; a missing helper or any failure is a no-op."""
+    try:
+        from ._win32_qos import apply_win32_worker_qos
+    except ImportError:
+        apply_win32_worker_qos = None
+    if callable(apply_win32_worker_qos):
+        try:
+            apply_win32_worker_qos(elevate_priority=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class _ConnWorkerPool:
@@ -166,6 +189,7 @@ class _ConnWorkerPool:
         me, fn, args = threading.current_thread(), first_fn, first_args
         slot: list[Any] = [threading.Semaphore(0), None]
         try:
+            _apply_worker_qos()  # once per worker lifetime, never per connection
             while True:
                 try:
                     fn(*args)

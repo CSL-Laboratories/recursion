@@ -10,6 +10,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from recursion_core.control.registry import _copy_record
@@ -17,8 +18,23 @@ from recursion_core.events import db as events_db
 
 log = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True, slots=True)
+class _FrozenRunJson:
+    """An already-validated ``json.dumps(rec, sort_keys=True)`` run record snapshot."""
+
+    payload: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenMetaRow:
+    """An already-validated meta row prefix: every ``_META_UPSERT`` column but ``updated_at``."""
+
+    prefix: tuple[Any, ...]
+
+
 _Record = dict[str, Any]
-_Entry = tuple[str, _Record, _Record | None]
+_Entry = tuple[str, _Record | _FrozenMetaRow, _Record | _FrozenRunJson | None]
 _RunRow = tuple[str, str, float]
 _DATA_ERRORS = (TypeError, ValueError, OverflowError)
 
@@ -91,6 +107,15 @@ def _validate_run_record(run_id: str, rec: dict[str, Any]) -> str:
     return json.dumps(rec, sort_keys=True)
 
 
+def _freeze_run_record(run_id: str, rec: dict[str, Any] | _FrozenRunJson) -> _FrozenRunJson:
+    """Validate and serialize ``rec`` once; a later caller mutation cannot change the flushed row."""
+    return rec if isinstance(rec, _FrozenRunJson) else _FrozenRunJson(_validate_run_record(run_id, rec))
+
+
+def _run_record_json(run_id: str, rec: dict[str, Any] | _FrozenRunJson) -> str:
+    return rec.payload if isinstance(rec, _FrozenRunJson) else _validate_run_record(run_id, rec)
+
+
 def _prepare_observation(
     observed: _Record, result: _Record | None, exit_code: int | None, cgroup: str | None,
 ) -> tuple[_Record, _Record | None, str, str | None]:
@@ -117,7 +142,7 @@ def _shutdown_locks(db_lock: threading.RLock, state_lock: threading.RLock, commi
 
 
 def _flush_deferred_close(
-    pending: dict[str, _Record], commit: Callable[[list[_RunRow]], None],
+    pending: dict[str, _Record | _FrozenRunJson], commit: Callable[[list[_RunRow]], None],
     quarantine: Callable[[str, Exception], None], deadline: float,
 ) -> None:
     """The closed registry owns the deferred map exclusively under its database lock."""
@@ -125,7 +150,7 @@ def _flush_deferred_close(
     rows: list[_RunRow] = []
     for rid, run in list(pending.items()):
         try:
-            rows.append((rid, _validate_run_record(rid, run), now))
+            rows.append((rid, _run_record_json(rid, run), now))
         except Exception as exc:
             if not _is_data_error(exc):
                 raise
@@ -219,6 +244,16 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
             obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
 
 
+def _freeze_meta_row(run_id: str, cur: dict[str, Any], obs_s: str | None = None,
+                     res_s: str | None = None) -> _FrozenMetaRow:
+    """Validate and serialize ``cur`` once; the flusher appends only the write timestamp."""
+    return _FrozenMetaRow(_meta_row_args(run_id, cur, obs_s, res_s)[:-1])
+
+
+def _meta_args(rid: str, cur: _Record | _FrozenMetaRow, now: float) -> tuple:
+    return (*cur.prefix, now) if isinstance(cur, _FrozenMetaRow) else _meta_row_args(rid, cur)
+
+
 @contextlib.contextmanager
 def _nonblocking_sqlite(conn: sqlite3.Connection | None):
     """Let the worker or shutdown retry loop handle contention outside SQLite."""
@@ -237,9 +272,9 @@ def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bo
     with _nonblocking_sqlite(conn if background else None):
         now = time.time()
         conn.executemany(_RUN_UPSERT, (
-            (rid, _validate_run_record(rid, run), now) for rid, _, run in batch if run is not None
+            (rid, _run_record_json(rid, run), now) for rid, _, run in batch if run is not None
         ))
-        conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
+        conn.executemany(_META_UPSERT, (_meta_args(rid, cur, now) for rid, cur, _ in batch))
 
 
 class EphemeralSqliteFlusher:
@@ -272,17 +307,19 @@ class EphemeralSqliteFlusher:
         self._starting = False
 
     @staticmethod
-    def _merge(pending: dict[str, _Entry], run_id: str, cur: _Record, def_run: _Record | None) -> None:
+    def _merge(pending: dict[str, _Entry], run_id: str, cur: _Record | _FrozenMetaRow,
+               def_run: _Record | _FrozenRunJson | None) -> None:
         if def_run is None and run_id in pending:
             def_run = pending[run_id][2]
         pending[run_id] = (run_id, cur, def_run)
 
     def enqueue_locked_state(
-        self, run_id: str, cur: _Record, def_run: _Record | None, *, durable: bool = False,
+        self, run_id: str, cur: _Record | _FrozenMetaRow, def_run: _Record | _FrozenRunJson | None, *,
+        durable: bool = False,
     ) -> tuple[bool, bool]:
         """Publish immutable snapshots while the registry state lock is held."""
-        if def_run is not None:
-            _validate_run_record(run_id, def_run)
+        if def_run is not None:  # validated once; zero work for an already-frozen record
+            def_run = _freeze_run_record(run_id, def_run)
         with self._cond:
             if self._closed or self._dead:
                 return False, False

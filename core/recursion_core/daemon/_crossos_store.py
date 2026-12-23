@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
+from recursion_core.daemon._win32_result_publish import (
+    RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
+    rename_temp_handle_in_place, unwrap_win32_handle,
+)
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import is_native_win32
@@ -379,10 +383,8 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
     return conn, db_path
 
 
-_WIN32_DISP_INFO: tuple[Any, int] | None = None
-
-
 def _win32_close_handle(handle: Any) -> None:
+    handle = unwrap_win32_handle(handle)
     if handle:
         from recursion_core.win32 import _api as wapi
         wapi._kernel32.CloseHandle(handle)
@@ -393,6 +395,7 @@ def _win32_handle_path(handle: Any) -> str | None:
     from ctypes import wintypes
     from recursion_core.win32 import _api as wapi
 
+    handle = unwrap_win32_handle(handle)
     k32 = wapi._kernel32
     buf = ctypes.create_unicode_buffer(512)
     n = k32.GetFinalPathNameByHandleW(wintypes.HANDLE(handle), buf, len(buf), 0)
@@ -407,37 +410,18 @@ def _win32_handle_path(handle: Any) -> str | None:
 
 
 def _win32_delete_and_close(handle: Any) -> None:
-    global _WIN32_DISP_INFO
-    if not handle:
+    raw_h = unwrap_win32_handle(handle)
+    if not raw_h:
         return
-    import ctypes
-    from ctypes import wintypes
     from recursion_core.win32 import _api as wapi
 
-    if _WIN32_DISP_INFO is None:
-        class _DISP(ctypes.Structure):
-            _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
-
-        wapi._ntdll.NtSetInformationFile.restype = ctypes.c_ulong
-        wapi._ntdll.NtSetInformationFile.argtypes = [
-            wintypes.HANDLE, ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
-        ]
-        _WIN32_DISP_INFO = (_DISP(1), ctypes.sizeof(_DISP))
-    iosb = wapi._IO_STATUS_BLOCK()
-    fallback_path: str | None = None
     try:
-        st = wapi._ntdll.NtSetInformationFile(
-            handle, ctypes.byref(iosb), ctypes.byref(_WIN32_DISP_INFO[0]), _WIN32_DISP_INFO[1], 13,
-        )
-        if st != 0:
-            fallback_path = _win32_handle_path(handle)
+        fallback_path = None if mark_handle_delete_on_close(raw_h) else _win32_handle_path(raw_h)
     finally:
-        wapi._kernel32.CloseHandle(handle)
+        wapi._kernel32.CloseHandle(raw_h)
     if fallback_path:
-        try:
-            os.unlink(fallback_path)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            _win32_unlink_tmp(fallback_path)
 
 
 def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
@@ -480,8 +464,22 @@ def _win32_unlink_tmp(tmp_path: os.PathLike[str] | str) -> None:
                 time.sleep(0 if attempt < 2 else 0.0005 * (attempt - 1))
 
 
-def _win32_replace_result_file(tmp_path: os.PathLike[str] | str, dst_path: os.PathLike[str] | str) -> None:
-    """Publish a closed temp result file atomically via C-level ``MoveFileExW`` with bounded retry."""
+def _win32_replace_result_file(
+    tmp_path: RenameCapableTempFile | os.PathLike[str] | str, dst_path: os.PathLike[str] | str,
+) -> None:
+    """Rename a live slot without replacement, or replace from a closed conventional temp.
+
+    A RenameCapableTempFile stays in its own directory. Only
+    os.path.basename(os.fspath(dst_path)) is used, ignoring the destination directory.
+    """
+    if isinstance(tmp_path, RenameCapableTempFile):
+        try:
+            leaf = os.path.basename(os.fspath(dst_path))
+        except (TypeError, ValueError):
+            raise OSError("in_handle_rename_failed") from None
+        if not leaf or not rename_temp_handle_in_place(tmp_path.handle, leaf, replace_if_exists=False):
+            raise OSError("in_handle_rename_failed")
+        return
     for attempt in range(8):
         try:
             os.replace(tmp_path, dst_path)
@@ -538,46 +536,92 @@ def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool
 
 
 def _win32_atomic_write_result_rel(
-    dir_handle: int, payload: bytes, *, preopened_tmp: int | None = None, path: Path | None = None,
-    publish_hardlink: bool = False,
+    dir_handle: int, payload: bytes, *, preopened_tmp: RenameCapableTempFile | int | None = None, path: Path | None = None,
+    publish_hardlink: bool = False, published_slot: list[RenameCapableTempFile] | None = None,
 ) -> bool:
-    """Write temp without DELETE access, close handle first, then publish atomically."""
+    """Consume a slot exactly once. Durable publication requires a conventional handle."""
+    if publish_hardlink and isinstance(preopened_tmp, RenameCapableTempFile):
+        _win32_delete_and_close(preopened_tmp)
+        return False
     fs = _get_win32_fs()
     if fs is None:
+        if preopened_tmp is not None:
+            _win32_delete_and_close(preopened_tmp)
         return False
-    ctypes, wintypes, wapi, k32 = fs["ctypes"], fs["wintypes"], fs["wapi"], fs["k32"]
-    fh = preopened_tmp
-    if fh is None:
-        _st, fh = wapi._nt_open(
-            dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE,
-            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-            attributes=0x100, share=wapi.FILE_SHARE_ALL,
-        )
-        if fh is None:
+    if preopened_tmp is None:
+        preopened_tmp = (_win32_create_result_tmp(dir_handle) if publish_hardlink
+                         else create_rename_capable_slot_tmp(dir_handle))
+        if preopened_tmp is None:
             return False
-    tmp_path: Path | str | None = path.with_name("result.json.tmp") if path is not None else None
-    dst_path: Path | str | None = path
+    if not isinstance(preopened_tmp, RenameCapableTempFile):
+        return _win32_write_then_publish(fs, preopened_tmp, payload, path, publish_hardlink)
+
+    ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
+    fh = preopened_tmp.handle
+    renamed = closed_ok = False
+    fallback_unlink = None
     try:
         wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
-        if tmp_path is None:
+        dst_path: Path | str | None = path
+        if wrote and dst_path is None:
             tmp_path = _win32_handle_path(fh)
             if tmp_path is not None:
                 dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+        if wrote and dst_path is not None:
+            _win32_replace_result_file(preopened_tmp, dst_path)
+            renamed = True
+    except OSError:
+        renamed = False
     finally:
-        k32.CloseHandle(fh)
-    if not wrote or tmp_path is None or dst_path is None:
-        if tmp_path is not None:
-            _win32_unlink_tmp(tmp_path)
-        return False
+        try:
+            if not renamed and not mark_handle_delete_on_close(fh):
+                fallback_unlink = _win32_handle_path(fh)
+        finally:
+            try:
+                closed_ok = bool(k32.CloseHandle(fh))
+            except OSError:
+                pass
+            finally:
+                if renamed and not closed_ok and not preopened_tmp.discard_renamed(dir_handle, path):
+                    import logging
+                    logging.getLogger(__name__).warning("renamed result file could not be rolled back after close failure")
+        if fallback_unlink:
+            _win32_unlink_tmp(fallback_unlink)
+    if renamed and closed_ok and published_slot is not None:
+        published_slot.append(preopened_tmp)
+    return renamed and closed_ok
+
+
+def _win32_write_then_publish(
+    fs: dict[str, Any], fh: int, payload: bytes, path: Path | None, publish_hardlink: bool,
+) -> bool:
+    """Close a conventional handle before exposing the file to readers."""
+    ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
+    tmp_path: Path | str | None = None
+    dst_path: Path | str | None = path
+    published = closed_ok = False
     try:
+        try:
+            tmp_path = path.with_name("result.json.tmp") if path is not None else _win32_handle_path(fh)
+            if tmp_path is not None and dst_path is None:
+                dst_path = os.path.join(os.path.dirname(tmp_path), "result.json")
+            wrote = _win32_write_all(k32, ctypes, wintypes, fh, payload)
+        finally:
+            with contextlib.suppress(OSError):
+                closed_ok = bool(k32.CloseHandle(fh))
+        if not wrote or not closed_ok or tmp_path is None or dst_path is None:
+            return False
         if publish_hardlink:
             _win32_publish_result_file(tmp_path, dst_path)
         else:
             _win32_replace_result_file(tmp_path, dst_path)
+        published = True
         return True
     except OSError:
-        _win32_unlink_tmp(tmp_path)
         return False
+    finally:
+        if not published and tmp_path is not None:
+            _win32_unlink_tmp(tmp_path)
 
 
 def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: bool = False) -> bool:
@@ -586,24 +630,11 @@ def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: 
     fs = _get_win32_fs()
     if fs is None:
         return False
-    ctypes, wintypes, k32 = fs["ctypes"], fs["wintypes"], fs["k32"]
+    k32 = fs["k32"]
     handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
     if handle in (None, 0, fs["invalid"]):
         return False
-    wrote = _win32_write_all(k32, ctypes, wintypes, handle, payload)
-    k32.CloseHandle(handle)
-    if not wrote:
-        _win32_unlink_tmp(tmp_path)
-        return False
-    try:
-        if publish_hardlink:
-            _win32_publish_result_file(tmp_path, path)
-        else:
-            _win32_replace_result_file(tmp_path, path)
-        return True
-    except OSError:
-        _win32_unlink_tmp(tmp_path)
-        return False
+    return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink)
 
 
 __all__ = [

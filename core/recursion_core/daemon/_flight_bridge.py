@@ -20,10 +20,11 @@ from pathlib import Path
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
-from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, in_process_run_id
+from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, _is_publish_failed, in_process_run_id
 
 log = logging.getLogger(__name__)
 _START_CTX = threading.local()
+_HOLD_GUARD = threading.local()  # ids of runs _hold_publishing_run is re-observing on this thread
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _UNIT_PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
 _DAEMON_INTERNAL_SUBDIRS = ('flight', 'runs', 'homes', 'plugins', 'breaker')
@@ -430,7 +431,114 @@ def _observe_started_run(control, run: dict) -> None:
                     'stop_requested': row.stop_requested,
                 }
                 return
-    control._observe(run, full=True)
+    _observe_run(control, run, full=True)
+
+
+def _observe_run(control, run: dict, *, full: bool) -> None:
+    """``control._observe`` followed by the in-process publishing hold (``run.status`` and ``run.list``)."""
+    control._observe(run, full=full)
+    _hold_publishing_run(control, run, run.get('run_id'), full=full)
+
+
+def _late_outcome(control, rid: str, obs: dict) -> bool:
+    """A result written, or the daemon row changed (publish failed, stop requested), since ``obs`` was taken."""
+    result_fn = getattr(control, '_result', None)
+    try:
+        if callable(result_fn):
+            late = result_fn(rid)
+        else:
+            results = getattr(getattr(control, 'starter', None), 'results', None)
+            late = results.get(rid) if isinstance(results, Mapping) else None
+    except Exception:  # noqa: BLE001 - an unreadable result keeps the observed end
+        late = None
+    if late is not None:
+        return True
+    row_fn = getattr(control, '_row', None)
+    try: row = row_fn(rid) if callable(row_fn) else None
+    except Exception: row = None  # noqa: BLE001
+    if row is None or row is False:
+        return False
+    seen = (obs.get('state'), obs.get('detail'), obs.get('stop_requested'))
+    return (getattr(row, 'state', None), getattr(row, 'detail', None), getattr(row, 'stop_requested', None)) != seen
+
+
+def _is_inproc_view(run: dict, rid, obs) -> bool:
+    """An in-process run: its cgroup names it, or (a ``cgroup=None`` launch intent) its observed unit does."""
+    if in_process_run_id(run.get('cgroup')) == rid:
+        return True
+    return run.get('cgroup') is None and isinstance(obs, dict) and in_process_run_id(obs.get('unit')) == rid
+
+
+def _mark_publishing(run: dict, rid: str, obs) -> None:
+    run.pop('recorded_state', None)
+    run['state'] = 'running'
+    if isinstance(obs, dict):
+        obs['state'], obs['detail'] = 'running', 'in_process_publishing'
+    else:
+        run['observed'] = {'state': 'running', 'detail': 'in_process_publishing',
+                           'unit': f'/in-process/recursion-run-{rid}.service', 'stop_requested': False}
+
+
+def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
+    """``_finalize_run`` marks the daemon row terminated just before the route worker publishes the result;
+    while that worker is still active and no result exists, the run is still publishing, never ended. Once the
+    worker is gone, a result or row change that landed after the observation is re-observed, exactly once."""
+    if not isinstance(rid, str):
+        return
+    obs = run.get('observed')
+    daemon = getattr(control, 'daemon', None) or getattr(control, '_daemon', None) or getattr(getattr(control, 'starter', None), '_daemon', None)
+    starter = getattr(control, 'starter', None)
+    is_pub_fn = getattr(starter, 'is_inproc_publishing', None)
+    if callable(is_pub_fn):
+        try: is_pub = is_pub_fn(rid) is True  # strict: a Mock starter's truthy child Mock is not True
+        except Exception: is_pub = False  # noqa: BLE001 - an unreadable starter keeps the observed state
+        if is_pub:  # Dekker order: check is_pub before sticky failure; writer sets sticky failure first
+            had_result = run.pop('result', None) is not None
+            if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+                run['output']['complete'] = False
+            ended = run.get('state') == 'ended' or (isinstance(obs, dict) and obs.get('state') == 'terminated')
+            if (ended or had_result) and not (isinstance(obs, dict) and obs.get('stop_requested')):
+                _mark_publishing(run, rid, obs)
+            return
+    try: sticky_failed = _is_publish_failed(daemon, rid) is True
+    except Exception: sticky_failed = False  # noqa: BLE001
+    if (isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed') or sticky_failed:
+        run.pop('result', None)
+        if run.get('state') != 'ended':
+            run.setdefault('recorded_state', run.get('state'))
+            run['state'] = 'ended'
+        if isinstance(obs, dict):
+            obs['state'], obs['detail'] = 'terminated', 'result_publish_failed'
+        else:
+            run['observed'] = {'state': 'terminated', 'detail': 'result_publish_failed',
+                               'unit': f'/in-process/recursion-run-{rid}.service', 'stop_requested': False}
+        return
+    if not (_is_inproc_view(run, rid, obs) and run.get('result') is None and run.get('state') == 'ended'
+            and run.get('recorded_state') in ('running', 'starting')):
+        return
+    if not (isinstance(obs, dict) and obs.get('state') == 'terminated' and obs.get('detail') == 'in_process_ended'
+            and not obs.get('stop_requested')):
+        return
+    if not callable(is_pub_fn):  # a starter without is_inproc_publishing: an active route worker is still publishing
+        active_fn = getattr(starter, 'active', None)
+        try: publishing = callable(active_fn) and active_fn(rid) is True
+        except Exception: publishing = False  # noqa: BLE001 - an unreadable starter keeps the observed end
+        if publishing:
+            _mark_publishing(run, rid, obs)
+            if isinstance(run.get('output'), dict) and 'complete' in run['output']:
+                run['output']['complete'] = False
+            return
+    guard = getattr(_HOLD_GUARD, 'runs', None)
+    if guard is None:
+        guard = _HOLD_GUARD.runs = set()
+    if id(run) in guard or not _late_outcome(control, rid, obs):
+        return
+    guard.add(id(run))  # re-observed once: a nested hold from ``control._observe`` never recurses here
+    try:
+        run['state'] = run.pop('recorded_state')
+        control._observe(run, full=full)
+    finally:
+        guard.discard(id(run))
 
 
 def dispatch_run_api(control, method: str, params) -> dict:
@@ -443,7 +551,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):
-                    control._observe(run, full=False)
+                    _observe_run(control, run, full=False)
         if method in ('run.status', 'run.stop'):
             control._run_observers.notify(method, params, answer)
             control._flight_observers.notify(method, params, answer)
@@ -461,7 +569,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
     reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
     if key_err is not None:
         return key_err
-    token = f'st-{uuid.uuid4().hex}'
+    token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
     prev_ws = getattr(_START_CTX, 'workspace', None)
     _START_CTX.workspace = ws_hint
     try:
@@ -485,7 +593,7 @@ def dispatch_run_api(control, method: str, params) -> dict:
         if isinstance(answer.get('runs'), list):
             for run in answer['runs']:
                 if isinstance(run, dict):
-                    control._observe(run, full=False)
+                    _observe_run(control, run, full=False)
         control._run_observers.notify(method, params, answer)
         control._flight_observers.notify(method, params, answer)
         return answer

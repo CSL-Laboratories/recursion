@@ -40,6 +40,7 @@ from recursion_core.workspace._types import (
 )
 
 log = logging.getLogger(__name__)
+_EARLY_PUBLISH_FAILED = object()
 __all__ = [
     "BUNDLES_SUBDIR", "DEFAULT_FLIGHT_BUDGET_BYTES", "DEFAULT_LIST_LIMIT", "DEFAULT_MAX_CACHE_RAM_BYTES",
     "FLIGHT_ENVELOPE_SCHEMA", "FLIGHT_METHODS", "FLIGHT_SUBDIR", "HMAC_KEY_FILENAME", "MAX_BUNDLE_FILE_BYTES",
@@ -587,20 +588,42 @@ class DaemonFlightController:
             slim = {**state_record, "manifest": fb_manifest, "t0_snapshot": None, "workspace_diff": None}
             self._build_run_bundle(run_id, slim, failed=failed, skip_if_finalized=skip_if_finalized)
 
-    def _apply_result_to_record(self, valid_id: str, record: dict[str, Any], result: Any) -> bool:
-        failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
-        record["state"] = "failed" if failed else "ended"
-        record["result"] = safe_result
-        if claim:
-            record["claim"] = claim
-        if cot:
-            record["cot_trace"] = cot
+    def _take_live_run(self, valid_id: str, early_result: Any) -> dict[str, Any] | None:
+        with self._lock:
+            if valid_id in self._finalized_runs:
+                return None
+            record = self._live_runs.pop(valid_id, None)
+            if record is None:
+                if early_result is not None and self._early_results.get(valid_id) is not _EARLY_PUBLISH_FAILED:
+                    self._early_results[valid_id] = early_result
+                    while len(self._early_results) > MAX_TRACKED_RUNS:
+                        self._early_results.popitem(last=False)
+                return None
+            self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
+            self._mark_finalized_locked(valid_id)
+            self._finalizing_runs.add(valid_id)
+            return record
+
+    def _apply_result_to_record(
+        self, valid_id: str, record: dict[str, Any], result: Any, *,
+        method: str | None = None, term_state: str | None = None, failed: bool = False, is_stop: bool = False,
+    ) -> bool:
+        if result is _EARLY_PUBLISH_FAILED:
+            term_state, failed = "result_publish_failed", True
+            safe_result, claim, cot = None, "", ""
+        else:
+            res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
+            failed = failed or res_failed
+        record["state"] = term_state or ("failed" if failed else "ended")
+        record.update(result=safe_result, claim=claim, cot_trace=cot)
+        args = {"terminal_state": record["state"]}
+        if method:
+            args["method"] = method
         record["events"].append({
-            "tool": "daemon.run.finish",
-            "path": "/run/result.json",
-            "args": {"terminal_state": record["state"]},
+            "tool": "daemon.run.stop" if is_stop else "daemon.run.finish",
+            "path": "/run/lifecycle.json" if method or result is _EARLY_PUBLISH_FAILED else "/run/result.json",
+            "args": args, "exit_code": 1 if failed else 0,
             "output": canonical_json({"run_id": valid_id, "state": record["state"], "failed": failed}),
-            "exit_code": 1 if failed else 0,
         })
         return failed
 
@@ -652,15 +675,15 @@ class DaemonFlightController:
                 }
                 with self._lock:
                     early_result = self._early_results.pop(valid_id, None)
-                    if early_result is not None and not failed:
-                        failed = self._apply_result_to_record(valid_id, record, early_result)
+                    observed = run.get("observed")
+                    if isinstance(observed, Mapping) and observed.get("detail") == "result_publish_failed":
+                        early_result = _EARLY_PUBLISH_FAILED
+                    finalized_now = failed or early_result is not None
+                    if finalized_now:
+                        if not failed:
+                            failed = self._apply_result_to_record(valid_id, record, early_result)
                         self._mark_finalized_locked(valid_id)
                         self._finalizing_runs.add(valid_id)
-                        finalized_now = True
-                    elif failed:
-                        self._mark_finalized_locked(valid_id)
-                        self._finalizing_runs.add(valid_id)
-                        finalized_now = True
                     else:
                         if snap_ram > 0:
                             if (self._live_snapshot_ram_bytes + snap_ram) <= self._max_live_snapshot_ram_bytes:
@@ -673,7 +696,6 @@ class DaemonFlightController:
                         while len(self._live_runs) > MAX_TRACKED_RUNS:
                             _rid, evicted_rec = self._live_runs.popitem(last=False)
                             self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted_rec.get("snapshot_ram_bytes", 0))
-                        finalized_now = False
                     snapshot = {**record, "manifest": dict(record["manifest"]), "events": list(record["events"])}
                 try:
                     if engine == "recursion_loop" and t0_snap is None and not failed:
@@ -693,34 +715,19 @@ class DaemonFlightController:
                 term_state, failed = _run_terminal_state(method, answer)
                 if term_state is None:
                     return
-                with self._lock:
-                    if valid_id in self._finalized_runs:
-                        return
-                    record = self._live_runs.pop(valid_id, None)
-                    if record is None:
-                        return
-                    self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
-                    self._mark_finalized_locked(valid_id)
-                    self._finalizing_runs.add(valid_id)
+                failure = _EARLY_PUBLISH_FAILED if term_state == "result_publish_failed" else None
+                record = self._take_live_run(valid_id, failure)
+                if record is None:
+                    return
                 try:
                     run = answer.get("run") if isinstance(answer.get("run"), Mapping) else {}
-                    res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(
-                        run.get("result"), max_prose_bytes=MAX_PROSE_BYTES,
-                    )
-                    failed = failed or res_failed
-                    record["state"], record["result"] = term_state, safe_result
-                    if claim:
-                        record["claim"] = claim
-                    if cot:
-                        record["cot_trace"] = cot
+                    observed = run.get("observed")
                     is_stop = (method == "run.stop" or term_state in ("stopped", "stop_pending")
-                               or (isinstance(run.get("observed"), Mapping) and bool(run["observed"].get("stop_requested"))))
-                    record["events"].append({
-                        "tool": "daemon.run.stop" if is_stop else "daemon.run.finish",
-                        "path": "/run/lifecycle.json", "args": {"method": method, "terminal_state": term_state},
-                        "output": canonical_json({"run_id": valid_id, "state": term_state, "failed": failed}),
-                        "exit_code": 1 if failed else 0,
-                    })
+                               or (isinstance(observed, Mapping) and bool(observed.get("stop_requested"))))
+                    failed = self._apply_result_to_record(
+                        valid_id, record, failure if failure is not None else run.get("result"),
+                        method=method, term_state=term_state, failed=failed, is_stop=is_stop,
+                    )
                     self._attach_t1_diff(record)
                     self._build_run_bundle(valid_id, record, failed=failed)
                 finally:
@@ -741,18 +748,9 @@ class DaemonFlightController:
             valid_id, err = validate_bundle_id(run_id, "run_id")
             if err is not None or valid_id is None:
                 return
-            with self._lock:
-                if valid_id in self._finalized_runs:
-                    return
-                record = self._live_runs.pop(valid_id, None)
-                if record is None:
-                    self._early_results[valid_id] = result
-                    while len(self._early_results) > MAX_TRACKED_RUNS:
-                        self._early_results.popitem(last=False)
-                    return
-                self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
-                self._mark_finalized_locked(valid_id)
-                self._finalizing_runs.add(valid_id)
+            record = self._take_live_run(valid_id, result)
+            if record is None:
+                return
             finalized_local = True
             try:
                 failed = self._apply_result_to_record(valid_id, record, result)

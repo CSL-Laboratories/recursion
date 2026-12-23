@@ -5,14 +5,20 @@ Opt-in: ``InProcessLoopLauncher`` enables it on native Win32 with a cached ``run
 
 from __future__ import annotations
 
-import collections, itertools, logging, os, stat, threading, time, uuid
+import collections, itertools, logging, os, stat, threading, time
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from recursion_core.control.api import ControlAPI
 from recursion_core.daemon import RUN_ID
-from recursion_core.daemon._crossos_store import _get_win32_fs, _win32_close_handle, _win32_delete_and_close, _win32_write_all
+from recursion_core.daemon._crossos_store import (  # noqa: F401 - close/delete stay patchable slot-pool hooks
+    _get_win32_fs, _win32_close_handle, _win32_delete_and_close, _win32_write_all,
+)
+from recursion_core.daemon._flight_bridge import _hold_publishing_run  # imports no control_adapter: no cycle
+from recursion_core.daemon._win32_run_slots import (  # noqa: F401 - re-exported slot pool and run-dir handle helpers
+    _Win32RunSlotPool, _win32_create_slot_tmp, _win32_open_child_dir, _win32_open_dir_no_reparse,
+    _win32_open_run_dir_under, _win32_plain_dir,
+)
 from recursion_core.daemon.control_adapter import OUTPUT_TAIL_BYTES, OUTPUT_TAIL_LINES, DaemonControl
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -122,59 +128,6 @@ class _DeferredStdoutBuffer:
             elif total > 0: cache.put(run_id, total, lines)
 
 
-def _win32_plain_dir(real: Any, handle: Any) -> bool:
-    seen = real.probe_attributes(handle)
-    return bool(seen.is_dir) and not seen.is_reparse
-
-
-def _win32_open_child_dir(wapi: Any, real: Any, parent: Any, name: str, access: int, share: int) -> Any:
-    """``name`` opened relative to ``parent`` without following it: a local, non-reparse directory, else None."""
-    _st, handle = wapi._nt_open(parent, name, access, wapi.FILE_OPEN, wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT, share=share)
-    try:
-        if handle is not None and _win32_plain_dir(real, handle) and real.local_volume(handle):
-            handle, out = None, handle
-            return out
-        return None
-    finally:
-        if handle is not None: wapi._release(handle)
-
-
-def _win32_open_dir_no_reparse(directory: str, *, access: int = 0x00100082, share: int | None = None) -> Any:
-    """Handle on ``directory`` walked by handle from its drive root, refusing a reparse point at any level
-    (so a junctioned ancestor is refused, never followed); None on any refusal, with no handle leaked."""
-    from recursion_core.win32 import _api as wapi, paths as wpaths
-    try: root, names = wpaths.split_root(wpaths.normalize_windows_path(os.path.abspath(os.fspath(directory))))
-    except Exception: names = None  # noqa: BLE001 - an unparseable path is refused
-    if not names: return None
-    real, parent = wapi.Api(), None
-    try:
-        parent = real.open_root_attr(root)
-        if not _win32_plain_dir(real, parent): return None
-        for name in names[:-1]:
-            child = real.open_dir_attr(parent, name)
-            wapi._release(parent)
-            parent = child
-            if parent is None or not _win32_plain_dir(real, parent): return None
-        return _win32_open_child_dir(wapi, real, parent, names[-1], access, wapi.FILE_SHARE_ALL if share is None else share)
-    except Exception: return None  # noqa: BLE001 - any refusal or OS error yields no handle
-    finally:
-        if parent is not None: wapi._release(parent)
-
-
-def _win32_open_run_dir_under(runs_handle: Any, runs_root: Any, run_dir_str: str) -> Any:
-    """Open ``run_dir_str`` strictly relative to a held ``runs/`` handle; None unless it is a direct run child."""
-    if runs_handle is None or runs_root is None: return None
-    from recursion_core.win32 import _api as wapi
-    try:
-        absdir = os.path.abspath(os.fspath(run_dir_str))
-        leaf = os.path.basename(absdir)
-        if (os.path.normcase(os.path.dirname(absdir)) != os.path.normcase(os.path.abspath(os.fspath(runs_root)))
-                or not RUN_ID.fullmatch(leaf)):
-            return None
-        return _win32_open_child_dir(wapi, wapi.Api(), runs_handle, leaf, 0x00100082, wapi.FILE_SHARE_ALL)
-    except Exception: return None  # noqa: BLE001 - refused: the caller falls back to the full no-reparse walk
-
-
 def _win32_stdout_trusted(real: Any, fh: Any, sid: str) -> bool:
     """An existing ``stdout.jsonl``: a single-link local file we own with an owner-only protected DACL."""
     from recursion_core.daemon._local_endpoint import win32_allowed_owners
@@ -253,16 +206,22 @@ class _CoalescedStdoutFlusher:
     def __init__(self, *, quiet_s: float = 0.025, max_wait_s: float = 0.10, batch_size: int = 64,
                  idle_exit_s: float = 30.0, dir_opener: Any = None, on_flushed: Any = None,
                  max_queued_bytes: int = 16 * 1024 * 1024, max_pending_runs: int = 512,
-                 backpressure_timeout_s: float = 0.5) -> None:
+                 backpressure_timeout_s: float = 0.5, max_dirs_per_cycle: int = 4, publish_busy: Any = None,
+                 publish_yield_s: float = 0.002) -> None:
         self._quiet_s, self._max_wait_s = float(quiet_s), max(float(quiet_s), float(max_wait_s))
         self._batch_size, self._idle_exit_s = max(1, int(batch_size)), float(idle_exit_s)
         self._max_queued_bytes, self._max_pending_runs = max(1, int(max_queued_bytes)), max(1, int(max_pending_runs))
         self._backpressure_timeout_s = max(0.0, float(backpressure_timeout_s))
+        # A background cycle writes at most max_dirs_per_cycle run dirs (drain()/backpressure write all) and
+        # yields briefly while publish_busy() reports a result publish, never past the max_wait_s budget.
+        self._max_dirs_per_cycle, self._publish_busy = max(1, int(max_dirs_per_cycle)), publish_busy
+        self._publish_yield_s = max(0.0, float(publish_yield_s))
         self._dir_opener, self._on_flushed = dir_opener, on_flushed
         self._write_lock, self._cond = threading.Lock(), threading.Condition(threading.Lock())
-        self._pending: dict[str, list[Any]] = {}  # key -> [bytes, first_seq, last_seq, finalized], FIFO
+        self._pending: dict[str, list[Any]] = {}  # key -> [bytes, first_seq, last_seq, finalized, first_ts], FIFO
         self._key_seq: dict[str, int] = {}  # key -> latest seq while queued or in flight
         self._in_flight_keys: dict[str, list[Any]] = {}  # key -> its in-flight entry
+        self._inflight_flush_keys: set[str] = set()  # keys a flush_run() caller is writing under _write_lock
         self._failed_keys: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._active_failed: set[str] = set()  # failed runs not yet finalized: never LRU-evicted
         self._fail_count = self._count = self._pending_bytes = self._in_flight = self._drain_waiters = 0
@@ -275,13 +234,13 @@ class _CoalescedStdoutFlusher:
         self._enq_seq += 1
         seq = self._key_seq[key] = self._enq_seq
         was_empty, entry = not self._pending, self._pending.get(key)
+        self._last_ts = now = time.monotonic()
         if entry is None:
-            self._pending[key] = [bytearray(payload), seq, seq, final]
-        else:
+            self._pending[key] = [bytearray(payload), seq, seq, final, now]
+        else:  # the key keeps its FIFO slot and its original first_ts
             entry[0] += payload
             entry[2], entry[3] = seq, final
         self._count, self._pending_bytes = self._count + 1, self._pending_bytes + len(payload)
-        self._last_ts = now = time.monotonic()
         if was_empty: self._first_ts = now
         if was_empty or self._count >= self._batch_size or self._drain_waiters: self._cond.notify_all()
         return seq
@@ -374,20 +333,33 @@ class _CoalescedStdoutFlusher:
                 log.exception("deferred stdout flush callback failed")
 
     def _flush_pending_locked(self, target: int | None = None, deadline: float | None = None) -> None:
-        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time, never past ``deadline``)."""
+        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time; with a ``deadline`` one
+        run a time, the deadline checked before every write)."""
         while True:
             with self._cond:
                 if (not self._pending or (target is not None and self._done_seq >= target)
                         or (deadline is not None and time.monotonic() >= deadline)):
                     return
-                if target is None:
+                if deadline is not None:
+                    batch = self._pop_oldest_locked(1)
+                elif target is None:
                     batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
+                    self._first_ts = 0.0
                 else:
-                    batch = {k: self._pending.pop(k) for k in list(itertools.islice(self._pending, self._batch_size))}
-                    self._count = len(self._pending)
-                    self._pending_bytes -= sum(len(entry[0]) for entry in batch.values())
+                    batch = self._pop_oldest_locked(self._batch_size)
                 self._start_locked(batch)
             self._write_batch_locked(batch)
+
+    def _pop_oldest_locked(self, limit: int) -> dict[str, list[Any]]:
+        """Pop the ``limit`` oldest queued keys (FIFO); the caller holds ``_cond``."""
+        batch = {k: self._pending.pop(k) for k in list(itertools.islice(self._pending, limit))}
+        self._count = len(self._pending)
+        self._pending_bytes -= sum(len(entry[0]) for entry in batch.values())
+        self._refresh_first_ts_locked()
+        return batch
+
+    def _refresh_first_ts_locked(self) -> None:
+        self._first_ts = next(iter(self._pending.values()))[4] if self._pending else 0.0
 
     def _ensure_worker_locked(self) -> bool:
         if self._thread is None:
@@ -403,26 +375,46 @@ class _CoalescedStdoutFlusher:
 
     def _run(self) -> None:
         me = threading.current_thread()
-        while True:
+        while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:
                 while True:
-                    if self._closed or self._thread is not me: return
+                    if self._thread is not me or (self._closed and not self._pending): return
+                    if self._closed: break
                     if not self._pending:
                         if not self._cond.wait(self._idle_exit_s) and not self._pending and not self._closed:
                             self._thread = None
                             return
                         continue
                     now = time.monotonic()
-                    if self._batch_ready_locked(now): break
+                    if self._batch_ready_locked(now):
+                        if self._yield_to_publish_locked(now): continue
+                        break
                     self._cond.wait(max(0.0, min(self._last_ts + self._quiet_s, self._first_ts + self._max_wait_s) - now))
             with self._write_lock:  # taken only after the wait above: never held while sleeping
                 with self._cond:
-                    if self._closed or self._thread is not me: return  # close() writes whatever is still queued
-                    batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-                    if not batch: continue
+                    if self._thread is not me or (self._closed and not self._pending): return
+                    if not self._pending: continue
+                    if self._closed:  # one key per write: a close() that gave up never leaves a large batch behind
+                        batch = self._pop_oldest_locked(1)
+                    elif self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
+                        batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
+                        self._first_ts = 0.0  # drain() and backpressure write everything now
+                    else:  # an ordinary background cycle stays short: the oldest dirs first, the rest next cycle
+                        batch = self._pop_oldest_locked(self._max_dirs_per_cycle)
                     self._start_locked(batch)
                     if self._drain_waiters: self._cond.notify_all()  # budget freed: wake backpressured callers
                 self._write_batch_locked(batch)
+
+    def _yield_to_publish_locked(self, now: float) -> bool:
+        """Wait briefly (True) while a result publish is busy and the oldest bytes still have deferral budget."""
+        busy_fn = self._publish_busy
+        if self._drain_waiters or self._closed or busy_fn is None or self._publish_yield_s <= 0.0: return False
+        try: busy = bool(busy_fn())
+        except Exception: busy = False  # noqa: BLE001 - a broken probe never delays a flush
+        budget_end = self._first_ts + self._max_wait_s
+        if not busy or now >= budget_end: return False
+        self._cond.wait(min(self._publish_yield_s, budget_end - now))
+        return True
 
     def _retire_failed_locked(self, key: str) -> None:
         """Drop ``key`` from active tracking and refresh it at the MRU end of the bounded ``_failed_keys``."""
@@ -503,9 +495,15 @@ class _CoalescedStdoutFlusher:
                 entry = self._pending.pop(key, None)
                 if entry is None: return not self._is_failed_locked(key)
                 self._count, self._pending_bytes, batch = len(self._pending), self._pending_bytes - len(entry[0]), {key: entry}
+                self._refresh_first_ts_locked()
                 self._start_locked(batch)
+                self._inflight_flush_keys.add(key)  # close() waits for (or fails closed) this caller's write
             return self._write_batch_locked(batch) and not self.has_failed(key)
-        finally: self._write_lock.release()
+        finally:
+            with self._cond:  # still under _write_lock: lock order _write_lock -> _cond
+                self._inflight_flush_keys.discard(key)
+                self._cond.notify_all()
+            self._write_lock.release()
 
     def drain(self, timeout_s: float = 5.0) -> bool:
         """Block until everything enqueued before the call is on disk; False on timeout (an inline write that
@@ -542,31 +540,54 @@ class _CoalescedStdoutFlusher:
         return done_ok and not had_failure
 
     def close(self, timeout_s: float = 2.0) -> None:
-        """Stop the worker and flush pending appends; one deadline bounds join and write lock (failures stay pinned)."""
+        """Stop the worker and flush pending appends under one deadline (join, write lock, every write). Past it,
+        nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed. Queued bytes
+        are only ever written by a (daemon) worker: the closing thread never starts a disk write itself."""
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._cond:
-            self._closed, worker = True, self._thread
+            self._closed = True
+            if self._thread is not None and not self._thread.is_alive(): self._thread = None  # exited prematurely
+            if self._thread is None and self._pending and time.monotonic() < deadline:
+                self._ensure_worker_locked()  # _run() drains what is queued, one key a cycle, then exits
+            worker = self._thread
             self._cond.notify_all()
         if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, deadline - time.monotonic()))
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
-            stopped = self._thread is None
-        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):  # wedged: keep _dir_opener
-            with self._cond:  # queued bytes never land: fail them closed so no pinned complete tail outlives them
-                dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-                for key, entry in dropped.items():
-                    self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
-                    if key not in self._in_flight_keys: self._key_seq.pop(key, None)
-                notify = [(key, False, entry[2]) for key, entry in dropped.items()]
-            self._notify_flushed(notify)  # outside _cond: invalidates and unpins every dropped tail
-            with self._cond:
-                self._advance_done_locked()
-                self._cond.notify_all()
-            return
-        try:
-            self._flush_pending_locked()
-            if stopped: self._dir_opener = None
-        finally: self._write_lock.release()
+            if self._thread is None and (self._in_flight or self._inflight_flush_keys):  # an inline or flush_run() writer
+                rem = deadline - time.monotonic()
+                if rem > 0: self._cond.wait_for(lambda: not self._in_flight and not self._inflight_flush_keys, rem)
+            stopped, pending = self._thread is None, bool(self._pending)
+            still_in_flight = bool(self._in_flight or self._in_flight_keys or self._inflight_flush_keys)
+        if not stopped or still_in_flight or pending:
+            self._fail_closed_pending(in_flight=True)
+            if not stopped or still_in_flight: return  # wedged writer: never block on its _write_lock, keep _dir_opener
+        rem = deadline - time.monotonic()
+        if self._write_lock.acquire(timeout=rem) if rem > 0 else self._write_lock.acquire(blocking=False):
+            try:
+                with self._cond: idle = not self._in_flight and not self._inflight_flush_keys
+                if idle: self._dir_opener = None
+            finally: self._write_lock.release()
+
+    def _fail_closed_pending(self, *, in_flight: bool = False) -> None:
+        """Fail closed every queued key (and every in-flight one with ``in_flight``) so no pinned complete tail
+        outlives bytes that never land; ``on_flushed(False)`` runs outside ``_cond``. Takes ``_cond`` itself."""
+        with self._cond:
+            dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
+            self._first_ts = 0.0
+            doomed = dict(self._in_flight_keys) if in_flight else {}
+            for key in self._inflight_flush_keys if in_flight else ():  # a concurrent flush_run() write fails closed too
+                if key not in doomed: doomed[key] = [b"", 0, self._key_seq.get(key, 0), True]
+            doomed.update(dropped)  # one entry per key: a queued entry carries the key's latest seq
+            for key, entry in doomed.items():
+                self._mark_failed_locked(key, retired=bool(entry[3]))  # unfinalized runs stay pinned active
+                if key not in self._in_flight_keys: self._key_seq.pop(key, None)
+            notify = [(key, False, entry[2]) for key, entry in doomed.items()]
+        if not notify: return
+        self._notify_flushed(notify)  # invalidates and unpins every dropped tail
+        with self._cond:
+            self._advance_done_locked()
+            self._cond.notify_all()
 
 
 class _OutputTailCache:
@@ -630,105 +651,6 @@ class _OutputTailCache:
         with self._lock: return len(self._data)
 
 
-def _win32_create_slot_tmp(dir_handle: Any) -> Any:
-    """Pre-minted ``result.json.tmp`` held without ``FILE_SHARE_DELETE``: nobody renames or unlinks it while held."""
-    from recursion_core.win32 import _api as wapi
-    opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
-    return wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
-                         attributes=0x100, share=wapi.FILE_SHARE_NO_DELETE)[1]
-
-
-class _Win32RunSlotPool:
-    """Lazy pool of pre-minted ``(run_id, run dir handle, result.json.tmp handle)`` slots: dormant (no thread,
-    no ``runs/``) until ``activate()``, then a refill thread keeps up to ``size`` slots ready off the hot path."""
-
-    def __init__(self, dir_creator: Any, size: int = 3) -> None:
-        self._creator, self._size, self._cond = dir_creator, max(0, int(size)), threading.Condition(threading.Lock())
-        self._ready: collections.deque[tuple[str, Path, Any, Any]] = collections.deque()
-        self._claimed: dict[str, tuple[Path, Any, Any]] = {}
-        self._activated = self._closed = False
-        self._thread: threading.Thread | None = None
-
-    def activate(self) -> None:
-        with self._cond:
-            if self._activated or self._closed or self._size == 0: return
-            worker = threading.Thread(target=self._refill_loop, name="inproc-slot-pool", daemon=True)
-            try: worker.start()
-            except RuntimeError: return
-            self._activated, self._thread = True, worker
-
-    def _mint(self) -> tuple[str, Path, Any, Any] | None:
-        run_id = f"run-{uuid.uuid4().hex}"
-        try: res = self._creator(run_id)
-        except Exception: return None  # noqa: BLE001 - transient create failure backs off
-        if not res or not res[1] or res[2] is None:
-            if res and res[2] is not None: _win32_close_handle(res[2])
-            return None
-        run_dir, dir_h = Path(res[0]), res[2]
-        try: tmp_h = _win32_create_slot_tmp(dir_h)
-        except Exception: tmp_h = None  # noqa: BLE001
-        if tmp_h is None:
-            self._cleanup_slot(run_dir, dir_h, None)
-            return None
-        return run_id, run_dir, dir_h, tmp_h
-
-    def _refill_loop(self) -> None:
-        delay = 0.0
-        while True:
-            with self._cond:
-                if delay and not self._closed: self._cond.wait(delay)
-                while not self._closed and len(self._ready) >= self._size: self._cond.wait()
-                if self._closed: return
-            slot = self._mint()
-            with self._cond:
-                closed = self._closed
-                if slot is not None and not closed: self._ready.append(slot)
-            if slot is not None and closed: self._cleanup_slot(*slot[1:])
-            if closed: return
-            delay = 0.0 if slot is not None else min(2.0, max(0.05, delay * 2))
-
-    def acquire(self) -> tuple[str, Any, Any] | None:
-        with self._cond:
-            if not self._activated or self._closed or not self._ready: return None
-            run_id, run_dir, dir_h, tmp_h = self._ready.popleft()
-            self._claimed[run_id] = (run_dir, dir_h, tmp_h)
-            self._cond.notify_all()
-        return run_id, dir_h, tmp_h
-
-    def take(self, run_id: str) -> tuple[Path, Any, Any] | None:
-        with self._cond: return self._claimed.pop(run_id, None)
-
-    def discard(self, run_id: str) -> bool:
-        with self._cond: slot = self._claimed.pop(run_id, None)
-        if slot is not None: self._cleanup_slot(*slot)
-        return slot is not None
-
-    @staticmethod
-    def _cleanup_slot(run_dir: Any, dir_h: Any, tmp_h: Any) -> None:
-        for release, handle in ((_win32_delete_and_close, tmp_h), (_win32_close_handle, dir_h)):
-            if handle is not None:
-                try: release(handle)
-                except Exception: pass  # noqa: BLE001
-        for attempt in range(6 if run_dir is not None else 0):
-            try: return os.rmdir(os.fspath(run_dir))
-            except FileNotFoundError: return
-            except OSError:  # a just-deleted temp can hold the directory for a moment
-                if attempt < 5: time.sleep(0.001 * (attempt + 1))
-
-    def close(self, timeout_s: float = 5.0) -> None:
-        with self._cond:
-            self._closed, worker = True, self._thread
-            self._cond.notify_all()
-        if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, float(timeout_s)))
-        with self._cond:
-            if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
-            if self._thread is None: self._creator = None
-            slots = [slot[1:] for slot in self._ready] + list(self._claimed.values())
-            self._ready.clear()
-            self._claimed.clear()
-        for slot in slots: self._cleanup_slot(*slot)
-
-
 class CrossOSControlAPI(ControlAPI):
     """``ControlAPI`` that hands unkeyed ``recursion_loop`` starts a pre-minted Win32 run slot."""
 
@@ -776,6 +698,11 @@ class CrossOSDaemonControl(DaemonControl):
         cached_fn = getattr(self._fastpath_launcher, "cached_output", None)
         cached = cached_fn(run_id, live) if callable(cached_fn) else None
         return cached if cached is not None else super()._output(run_id, live)
+
+    def _observe(self, run, *, full):
+        """``run.list`` and run observers hold a still-publishing in-process run too, as ``run.status`` does."""
+        super()._observe(run, full=full)
+        _hold_publishing_run(self, run, run.get("run_id"), full=full)
 
 
 def is_durable_inproc_run(daemon: Any, run_id: Any) -> bool:

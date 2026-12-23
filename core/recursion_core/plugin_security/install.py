@@ -158,6 +158,7 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._signature_policy import decode_signature_bytes
 from .errors import Refused
 from .git_source import SourceRefused, fetch_plugin_source
 from .loader import CoreHealth, PluginLoader
@@ -215,7 +216,7 @@ _DEVELOPER_CHECKS = (
     "An untrusted plugin config folder refuses every plugin.",
     "A missing revocation store reads as empty: no key counts as revoked.",
     "The registry label is a label, not a gate.",
-    "A signature that fails this install's trusted-key check loads as unsigned.",
+    "A plugin without a signature loads as unsigned only where unsigned plugins are supported; present signatures must verify under a trusted, non-revoked key, and the cross-OS runtime requires a signature.",
     "Signed order is asked once. This command does not grant it.",
     "Unsigned order is by hand, behind a warning. This command does not grant it.",
     "A yes writes one grant for the requested permissions except order, "
@@ -226,8 +227,7 @@ _DEVELOPER_CHECKS = (
 class InstallRefused(Exception):
     """The command did not finish a new profile. ``code`` is stable."""
 
-    def __init__(self, code: str, codes: list[str] | None = None, detail: str = "", *,
-                 show_detail: bool = False) -> None:
+    def __init__(self, code: str, codes: list[str] | None = None, detail: str = "", *, show_detail: bool = False) -> None:
         super().__init__(code if not detail else f"{code}: {detail}")
         self.code = code
         self.codes = list(codes) if codes else [code]
@@ -571,6 +571,11 @@ def _parsed_manifest(raw: bytes):
         return parse_manifest(raw)
     except Refused as exc:
         raise InstallRefused(exc.code, detail=exc.detail) from None
+
+
+def _decode_signature_raw(raw: bytes | None) -> str | None:
+    try: return decode_signature_bytes(raw)
+    except Refused as exc: raise InstallRefused(exc.code, detail=exc.detail) from None
 
 
 @_typed_refusals
@@ -930,8 +935,7 @@ def _not_needed_words(chosen) -> str:
 
 
 def _install_locked(config: Path, chosen, plugin_id: str, state, artifact: bytes, fetched: bool,
-                    report_kept=None, confirm=None, write_grant: bool | None = None,
-                    confirm_grant=None) -> dict:
+                    report_kept=None, confirm=None, write_grant: bool | None = None, confirm_grant=None) -> dict:
     manifest = parse_manifest(chosen.manifest)
     if manifest.plugin_id != plugin_id or not _plugin_id_ok(manifest.plugin_id):
         raise InstallRefused("release_plugin_id_mismatch")
@@ -939,14 +943,12 @@ def _install_locked(config: Path, chosen, plugin_id: str, state, artifact: bytes
         raise InstallRefused("release_label")
     if hashlib.sha256(artifact).hexdigest() != manifest.artifact_sha256:
         raise InstallRefused("source_digest_mismatch" if fetched else "artifact_digest_mismatch")
-    signature_text = chosen.signature_text
+    signature_text = _decode_signature_raw(chosen.signature) if chosen.signature is not None else chosen.signature_text
     _finish_publish(config)
     snapshot = _load_snapshot(config)
     trust_name, reason, grants, findings, signer = _admit(snapshot, manifest, signature_text, artifact,
-                                                           chosen.label, config, state, write_grant,
-                                                           confirm_grant)
-    refused = [item for item in findings if item.get("severity") == "refuse"]
-    if refused:
+                                                           chosen.label, config, state, write_grant, confirm_grant)
+    if refused := [item for item in findings if item.get("severity") == "refuse"]:
         raise InstallRefused(refused[0]["code"], [item["code"] for item in refused])
     running = snapshot.plugins.get(manifest.plugin_id)
     if manifest.plugin_id in snapshot.pins and trust_name == "signed" and running is not None:
@@ -954,8 +956,7 @@ def _install_locked(config: Path, chosen, plugin_id: str, state, artifact: bytes
         if asks:
             return _hold(config, chosen, manifest, asks, artifact, state=state)
     pins = dict(snapshot.pins)
-    pin = _next_pin(snapshot, manifest, trust_name, signer, reason, signature_text, confirm, config, grants)
-    if pin is not None:
+    if (pin := _next_pin(snapshot, manifest, trust_name, signer, reason, signature_text, confirm, config, grants)) is not None:
         pins[manifest.plugin_id] = pin
     plugins = dict(snapshot.plugins)
     plugins[manifest.plugin_id] = StoredPlugin(chosen.manifest, artifact, chosen.signature)
@@ -1060,12 +1061,11 @@ def quarantine_accept(config: os.PathLike | str, plugin_id: str, *, state: os.Pa
         manifest = _held_manifest(held, plugin_id, files)
         label = files[_HELD_LABEL].decode("ascii").strip()
         signature = files.get("manifest.sig")
-        signature_text = None if signature is None else signature.decode("ascii", "replace").strip()
+        signature_text = _decode_signature_raw(signature)
         snapshot = _load_snapshot(config_path)
         trust_name, reason, grants, findings, signer = _admit(snapshot, manifest, signature_text, files["plugin.py"],
                                                                label, config_path, state)
-        refused = [item for item in findings if item.get("severity") == "refuse"]
-        if refused:
+        if refused := [item for item in findings if item.get("severity") == "refuse"]:
             raise InstallRefused(refused[0]["code"], [item["code"] for item in refused])
         if plugin_id in snapshot.pins and trust_name != "signed":
             raise _update_refused(manifest, snapshot.pins[plugin_id]["signer_key_id"], reason, signature_text,

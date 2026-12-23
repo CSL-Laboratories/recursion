@@ -21,9 +21,9 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
   lower-case host name with no port, no trailing dot and no IP address; a reserved
   credential prefix is lower case. A declared destination's port is 1 to 65535, and a
   manifest may not name a raw IP address (owner decision B44, 2026-11-14).
-* "Signed" means signed by a key on *this install's* trusted list. A signature by any
-  other key, a revoked key, or a malformed signature loads as unsigned; it does not
-  refuse the plugin. Verified (the registry's mark) is a label, never a gate.
+* "Signed" means signed by a key on *this install's* trusted list. ``TrustStore.classify()``
+  classes any other key, a revoked key or a malformed signature unsigned with its reason;
+  execution is ``PluginLoader``'s ``signature_policy`` and the daemon hosts'. Verified is a label.
 * Authority is the intersection of what the manifest requests and what the installer
   granted, bound to the artifact digest and the signer's key (11.10, F-34). A grant
   for another digest or key grants nothing. Order permission needs the signed
@@ -916,7 +916,7 @@ def effective_permissions(manifest: Manifest, trust: str, signer_key_id: str | N
                           grant: Grant | None, revoked_key_id: str | None = None,
                           revocation_generation: int | None = None
                           ) -> tuple[tuple, list[tuple[str, str]]]:
-    """Requested ∩ granted, in canonical order, plus the reasons anything was dropped.
+    """Intersection of requested and granted, in canonical order, plus the reasons anything was dropped.
 
     ``revoked_key_id`` is the manifest's developer key id when that key is revoked. Then
     order stays off, for a signed or a manual grant, until the grant names that key.

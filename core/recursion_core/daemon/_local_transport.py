@@ -101,6 +101,7 @@ class _LoopbackAuthServer:
         self._workers: set[threading.Thread] = set()
         self._worker_pool = _ConnWorkerPool(max_idle=4, idle_timeout_s=30.0, name="local-control-conn")
         self._conns: set[socket.socket] = set()
+        self._wake_users, self._closing_wake_r = 0, False  # accept loop + live connections that select on _wake_r
         self._auth_stage: dict[int, _AuthStaged] = {}
         self._next_stage_id = self._next_conn_id = self.accepted = 0
         self.refused: list[str] = []
@@ -165,18 +166,30 @@ class _LoopbackAuthServer:
             self._sock, self._wake_r, self._wake_w, self._address = sock, wake_r, wake_w, (host, port)
             self._token_bytes, self._endpoint_identity = token.encode("ascii"), ident
             self._thread = threading.Thread(target=self._accept_loop, name="local-control-accept", daemon=True)
-            self._thread.start()
+            self._wake_users = 1  # the accept loop; every served connection adds one
+            try: self._thread.start()
+            except BaseException:
+                self._wake_users, self._thread = 0, None
+                raise
+
+    def _release_wake_user(self, worker: threading.Thread | None = None, conn: socket.socket | None = None) -> None:
+        """Drop one ``_wake_r`` user (and its worker/conn); the last one out after ``close()`` closes ``_wake_r``."""
+        wake_r = None
+        with self._lock:
+            if worker is not None: self._workers.discard(worker)
+            if conn is not None: self._conns.discard(conn)
+            if self._wake_users > 0: self._wake_users -= 1
+            if self._closing_wake_r and self._wake_users == 0: wake_r, self._wake_r = self._wake_r, None
+        if wake_r is not None: _close_quietly(wake_r)
 
     def _unlink_owned_endpoint(self, ident: tuple[int, int] | None, token_bytes: bytes) -> None:
-        if ident is None or not token_bytes:
-            return
+        if ident is None or not token_bytes: return
         try:
             doc, current_ident = (
                 win32_read_verified_endpoint(self._path, api=self._win32_api)
                 if self._use_win32() else posix_read_verified_endpoint(self._path)
             )
-        except TransportRefused:
-            return
+        except TransportRefused: return
         if current_ident == ident and hmac.compare_digest(doc["token"].encode("ascii"), token_bytes):
             with contextlib.suppress(OSError): os.unlink(self._path)
 
@@ -184,14 +197,11 @@ class _LoopbackAuthServer:
         self._stop.set()
         wake_w = self._wake_w
         if wake_w is not None:
-            with contextlib.suppress(OSError):
-                wake_w.send(b"\x01")
+            with contextlib.suppress(OSError): wake_w.send(b"\x01")
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5.0)
+        if thread is not None and thread is not threading.current_thread(): thread.join(timeout=5.0)
         pool_workers = self._worker_pool.close_and_list()
-        with self._lock:
-            workers, conns = list(self._workers), list(self._conns)
+        with self._lock: workers, conns = list(self._workers), list(self._conns)
         for pw in pool_workers:
             if pw not in workers: workers.append(pw)
         for conn in conns:
@@ -200,14 +210,14 @@ class _LoopbackAuthServer:
         for worker in workers:
             if worker.ident is not None and worker is not threading.current_thread():
                 worker.join(timeout=max(0.0, join_deadline - time.monotonic()))
-        all_joined = all(not w.is_alive() for w in workers if w is not threading.current_thread())
-        with self._lock:
+        with self._lock:  # a worker still alive past the deadline keeps _wake_r; its _release_wake_user closes it
             sock, wake_r, wake_w = self._sock, self._wake_r, self._wake_w
             self._sock = self._wake_w = self._address = None
-            if all_joined: self._wake_r = None
+            self._closing_wake_r, close_wake_r = True, self._wake_users == 0
+            if close_wake_r: self._wake_r = None
             ident, self._endpoint_identity = self._endpoint_identity, None
             token_bytes, self._token_bytes = self._token_bytes, b""
-        for s in ((wake_r,) if all_joined else ()) + (wake_w, sock):
+        for s in ((wake_r,) if close_wake_r else ()) + (wake_w, sock):
             if s is not None: _close_quietly(s)
         if sock is not None: self._unlink_owned_endpoint(ident, token_bytes)
         if release_lock: self.release_lock()
@@ -227,10 +237,10 @@ class _LoopbackAuthServer:
         _close_quietly(conn)
 
     def _accept_loop(self) -> None:
-        sock, wake_r = self._sock, self._wake_r
-        assert sock is not None and wake_r is not None
-        selector = selectors.DefaultSelector()
+        sock, wake_r, selector = self._sock, self._wake_r, None
         try:
+            assert sock is not None and wake_r is not None
+            selector = selectors.DefaultSelector()  # may raise OSError(EMFILE): the finally still releases _wake_r
             selector.register(sock, selectors.EVENT_READ, None)
             selector.register(wake_r, selectors.EVENT_READ, _WAKE)
             while not self._stop.is_set():
@@ -240,27 +250,26 @@ class _LoopbackAuthServer:
                 try:
                     ready = selector.select(wait)
                 except (OSError, ValueError):
-                    if self._stop.is_set():
-                        return
+                    if self._stop.is_set(): return
                     continue
                 for key, _ in ready:
-                    if key.data is _WAKE:
-                        return
+                    if key.data is _WAKE: return
                     if key.data is None:
                         self._accept_one(sock, selector)
                     elif key.data.stage_id in self._auth_stage:
                         self._read_auth_staged(key.data, selector)
                 self._expire_auth(selector)
         finally:
-            for staged in list(self._auth_stage.values()):
-                self._drop_auth(staged, selector)
-            selector.close()
+            try:
+                if selector is not None:
+                    for staged in list(self._auth_stage.values()):
+                        with contextlib.suppress(Exception): self._drop_auth(staged, selector)  # one never skips the rest
+                    with contextlib.suppress(OSError, ValueError): selector.close()
+            finally: self._release_wake_user()  # even on OSError(EMFILE) or a failing _drop_auth / selector.close()
 
     def _accept_one(self, sock: socket.socket, selector: selectors.BaseSelector) -> None:
-        try:
-            conn, addr = sock.accept()
-        except OSError:
-            return
+        try: conn, addr = sock.accept()
+        except OSError: return
         if not isinstance(addr, tuple) or not addr or addr[0] != "127.0.0.1":
             self._refuse_conn(conn, "non_loopback_peer")
             return
@@ -284,8 +293,7 @@ class _LoopbackAuthServer:
 
     def _drop_auth(self, staged: _AuthStaged, selector: selectors.BaseSelector, reason: str | None = None) -> bool:
         self._unstage_auth(staged, selector)
-        if reason is not None:
-            self._refuse(reason)
+        if reason is not None: self._refuse(reason)
         _close_quietly(staged.conn)
         return False
 
@@ -299,18 +307,12 @@ class _LoopbackAuthServer:
                 want = HEADER.size + length - len(buf)
             else:
                 want = HEADER.size - len(buf)
-            if want == 0:
-                break
-            try:
-                chunk = staged.conn.recv(want)
-            except (BlockingIOError, InterruptedError):
-                return True
-            except OSError:
-                return self._drop_auth(staged, selector)
-            if time.monotonic() >= staged.deadline:
-                return self._drop_auth(staged, selector, "auth_timeout")
-            if not chunk:
-                return self._drop_auth(staged, selector)
+            if want == 0: break
+            try: chunk = staged.conn.recv(want)
+            except (BlockingIOError, InterruptedError): return True
+            except OSError: return self._drop_auth(staged, selector)
+            if time.monotonic() >= staged.deadline: return self._drop_auth(staged, selector, "auth_timeout")
+            if not chunk: return self._drop_auth(staged, selector)
             buf += chunk
             if len(chunk) < want:
                 return True
@@ -356,7 +358,7 @@ class _LoopbackAuthServer:
         if not self._slots.acquire(blocking=False):
             self._refuse_conn(conn, "max_connections", BUSY_FRAME); return
         patched = threading.Thread is not _REAL_THREAD_CLS or threading.Thread.start is not _REAL_THREAD_START
-        started, worker = False, None
+        started, worker, counted = False, None, False
         try:
             rem = auth_ok_frame
             if not patched and rem:
@@ -375,6 +377,7 @@ class _LoopbackAuthServer:
                     state={"transport": TRANSPORT_LOOPBACK_AUTH, "auth": "mutual_hmac_sha256"},
                 )
                 self._conns.add(conn)
+                self._wake_users, counted = self._wake_users + 1, True
             if patched:
                 worker = threading.Thread(
                     target=self._serve, args=(conn, connection, rem), name="local-control-conn", daemon=True,
@@ -388,20 +391,27 @@ class _LoopbackAuthServer:
             started = True
         finally:
             if not started:
-                with self._lock:
-                    if worker is not None: self._workers.discard(worker)
-                    self._conns.discard(conn)
+                if counted: self._release_wake_user(worker, conn)
                 self._slots.release(); _close_quietly(conn)
 
-    def _serve_one(self, conn: socket.socket, connection: Connection, buf: bytearray, timeout_dirty: bool) -> tuple[bool, bool]:
+    def _restore_timeout(self, conn: socket.socket) -> None:
+        with contextlib.suppress(OSError): conn.settimeout(self._idle_timeout_s)
+
+    def _serve_one(self, conn: socket.socket, connection: Connection, buf: bytearray, timeout_dirty: bool,
+                   *, nonblocking: bool = False) -> tuple[bool, bool]:
+        # nonblocking (Win32): the caller's select() is the only readiness wait; a partial frame falls back to a
+        # bounded timeout read (timeout_dirty), and the reply restores non-blocking mode once it is written.
         try:
-            if timeout_dirty:
+            if timeout_dirty and not nonblocking:
                 conn.settimeout(self._idle_timeout_s)
                 timeout_dirty = False
             request, timeout_dirty = _read_frame_fast(
-                conn, buf, max_bytes=self._max_frame_bytes, timeout_s=self._idle_timeout_s,
+                conn, buf, max_bytes=self._max_frame_bytes, timeout_s=self._idle_timeout_s, nonblocking=nonblocking,
             )
+        except (BlockingIOError, InterruptedError):  # nonblocking: spurious readiness, back to select()
+            return (True, False) if nonblocking else (False, timeout_dirty)
         except FrameError as exc:
+            if nonblocking or timeout_dirty: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "request_invalid", "detail": str(exc)}})
             return False, timeout_dirty
         except OSError:
@@ -417,27 +427,41 @@ class _LoopbackAuthServer:
         if echo and "id" not in response: response = {**response, **echo}
         try:
             if timeout_dirty:
-                conn.settimeout(self._idle_timeout_s)
-                timeout_dirty = False
-            write_frame(conn, response, max_bytes=self._max_frame_bytes)
+                conn.settimeout(self._idle_timeout_s); timeout_dirty = False
+                write_frame(conn, response, max_bytes=self._max_frame_bytes)
+                if nonblocking: conn.setblocking(False)
+            elif nonblocking:  # one send() of the encoded frame; only a short write waits (bounded) for the rest
+                frame = encode_frame(response, max_bytes=self._max_frame_bytes)
+                try: sent = conn.send(frame)
+                except (BlockingIOError, InterruptedError): sent = 0
+                if sent < len(frame):
+                    conn.settimeout(self._idle_timeout_s)
+                    conn.sendall(frame[sent:])
+                    conn.setblocking(False)
+            else:
+                write_frame(conn, response, max_bytes=self._max_frame_bytes)
             return True, False
         except FrameError:
+            if nonblocking: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "reply_too_large"}, **echo})
         except (TypeError, ValueError):
+            if nonblocking: self._restore_timeout(conn)
             _send_quietly(conn, {"ok": False, "error": {"code": "internal_error"}, **echo})
-        except OSError:
-            pass
+        except OSError: pass
         return False, timeout_dirty
 
     def _serve(self, conn: socket.socket, connection: Connection, auth_ok_frame: bytes) -> None:
         wake_r, buf, dirty = self._wake_r, bytearray(), False
-        sel = None if sys.platform == "win32" else selectors.DefaultSelector()
+        win_nb = sys.platform == "win32"  # select() below is then the only readiness wait on recv and send
+        sel = None
         try:
             try:
+                if not win_nb: sel = selectors.DefaultSelector()  # OSError(EMFILE) still releases slot and wake user
                 if auth_ok_frame:
                     conn.settimeout(self._auth_timeout_s)
                     conn.sendall(auth_ok_frame)
-                conn.settimeout(self._idle_timeout_s)
+                if win_nb: conn.setblocking(False)
+                else: conn.settimeout(self._idle_timeout_s)
                 if sel is not None:
                     sel.register(conn, selectors.EVENT_READ, conn)
                     if wake_r is not None: sel.register(wake_r, selectors.EVENT_READ, _WAKE)
@@ -453,14 +477,15 @@ class _LoopbackAuthServer:
                             ready = sel.select(self._idle_timeout_s)
                             if not ready or self._stop.is_set() or any(k.data is _WAKE for k, _ in ready): return
                     except (OSError, ValueError): return
-                ok, dirty = self._serve_one(conn, connection, buf, dirty)
+                ok, dirty = self._serve_one(conn, connection, buf, dirty, nonblocking=win_nb)
                 if not ok: return
         finally:
-            if sel is not None:
-                with contextlib.suppress(OSError, ValueError): sel.close()
-            self._slots.release(); _close_quietly(conn)
-            with self._lock:
-                self._workers.discard(threading.current_thread()); self._conns.discard(conn)
+            try:
+                if sel is not None:
+                    with contextlib.suppress(OSError, ValueError): sel.close()
+                _close_quietly(conn)
+            finally:
+                self._slots.release(); self._release_wake_user(threading.current_thread(), conn)
 
 
 class LocalControlServer:

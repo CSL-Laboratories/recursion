@@ -273,13 +273,21 @@ class RowSaysWhatWasCheckedTests(RowWordsCase):
                                        + '; ' + UNCHECKED_WORDS % helper), row)
 
     def test_a_signature_by_a_key_off_the_list_loads_unsigned_with_the_unsigned_words(self):
-        # The stand-in checks the signature: a manifest signed by another key is not signed by a trusted one.
+        # GV-22: a present signature by another key fails the check and is refused before any code runs
+        # (the name is kept for history); only a genuinely absent manifest.sig loads as unsigned.
         helper, raw, _ = self.package(self.plugins / 'pkg')
         other = type(self.key)()
         (self.plugins / 'pkg' / 'manifest.sig').write_bytes(other.sign(raw).encode() + b'\n')
-        record, row = self.loaded(self.host())
-        self.assertEqual((record['state'], record['trust']), ('loaded', 'unsigned'))
-        self.assertTrue(row.startswith(LOADED % 'unsigned' + ENTRY_UNSIGNED_WORDS), row)
+        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR'):
+            host = self.host()
+        record, = host.records
+        row, = host.route_records()
+        self.assertEqual((record['state'], record['code'], record['detail']),
+                         ('refused', 'signature_invalid', 'signature_invalid'))
+        self.assertFalse(row['configured'], row)
+        self.assertTrue(row['blocker'].startswith('refused: signature_invalid: signature_invalid'), row)
+        self.assertFalse(self.marker.exists(), 'plugin code ran behind a bad signature')
+        self.assertNotIn(helper, sys.modules)
 
     def test_each_row_words_are_one_of_the_three(self):
         self.assertEqual(plugins.ROW_CHECKED, {plugins.VERIFIED_PACKAGE: PACKAGE_WORDS,

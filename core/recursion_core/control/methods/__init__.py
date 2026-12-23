@@ -361,9 +361,8 @@ def _number(number) -> str:
 # A lone surrogate has no RFC 8785 text. Searched for only in text that is not ASCII (``str.isascii`` is O(1)).
 _SURROGATE = re.compile('[\ud800-\udfff]')
 # Built once: ``json.dumps`` builds a new encoder on every call that passes a non-default argument. With
-# ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape
-# for every other control, and every other character as itself (DEL, U+2028 and U+2029 included). A test holds
-# the two equal over every code point.
+# ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape for
+# every other control, and every other character as itself (DEL, U+2028, U+2029 too). A test holds the two equal.
 _TEXT = json.JSONEncoder(ensure_ascii=False)
 
 
@@ -486,11 +485,22 @@ class Signal:
                 pass                            # not there: this wait was interrupted before it was put on
 
 
+class _RegisteredTuple(tuple):
+    """What ``MethodTable.registered()`` answers: a real tuple (order, equality, indexing) whose ``in`` is O(1)."""
+    def __new__(cls, names=()):
+        self = super().__new__(cls, names); self._set = frozenset(self); return self
+    def __contains__(self, item) -> bool:
+        try: return item in self._set
+        except TypeError: return tuple.__contains__(self, item)   # an unhashable probe gets a tuple's answer
+_EMPTY_REGISTERED = _RegisteredTuple(())
+
+
 class MethodTable:
     """The handlers of one composition, and the dispatcher that runs them."""
 
     def __init__(self) -> None:
         self._handlers: dict[str, Callable] = {}
+        self._registered = _EMPTY_REGISTERED          # registered(), cached until the next register()
         self._needs: dict[str, str] = {}             # method -> the service it needs
         self._tenant: dict[str, object] = {}         # command method -> its tenant_of, or INSTALL_TENANT
         self._frozen = False
@@ -524,12 +534,10 @@ class MethodTable:
             self._tenant[name] = tenant
         elif tenant is not None:
             raise MethodTableError(f'method {name!r} keeps no receipt and takes no tenant')
-        self._handlers[name] = handler
-        if service is not None:
-            self._needs[name] = service
+        self._handlers[name] = handler; self._registered = None
+        if service is not None: self._needs[name] = service
 
-    def freeze(self) -> None:
-        self._frozen = True
+    def freeze(self) -> None: self._frozen = True
 
     def implemented(self) -> tuple:
         """The methods this daemon answers now, in the table's order."""
@@ -543,11 +551,13 @@ class MethodTable:
                             for name, row in METHODS.items()]}
 
     def registered(self) -> tuple:
-        """The methods a lane registered a handler for, in the table's order."""
-        return tuple(name for name in METHODS if name in self._handlers)
+        """The methods a lane registered a handler for, in the table's order (one cached tuple per registration)."""
+        cached = self._registered
+        if cached is None:
+            cached = self._registered = _RegisteredTuple(name for name in METHODS if name in self._handlers)
+        return cached
 
-    def services_needed(self) -> dict:
-        return dict(self._needs)
+    def services_needed(self) -> dict: return dict(self._needs)
 
     def command_open(self) -> bool:
         """Whether the calling thread is inside a dispatch whose command transaction is open, directly or through
@@ -564,16 +574,12 @@ class MethodTable:
         A dispatch that is reached from inside another one, through that one's ``ctx.call``, is nested in it and
         inherits its restrictions."""
         row = METHODS.get(method) if isinstance(method, str) else None
-        if row is None or method in BUILT_IN:
-            return {'code': 'method_unknown', 'detail': str(method)}
-        if method == 'methods.list':
-            return self.listing()
+        if row is None or method in BUILT_IN: return {'code': 'method_unknown', 'detail': str(method)}
+        if method == 'methods.list': return self.listing()
         handler = self._handlers.get(method)
-        if handler is None:
-            return {'code': 'unsupported', 'detail': 'not_implemented'}
+        if handler is None: return {'code': 'unsupported', 'detail': 'not_implemented'}
         needs = self._needs.get(method)
-        if needs is not None and not self.service_ready(needs):
-            return {'code': 'unavailable', 'detail': 'service_starting'}
+        if needs is not None and not self.service_ready(needs): return {'code': 'unavailable', 'detail': 'service_starting'}
         parent = getattr(self._active, 'scope', None)
         scope = _Dispatch(parent)
 
@@ -614,9 +620,8 @@ class MethodTable:
         enclosing = scope.command   # the command this read is nested in, whose transaction is open; or None
         owner = enclosing if enclosing is not None else scope
         ctx = Context(principal, None, self.closing, nested, scope, owner)
-        # A dispatch that does not reach ``succeeded`` contributes no callbacks, however it left: a refusal, an
-        # error, or an interruption that passes through here and is caught further out. Nothing is deleted from
-        # the list it shares with its siblings.
+        # A dispatch that does not reach ``succeeded`` contributes no callbacks, however it left: a refusal, an error,
+        # or an interruption caught further out. Nothing is deleted from the list it shares with its siblings.
         scope.active = True
         try:
             answer = handler(ctx, params)
@@ -647,17 +652,13 @@ class MethodTable:
 
     def _command(self, method, params, principal, handler, nested, scope) -> dict:
         store = self.store
-        if store is None:
-            return {'code': 'unsupported', 'detail': 'store_absent'}
-        if not isinstance(params, Mapping):
-            return {'code': 'request_invalid', 'detail': 'params'}
+        if store is None: return {'code': 'unsupported', 'detail': 'store_absent'}
+        if not isinstance(params, Mapping): return {'code': 'request_invalid', 'detail': 'params'}
         command_id = params.get('command_id')
         if not isinstance(command_id, str) or not _COMMAND_ID.fullmatch(command_id):
             return {'code': 'request_invalid', 'detail': 'command_id'}
-        try:
-            digest = payload_digest(params)
-        except ValueError:
-            return {'code': 'request_invalid', 'detail': 'params'}
+        try: digest = payload_digest(params)
+        except ValueError: return {'code': 'request_invalid', 'detail': 'params'}
         tenant = self._tenant[method]
         if tenant != INSTALL_TENANT:
             try:
@@ -674,9 +675,7 @@ class MethodTable:
                 log.error('the tenant of %s could not be derived (%s)', method, type(exc).__name__)
                 return {'code': 'unavailable', 'detail': f'tenant:{type(exc).__name__}'}
         key = (tenant, method, command_id)
-        stage = 'store'
-        outcome = None
-        committed_answer = None
+        stage, outcome, committed_answer = 'store', None, None
 
         def run_command():
             nonlocal stage, outcome, committed_answer
@@ -740,8 +739,7 @@ class MethodTable:
                 current = current.parent
             if current is not owner or not owner.succeeded:
                 continue                     # its own dispatch, or one around it, did not succeed
-            try:
-                fn()
+            try: fn()
             except Exception as exc:  # noqa: BLE001 - the receipt is committed; a later callback still runs
                 log.error('an after-commit callback of %s failed (%s)', method, type(exc).__name__)
 

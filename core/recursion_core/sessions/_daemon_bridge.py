@@ -33,15 +33,13 @@ _MAX_EARLY_RESULTS = 256
 
 def _raw_run_state(run: Mapping[str, Any]) -> str:
     state = run.get("state")
-    if type(state) is str and state:
-        if state in _ACTIVE_DAEMON_STATES:
-            observed = run.get("observed")
-            if isinstance(observed, Mapping) and observed.get("state") in ("terminated", "lost_reboot"):
-                return "ended" if observed.get("state") == "terminated" else "lost_reboot"
+    if type(state) is str and state and state not in _ACTIVE_DAEMON_STATES:
         return state
     observed = run.get("observed")
     if isinstance(observed, Mapping) and observed.get("state") in ("terminated", "lost_reboot"):
         return "ended" if observed.get("state") == "terminated" else "lost_reboot"
+    if type(state) is str and state:
+        return state
     return "running"
 
 
@@ -59,6 +57,9 @@ def _subagent_outcome_for_run(run: Mapping[str, Any]) -> tuple[str | None, Any, 
         return "failed", run.get("result"), f"daemon_state:{state}"
     observed = run.get("observed")
     obs_state = observed.get("state") if isinstance(observed, Mapping) else None
+    obs_detail = observed.get("detail") if isinstance(observed, Mapping) else None
+    if obs_detail == "result_publish_failed":
+        return "failed", None, "result_publish_failed"
     if state == "ended" or obs_state == "terminated":
         result = run.get("result")
         output = run.get("output")
@@ -226,7 +227,8 @@ class DaemonSessionsBridge:
                 elif stop_info is not None and stop_info.get("code") == "pending":
                     self._run_states[run_id] = "stop_pending"
                 else:
-                    self._run_states[run_id] = _raw_run_state(run) if run is not None else "starting"
+                    candidate = _raw_run_state(run) if run is not None else "starting"
+                    self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), candidate)
                 if owner[0] == "session_turn":
                     runs = self._session_runs.setdefault(owner[1], [])
                     if run_id not in runs:
@@ -768,6 +770,9 @@ class DaemonSessionsBridge:
         terminal, result, error = _subagent_outcome_for_run(run)
         if terminal is None:
             return
+        if terminal == "failed" and error == "result_publish_failed":
+            self.orchestrator.store.complete_subagent(subagent_id, status="failed", result=None, error=error)
+            return
         # If this run came from a non-full view or lacks a route result, check whether RouteStarter
         # is still committing result.json before enriching once from the registry.
         rid = run.get("run_id")
@@ -784,11 +789,7 @@ class DaemonSessionsBridge:
                 full_term, full_res, full_err = _subagent_outcome_for_run(full_run)
                 if full_term is not None:
                     terminal, result, error = full_term, full_res, full_err
-        if (
-            terminal == "completed"
-            and effective_run.get("result") is None
-            and type(rid) is str
-            and self._run_starter_active(rid)
-        ):
+        if (terminal == "completed" and effective_run.get("result") is None
+                and type(rid) is str and self._run_starter_active(rid)):
             return
         self.orchestrator.store.complete_subagent(subagent_id, status=terminal, result=result, error=error)

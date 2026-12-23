@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -250,7 +251,7 @@ class CrossOSPluginHostGuards(unittest.TestCase):
         cfg = self.root / "cfg"
         (cfg / "plugins").mkdir(parents=True)
         loader_calls: list[object] = []
-        with mock.patch.object(xplug.sys, "platform", "win32"), mock.patch.object(xplug.os, "name", "nt"), \
+        with mock.patch.object(xplug.sys, "platform", "win32"), \
                 mock.patch.object(xplug, "is_native_win32", return_value=False), \
                 mock.patch.object(xplug, "load_crossos_signed_plugins", side_effect=loader_calls.append):
             host = xplug.build_crossos_plugin_host(self.root / "state", config_dir=cfg)
@@ -277,7 +278,7 @@ class CrossOSPluginHostGuards(unittest.TestCase):
         (cfg / "plugins").mkdir(parents=True)
         for failure in (OSError(1338, "GetSecurityInfo failed"), Win32Refused("security_descriptor_unreadable")):
             with self.subTest(failure=type(failure).__name__):
-                with mock.patch.object(xplug.sys, "platform", "win32"), mock.patch.object(xplug.os, "name", "nt"), \
+                with mock.patch.object(xplug.sys, "platform", "win32"), \
                         mock.patch.object(xplug, "is_native_win32", return_value=True), \
                         mock.patch.object(xplug, "open_crossos_revocation_store", return_value=None), \
                         mock.patch("recursion_core.daemon._local_endpoint_win32.win32_open_verified_directory",
@@ -290,10 +291,112 @@ class CrossOSPluginHostGuards(unittest.TestCase):
                     self.assertEqual(_active(host), [])
                     self.assertEqual(host.records[0]["state"], "refused")
                     self.assertEqual(host.records[0]["code"], "plugin_directory_untrusted")
+                    self.assertIn("not read (", host.route_records()[0]["blocker"])
                     self.assertIsNone(host.health.poisoned)
                 finally:
                     host.close()
-                host.close()
+
+
+_EVERYONE = "*S-1-1-0"
+
+
+def _icacls(path: Path, *args: str) -> None:
+    subprocess.run(["icacls", str(path), *args], check=True, capture_output=True, timeout=60)
+
+
+@unittest.skipUnless(xplug.is_native_win32(), "native Win32 only")
+class Win32RevocationStoreHardeningTests(unittest.TestCase):
+    """Native Win32: the revocation store and its side files are owner-only, unlinked, local, or refused."""
+
+    def setUp(self) -> None:
+        if not signing.backend_available():
+            self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
+        if events_db.sqlite_wal_refusal() is not None:
+            self.skipTest("host SQLite triggers intentional WAL bug refusal")
+        tmp = tempfile.mkdtemp(prefix="gv20-xrev-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.root = Path(tmp)
+        self.cfg = _write_signed_config(self.root / "cfg")
+        (self.root / "state").mkdir()
+        self.state = Path(persistence_for("win32").verify_state_root(
+            str(self.root / "state"), create=True, repair=True).path)
+        self.store_dir = self.state / "plugin-security"
+        self.rev_path = self.store_dir / "revoked.sqlite3"
+        host = self._build()
+        try:
+            codes = [str(r.get("code") or "") for r in host.records]
+            self.assertFalse(any(c.startswith("revocation_store") for c in codes), host.records)
+        finally:
+            host.close()
+        self.assertTrue(self.rev_path.is_file())
+
+    def _build(self):
+        return xplug.build_crossos_plugin_host(
+            self.state, config_dir=self.cfg["config_dir"], plugin_options={"gil_probe": FakeGilProbe([False])},
+        )
+
+    def _assert_refused(self) -> None:
+        host = self._build()
+        try:
+            self.assertIsInstance(host, xplug.CrossOSPluginLoaderHost)
+            self.assertEqual(host.records[0]["code"], "revocation_store_untrusted", host.records)
+            self.assertEqual(_active(host), [])
+            self.assertIn("not read (", host.route_records()[0]["blocker"])
+        finally:
+            host.close()
+
+    def test_new_store_has_strict_user_only_dacl(self) -> None:
+        from recursion_core.win32 import _api as wapi
+        from recursion_core.win32 import paths as wpaths
+
+        real = wapi.Api()
+        sid = real.current_user_sid()
+        fh = wapi._kernel32.CreateFileW(
+            str(self.rev_path), wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL, wapi.FILE_SHARE_ALL, None,
+            wapi.OPEN_EXISTING, wapi.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        self.assertNotIn(fh, (None, 0, wapi._INVALID))
+        try:
+            seen = real.describe(fh)
+            self.assertFalse(seen.is_reparse or seen.is_dir)
+            self.assertEqual(real.links(fh), 1)
+            self.assertTrue(wpaths.user_only_dacl(seen.dacl, sid), seen.dacl)
+        finally:
+            real.release_handle(fh)
+
+    def test_widened_store_dacl_fails_closed(self) -> None:
+        _icacls(self.rev_path, "/grant", _EVERYONE + ":(R,W)")
+        try:
+            self._assert_refused()
+        finally:
+            _icacls(self.rev_path, "/remove:g", _EVERYONE)
+
+    def test_hard_linked_store_fails_closed(self) -> None:
+        link = self.state / "revoked-link.sqlite3"
+        os.link(self.rev_path, link)
+        try:
+            self._assert_refused()
+        finally:
+            link.unlink(missing_ok=True)
+
+    def test_tampered_side_file_fails_closed(self) -> None:
+        name = "revoked.sqlite3-journal"
+        side = self.store_dir / name
+        link = self.state / "journal-link"
+        try:
+            _write_protected_file(self.store_dir, name, b"")
+            _icacls(side, "/grant", _EVERYONE + ":(R,W)")
+            with self.subTest(tamper="widened_dacl"):
+                self._assert_refused()
+            _icacls(side, "/remove:g", _EVERYONE)
+            side.unlink()
+            _write_protected_file(self.store_dir, name, b"")
+            os.link(side, link)
+            with self.subTest(tamper="hard_linked"):
+                self._assert_refused()
+        finally:
+            link.unlink(missing_ok=True)
+            side.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

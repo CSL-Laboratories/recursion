@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport.errors import InsecureSocketPath
-from recursion_core.daemon._crossos_plugin_host import CrossOSPluginLoaderHost, open_crossos_revocation_store
+from recursion_core.daemon._crossos_plugin_host import (
+    CrossOSPluginLoaderHost, harden_crossos_revocation_sidecars, open_crossos_revocation_store,
+)
 from recursion_core.daemon._local_endpoint import is_native_win32
 
 if TYPE_CHECKING:
@@ -192,7 +194,7 @@ def build_crossos_plugin_host(
 ) -> PluginHost | None:
     """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
-        if os.name == "nt" and not is_native_win32():
+        if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
             return None
         cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
         plugins_root = cfg_dir / "plugins"
@@ -530,6 +532,8 @@ def _load_plugins_win32(
             trust = TrustStore(install["trusted_keys"], revocation_store=revocation_store)
         except (OSError, sqlite3.Error) as exc:
             raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
+        # SQLite may have just made -wal/-shm with the token default DACL; protect them (``trust`` closes on refusal).
+        harden_crossos_revocation_sidecars(revocation_store)
         labels: Mapping[str, str] = install["registry_labels"]
         loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe)
         loaded_by_id: dict[str, LoadedPlugin] = {}
@@ -723,7 +727,7 @@ def load_crossos_signed_plugins(
     plugins_root = os.path.join(os.fspath(config_dir), PLUGINS_DIR)
     if is_native_win32():
         loader, loaded_by_id, trust = _load_plugins_win32(plugins_root, health, probe, revocation_store=rev_path)
-    elif os.name != "nt":
+    elif os.name != "nt" and sys.platform != "win32":
         loader, loaded_by_id, trust = _load_plugins_posix(plugins_root, health, probe, revocation_store=rev_path)
     else:
         raise SecurityRefused("platform_unsupported", "kernel ownership verification unavailable on simulated platform")

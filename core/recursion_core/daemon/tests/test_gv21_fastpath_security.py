@@ -216,6 +216,73 @@ class CoalescedStdoutFlusherAndTailParityTests(_TempCase):
             self.assertTrue(flusher.drain())
             self.assertEqual((run_dir / "stdout.jsonl").read_bytes(), b"ok-1\nok-2\n")
 
+    def test_concurrent_drain_waiters_both_report_failed_write(self) -> None:
+        run_dir = self._run_dir("run-two-waiters")
+        entered, release = threading.Event(), threading.Event()
+
+        def gated(run_dir_str, payload, dir_opener=None):
+            entered.set()
+            release.wait(10.0)
+            return False
+
+        flusher = self._flusher()
+        results: list[bool] = []
+        with mock.patch.object(fp, "_write_stdout_safe", gated):
+            self.assertTrue(flusher.enqueue(run_dir, b"doomed\n"))
+            self.assertTrue(entered.wait(5.0), "worker never started the failing write")
+            waiters = [threading.Thread(target=lambda: results.append(flusher.drain(10.0)), name=f"gv21-drain-{i}")
+                       for i in range(2)]
+            for t in waiters:
+                t.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with flusher._cond:
+                    if flusher._drain_waiters == 2:
+                        break
+                time.sleep(0.005)
+            with flusher._cond:
+                self.assertEqual(flusher._drain_waiters, 2, "both drain() calls must wait on the in-flight write")
+            release.set()
+            for t in waiters:
+                t.join(10.0)
+                self.assertFalse(t.is_alive())
+        self.assertEqual(results, [False, False], "every concurrent waiter must report the failed write")
+        self.assertTrue(flusher.has_failed(run_dir))
+        self.assertTrue(flusher.enqueue(run_dir, b"ok\n"))
+        self.assertTrue(flusher.drain())
+        self.assertEqual((run_dir / "stdout.jsonl").read_bytes(), b"ok\n")
+
+    def test_missing_run_dir_records_failure_and_omits_complete_tail(self) -> None:
+        cache = fp._OutputTailCache(maxsize=8)
+        flusher = self._flusher(on_flushed=cache.on_flushed)
+        writer = _BoundedOutputWriter(None, state_dir=None, run_id="run-no-dir", defer_disk_stdout=True,
+                                      stdout_flusher=flusher, tail_cache=cache)
+        self.assertTrue(writer.write_delta("lost-output"))
+        writer.close()
+        self.assertTrue(flusher.has_failed("run-no-dir"))
+        self.assertGreaterEqual(flusher.fail_count, 1)
+        self.assertFalse(flusher.drain())
+        self.assertIsNone(cache.get("run-no-dir"), "lost bytes must never publish a complete=True tail")
+
+    def test_prior_failed_spill_prevents_complete_tail_publication(self) -> None:
+        cache = fp._OutputTailCache(maxsize=8)
+        flusher = self._flusher(on_flushed=cache.on_flushed)
+        run_dir = self._run_dir("run-failed-spill")
+        writer = _BoundedOutputWriter(None, state_dir=self.tmp, run_id="run-failed-spill", defer_disk_stdout=True,
+                                      stdout_flusher=flusher, tail_cache=cache, pre_minted=(run_dir, None, None))
+        with mock.patch.object(fp, "_write_stdout_safe", return_value=False):
+            written = 0
+            while written <= _SPILL:
+                self.assertTrue(writer.write_delta("s" * 8000))
+                written += len(_raw_delta("s" * 8000))
+            self.assertFalse(flusher.drain())
+            self.assertTrue(flusher.has_failed(run_dir))
+        self.assertTrue(writer.write_delta("after-failed-spill"))
+        writer.close()
+        flusher.drain()
+        self.assertIsNone(cache.get("run-failed-spill"), "a failed spill must block complete=True publication")
+        self.assertTrue(flusher.has_failed(run_dir))
+
     @unittest.skipUnless(is_native_win32(), "native Win32 only")
     def test_win32_refuses_hard_linked_and_widened_dacl_stdout_jsonl(self) -> None:
         from recursion_core.win32 import _api as wapi, paths as wpaths

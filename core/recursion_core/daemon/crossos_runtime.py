@@ -59,11 +59,8 @@ from recursion_core.hostos.persistence import PersistenceRefused, is_native_win3
 
 log = logging.getLogger(__name__)
 DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
-# Explicit non-Linux local principal: distinct from Linux cgroup-verified OWNER ("local") so
-# authorizers can distinguish off-Linux local transport peers (where kernel cgroup v2 unit
-# isolation is unavailable: Windows loopback peers have pid=None and macOS has no cgroup unit
-# ancestry for grandchildren) from Linux cgroup-verified peers. On Linux, DaemonControl.handle
-# and admit_peer (/proc/<pid>/cgroup) are ALWAYS enforced unconditionally.
+# Off-Linux local principal, distinct from the Linux cgroup-verified OWNER ("local"): Windows loopback
+# peers have pid=None and macOS has no cgroup ancestry. Linux always enforces admit_peer/handle.
 CROSSOS_LOCAL_PRINCIPAL = control_hooks.Principal("owner", "crossos_local")
 _STRIPPED_CHILD_ENV_KEYS = frozenset({"RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS"})
 
@@ -370,10 +367,8 @@ def _make_control_handler(
 ):
     """Cross-OS transport handler forwarding ``ping``/``health``/``control`` frames to ``DaemonControl``.
 
-    On Linux, EVERY ``control`` frame goes unconditionally through ``control.handle(message, conn)``
-    so ``peer_is_engine`` (/proc/<pid>/cgroup) is never bypassed even under ``loopback_auth``.
-    On Windows and macOS (where Linux cgroups do not exist), authenticated owner-only peers are
-    dispatched under the distinct ``CROSSOS_LOCAL_PRINCIPAL`` (or ``RELAYED_PEER`` when relayed).
+    On Linux every ``control`` frame goes through ``control.handle`` (``peer_is_engine`` is never bypassed);
+    on Windows/macOS owner-only peers run as ``CROSSOS_LOCAL_PRINCIPAL`` (``RELAYED_PEER`` when relayed).
     """
 
     def _pre_reconcile(method: Any, params: Any) -> None:
@@ -503,13 +498,14 @@ class CrossOSDaemonRuntime:
                 if self._host_persistence_handler is not None:
                     with contextlib.suppress(Exception):
                         self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
-                teardown_composition(
-                    hooks=self.hooks, context=self.context, server=self.server, door=self._door,
-                    plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service,
-                )
-                if self._kill_tree is not None:
-                    self._kill_tree.close()
-                self.store = None
+                try:  # a StoreError from registry.close() still propagates, after every handle is released
+                    teardown_composition(
+                        hooks=self.hooks, context=self.context, server=self.server, door=self._door,
+                        plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
+                finally:
+                    if self._kill_tree is not None:
+                        self._kill_tree.close()
+                    self.store = None
         finally:
             if self._gc_tuned:
                 self._gc_tuned = False
@@ -577,7 +573,7 @@ def compose_local_runtime(
         if gc_tuned:
             gc_tuned = False
             leave_daemon_gc_tuning()
-        daemon.close()
+        with contextlib.suppress(Exception): daemon.close()
         if engine_mcp_server is not None:
             with contextlib.suppress(Exception): engine_mcp_server.close()
         if reconciler is not None:
@@ -586,11 +582,12 @@ def compose_local_runtime(
             with contextlib.suppress(Exception): gui.__exit__(None, None, None)
         if hp_handler is not None and control is not None:
             with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
-        teardown_composition(
-            hooks=hooks, context=context, server=server, door=door,
-            plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc,
-        )
-        kill_tree.close()
+        try:  # a secondary rollback failure never masks the startup error nor leaks kill-tree handles
+            with contextlib.suppress(Exception):
+                teardown_composition(hooks=hooks, context=context, server=server, door=door,
+                                     plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
+        finally:
+            with contextlib.suppress(Exception): kill_tree.close()
 
     try:
         gc_tuned = enter_daemon_gc_tuning()

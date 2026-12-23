@@ -5,7 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -129,20 +129,30 @@ function pythonCacheKey(command, args) {
 }
 
 // Windows env names are case-insensitive; { ...process.env, PATH } can hold both Path and PATH.
+// Match spawn()/CreateProcessW, which honor the FIRST case-insensitive key.
 function envValue(env, name) {
   if (!env) return undefined;
   if (process.platform !== "win32") return env[name];
   const want = name.toLowerCase();
-  let value;
   for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === want) value = v;
+    if (k.toLowerCase() === want) return v;
   }
-  return value;
+  return undefined;
 }
 
-function envPathValue(env) {
-  return String(envValue(env, "PATH") ?? "");
+// Collapse duplicate case-insensitive keys (first wins) so probe and spawn() see one value.
+function canonicalizeWin32Env(env) {
+  if (!env || process.platform !== "win32") return env;
+  const out = {};
+  const seen = new Set();
+  for (const [k, v] of Object.entries(env)) {
+    if (!seen.has(k.toLowerCase())) { seen.add(k.toLowerCase()); out[k] = v; }
+  }
+  return out;
 }
+
+const ABSENT_ENV = "\0ABSENT";
+function envKeyVal(env, name) { const v = envValue(env, name); return v === undefined ? ABSENT_ENV : String(v); }
 
 function normalizeCwd(cwdOrOpts) {
   if (typeof cwdOrOpts === "string" && cwdOrOpts.length > 0) return cwdOrOpts;
@@ -157,23 +167,15 @@ function setBounded(map, key, value) {
 }
 
 function pythonLookupKey(command, baseArgs, env, cwd) {
-  const abs = isAbsolute(command);
-  return JSON.stringify([
-    command,
-    baseArgs.map(String),
-    abs ? "" : envPathValue(env),
-    abs ? "" : String(envValue(env, "PATHEXT") ?? ""),
-    abs ? "" : resolve(cwd),
-    String(env.VIRTUAL_ENV ?? ""),
-    String(env.PY_PYTHON ?? ""),
-    String(env.PY_PYTHON3 ?? ""),
-    String(env.PYENV_VERSION ?? ""),
-  ]);
+  // Absolute launchers/shims (py.exe, /usr/bin/env) still resolve via PATH/PATHEXT/cwd.
+  const sel = ["PATH", "PATHEXT", "VIRTUAL_ENV", "PY_PYTHON", "PY_PYTHON3", "PYENV_VERSION"];
+  return JSON.stringify([command, baseArgs.map(String), resolve(cwd), ...sel.map((n) => envKeyVal(env, n))]);
 }
 
 // Returns { exe, ft } for a usable Python >= 3.11, else null. Does not touch the caches.
 function probePythonCandidate(command, args, env = process.env, cwd = process.cwd()) {
   const baseArgs = Array.isArray(args) ? args : [];
+  env = canonicalizeWin32Env(env);
   try {
     const res = spawnSync(
       command,
@@ -194,6 +196,7 @@ function probePythonCandidate(command, args, env = process.env, cwd = process.cw
 // Failed probes are never cached, so neither cache is poisoned.
 function lookupPython(command, args, env = process.env, cwd = process.cwd()) {
   const baseArgs = Array.isArray(args) ? args : [];
+  env = canonicalizeWin32Env(env ?? process.env);
   const lookupKey = pythonLookupKey(command, baseArgs, env, cwd);
   if (PYTHON_LOOKUP_CACHE.has(lookupKey)) {
     const exe = PYTHON_LOOKUP_CACHE.get(lookupKey);
@@ -229,9 +232,9 @@ export function resolvePythonGilArgs(python, env = process.env, cwdOrOpts = proc
   env = env ?? process.env;
   if (hasExplicitGilArg(python?.args)) return [];
   if (!isFreeThreadedPython(python, env, normalizeCwd(cwdOrOpts))) return [];
-  const recGil = String(env.RECURSION_PYTHON_GIL ?? "").trim();
-  const pyGil = String(env.PYTHON_GIL ?? "").trim();
-  const forceFt = String(env.RECURSION_FREE_THREADED ?? "").trim() === "1";
+  const recGil = String(envValue(env, "RECURSION_PYTHON_GIL") ?? "").trim();
+  const pyGil = String(envValue(env, "PYTHON_GIL") ?? "").trim();
+  const forceFt = String(envValue(env, "RECURSION_FREE_THREADED") ?? "").trim() === "1";
   if (recGil === "1" && !forceFt) return ["-X", "gil=1"];
   if (recGil === "0" || forceFt) return ["-X", "gil=0"];
   if (pyGil === "1") return [];
@@ -243,11 +246,9 @@ export function findPythonExecutable(env = process.env, platform = process.platf
   env = env ?? process.env;
   const probeCwd = normalizeCwd(cwd);
   const candidates = [];
-  if (typeof env.PYTHON === "string" && env.PYTHON.trim().length > 0) {
-    candidates.push({ command: env.PYTHON.trim(), args: [] });
-  }
-  if (typeof env.RECURSION_PYTHON === "string" && env.RECURSION_PYTHON.trim().length > 0) {
-    candidates.push({ command: env.RECURSION_PYTHON.trim(), args: [] });
+  for (const name of ["PYTHON", "RECURSION_PYTHON"]) {
+    const v = envValue(env, name);
+    if (typeof v === "string" && v.trim().length > 0) candidates.push({ command: v.trim(), args: [] });
   }
   candidates.push({ command: "python3", args: [] });
   candidates.push({ command: "python", args: [] });
@@ -269,16 +270,15 @@ export function findPythonExecutable(env = process.env, platform = process.platf
 
 export async function startLiveGuiServer(repoRoot, options = {}) {
   ensureCleanupHooks();
-  const env = options.env ?? process.env;
+  const rawEnv = canonicalizeWin32Env(options.env ?? process.env);
   const coreDir = resolve(repoRoot, "core");
-  const priorPyPath = typeof env.PYTHONPATH === "string" && env.PYTHONPATH.length > 0 ? env.PYTHONPATH : "";
-  const pythonPath = priorPyPath ? `${coreDir}${delimiter}${priorPyPath}` : coreDir;
-  const childEnv = {
-    ...env,
-    PYTHONPATH: pythonPath,
-    PYTHONUTF8: "1",
-    PYTHONDONTWRITEBYTECODE: "1",
-  };
+  const prior = envValue(rawEnv, "PYTHONPATH");
+  const pythonPath = typeof prior === "string" && prior.length > 0 ? `${coreDir}${delimiter}${prior}` : coreDir;
+  const over = { PYTHONPATH: pythonPath, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" };
+  const norm = (k) => (process.platform === "win32" ? k.toUpperCase() : k);
+  // Overrides first + caller copies dropped, so they win under first-key semantics.
+  const rest = Object.entries(rawEnv).filter(([k]) => !Object.hasOwn(over, norm(k)));
+  const childEnv = canonicalizeWin32Env({ ...over, ...Object.fromEntries(rest) });
   // Probe with the exact env/cwd spawn() uses so PATH/venv resolution matches the real child.
   const python = options.python ?? findPythonExecutable(childEnv, process.platform, repoRoot);
   if (!python) {

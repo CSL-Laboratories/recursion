@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import stat
 import threading
+import time
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -17,8 +19,10 @@ from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
 from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
 from ._crossos_registry import CrossOSObservedRow, _read_field, _read_observed
+from ._ephem_sqlite_flusher import _retry_close
 from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
 
+log = logging.getLogger(__name__)
 _RESULT_BYTES = 65536
 
 
@@ -232,21 +236,46 @@ class CrossOSDaemonRegistry:
         self._registry.save_observation(run_id, observed=observed, result=result, cgroup=row.unit)
         return True
 
+    def _save_pending(self, rid: str, row: CrossOSObservedRow) -> None:
+        shutdown_write = getattr(type(self._registry), "_shutdown_write", None)
+        with shutdown_write(self._registry) if shutdown_write else contextlib.nullcontext():
+            self._registry.save_process_meta(
+                rid, pid=None, process_create_time=None, pgid=None, cgroup=row.unit, observed=asdict(row),
+            )
+
     def flush_pending(self) -> None:
         """Persist any deferred terminal in-process observations before daemon shutdown."""
         if self._registry is None:
             return
         with self._lock:
             pending = list(self._pending_persist)
-            self._pending_persist.clear()
-            rows = [(rid, self._in_mem.pop(rid, None)) for rid in pending]
-        for rid, row in rows:
-            if row is not None:
-                with contextlib.suppress(Exception):
-                    self._registry.save_process_meta(
-                        rid, pid=None, process_create_time=None, pgid=None,
-                        cgroup=row.unit, observed=asdict(row),
-                    )
+        deadline = time.monotonic() + 2.0
+        for rid in pending:
+            try:
+                with self._lock:
+                    if rid not in self._pending_persist:
+                        continue
+                    row = self._in_mem.get(rid)
+                    if row is None:
+                        self._pending_persist.discard(rid)
+                        continue
+                    if (
+                        getattr(self._registry, "_defer_ephemeral_runs", False)
+                        and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
+                        and not self._registry.is_durable_inproc(rid)
+                        and self._registry.enqueue_ephemeral_observation(rid, observed=asdict(row), cgroup=row.unit)
+                    ):
+                        self._pending_persist.discard(rid)
+                        self._in_mem.pop(rid, None)
+                        continue
+                _retry_close(lambda: self._save_pending(rid, row), deadline)
+            except Exception as exc:
+                log.warning("Could not persist terminal observation for %r (%s)", rid, type(exc).__name__)
+                continue
+            with self._lock:
+                if self._in_mem.get(rid) is row:
+                    self._pending_persist.discard(rid)
+                    self._in_mem.pop(rid, None)
 
     def request_stop(self, run_id: str) -> None:
         with self._lock:

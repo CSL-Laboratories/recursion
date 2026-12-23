@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 
 _Record = dict[str, Any]
 _Entry = tuple[str, _Record, _Record | None]
+_RunRow = tuple[str, str, float]
 _DATA_ERRORS = (TypeError, ValueError, OverflowError)
 
 _RUN_UPSERT = (
@@ -32,6 +33,12 @@ _META_UPSERT = (
     "result_json=excluded.result_json, exit_code=excluded.exit_code, "
     "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
 )
+
+
+def _is_data_error(exc: BaseException) -> bool:
+    return isinstance(exc, (_DATA_ERRORS, sqlite3.DataError)) or (
+        isinstance(exc, events_db.StoreError) and exc.code == "store_data_invalid"
+    )
 
 
 def _retry_close(write: Callable[[], None], deadline: float) -> None:
@@ -64,6 +71,79 @@ def _sqlite_text(value: Any, field: str) -> str:
         raise TypeError(field)
     value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
     return value
+
+
+def _validate_run_record(run_id: str, rec: dict[str, Any]) -> str:
+    _sqlite_text(run_id, "run_id")
+    return json.dumps(rec, sort_keys=True)
+
+
+def _flush_deferred_close(
+    pending: dict[str, _Record], commit: Callable[[list[_RunRow]], None],
+    quarantine: Callable[[str, Exception], None], deadline: float,
+) -> None:
+    """The closed registry owns the deferred map exclusively under its database lock."""
+    now = time.time()
+    rows: list[_RunRow] = []
+    for rid, run in list(pending.items()):
+        try:
+            rows.append((rid, _validate_run_record(rid, run), now))
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
+            quarantine(rid, exc)
+            del pending[rid]
+    if not rows:
+        return
+    try:
+        _retry_close(lambda: commit(rows), deadline)
+    except Exception as exc:
+        if not _is_data_error(exc):
+            raise
+    else:
+        pending.clear()
+        return
+
+    # SQLite can reject a serializable row at bind time. The batch rolled
+    # back, so retry each row and leave any unavailable tail pending.
+    for row in rows:
+        try:
+            _retry_close(lambda: commit([row]), deadline)
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
+            quarantine(row[0], exc)
+        del pending[row[0]]
+
+
+def _decode_meta_row(row: tuple) -> _Record:
+    rid, pid, ct, pgid, cg, obs_s, res_s, ec, mem_s = row
+    try:
+        obs = json.loads(obs_s) if obs_s else None
+        res = json.loads(res_s) if res_s else None
+        raw_mem = json.loads(mem_s) if mem_s else None
+    except ValueError:
+        raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
+    clean_sd = False
+    job_name: str | None = None
+    if isinstance(raw_mem, dict):
+        clean_sd = bool(raw_mem.get("clean_shutdown"))
+        raw_jn = raw_mem.get("job_name")
+        job_name = raw_jn if isinstance(raw_jn, str) and raw_jn else None
+        raw_items = raw_mem.get("members") or []
+    elif isinstance(raw_mem, list):
+        raw_items = raw_mem
+    else:
+        raw_items = []
+    members = [
+        (int(m[0]), str(m[1])) for m in raw_items
+        if isinstance(m, list) and len(m) == 2 and type(m[0]) is int and isinstance(m[1], str)
+    ]
+    return {
+        "run_id": rid, "pid": pid, "process_create_time": ct, "pgid": pgid,
+        "cgroup": cg, "observed": obs, "result": res, "exit_code": ec,
+        "member_pids": members, "clean_shutdown": clean_sd, "job_name": job_name,
+    }
 
 
 def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, res_s: str | None = None) -> tuple:
@@ -101,22 +181,27 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
             obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
 
 
-def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bool) -> None:
-    # The worker can reschedule a busy writer. Waiting in SQLite here would
-    # hold the database lock past the close deadline before the drain starts.
-    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0] if background else 0
+@contextlib.contextmanager
+def _nonblocking_sqlite(conn: sqlite3.Connection | None):
+    """Let the worker or shutdown retry loop handle contention outside SQLite."""
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0] if conn is not None else 0
     if timeout:
         conn.execute("PRAGMA busy_timeout=0")
     try:
-        now = time.time()
-        conn.executemany(_RUN_UPSERT, (
-            (rid, json.dumps(run, sort_keys=True), now) for rid, _, run in batch if run is not None
-        ))
-        conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
+        yield
     finally:
         if timeout:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute(f"PRAGMA busy_timeout={timeout}")
+
+
+def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bool) -> None:
+    with _nonblocking_sqlite(conn if background else None):
+        now = time.time()
+        conn.executemany(_RUN_UPSERT, (
+            (rid, _validate_run_record(rid, run), now) for rid, _, run in batch if run is not None
+        ))
+        conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
 
 
 class EphemeralSqliteFlusher:
@@ -228,7 +313,9 @@ class EphemeralSqliteFlusher:
         try:
             self._write_batch(batch, relax)
             return
-        except _DATA_ERRORS as exc:
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
             if len(batch) == 1:
                 self._quarantine(batch[0][0], exc)
                 return
@@ -237,7 +324,9 @@ class EphemeralSqliteFlusher:
         for entry in batch:
             try:
                 self._write_batch([entry], relax)
-            except _DATA_ERRORS as exc:
+            except Exception as exc:
+                if not _is_data_error(exc):
+                    raise
                 self._quarantine(entry[0], exc)
             del pending[entry[0]]
 
@@ -268,6 +357,10 @@ class EphemeralSqliteFlusher:
         with self._cond:
             self._last_error = None
             self._retry_at = 0.0
+
+    def has_pending(self) -> bool:
+        with self._cond:
+            return bool(self._pending)
 
     def begin_close(self) -> threading.Thread | None:
         with self._cond:

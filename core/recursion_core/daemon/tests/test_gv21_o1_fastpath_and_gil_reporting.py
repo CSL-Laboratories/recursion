@@ -18,10 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 from recursion_core.daemon import _win32_qos
-from recursion_core.daemon._crossos_daemon import CrossOSDaemonRegistry
+from recursion_core.daemon._crossos_daemon import CrossOSDaemonRegistry, CrossOSProcessManager
 from recursion_core.daemon._crossos_registry import DurableLocalRunRegistry
 from recursion_core.daemon._ephem_sqlite_flusher import EphemeralSqliteFlusher
 from recursion_core.daemon._local_endpoint import is_native_win32
+from recursion_core.daemon.crossos_runtime import CrossOSDaemonRuntime
 from recursion_core.events import db as events_db
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 from recursion_core.sessions.store import SessionStore
@@ -91,12 +92,10 @@ def _child_env(**extra: str) -> dict[str, str]:
 
 
 class LiveGuiServerGilReporting(unittest.TestCase):
-    def test_ready_payload_reports_gil_and_python_version(self) -> None:
-        _skip_unless_sqlite_backend(self)
+    def _boot_ready(self, gil_args: list[str]) -> dict:
         tmp = tempfile.mkdtemp(prefix="gv21-ready-")
         self.addCleanup(shutil.rmtree, tmp, True)
         ready_file = Path(tmp) / "ready.json"
-        gil_args = ["-X", "gil=0"] if FT_BUILD else []
         proc = subprocess.Popen(
             [sys.executable, *gil_args, "-X", "utf8", "-B", str(_LIVE_GUI_SERVER)],
             cwd=str(_REPO_ROOT), env=_child_env(RECURSION_GUI_READY_FILE=str(ready_file)),
@@ -119,13 +118,19 @@ class LiveGuiServerGilReporting(unittest.TestCase):
                 proc.communicate()
         self.assertLessEqual({"gil_enabled", "python_version", "runtime_mode"}, set(ready))
         self.assertIsInstance(ready["gil_enabled"], bool)
-        self.assertIsInstance(ready["python_version"], str)
         self.assertEqual(ready["python_version"], _PY_VERSION)
-        self.assertIs(ready["gil_enabled"], False if FT_BUILD else True)
-        if hasattr(sys, "_is_gil_enabled"):
-            # The child was launched exactly like this interpreter, so both must agree.
-            self.assertIs(ready["gil_enabled"], sys._is_gil_enabled())
         self.assertEqual(ready["runtime_mode"], "compose_local_runtime")
+        return ready
+
+    def test_ready_payload_reports_gil_and_python_version(self) -> None:
+        """P2-11: the child's GIL state follows its own -X gil flag, not the parent's runtime mode."""
+        _skip_unless_sqlite_backend(self)
+        ready = self._boot_ready(["-X", "gil=0"] if FT_BUILD else [])
+        self.assertIs(ready["gil_enabled"], not FT_BUILD)
+        if FT_BUILD:
+            ready_gil1 = self._boot_ready(["-X", "gil=1"])
+            self.assertIs(ready_gil1["gil_enabled"], True)
+            self.assertEqual(ready_gil1["python_version"], _PY_VERSION)
 
 
 # One Node process: every step shares the driver's module-level probe caches.
@@ -217,6 +222,84 @@ class CdpDriverGilPropagation(unittest.TestCase):
         self.assertEqual(os.path.normcase(got["cwd"]), os.path.normcase(str(_REPO_ROOT)))
         self.assertIsNotNone(got["out"][1], "findPythonExecutable ignored the cwd argument")
         self.assertEqual(got["out"], expected, f"alt interpreter dir: {alt_dir}")
+
+    def _run_steps(self, steps: list[dict]) -> list:
+        node = shutil.which("node")
+        env = _child_env(GV21_DRIVER_URL=_CDP_DRIVER.as_uri(), GV21_STEPS=json.dumps(steps))
+        res = subprocess.run([node, "--input-type=module", "-e", _NODE_CACHE_SCRIPT], cwd=str(_REPO_ROOT),
+                             env=env, capture_output=True, timeout=180)
+        stderr = res.stderr.decode("utf-8", "replace")
+        self.assertEqual(res.returncode, 0, stderr)
+        lines = [ln for ln in res.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+        self.assertTrue(lines, stderr)
+        out = json.loads(lines[-1])["out"]
+        self.assertEqual(len(out), len(steps))
+        return out
+
+    def test_mixed_case_win32_path_and_absent_vs_empty_env(self) -> None:
+        """P2-9: absent vs empty PATH and Win32 first-key PATH/Path; P2-10: absolute command paths."""
+        if not shutil.which("node"):
+            self.skipTest("node unavailable")
+        empty = tempfile.mkdtemp(prefix="gv21-empty-path-")
+        self.addCleanup(shutil.rmtree, empty, True)
+        exe = Path(sys.executable)
+        exe_dir, exe_name = str(exe.parent), exe.name
+        ft_args = ["-X", "gil=0"] if FT_BUILD else []
+
+        def gil(env: dict, cwd: str = empty, command: str = exe_name) -> dict:
+            return {"kind": "gil", "command": command, "env": env, "cwd": cwd}
+
+        # (label, step, expected); expected None means host-dependent (checked separately below).
+        cases: list[tuple[str, dict, object]] = [
+            ("populated", gil({"PATH": exe_dir}), ft_args),
+            ("empty-after-populated", gil({"PATH": ""}), []),
+            ("find-empty", {"kind": "find", "env": {"PATH": ""}, "cwd": empty}, None),
+            ("absent", gil({}), [] if sys.platform == "win32" else None),
+            ("empty-after-absent", gil({"PATH": ""}), []),
+            ("absent-again", gil({}), [] if sys.platform == "win32" else None),
+            ("populated-again", gil({"PATH": exe_dir}), ft_args),
+        ]
+        # P2-10: an absolute command must not depend on PATH or cwd, and must not be cached per-PATH wrongly.
+        for label, env in (("abs-absent", {}), ("abs-empty", {"PATH": ""}), ("abs-populated", {"PATH": empty}),
+                           ("abs-exe-dir", {"PATH": exe_dir})):
+            for cwd in (empty, exe_dir, str(_REPO_ROOT)):
+                cases.append((f"{label}@{cwd}", gil(env, cwd, str(exe)), ft_args))
+        alt_dir = _opposite_gil_interpreter_dir(exe_name) if sys.platform == "win32" else None
+        if sys.platform == "win32":
+            # Insertion order survives json.dumps -> JSON.parse -> spread, so first-key semantics apply.
+            cases += [
+                ("PATH-empty-first", gil({"PATH": empty, "Path": exe_dir}), []),
+                ("find-PATH-empty-first", {"kind": "find", "env": {"PATH": empty, "Path": exe_dir},
+                                           "cwd": empty}, None),
+                ("PATH-exe-first", gil({"PATH": exe_dir, "Path": empty}), ft_args),
+                ("find-PATH-exe-first", {"kind": "find", "env": {"PATH": exe_dir, "Path": empty},
+                                         "cwd": empty}, None),
+                ("Path-empty-first", gil({"Path": empty, "PATH": exe_dir}), []),
+                ("Path-exe-first", gil({"Path": exe_dir, "PATH": empty}), ft_args),
+            ]
+            if alt_dir is not None:
+                ft_dir, gil_dir = (exe_dir, str(alt_dir)) if FT_BUILD else (str(alt_dir), exe_dir)
+                ft0 = ["-X", "gil=0"]
+                cases += [
+                    ("gil-first", gil({"PATH": gil_dir, "Path": ft_dir}), []),
+                    ("ft-first", gil({"PATH": ft_dir, "Path": gil_dir}), ft0),
+                    ("Path-gil-first", gil({"Path": gil_dir, "PATH": ft_dir}), []),
+                    ("Path-ft-first", gil({"Path": ft_dir, "PATH": gil_dir}), ft0),
+                    ("gil-first-again", gil({"PATH": gil_dir, "Path": ft_dir}), []),
+                ]
+        out = dict(zip([c[0] for c in cases], self._run_steps([c[1] for c in cases])))
+        for label, _step, want in cases:
+            if want is not None:
+                self.assertEqual(out[label], want, f"{label} (alt interpreter dir: {alt_dir})")
+        # Absent and empty PATH get distinct cache keys: each spelling is stable across interleaving.
+        self.assertEqual(out["absent"], out["absent-again"])
+        self.assertIsInstance(out["absent"], list)
+        if sys.platform == "win32":
+            self.assertIsNone(out["find-empty"])
+            self.assertIsNone(out["find-PATH-empty-first"])
+            found = out["find-PATH-exe-first"]
+            self.assertIsNotNone(found, "first-key PATH=exe_dir must locate the interpreter")
+            self.assertIn(found["command"], ("python3", "python"))
 
 
 class DaemonGcTuning(unittest.TestCase):
@@ -563,6 +646,62 @@ class EphemeralSqliteFlusherAndRegistryTests(unittest.TestCase):
         self.assertEqual(reopened.get_meta_fields(rid, ("cgroup", "pid", "process_create_time", "observed")),
                          ("cg-gv21", 4242, "ct-4242", want_obs))
         self.assertEqual(reopened.get_meta(rid)["result"], {"text": "fields"})
+
+
+    def test_runtime_close_still_closes_kill_tree_when_registry_close_raises(self) -> None:
+        """P1-1: a StoreError from run_registry.close() must not leak the kill tree or the store handle."""
+        registry, kill_tree = mock.Mock(), mock.Mock()
+        registry.close.side_effect = events_db.StoreError("store_unavailable", "runs_db_close:locked")
+        server = mock.Mock(SUPPORTS_DEFERRED_LOCK_RELEASE=False, transport_kind="unix")
+        rt = CrossOSDaemonRuntime(
+            state_dir=Path(self.reg_dir), runtime_dir=Path(self.reg_dir), hooks=None, context=None,
+            control=mock.Mock(spec=[]), daemon=mock.Mock(), server=server, hostos_svc=mock.Mock(),
+            store=mock.Mock(), kill_tree=kill_tree, run_registry=registry)
+        with self.assertRaises(events_db.StoreError) as ctx:
+            rt.close()
+        self.assertEqual(ctx.exception.code, "store_unavailable")
+        registry.close.assert_called_once()
+        kill_tree.close.assert_called_once()
+        server.close.assert_called_once()
+        self.assertIsNone(rt.store)
+        self.assertIs(rt.closed, True)
+        rt.close()
+        kill_tree.close.assert_called_once()
+
+    def test_dead_conn_rejects_ephemeral_enqueue_and_close_raises_when_pending(self) -> None:
+        """P1-2: a dead SQLite handle must refuse new ephemeral rows and surface unpersisted deferred writes."""
+        reg = self._open()
+        self._start_running(reg, "run-gv21-dead-pending")
+        self.assertIn("run-gv21-dead-pending", reg._deferred_runs)
+        conn, reg._conn = reg._conn, None
+        reg._store_dead = True
+        conn.close()
+        with self.assertRaises(events_db.StoreError) as ctx:
+            reg.enqueue_ephemeral_observation("run-gv21-dead-new", observed=self._obs("run-gv21-dead-new"))
+        self.assertEqual(ctx.exception.code, "store_closed")
+        self.assertIsNone(reg.get_meta("run-gv21-dead-new"))
+        with self.assertRaises(events_db.StoreError) as ctx:
+            reg.close()
+        self.assertEqual(ctx.exception.code, "store_unavailable")
+        reg.close()
+        self.assertIsNone(reg._conn)
+
+    def test_scalar_exit_code_preserved_by_read_end_across_reopen(self) -> None:
+        """P2-3: a scalar exit_code (absent from observed) must reach read_end before and after reopen."""
+        reg = self._open()
+        rid = "run-gv21-ec42"
+        unit = f"/in-process/recursion-run-{rid}.service"
+        self._start_running(reg, rid)
+        observed = {"state": "terminated", "detail": "in_process_ended", "unit": unit, "stop_requested": False}
+        self.assertTrue(reg.enqueue_ephemeral_observation(rid, observed=observed, exit_code=42))
+        self.assertNotIn("exit_code", observed, "caller's observed dict must not be mutated")
+        want = {"exit_code": 42, "state": "terminated"}
+        self.assertEqual(CrossOSProcessManager(reg, None, None, CrossOSDaemonRegistry(reg)).read_end(unit), want)
+        reg.close()
+        reopened = self._open(defer=False)
+        self.assertEqual(reopened.get_meta(rid)["exit_code"], 42)
+        mgr = CrossOSProcessManager(reopened, None, None, CrossOSDaemonRegistry(reopened))
+        self.assertEqual(mgr.read_end(unit), want)
 
 
 if __name__ == "__main__":

@@ -640,10 +640,10 @@ class InProcessLoopLauncher:
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id): return False
         with self._lock:  # sticky first, before any I/O: a failed SQLite write below never loses the failure
             if run_id not in self._publish_failed:
-                while len(self._publish_failed) >= _PUBLISH_FAILED_MAX and self._pf_order:
+                for _ in range(len(self._pf_order) if len(self._publish_failed) >= _PUBLISH_FAILED_MAX else 0):
                     old = self._pf_order.popleft()
-                    if old in self._active: self._pf_order.append(old); break
-                    self._publish_failed.discard(old)
+                    if old not in self._active: self._publish_failed.discard(old); break
+                    self._pf_order.append(old)
                 self._publish_failed.add(run_id); self._pf_order.append(run_id)
         reg, obs = _daemon_registry(self._daemon), getattr(self._manager, '_observations', None)
         for target in (reg, obs if obs is not None and obs is not reg and callable(getattr(obs, 'state', None)) else None):

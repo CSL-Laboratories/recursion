@@ -329,7 +329,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     ) -> None:
         with self._durable_write(run_id) as cur:
             cur.update(pid=pid, process_create_time=process_create_time, pgid=pgid, cgroup=cgroup)
-            if observed is not None and not _terminal_observation(cur.get("observed")):
+            cur_obs = cur.get("observed")
+            is_pf = isinstance(observed, dict) and observed.get("detail") == "result_publish_failed"
+            if observed is not None and (is_pf or not _terminal_observation(cur_obs)):
                 cur["observed"] = _copy_record(observed)
             if member_pids is not None:
                 cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(list(member_pids)), False
@@ -340,15 +342,12 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def save_member_pids(self, run_id: str, member_pids: list[tuple[int, str]], *, clean_shutdown: bool = False) -> None:
         with self._durable_write(run_id) as cur:
             norm, clean = list(member_pids), bool(clean_shutdown)
-            if cur.get("member_pids") == norm and bool(cur.get("clean_shutdown")) == clean:
-                return
+            if cur.get("member_pids") == norm and bool(cur.get("clean_shutdown")) == clean: return
             cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(norm), clean
             self._persist_meta_locked(run_id, cur)
-
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
         with self._durable_write(run_id) as cur:
-            cur["clean_shutdown"] = bool(clean_shutdown)
-            self._persist_meta_locked(run_id, cur)
+            cur["clean_shutdown"] = bool(clean_shutdown); self._persist_meta_locked(run_id, cur)
 
     def save_observation(self, run_id: str, *, observed: dict[str, Any] | None = None,
                          result: dict[str, Any] | None = None, exit_code: int | None = None,
@@ -359,22 +358,22 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
         res_s = json.dumps(res, sort_keys=True) if res is not None else None
         with self._durable_write(run_id) as cur:
-            if obs is None and not isinstance(cur.get("observed"), dict):
-                return
+            if obs is None and not isinstance(cur.get("observed"), dict): return
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
-            if obs is not None: cur["observed"] = obs
+            cur_pf = isinstance(cur.get("observed"), dict) and cur["observed"].get("detail") == "result_publish_failed"
+            if obs is not None and (not cur_pf or obs.get("detail") == "result_publish_failed"):
+                cur["observed"] = obs
+            else:
+                obs_s = None
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
             self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s)
 
     def _persist_meta_locked(self, run_id: str, cur: dict, *, commit: bool = True,
                              obs_s: str | None = None, res_s: str | None = None) -> None:
-        if self._closed or self._conn is None:
-            raise events_db.StoreError("store_closed", "runs_db_closed")
+        if self._closed or self._conn is None: raise events_db.StoreError("store_closed", "runs_db_closed")
         args = _meta_row_args(run_id, cur, obs_s, res_s)
-        if not commit:
-            self._conn.execute(_META_UPSERT, args)
-            return
+        if not commit: self._conn.execute(_META_UPSERT, args); return
         obs = cur.get("observed")
         is_stop = isinstance(obs, dict) and bool(obs.get("stop_requested"))
         with self._state_lock:
@@ -422,7 +421,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 return False
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
-            if not shutdown or not _terminal_observation(cur.get("observed")):
+            cur_obs = cur.get("observed")
+            cur_pf = isinstance(cur_obs, dict) and cur_obs.get("detail") == "result_publish_failed"
+            obs_pf = obs.get("detail") == "result_publish_failed"
+            if obs_pf or (not cur_pf and (not shutdown or not _terminal_observation(cur_obs))):
                 cur["observed"] = obs
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
@@ -776,11 +778,8 @@ class CrossOSExitReconciler:
         self._stop_event.set()
         t, self._thread = self._thread, None
         if t is not None and t.is_alive(): t.join(timeout=2.0)
-        self._kill_tree.set_natural_exit_callback(None)
-        self._kill_tree.set_unverified_exit_callback(None)
+        self._kill_tree.set_natural_exit_callback(None); self._kill_tree.set_unverified_exit_callback(None)
         with self._lock: self._on_stop_settled = None
-
-
 class CrossOSObservationRegistry:
     """``daemon.registry`` implementation backing ``DaemonControl._observe`` with live reconciliation."""
 

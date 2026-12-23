@@ -20,7 +20,7 @@ from pathlib import Path
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
-from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, in_process_run_id
+from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, _is_publish_failed, in_process_run_id
 
 log = logging.getLogger(__name__)
 _START_CTX = threading.local()
@@ -486,7 +486,12 @@ def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
     if not isinstance(rid, str):
         return
     obs = run.get('observed')
-    if isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed':
+    daemon = getattr(control, 'daemon', None) or getattr(control, '_daemon', None) or getattr(getattr(control, 'starter', None), '_daemon', None)
+    if ((isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed')
+            or _is_publish_failed(daemon, rid)):
+        run.pop('result', None)
+        if isinstance(obs, dict):
+            obs['state'], obs['detail'] = 'terminated', 'result_publish_failed'
         return
     starter = getattr(control, 'starter', None)
     is_pub_fn = getattr(starter, 'is_inproc_publishing', None)

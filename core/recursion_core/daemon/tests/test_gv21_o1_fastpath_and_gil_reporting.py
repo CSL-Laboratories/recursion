@@ -250,13 +250,14 @@ class CdpDriverGilPropagation(unittest.TestCase):
             return {"kind": "gil", "command": command, "env": env, "cwd": cwd}
 
         # (label, step, expected); expected None means host-dependent (checked separately below).
+        native_win = is_native_win32()
         cases: list[tuple[str, dict, object]] = [
             ("populated", gil({"PATH": exe_dir}), ft_args),
             ("empty-after-populated", gil({"PATH": ""}), []),
             ("find-empty", {"kind": "find", "env": {"PATH": ""}, "cwd": empty}, None),
-            ("absent", gil({}), [] if sys.platform == "win32" else None),
+            ("absent", gil({}), [] if native_win else None),
             ("empty-after-absent", gil({"PATH": ""}), []),
-            ("absent-again", gil({}), [] if sys.platform == "win32" else None),
+            ("absent-again", gil({}), [] if native_win else None),
             ("populated-again", gil({"PATH": exe_dir}), ft_args),
         ]
         # P2-10: an absolute command must not depend on PATH or cwd, and must not be cached per-PATH wrongly.
@@ -264,8 +265,8 @@ class CdpDriverGilPropagation(unittest.TestCase):
                            ("abs-exe-dir", {"PATH": exe_dir})):
             for cwd in (empty, exe_dir, str(_REPO_ROOT)):
                 cases.append((f"{label}@{cwd}", gil(env, cwd, str(exe)), ft_args))
-        alt_dir = _opposite_gil_interpreter_dir(exe_name) if sys.platform == "win32" else None
-        if sys.platform == "win32":
+        alt_dir = _opposite_gil_interpreter_dir(exe_name) if native_win else None
+        if native_win:
             # Insertion order survives json.dumps -> JSON.parse -> spread, so first-key semantics apply.
             cases += [
                 ("PATH-empty-first", gil({"PATH": empty, "Path": exe_dir}), []),
@@ -294,7 +295,7 @@ class CdpDriverGilPropagation(unittest.TestCase):
         # Absent and empty PATH get distinct cache keys: each spelling is stable across interleaving.
         self.assertEqual(out["absent"], out["absent-again"])
         self.assertIsInstance(out["absent"], list)
-        if sys.platform == "win32":
+        if native_win:
             self.assertIsNone(out["find-empty"])
             self.assertIsNone(out["find-PATH-empty-first"])
             found = out["find-PATH-exe-first"]

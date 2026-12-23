@@ -693,7 +693,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
                 try:
                     t0 = time.perf_counter()
                     if FREE_THREADED:
-                        fresh_host = build_crossos_plugin_host(state_dir, config_dir=plugin_cfg["config_dir"])
+                        fresh_host = build_crossos_plugin_host(rt.state_dir, config_dir=plugin_cfg["config_dir"])
                         assert fresh_host is not None and fresh_host.loader is not None
                         if not sys.platform.startswith("linux"):
                             self.assertIsInstance(fresh_host, CrossOSPluginLoaderHost)
@@ -709,6 +709,12 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     if FREE_THREADED:
                         echo_ans = client.call_tool("plugin_bench_ext_echo", {"v": str(idx)})
                         self.assertEqual((echo_ans["isError"], echo_ans["structuredContent"]["result"]), (False, {"echo": str(idx)}))
+                    else:
+                        refused_ans = client.call_tool("recursion_plugin_tool_call", {
+                            "plugin_id": "bench_ext", "tool_name": "echo", "arguments": {"v": str(idx)},
+                        })
+                        self.assertTrue(refused_ans["isError"], refused_ans)
+                        self.assertEqual(refused_ans["structuredContent"]["code"], "scope_refused")
                     cm = client.call_tool("recursion_codemode_run_cell", {"source": "result = inputs['x'] + 1", "inputs": {"x": idx}, "grants": "kv.x"})
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 finally:

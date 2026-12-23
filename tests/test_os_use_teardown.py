@@ -75,8 +75,11 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
     @staticmethod
     def _mock_posix_subprocess() -> IsolatedSubprocess:
         sub = object.__new__(IsolatedSubprocess)
-        sub.proc = mock.Mock(returncode=0, stdin=None, stdout=None, stderr=None)
-        sub.proc.poll.return_value = 0
+        sub.proc = mock.Mock(returncode=None, stdin=None, stdout=None, stderr=None)
+        def _reap_zombie():
+            sub.proc.returncode = 0
+            return 0
+        sub.proc.poll.side_effect = _reap_zombie
         sub._job = None
         sub._pgid = 4242
         sub._crash_lock = threading.Lock()
@@ -84,29 +87,59 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
         sub.err_t = threading.Thread(target=lambda: None, daemon=True)
         return sub
 
-    def test_posix_hard_crash_drains_group_after_leader_reaped_and_is_idempotent(self) -> None:
+    def test_posix_hard_crash_signals_before_reaping_and_is_idempotent(self) -> None:
+        for live in (False, True):
+            with self.subTest(leader="live" if live else "zombie"):
+                sub = self._mock_posix_subprocess()
+                pgid = sub._pgid
+                if live:
+                    sub.proc.poll.side_effect = None
+                    sub.proc.poll.return_value = None
+                    def _reap_live(timeout):
+                        sub.proc.returncode = -9
+                        return -9
+                    sub.proc.wait.side_effect = _reap_live
+                calls = mock.Mock()
+                calls.attach_mock(sub.proc, "proc")
+                with (
+                    mock.patch.object(_isolated_subproc.os, "killpg", create=True,
+                                      side_effect=[None, None, None, ProcessLookupError()]) as killpg,
+                    mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=[0.0, 0.0, 0.01]),
+                    mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
+                ):
+                    calls.attach_mock(killpg, "killpg")
+                    self.assertIsNone(sub.proc.returncode)
+                    self.assertTrue(sub.hard_crash())
+                    expected = [mock.call.killpg(pgid, _isolated_subproc._SIGKILL), mock.call.proc.poll()]
+                    if live:
+                        expected += [mock.call.proc.kill(), mock.call.proc.wait(timeout=5.0)]
+                    else:
+                        sub.proc.kill.assert_not_called()
+                        sub.proc.wait.assert_not_called()
+                    self.assertEqual(calls.mock_calls, expected + [mock.call.killpg(pgid, 0)] * 3)
+                    self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * 2)
+                    self.assertEqual(sub.proc.returncode, -9 if live else 0)
+                    self.assertIsNone(sub._pgid)
+                    self.assertFalse(sub._pgid_unverified)
+                    calls.reset_mock()
+                    self.assertTrue(sub.hard_crash())
+                    killpg.assert_not_called()
+                    self.assertEqual(calls.mock_calls, [])
+
+    def test_posix_hard_crash_refuses_externally_reaped_leader(self) -> None:
         sub = self._mock_posix_subprocess()
-        pgid = sub._pgid
-        with (
-            mock.patch.object(_isolated_subproc.os, "killpg", create=True,
-                              side_effect=[None, None, None, ProcessLookupError()]) as killpg,
-            mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=[0.0, 0.0, 0.01]),
-            mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
-        ):
-            self.assertEqual(sub.proc.returncode, 0)
-            self.assertTrue(sub.hard_crash())
-            self.assertEqual(killpg.call_args_list, [mock.call(pgid, _isolated_subproc._SIGKILL)] +
-                             [mock.call(pgid, 0)] * 3)
-            self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * 2)
+        sub.proc.returncode = 0
+        with mock.patch.object(_isolated_subproc.os, "killpg", create=True) as killpg:
+            self.assertFalse(sub.hard_crash())
             self.assertIsNone(sub._pgid)
-            sub.proc.poll.assert_called_once_with()
+            self.assertTrue(sub._pgid_unverified)
+            self.assertFalse(sub.hard_crash())
+            killpg.assert_not_called()
+            sub.proc.poll.assert_not_called()
             sub.proc.kill.assert_not_called()
             sub.proc.wait.assert_not_called()
-            killpg.reset_mock()
-            self.assertTrue(sub.hard_crash())
-            killpg.assert_not_called()
 
-    def test_posix_group_ownership_retained_until_confirmed_drained(self) -> None:
+    def test_posix_group_is_never_retried_after_leader_reap(self) -> None:
         cases = (
             ("timeout", [None, None, None], [0.0, 1.0, 3.0], False, 2, 1),
             ("query_denied", [None, PermissionError()], [0.0], False, 1, 0),
@@ -123,22 +156,52 @@ class IsolatedSubprocessTeardownTests(unittest.TestCase):
                     mock.patch.object(_isolated_subproc.time, "monotonic", side_effect=clock) as monotonic,
                     mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
                 ):
+                    self.assertIsNone(sub.proc.returncode)
                     self.assertIs(sub.hard_crash(), expected)
-                    self.assertEqual(sub._pgid, None if expected else pgid)
+                    self.assertEqual(sub.proc.returncode, 0)
+                    self.assertIsNone(sub._pgid)
+                    self.assertIs(sub._pgid_unverified, not expected)
                     self.assertEqual(killpg.call_args_list, [mock.call(pgid, _isolated_subproc._SIGKILL)] +
                                      [mock.call(pgid, 0)] * queries)
                     self.assertEqual(monotonic.call_count, len(clock))
                     self.assertEqual(sleep.call_args_list, [mock.call(0.01)] * sleeps)
-                    if not expected:
-                        killpg.reset_mock(side_effect=True)
-                        killpg.side_effect = [None, ProcessLookupError()]
-                        monotonic.side_effect = [0.0]
-                        self.assertTrue(sub.hard_crash())
-                        self.assertIsNone(sub._pgid)
-                        self.assertEqual(killpg.call_args_list,
-                                         [mock.call(pgid, _isolated_subproc._SIGKILL), mock.call(pgid, 0)])
+                    killpg.reset_mock()
+                    self.assertIs(sub.hard_crash(), expected)
+                    killpg.assert_not_called()
+                    sub.proc.poll.assert_called_once_with()
                     sub.proc.kill.assert_not_called()
                     sub.proc.wait.assert_not_called()
+
+    def test_posix_failed_kill_can_retry_while_leader_remains_unreaped(self) -> None:
+        sub = self._mock_posix_subprocess()
+        pgid = sub._pgid
+        sub.proc.poll.side_effect = None
+        sub.proc.poll.return_value = None
+        sub.proc.wait.side_effect = subprocess.TimeoutExpired("leader", 5.0)
+        with (
+            mock.patch.object(_isolated_subproc.os, "killpg", create=True,
+                              side_effect=[PermissionError(), None, ProcessLookupError()]) as killpg,
+            mock.patch.object(_isolated_subproc.time, "monotonic", return_value=0.0),
+            mock.patch.object(_isolated_subproc.time, "sleep") as sleep,
+        ):
+            self.assertFalse(sub.hard_crash())
+            self.assertIsNone(sub.proc.returncode)
+            self.assertEqual(sub._pgid, pgid)
+            self.assertFalse(getattr(sub, "_pgid_unverified", False))
+            killpg.assert_called_once_with(pgid, _isolated_subproc._SIGKILL)
+            sub.proc.kill.assert_called_once_with()
+            sub.proc.wait.assert_called_once_with(timeout=5.0)
+            def _reap(timeout):
+                sub.proc.returncode = -9
+                return -9
+            sub.proc.wait.side_effect = _reap
+            self.assertTrue(sub.hard_crash())
+            self.assertEqual(sub.proc.returncode, -9)
+            self.assertIsNone(sub._pgid)
+            self.assertFalse(sub._pgid_unverified)
+            self.assertEqual(killpg.call_args_list, [mock.call(pgid, _isolated_subproc._SIGKILL)] * 2 +
+                             [mock.call(pgid, 0)])
+            sleep.assert_not_called()
 
     def test_hard_crash_kills_orphaned_grandchild_holding_pipes_and_file_after_early_parent_exit(self) -> None:
         if not (NATIVE_WIN32 or POSIX_HOST):

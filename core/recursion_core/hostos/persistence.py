@@ -771,11 +771,16 @@ def describe_host(platform: str | None = None) -> dict[str, Any]:
 
 
 _LAZY_LOCK = threading.Lock()
+_LAZY_EXPORTS = frozenset(("plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"))
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
     """PEP 562: load the install planners (and ``plistlib``) on first use, never at import."""
-    if name not in ("plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"):
+    if name not in _LAZY_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     with _LAZY_LOCK:
         if name == "plistlib":

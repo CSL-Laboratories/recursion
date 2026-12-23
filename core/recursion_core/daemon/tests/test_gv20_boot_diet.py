@@ -36,6 +36,8 @@ import recursion_core.hostos.persistence as p
 heavy = ["plistlib", "recursion_core.daemon_install", "recursion_core.daemon_install.launchd",
          "recursion_core.daemon_install.unit", "recursion_core.daemon_install.install",
          "recursion_core.daemon_install.errors"]
+lazy = ["plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"]
+listed = [n for n in lazy if n in dir(p)]
 loaded = [m for m in heavy if m in sys.modules]
 try:
     p.no_such_attribute
@@ -44,7 +46,7 @@ except AttributeError:
     unknown = "AttributeError"
 from recursion_core.daemon_install import launchd, unit
 label = inspect.signature(p.DarwinPersistence.plan_service).parameters["label"].default
-print(json.dumps({"loaded": loaded, "unknown": unknown, "exec_ok": p.DEFAULT_POSIX_EXEC[-1] == unit.DAEMON_MODULE,
+print(json.dumps({"loaded": loaded, "listed": listed, "unknown": unknown, "exec_ok": p.DEFAULT_POSIX_EXEC[-1] == unit.DAEMON_MODULE,
                   "label_ok": label == launchd.LABEL, "all": sorted(p.__all__)}))
 """
 
@@ -63,6 +65,28 @@ except AttributeError:
 print(json.dumps({"loaded": loaded, "unknown": unknown, "panels": [p["id"] for p in snap["panels"]],
                   "required": {k: list(v) for k, v in snap["required"].items()},
                   "still_lazy": "socketserver" not in sys.modules and "_Server" not in vars(gui)}))
+"""
+
+GUI_MOCK_COLD = r"""
+import json
+from unittest import mock
+import recursion_core.daemon.gui as gui
+with mock.patch("recursion_core.daemon.gui._Server", create=True) as fake:
+    inside = gui._Server is fake
+real = vars(gui)["_WSGI_CACHE"]["_Server"]
+gone = "_Server" not in vars(gui)
+with gui.LoopbackGUI(port=0) as g1:  # enter right after teardown, without touching gui._Server first
+    first_ok = type(g1.server) is real
+with mock.patch("recursion_core.daemon.gui._Server", create=True):
+    pass
+restored = gui._Server is real and vars(gui)["_Server"] is real
+real_tcp = gui.TCPServer
+with mock.patch("recursion_core.daemon.gui.TCPServer") as fake_tcp:
+    fake_tcp.server_bind.side_effect = real_tcp.server_bind
+    with gui.LoopbackGUI(port=0) as g2:
+        tcp_ok = fake_tcp.server_bind.call_count == 1 and g2.address[1] > 0
+print(json.dumps({"inside": inside, "gone": gone, "first_ok": first_ok, "restored": restored,
+                  "tcp_ok": tcp_ok, "tcp_back": gui.TCPServer is real_tcp}))
 """
 
 CONCURRENT_COLD = r"""
@@ -100,6 +124,8 @@ class ColdImportIsolationTests(unittest.TestCase):
     def test_persistence_import_loads_no_install_planners_or_plistlib(self):
         out = _run(PERSISTENCE_COLD)
         self.assertEqual(out["loaded"], [])
+        self.assertEqual(out["listed"], ["plistlib", "daemon_launchd", "daemon_unit", "InstallRefused",
+                                         "plan_commands_linux"], "dir() must list every PEP 562 lazy name")
         self.assertEqual(out["unknown"], "AttributeError")
         self.assertTrue(out["exec_ok"], "DEFAULT_POSIX_EXEC must end with daemon_unit.DAEMON_MODULE")
         self.assertTrue(out["label_ok"], "DarwinPersistence.plan_service label must default to launchd.LABEL")
@@ -112,6 +138,11 @@ class ColdImportIsolationTests(unittest.TestCase):
         self.assertEqual(out["panels"], ["a", "b"])
         self.assertEqual(out["required"], {"venue_use": ["x:y"]})
         self.assertTrue(out["still_lazy"])
+
+    def test_cold_mock_patch_create_teardown_restores_server_and_honors_tcpserver_patch(self):
+        out = _run(GUI_MOCK_COLD)
+        self.assertEqual(out, {"inside": True, "gone": True, "first_ok": True, "restored": True,
+                               "tcp_ok": True, "tcp_back": True})
 
     def test_concurrent_cold_start_builds_one_server_and_handler(self):
         out = _run(CONCURRENT_COLD)

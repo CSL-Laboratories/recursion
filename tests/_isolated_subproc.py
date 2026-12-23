@@ -32,6 +32,7 @@ class IsolatedSubprocess:
     def __init__(self, cmd: list[str], *, env: dict[str, str] | None = None) -> None:
         self._job: int | None = None
         self._pgid: int | None = None
+        self._pgid_unverified: bool = False
         self.stdout_q: queue.Queue[str | None] = queue.Queue()
         self._stderr_chunks: list[str] = []
         self._err_lock = threading.Lock()
@@ -89,6 +90,7 @@ class IsolatedSubprocess:
             pgid = self._pgid
             terminated = False
             drained = False
+            already_reaped = False
             try:
                 if job is not None:
                     try:
@@ -115,44 +117,53 @@ class IsolatedSubprocess:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         self.proc.wait(timeout=5.0)
                 elif pgid is not None:
-                    killpg = getattr(os, "killpg", None)
-                    if killpg is not None:
-                        try:
-                            killpg(pgid, _SIGKILL)
-                            terminated = True
-                        except ProcessLookupError:
-                            terminated = True
-                            drained = True
-                        except OSError:
-                            terminated = False
-                    if self.proc.poll() is None:
-                        with contextlib.suppress(OSError):
-                            self.proc.kill()
-                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                            self.proc.wait(timeout=5.0)
-                    if killpg is not None and terminated and not drained:
-                        deadline = time.monotonic() + 3.0
-                        while True:
+                    already_reaped = self.proc.returncode is not None
+                    if not already_reaped:
+                        # An unreaped leader pins its PGID, even after exit.
+                        killpg = getattr(os, "killpg", None)
+                        if killpg is not None:
                             try:
-                                killpg(pgid, 0)
+                                killpg(pgid, _SIGKILL)
+                                terminated = True
                             except ProcessLookupError:
+                                terminated = True
                                 drained = True
-                                break
                             except OSError:
-                                break
-                            if time.monotonic() >= deadline:
-                                break
-                            time.sleep(0.01)
+                                terminated = False
+                        if self.proc.poll() is None:
+                            with contextlib.suppress(OSError):
+                                self.proc.kill()
+                            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                                self.proc.wait(timeout=5.0)
+                        if killpg is not None and terminated and not drained:
+                            deadline = time.monotonic() + 3.0
+                            while True:
+                                try:
+                                    killpg(pgid, 0)
+                                except ProcessLookupError:
+                                    drained = True
+                                    break
+                                except OSError:
+                                    break
+                                if time.monotonic() >= deadline:
+                                    break
+                                time.sleep(0.01)
                 else:
-                    terminated = True
-                    drained = True
+                    if not getattr(self, "_pgid_unverified", False):
+                        terminated = True
+                        drained = True
             finally:
                 if job is not None and ((terminated and drained) or force_close_job) and self._job == job:
                     self._job = None
                     with contextlib.suppress(OSError):
                         close_win32_job(job)
-                if pgid is not None and terminated and drained and self._pgid == pgid:
-                    self._pgid = None
+                if pgid is not None and self._pgid == pgid:
+                    if terminated and drained:
+                        self._pgid = None
+                        self._pgid_unverified = False
+                    elif already_reaped or self.proc.returncode is not None:
+                        self._pgid = None
+                        self._pgid_unverified = True
                 for t in (self.out_t, self.err_t):
                     if t.ident is not None:
                         t.join(timeout=1.0)

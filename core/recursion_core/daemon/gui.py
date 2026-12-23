@@ -281,6 +281,7 @@ def _parse_http11_headers(rfile):
 
 _WSGI_LOCK = Lock()
 _WSGI_READY = False
+_WSGI_CACHE = {}  # filled once under _WSGI_LOCK before _WSGI_READY; read-only afterwards
 _WSGI_ORDER = ("TCPServer", "ThreadingMixIn", "ServerHandler", "WSGIRequestHandler", "WSGIServer",
                "_WsgiHandler", "_Handler", "_Server")
 _WSGI_EXPORTS = frozenset(_WSGI_ORDER)
@@ -593,7 +594,7 @@ def _ensure_wsgi():
 
             def server_bind(self):
                 """Bind loopback directly without HTTPServer's blocking socket.getfqdn() reverse-DNS lookup."""
-                TCPServer.server_bind(self)
+                globals()["TCPServer"].server_bind(self)
                 self.server_name, self.server_port = self.server_address[:2]
                 self.setup_environ()
 
@@ -720,19 +721,19 @@ def _ensure_wsgi():
             cls.__qualname__ = cls.__name__  # module-level names, as before the lazy move
         g, built = globals(), (TCPServer, ThreadingMixIn, ServerHandler, WSGIRequestHandler, WSGIServer,
                                _WsgiHandler, _Handler, _Server)
-        for name, value in zip(_WSGI_ORDER, built, strict=True):  # dependency order, _Server last
-            g.setdefault(name, value)
+        _WSGI_CACHE.update(zip(_WSGI_ORDER, built, strict=True))  # never mutated after _WSGI_READY
+        for name in _WSGI_ORDER:  # dependency order, _Server last
+            g.setdefault(name, _WSGI_CACHE[name])
         _WSGI_READY = True
 
 
 def __getattr__(name):
-    """PEP 562: the server classes (and the stdlib names they need) exist once first asked for."""
+    """PEP 562: the server classes (and the stdlib names they need) exist once first asked for.
+
+    A name deleted after publication (cold ``mock.patch(..., create=True)`` teardown) is restored from the cache."""
     if name in _WSGI_EXPORTS:
         _ensure_wsgi()
-        try:
-            return globals()[name]
-        except KeyError:
-            pass  # deleted after publication (mock.patch teardown): report it missing, as for any name
+        return globals().setdefault(name, _WSGI_CACHE[name])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -757,7 +758,10 @@ class LoopbackGUI:
         opt_out_win32_ecoqos()
         from recursion_core.gui import compose
         _ensure_wsgi()
-        server = globals()["_Server"](("127.0.0.1", self.port), globals()["_Handler"])
+        g = globals()
+        for k, v in _WSGI_CACHE.items():  # restore names a cold mock.patch teardown deleted; live mocks win
+            g.setdefault(k, v)
+        server = g["_Server"](("127.0.0.1", self.port), g["_Handler"])
         try:
             host = "127.0.0.1:%d" % server.server_port
             server.set_app(compose(self.client, self.door, {host}, {"http://" + host}, plugins=self.plugins))

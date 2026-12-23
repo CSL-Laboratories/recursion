@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -20,8 +21,12 @@ from recursion_core.daemon.tests.test_gv13a_win32_and_plugins_rex import (
     _SIGNED_PLUGIN_SRC, _write_protected_file, _write_signed_config,
 )
 from recursion_core.events import db as events_db
-from recursion_core.plugin_security import signing
+from recursion_core.gui.client import o7_command
+from recursion_core.hostos.persistence import persistence_for
+from recursion_core.plugin_security import Refused as SecurityRefused, TrustStore, signing
+from recursion_core.plugin_security.signing import key_id
 from recursion_core.plugin_security.tests.support import FakeGilProbe
+from recursion_core.win32.paths import Win32Refused
 
 FREE_THREADED = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
 _LINUX = sys.platform.startswith("linux")
@@ -36,6 +41,10 @@ def _active(host) -> list:
 
 def _plugin_rows(listed: dict) -> list[dict]:
     return [r for r in listed["routes"] if str(r.get("id", "")).startswith("plugin:")]
+
+
+def _marker_src(marker: Path) -> str:
+    return f"with open({str(marker)!r}, 'w', encoding='ascii') as _f:\n    _f.write('ran')\n" + _SIGNED_PLUGIN_SRC
 
 
 class CrossOSPluginComposeWiring(unittest.TestCase):
@@ -136,19 +145,21 @@ class CrossOSPluginComposeWiring(unittest.TestCase):
                 inv = api.call("plugin.list", {})
                 self.assertEqual((inv["code"], inv["core_poisoned"]), ("ok", rt.plugins.health.poisoned), inv)
             if isinstance(rt.plugins, xplug.CrossOSPluginLoaderHost):
-                self.assertEqual(rt.plugins.operator({"command": "status"}),
+                health_read = o7_command("operator.health.inspect", "gui", False)
+                self.assertEqual(rt.plugins.operator(health_read),
                                  (503, {"error": "unavailable: core_poisoned_restart_required"}))
+                for bad in ("bad", {"command": "status"}, {**health_read, "extra": 1}):
+                    self.assertEqual(rt.plugins.operator(bad)[0], 400, bad)
                 self.assertEqual(rt.plugins.inventory()["verification"], "available")
             self.assertFalse(plugins_reg.has_unmanaged_tools())
         self.assertEqual(_win32_qos._GC_ACTIVE, 0)
 
     def test_compose_refuses_tampered_signature_and_artifact_before_exec(self) -> None:
-        marker = self.root / "ran.marker"
-        src = f"open({str(marker)!r}, 'w').write('ran')\n" + _SIGNED_PLUGIN_SRC
         cases = ("signature_invalid", "artifact_digest_mismatch")
         for idx, expected in enumerate(cases):
             with self.subTest(expected=expected):
-                cfg = _write_signed_config(self.root / f"cfg_tamper_{idx}", src=src)
+                marker = self.root / f"ran_{idx}.marker"
+                cfg = _write_signed_config(self.root / f"cfg_tamper_{idx}", src=_marker_src(marker))
                 if expected == "signature_invalid":
                     sig = cfg["sig_path"].read_text(encoding="ascii").strip()
                     flipped = ("00" if sig.startswith("ff") else "ff") + sig[2:]
@@ -156,26 +167,77 @@ class CrossOSPluginComposeWiring(unittest.TestCase):
                 else:
                     tampered = cfg["artifact_path"].read_bytes() + b"# tampered\n"
                     _write_protected_file(cfg["pkg_dir"], "plugin.py", tampered)
+                # Linux PluginHost contract: a bad signature loads the plugin unsigned with zero permissions.
+                linux_unsigned = _LINUX and expected == "signature_invalid"
                 with self._compose(cfg["config_dir"], {"gil_probe": FakeGilProbe([False])}, tag=f"_{idx}") as rt:
                     plugins_reg = self._assert_binding(rt)
-                    self.assertFalse(marker.exists(), "tampered plugin code executed")
-                    self.assertEqual(_active(rt.plugins), [])
                     self.assertIsNone(rt.plugins.health.poisoned)
+                    if linux_unsigned:
+                        loaded = _active(rt.plugins)
+                        self.assertEqual(len(loaded), 1, loaded)
+                        self.assertEqual((loaded[0].trust, tuple(loaded[0].permissions)), ("unsigned", ()))
+                    else:
+                        self.assertFalse(marker.exists(), "tampered plugin code executed")
+                        self.assertEqual(_active(rt.plugins), [])
                     with rt.checked_api() as api:
-                        inv = api.call("plugin.list", {})
-                        refused = [p for p in inv["plugins"] if p["state"] == "refused"]
-                        self.assertTrue(refused, inv)
-                        self.assertFalse(any(p["state"] == "loaded" for p in inv["plugins"]), inv)
-                        rows = _plugin_rows(api.call("route.list", {}))
-                        self.assertTrue(rows and not any(r["configured"] for r in rows), rows)
-                        if not _LINUX:
-                            self.assertEqual([p["code"] for p in refused], [expected], refused)
-                            self.assertTrue(any(f"refused: {expected}" in r["blocker"] for r in rows), rows)
+                        if not linux_unsigned:
+                            inv = api.call("plugin.list", {})
+                            refused = [p for p in inv["plugins"] if p["state"] == "refused"]
+                            self.assertTrue(refused, inv)
+                            self.assertFalse(any(p["state"] == "loaded" for p in inv["plugins"]), inv)
+                            rows = _plugin_rows(api.call("route.list", {}))
+                            self.assertTrue(rows and not any(r["configured"] for r in rows), rows)
+                            if not _LINUX:
+                                self.assertEqual([p["code"] for p in refused], [expected], refused)
+                                self.assertTrue(any(f"refused: {expected}" in r["blocker"] for r in rows), rows)
                         self._assert_refused_live(api)
                         self._assert_codemode_ok(api)
                     self.assertFalse(plugins_reg.has_unmanaged_tools())
-                self.assertFalse(marker.exists())
+                if not linux_unsigned:
+                    self.assertFalse(marker.exists())
                 self.assertEqual(_win32_qos._GC_ACTIVE, 0)
+
+    def test_revoked_developer_key_refuses_before_exec(self) -> None:
+        marker = self.root / "revoked_ran.marker"
+        cfg = _write_signed_config(self.root / "cfg_rev", src=_marker_src(marker))
+        state_dir = self.root / "state_rev"
+        eff_state = state_dir
+        if is_native_win32():
+            state_dir.mkdir(parents=True, exist_ok=True)
+            eff_state = Path(persistence_for("win32").verify_state_root(str(state_dir), create=True, repair=True).path)
+        dev_kid = key_id(json.loads(cfg["manifest_path"].read_bytes().decode("utf-8"))["developer_key"])
+        ts = TrustStore({}, revocation_store=xplug.open_crossos_revocation_store(eff_state, cfg["config_dir"]))
+        ts.revoke(dev_kid)
+        ts.close()
+        self.assertTrue((eff_state / "plugin-security" / "revoked.sqlite3").is_file())
+        with self.assertRaises(SecurityRefused) as err:
+            xplug.load_crossos_signed_plugins(cfg["config_dir"], state_dir=eff_state, gil_probe=FakeGilProbe([False]))
+        self.assertIn("signer_key_revoked", err.exception.detail)
+        self.assertFalse(marker.exists(), "revoked plugin code executed")
+        with compose_local_runtime(state_dir, self.root / "runtime_rev", config_dir=cfg["config_dir"],
+                                   plugin_options={"gil_probe": FakeGilProbe([False])}) as rt:
+            self.assertEqual(os.path.normcase(os.path.abspath(rt.state_dir)), os.path.normcase(os.path.abspath(eff_state)))
+            self._assert_binding(rt)
+            if _LINUX:
+                loaded = _active(rt.plugins)
+                self.assertEqual(len(loaded), 1, loaded)
+                self.assertEqual((loaded[0].trust, tuple(loaded[0].permissions)), ("unsigned", ()))
+            else:
+                self.assertEqual(tuple(rt.plugins.loader.active_plugins()), ())
+                self.assertIn("signer_key_revoked", rt.plugins.records[0]["detail"])
+                self.assertFalse(marker.exists(), "revoked plugin code executed")
+            with rt.checked_api() as api:
+                self._assert_refused_live(api)
+        self.assertEqual(_win32_qos._GC_ACTIVE, 0)
+
+    def test_missing_revocation_store_after_published_generation_refuses(self) -> None:
+        cfg = _write_signed_config(self.root / "cfg_miss")
+        (cfg["config_dir"] / "plugin-generations").mkdir()
+        miss_state = self.root / "state_miss"
+        with self.assertRaises(SecurityRefused) as err:
+            xplug.load_crossos_signed_plugins(cfg["config_dir"], state_dir=miss_state, gil_probe=FakeGilProbe([False]))
+        self.assertEqual(err.exception.code, "revocation_store_missing")
+        self.assertFalse(os.path.lexists(miss_state / "plugin-security" / "revoked.sqlite3"))
 
 
 class CrossOSPluginHostGuards(unittest.TestCase):
@@ -207,6 +269,31 @@ class CrossOSPluginHostGuards(unittest.TestCase):
                 self.root / "state", environ={"XDG_CONFIG_HOME": str(self.root / "xdg_absent")},
             ))
         self.assertEqual(loader_calls, [])
+
+    def test_getsecurityinfo_failure_fails_closed_without_escaping(self) -> None:
+        if not signing.backend_available():
+            self.skipTest(f"signing backend unavailable: {signing.unavailable_reason()}")
+        cfg = self.root / "cfg"
+        (cfg / "plugins").mkdir(parents=True)
+        for failure in (OSError(1338, "GetSecurityInfo failed"), Win32Refused("security_descriptor_unreadable")):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(xplug.sys, "platform", "win32"), mock.patch.object(xplug.os, "name", "nt"), \
+                        mock.patch.object(xplug, "is_native_win32", return_value=True), \
+                        mock.patch.object(xplug, "open_crossos_revocation_store", return_value=None), \
+                        mock.patch("recursion_core.daemon._local_endpoint_win32.win32_open_verified_directory",
+                                   side_effect=failure):
+                    host = xplug.build_crossos_plugin_host(
+                        self.root / "state", config_dir=cfg, plugin_options={"gil_probe": FakeGilProbe([False])},
+                    )
+                try:
+                    self.assertIsInstance(host, xplug.CrossOSPluginLoaderHost)
+                    self.assertEqual(_active(host), [])
+                    self.assertEqual(host.records[0]["state"], "refused")
+                    self.assertEqual(host.records[0]["code"], "plugin_directory_untrusted")
+                    self.assertIsNone(host.health.poisoned)
+                finally:
+                    host.close()
+                host.close()
 
 
 if __name__ == "__main__":

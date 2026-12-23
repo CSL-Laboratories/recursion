@@ -254,7 +254,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             if self._conn is not None and self._conn.in_transaction:
                 with contextlib.suppress(sqlite3.Error): self._conn.rollback()
             if isinstance(exc, sqlite3.DataError):
-                raise events_db.StoreError("store_data_invalid", f"{err_prefix}:DataError") from None
+                raise events_db.StoreError("store_failed", f"{err_prefix}:DataError") from None
             if isinstance(exc, sqlite3.Error):
                 raise events_db.StoreError("store_unavailable", f"{err_prefix}:{type(exc).__name__}") from None
             raise

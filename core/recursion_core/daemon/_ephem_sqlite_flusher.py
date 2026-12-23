@@ -38,7 +38,8 @@ _META_UPSERT = (
 
 def _is_data_error(exc: BaseException) -> bool:
     return isinstance(exc, (_DATA_ERRORS, sqlite3.DataError)) or (
-        isinstance(exc, events_db.StoreError) and exc.code == "store_data_invalid"
+        isinstance(exc, events_db.StoreError) and exc.code == "store_failed"
+        and isinstance(exc.detail, str) and exc.detail.endswith(":DataError")
     )
 
 

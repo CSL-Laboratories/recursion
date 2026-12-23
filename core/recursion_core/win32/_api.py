@@ -62,6 +62,14 @@ _NATIVE_ADVAPI32 = isinstance(_advapi32, ctypes.CDLL)
 _NATIVE_WIN32_DLLS = _NATIVE_ADVAPI32 and isinstance(_ntdll, ctypes.CDLL) and isinstance(_kernel32, ctypes.CDLL)
 _UTF16_NAME_CACHE: dict[str, tuple[int, int, ctypes.Array]] = {}
 _UTF16_NAME_CACHE_MAX = 64
+_UTF16_TLS_MAX_BYTES = 508
+_HOT_UTF16_NAMES = frozenset({
+    "", "runs", "state", "runtime", "result.json", "result.json.tmp", "stdout.jsonl",
+    "control.endpoint.json", "control.endpoint.json.tmp", "crossos_runs.sqlite3", "crossos_runs.sqlite3-wal",
+    "crossos_runs.sqlite3-shm", "crossos_runs.sqlite3-journal", "events.sqlite3", "events.sqlite3-wal",
+    "events.sqlite3-shm", "events.sqlite3.lock", "manifest.json", "manifest.sig",
+})
+_DYNAMIC_UTF16_NAME = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{12,}", re.I)
 
 TOKEN_QUERY = 0x0008
 TokenUser = 1
@@ -242,7 +250,10 @@ _DEV_SIZE = ctypes.sizeof(_FILE_FS_DEVICE_INFORMATION)
 
 class _Scratch(threading.local):
     def __init__(self) -> None:
+        self.open_depth = 1  # ctypes buffer allocation can itself trigger an audit hook.
         self.us = _UNICODE_STRING()
+        self.name_buf = ctypes.create_string_buffer(512)
+        self.name_mv = memoryview(self.name_buf).cast("B")
         self.oa = _OBJECT_ATTRIBUTES(Length=_OA_SIZE, ObjectName=ctypes.pointer(self.us), Attributes=OBJ_CASE_INSENSITIVE)
         self.iosb = _IO_STATUS_BLOCK()
         self.handle = wintypes.HANDLE()
@@ -253,6 +264,7 @@ class _Scratch(threading.local):
         self.sd_len = ctypes.c_ulong(0)
         self.read_buf = ctypes.create_string_buffer(65536)
         self.read_n = wintypes.DWORD(0)
+        self.open_depth = 0
 
 
 _TLS = _Scratch()
@@ -278,7 +290,6 @@ def _sid_string(psid: object) -> str:
 
 def _alias_sid(alias: str) -> str | None:
     """The numeric SID of an SDDL alias such as ``LA`` or ``WD``, or None when Windows cannot convert it."""
-
     with _CACHE_LOCK:
         cached = _ALIAS_SID_CACHE.get(alias)
     if cached is not None:
@@ -351,14 +362,21 @@ def _release(handle: object) -> None:
 
 def _one_name(name: str) -> str:
     """A single name below a held folder: no separator, no NUL, not ``.`` or ``..``."""
-
     if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
         raise Win32Refused("path_refused")
     return name
 
 
-def _utf16_name(name: str) -> tuple[int, int, ctypes.Array]:
-    cached = _UTF16_NAME_CACHE.get(name)
+def _is_cacheable_utf16_name(name: str) -> bool:
+    return name in _HOT_UTF16_NAMES or (
+        len(name) <= 64 and "/" not in name and "\\" not in name
+        and not name.startswith(("run-", "run_", "flight-", "tmp", ".tmp")) and not _DYNAMIC_UTF16_NAME.search(name)
+    )
+
+
+def _utf16_name(name: str, *, _use_tls: bool | None = None) -> tuple[int, int, ctypes.Array]:
+    use_tls = _TLS.open_depth == 0 if _use_tls is None else _use_tls
+    cached = _UTF16_NAME_CACHE.get(name) if use_tls else None
     if cached is not None:
         return cached
     try:
@@ -369,49 +387,54 @@ def _utf16_name(name: str) -> tuple[int, int, ctypes.Array]:
     maxbytes = nbytes + 2
     if maxbytes > 0xFFFF:
         raise Win32Refused("path_refused")
+    if not use_tls or nbytes > _UTF16_TLS_MAX_BYTES:
+        return nbytes, maxbytes, ctypes.create_string_buffer(raw, maxbytes)
+    if not _is_cacheable_utf16_name(name):
+        _TLS.name_mv[:nbytes] = raw
+        _TLS.name_mv[nbytes:maxbytes] = b"\x00\x00"
+        return nbytes, maxbytes, _TLS.name_buf
     entry = (nbytes, maxbytes, ctypes.create_string_buffer(raw, maxbytes))
-    if len(name) <= 128:
-        with _CACHE_LOCK:
-            if name not in _UTF16_NAME_CACHE and len(_UTF16_NAME_CACHE) >= _UTF16_NAME_CACHE_MAX:
-                _UTF16_NAME_CACHE.pop(next(iter(_UTF16_NAME_CACHE)))
-            _UTF16_NAME_CACHE[name] = entry
-    return entry
+    with _CACHE_LOCK:
+        if name not in _UTF16_NAME_CACHE and len(_UTF16_NAME_CACHE) >= _UTF16_NAME_CACHE_MAX:
+            victim = next((k for k in _UTF16_NAME_CACHE if k not in _HOT_UTF16_NAMES), None)
+            if victim is None:
+                return entry
+            del _UTF16_NAME_CACHE[victim]
+        return _UTF16_NAME_CACHE.setdefault(name, entry)
 
 
 def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
              sd: object = None, attributes: int = 0, share: int = FILE_SHARE_ALL) -> tuple[int, int | None]:
-    """``NtCreateFile`` of ``name`` relative to the handle ``root`` (no name: ``root`` itself again).
-
-    Returns ``(NTSTATUS, handle or None)``. The handle shares ``share`` (read, write and delete by default) and
-    is not inheritable.
-    """
-
-    if _NATIVE_WIN32_DLLS:
-        nbytes, maxbytes, buf = _utf16_name(name)
-        s = _TLS
-        s.us.Length = nbytes
-        s.us.MaximumLength = maxbytes
-        s.us.Buffer = ctypes.addressof(buf)
-        s.oa.RootDirectory = root
-        s.oa.SecurityDescriptor = sd
-        s.handle.value = None
+    """Open relative to root (empty name reopens root). Return (NTSTATUS, non-inheritable handle or None)."""
+    s = _TLS
+    use_tls = _NATIVE_WIN32_DLLS and s.open_depth == 0
+    try:
+        if use_tls:
+            s.open_depth = 1  # Audit hooks and signals can reenter before NtCreateFile returns.
+        if _NATIVE_WIN32_DLLS:
+            nbytes, maxbytes, buf = _utf16_name(name, _use_tls=use_tls)
+        else:
+            buf = ctypes.create_unicode_buffer(name)
+            maxbytes = len(buf) * _WCHAR_SIZE
+            if maxbytes > 0xFFFF:
+                raise Win32Refused("path_refused")
+            nbytes = maxbytes - _WCHAR_SIZE
+        if use_tls:
+            text, attrs, status_block, handle = s.us, s.oa, s.iosb, s.handle
+            handle.value = None
+        else:
+            text, status_block, handle = _UNICODE_STRING(), _IO_STATUS_BLOCK(), wintypes.HANDLE()
+            attrs = _OBJECT_ATTRIBUTES(Length=_OA_SIZE, ObjectName=ctypes.pointer(text), Attributes=OBJ_CASE_INSENSITIVE)
+        text.Length, text.MaximumLength, text.Buffer = nbytes, maxbytes, ctypes.addressof(buf)
+        attrs.RootDirectory, attrs.SecurityDescriptor = root, sd
         status = _ntdll.NtCreateFile(
-            ctypes.byref(s.handle), access, ctypes.byref(s.oa), ctypes.byref(s.iosb), None,
+            ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
             attributes, share, disposition, options, None, 0,
         )
-        return (status, None) if status >= 0x80000000 else (status, s.handle.value)
-    buffer = ctypes.create_unicode_buffer(name)
-    if len(buffer) * _WCHAR_SIZE > 0xFFFF:  # UNICODE_STRING counts bytes in 16 bits: a longer name would wrap, not fail
-        raise Win32Refused("path_refused")
-    text = _UNICODE_STRING((len(buffer) - 1) * _WCHAR_SIZE, len(buffer) * _WCHAR_SIZE, ctypes.addressof(buffer))
-    attrs = _OBJECT_ATTRIBUTES(Length=_OA_SIZE, RootDirectory=root, ObjectName=ctypes.pointer(text),
-                               Attributes=OBJ_CASE_INSENSITIVE, SecurityDescriptor=sd)
-    status_block, handle = _IO_STATUS_BLOCK(), wintypes.HANDLE()
-    status = _ntdll.NtCreateFile(
-        ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
-        attributes, share, disposition, options, None, 0,
-    )
-    return (status, None) if status >= 0x80000000 else (status, handle.value)
+        return (status, None) if status >= 0x80000000 else (status, handle.value)
+    finally:
+        if use_tls:
+            s.open_depth = 0
 
 
 class Api:
@@ -540,7 +563,6 @@ class Api:
 
     def file_meta(self, handle: object) -> tuple[bool, bool, int, int, int]:
         """Return ``(is_dir, is_reparse, links, volume_serial, file_size)`` from one syscall."""
-
         info = _TLS.info if _NATIVE_WIN32_DLLS else _BY_HANDLE_FILE_INFORMATION()
         if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise _last_error("GetFileInformationByHandle")
@@ -553,13 +575,11 @@ class Api:
 
     def file_info(self, handle: object) -> tuple[bool, bool, int]:
         """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
-
         is_dir, is_reparse, links, _vol, _size = self.file_meta(handle)
         return is_dir, is_reparse, links
 
     def file_info_with_id(self, handle: object) -> tuple[bool, bool, int, tuple[int, int]]:
         """Return ``(is_dir, is_reparse, links, (st_dev, st_ino))`` matching ``os.fstat`` identity."""
-
         if _NATIVE_WIN32_DLLS:
             info, fid = _TLS.info, _TLS.fid
         else:
@@ -575,7 +595,6 @@ class Api:
 
     def final_path_dos(self, handle: object) -> str | None:
         """Return the ``VOLUME_NAME_DOS`` final path of ``handle``, or ``None`` if unavailable."""
-
         size = 512
         buf = ctypes.create_unicode_buffer(size)
         needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
@@ -591,7 +610,6 @@ class Api:
 
     def long_path_name(self, path: str) -> str | None:
         """Expand 8.3 short path components via ``GetLongPathNameW`` without resolving reparse points."""
-
         size = max(512, len(path) + 64)
         buf = ctypes.create_unicode_buffer(size)
         needed = int(_kernel32.GetLongPathNameW(path, buf, size))
@@ -610,7 +628,6 @@ class Api:
         strict_limit: bool = False, regular_file: bool = False,
     ) -> bytes:
         """Read up to ``max_bytes + 1`` bytes via ``ReadFile`` without over-allocating large buffers."""
-
         if strict_limit and hint_size is not None and hint_size > max_bytes:
             raise Win32Refused("file_too_large")
         limit = max_bytes + 1
@@ -655,7 +672,6 @@ class Api:
 
     def read_security_cached(self, handle: object) -> tuple[str, str]:
         """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""
-
         return self._read_security(handle)
 
     def local_volume(self, handle: object) -> bool:
@@ -694,7 +710,6 @@ class Api:
 
     def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
-
         status, again = _nt_open(handle, "", access, FILE_OPEN, options, share=share)
         if again is None:
             raise _status_error(status, "NtCreateFile (open again)")

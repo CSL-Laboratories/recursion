@@ -3,8 +3,7 @@
 Composes a real local Recursion daemon natively without Linux systemd/cgroup v2:
 * Durable WAL ``EventStore`` (``open_crossos_event_store``) and ``HostPersistenceService`` lock.
 * Live ``LocalControlServer`` (``AF_UNIX`` on POSIX; authenticated ``127.0.0.1`` + Win32 DACL).
-* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``.
-"""
+* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``."""
 
 from __future__ import annotations
 
@@ -52,17 +51,15 @@ from recursion_core.daemon.control_adapter import (
     DEVICE_COOKIE, DEVICE_TOKEN_FILE, RELAYED_FOR_UNREADABLE, RELAYED_PEER, DaemonControl,
     StartRefused, _wire_size, admit_peer, peer_is_engine, relayed_for,
 )
+from recursion_core.daemon._inproc_fastpath import CrossOSControlAPI, CrossOSDaemonControl, wire_crossos_inproc_fastpath
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32, normalize_platform, persistence_for
 
 log = logging.getLogger(__name__)
 DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
-# Explicit non-Linux local principal: distinct from Linux cgroup-verified OWNER ("local") so
-# authorizers can distinguish off-Linux local transport peers (where kernel cgroup v2 unit
-# isolation is unavailable: Windows loopback peers have pid=None and macOS has no cgroup unit
-# ancestry for grandchildren) from Linux cgroup-verified peers. On Linux, DaemonControl.handle
-# and admit_peer (/proc/<pid>/cgroup) are ALWAYS enforced unconditionally.
+# Off-Linux local principal, distinct from the Linux cgroup-verified OWNER ("local"): Windows loopback
+# peers have pid=None and macOS has no cgroup ancestry. Linux always enforces admit_peer/handle.
 CROSSOS_LOCAL_PRINCIPAL = control_hooks.Principal("owner", "crossos_local")
 _STRIPPED_CHILD_ENV_KEYS = frozenset({"RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS"})
 
@@ -369,10 +366,8 @@ def _make_control_handler(
 ):
     """Cross-OS transport handler forwarding ``ping``/``health``/``control`` frames to ``DaemonControl``.
 
-    On Linux, EVERY ``control`` frame goes unconditionally through ``control.handle(message, conn)``
-    so ``peer_is_engine`` (/proc/<pid>/cgroup) is never bypassed even under ``loopback_auth``.
-    On Windows and macOS (where Linux cgroups do not exist), authenticated owner-only peers are
-    dispatched under the distinct ``CROSSOS_LOCAL_PRINCIPAL`` (or ``RELAYED_PEER`` when relayed).
+    On Linux every ``control`` frame goes through ``control.handle`` (``peer_is_engine`` is never bypassed);
+    on Windows/macOS owner-only peers run as ``CROSSOS_LOCAL_PRINCIPAL`` (``RELAYED_PEER`` when relayed).
     """
 
     def _pre_reconcile(method: Any, params: Any) -> None:
@@ -487,14 +482,11 @@ class CrossOSDaemonRuntime:
                 if callable(close_ad):
                     with contextlib.suppress(Exception): close_ad()
             if self._engine_mcp_server is not None:
-                with contextlib.suppress(Exception):
-                    self._engine_mcp_server.close()
+                with contextlib.suppress(Exception): self._engine_mcp_server.close()
             try:
                 if self._reconciler is not None:
-                    with contextlib.suppress(Exception):
-                        self._reconciler.stop()
-                    with contextlib.suppress(Exception):
-                        self._reconciler.snapshot_before_shutdown()
+                    with contextlib.suppress(Exception): self._reconciler.stop()
+                    with contextlib.suppress(Exception): self._reconciler.snapshot_before_shutdown()
                 if self.gui is not None:
                     with contextlib.suppress(Exception):
                         self.gui.__exit__(None, None, None)
@@ -502,13 +494,23 @@ class CrossOSDaemonRuntime:
                 if self._host_persistence_handler is not None:
                     with contextlib.suppress(Exception):
                         self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
-                teardown_composition(
-                    hooks=self.hooks, context=self.context, server=self.server, door=self._door,
-                    plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service,
-                )
-                if self._kill_tree is not None:
-                    self._kill_tree.close()
-                self.store = None
+                # a terminal observation landing during adapter/launcher teardown still reaches registry.close()
+                flush_fn = getattr(self._daemon, "flush_pending", None) or getattr(getattr(self._daemon, "registry", None), "flush_pending", None)
+                if callable(flush_fn):
+                    with contextlib.suppress(Exception): flush_fn()
+                teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
+                try:  # a StoreError from registry.close() still propagates, after every handle is released
+                    teardown_composition(
+                        hooks=self.hooks, context=self.context, server=self.server, door=self._door,
+                        plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
+                except BaseException:
+                    teardown_failed = True
+                    raise
+                finally:
+                    self.store = None
+                    if self._kill_tree is not None:  # a secondary close error never masks the first
+                        with contextlib.suppress(Exception) if teardown_failed else contextlib.nullcontext():
+                            self._kill_tree.close()
         finally:
             if self._gc_tuned:
                 self._gc_tuned = False
@@ -576,7 +578,7 @@ def compose_local_runtime(
         if gc_tuned:
             gc_tuned = False
             leave_daemon_gc_tuning()
-        daemon.close()
+        with contextlib.suppress(Exception): daemon.close()
         if engine_mcp_server is not None:
             with contextlib.suppress(Exception): engine_mcp_server.close()
         if reconciler is not None:
@@ -585,11 +587,12 @@ def compose_local_runtime(
             with contextlib.suppress(Exception): gui.__exit__(None, None, None)
         if hp_handler is not None and control is not None:
             with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
-        teardown_composition(
-            hooks=hooks, context=context, server=server, door=door,
-            plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc,
-        )
-        kill_tree.close()
+        try:  # a secondary rollback failure never masks the startup error nor leaks kill-tree handles
+            with contextlib.suppress(Exception):
+                teardown_composition(hooks=hooks, context=context, server=server, door=door,
+                                     plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
+        finally:
+            with contextlib.suppress(Exception): kill_tree.close()
 
     try:
         gc_tuned = enter_daemon_gc_tuning()
@@ -603,11 +606,11 @@ def compose_local_runtime(
         starter.set_reconciler(reconciler)
         daemon.bind(registry, kill_tree, reconciler)
         starter._daemon_registry = daemon.registry
-        api = ControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
+        api: ControlAPI = CrossOSControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
         plugin_host = build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
         )
-        control = DaemonControl(
+        control = CrossOSDaemonControl(
             api, registry, daemon, starter, effective_state,
             routes=dict(routes or {}), plugins=plugin_host, hooks=hooks, wired_engines=CROSSOS_WIRED_ENGINES,
         )
@@ -616,6 +619,7 @@ def compose_local_runtime(
             environ=environ, credentials=credentials, hooks=hooks, daemon=daemon, kill_tree=kill_tree,
             reconciler=reconciler, starter=starter, control=control, clock=clock, control_socket=server.path,
         )
+        wire_crossos_inproc_fastpath(api, control, _route_starter)
 
         def _on_stop_settled(run_id: str) -> None:
             engine_mcp_server.revoke_grant(run_id)

@@ -1,0 +1,441 @@
+"""Coalesce ephemeral run snapshots and drain terminal observations at shutdown."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import sqlite3
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+from recursion_core.control.registry import _copy_record
+from recursion_core.events import db as events_db
+
+log = logging.getLogger(__name__)
+
+_Record = dict[str, Any]
+_Entry = tuple[str, _Record, _Record | None]
+_RunRow = tuple[str, str, float]
+_DATA_ERRORS = (TypeError, ValueError, OverflowError)
+
+_RUN_UPSERT = (
+    "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
+    "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at"
+)
+_META_UPSERT = (
+    "INSERT INTO crossos_run_meta(run_id, pid, process_create_time, pgid, cgroup, "
+    "observed_json, result_json, exit_code, member_pids_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(run_id) DO UPDATE SET pid=excluded.pid, process_create_time=excluded.process_create_time, "
+    "pgid=excluded.pgid, cgroup=excluded.cgroup, observed_json=excluded.observed_json, "
+    "result_json=excluded.result_json, exit_code=excluded.exit_code, "
+    "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
+)
+
+
+def _is_data_error(exc: BaseException) -> bool:
+    return isinstance(exc, (_DATA_ERRORS, sqlite3.DataError)) or (
+        isinstance(exc, events_db.StoreError) and exc.code == "store_failed"
+        and isinstance(exc.detail, str) and exc.detail.endswith(":DataError")
+    )
+
+
+def _retry_close(write: Callable[[], None], deadline: float) -> None:
+    """Share one shutdown deadline across the queue drain and deferred runs."""
+    delay = 0.01
+    while True:
+        try:
+            write()
+            return
+        except (sqlite3.OperationalError, events_db.StoreError) as exc:
+            if isinstance(exc, events_db.StoreError) and exc.code != "store_unavailable":
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+
+def _int64(value: Any, field: str) -> int:
+    if type(value) is not int:
+        raise TypeError(field)
+    if not -(1 << 63) <= value < (1 << 63):
+        raise OverflowError(field)
+    return value
+
+
+def _valid_exit_code(value: Any) -> int | None:
+    return value if type(value) is int and -(1 << 63) <= value < (1 << 63) else None
+
+
+def _validate_exit_codes(obs: _Record | None, exit_code: int | None) -> None:
+    if exit_code is not None:
+        _int64(exit_code, "exit_code")
+    if obs is not None and obs.get("exit_code") is not None:
+        _int64(obs["exit_code"], "observed.exit_code")
+
+
+def _sqlite_text(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(field)
+    value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
+    return value
+
+
+def _validate_run_record(run_id: str, rec: dict[str, Any]) -> str:
+    _sqlite_text(run_id, "run_id")
+    return json.dumps(rec, sort_keys=True)
+
+
+def _prepare_observation(
+    observed: _Record, result: _Record | None, exit_code: int | None, cgroup: str | None,
+) -> tuple[_Record, _Record | None, str, str | None]:
+    """Validate and copy caller-owned fields before taking the registry state lock."""
+    if not isinstance(observed, dict) or (result is not None and not isinstance(result, dict)):
+        raise TypeError("observed and result must be records")
+    if cgroup is not None:
+        _sqlite_text(cgroup, "cgroup")
+    obs = _copy_record(observed)
+    _validate_exit_codes(obs, exit_code)
+    res = _copy_record(result) if result is not None else None
+    return obs, res, json.dumps(obs, sort_keys=True), json.dumps(res, sort_keys=True) if res is not None else None
+
+
+@contextlib.contextmanager
+def _shutdown_locks(db_lock: threading.RLock, state_lock: threading.RLock, committing: set[str], run_id: str):
+    with state_lock:
+        if run_id not in committing:
+            yield
+            return
+    # Wait for the writer without holding the state lock it needs to publish.
+    with db_lock, state_lock:
+        yield
+
+
+def _flush_deferred_close(
+    pending: dict[str, _Record], commit: Callable[[list[_RunRow]], None],
+    quarantine: Callable[[str, Exception], None], deadline: float,
+) -> None:
+    """The closed registry owns the deferred map exclusively under its database lock."""
+    now = time.time()
+    rows: list[_RunRow] = []
+    for rid, run in list(pending.items()):
+        try:
+            rows.append((rid, _validate_run_record(rid, run), now))
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
+            quarantine(rid, exc)
+            del pending[rid]
+    if not rows:
+        return
+    try:
+        _retry_close(lambda: commit(rows), deadline)
+    except Exception as exc:
+        if not _is_data_error(exc):
+            raise
+    else:
+        pending.clear()
+        return
+
+    # SQLite can reject a serializable row at bind time. The batch rolled
+    # back, so retry each row and leave any unavailable tail pending.
+    for row in rows:
+        try:
+            _retry_close(lambda: commit([row]), deadline)
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
+            quarantine(row[0], exc)
+        del pending[row[0]]
+
+
+def _decode_meta_row(row: tuple) -> _Record:
+    rid, pid, ct, pgid, cg, obs_s, res_s, ec, mem_s = row
+    try:
+        obs = json.loads(obs_s) if obs_s else None
+        res = json.loads(res_s) if res_s else None
+        raw_mem = json.loads(mem_s) if mem_s else None
+    except ValueError:
+        raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
+    clean_sd = False
+    job_name: str | None = None
+    if isinstance(raw_mem, dict):
+        clean_sd = bool(raw_mem.get("clean_shutdown"))
+        raw_jn = raw_mem.get("job_name")
+        job_name = raw_jn if isinstance(raw_jn, str) and raw_jn else None
+        raw_items = raw_mem.get("members") or []
+    elif isinstance(raw_mem, list):
+        raw_items = raw_mem
+    else:
+        raw_items = []
+    members = [
+        (int(m[0]), str(m[1])) for m in raw_items
+        if isinstance(m, list) and len(m) == 2 and type(m[0]) is int and isinstance(m[1], str)
+    ]
+    return {
+        "run_id": rid, "pid": pid, "process_create_time": ct, "pgid": pgid,
+        "cgroup": cg, "observed": obs, "result": res, "exit_code": ec,
+        "member_pids": members, "clean_shutdown": clean_sd, "job_name": job_name,
+    }
+
+
+def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, res_s: str | None = None) -> tuple:
+    _sqlite_text(run_id, "run_id")
+    for field in ("pid", "pgid", "exit_code"):
+        if cur.get(field) is not None:
+            _int64(cur[field], field)
+    for field in ("process_create_time", "cgroup"):
+        if cur.get(field) is not None:
+            _sqlite_text(cur[field], field)
+    if obs_s is None and cur.get("observed") is not None:
+        obs_s = json.dumps(cur["observed"], sort_keys=True)
+    if res_s is None and cur.get("result") is not None:
+        res_s = json.dumps(cur["result"], sort_keys=True)
+    members, clean, job = cur.get("member_pids"), cur.get("clean_shutdown"), cur.get("job_name")
+    if members is not None and not isinstance(members, (list, tuple)):
+        raise TypeError("member_pids")
+    if clean is not None and type(clean) is not bool:
+        raise TypeError("clean_shutdown")
+    if job is not None and not isinstance(job, str):
+        raise TypeError("job_name")
+    mem_s = None
+    if members or clean or job:
+        pairs = []
+        for member in members or ():
+            if not isinstance(member, (list, tuple)) or len(member) != 2:
+                raise TypeError("member_pids")
+            pid, ct = member
+            pairs.append([_int64(pid, "member_pid"), _sqlite_text(ct, "member_create_time")])
+        payload: dict[str, Any] = {"clean_shutdown": bool(clean), "members": pairs}
+        if job:
+            payload["job_name"] = job
+        mem_s = json.dumps(payload, sort_keys=True)
+    return (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
+            obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
+
+
+@contextlib.contextmanager
+def _nonblocking_sqlite(conn: sqlite3.Connection | None):
+    """Let the worker or shutdown retry loop handle contention outside SQLite."""
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0] if conn is not None else 0
+    if timeout:
+        conn.execute("PRAGMA busy_timeout=0")
+    try:
+        yield
+    finally:
+        if timeout:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
+
+
+def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bool) -> None:
+    with _nonblocking_sqlite(conn if background else None):
+        now = time.time()
+        conn.executemany(_RUN_UPSERT, (
+            (rid, _validate_run_record(rid, run), now) for rid, _, run in batch if run is not None
+        ))
+        conn.executemany(_META_UPSERT, (_meta_row_args(rid, cur) for rid, cur, _ in batch))
+
+
+class EphemeralSqliteFlusher:
+    """The queue is a leaf below the registry's database and state locks.
+
+    Only the database lock serializes writers. A drain takes ownership of a
+    batch under that lock and keeps it until commit or restoration, so another
+    writer never has to wait for an in-flight batch on a condition variable.
+    """
+
+    def __init__(
+        self, db_lock: threading.RLock, write_batch: Callable[[list[_Entry], bool], None], *,
+        idle_window_s: float = 0.025, max_defer_s: float = 0.25, batch_size: int = 64,
+    ) -> None:
+        self._db_lock = db_lock
+        self._write_batch = write_batch
+        self._idle_window_s = idle_window_s
+        self._max_defer_s = max_defer_s
+        self._batch_size = batch_size
+        self._q_lock = threading.Lock()
+        self._cond = threading.Condition(self._q_lock)
+        self._pending: dict[str, _Entry] = {}
+        self._durable_ids: set[str] = set()
+        self._quarantined: deque[str] = deque(maxlen=64)
+        self._deadline = self._idle_until = self._retry_at = 0.0
+        self._last_error: BaseException | None = None
+        self._closed = False
+        self._dead = False
+        self._worker: threading.Thread | None = None
+        self._starting = False
+
+    @staticmethod
+    def _merge(pending: dict[str, _Entry], run_id: str, cur: _Record, def_run: _Record | None) -> None:
+        if def_run is None and run_id in pending:
+            def_run = pending[run_id][2]
+        pending[run_id] = (run_id, cur, def_run)
+
+    def enqueue_locked_state(
+        self, run_id: str, cur: _Record, def_run: _Record | None, *, durable: bool = False,
+    ) -> tuple[bool, bool]:
+        """Publish immutable snapshots while the registry state lock is held."""
+        if def_run is not None:
+            _validate_run_record(run_id, def_run)
+        with self._cond:
+            if self._closed or self._dead:
+                return False, False
+            now = time.monotonic()
+            size = len(self._pending)
+            if not size:
+                self._deadline = now + self._max_defer_s
+            self._idle_until = now + self._idle_window_s
+            self._merge(self._pending, run_id, cur, def_run)
+            if durable:
+                self._durable_ids.add(run_id)
+            # Later arrivals can postpone the idle deadline. Only a newly
+            # nonempty queue or crossing the size threshold needs a wakeup.
+            if not size or size < self._batch_size <= len(self._pending):
+                self._cond.notify()
+            return True, self._worker is None
+
+    def ensure_worker_started(self) -> None:
+        """Start outside all queue/state locks, even when several producers race."""
+        worker = threading.Thread(target=self._run, name="ephem-sqlite-flush", daemon=True)
+        with self._cond:
+            if self._worker is not None or self._closed or self._dead:
+                return
+            self._worker = worker
+            self._starting = True
+        try:
+            worker.start()
+        except Exception:
+            with self._cond:
+                self._worker = None
+                self._starting = False
+                self._cond.notify_all()
+            with self._db_lock:
+                self.flush_locked(relax=False)
+        else:
+            with self._cond:
+                self._starting = False
+                self._cond.notify_all()
+
+    def _delay_locked(self) -> float:
+        due = self._retry_at
+        if len(self._pending) < self._batch_size:
+            due = max(due, min(self._idle_until, self._deadline))
+        return due - time.monotonic()
+
+    def _wait_for_batch(self) -> bool:
+        with self._cond:
+            while not self._closed and not self._dead:
+                if not self._pending:
+                    self._cond.wait()
+                    continue
+                delay = self._delay_locked()
+                if delay <= 0:
+                    return True
+                self._cond.wait(delay)
+            return False
+
+    def _run(self) -> None:
+        while self._wait_for_batch():
+            with self._db_lock:
+                try:
+                    self.flush_locked(relax=True)
+                except Exception:
+                    log.debug("SQLite snapshot flush failed", exc_info=True)
+
+    def _quarantine(self, run_id: str, exc: Exception) -> None:
+        self._quarantined.append(run_id)
+        log.warning("Quarantined ephemeral SQLite snapshot for %r (%s)", run_id, type(exc).__name__)
+
+    def _write_or_isolate(self, pending: dict[str, _Entry], relax: bool, popped_durable: set[str]) -> None:
+        batch = list(pending.values())
+        try:
+            self._write_batch(batch, relax)
+            return
+        except Exception as exc:
+            if not _is_data_error(exc):
+                raise
+            if len(batch) == 1:
+                if batch[0][0] in popped_durable:
+                    raise
+                self._quarantine(batch[0][0], exc)
+                return
+        # The failed transaction rolled back. Retire each row only after its
+        # own commit or quarantine, leaving the uncommitted tail for retry.
+        durable_error: Exception | None = None
+        for entry in batch:
+            try:
+                self._write_batch([entry], relax)
+            except Exception as exc:
+                if not _is_data_error(exc):
+                    raise
+                if entry[0] in popped_durable:
+                    durable_error = exc
+                    continue
+                self._quarantine(entry[0], exc)
+            del pending[entry[0]]
+        if durable_error is not None:
+            raise durable_error
+
+    def flush_locked(self, *, relax: bool) -> None:
+        """Drain under the caller's database lock. Producers can enqueue during I/O."""
+        with self._cond:
+            if not self._pending:
+                return
+            # A synchronous drain may have replaced the entire batch while
+            # the worker waited for the database lock.
+            if threading.current_thread() is self._worker and (self._closed or self._dead or self._delay_locked() > 0):
+                return
+            pending, self._pending = self._pending, {}
+            popped_durable, self._durable_ids = self._durable_ids, set()
+        try:
+            effective_relax = relax and not popped_durable
+            self._write_or_isolate(pending, effective_relax, popped_durable)
+        except BaseException as exc:
+            with self._cond:
+                self._durable_ids.update(rid for rid in popped_durable if rid in pending)
+                # Replay concurrent updates over the older insertion order.
+                for entry in self._pending.values():
+                    self._merge(pending, *entry)
+                self._pending = pending
+                self._last_error = exc
+                if isinstance(exc, events_db.StoreError) and exc.code == "store_closed":
+                    self._dead = True
+                if not self._dead:
+                    self._retry_at = time.monotonic() + 0.05
+                    self._deadline = self._retry_at
+                self._cond.notify_all()
+            raise
+        with self._cond:
+            self._last_error = None
+            self._retry_at = 0.0
+
+    def has_pending(self) -> bool:
+        with self._cond:
+            return bool(self._pending)
+
+    def mark_dead(self) -> None:
+        with self._cond:
+            self._dead = True
+            self._cond.notify_all()
+
+    def begin_close(self) -> threading.Thread | None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            return self._worker
+
+    def join(self, worker: threading.Thread | None, timeout: float = 2.0) -> None:
+        """Called after releasing the database lock, including during startup."""
+        if worker is None or worker is threading.current_thread():
+            return
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            if not self._cond.wait_for(lambda: not self._starting, timeout) or worker is not self._worker:
+                return
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))

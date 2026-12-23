@@ -76,6 +76,11 @@ class PrelimBundleQueue:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._queue: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
+        self._prelim_counts: dict[str, int] = {}
+        self._superseded: set[str] = set()
+        self._superseded_counts: dict[str, int] = {}
+        self._live_queued: int = 0
+        self._finalized_queued: int = 0
         self._pending = 0
         self._next_flush_at = 0.0
         self._draining = False
@@ -88,38 +93,91 @@ class PrelimBundleQueue:
 
     def reset(self) -> None:
         with self._lock:
+            dropped, finals = self._clear_queued_locked()
             self._closed = False
             self._draining = False
             self._next_flush_at = 0.0
+        self._release_dropped(dropped, finals)
+
+    def _clear_queued_locked(self) -> tuple[int, list[str]]:
+        dropped = self._live_queued
+        finals = [item[0] for item in self._queue if item[4]] if self._finalized_queued else []
+        self._queue.clear()
+        self._prelim_counts.clear()
+        self._superseded.clear()
+        self._superseded_counts.clear()
+        self._live_queued = self._finalized_queued = 0
+        self._pending -= dropped
+        self._cond.notify_all()
+        return dropped, finals
+
+    def _release_dropped(self, count: int, finals: list[str] | None = None) -> None:
+        if finals:
+            with self._ctrl._lock:
+                self._ctrl._finalizing_runs.difference_update(finals)
+        for _ in range(count):
+            self._ctrl._service.leave_flight_op()
+
+    def _supersede_finalized_locked(self, valid_id: str) -> int:
+        count = self._prelim_counts.pop(valid_id, 0)
+        if count:
+            self._superseded.add(valid_id)
+            self._superseded_counts[valid_id] = self._superseded_counts.get(valid_id, 0) + count
+            self._live_queued -= count
+            self._pending -= count
+        return count
+
+    def supersede_finalized(self, valid_id: str) -> int:
+        with self._lock:
+            count = self._supersede_finalized_locked(valid_id)
+            if count:
+                if not self._pending:
+                    self._draining = False
+                self._cond.notify_all()
+        self._release_dropped(count)
+        return count
+
+    def _consume_superseded_locked(self, valid_id: str, finalized: bool) -> bool:
+        # FIFO order means only the first N preliminaries for this id are dead.
+        if finalized or valid_id not in self._superseded:
+            return False
+        self._superseded_counts[valid_id] -= 1
+        if not self._superseded_counts[valid_id]:
+            del self._superseded_counts[valid_id]
+            self._superseded.discard(valid_id)
+        return True
+
+    def _remove_live_locked(self, valid_id: str, finalized: bool) -> None:
+        self._live_queued -= 1
+        if finalized:
+            self._finalized_queued -= 1
+        else:
+            self._prelim_counts[valid_id] -= 1
+            if not self._prelim_counts[valid_id]:
+                del self._prelim_counts[valid_id]
 
     def submit(self, valid_id: str, snapshot: dict[str, Any], failed: bool, *, finalized: bool = False) -> bool:
         if not self._ctrl._service.enter_flight_op():
             return False
         now = time.monotonic()
         max_at = now + self._max_defer_s
-        dropped_prelim = 0
+        ok = False
         with self._lock:
-            if self._closed:
-                self._ctrl._service.leave_flight_op()
-                return False
-            if finalized:
-                kept: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
-                for existing in self._queue:
-                    if existing[0] == valid_id and not existing[4]:
-                        dropped_prelim += 1
-                    else:
-                        kept.append(existing)
-                if dropped_prelim:
-                    self._queue = kept
-                    self._pending = max(0, self._pending - dropped_prelim)
-            if len(self._queue) >= self._max_pending:
-                self._ctrl._service.leave_flight_op()
-                ok = False
-            else:
-                item = (valid_id, snapshot, failed, max_at, finalized)
-                self._queue.append(item)
+            dropped = self._supersede_finalized_locked(valid_id) if finalized and not self._closed else 0
+            if not self._closed and self._live_queued < self._max_pending:
+                if len(self._queue) >= self._max_pending * 2:
+                    self._queue = collections.deque(
+                        item for item in self._queue if not self._consume_superseded_locked(item[0], item[4])
+                    )
+                self._queue.append((valid_id, snapshot, failed, max_at, finalized))
+                self._live_queued += 1
+                if finalized:
+                    self._finalized_queued += 1
+                else:
+                    self._prelim_counts[valid_id] = self._prelim_counts.get(valid_id, 0) + 1
                 self._pending += 1
                 self._next_flush_at = now + self._coalesce_s
+                ok = True
                 if self._worker is None or not self._worker.is_alive():
                     t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
                     self._worker = t
@@ -127,36 +185,39 @@ class PrelimBundleQueue:
                         t.start()
                     except RuntimeError:
                         self._queue.pop()
+                        self._remove_live_locked(valid_id, finalized)
                         self._pending -= 1
                         self._worker = None
-                        self._ctrl._service.leave_flight_op()
                         ok = False
-                    else:
-                        self._cond.notify()
-                        ok = True
-                else:
-                    if self._draining or len(self._queue) == 1 or len(self._queue) >= (self._max_pending // 2):
-                        self._cond.notify()
-                    ok = True
-        for _ in range(dropped_prelim):
-            self._ctrl._service.leave_flight_op()
+                if self._draining or self._live_queued == 1 or self._live_queued >= self._max_pending // 2:
+                    self._cond.notify_all()
+            if dropped and not ok:
+                if not self._pending:
+                    self._draining = False
+                self._cond.notify_all()
+        if dropped or not ok:
+            self._release_dropped(dropped + int(not ok))
         return ok
 
     def _run(self) -> None:
         ctrl = self._ctrl
         while True:
             with self._lock:
-                while not self._queue and not self._closed:
+                while self._queue and self._consume_superseded_locked(self._queue[0][0], self._queue[0][4]):
+                    self._queue.popleft()
+                if not self._queue:
+                    if self._closed:
+                        self._worker = None
+                        return
                     self._cond.wait()
-                if not self._queue and self._closed:
-                    self._worker = None
-                    return
-                if not self._closed and not self._draining and len(self._queue) < (self._max_pending // 2):
+                    continue
+                if not self._closed and not self._draining and self._live_queued < (self._max_pending // 2):
                     wait_s = min(self._next_flush_at, self._queue[0][3]) - time.monotonic()
                     if wait_s > 0:
                         self._cond.wait(wait_s)
                         continue
                 valid_id, snapshot, failed, _max_at, finalized = self._queue.popleft()
+                self._remove_live_locked(valid_id, finalized)
             try:
                 if finalized:
                     ctrl._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=False)
@@ -173,7 +234,7 @@ class PrelimBundleQueue:
                         ctrl._finalizing_runs.discard(valid_id)
                 ctrl._service.leave_flight_op()
                 with self._lock:
-                    self._pending = max(0, self._pending - 1)
+                    self._pending -= 1
                     if self._pending == 0:
                         self._draining = False
                         self._cond.notify_all()
@@ -181,33 +242,26 @@ class PrelimBundleQueue:
     def drain(self, timeout_s: float = 2.0) -> None:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._lock:
-            if self._pending > 0:
-                self._draining = True
-                self._cond.notify_all()
-            while self._pending > 0:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return
-                self._cond.wait(rem)
+            self._drain_locked(deadline)
+
+    def _drain_locked(self, deadline: float) -> None:
+        if self._pending > 0:
+            self._draining = True
+            self._cond.notify_all()
+        while self._pending > 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            self._cond.wait(rem)
 
     def close(self) -> None:
         with self._lock:
-            has_final = any(item[4] for item in self._queue)
-        if has_final:
-            self.drain(timeout_s=2.0)
-        with self._lock:
             self._closed = True
-            dropped_items = list(self._queue)
-            dropped = len(dropped_items)
-            self._queue.clear()
-            self._pending = max(0, self._pending - dropped)
+            if self._finalized_queued > 0:
+                self._drain_locked(time.monotonic() + 2.0)
+            dropped, finals = self._clear_queued_locked()
             worker = self._worker
-            self._cond.notify_all()
-        for valid_id, _snap, _failed, _ready, finalized in dropped_items:
-            if finalized:
-                with self._ctrl._lock:
-                    self._ctrl._finalizing_runs.discard(valid_id)
-            self._ctrl._service.leave_flight_op()
+        self._release_dropped(dropped, finals)
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=2.0)
 

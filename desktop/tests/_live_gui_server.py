@@ -68,6 +68,13 @@ def _serve_until_stopped(ready: dict, stop_event: threading.Event, watch_stdin) 
         stop_event.wait(0.1)
 
 
+def _gil_fields() -> dict:
+    return {
+        "gil_enabled": bool(sys._is_gil_enabled()) if hasattr(sys, "_is_gil_enabled") else True,
+        "python_version": sys.version.split()[0],
+    }
+
+
 def main() -> int:
     native_sqlite = sqlite3.sqlite_version
     sqlite_wal_stub_applied = False
@@ -83,6 +90,7 @@ def main() -> int:
                 "runtime_mode": "refused",
                 "sqlite_version": native_sqlite,
                 "sqlite_stubbed": False,
+                **_gil_fields(),
             }
             _write_ready_file(err)
             sys.stderr.write(json.dumps(err, sort_keys=True) + "\n")
@@ -139,6 +147,7 @@ def main() -> int:
                 "sqlite_stubbed": sqlite_wal_stub_applied,
                 "native_sqlite_version": native_sqlite,
                 "sqlite_wal_stub_applied": sqlite_wal_stub_applied,
+                **_gil_fields(),
             }
             _serve_until_stopped(ready, stop_event, _watch_stdin)
     finally:

@@ -244,11 +244,13 @@ class CrossOSDaemonRegistry:
             )
 
     def flush_pending(self) -> None:
-        """Persist any deferred terminal in-process observations before daemon shutdown."""
+        """Hand terminal observations to the registry for its shutdown drain."""
         if self._registry is None:
             return
         with self._lock:
             pending = list(self._pending_persist)
+        can_enqueue = callable(getattr(type(self._registry), "enqueue_shutdown_observation", None))
+        tracks_durable = callable(getattr(type(self._registry), "is_durable_inproc", None))
         deadline = time.monotonic() + 2.0
         for rid in pending:
             try:
@@ -259,15 +261,16 @@ class CrossOSDaemonRegistry:
                     if row is None:
                         self._pending_persist.discard(rid)
                         continue
-                    if (
-                        getattr(self._registry, "_defer_ephemeral_runs", False)
-                        and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
-                        and not self._registry.is_durable_inproc(rid)
-                        and self._registry.enqueue_ephemeral_observation(rid, observed=asdict(row), cgroup=row.unit)
-                    ):
-                        self._pending_persist.discard(rid)
-                        self._in_mem.pop(rid, None)
-                        continue
+                    if can_enqueue:
+                        is_dur = not getattr(self._registry, "_defer_ephemeral_runs", False) or (
+                            tracks_durable and self._registry.is_durable_inproc(rid)
+                        )
+                        if self._registry.enqueue_shutdown_observation(
+                            rid, observed=asdict(row), exit_code=row.exit_code, cgroup=row.unit, durable=is_dur,
+                        ):
+                            self._pending_persist.discard(rid)
+                            self._in_mem.pop(rid, None)
+                            continue
                 _retry_close(lambda: self._save_pending(rid, row), deadline)
             except Exception as exc:
                 log.warning("Could not persist terminal observation for %r (%s)", rid, type(exc).__name__)

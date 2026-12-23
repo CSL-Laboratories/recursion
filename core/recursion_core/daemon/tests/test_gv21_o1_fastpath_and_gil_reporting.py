@@ -19,7 +19,7 @@ from unittest import mock
 
 from recursion_core.daemon import _win32_qos
 from recursion_core.daemon._crossos_daemon import CrossOSDaemonRegistry, CrossOSProcessManager
-from recursion_core.daemon._crossos_registry import DurableLocalRunRegistry
+from recursion_core.daemon._crossos_registry import DurableLocalRunRegistry, _observed_row
 from recursion_core.daemon._ephem_sqlite_flusher import EphemeralSqliteFlusher
 from recursion_core.daemon._local_endpoint import is_native_win32
 from recursion_core.daemon.crossos_runtime import CrossOSDaemonRuntime
@@ -142,7 +142,12 @@ _NODE_CACHE_SCRIPT = (
     ".filter(([k]) => !drop.has(k) && k.toUpperCase() !== 'PATH'));\n"
     "const out = [];\n"
     "for (const s of JSON.parse(process.env.GV21_STEPS)) {\n"
+    "  if (s.kind === 'set_parent_path') {\n"
+    "    for (const k of Object.keys(process.env)) if (k.toUpperCase() === 'PATH') delete process.env[k];\n"
+    "    process.env.PATH = s.value; out.push(null); continue;\n"
+    "  }\n"
     "  const env = { ...base, ...s.env };\n"
+    "  for (const k of s.undefKeys ?? []) env[k] = undefined;\n"
     "  out.push(s.kind === 'gil' ? resolvePythonGilArgs({ command: s.command, args: [] }, env, s.cwd)"
     " : findPythonExecutable(env, process.platform, s.cwd));\n"
     "}\n"
@@ -237,7 +242,7 @@ class CdpDriverGilPropagation(unittest.TestCase):
         return out
 
     def test_mixed_case_win32_path_and_absent_vs_empty_env(self) -> None:
-        """P2-9: absent vs empty PATH and Win32 first-key PATH/Path; P2-10: absolute command paths."""
+        """P2-8: Win32 sorted-key PATH/Path; P2-9: controlled parent PATH; P2-10: absolute command paths."""
         if not shutil.which("node"):
             self.skipTest("node unavailable")
         empty = tempfile.mkdtemp(prefix="gv21-empty-path-")
@@ -246,61 +251,88 @@ class CdpDriverGilPropagation(unittest.TestCase):
         exe_dir, exe_name = str(exe.parent), exe.name
         ft_args = ["-X", "gil=0"] if FT_BUILD else []
 
-        def gil(env: dict, cwd: str = empty, command: str = exe_name) -> dict:
-            return {"kind": "gil", "command": command, "env": env, "cwd": cwd}
+        def gil(env: dict, cwd: str = empty, command: str = exe_name, undef: tuple = ()) -> dict:
+            return {"kind": "gil", "command": command, "env": env, "cwd": cwd, "undefKeys": list(undef)}
 
-        # (label, step, expected); expected None means host-dependent (checked separately below).
+        def find(env: dict) -> dict:
+            return {"kind": "find", "env": env, "cwd": empty}
+
+        def parent(value: str) -> dict:  # Mutates the Node process's inherited PATH for later steps.
+            return {"kind": "set_parent_path", "value": value}
+
+        # (label, step, expected); expected None means host-dependent or checked separately below.
         native_win = is_native_win32()
-        cases: list[tuple[str, dict, object]] = [
+        alt_dir = _opposite_gil_interpreter_dir(exe_name) if native_win else None
+        ft_dir, gil_dir = (exe_dir, str(alt_dir)) if FT_BUILD else (str(alt_dir), exe_dir)
+        cases: list[tuple[str, dict, object]] = []
+        if native_win:
+            # P2-9: never trust the ambient shell PATH; drive the inherited parent PATH in-process.
+            cases += [
+                ("set-parent-exe", parent(exe_dir), None),
+                ("absent@exe", gil({}), ft_args),
+                ("empty@exe", gil({"PATH": ""}), []),
+                ("set-parent-empty", parent(empty), None),
+                ("absent@empty", gil({}), []),
+                ("find-absent@empty", find({}), None),
+            ]
+            if alt_dir is not None:
+                for i, (pdir, want) in enumerate(((gil_dir, []), (ft_dir, ["-X", "gil=0"]), (gil_dir, []))):
+                    cases += [(f"set-parent-{i}", parent(pdir), None), (f"absent@alt{i}", gil({}), want)]
+        cases += [
             ("populated", gil({"PATH": exe_dir}), ft_args),
             ("empty-after-populated", gil({"PATH": ""}), []),
-            ("find-empty", {"kind": "find", "env": {"PATH": ""}, "cwd": empty}, None),
-            ("absent", gil({}), [] if native_win else None),
-            ("empty-after-absent", gil({"PATH": ""}), []),
-            ("absent-again", gil({}), [] if native_win else None),
-            ("populated-again", gil({"PATH": exe_dir}), ft_args),
+            ("find-empty", find({"PATH": ""}), None),
         ]
+        if not native_win:  # POSIX: absent PATH is host-dependent; only require each spelling to be stable.
+            cases += [("absent", gil({}), None), ("empty-after-absent", gil({"PATH": ""}), []),
+                      ("absent-again", gil({}), None)]
+        cases.append(("populated-again", gil({"PATH": exe_dir}), ft_args))
         # P2-10: an absolute command must not depend on PATH or cwd, and must not be cached per-PATH wrongly.
         for label, env in (("abs-absent", {}), ("abs-empty", {"PATH": ""}), ("abs-populated", {"PATH": empty}),
                            ("abs-exe-dir", {"PATH": exe_dir})):
             for cwd in (empty, exe_dir, str(_REPO_ROOT)):
                 cases.append((f"{label}@{cwd}", gil(env, cwd, str(exe)), ft_args))
-        alt_dir = _opposite_gil_interpreter_dir(exe_name) if native_win else None
         if native_win:
-            # Insertion order survives json.dumps -> JSON.parse -> spread, so first-key semantics apply.
+            # P2-8: Node spawnSync sorts keys by UTF-16 code unit, so "PATH" beats "Path" in both orders.
             cases += [
                 ("PATH-empty-first", gil({"PATH": empty, "Path": exe_dir}), []),
-                ("find-PATH-empty-first", {"kind": "find", "env": {"PATH": empty, "Path": exe_dir},
-                                           "cwd": empty}, None),
+                ("find-PATH-empty-first", find({"PATH": empty, "Path": exe_dir}), None),
+                ("Path-exe-first", gil({"Path": exe_dir, "PATH": empty}), []),
+                ("find-Path-exe-first", find({"Path": exe_dir, "PATH": empty}), None),
                 ("PATH-exe-first", gil({"PATH": exe_dir, "Path": empty}), ft_args),
-                ("find-PATH-exe-first", {"kind": "find", "env": {"PATH": exe_dir, "Path": empty},
-                                         "cwd": empty}, None),
-                ("Path-empty-first", gil({"Path": empty, "PATH": exe_dir}), []),
-                ("Path-exe-first", gil({"Path": exe_dir, "PATH": empty}), ft_args),
+                ("find-PATH-exe-first", find({"PATH": exe_dir, "Path": empty}), None),
+                ("Path-empty-first", gil({"Path": empty, "PATH": exe_dir}), ft_args),
+                ("find-Path-empty-first", find({"Path": empty, "PATH": exe_dir}), None),
             ]
             if alt_dir is not None:
-                ft_dir, gil_dir = (exe_dir, str(alt_dir)) if FT_BUILD else (str(alt_dir), exe_dir)
                 ft0 = ["-X", "gil=0"]
                 cases += [
                     ("gil-first", gil({"PATH": gil_dir, "Path": ft_dir}), []),
+                    ("Path-ft-first", gil({"Path": ft_dir, "PATH": gil_dir}), []),
                     ("ft-first", gil({"PATH": ft_dir, "Path": gil_dir}), ft0),
-                    ("Path-gil-first", gil({"Path": gil_dir, "PATH": ft_dir}), []),
-                    ("Path-ft-first", gil({"Path": ft_dir, "PATH": gil_dir}), ft0),
+                    ("Path-gil-first", gil({"Path": gil_dir, "PATH": ft_dir}), ft0),
                     ("gil-first-again", gil({"PATH": gil_dir, "Path": ft_dir}), []),
+                    # An undefined "PATH" winner is omitted: inherit the parent, never fall through to "Path".
+                    ("set-parent-gil", parent(gil_dir), None),
+                    ("undef-PATH@gil", gil({"Path": ft_dir}, undef=("PATH",)), []),
+                    ("set-parent-empty-2", parent(empty), None),
+                    ("undef-PATH@empty", gil({"Path": ft_dir}, undef=("PATH",)), []),
                 ]
         out = dict(zip([c[0] for c in cases], self._run_steps([c[1] for c in cases])))
         for label, _step, want in cases:
             if want is not None:
                 self.assertEqual(out[label], want, f"{label} (alt interpreter dir: {alt_dir})")
-        # Absent and empty PATH get distinct cache keys: each spelling is stable across interleaving.
-        self.assertEqual(out["absent"], out["absent-again"])
-        self.assertIsInstance(out["absent"], list)
         if native_win:
-            self.assertIsNone(out["find-empty"])
-            self.assertIsNone(out["find-PATH-empty-first"])
-            found = out["find-PATH-exe-first"]
-            self.assertIsNotNone(found, "first-key PATH=exe_dir must locate the interpreter")
-            self.assertIn(found["command"], ("python3", "python"))
+            for label in ("find-absent@empty", "find-empty", "find-PATH-empty-first", "find-Path-exe-first"):
+                self.assertIsNone(out[label], label)
+            for label in ("find-PATH-exe-first", "find-Path-empty-first"):
+                found = out[label]
+                self.assertIsNotNone(found, f"{label}: winning PATH=exe_dir must locate the interpreter")
+                self.assertIn(found["command"], ("python3", "python"))
+        else:
+            # Absent and empty PATH get distinct cache keys: each spelling is stable across interleaving.
+            self.assertEqual(out["absent"], out["absent-again"])
+            self.assertIsInstance(out["absent"], list)
 
 
 class DaemonGcTuning(unittest.TestCase):
@@ -668,6 +700,31 @@ class EphemeralSqliteFlusherAndRegistryTests(unittest.TestCase):
         self.assertIs(rt.closed, True)
         rt.close()
         kill_tree.close.assert_called_once()
+        kill_tree.close.side_effect = RuntimeError("kill_tree boom")  # P2-1: secondary never masks primary
+        rt2 = CrossOSDaemonRuntime(
+            state_dir=Path(self.reg_dir), runtime_dir=Path(self.reg_dir), hooks=None, context=None,
+            control=mock.Mock(spec=[]), daemon=mock.Mock(), server=server, hostos_svc=mock.Mock(),
+            store=mock.Mock(), kill_tree=kill_tree, run_registry=registry)
+        with self.assertRaises(events_db.StoreError) as ctx:
+            rt2.close()
+        self.assertEqual((ctx.exception.code, kill_tree.close.call_count), ("store_unavailable", 2))
+
+    def test_durable_terminal_obs_persists_when_lock_releases_during_close(self) -> None:
+        """P1-1: a keyed run's deferred terminal observation retries through a transient lock at close."""
+        reg = self._open(defer=True)
+        obs_reg, rid = CrossOSDaemonRegistry(reg), "run-gv21-p11"
+        rec = dict(_run_rec(rid), start_key={"client_key": "ck-p11", "engine": "recursion_loop",
+                                             "prompt_sha256": "0" * 64})
+        reg.put(dict(reg.put(rec), state="running", cgroup=f"/in-process/recursion-run-{rid}.service"))
+        self.assertIs(reg.is_durable_inproc(rid), True)
+        obs_reg.add(rid, "boot")
+        obs_reg.state(rid, "running", "in_process")
+        obs_reg.state(rid, "terminated", "in_process_ended")
+        calls = self._wrap_commit(reg, fail_first=2)
+        obs_reg.flush_pending()
+        reg.close()
+        self.assertGreaterEqual(calls[0], 3)
+        self.assertEqual(self._open(defer=False).get_meta(rid)["observed"]["state"], "terminated")
 
     def test_dead_conn_rejects_ephemeral_enqueue_and_close_raises_when_pending(self) -> None:
         """P1-2: a dead SQLite handle must refuse new ephemeral rows and surface unpersisted deferred writes."""
@@ -696,6 +753,10 @@ class EphemeralSqliteFlusherAndRegistryTests(unittest.TestCase):
         observed = {"state": "terminated", "detail": "in_process_ended", "unit": unit, "stop_requested": False}
         self.assertTrue(reg.enqueue_ephemeral_observation(rid, observed=observed, exit_code=42))
         self.assertNotIn("exit_code", observed, "caller's observed dict must not be mutated")
+        for bad in ("bad", True):  # P2-2: invalid nested exit_code rejected; never masks scalar 42
+            with self.assertRaises(TypeError):
+                reg.enqueue_ephemeral_observation(rid, observed=dict(observed, exit_code=bad))
+        self.assertEqual(_observed_row({"observed": dict(observed, exit_code="bad"), "exit_code": 42}).exit_code, 42)
         want = {"exit_code": 42, "state": "terminated"}
         self.assertEqual(CrossOSProcessManager(reg, None, None, CrossOSDaemonRegistry(reg)).read_end(unit), want)
         reg.close()

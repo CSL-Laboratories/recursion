@@ -110,9 +110,8 @@ def _ensure_in_process_run_dir_ex(state_dir, run_id):
 def _ensure_in_process_run_dir(state_dir, run_id): return _ensure_in_process_run_dir_ex(state_dir, run_id)[0]
 
 class _BoundedOutputWriter:
-    """Bounded JSONL delta writer for ``runs/<run_id>/stdout.jsonl``. Synchronous by default (and always for
-    durable/keyed runs): each delta is on disk before ``write_delta`` returns. Opt-in deferred mode (ephemeral
-    native-Win32 runs only) keeps deltas in memory; ``_CoalescedStdoutFlusher`` appends them in FIFO order."""
+    """Bounded JSONL delta writer for ``runs/<run_id>/stdout.jsonl``: synchronous by default (always for keyed runs);
+    opt-in deferred mode (ephemeral native-Win32 runs) keeps deltas in memory for ``_CoalescedStdoutFlusher``."""
 
     def __init__(self, run_dir=None, *, state_dir=None, run_id=None, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES,
                  created_fresh=False, keep_dir_handle=False, dir_creator=None, defer_disk_stdout=False,
@@ -604,9 +603,7 @@ class InProcessHandle:
         if self._output_writer is not None: self._output_writer.close_result_handles()
         with self._lock:
             uncompleted = self._exit_code is None
-            if not self._has_live_workers_locked():
-                self._closed = True
-                self._on_drained = self._on_fence = None
+            if not self._has_live_workers_locked(): self._closed, self._on_drained, self._on_fence = True, None, None
         if uncompleted: self._cancel.set()
 
 class InProcessLoopLauncher:
@@ -639,9 +636,10 @@ class InProcessLoopLauncher:
         with self._lock: writer = getattr(self._active.get(run_id), '_output_writer', None)
         snap = writer.tail_snapshot(live) if writer is not None else None
         if snap is not None or self._tail_cache is None: return snap
-        snap = self._tail_cache.get(run_id, live)
-        if snap is None and self._stdout_flusher is not None and self._state is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
-            self._stdout_flusher.flush_run(os.path.join(os.fspath(self._state), 'runs', run_id))  # disk is whole now
+        snap, fl = self._tail_cache.get(run_id, live), self._stdout_flusher
+        if snap is None and fl is not None and self._state is not None and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
+            rdir = os.path.join(os.fspath(self._state), 'runs', run_id)  # disk is whole now, or answered unavailable
+            if not fl.flush_run(rdir) or fl.has_failed(rdir) or fl.has_failed(run_id): return {'unavailable': 'stdout_flush_failed'}
         return snap
 
     def _new_writer(self, run_id):
@@ -796,5 +794,4 @@ class InProcessLoopLauncher:
     def release(self, run_id):
         with self._lock: handle = self._active.get(run_id)
         if handle is None: return
-        if handle.request_release(lambda: self._finalize_run(run_id, handle)):
-            self._finalize_run(run_id, handle)
+        if handle.request_release(lambda: self._finalize_run(run_id, handle)): self._finalize_run(run_id, handle)

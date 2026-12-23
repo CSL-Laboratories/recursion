@@ -32,7 +32,7 @@ from recursion_core.daemon._crossos_proc import (
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
     EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
-    _int64, _meta_row_args, _nonblocking_sqlite, _retry_close, _sqlite_text, _validate_run_record, _write_rows,
+    _meta_row_args, _nonblocking_sqlite, _prepare_observation, _retry_close, _validate_run_record, _write_rows,
 )
 from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
@@ -52,12 +52,16 @@ class CrossOSObservedRow:
     exit_code: int | None = None
 
 
+def _terminal_observation(obs: Any) -> bool:
+    return isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot")
+
+
 def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     obs = meta.get("observed") if isinstance(meta, dict) else None
     if not isinstance(obs, dict) or not isinstance(obs.get("state"), str):
         return None
     raw_ec = obs.get("exit_code")
-    if raw_ec is None:
+    if type(raw_ec) is not int:
         raw_ec = meta.get("exit_code")
     ec = raw_ec if type(raw_ec) is int else None
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
@@ -188,6 +192,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         self._state_lock = threading.RLock()
         self._closed = False
         self._store_dead = False
+        self._shutdown_writes = 0
         self._ephem_flusher = EphemeralSqliteFlusher(self._db_lock, self._flush_ephemeral_batch_locked)
         self._ephemeral_sync_tls = threading.local()
         self._conn: sqlite3.Connection | None = None
@@ -240,7 +245,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             raise events_db.StoreError("store_closed")
         relaxed = False
         try:
-            if relax and not self._conn.in_transaction:
+            if relax and not self._shutdown_writes and not self._conn.in_transaction:
                 relaxed = True
                 self._conn.execute("PRAGMA synchronous=NORMAL")
             write_fn()
@@ -262,6 +267,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                     with self._state_lock:
                         dead, self._conn = self._conn, None
                         self._store_dead = True
+                        self._ephem_flusher.mark_dead()
                     with contextlib.suppress(sqlite3.Error): dead.close()
                     if not isinstance(rexc, sqlite3.Error): raise
 
@@ -289,8 +295,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             with self._state_lock:
                 if self._closed or self._store_dead:
                     raise events_db.StoreError("store_closed")
-                obs = self._meta.get(rid, {}).get("observed")
-                terminal = isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot")
+                terminal = _terminal_observation(self._meta.get(rid, {}).get("observed"))
                 if state == "starting" or (rid not in self._committing_meta and not terminal):
                     _validate_run_record(rid, rec)
                     if state == "running":
@@ -329,10 +334,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     ) -> None:
         with self._durable_write(run_id) as cur:
             cur.update(pid=pid, process_create_time=process_create_time, pgid=pgid, cgroup=cgroup)
-            prev_obs = cur.get("observed")
-            if observed is not None and not (
-                isinstance(prev_obs, dict) and prev_obs.get("state") in ("terminated", "lost_reboot")
-            ):
+            if observed is not None and not _terminal_observation(cur.get("observed")):
                 cur["observed"] = _copy_record(observed)
             if member_pids is not None:
                 cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(list(member_pids)), False
@@ -381,8 +383,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             return
         obs = cur.get("observed")
         is_stop = isinstance(obs, dict) and bool(obs.get("stop_requested"))
-        relax = in_process_run_id(cur.get("cgroup")) is not None and not is_stop
         with self._state_lock:
+            relax = not is_stop and run_id not in self._durable_inproc_runs and in_process_run_id(cur.get("cgroup")) is not None
             deferred_run = self._deferred_runs.get(run_id)
         def _write_both() -> None:
             if deferred_run is not None:
@@ -395,8 +397,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             self._meta[run_id] = cur
 
     def _flush_ephemeral_batch_locked(self, batch: list[_Entry], relax: bool) -> None:
+        background = threading.current_thread() is self._ephem_flusher._worker
         self._commit_with_sync_locked(relax=relax, err_prefix="runs_ephem_flush",
-                                      write_fn=lambda: _write_rows(self._conn, batch, background=relax))
+                                      write_fn=lambda: _write_rows(self._conn, batch, background=background))
 
     def _drain_ephemeral_locked(self, *, relax: bool = False) -> None:
         self._ephem_flusher.flush_locked(relax=relax)
@@ -406,29 +409,32 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def enqueue_ephemeral_observation(self, run_id: str, *, observed: dict[str, Any],
                                       result: dict[str, Any] | None = None, exit_code: int | None = None,
                                       cgroup: str | None = None) -> bool:
-        if not isinstance(observed, dict) or (result is not None and not isinstance(result, dict)):
-            raise TypeError("observed and result must be records")
-        if cgroup is not None: _sqlite_text(cgroup, "cgroup")
-        obs, res = _copy_record(observed), (_copy_record(result) if result is not None else None)
-        if exit_code is not None:
-            _int64(exit_code, "exit_code")
-        obs_s = json.dumps(obs, sort_keys=True)
-        res_s = json.dumps(res, sort_keys=True) if res is not None else None
+        return self._enqueue_observation(run_id, observed, result, exit_code, cgroup, shutdown=False)
+
+    def enqueue_shutdown_observation(self, run_id: str, *, observed: dict[str, Any],
+                                     result: dict[str, Any] | None = None, exit_code: int | None = None,
+                                     cgroup: str | None = None, durable: bool = True) -> bool:
+        return self._enqueue_observation(run_id, observed, result, exit_code, cgroup, shutdown=True, durable=durable)
+
+    def _enqueue_observation(self, run_id: str, observed: dict, result: dict | None, exit_code: int | None,
+                             cgroup: str | None, *, shutdown: bool, durable: bool = False) -> bool:
+        obs, res, obs_s, res_s = _prepare_observation(observed, result, exit_code, cgroup)
         with self._state_lock:
             if self._closed or self._store_dead:
                 raise events_db.StoreError("store_closed")
-            if not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs or run_id in self._committing_meta:
+            must_sync = not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs
+            if run_id in self._committing_meta or (must_sync and not shutdown):
                 return False
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
-            cur["observed"] = obs
+            if not shutdown or not _terminal_observation(cur.get("observed")):
+                cur["observed"] = obs
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
             def_run = self._deferred_runs.get(run_id)
-            _meta_row_args(run_id, cur, obs_s, res_s)
-            if def_run is not None:
-                _validate_run_record(run_id, def_run)
-            enqueued, need_start = self._ephem_flusher.enqueue_locked_state(run_id, cur, def_run)
+            _meta_row_args(run_id, cur, obs_s if cur["observed"] is obs else None, res_s)
+            enqueued, need_start = self._ephem_flusher.enqueue_locked_state(
+                run_id, cur, def_run, durable=durable or must_sync)
             if not enqueued:
                 raise events_db.StoreError("store_closed")
             self._meta[run_id] = cur
@@ -469,7 +475,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     @contextlib.contextmanager
     def _shutdown_write(self):
         with self._db_lock, _nonblocking_sqlite(self._conn):
-            yield
+            self._shutdown_writes += 1
+            try: yield
+            finally: self._shutdown_writes -= 1
 
     def close(self) -> None:
         worker = None

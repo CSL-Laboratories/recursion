@@ -129,30 +129,40 @@ function pythonCacheKey(command, args) {
 }
 
 // Windows env names are case-insensitive; { ...process.env, PATH } can hold both Path and PATH.
-// Match spawn()/CreateProcessW, which honor the FIRST case-insensitive key.
+// Match Node child_process on win32: Object.keys(env).sort(), first case-insensitive key wins.
 function envValue(env, name) {
   if (!env) return undefined;
   if (process.platform !== "win32") return env[name];
   const want = name.toLowerCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === want) return v;
+  for (const k of Object.keys(env).sort()) {
+    if (k.toLowerCase() === want) return env[k];
   }
   return undefined;
 }
 
-// Collapse duplicate case-insensitive keys (first wins) so probe and spawn() see one value.
+// Collapse duplicates like Node (sorted, first wins; an undefined winner omits the name).
 function canonicalizeWin32Env(env) {
   if (!env || process.platform !== "win32") return env;
   const out = {};
   const seen = new Set();
-  for (const [k, v] of Object.entries(env)) {
-    if (!seen.has(k.toLowerCase())) { seen.add(k.toLowerCase()); out[k] = v; }
+  for (const k of Object.keys(env).sort()) {
+    const low = k.toLowerCase();
+    if (seen.has(low)) continue;
+    if (seen.add(low) && env[k] !== undefined) out[k] = env[k];
   }
   return out;
 }
 
 const ABSENT_ENV = "\0ABSENT";
-function envKeyVal(env, name) { const v = envValue(env, name); return v === undefined ? ABSENT_ENV : String(v); }
+function envKeyVal(env, name) {
+  const v = envValue(env, name);
+  if (v !== undefined) return String(v);
+  // Absent PATH/PATHEXT on win32 inherits the parent's value, so key on that too.
+  if (process.platform === "win32" && (name === "PATH" || name === "PATHEXT")) {
+    return `\0INHERIT:${envValue(process.env, name) ?? "\0NONE"}`;
+  }
+  return ABSENT_ENV;
+}
 
 function normalizeCwd(cwdOrOpts) {
   if (typeof cwdOrOpts === "string" && cwdOrOpts.length > 0) return cwdOrOpts;
@@ -276,7 +286,7 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
   const pythonPath = typeof prior === "string" && prior.length > 0 ? `${coreDir}${delimiter}${prior}` : coreDir;
   const over = { PYTHONPATH: pythonPath, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" };
   const norm = (k) => (process.platform === "win32" ? k.toUpperCase() : k);
-  // Overrides first + caller copies dropped, so they win under first-key semantics.
+  // Caller copies of override names are dropped, so overrides win under any key order.
   const rest = Object.entries(rawEnv).filter(([k]) => !Object.hasOwn(over, norm(k)));
   const childEnv = canonicalizeWin32Env({ ...over, ...Object.fromEntries(rest) });
   // Probe with the exact env/cwd spawn() uses so PATH/venv resolution matches the real child.

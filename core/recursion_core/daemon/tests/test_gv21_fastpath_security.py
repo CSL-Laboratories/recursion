@@ -339,6 +339,32 @@ class CoalescedStdoutFlusherAndTailParityTests(_TempCase):
         shutil.rmtree(self.tmp)
         self.assertFalse(self.tmp.exists())
 
+    def test_cached_output_returns_unavailable_on_failed_flush_not_partial_disk(self) -> None:
+        """P2-6: a failed deferred flush answers unavailable, never the partial on-disk ``complete: True`` tail."""
+        state_dir, run_id = self.tmp / "state-p26", "run-p26-partial"
+        run_dir = self._run_dir(run_id, state_dir)
+        launcher = InProcessLoopLauncher("recursion_loop", state_dir=state_dir, cache_runs_handle=True)
+        self.addCleanup(launcher.close)
+        if not is_native_win32():  # cache_runs_handle only auto-wires the deferred flusher/cache on native Win32
+            launcher._tail_cache = fp._OutputTailCache(maxsize=8)
+            launcher._stdout_flusher = self._flusher(on_flushed=launcher._tail_cache.on_flushed)
+        self.assertIsNotNone(launcher._stdout_flusher)
+        (run_dir / "stdout.jsonl").write_bytes(b"partial-line\n")
+        with mock.patch.object(fp, "_write_stdout_safe", return_value=False):
+            self.assertTrue(launcher._stdout_flusher.enqueue(run_dir, b"lost-chunk\n"))
+            self.assertFalse(launcher._stdout_flusher.drain())
+        self.assertEqual((run_dir / "stdout.jsonl").read_bytes(), b"partial-line\n")
+        ctrl = fp.CrossOSDaemonControl(None, None, None, None, state_dir, inproc_launcher=launcher)
+        unavailable = {"unavailable": "stdout_flush_failed"}
+        self.assertEqual(launcher.cached_output(run_id, live=False), unavailable)
+        self.assertEqual(ctrl._output(run_id, live=False), unavailable, "must never fall through to partial disk")
+
+        run_id2 = "run-p26-nodir"
+        (self._run_dir(run_id2, state_dir) / "stdout.jsonl").write_bytes(b"stale\n")
+        launcher._stdout_flusher.record_failure(run_id2)
+        self.assertEqual(launcher.cached_output(run_id2, live=False), unavailable)
+        self.assertEqual(ctrl._output(run_id2, live=False), unavailable, "run_id-keyed failure must not leak stale disk")
+
 
 class _FakePool:
     def __init__(self) -> None:

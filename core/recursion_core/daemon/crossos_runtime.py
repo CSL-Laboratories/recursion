@@ -3,8 +3,7 @@
 Composes a real local Recursion daemon natively without Linux systemd/cgroup v2:
 * Durable WAL ``EventStore`` (``open_crossos_event_store``) and ``HostPersistenceService`` lock.
 * Live ``LocalControlServer`` (``AF_UNIX`` on POSIX; authenticated ``127.0.0.1`` + Win32 DACL).
-* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``.
-"""
+* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``."""
 
 from __future__ import annotations
 
@@ -483,8 +482,7 @@ class CrossOSDaemonRuntime:
                 if callable(close_ad):
                     with contextlib.suppress(Exception): close_ad()
             if self._engine_mcp_server is not None:
-                with contextlib.suppress(Exception):
-                    self._engine_mcp_server.close()
+                with contextlib.suppress(Exception): self._engine_mcp_server.close()
             try:
                 if self._reconciler is not None:
                     with contextlib.suppress(Exception):
@@ -498,14 +496,19 @@ class CrossOSDaemonRuntime:
                 if self._host_persistence_handler is not None:
                     with contextlib.suppress(Exception):
                         self.control.unregister_control_method("host.persistence", self._host_persistence_handler)
+                teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
                     teardown_composition(
                         hooks=self.hooks, context=self.context, server=self.server, door=self._door,
                         plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
+                except BaseException:
+                    teardown_failed = True
+                    raise
                 finally:
-                    if self._kill_tree is not None:
-                        self._kill_tree.close()
                     self.store = None
+                    if self._kill_tree is not None:  # a secondary close error never masks the first
+                        with contextlib.suppress(Exception) if teardown_failed else contextlib.nullcontext():
+                            self._kill_tree.close()
         finally:
             if self._gc_tuned:
                 self._gc_tuned = False

@@ -1,4 +1,4 @@
-"""Coalesce ephemeral run snapshots without putting SQLite on the result path."""
+"""Coalesce ephemeral run snapshots and drain terminal observations at shutdown."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from recursion_core.control.registry import _copy_record
 from recursion_core.events import db as events_db
 
 log = logging.getLogger(__name__)
@@ -76,6 +77,23 @@ def _sqlite_text(value: Any, field: str) -> str:
 def _validate_run_record(run_id: str, rec: dict[str, Any]) -> str:
     _sqlite_text(run_id, "run_id")
     return json.dumps(rec, sort_keys=True)
+
+
+def _prepare_observation(
+    observed: _Record, result: _Record | None, exit_code: int | None, cgroup: str | None,
+) -> tuple[_Record, _Record | None, str, str | None]:
+    """Validate and copy caller-owned fields before taking the registry state lock."""
+    if not isinstance(observed, dict) or (result is not None and not isinstance(result, dict)):
+        raise TypeError("observed and result must be records")
+    if cgroup is not None:
+        _sqlite_text(cgroup, "cgroup")
+    if exit_code is not None:
+        _int64(exit_code, "exit_code")
+    if observed.get("exit_code") is not None:
+        _int64(observed["exit_code"], "observed.exit_code")
+    obs = _copy_record(observed)
+    res = _copy_record(result) if result is not None else None
+    return obs, res, json.dumps(obs, sort_keys=True), json.dumps(res, sort_keys=True) if res is not None else None
 
 
 def _flush_deferred_close(
@@ -224,10 +242,12 @@ class EphemeralSqliteFlusher:
         self._q_lock = threading.Lock()
         self._cond = threading.Condition(self._q_lock)
         self._pending: dict[str, _Entry] = {}
+        self._durable_ids: set[str] = set()
         self._quarantined: deque[str] = deque(maxlen=64)
         self._deadline = self._idle_until = self._retry_at = 0.0
         self._last_error: BaseException | None = None
         self._closed = False
+        self._dead = False
         self._worker: threading.Thread | None = None
         self._starting = False
 
@@ -237,10 +257,14 @@ class EphemeralSqliteFlusher:
             def_run = pending[run_id][2]
         pending[run_id] = (run_id, cur, def_run)
 
-    def enqueue_locked_state(self, run_id: str, cur: _Record, def_run: _Record | None) -> tuple[bool, bool]:
+    def enqueue_locked_state(
+        self, run_id: str, cur: _Record, def_run: _Record | None, *, durable: bool = False,
+    ) -> tuple[bool, bool]:
         """Publish immutable snapshots while the registry state lock is held."""
+        if def_run is not None:
+            _validate_run_record(run_id, def_run)
         with self._cond:
-            if self._closed:
+            if self._closed or self._dead:
                 return False, False
             now = time.monotonic()
             size = len(self._pending)
@@ -248,6 +272,8 @@ class EphemeralSqliteFlusher:
                 self._deadline = now + self._max_defer_s
             self._idle_until = now + self._idle_window_s
             self._merge(self._pending, run_id, cur, def_run)
+            if durable:
+                self._durable_ids.add(run_id)
             # Later arrivals can postpone the idle deadline. Only a newly
             # nonempty queue or crossing the size threshold needs a wakeup.
             if not size or size < self._batch_size <= len(self._pending):
@@ -258,7 +284,7 @@ class EphemeralSqliteFlusher:
         """Start outside all queue/state locks, even when several producers race."""
         worker = threading.Thread(target=self._run, name="ephem-sqlite-flush", daemon=True)
         with self._cond:
-            if self._worker is not None or self._closed:
+            if self._worker is not None or self._closed or self._dead:
                 return
             self._worker = worker
             self._starting = True
@@ -284,7 +310,7 @@ class EphemeralSqliteFlusher:
 
     def _wait_for_batch(self) -> bool:
         with self._cond:
-            while not self._closed:
+            while not self._closed and not self._dead:
                 if not self._pending:
                     self._cond.wait()
                     continue
@@ -300,9 +326,7 @@ class EphemeralSqliteFlusher:
                 try:
                     self.flush_locked(relax=True)
                 except Exception:
-                    # flush_locked restored the snapshots and scheduled a retry.
-                    log.debug("ephemeral sqlite flush failed; retrying", exc_info=True)
-                    continue
+                    log.debug("SQLite snapshot flush failed", exc_info=True)
 
     def _quarantine(self, run_id: str, exc: Exception) -> None:
         self._quarantined.append(run_id)
@@ -332,26 +356,31 @@ class EphemeralSqliteFlusher:
 
     def flush_locked(self, *, relax: bool) -> None:
         """Drain under the caller's database lock. Producers can enqueue during I/O."""
-        caller = threading.current_thread() if relax else None
         with self._cond:
             if not self._pending:
                 return
             # A synchronous drain may have replaced the entire batch while
             # the worker waited for the database lock.
-            if caller is not None and caller is self._worker and (self._closed or self._delay_locked() > 0):
+            if threading.current_thread() is self._worker and (self._closed or self._dead or self._delay_locked() > 0):
                 return
             pending, self._pending = self._pending, {}
+            popped_durable, self._durable_ids = self._durable_ids, set()
         try:
-            self._write_or_isolate(pending, relax)
+            effective_relax = relax and not popped_durable
+            self._write_or_isolate(pending, effective_relax)
         except BaseException as exc:
             with self._cond:
+                self._durable_ids.update(rid for rid in popped_durable if rid in pending)
                 # Replay concurrent updates over the older insertion order.
                 for entry in self._pending.values():
                     self._merge(pending, *entry)
                 self._pending = pending
                 self._last_error = exc
-                self._retry_at = time.monotonic() + 0.05
-                self._deadline = self._retry_at
+                if isinstance(exc, events_db.StoreError) and exc.code == "store_closed":
+                    self._dead = True
+                if not self._dead:
+                    self._retry_at = time.monotonic() + 0.05
+                    self._deadline = self._retry_at
                 self._cond.notify_all()
             raise
         with self._cond:
@@ -361,6 +390,11 @@ class EphemeralSqliteFlusher:
     def has_pending(self) -> bool:
         with self._cond:
             return bool(self._pending)
+
+    def mark_dead(self) -> None:
+        with self._cond:
+            self._dead = True
+            self._cond.notify_all()
 
     def begin_close(self) -> threading.Thread | None:
         with self._cond:

@@ -408,7 +408,7 @@ class RoutePublicationTests(unittest.TestCase):
         self.assertFalse(st.has_recorded_result(self.rid))
         self.assertTrue(st.claim_result(self.rid, res))
     def test_is_inproc_publishing_false_after_publish_failure_handled(self):
-        self.ctx._publish_failed_handled = True
+        self.ctx._publish_failed_marked = True
         self.assertFalse(self.starter.is_inproc_publishing(self.rid))
     @unittest.skipUnless(is_native_win32(), "native durable publication")
     def test_durable_route_discards_rename_slot_before_opening_conventional_temp(self):

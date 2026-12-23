@@ -487,7 +487,7 @@ class _CrossOSRouteStarter(RouteStarter):
     def is_inproc_publishing(self, run_id: str) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        if ctx is None or bool(getattr(ctx, "_publish_failed_handled", False)):
+        if ctx is None or bool(getattr(ctx, "_publish_failed_marked", False)):
             return False
         proc = getattr(ctx, "process", None)
         return isinstance(proc, InProcessHandle) and not bool(getattr(proc, "_result_written", False))
@@ -512,12 +512,6 @@ class _CrossOSRouteStarter(RouteStarter):
         return not self._is_in_process_ctx(ctx) or self._is_durable_inproc_ctx(ctx)
 
     def _on_result_publish_failed(self, run_id):
-        try:
-            if self._grants is not None:
-                self._grants.revoke(run_id)
-        except Exception:  # noqa: BLE001
-            log.exception("caller grant revocation for %s failed", run_id)
-
         marked = False
         try:
             mark_failed = getattr(self._inproc_launcher, "mark_publish_failed", None)
@@ -533,6 +527,15 @@ class _CrossOSRouteStarter(RouteStarter):
                 pass
             except Exception:
                 log.exception("registry could not mark publication failure for %s", run_id)
+        with self._lock:
+            ctx = self._active.get(run_id)
+        if ctx is not None:
+            ctx._publish_failed_marked = True  # only after sticky failure is observable (Dekker order)
+        try:
+            if self._grants is not None:
+                self._grants.revoke(run_id)
+        except Exception:  # noqa: BLE001
+            log.exception("caller grant revocation for %s failed", run_id)
         control = self._control
         if control is None:
             return

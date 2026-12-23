@@ -487,18 +487,12 @@ def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
         return
     obs = run.get('observed')
     daemon = getattr(control, 'daemon', None) or getattr(control, '_daemon', None) or getattr(getattr(control, 'starter', None), '_daemon', None)
-    if ((isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed')
-            or _is_publish_failed(daemon, rid)):
-        run.pop('result', None)
-        if isinstance(obs, dict):
-            obs['state'], obs['detail'] = 'terminated', 'result_publish_failed'
-        return
     starter = getattr(control, 'starter', None)
     is_pub_fn = getattr(starter, 'is_inproc_publishing', None)
     if callable(is_pub_fn):
         try: is_pub = is_pub_fn(rid) is True  # strict: a Mock starter's truthy child Mock is not True
         except Exception: is_pub = False  # noqa: BLE001 - an unreadable starter keeps the observed state
-        if is_pub:  # result.json may already be on disk before the publish commits: never shown early
+        if is_pub:  # Dekker order: check is_pub before sticky failure; writer sets sticky failure first
             had_result = run.pop('result', None) is not None
             if isinstance(run.get('output'), dict) and 'complete' in run['output']:
                 run['output']['complete'] = False
@@ -506,6 +500,19 @@ def _hold_publishing_run(control, run: dict, rid, *, full: bool = True) -> None:
             if (ended or had_result) and not (isinstance(obs, dict) and obs.get('stop_requested')):
                 _mark_publishing(run, rid, obs)
             return
+    try: sticky_failed = _is_publish_failed(daemon, rid) is True
+    except Exception: sticky_failed = False  # noqa: BLE001
+    if (isinstance(obs, dict) and obs.get('detail') == 'result_publish_failed') or sticky_failed:
+        run.pop('result', None)
+        if run.get('state') != 'ended':
+            run.setdefault('recorded_state', run.get('state'))
+            run['state'] = 'ended'
+        if isinstance(obs, dict):
+            obs['state'], obs['detail'] = 'terminated', 'result_publish_failed'
+        else:
+            run['observed'] = {'state': 'terminated', 'detail': 'result_publish_failed',
+                               'unit': f'/in-process/recursion-run-{rid}.service', 'stop_requested': False}
+        return
     if not (_is_inproc_view(run, rid, obs) and run.get('result') is None and run.get('state') == 'ended'
             and run.get('recorded_state') in ('running', 'starting')):
         return

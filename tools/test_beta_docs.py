@@ -7,6 +7,7 @@ import ast
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tomllib
 import unittest
@@ -19,7 +20,7 @@ INSTALL = "docs/BETA-INSTALL.md"
 DEMO = "docs/BETA-DEMO-WALKTHROUGH.md"
 PIN = "csl-recursion==0.1.0b1"
 PLUGINS = "csl-recursion[plugins]==0.1.0b1"
-PRE = re.compile(r"--pre(?:release)?\b", re.I)
+PRE = re.compile(r"--pre(?:release)?\b|\b(?:PIP_PRE|UV_PRERELEASE)\s*=", re.I)
 INSTALL_LINE = re.compile(r"\b(?:pip\s+(?:install|download)|uv\s+(?:tool|pip)\s+install)\b", re.I)
 REPO = "CSL-Laboratories/recursion"
 WHEEL = "csl_recursion-0.1.0b1-py3-none-any.whl"
@@ -32,7 +33,7 @@ def _git(*args):
     ).stdout
 
 
-def _blocks(doc):
+def _blocks(doc, language=None):
     fence = None
     lines = []
     for line in doc.splitlines():
@@ -40,8 +41,10 @@ def _blocks(doc):
             match = re.match(r"^\s*(```+|~~~+)", line)
             if match:
                 fence = match[1]
+                info = line[match.end():].strip()
         elif re.fullmatch(re.escape(fence[0]) + "{%d,}" % len(fence), line.strip()):
-            yield "\n".join(lines)
+            if language is None or info == language:
+                yield "\n".join(lines)
             lines.clear()
             fence = None
         else:
@@ -161,13 +164,14 @@ class BetaDocsTests(unittest.TestCase):
         cls.scripts = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
 
     def test_bytes_and_git_checkout(self):
+        have_git = (ROOT / ".git").exists() and shutil.which("git") is not None
         for rel in self.docs:
             with self.subTest(path=rel):
                 raw = (ROOT / rel).read_bytes()
                 self.assertTrue(raw.strip() and raw.isascii())
                 self.assertNotIn(b"\t", raw)
                 blob = None
-                if (ROOT / ".git").exists() and _git("ls-tree", "--name-only", "HEAD", "--", rel):
+                if have_git and _git("ls-tree", "--name-only", "HEAD", "--", rel):
                     blob = _git("show", f"HEAD:{rel}")
                     self.assertNotIn(b"\r", blob, f"CR in committed {rel}")
                 if (os.name == "nt" and blob is not None and b"\r" in raw
@@ -182,6 +186,7 @@ class BetaDocsTests(unittest.TestCase):
         for pin in (PIN, PLUGINS):
             self.assertRegex(install, rf'(?m)^pip install "{re.escape(pin)}"$')
             self.assertRegex(install, rf'(?m)^uv (?:tool|pip) install "{re.escape(pin)}"$')
+        self.assertIn(f'uv tool install --python 3.14t "{PLUGINS}"', install.splitlines())
         self.assertRegex(install, r"(?i)\bnever (?:use|pass) `?--pre\b")
         self.assertIn("--prerelease=allow", install)
         for rel, doc in self.docs.items():
@@ -194,9 +199,27 @@ class BetaDocsTests(unittest.TestCase):
 
     def test_windows_module_path(self):
         self.assertIn("Windows 11 Smart App Control (SAC)", self.docs[INSTALL])
+        daemon = "python3.14t -X gil=0 -m recursion_core._entrypoints"
         for rel, doc in self.docs.items():
-            self.assertIn("python -m recursion_core._entrypoints", doc, rel)
-            self.assertIn("python -X gil=0 -m recursion_core._entrypoints local-doctor --json", doc, rel)
+            for term in ("python3.14t.exe", "py -V:3.14t", "`Python314`", "`Python314t`",
+                         "site-packages", "python -m recursion_core._entrypoints"):
+                self.assertIn(term, doc, rel)
+            lines = [line for block in _blocks(doc, "powershell") for line in block.splitlines()]
+            self.assertIn(f"{daemon} local-doctor --json", lines, rel)
+            self.assertIn(f"{daemon} local-serve --with-gui --once", lines, rel)
+            for line in lines:
+                self.assertNotRegex(line, r"^\s*python\s+.*\bgil=0\b", rel)
+            if rel == INSTALL:
+                self.assertIn(f'python3.14t -m pip install "{PLUGINS}"', lines)
+                self.assertIn(f'python -m pip install "{PIN}"', lines)
+                self.assertIn("python -m recursion_core._entrypoints local-doctor", lines)
+            else:
+                self.assertIn(f"{daemon} local-serve --with-gui --gui-port 8765", lines)
+                self.assertIn("python3.14t -X gil=0 -X utf8 -B tests/test_ext.py", lines)
+
+    def test_runtime_requirements(self):
+        self.assertIn("3.52.x", self.docs[INSTALL])
+        self.assertRegex(self.docs[DEMO], r"\bNode(?:\.js)? 22\+")
 
     def _check_module(self, module, args):
         self.assertRegex(module, r"^recursion_core(?:\.\w+)+$")
@@ -256,15 +279,17 @@ class BetaDocsTests(unittest.TestCase):
         if program in self.scripts:
             module = self.scripts[program].split(":")[0].removesuffix(".__main__")
             return self._check_module(module, args)
-        if program == "python":
+        if program in ("python", "python3.14t"):
             while args and args[0] in ("-B", "-X"):
                 if args.pop(0) == "-X":
+                    self.assertTrue(args, words)
                     self.assertIn(args.pop(0), ("utf8", "gil=0"))
             if args[:1] == ["-c"]:
                 self.assertEqual(len(args), 2)
-                ast.parse(args[1])
+                compile(args[1], "<documented -c command>", "exec")
                 return
             if args[:1] == ["-m"]:
+                self.assertGreaterEqual(len(args), 2, words)
                 if args[1] == "pip":
                     return self._check_command(args[1:])
                 return self._check_module(args[1], args[2:])
@@ -277,8 +302,8 @@ class BetaDocsTests(unittest.TestCase):
             self.assertTrue((ROOT / args[0]).is_file())
             return
         # The external tools have no parser in this repository. Pin their exact invocations.
-        allowed = [prefix.split() + [pin] for prefix in ("pip install", "uv tool install", "uv pip install")
-                   for pin in (PIN, PLUGINS)]
+        installs = ("pip install", "uv tool install", "uv pip install", "uv tool install --python 3.14t")
+        allowed = [prefix.split() + [pin] for prefix in installs for pin in (PIN, PLUGINS)]
         allowed.extend([
             ["pip", "download", "--no-deps", "--only-binary=:all:", PIN],
             ["pypi-attestations", "verify", "pypi", "--repository", f"https://github.com/{REPO}", WHEEL],
@@ -324,7 +349,8 @@ class BetaDocsTests(unittest.TestCase):
     def test_readme_links(self):
         readme = (ROOT / "README.md").read_text(encoding="ascii")
         for rel in self.docs:
-            self.assertIn(f"[{rel}]({rel})", readme)
+            self.assertIn(f"](https://github.com/{REPO}/blob/master/{rel})", readme)
+            self.assertTrue((ROOT / rel).is_file(), rel)
 
 
 if __name__ == "__main__":

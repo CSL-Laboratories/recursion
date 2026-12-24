@@ -12,6 +12,7 @@ csl-recursion.** Under [PEP 440](https://peps.python.org/pep-0440/#handling-of-p
 as `cryptography` keep the resolver's normal preference for stable releases.
 This avoids opening the whole dependency tree to prerelease drift. The pin
 does not lock dependency versions or override other resolver settings.
+Leave `PIP_PRE=1` and `UV_PRERELEASE=allow` out of your environment too.
 
 Choose **one** line. In an active virtual environment, use pip or uv pip.
 Choose the `[plugins]` line for Ed25519 signed plugins. It installs
@@ -32,10 +33,18 @@ uv tool install "csl-recursion==0.1.0b1"
 uv tool install "csl-recursion[plugins]==0.1.0b1"
 ```
 
+For signed plugin execution in the isolated tool environment, select
+free-threaded CPython 3.14 with `--python 3.14t` when installing the tool.
+
+```bash
+uv tool install --python 3.14t "csl-recursion[plugins]==0.1.0b1"
+```
+
 ## 2. Verify the first 60 seconds on Linux, macOS or Windows
 
-Check that both commands resolve and that the installed version is `0.1.0b1`.
+Check that both tools resolve and that the installed version is `0.1.0b1`.
 The last two commands inspect local readiness without starting a daemon.
+On Windows 11 with Smart App Control, use the module commands in section 3.
 
 ```bash
 recursiond --help
@@ -56,10 +65,11 @@ Boot once on Linux or macOS.
 recursiond local-serve --with-gui --once
 ```
 
-On Windows use signed, free-threaded Python as described in section 3.
+On Windows, use signed, free-threaded `python3.14t.exe` as in section 3.
+If `python3.14t` is unavailable on `PATH`, substitute `py -V:3.14t`.
 
 ```powershell
-python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
+python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
 ```
 
 On success, `--once` opens the real SQLite WAL `EventStore`, takes the native
@@ -83,44 +93,66 @@ and `RECURSION_RUNTIME_DIR` or pass `--state-dir` and `--runtime-dir` separately
 `--transport {auto,unix,loopback_auth}` on `auto` unless you need a specific
 backend. Linux requires `unix`.
 
-`doctor`, `local-doctor`, `serve`, `local-serve`, `--help` and `--version` run
-natively on all three systems. On Windows and macOS, `serve` uses the local
-runtime. The Linux systemd workflow requires a user manager. Its commands
-`install`, `upgrade`, `uninstall`, `provision`, `up`, `observe` and `import`
-refuse on Windows and macOS with `platform_unsupported` and exit `1`.
+The `recursiond` commands `doctor`, `local-doctor`, `serve`, `local-serve`,
+`--help` and `--version` run natively on Linux, macOS and Windows. On Windows
+and macOS, `serve` uses the local runtime. The following Linux-only commands
+return `platform_unsupported` and exit `1` on Windows and macOS.
+
+- `install`, `upgrade`, `uninstall`, `provision` and `up` manage the systemd
+  user service. This workflow requires a Linux systemd user manager.
+- `observe`, `import`, `config-view` and `explain` cover inspection,
+  configuration and recovery.
+- `tui` starts the live terminal UI. Only the launch is refused. `tui --help`
+  and `tui --version` still answer locally.
 
 ## 3. Windows 11 Smart App Control (SAC)
 
 pip and uv can generate unsigned console launchers such as `recursiond.exe`
 and `recursion-control.exe` in `Scripts\`. [Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
 may block them. Authenticode/EV signing of launchers is for a later release.
-Keep SAC enabled. Use the officially signed python.org CPython executable
-(`python.exe`) as `python` throughout. Install with that interpreter, for
-example with the plugins extra.
+Keep SAC enabled and run modules with signed CPython from python.org.
+
+Use free-threaded CPython 3.14 (`python3.14t.exe`) for signed plugins.
+Run it as `python3.14t` or replace that name with `py -V:3.14t` throughout
+when using the [Python Install Manager](https://docs.python.org/3.14/using/windows.html#installing-free-threaded-binaries).
+Side-by-side Windows installs of standard CPython 3.14 (`Python314`) and
+free-threaded CPython 3.14 (`Python314t`) have separate install directories
+and separate `site-packages`. Using `python3.14t` for both installation and
+execution keeps the packages together and avoids launching the GIL-enabled
+`python.exe` by mistake.
 
 ```powershell
-python -m pip install "csl-recursion[plugins]==0.1.0b1"
+python3.14t -m pip install "csl-recursion[plugins]==0.1.0b1"
 ```
 
 Each module below runs inside the signed interpreter without starting an
-unsigned console shim. Use these lines with free-threaded CPython 3.14.
-The two one-shot commands are alternative ways to start the same runtime.
+unsigned console shim. The two one-shot commands start the same runtime,
+so choose either one.
 
 ```powershell
-python -X gil=0 -m recursion_core._entrypoints --help
-python -X gil=0 -m recursion_core._entrypoints --version
-python -X gil=0 -m recursion_core._entrypoints doctor
-python -X gil=0 -m recursion_core._entrypoints local-doctor --json
-python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
-python -X gil=0 -m recursion_core.daemon.crossos_runtime local-serve --with-gui --once
-python -X gil=0 -m recursion_core.control --help
-python -X gil=0 -m recursion_core.workspace.replay --demo-wrong-node --pretty
+python3.14t -X gil=0 -m recursion_core._entrypoints --help
+python3.14t -X gil=0 -m recursion_core._entrypoints --version
+python3.14t -X gil=0 -m recursion_core._entrypoints doctor
+python3.14t -X gil=0 -m recursion_core._entrypoints local-doctor --json
+python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
+python3.14t -X gil=0 -m recursion_core.daemon.crossos_runtime local-serve --with-gui --once
+python3.14t -X gil=0 -m recursion_core.control --help
+python3.14t -X gil=0 -m recursion_core.workspace.replay --demo-wrong-node --pretty
 ```
 
-On standard GIL CPython 3.12+, omit `-X gil=0` everywhere. These builds
-cannot disable the GIL. Use `python -m recursion_core._entrypoints local-doctor`
-to start. Local checks, `local-serve` and replay work. Signed plugin loading
-fails closed with `core_poisoned_gil_enabled`.
+If SAC blocks an unsigned `cryptography` extension from `[plugins]` during its
+load-time checks of native `.pyd` and DLL files, signed plugin verification
+fails closed with `plugin_verification_unavailable` while the pure-Python core
+keeps working.
+
+**Standard-GIL fallback.** Use `python.exe` (`python`) only for standard
+CPython 3.12+ and omit `-X gil=0`. Local checks, `local-serve` and replay work.
+Signed plugin loading fails closed with `core_poisoned_gil_enabled`.
+
+```powershell
+python -m pip install "csl-recursion==0.1.0b1"
+python -m recursion_core._entrypoints local-doctor
+```
 
 ## 4. What the pure-Python beta runs and protects
 
@@ -158,20 +190,27 @@ with `RECURSION_NATIVE=0`. On Linux, inspect `recursiond doctor --show-native`.
 
 ### Check Python's native SQLite
 
-Run both checks in the install environment. On Windows with SAC, replace the
-second line with `python -m recursion_core._entrypoints local-doctor`.
+Run both checks in the Python environment that provides `recursiond`.
 
 ```bash
 python -c "import sqlite3; print(sqlite3.sqlite_version)"
 recursiond local-doctor
 ```
 
-Confirm `storage.sqlite: ok`. The store fails closed with `store_sqlite_wal_bug` on
-versions affected by the [WAL-reset bug](https://sqlite.org/wal.html#the_wal_reset_bug)
-from `3.7.0` through `3.51.2`, except for repaired backports. Recursion also
-refuses withdrawn `3.52.0`. Use SQLite `>= 3.53.0` or a patched release on
-the matching line (`3.44.6+`, `3.50.7+` or `3.51.3+`). If the check fails,
-switch to a Python linked to a safe SQLite and repeat it.
+On Windows with SAC, use these equivalents. For the standard-GIL fallback,
+replace `python3.14t -X gil=0` with `python` on both lines.
+
+```powershell
+python3.14t -X gil=0 -c "import sqlite3; print(sqlite3.sqlite_version)"
+python3.14t -X gil=0 -m recursion_core._entrypoints local-doctor
+```
+
+Confirm `storage.sqlite: ok`. To guard against the [WAL-reset bug](https://sqlite.org/wal.html#the_wal_reset_bug),
+Recursion returns `store_sqlite_wal_bug` for all SQLite `3.52.x` releases and
+for `3.7.0` through `3.51.2` except repaired backports. It accepts SQLite
+`>= 3.53.0` and repaired releases on their respective lines (`3.44.6+`,
+`3.50.7+` and `3.51.3+`). If the check fails, switch to a Python linked
+to an accepted SQLite version and repeat both checks.
 
 ### Verify the published wheel
 

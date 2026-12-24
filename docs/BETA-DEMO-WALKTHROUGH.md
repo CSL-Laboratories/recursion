@@ -9,8 +9,8 @@ then try the fix from the same starting state. All nodes are simulated.
 Use [the install guide](BETA-INSTALL.md) to pin `csl-recursion==0.1.0b1`
 once published. Never use `--pre`. Prepare a clean demo environment with
 WAL-safe SQLite, free-threaded CPython 3.14 and the `[plugins]` extra.
-Use that interpreter as `python` except for the standard GIL Python 3.12+
-refusal check in step 2.
+On Linux and macOS, use that interpreter as `python` except for the
+standard-GIL refusal check in step 2.
 
 Open two terminals at the root of a matching
 [CSL-Laboratories/recursion](https://github.com/CSL-Laboratories/recursion)
@@ -20,9 +20,15 @@ For Python modules, use the wheel's environment or set `PYTHONPATH` to the
 checkout's `core/` directory for a source run.
 
 On Windows 11 with Smart App Control (SAC), use signed CPython from python.org.
-Replace each `recursiond` invocation with `python -X gil=0 -m recursion_core._entrypoints`
-and the same arguments. On standard GIL builds use
-`python -m recursion_core._entrypoints` and omit `-X gil=0` throughout.
+The standard and free-threaded 3.14 installs (`Python314` and `Python314t`)
+have separate `site-packages`. Install and run the demo with `python3.14t.exe`
+(`python3.14t` or `py -V:3.14t` with the Python Install Manager). Use the
+PowerShell commands in step 1 and substitute `python3.14t` for `python` in
+the other examples except the refusal check in step 2.
+
+Reserve `python.exe` (`python`) for standard-GIL CPython 3.12+ with its own
+Recursion install. For that fallback, run `python -m recursion_core._entrypoints`
+with the same daemon arguments and omit `-X gil=0`.
 
 **Optional disposable state.** Run this once. For both `local-serve` commands
 in step 1, append `--state-dir` and `--runtime-dir` with the absolute paths
@@ -47,9 +53,9 @@ recursiond local-serve --with-gui --gui-port 8765
 On Windows with SAC, use these equivalents.
 
 ```powershell
-python -X gil=0 -m recursion_core._entrypoints local-doctor --json
-python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
-python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --gui-port 8765
+python3.14t -X gil=0 -m recursion_core._entrypoints local-doctor --json
+python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
+python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --gui-port 8765
 ```
 
 1. Check `"ok": true`. Find `storage.sqlite` (WAL-safe),
@@ -64,9 +70,9 @@ python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --gui-port
 
 ## Step 2. Minute 2 - Show what the plugin loader refuses
 
-On **standard GIL Python** with Recursion available, paste the whole command
-into Bash or PowerShell. It creates an empty plugin directory and removes it
-automatically.
+For this check only, make sure `python` runs **standard-GIL CPython 3.12+**
+with Recursion available. Omit `-X gil=0`. Paste the whole command into Bash
+or PowerShell. It creates an empty plugin directory and removes it automatically.
 
 ```bash
 python -X utf8 -B -c "import json, tempfile
@@ -89,13 +95,21 @@ With the GIL off, an unavailable Ed25519 backend gives
 enforcement with `signature_missing`. Both checks precede plugin execution.
 
 Switch back to **free-threaded CPython 3.14t** with `cryptography>=43`
-from `[plugins]`. The checkout's end-to-end signed plugin and MCP extension
-proof needs both. Look for `signature_verified`, `plugin_loaded_from_disk`
-and `real_local_transport` all set to `true`.
+from `[plugins]` for the signed plugin and MCP extension proof. On Linux
+and macOS, run the following command.
 
 ```bash
 python -X gil=0 -X utf8 -B tests/test_ext.py
 ```
+
+On Windows, use `python3.14t` here and for the remaining Python commands.
+
+```powershell
+python3.14t -X gil=0 -X utf8 -B tests/test_ext.py
+```
+
+Look for `signature_verified`, `plugin_loaded_from_disk` and
+`real_local_transport` all set to `true`.
 
 ## Step 3. Minutes 3-4 - Replay the wrong-node incident
 
@@ -171,7 +185,7 @@ The suite checks the strict CSP, Trusted Types and the frame budget
 (scissor regions) need repainting. The measured rate can be well above
 120.0 Hz. Report this host's result.
 
-With Node.js and Chromium, Chrome or Edge available, the suite also verifies
+With Node.js 22+ and Chromium, Chrome or Edge available, the suite also verifies
 headless rendering over the Chrome DevTools Protocol (CDP). Run the standalone
 probe without npm dependencies to see its own JSON.
 

@@ -34,6 +34,9 @@ def _git(*args):
 
 
 def _blocks(doc, language=None):
+    if isinstance(language, str):
+        language = (language,)
+    languages = None if language is None else {name.lower() for name in language}
     fence = None
     lines = []
     for line in doc.splitlines():
@@ -42,8 +45,9 @@ def _blocks(doc, language=None):
             if match:
                 fence = match[1]
                 info = line[match.end():].strip()
+                lang = info.split()[0].lower() if info else ""
         elif re.fullmatch(re.escape(fence[0]) + "{%d,}" % len(fence), line.strip()):
-            if language is None or info == language:
+            if languages is None or lang in languages:
                 yield "\n".join(lines)
             lines.clear()
             fence = None
@@ -201,15 +205,19 @@ class BetaDocsTests(unittest.TestCase):
         self.assertIn("Windows 11 Smart App Control (SAC)", self.docs[INSTALL])
         daemon = "python3.14t -X gil=0 -m recursion_core._entrypoints"
         for rel, doc in self.docs.items():
-            for term in ("python3.14t.exe", "py -V:3.14t", "`Python314`", "`Python314t`",
-                         "site-packages", "python -m recursion_core._entrypoints"):
+            for term in ("python3.14t.exe", "py -V:3.14t", "py install 3.14t",
+                         r"`%APPDATA%\Python\Python314`", r"`%APPDATA%\Python\Python314t`",
+                         r"Lib\site-packages", "python -m recursion_core._entrypoints"):
                 self.assertIn(term, doc, rel)
-            lines = [line for block in _blocks(doc, "powershell") for line in block.splitlines()]
+            lines = [line for block in _blocks(doc, ("powershell", "pwsh"))
+                     for line in block.splitlines()]
             self.assertIn(f"{daemon} local-doctor --json", lines, rel)
             self.assertIn(f"{daemon} local-serve --with-gui --once", lines, rel)
             for line in lines:
                 self.assertNotRegex(line, r"^\s*python\s+.*\bgil=0\b", rel)
             if rel == INSTALL:
+                for term in ("python-freethreaded", "Include_freethreaded=1", "plugin_verification_unavailable"):
+                    self.assertIn(term, doc, rel)
                 self.assertIn(f'python3.14t -m pip install "{PLUGINS}"', lines)
                 self.assertIn(f'python -m pip install "{PIN}"', lines)
                 self.assertIn("python -m recursion_core._entrypoints local-doctor", lines)
@@ -286,7 +294,7 @@ class BetaDocsTests(unittest.TestCase):
                     self.assertIn(args.pop(0), ("utf8", "gil=0"))
             if args[:1] == ["-c"]:
                 self.assertEqual(len(args), 2)
-                compile(args[1], "<documented -c command>", "exec")
+                compile(args[1], "<documented -c command>", "exec", dont_inherit=True)
                 return
             if args[:1] == ["-m"]:
                 self.assertGreaterEqual(len(args), 2, words)
@@ -348,9 +356,8 @@ class BetaDocsTests(unittest.TestCase):
 
     def test_readme_links(self):
         readme = (ROOT / "README.md").read_text(encoding="ascii")
-        for rel in self.docs:
-            self.assertIn(f"](https://github.com/{REPO}/blob/master/{rel})", readme)
-            self.assertTrue((ROOT / rel).is_file(), rel)
+        found = re.findall(rf"\]\((https://github\.com/{re.escape(REPO)}/blob/master/[^)\s]+)\)", readme)
+        self.assertEqual(set(found), {f"https://github.com/{REPO}/blob/master/{rel}" for rel in self.docs})
 
 
 if __name__ == "__main__":

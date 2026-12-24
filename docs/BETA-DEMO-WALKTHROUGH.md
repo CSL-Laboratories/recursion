@@ -19,16 +19,27 @@ Run them once before presenting so you know the timing on this machine.
 For Python modules, use the wheel's environment or set `PYTHONPATH` to the
 checkout's `core/` directory for a source run.
 
-On Windows 11 with Smart App Control (SAC), use signed CPython from python.org.
-The standard and free-threaded 3.14 installs (`Python314` and `Python314t`)
-have separate `site-packages`. Install and run the demo with `python3.14t.exe`
-(`python3.14t` or `py -V:3.14t` with the Python Install Manager). Use the
-PowerShell commands in step 1 and substitute `python3.14t` for `python` in
-the other examples except the refusal check in step 2.
+On Windows 11 with Smart App Control (SAC), install signed CPython from
+python.org with the Python Install Manager (`py install 3.14t`). It gives
+standard 3.14 and free-threaded 3.14t separate install directories and
+separate `site-packages`. The default per-user site directories are under
+`%APPDATA%\Python\Python314` (standard) and `%APPDATA%\Python\Python314t`
+(free-threaded).
 
-Reserve `python.exe` (`python`) for standard-GIL CPython 3.12+ with its own
-Recursion install. For that fallback, run `python -m recursion_core._entrypoints`
-with the same daemon arguments and omit `-X gil=0`.
+The deprecated python.org full installer shares `Lib\site-packages` between
+`python.exe` and `python3.14t.exe`. An `abi3` wheel for `cryptography` installed
+by `python.exe` can prevent 3.14t from loading signed plugins
+(`plugin_verification_unavailable`).
+
+Use `python3.14t.exe` (`python3.14t` or `py -V:3.14t`) for the PowerShell
+commands in step 1 and in place of `python` for all other free-threaded
+commands.
+
+For the refusal check in step 2 and the standard-GIL fallback, use a
+separate Python Install Manager runtime or a separate environment where
+`python.exe` (`python`) runs standard CPython 3.12+. Omit `-X gil=0`. To run
+the daemon there, use `python -m recursion_core._entrypoints` with the same
+daemon arguments.
 
 **Optional disposable state.** Run this once. For both `local-serve` commands
 in step 1, append `--state-dir` and `--runtime-dir` with the absolute paths

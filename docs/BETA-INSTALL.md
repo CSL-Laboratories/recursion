@@ -112,14 +112,26 @@ and `recursion-control.exe` in `Scripts\`. [Smart App Control](https://learn.mic
 may block them. Authenticode/EV signing of launchers is for a later release.
 Keep SAC enabled and run modules with signed CPython from python.org.
 
-Use free-threaded CPython 3.14 (`python3.14t.exe`) for signed plugins.
-Run it as `python3.14t` or replace that name with `py -V:3.14t` throughout
-when using the [Python Install Manager](https://docs.python.org/3.14/using/windows.html#installing-free-threaded-binaries).
-Side-by-side Windows installs of standard CPython 3.14 (`Python314`) and
-free-threaded CPython 3.14 (`Python314t`) have separate install directories
-and separate `site-packages`. Using `python3.14t` for both installation and
-execution keeps the packages together and avoids launching the GIL-enabled
-`python.exe` by mistake.
+For signed plugins, install free-threaded CPython 3.14 with the
+[Python Install Manager](https://docs.python.org/3.14/using/windows.html#installing-free-threaded-binaries)
+using `py install 3.14t`. When the manager installs 3.14t alongside standard
+3.14, the two runtimes have separate install directories and separate
+`site-packages`. The default per-user site directories are under
+`%APPDATA%\Python\Python314` (standard) and `%APPDATA%\Python\Python314t`
+(free-threaded). On x64, you can also use the NuGet `python-freethreaded`
+package.
+
+**Avoid the deprecated python.org full installer for this setup.** With
+`Include_freethreaded=1`, it places `python3.14t.exe` beside `python.exe` in
+the same install prefix. Both share `Lib\site-packages`. If `python.exe`
+installs an `abi3` wheel for `cryptography` there, pip under `python3.14t`
+can report `Requirement already satisfied` even though 3.14t cannot load
+that wheel. Signed plugin verification then fails closed with
+`plugin_verification_unavailable`.
+
+Use `python3.14t.exe` to install and run Recursion. If `python3.14t` is
+not on `PATH`, use the Python Install Manager's `py -V:3.14t` in its place
+in both PowerShell blocks below.
 
 ```powershell
 python3.14t -m pip install "csl-recursion[plugins]==0.1.0b1"
@@ -145,9 +157,10 @@ load-time checks of native `.pyd` and DLL files, signed plugin verification
 fails closed with `plugin_verification_unavailable` while the pure-Python core
 keeps working.
 
-**Standard-GIL fallback.** Use `python.exe` (`python`) only for standard
-CPython 3.12+ and omit `-X gil=0`. Local checks, `local-serve` and replay work.
-Signed plugin loading fails closed with `core_poisoned_gil_enabled`.
+**Standard-GIL fallback.** Use a separate Python Install Manager runtime
+or a separate environment. Check that `python.exe` (`python`) runs standard
+CPython 3.12+ and omit `-X gil=0`. Local checks, `local-serve` and replay
+work. Signed plugin loading fails closed with `core_poisoned_gil_enabled`.
 
 ```powershell
 python -m pip install "csl-recursion==0.1.0b1"

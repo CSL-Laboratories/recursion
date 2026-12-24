@@ -22,7 +22,6 @@ import hashlib
 import json
 import math
 import os
-import secrets
 import struct
 import time
 from pathlib import Path
@@ -433,7 +432,7 @@ def save_dwpd_ledger(
     elif pending_db_mtime_ns is not None:
         doc["pending_db_mtime_ns"] = max(0, int(pending_db_mtime_ns))
     payload = canonical_json(doc).encode("ascii") + b"\n"
-    tmp_name = sidecar.parent / f".{sidecar.name}.{secrets.token_hex(6)}.tmp"
+    tmp_name = sidecar.parent / f".{sidecar.name}.{os.urandom(6).hex()}.tmp"
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
              | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0))
     fd = os.open(str(tmp_name), flags, 0o600)

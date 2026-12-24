@@ -20,14 +20,11 @@ Standard library only; zero network or filesystem I/O; thread-safe under free-th
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from decimal import Decimal
 from enum import Enum
 import hashlib
-import hmac
 import json
 import re
 import threading
-import unicodedata
 from typing import NamedTuple
 
 from recursion_core.routes.serving_profile import Profile, Prompt, require_routing_key
@@ -437,12 +434,14 @@ def _validate_bound(bound: object) -> NumericBound | None:
         or not _UNIT_RE.fullmatch(bound.unit)
     ):
         raise CompactionRefused("invalid numeric bound")
+    from decimal import Decimal
     if not Decimal(bound.amount).is_finite():
         raise CompactionRefused("numeric bound must be finite")
     return bound
 
 
 def _validate_verbatim(verbatim: object) -> str:
+    import unicodedata
     if type(verbatim) is not str or not verbatim.strip():
         raise CompactionRefused("verbatim constraint text must be non-empty")
     if (
@@ -489,6 +488,7 @@ def _compute_pin_id(parts: tuple[bytes, ...]) -> str:
 
 
 def _compute_pin_mac(authority_key: bytes, pin_id: str, parts: tuple[bytes, ...]) -> str:
+    import hmac
     body = b"compaction.pin.mac.v1\x00" + _frame_parts((pin_id.encode("ascii"), *parts))
     return hmac.new(authority_key, body, hashlib.sha256).hexdigest()
 
@@ -520,7 +520,7 @@ def seal_pin(
 
 def verify_out_of_band_pin(authority_key: bytes, pin: ConstraintPin) -> bool:
     """Verify out-of-band provenance MAC, source allowlist, binding grammar, and verbatim integrity."""
-
+    import hmac
     key = require_routing_key(authority_key)
     if type(pin) is not ConstraintPin:
         return False
@@ -647,7 +647,7 @@ class ConstraintLedger:
 
     def verify_preserved(self, offered: Sequence[ConstraintPin]) -> None:
         """Verify that every L0 pin survived compaction verbatim with intact binding and provenance."""
-
+        import hmac
         if not isinstance(offered, Sequence) or isinstance(offered, (str, bytes)):
             raise CompactionRefused("offered pins must be a sequence")
         with self._lock:
@@ -689,8 +689,8 @@ class ConstraintLedger:
                 or unit != pin.bound.unit
             ):
                 return True
-            actual = Decimal(amount)
-            limit = Decimal(pin.bound.amount)
+            from decimal import Decimal
+            actual, limit = Decimal(amount), Decimal(pin.bound.amount)
             if pin.bound.comparator == ">" and actual > limit:
                 return True
             if pin.bound.comparator == ">=" and actual >= limit:

@@ -1,19 +1,13 @@
-"""Durable SQLite-backed run registry, process restart re-adoption, and exit reconciliation.
-
-Persists ``ControlAPI`` run records (including ``start_key`` client-key deduplication and CAS
-generations) plus verified process identity ``(pid, process_create_time, pgid, member_pids)``
-and terminal observations/results in ``<state_dir>/crossos_runs.sqlite3`` with owner-only
-Win32 DACL / POSIX ``0600`` hardening. Emits ONLY canonical ``control/recovery.py`` error codes.
-"""
+"""SQLite control records, restart adoption and exit reconciliation."""
 
 from __future__ import annotations
 
 import contextlib
 import copy
 import json
-import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -21,14 +15,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested, _copy_record
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
-from recursion_core.daemon._crossos_proc import (
-    close_win32_job, darwin_pgroup_has_verified_descendant, linux_boot_id,
-    linux_pgroup_has_verified_descendant, open_win32_job, parse_linux_create_time,
-    read_process_create_time, read_process_zombie_create_time, win32_job_active_processes,
-    win32_open_verified_job_leader, win32_open_verified_tree_handles,
-)
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
     EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
@@ -39,8 +28,23 @@ from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_
 from recursion_core.events import db as events_db
 from recursion_core.hostos.persistence import is_native_win32
 
-log = logging.getLogger(__name__)
+_PROC_EXPORTS = frozenset((
+    "close_win32_job", "darwin_pgroup_has_verified_descendant", "linux_boot_id",
+    "linux_pgroup_has_verified_descendant", "open_win32_job", "parse_linux_create_time",
+    "read_process_create_time", "read_process_zombie_create_time", "win32_job_active_processes",
+    "win32_open_verified_job_leader", "win32_open_verified_tree_handles",
+))
+_proc = sys.modules[__name__]  # Resolve through the module to honor patched process helpers.
 
+def __dir__(): return sorted(set(globals()) | _PROC_EXPORTS)
+
+def __getattr__(name):
+    if name not in _PROC_EXPORTS:
+        raise AttributeError(name)
+    from . import _crossos_proc
+    return globals().setdefault(name, getattr(_crossos_proc, name))
+
+log = lazy_logger(__name__)
 
 @dataclass(frozen=True)
 class CrossOSObservedRow:
@@ -52,10 +56,8 @@ class CrossOSObservedRow:
     stop_requested: bool = False
     exit_code: int | None = None
 
-
 def _terminal_observation(obs: Any) -> bool:
     return isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot")
-
 
 def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     obs = meta.get("observed") if isinstance(meta, dict) else None
@@ -66,12 +68,10 @@ def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
                               bool(obs.get("stop_requested")), ec)
 
-
 def _read_observed(registry, run_id: str) -> CrossOSObservedRow | None:
     if callable(getattr(type(registry), "get_meta_observed", None)):
         return registry.get_meta_observed(run_id)
     return _observed_row(registry.get_meta(run_id))
-
 
 def _read_field(registry, run_id: str, field: str) -> Any:
     if callable(getattr(type(registry), "get_meta_field", None)):
@@ -96,16 +96,16 @@ def adopt_persisted_process(
     if type(pid) is not int or pid <= 0 or not isinstance(create_time, str) or not create_time:
         return None, False
     if is_native_win32():
-        reopened_job = open_win32_job(job_name)
+        reopened_job = _proc.open_win32_job(job_name)
         if reopened_job is not None:
-            active = win32_job_active_processes(reopened_job)
+            active = _proc.win32_job_active_processes(reopened_job)
             if active is None:
-                close_win32_job(reopened_job)
+                _proc.close_win32_job(reopened_job)
                 return None, False
             if active == 0:
-                close_win32_job(reopened_job)
+                _proc.close_win32_job(reopened_job)
                 return None, True
-            leader_h = win32_open_verified_job_leader(pid, create_time, reopened_job)
+            leader_h = _proc.win32_open_verified_job_leader(pid, create_time, reopened_job)
             handles = [leader_h] if leader_h is not None else []
             return TrackedRun(
                 run_id=run_id, cgroup=cgroup, job_handle=reopened_job, job_name=job_name,
@@ -118,7 +118,7 @@ def adopt_persisted_process(
         for mpid, mct in member_pids or ():
             if type(mpid) is int and mpid > 0 and isinstance(mct, str) and mct:
                 seeds.append((mpid, mct))
-        verified, _all_seeds_gone = win32_open_verified_tree_handles(seeds)
+        verified, _all_seeds_gone = _proc.win32_open_verified_tree_handles(seeds)
         if not verified:
             return None, False
         handles = [h for _p, h, _ct in verified]
@@ -130,12 +130,12 @@ def adopt_persisted_process(
         ), False
 
     if os.name != "nt" and hasattr(os, "getpgid") and hasattr(os, "killpg"):
-        parsed_linux = parse_linux_create_time(create_time)
+        parsed_linux = _proc.parse_linux_create_time(create_time)
         if parsed_linux is not None:
-            cur_boot = linux_boot_id()
+            cur_boot = _proc.linux_boot_id()
             if cur_boot is not None and parsed_linux[0] != cur_boot:
                 return None, True  # Kernel boot_id changed: host rebooted, run is provably gone!
-        actual_ct = read_process_create_time(pid)
+        actual_ct = _proc.read_process_create_time(pid)
         if actual_ct == create_time:
             try:
                 actual_pgid: int | None = os.getpgid(pid)
@@ -155,14 +155,14 @@ def adopt_persisted_process(
         # Leader gone (or exited between create_time and getpgid): check verified descendants or zombie leader.
         if (actual_ct is None or actual_ct == create_time) and (pgid is None or pgid == pid):
             if (
-                linux_pgroup_has_verified_descendant(pid, create_time)
-                or darwin_pgroup_has_verified_descendant(pid, create_time)
+                _proc.linux_pgroup_has_verified_descendant(pid, create_time)
+                or (sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(pid, create_time))
             ):
                 return TrackedRun(
                     run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
                     adopted_posix=True, on_exit=on_exit,
                 ), False
-            if read_process_zombie_create_time(pid) == create_time:
+            if _proc.read_process_zombie_create_time(pid) == create_time:
                 try:
                     if os.getpgid(pid) == pid:
                         return TrackedRun(
@@ -619,9 +619,9 @@ class CrossOSExitReconciler:
                     try:
                         self._kill_tree.register(entry)
                     except (ValueError, RuntimeError):
-                        close_win32_job(entry.job_handle)
+                        _proc.close_win32_job(entry.job_handle)
                         for h in entry.adopted_win32_handles:
-                            close_win32_job(h)
+                            _proc.close_win32_job(h)
                         log.warning("skipping duplicate adopted cgroup %s for %s", cg, run_id)
                         continue
                     self._starter.track_active_pid(pid)

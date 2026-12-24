@@ -15,11 +15,11 @@ from dataclasses import dataclass
 import json
 import math
 import socket
-import ssl
 import threading
 import time
 from typing import NamedTuple
 
+from recursion_core.child_env import egress_broker as _broker
 from recursion_core.child_env.egress_broker import (
     AuthProvider, EgressBroker, EgressCancelled, EgressTarget, EgressTimeout, Resolver,
     StalePooledWriteError,
@@ -160,7 +160,7 @@ def _conn_tokens(raw: str | None) -> frozenset[str]:
 
 
 def _release_or_shut(broker: object, sock: socket.socket | None, target: EgressTarget | None, *,
-                     reusable: bool, ssl_context: ssl.SSLContext | None, clock: Callable[[], float]) -> None:
+                     reusable: bool, ssl_context: _broker.ssl.SSLContext | None, clock: Callable[[], float]) -> None:
     if sock is None: return
     release_fn = getattr(broker, "release_socket", None)
     if target is not None and callable(release_fn):
@@ -570,7 +570,7 @@ class LocalUdsClient:
     """Stdlib streaming OpenAI-compatible client over UDS, loopback HTTP, or allowlisted HTTPS."""
 
     def __init__(self, *, broker: EgressBroker | None = None, limits: StreamLimits = DEFAULT_LIMITS,
-                 clock: Callable[[], float] = time.monotonic, ssl_context: ssl.SSLContext | None = None) -> None:
+                 clock: Callable[[], float] = time.monotonic, ssl_context: _broker.ssl.SSLContext | None = None) -> None:
         if type(limits) is not StreamLimits:
             raise TypeError("limits must be a StreamLimits")
         self._owns_broker = broker is None

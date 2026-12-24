@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import collections, contextlib, dataclasses, json, logging, os, queue, re, stat, sys, threading, time, uuid, weakref
+import collections, contextlib, dataclasses, json, os, queue, re, stat, sys, threading, time, uuid, weakref
 from pathlib import Path
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import contract as _route_contract
@@ -12,22 +13,18 @@ from recursion_core.routes import contract as _route_contract
 from . import RUN_ID, TERMINAL, UNIT
 from ._crossos_store import _win32_close_handle, _win32_create_result_tmp, _win32_delete_and_close, _win32_open_stdout_fd
 from ._run_context import _current
-
-log = logging.getLogger('recursion_core.daemon.launcher')
-
+log = lazy_logger('recursion_core.daemon.launcher')
 _ENGINE_NAME_RE = re.compile(r'[a-z][a-z0-9_]*')
 IN_PROCESS_ENGINES, IN_PROCESS_CGROUP_PREFIX, MAX_IN_PROCESS_OUTPUT_BYTES = frozenset({'recursion_loop'}), '/in-process/', 1024 * 1024 * 1024
 _DAEMON_LAUNCHERS_LOCK, _DAEMON_LAUNCHERS = threading.Lock(), weakref.WeakKeyDictionary()
 _HAS_GIL = getattr(sys, '_is_gil_enabled', lambda: True)()
 _PREP_LOCK, _PREP_Q, _PREP_WORKERS, _PUBLISH_FAILED_MAX = threading.Lock(), None, 0, 4096
+_FASTPATH_MOD = None  # lazy: a top-level import cycles via control_adapter
 
 def is_in_process_engine(engine):
     """True when ``engine`` runs natively in-process without spawning an external CLI binary."""
     return isinstance(engine, str) and engine in IN_PROCESS_ENGINES
-
-def _current_run_context():
-    return getattr(_current, 'ctx', None)
-
+def _current_run_context(): return getattr(_current, 'ctx', None)
 def _prepare_in_process_context(ctx, engine):
     if ctx.cancelled: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
     if ctx.launches: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')
@@ -38,12 +35,15 @@ def _prepare_in_process_context(ctx, engine):
         if err is not None: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'breaker_bind_failed:' + err)
         ctx.bound = True
         if ctx.cancelled: raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
-
 def _quietly(fn, *args):
     try: fn(*args)
     except OSError: pass  # best-effort fd close / unlink / rmdir
 def _win32_api(): from recursion_core.win32 import _api as wapi; return wapi
-def _fastpath(): from . import _inproc_fastpath as fp; return fp  # lazy: a top-level import cycles via control_adapter
+def _fastpath():
+    global _FASTPATH_MOD
+    if _FASTPATH_MOD is None:
+        from . import _inproc_fastpath as _FASTPATH_MOD
+    return _FASTPATH_MOD
 
 def _submit_dir_prep(fn):
     global _PREP_Q, _PREP_WORKERS
@@ -611,11 +611,12 @@ class InProcessLoopLauncher:
         self._slot_pool = self._stdout_flusher = self._tail_cache = None
         if self._defer_disk_stdout:  # every helper starts dormant: no thread, no runs/ directory yet
             from ._win32_run_slots import _Win32RunSlotPool; fp = _fastpath()
-            self._slot_pool = _Win32RunSlotPool(self._win32_make_run_dir, size=8, low_water=1,
-                                                quiet_window_s=0.008, debt_defer_s=0.025)
+            self._slot_pool = _Win32RunSlotPool(self._win32_make_run_dir, size=8, low_water=0, quiet_window_s=0.0,
+                                                debt_defer_s=0.025, defer_debt_at_low_water=True)
             self._tail_cache = fp._OutputTailCache(maxsize=256)
             self._stdout_flusher = fp._CoalescedStdoutFlusher(dir_opener=self._win32_open_run_dir_relative,
-                on_flushed=self._tail_cache.on_flushed, publish_busy=self._slot_pool.is_publishing, quiet_s=0.04, max_wait_s=0.40)
+                on_flushed=self._tail_cache.on_flushed, publish_busy=self._slot_pool.is_hot_path_busy,
+                quiet_s=0.08, max_wait_s=1.5, batch_size=256, max_dirs_per_cycle=1)
         _attach_in_process_launcher(daemon, self)
     @property
     def slot_pool(self): return self._slot_pool
@@ -718,11 +719,11 @@ class InProcessLoopLauncher:
         if argv is not None and (not isinstance(argv, list) or not all(isinstance(a, str) and '\0' not in a for a in argv)):
             raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'argv_malformed')
         if env is not None:
-            from recursion_core.child_env import policy as _env_policy
             if not isinstance(env, dict): raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
             for name, value in env.items():
                 if not isinstance(name, str) or not isinstance(value, str) or '\0' in name or '\0' in value:
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
+                from recursion_core.child_env import policy as _env_policy
                 if _env_policy._DENIED.search(name):
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'in_process_env_denied:{name}')
         ctx, inproc_cgroup = _current_run_context(), None

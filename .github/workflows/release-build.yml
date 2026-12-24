@@ -1,10 +1,14 @@
-# Reusable build for release.yml: wheel, sdist, CycloneDX 1.7 SBOM and attestations (D29).
-# A reusable workflow, so the attestation's signing identity names this file (SLSA Build L3 shape).
-# Every action is pinned to a full commit SHA; every pip install takes wheels only, with -P and hashes.
+# D29: both callers use this workflow as the signing identity (SLSA Build L3 shape).
 name: Release build
 
 on:
   workflow_call:
+    inputs:
+      expected_version:
+        description: "Optional PEP 440 version to verify against pyproject.toml (used on workflow_dispatch)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -28,12 +32,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Pre-build repository gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tools/check_public_scope.py --rev HEAD
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+
       - name: Install the release tools
         working-directory: ${{ runner.temp }}
         env:
           REQUIREMENTS_RELEASE: ${{ github.workspace }}/requirements-release.txt
         shell: bash
         run: |
+          set -euo pipefail
           python -m venv "$RUNNER_TEMP/release-tools"
           "$RUNNER_TEMP/release-tools/bin/python" -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_RELEASE"
 
@@ -43,18 +56,155 @@ jobs:
           version: "0.13.13"
           enable-cache: false
 
-      - name: The tag names the project version
+      - name: Verify tag or expected version names the project version
         env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
-        run: python -X utf8 -B tools/release/check_tag.py "$TAG"
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            python -X utf8 -B tools/release/check_tag.py "$TAG"
+            if [[ -n "$EXPECTED_VERSION" && "$TAG" != "v$EXPECTED_VERSION" ]]; then
+              echo "Tag does not match the expected version" >&2
+              exit 1
+            fi
+          elif [[ -n "$EXPECTED_VERSION" ]]; then
+            python -X utf8 -B tools/release/check_tag.py "v$EXPECTED_VERSION"
+          else
+            python -X utf8 -B - <<'PY'
+          import tomllib
+
+          with open("pyproject.toml", "rb") as source:
+              version = tomllib.load(source)["project"]["version"]
+          if not isinstance(version, str) or not version.strip():
+              raise SystemExit("Expected a non-empty project version")
+          print(version)
+          PY
+          fi
 
       - name: Build
         shell: bash
-        run: uv build --offline --no-config --out-dir dist
+        run: |
+          set -euo pipefail
+          rm -rf dist sbom SHA256SUMS.txt
+          uv build --offline --no-config --out-dir dist
+          # uv can create an ignore file in a new output directory.
+          rm -f dist/.gitignore
 
       - name: Check the archives
         shell: bash
         run: '"$RUNNER_TEMP/release-tools/bin/python" -P -m twine check --strict dist/*'
+
+      - name: Verify sdist PKG-INFO and wheel METADATA parity
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B - <<'PY'
+          import os
+          import re
+          import tarfile
+          import tomllib
+          import zipfile
+          from email.parser import Parser
+          from pathlib import Path
+
+          files = list(Path("dist").iterdir())
+          sdists = [p for p in files if p.is_file() and p.name.endswith(".tar.gz")]
+          wheels = [p for p in files if p.is_file() and p.suffix == ".whl"]
+          if (len(files), len(sdists), len(wheels)) != (2, 1, 1):
+              raise SystemExit(f"Expected only one sdist and one wheel in dist/: {files}")
+
+          with open("pyproject.toml", "rb") as source:
+              project = tomllib.load(source)["project"]
+          name, version = project["name"], project["version"]
+
+          def canonical(value):
+              return re.sub(r"[-_.]+", "-", value).lower()
+
+          def verify(path, data):
+              headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
+              names = headers.get_all("Name")
+              versions = headers.get_all("Version")
+              if names != [name] or canonical(names[0]) != canonical(name):
+                  raise SystemExit(f"{path}: Name {names!r} does not match {name!r}")
+              if versions != [version]:
+                  raise SystemExit(f"{path}: Version {versions!r} does not match {version!r}")
+
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              entries = [m for m in archive if re.fullmatch(r"[^/]+/PKG-INFO", m.name)]
+              if len(entries) != 1 or not entries[0].isfile():
+                  raise SystemExit("Expected exactly one top-level PKG-INFO")
+              with archive.extractfile(entries[0]) as stream:
+                  verify(sdists[0], stream.read())
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              entries = [p for p in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", p)]
+              if len(entries) != 1:
+                  raise SystemExit("Expected exactly one .dist-info/METADATA")
+              verify(wheels[0], archive.read(entries[0]))
+
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and f"v{version}" != os.environ["TAG"]:
+              raise SystemExit("Tag does not match the project version")
+          expected = os.environ["EXPECTED_VERSION"]
+          if expected and version != expected:
+              raise SystemExit("Expected version does not match the project version")
+          print(f"Verified {name} {version} in both archives")
+          PY
+
+      - name: Clean-venv wheel install smoke and zero-outbound-network import check
+        working-directory: ${{ runner.temp }}
+        env:
+          DIST: ${{ github.workspace }}/dist
+          PYPROJECT: ${{ github.workspace }}/pyproject.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH
+          python -m venv "$RUNNER_TEMP/smoke-env"
+          "$RUNNER_TEMP/smoke-env/bin/python" -P -m pip install --only-binary=:all: --no-index --no-deps "$DIST"/*.whl
+          "$RUNNER_TEMP/smoke-env/bin/recursiond" --help >/dev/null
+          "$RUNNER_TEMP/smoke-env/bin/recursion-control" --help >/dev/null
+          if [[ -x "$RUNNER_TEMP/smoke-env/bin/recursion" ]]; then
+            "$RUNNER_TEMP/smoke-env/bin/recursion" --help >/dev/null
+          fi
+          "$RUNNER_TEMP/smoke-env/bin/recursiond" --version
+          "$RUNNER_TEMP/smoke-env/bin/recursion-control" --version
+          "$RUNNER_TEMP/smoke-env/bin/python" -I -B - <<'PY'
+          import os
+          import socket
+          import tomllib
+          import urllib.request
+
+          def forbidden(*args, **kwargs):
+              raise RuntimeError("outbound network forbidden during import")
+
+          socket.socket = forbidden
+          socket.create_connection = forbidden
+          socket.getaddrinfo = forbidden
+          urllib.request.urlopen = forbidden
+
+          import recursion_core
+          import recursion_core._entrypoints
+          import recursion_core.control.__main__
+
+          with open(os.environ["PYPROJECT"], "rb") as source:
+              version = tomllib.load(source)["project"]["version"]
+          if recursion_core.__version__ != version:
+              raise SystemExit(f"Installed {recursion_core.__version__}, expected {version}")
+          PY
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
+          (cd dist && sha256sum -c ../SHA256SUMS.txt)
 
       - name: SBOM of the wheel and its runtime dependencies
         working-directory: ${{ runner.temp }}
@@ -82,10 +232,12 @@ jobs:
           subject-path: dist/*.whl
           sbom-path: sbom/csl-recursion.cdx.json
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: |
             dist/
             sbom/
+            SHA256SUMS.txt
           if-no-files-found: error

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import sqlite3
 import stat
@@ -13,16 +12,41 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
-from recursion_core.daemon._win32_result_publish import (
-    RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
-    rename_temp_handle_in_place, unwrap_win32_handle,
-)
+if os.name == "nt":
+    from recursion_core.daemon._win32_result_publish import (
+        RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
+        rename_temp_handle_in_place, unwrap_win32_handle,
+    )
+else:
+    # POSIX callers can still simulate the Windows API. Global lookups inside
+    # publish functions bypass module __getattr__, including isinstance checks.
+    class _LazyPublishImport:
+        __slots__ = ("_name",)
+        def __init__(self, name):
+            object.__setattr__(self, "_name", name)
+
+        def _resolve(self):
+            from . import _win32_result_publish
+            return getattr(_win32_result_publish, self._name)
+
+        def __call__(self, *args, **kwargs): return self._resolve()(*args, **kwargs)
+        def __instancecheck__(self, obj): return isinstance(obj, self._resolve())
+        def __subclasscheck__(self, cls): return issubclass(cls, self._resolve())
+        def __getattr__(self, name): return getattr(self._resolve(), name)
+        def __setattr__(self, name, value): setattr(self._resolve(), name, value)
+        def __delattr__(self, name): delattr(self._resolve(), name)
+
+    for _name in ("RenameCapableTempFile", "create_rename_capable_slot_tmp", "mark_handle_delete_on_close",
+                  "rename_temp_handle_in_place", "unwrap_win32_handle"):
+        globals()[_name] = _LazyPublishImport(_name)
+
 from recursion_core.events import db as events_db
-from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import is_native_win32
 
-log = logging.getLogger("recursion_core.daemon.crossos_store")
+_STORE_FILE = "events.sqlite3"  # events.hooks.STORE_FILE
+log = lazy_logger("recursion_core.daemon.crossos_store")
 
 
 def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozenset[str], str]:
@@ -251,11 +275,10 @@ def open_crossos_event_store(
         raise events_db.StoreError("state_dir_not_a_folder") from None
     if not isinstance(folder, str) or not os.path.isdir(folder):
         raise events_db.StoreError("state_dir_not_a_folder")
-    db_path = os.path.join(folder, events_hooks.STORE_FILE)
+    db_path = os.path.join(folder, _STORE_FILE)
     if events_db.fcntl is not None:
         return events_db.EventStore(db_path, clock=clock)
     return CrossOSEventStore(db_path, clock=clock)
-
 
 RUNS_DB_FILE = "crossos_runs.sqlite3"
 _RUNS_SCHEMA_SQL = (
@@ -332,16 +355,17 @@ def _posix_tighten_sidecars(db_path: str) -> None:
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
-        for stmt in (
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=FULL",
-            "PRAGMA busy_timeout=5000",
-            "PRAGMA wal_autocheckpoint=4000",
-        ):
-            conn.execute(stmt)
-        conn.executescript(_RUNS_SCHEMA_SQL)
-        _ensure_meta_columns(conn)
-        conn.commit()
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA wal_autocheckpoint=4000")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        if version < 1:
+            conn.executescript(_RUNS_SCHEMA_SQL)
+            _ensure_meta_columns(conn)
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
     except BaseException:
         conn.close()
         raise

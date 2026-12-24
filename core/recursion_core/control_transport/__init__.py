@@ -23,7 +23,20 @@ from .errors import (
 from .handlers import Connection, with_ping_health
 from .peercred import PeerCred, get_peer_cred
 from .unix import TransportClient, TransportServer, UnixControlClient, UnixControlServer, refuse_remote_bind
-from .windows import WindowsControlClient, WindowsControlServer
+
+
+_transport = sys.modules[__name__]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in ("WindowsControlClient", "WindowsControlServer"):
+        raise AttributeError(name)
+    from .windows import WindowsControlClient, WindowsControlServer
+    return globals().setdefault(name, locals()[name])
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))
 
 
 def _is_windows(platform: str) -> bool:
@@ -33,14 +46,14 @@ def _is_windows(platform: str) -> bool:
 def create_server(directory: object, handler: Any, *, platform: str | None = None, **kwargs: Any) -> TransportServer:
     """The platform's server; Windows raises ``PlatformNotSupported`` (F40)."""
     if _is_windows(platform or sys.platform):
-        return WindowsControlServer(directory, handler, **kwargs)
+        return _transport.WindowsControlServer(directory, handler, **kwargs)
     return UnixControlServer(directory, handler, **kwargs)
 
 
 def create_client(path: object, *, platform: str | None = None, **kwargs: Any) -> TransportClient:
     """The platform's client; Windows raises ``PlatformNotSupported`` (F40)."""
     if _is_windows(platform or sys.platform):
-        return WindowsControlClient(path, **kwargs)
+        return _transport.WindowsControlClient(path, **kwargs)
     return UnixControlClient(path, **kwargs)
 
 

@@ -16,21 +16,20 @@ the Control MCP transport are outside this adapter. See route_unsupported for re
 """
 from __future__ import annotations
 
+import binascii
 import errno
-import hmac
 import importlib
 import json
-import logging
 import os
 from pathlib import Path
 import re
-import secrets
 import sqlite3
 import stat
 import threading
 import time
 import uuid
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core.control_transport.unix import UNNAMED_PEER
@@ -95,7 +94,7 @@ def __dir__():
     return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 DEVICE_TOKEN_FILE = 'gui-device-token'
 DEVICE_COOKIE = 'recursion_device'
@@ -510,20 +509,19 @@ class RouteStarter:
                  breaker=None, breaker_unavailable=None, engine_mcp_socket=None, control_socket=None,
                  lineage=None, environ=None):
         self._service, self._routes, self._daemon = service, dict(routes), daemon
-        # ``breaker`` is the DurableRouteBreaker (None in a test that composes without one);
-        # ``breaker_unavailable`` is why its store could not be opened, and refuses every start.
+        # A failed durable breaker store refuses every start.
         self._breaker, self._breaker_unavailable = breaker, breaker_unavailable
         self._state = Path(state_dir)
         self._start_timeout_s, self._exit_grace_s = start_timeout_s, exit_grace_s
         self._engine_mcp_socket, self._control_socket = engine_mcp_socket, control_socket
-        self._lineage, self._environ = lineage, (dict(environ) if environ is not None else None)
-        self._lock = threading.Lock()
-        self._active = {}
+        self._lineage_provider, self._lineage, self._environ = None, lineage, (dict(environ) if environ is not None else None)
+        self._lock, self._active = threading.Lock(), {}
         self._result_observers = ResultObserverRegistry()
         self.failures = {}   # run_id -> {"code", "detail"} of a start that did not launch
         self.results = {}    # run_id -> route result, when it could not be written to the run directory
 
-    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None):
+    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None, lineage_provider=None):
+        self._lineage_provider = lineage_provider
         self._engine_mcp_socket, self._control_socket, self._lineage = engine_mcp_socket, control_socket, lineage
 
     def add_result_observer(self, observer): self._result_observers.add(observer)
@@ -566,7 +564,8 @@ class RouteStarter:
             request['workspace_dir'] = str(ws_dir)
         mcp_err = _lazy('prepare_route_mcp_request')(
             request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
-            control_socket=self._control_socket, environ=self._environ, lineage=self._lineage)
+            control_socket=self._control_socket, environ=self._environ,
+            lineage=self._lineage_provider() if self._lineage_provider is not None else self._lineage)
         if mcp_err is not None:
             raise self._refuse(run_id, *mcp_err)
         return request, ws_dir
@@ -1279,7 +1278,7 @@ class DeviceDoor:
     def __init__(self, directory, *, publish=True):
         door_directory(directory)
         self.path = Path(directory) / DEVICE_TOKEN_FILE
-        self._token = secrets.token_urlsafe(32)
+        self._token = binascii.b2a_base64(os.urandom(32), newline=False).rstrip(b"=").replace(b"+", b"-").replace(b"/", b"_").decode("ascii")
         self._published = None  # (device, inode) of the token file this door wrote
         if publish:
             self.publish()
@@ -1307,6 +1306,7 @@ class DeviceDoor:
                 name, _, value = part.strip().partition('=')
                 if name == DEVICE_COOKIE:
                     offered.append(value)
+        import hmac
         return any(hmac.compare_digest(value.encode('utf-8', 'replace'), self._token.encode())
                    for value in offered)
 

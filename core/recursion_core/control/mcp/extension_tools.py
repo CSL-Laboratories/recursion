@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Any
 
 from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
-from recursion_core.control.mcp import socket_check
 from recursion_core.control.mcp import tools as mcp_table
 from recursion_core.control.mcp.tools import Tool, check_arguments
 
@@ -662,6 +661,7 @@ def extensions_enabled(api: Any, environ: Mapping[str, str] | None = None) -> bo
             return True
         if lower in _FALSY:
             return False
+    from recursion_core.control.mcp import socket_check
     if isinstance(api, socket_check.CheckedSocketAPI):
         return _has_trusted_marker(os.path.dirname(api.path))
     return True

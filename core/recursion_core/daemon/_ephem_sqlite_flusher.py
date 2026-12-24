@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import sqlite3
 import threading
 import time
@@ -13,10 +12,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import _copy_record
 from recursion_core.events import db as events_db
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +378,11 @@ class EphemeralSqliteFlusher:
             return False
 
     def _run(self) -> None:
+        try:
+            from ._win32_qos import apply_win32_worker_qos
+            apply_win32_worker_qos(elevate_priority=False)
+        except Exception:  # noqa: BLE001
+            pass
         while self._wait_for_batch():
             with self._db_lock:
                 try:

@@ -1,14 +1,8 @@
 """Opt-in, fail-closed Recursion MCP server auto-injection for launched engines.
 
-When a launch context supplies a live Recursion control socket (via ``mcp_socket`` /
-``control_socket``, ``RECURSION_CONTROL_SOCKET``, or ``inject_mcp=True``), this module
-builds a secret-free ``McpServerSpec`` (targeting ``python -m recursion_core.control.mcp``),
-writes an owner-only per-run ephemeral MCP config (and optional ``lineage.grant``) via
-``routes._mcp_fs`` with deterministic cleanup, and injects engine-appropriate carriers
-(``argv_config_file`` for Claude Code, ``argv_toml_override`` for Codex, ``native_config_env``
-for OpenCode / Gemini CLI / Grok, ``inprocess_tool_bridge`` for ``recursion_loop``, and
-``structured_env`` for Antigravity / Cursor / Pi / Hermes / Devin). When no socket or
-``inject_mcp`` flag is present, every helper is a strict no-op.
+Build a secret-free server spec and owner-only ephemeral config via ``routes._mcp_fs``,
+or bind the in-process tool bridge for ``recursion_loop``. See ``_ENGINE_INJECTION_MODES``
+for each engine's carrier.
 """
 
 from __future__ import annotations
@@ -19,18 +13,34 @@ import json
 import os
 import re
 import sys
-import tempfile
 import threading
 from types import MappingProxyType
 from typing import Any
 import weakref
 
 from recursion_core.routes import contract as c
-from recursion_core.routes._mcp_fs import (
-    check_gemini_system_settings_absent, check_grok_home_absent, cleanup_ephemeral_paths,
-    read_verified_ephemeral_json, render_grok_mcp_toml, validate_ephemeral_grok_home,
-    write_ephemeral_bundle, write_ephemeral_config,
-)
+
+_FS_NAMES = frozenset((
+    "check_gemini_system_settings_absent", "check_grok_home_absent", "cleanup_ephemeral_paths",
+    "read_verified_ephemeral_json", "render_grok_mcp_toml", "validate_ephemeral_grok_home",
+    "write_ephemeral_bundle", "write_ephemeral_config",
+))
+
+
+def __dir__():
+    return sorted(set(globals()) | _FS_NAMES | {"tempfile"})
+
+
+def __getattr__(name):
+    if name == "tempfile":
+        import tempfile as value
+    elif name in _FS_NAMES:
+        from recursion_core.routes import _mcp_fs
+        value = getattr(_mcp_fs, name)
+    else:
+        raise AttributeError(name)
+    return globals().setdefault(name, value)
+
 
 __all__ = [
     "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_GEMINI_SETTINGS", "ENV_GROK_HOME",
@@ -317,6 +327,7 @@ def validate_ephemeral_opencode_config(
     config_path: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
 ) -> str:
     """Strictly validate an ephemeral ``OPENCODE_CONFIG`` file for the daemon's second-check guard."""
+    from ._mcp_fs import read_verified_ephemeral_json
     checked, parsed = read_verified_ephemeral_json(
         config_path, filename="opencode-mcp.json", prefix="mcp_opencode_config",
     )
@@ -347,6 +358,7 @@ def validate_ephemeral_gemini_settings(
     config_path: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
 ) -> str:
     """Strictly validate an ephemeral ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` file for ``ProductionLauncher``."""
+    from ._mcp_fs import check_gemini_system_settings_absent, read_verified_ephemeral_json
     check_gemini_system_settings_absent()
     checked, parsed = read_verified_ephemeral_json(
         config_path, filename="gemini_cli-mcp.json", prefix="mcp_gemini_settings",
@@ -383,6 +395,7 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
     if name == ENV_GEMINI_SETTINGS:
         return validate_ephemeral_gemini_settings(value)
     if name == ENV_GROK_HOME:
+        from ._mcp_fs import validate_ephemeral_grok_home
         return validate_ephemeral_grok_home(value)
     if name == ENV_MCP_COMMAND:
         raw = _validate_env_value(value, label="mcp_command_invalid")
@@ -549,11 +562,10 @@ class EphemeralMcpConfig:
         self.config_path = config_path
         self._cleaned = not active
         self._lock = threading.Lock()
-        self._finalizer = (
-            weakref.finalize(self, cleanup_ephemeral_paths, run_dir, config_path)
-            if active and (run_dir or config_path)
-            else None
-        )
+        self._finalizer = None
+        if active and (run_dir or config_path):
+            from ._mcp_fs import cleanup_ephemeral_paths
+            self._finalizer = weakref.finalize(self, cleanup_ephemeral_paths, run_dir, config_path)
 
     @property
     def cleaned(self) -> bool:
@@ -614,6 +626,7 @@ class EphemeralMcpConfig:
         if fin is not None:
             fin()
         else:
+            from ._mcp_fs import cleanup_ephemeral_paths
             cleanup_ephemeral_paths(self.run_dir, self.config_path)
 
     def __enter__(self) -> EphemeralMcpConfig:
@@ -632,10 +645,12 @@ def prepare_engine_mcp(
     resolved = resolve_mcp_request(request, parent_env)
     if resolved is None:
         return EphemeralMcpConfig(engine=engine, active=False)
+    import tempfile
+    from . import _mcp_fs
     if engine == "gemini_cli":
-        check_gemini_system_settings_absent(parent_env)
+        _mcp_fs.check_gemini_system_settings_absent(parent_env)
     elif engine in _GROK_ENGINES:
-        check_grok_home_absent(parent_env)
+        _mcp_fs.check_grok_home_absent(parent_env)
     filename = "config.toml" if engine in _GROK_ENGINES else f"{engine}-mcp.json"
     base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
     spec_box: list[McpServerSpec] = []
@@ -648,15 +663,15 @@ def prepare_engine_mcp(
         )
         spec_box.append(built)
         if engine in _GROK_ENGINES:
-            return render_grok_mcp_toml(built)
+            return _mcp_fs.render_grok_mcp_toml(built)
         return (json.dumps(built.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("ascii")
 
     if resolved.caller_grant is not None:
-        run_dir, config_path, _ = write_ephemeral_bundle(
+        run_dir, config_path, _ = _mcp_fs.write_ephemeral_bundle(
             base_dir, filename, _render, lineage_grant=resolved.caller_grant,
         )
     else:
-        run_dir, config_path = write_ephemeral_config(base_dir, filename, _render(None))
+        run_dir, config_path = _mcp_fs.write_ephemeral_config(base_dir, filename, _render(None))
     return EphemeralMcpConfig(engine=engine, active=True, spec=spec_box[-1], run_dir=run_dir, config_path=config_path)
 
 
@@ -671,45 +686,48 @@ class DirectLoopMcpBridge:
 
 
 def build_direct_loop_mcp_bridge(
-    *,
-    api: Any = None,
-    socket_path: str | None = None,
-    fallback_executor: Callable[..., Any] | None = None,
-    environ: Mapping[str, str] | None = None,
-    extensions_enabled: bool = True,
+    *, api: Any = None, socket_path: str | None = None, fallback_executor: Callable[..., Any] | None = None,
+    environ: Mapping[str, str] | None = None, extensions_enabled: bool = True,
 ) -> DirectLoopMcpBridge:
     """Build a live Recursion MCP tool-provider bridge for ``DirectLoopSession``."""
-    from recursion_core.control.mcp import extension_tools, socket_check
-    from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
-    from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
+    from recursion_core.control.mcp import extension_tools
 
     if type(extensions_enabled) is not bool:
         raise McpInjectionError("mcp_extensions_invalid")
-    checked_socket: str | None = None
-    owned_api = False
+    checked_socket = validate_socket_path(socket_path) if socket_path is not None else None
+    owned_api = api is None
     if api is None:
-        if socket_path is None:
+        if checked_socket is None:
             raise McpInjectionError("mcp_socket_missing")
-        checked_socket = validate_socket_path(socket_path)
+        from recursion_core.control.mcp import socket_check
+        from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
         env = dict(environ or {})
-        env[ENV_CONTROL_SOCKET] = checked_socket
-        env[LOCAL_ENDPOINT_ENV] = checked_socket
+        env[ENV_CONTROL_SOCKET] = env[LOCAL_ENDPOINT_ENV] = checked_socket
         try:
             api = check_local(env)
-            owned_api = True
         except socket_check.SocketCheckFailed as exc:
             raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
-    elif socket_path is not None:
-        checked_socket = validate_socket_path(socket_path)
+        is_socket = isinstance(api, (socket_check.CheckedSocketAPI, CheckedLocalControlAPI))
+    else:
+        sc_mod = sys.modules.get("recursion_core.control.mcp.socket_check")
+        lc_mod = sys.modules.get("recursion_core.control.mcp._local_client")
+        sock_types = tuple(t for t in (
+            getattr(sc_mod, "CheckedSocketAPI", None),
+            getattr(lc_mod, "CheckedLocalControlAPI", None),
+            getattr(sys.modules.get("recursion_core.daemon._local_transport"), "CheckedLocalControlAPI", None),
+        ) if isinstance(t, type))
+        is_socket = bool(sock_types) and isinstance(api, sock_types)
     if not callable(getattr(api, "call", None)):
         raise McpInjectionError("mcp_api_invalid")
 
-    is_socket = isinstance(api, (socket_check.CheckedSocketAPI, CheckedLocalControlAPI))
     raw_tools, openai_defs, tool_names = extension_tools.cached_direct_loop_tool_bundle(
         api, is_socket=is_socket, extensions_enabled=extensions_enabled, environ=environ,
     )
     dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
-    fallback_cancel = accepts_cancel_event(fallback_executor) if fallback_executor is not None else False
+    fallback_cancel = False
+    if fallback_executor is not None:
+        from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
+        fallback_cancel = accepts_cancel_event(fallback_executor)
 
     def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
         if name in tool_names:
@@ -771,9 +789,6 @@ def resolve_direct_loop_mcp(
     has_ext, raw_ext = _lookup_opt(route, req, "mcp_extensions")
     ext_enabled = True if (not has_ext or raw_ext is None) else raw_ext
     return build_direct_loop_mcp_bridge(
-        api=api,
-        socket_path=sock if sock is not None else None,
-        fallback_executor=fallback_executor,
-        environ=env,
-        extensions_enabled=ext_enabled,
+        api=api, socket_path=sock, fallback_executor=fallback_executor,
+        environ=env, extensions_enabled=ext_enabled,
     )

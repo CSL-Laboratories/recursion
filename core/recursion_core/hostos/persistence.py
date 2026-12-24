@@ -18,16 +18,11 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
 from typing import Any
 
-from recursion_core.win32 import UserLock, Win32Refused
-from recursion_core.win32.lock import LOCK_NAME as WIN32_LOCK_NAME
-from recursion_core.win32.paths import (
-    STATE_NAME as WIN32_STATE_NAME, backend as win32_backend, check_owned as win32_check_owned,
-    normalize_windows_path, open_state_dir_checked as win32_open_state_dir_checked,
-    protected_sddl, split_root as win32_split_root, user_only_dacl,
-)
+WIN32_LOCK_NAME = "recursion-daemon.lock"
+WIN32_STATE_NAME = "Recursion"
+_win32 = sys.modules[__name__]  # Access through the module so lazy exports remain replaceable.
 
 __all__ = [
     "DEFAULT_POSIX_EXEC", "POSIX_LOCK_NAME", "WIN32_LOCK_NAME", "WIN32_STATE_NAME",
@@ -57,40 +52,55 @@ class PersistenceRefused(RuntimeError):
         return {"code": self.code, "reason": self.reason, "detail": self.detail}
 
 
-@dataclass(frozen=True, slots=True)
-class ServicePlan:
+class _FrozenRecord:
+    __slots__ = ()
+
+    def _values(self): return tuple(getattr(self, k) for k in self.__slots__)
+    def __setattr__(self, name, value): raise AttributeError(f"cannot assign to field {name!r}")
+    def __delattr__(self, name): raise AttributeError(f"cannot delete field {name!r}")
+    def __reduce__(self): return type(self), self._values()
+    def __hash__(self): return hash(self._values())
+    def __eq__(self, other):
+        return self._values() == other._values() if type(self) is type(other) else NotImplemented
+    def __repr__(self):
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__)
+        return f"{type(self).__qualname__}({fields})"
+    def to_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__slots__}
+
+
+class ServicePlan(_FrozenRecord):
     """Non-executing cross-OS service persistence plan."""
 
-    platform: str
-    supervisor: str
-    action: str
-    unit_name: str
-    commands: tuple[tuple[str, ...], ...]
-    artifact_kind: str
-    artifact_text: str
-    state_dir: str
-    lock_path: str
-    cli_gate_status: str
+    def __init__(
+        self, platform: str, supervisor: str, action: str, unit_name: str, commands: tuple[tuple[str, ...], ...],
+        artifact_kind: str, artifact_text: str, state_dir: str, lock_path: str, cli_gate_status: str,
+    ) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
     def to_dict(self) -> dict[str, Any]:
-        out = asdict(self)
+        out = super().to_dict()
         out["commands"] = [list(cmd) for cmd in self.commands]
         return out
 
 
-@dataclass(frozen=True, slots=True)
-class StateRootCheck:
+class StateRootCheck(_FrozenRecord):
     """Result of verifying a platform-native owner-only state directory."""
 
-    platform: str
-    path: str
-    acl_backend: str
-    verified: bool
-    repaired: bool
-    owner: str
+    def __init__(self, platform: str, path: str, acl_backend: str, verified: bool, repaired: bool, owner: str) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
 
 _PROCESS_LOCKS_LOCK = threading.Lock()
@@ -99,12 +109,8 @@ _PROCESS_HELD_LOCKS: dict[str, weakref.WeakSet[InstanceLock]] = {}
 
 def is_native_win32() -> bool:
     """True only on real native Windows CPython (never simulated-Windows on POSIX)."""
-    return (
-        sys.platform == "win32"
-        and os.name == "nt"
-        and os.path.__name__ == "ntpath"
-        and hasattr(sys, "getwindowsversion")
-    )
+    return (sys.platform == "win32" and os.name == "nt"
+            and os.path.__name__ == "ntpath" and hasattr(sys, "getwindowsversion"))
 
 
 def canonical_lock_key(path: str) -> str:
@@ -149,13 +155,8 @@ class InstanceLock:
     """Held cross-OS single-instance daemon persistence lock."""
 
     def __init__(
-        self,
-        path: str,
-        backend: str,
-        releaser: Callable[[], None],
-        *,
-        service_owned: bool = False,
-        verifier: Callable[[], None] | None = None,
+        self, path: str, backend: str, releaser: Callable[[], None], *,
+        service_owned: bool = False, verifier: Callable[[], None] | None = None,
     ) -> None:
         self.path, self.backend = path, backend
         self._releaser: Callable[[], None] | None = releaser
@@ -300,7 +301,7 @@ def _validate_lock_name(name: object) -> str:
     return name
 
 
-def _map_win32_refusal(exc: Win32Refused) -> PersistenceRefused:
+def _map_win32_refusal(exc: Any) -> PersistenceRefused:
     reason = exc.reason
     code = "unavailable" if reason in _WIN32_UNAVAILABLE else ("request_invalid" if reason in _WIN32_INVALID else "scope_refused")
     return PersistenceRefused(code, reason, reason)
@@ -339,13 +340,8 @@ class HostPersistence:
     def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock: raise NotImplementedError
 
     def verify_and_acquire_lock(
-        self,
-        state_dir: str | None = None,
-        *,
-        create: bool = True,
-        repair: bool = True,
-        service_owned: bool = False,
-        **kwargs: Any,
+        self, state_dir: str | None = None, *, create: bool = True, repair: bool = True,
+        service_owned: bool = False, **kwargs: Any,
     ) -> tuple[StateRootCheck, InstanceLock]:
         """Verify the state root and acquire the single-instance lock in one operation."""
         checked = self.verify_state_root(state_dir, create=create, repair=repair, **kwargs)
@@ -577,8 +573,8 @@ class Win32Persistence(HostPersistence):
 
     @staticmethod
     def _split_local_parent(path: str) -> tuple[str, str]:
-        normalized = normalize_windows_path(path)
-        root, names = win32_split_root(normalized)
+        normalized = _win32.normalize_windows_path(path)
+        root, names = _win32.win32_split_root(normalized)
         if names and names[-1].casefold() == WIN32_STATE_NAME.casefold():
             parent = root + "\\".join(names[:-1]) if len(names) > 1 else root
             return parent, normalized
@@ -592,20 +588,20 @@ class Win32Persistence(HostPersistence):
 
     def _bind_api(self, path: str | None, api: object | None) -> tuple[object, str | None]:
         try:
-            real = win32_backend(api)
+            real = _win32.win32_backend(api)
             if path is None:
                 return real, None
             parent, expected_state = self._split_local_parent(path)
-        except Win32Refused as exc:
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         return (real, expected_state) if api is not None else (_LocalAppDataProxy(real, parent), expected_state)
 
     @staticmethod
     def _require_dir_probe(seen: Any) -> None:
         if seen.is_reparse:
-            raise Win32Refused("reparse_point")
+            raise _win32.Win32Refused("reparse_point")
         if not seen.is_dir:
-            raise Win32Refused("path_refused")
+            raise _win32.Win32Refused("path_refused")
 
     def plan_service(
         self, action: str = "install", *, local_appdata: str | None = None,
@@ -618,11 +614,11 @@ class Win32Persistence(HostPersistence):
                 api.local_appdata() if api is not None else os.environ.get("LOCALAPPDATA", "")  # type: ignore[attr-defined]
             )
             if type(raw_local) is not str or not raw_local:
-                raise Win32Refused("localappdata_missing")
-            state_dir = _win32_join(normalize_windows_path(raw_local), WIN32_STATE_NAME)
+                raise _win32.Win32Refused("localappdata_missing")
+            state_dir = _win32_join(_win32.normalize_windows_path(raw_local), WIN32_STATE_NAME)
             sid = user_sid if user_sid is not None else (api.current_user_sid() if api is not None else None)  # type: ignore[attr-defined]
-            sddl = protected_sddl(sid) if sid is not None else ""
-        except Win32Refused as exc:
+            sddl = _win32.protected_sddl(sid) if sid is not None else ""
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         return ServicePlan(self.platform, self.supervisor, action, WIN32_LOCK_NAME, (), "win32_state_dacl",
                            sddl, state_dir, _win32_join(state_dir, WIN32_LOCK_NAME), self.cli_gate_status)
@@ -633,22 +629,22 @@ class Win32Persistence(HostPersistence):
         real, expected_state = self._bind_api(path, api)
         try:
             return self._verify_state_dir(real, expected_state=expected_state, create=bool(create), repair=bool(repair))
-        except Win32Refused as exc:
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
 
     def _verify_state_dir(self, real: Any, *, expected_state: str | None, create: bool, repair: bool) -> StateRootCheck:
         sid, raw_root = real.current_user_sid(), real.local_appdata()
-        sddl = protected_sddl(sid)
+        sddl = _win32.protected_sddl(sid)
         if type(raw_root) is not str or not raw_root:
-            raise Win32Refused("localappdata_missing")
-        state = _win32_join(normalize_windows_path(raw_root), WIN32_STATE_NAME)
+            raise _win32.Win32Refused("localappdata_missing")
+        state = _win32_join(_win32.normalize_windows_path(raw_root), WIN32_STATE_NAME)
         if expected_state is not None and state.casefold() != expected_state.casefold():
             raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
         probe_attrs = getattr(real, "probe_attributes", None)
         folder_probe = probe_attrs if callable(probe_attrs) else real.describe
-        root, names = win32_split_root(state)
+        root, names = _win32.win32_split_root(state)
         handle = real.open_root(root)
         try:
             self._require_dir_probe(folder_probe(handle))
@@ -657,7 +653,7 @@ class Win32Persistence(HostPersistence):
                 real.release_handle(handle)
                 handle = child
                 if handle is None:
-                    raise Win32Refused("localappdata_missing")
+                    raise _win32.Win32Refused("localappdata_missing")
                 self._require_dir_probe(folder_probe(handle))
             parent, handle = handle, None
             try:
@@ -670,18 +666,18 @@ class Win32Persistence(HostPersistence):
                     except FileExistsError:
                         handle = real.open_dir(parent, names[-1])
                     if handle is None:
-                        raise Win32Refused("path_refused")
+                        raise _win32.Win32Refused("path_refused")
             finally:
                 real.release_handle(parent)
             seen = real.describe(handle)
             self._require_dir_probe(seen)
             if (seen.owner or "").upper() != sid.upper():
-                raise Win32Refused("owner_mismatch")
+                raise _win32.Win32Refused("owner_mismatch")
             repaired = False
-            if not user_only_dacl(seen.dacl, sid):
+            if not _win32.user_only_dacl(seen.dacl, sid):
                 if not repair:
-                    raise Win32Refused("dacl_refused")
-                win32_check_owned(real, handle, sid, sddl, seen=seen)
+                    raise _win32.Win32Refused("dacl_refused")
+                _win32.win32_check_owned(real, handle, sid, sddl, seen=seen)
                 repaired = True
             return StateRootCheck(self.platform, state, self.acl_backend, True, repaired, sid)
         finally:
@@ -689,11 +685,11 @@ class Win32Persistence(HostPersistence):
                 real.release_handle(handle)
 
     @staticmethod
-    def _make_verifier(lock: UserLock) -> Callable[[], None]:
+    def _make_verifier(lock: _win32.UserLock) -> Callable[[], None]:
         def _verify() -> None:
             try:
                 lock.verify_held()
-            except Win32Refused as exc:
+            except _win32.Win32Refused as exc:
                 raise _map_win32_refusal(exc) from None
             except OSError as exc:
                 raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
@@ -705,8 +701,8 @@ class Win32Persistence(HostPersistence):
     ) -> InstanceLock:
         real, _ = self._bind_api(state_dir, api)
         try:
-            lock = UserLock(real).acquire()
-        except Win32Refused as exc:
+            lock = _win32.UserLock(real).acquire()
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
@@ -734,18 +730,18 @@ class Win32Persistence(HostPersistence):
             if api is not None and expected_state is not None:
                 raw_root = real.local_appdata()  # type: ignore[attr-defined]
                 if type(raw_root) is not str or not raw_root:
-                    raise Win32Refused("localappdata_missing")
-                state = _win32_join(normalize_windows_path(raw_root), WIN32_STATE_NAME)
+                    raise _win32.Win32Refused("localappdata_missing")
+                state = _win32_join(_win32.normalize_windows_path(raw_root), WIN32_STATE_NAME)
                 if state.casefold() != expected_state.casefold():
                     raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
-            state_path, folder, _dir_sid, state_repaired = win32_open_state_dir_checked(real)
-        except Win32Refused as exc:
+            state_path, folder, _dir_sid, state_repaired = _win32.win32_open_state_dir_checked(real)
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
         try:
-            lock = UserLock(real).acquire_in_state_dir(real, state_path, folder, state_repaired=state_repaired)
-        except Win32Refused as exc:
+            lock = _win32.UserLock(real).acquire_in_state_dir(real, state_path, folder, state_repaired=state_repaired)
+        except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
@@ -771,7 +767,11 @@ def describe_host(platform: str | None = None) -> dict[str, Any]:
 
 
 _LAZY_LOCK = threading.Lock()
-_LAZY_EXPORTS = frozenset(("plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"))
+_WIN32_EXPORTS = frozenset((
+    "UserLock", "Win32Refused", "win32_backend", "win32_check_owned", "normalize_windows_path",
+    "win32_open_state_dir_checked", "protected_sddl", "win32_split_root", "user_only_dacl",
+))
+_LAZY_EXPORTS = _WIN32_EXPORTS | frozenset(("plistlib", "daemon_launchd", "daemon_unit", "InstallRefused", "plan_commands_linux"))
 
 
 def __dir__() -> list[str]:
@@ -779,7 +779,11 @@ def __dir__() -> list[str]:
 
 
 def __getattr__(name: str) -> Any:
-    """PEP 562: load the install planners (and ``plistlib``) on first use, never at import."""
+    if name in _WIN32_EXPORTS:
+        from recursion_core import win32
+        from recursion_core.win32 import paths
+        value = getattr(win32, name) if name in ("UserLock", "Win32Refused") else getattr(paths, name.removeprefix("win32_"))
+        return globals().setdefault(name, value)
     if name not in _LAZY_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     with _LAZY_LOCK:

@@ -241,18 +241,25 @@ class _LazyEmptyLinuxPluginHost:
             host.close()
 
 
+def _refusal(source, code, detail):
+    return {"source": os.fspath(source), "plugin_id": None, "state": "refused", "code": code, "detail": detail,
+            "findings": [{"stage": "daemon", "code": code, "severity": "refuse", "detail": detail}]}
+
+
 def build_crossos_plugin_host(
     state_dir: str | os.PathLike[str], *, config_dir: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None, plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
-) -> PluginHost | _LazyEmptyLinuxPluginHost | None:
+) -> PluginHost | _LazyEmptyLinuxPluginHost | CrossOSPluginLoaderHost | None:
     """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
         if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
             return None
         cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
         plugins_root = cfg_dir / "plugins"
-        if not os.path.lexists(plugins_root):
+        extra_dirs = tuple(plugin_dirs or ())
+        installed = os.path.lexists(plugins_root)
+        if not installed and not extra_dirs:
             return None
         opts = dict(plugin_options or {})
         gate, gil_probe = opts.get("gate"), opts.get("gil_probe")
@@ -261,23 +268,30 @@ def build_crossos_plugin_host(
             CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore,
         )
         from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
-        try:
-            host, _loaded, _added = load_crossos_signed_plugins(
-                cfg_dir, state_dir=state_dir, gate=gate, require_free_threaded=True, gil_probe=gil_probe,
-            )
-            return host
-        except (SecurityRefused, PluginRefused) as exc:
-            health = CoreHealth()
-            if exc.code == "core_poisoned_gil_enabled":
-                health.poison("gil_enabled_after_load:crossos")
-            probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
-            empty_loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe,
-                                        signature_policy=REQUIRE_SIGNED)
-            detail = getattr(exc, "detail", "") or str(exc)
-            rec = {"source": str(plugins_root), "plugin_id": None, "state": "refused", "code": exc.code, "detail": detail,
-                   "findings": [{"stage": "daemon", "code": exc.code, "severity": "refuse", "detail": detail}]}
-            ver = f"unavailable: {detail}" if exc.code == "plugin_verification_unavailable" else "available"
-            return CrossOSPluginLoaderHost(empty_loader, health, probe, gate=gate, records=(rec,), verification=ver)
+        records, verification, poisoned = (), "available", False
+        if extra_dirs:
+            detail = f"explicit plugin_dirs are not supported on {sys.platform}; install signed plugins under {plugins_root}"
+            records = tuple(_refusal(d, "plugin_dirs_unsupported_on_platform", detail) for d in extra_dirs)
+        if installed:
+            try:
+                host, _, _ = load_crossos_signed_plugins(
+                    cfg_dir, state_dir=state_dir, gate=gate, require_free_threaded=True, gil_probe=gil_probe,
+                )
+                if records:
+                    host.records += records
+                return host
+            except (SecurityRefused, PluginRefused) as exc:
+                poisoned = exc.code == "core_poisoned_gil_enabled"
+                detail = getattr(exc, "detail", "") or str(exc)
+                records = (_refusal(plugins_root, exc.code, detail), *records)
+                if exc.code == "plugin_verification_unavailable":
+                    verification = f"unavailable: {detail}"
+        health = CoreHealth()
+        if poisoned:
+            health.poison("gil_enabled_after_load:crossos")
+        probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
+        loader = PluginLoader(TrustStore({}), {}, ReservedEffects(), health, gil_probe=probe, signature_policy=REQUIRE_SIGNED)
+        return CrossOSPluginLoaderHost(loader, health, probe, gate=gate, records=records, verification=verification)
     state_path = Path(state_dir)
     cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
     opts = dict(plugin_options or {})
@@ -733,13 +747,8 @@ def load_crossos_signed_plugins(
 ) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
     """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
 
-    Enforces ``GilProbe`` (refusing ``core_poisoned_gil_enabled`` on GIL builds), kernel-verified
-    ownership and permissions on ``plugins/``, ``install.json``, and every package file (Win32
-    owner + strict user-only DACL + non-reparse + ``links == 1`` on Windows; POSIX
-    ``plugin_directory_verdict`` + ``read_verified_posix_file`` with ``dir_fd``/``O_NOFOLLOW`` on POSIX/macOS),
-    strict ``install.json`` validation, Ed25519 signature verification before any plugin code
-    executes, full ``PluginLoader`` package/manifest/digest/grant verification, and optional
-    ``PluginToolRegistry`` binding.
+    Check the GIL, ownership, permissions, install metadata and signatures before execution.
+    Optionally bind verified plugins to the tool registry.
     """
     from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
     from recursion_core.daemon.plugins import PLUGINS_DIR

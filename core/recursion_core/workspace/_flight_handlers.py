@@ -6,7 +6,6 @@ Python standard library only; pure 7-bit ASCII, zero external network calls.
 from __future__ import annotations
 
 import collections
-import logging
 import os
 import threading
 import time
@@ -15,11 +14,12 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.events import turnlog
 from recursion_core.vfs import capture as vfs_capture
 from recursion_core.vfs.overlay import Mount, VfsError
 from recursion_core.workspace import _flight_workspace_capture as ws_capture
-from recursion_core.workspace import flight_recorder, replay
+from recursion_core.workspace import flight_recorder
 from recursion_core.workspace._flight_schema import (
     DEFAULT_LIST_LIMIT,
     MAX_BASE_FILE_BYTES,
@@ -56,7 +56,7 @@ __all__ = [
     "handle_status",
 ]
 
-_log = logging.getLogger(__name__)
+_log = lazy_logger(__name__)
 
 
 class PrelimBundleQueue:
@@ -403,6 +403,8 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
             "summary": _summary_from_bundle(target_id, loaded_b, loaded_m or {}) if loaded_b is not None else None,
         }
 
+    from recursion_core.workspace import replay
+
     raw_bid = clean.get("bundle_id")
     raw_rid = clean.get("run_id")
     if raw_bid is None and raw_rid is None:
@@ -654,6 +656,8 @@ def _parse_replay_grade_common(
 
 
 def handle_replay(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    from recursion_core.workspace import replay
+
     parsed, err = _parse_replay_grade_common(ctrl, params, _REPLAY_KEYS)
     if err is not None or parsed is None:
         return err or {"code": "request_invalid", "detail": "params"}
@@ -693,6 +697,8 @@ def handle_replay(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
 
 
 def handle_grade(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    from recursion_core.workspace import replay
+
     parsed, err = _parse_replay_grade_common(ctrl, params, _GRADE_KEYS)
     if err is not None or parsed is None:
         return err or {"code": "request_invalid", "detail": "params"}

@@ -16,7 +16,6 @@ Each call carries a fresh command id. Exit status: 0 ok, 1 an API error or a ref
 from __future__ import annotations
 
 import json
-import secrets
 
 __all__ = ["NAMES", "dispatch", "parser"]
 
@@ -42,6 +41,7 @@ def parser(family) -> None:
 
 
 def _command_id() -> str:
+    import secrets
     return "cli-" + secrets.token_hex(16)
 
 

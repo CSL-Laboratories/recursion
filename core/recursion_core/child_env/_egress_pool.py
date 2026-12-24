@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
-from dataclasses import dataclass
 import math
 import os
 import select
@@ -19,7 +18,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import weakref
 
 __all__ = [
@@ -125,8 +124,7 @@ def _uds_identity(uds_path: str | None) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
-@dataclass(slots=True)
-class _PoolEntry:
+class _PoolEntry(NamedTuple):
     sock: socket.socket
     stored_at: float
     ssl_ctx_ref: weakref.ReferenceType[Any] | None

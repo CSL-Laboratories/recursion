@@ -11,8 +11,8 @@ import signal
 import socket
 import stat
 import sys
-import sysconfig
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -130,6 +130,8 @@ def check_row(check_id: str, state: str, detail: str, data: dict[str, Any]) -> d
 
 
 def doctor_python() -> dict[str, Any]:
+    import sysconfig
+
     major, minor, micro = sys.version_info[:3]
     ft_build = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     gil_enabled = bool(sys._is_gil_enabled()) if hasattr(sys, "_is_gil_enabled") else True
@@ -153,6 +155,56 @@ def doctor_sqlite() -> dict[str, Any]:
         "storage.sqlite", "ok" if wal_supported else "fail", detail,
         {"sqlite_version": ver, "wal_affected": wal_affected, "wal_supported": wal_supported},
     )
+
+
+def doctor_persistence(state_dir: str | os.PathLike[str] | None, *, native_win32: bool) -> dict[str, Any]:
+    from recursion_core.hostos.persistence import persistence_for
+    backend = persistence_for(sys.platform)
+    desc = backend.describe_host()
+    native_ok = native_win32 if desc["platform"] == "win32" else (hasattr(os, "geteuid") and events_db.fcntl is not None)
+    data: dict[str, Any] = {**desc, "ready": native_ok}
+    if not native_ok:
+        return check_row("host.persistence", "warn", f"{desc['supervisor']} unavailable on simulated host", data)
+    if state_dir is None:
+        return check_row("host.persistence", "ok", f"{desc['supervisor']} ({desc['lock_backend']}) ready", data)
+    target = os.path.abspath(os.fspath(state_dir))
+    data["checked_path"] = target
+    try:
+        checked = backend.verify_state_root(target, create=False, repair=False)
+        data.update(state_root_verified=checked.verified, resolved_state_dir=checked.path)
+        return check_row("host.persistence", "ok", f"state root verified at {checked.path}", data)
+    except PersistenceRefused as exc:
+        data.update(state_root_verified=False, reason=exc.reason)
+        if exc.reason in ("state_dir_missing", "localappdata_missing"):
+            return check_row("host.persistence", "warn", f"state root not initialized ({exc.reason})", data)
+        return check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
+
+
+def doctor_event_store(state_dir: str | os.PathLike[str] | None, *, native_win32: bool) -> dict[str, Any]:
+    from recursion_core.events import hooks as events_hooks
+    wal_affected = events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version)
+    lock_ready = events_db.fcntl is not None or native_win32
+    lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if native_win32 else "none")
+    data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
+    if wal_affected: return check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
+    if not lock_ready: return check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+    if state_dir is None: return check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
+    folder = os.path.abspath(os.fspath(state_dir))
+    if native_win32 and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
+        candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
+    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
+    data["store_path"] = candidate
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        data["exists"] = False
+        return check_row("storage.event_store", "ok", "EventStore ready (will initialize on boot)", data)
+    except OSError as exc:
+        return check_row("storage.event_store", "fail", f"EventStore path unreadable ({type(exc).__name__})", data)
+    data["exists"] = True
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
+        return check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
+    return check_row("storage.event_store", "ok", "EventStore file present and ready", data)
 
 
 def doctor_transport(
@@ -308,9 +360,11 @@ def run_local_serve_cli(
     if not (0 <= int(args.gui_port) <= 65535):
         print("usage error: --gui-port must be between 0 and 65535", file=err)
         return EXIT_USAGE
-    def_state, def_rt = default_local_dirs(environ)
-    state_dir = os.path.abspath(args.state_dir or def_state)
-    runtime_dir = os.path.abspath(args.runtime_dir or def_rt)
+    state_dir, runtime_dir = args.state_dir, args.runtime_dir
+    if not state_dir or not runtime_dir:
+        def_state, def_rt = default_local_dirs(environ)
+        state_dir, runtime_dir = state_dir or def_state, runtime_dir or def_rt
+    state_dir, runtime_dir = os.path.abspath(state_dir), os.path.abspath(runtime_dir)
 
     try:
         if sys.platform.startswith("linux") and select_transport_kind(args.transport) == TRANSPORT_LOOPBACK_AUTH:
@@ -323,6 +377,7 @@ def run_local_serve_cli(
         ) as rt:
             status_doc: dict[str, Any] = {
                 "code": "ok",
+                "gil_enabled": bool(getattr(sys, "_is_gil_enabled", lambda: True)()),
                 "endpoint_path": rt.server.path,
                 "transport": rt.transport_kind,
                 "state_dir": str(rt.state_dir),
@@ -344,12 +399,8 @@ def run_local_serve_cli(
             stop_event = threading.Event()
             prev_handlers: list[tuple[int, Any]] = []
             try:
-                if stdout is None and stdin is None and threading.current_thread() is threading.main_thread():
-                    gc.collect()
-                    if hasattr(gc, "freeze"):
-                        gc.freeze()
-                        froze_gc = True
-                if threading.current_thread() is threading.main_thread():
+                main_thread = threading.current_thread() is threading.main_thread()
+                if main_thread:
                     def _on_signal(_signum: int, _frame: Any) -> None:
                         stop_event.set()
 
@@ -373,8 +424,15 @@ def run_local_serve_cli(
                         stop_event.set()
 
                     threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
+                # Leave the first requests free of a process-wide collection pause.
+                freeze_at = time.monotonic() + 0.5 if main_thread and stdout is None and stdin is None else None
                 while not stop_event.wait(0.2):
-                    pass
+                    if freeze_at is not None and time.monotonic() >= freeze_at:
+                        freeze_at = None
+                        gc.collect()
+                        if hasattr(gc, "freeze"):
+                            gc.freeze()
+                            froze_gc = True
             finally:
                 if froze_gc and hasattr(gc, "unfreeze"):
                     gc.unfreeze()

@@ -17,17 +17,10 @@ import os
 import re
 import secrets
 import signal
-import subprocess
 import sys
 import threading
 from typing import Any
 
-from recursion_core.daemon._crossos_darwin import (
-    darwin_pgroup_has_no_live_members,
-    darwin_pgroup_has_verified_descendant,
-    darwin_read_create_time,
-    darwin_waitid_exited_nowait,
-)
 from recursion_core.daemon._crossos_linux import (
     _linux_proc_stat,
     linux_boot_id,
@@ -445,6 +438,28 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
         raise
 
 
+_DARWIN_GROUP_HELPERS = ("darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant")
+_DARWIN_HELPERS = (*_DARWIN_GROUP_HELPERS, "darwin_read_create_time", "darwin_waitid_exited_nowait")
+
+
+_process = sys.modules[__name__]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DARWIN_HELPERS:
+        from . import _crossos_darwin
+        value = getattr(_crossos_darwin, name)
+    elif name == "subprocess":
+        import subprocess as value
+    else:
+        raise AttributeError(name)
+    return globals().setdefault(name, value)
+
+
+def __dir__():
+    return sorted(set(globals()).union(_DARWIN_HELPERS, {"subprocess"}))
+
+
 def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
     if sys.platform.startswith("linux"):
         info = _linux_proc_stat(pid)
@@ -454,7 +469,7 @@ def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
         ok = info[0] == "Z" if zombie else info[0] not in ("Z", "X")
         return f"linux:{bid}:{info[2]}" if ok else None
     if sys.platform == "darwin":
-        return darwin_read_create_time(pid, zombie=zombie)
+        return _process.darwin_read_create_time(pid, zombie=zombie)
     return None
 
 
@@ -520,7 +535,7 @@ def posix_leader_exited_nowait(proc: Any) -> bool | str:
             return _WAITID_UNAVAILABLE
         return info is not None
     if sys.platform == "darwin":
-        return darwin_waitid_exited_nowait(pid)
+        return _process.darwin_waitid_exited_nowait(pid)
     return _WAITID_UNAVAILABLE
 
 
@@ -530,7 +545,7 @@ class IsolatedProcess:
     def __init__(
         self,
         *,
-        process: subprocess.Popen[Any],
+        process: Any,
         job_handle: int | None,
         pgid: int | None,
         create_time: str | None = None,
@@ -547,8 +562,8 @@ class IsolatedProcess:
         self._lock = threading.Lock()
         self._claimed = False
 
-    def claim(self) -> tuple[subprocess.Popen[Any], int | None, int | None]:
-        """Atomically transfer OS isolation ownership once to ``CrossOSKillTree``."""
+    def claim(self) -> tuple[Any, int | None, int | None]:
+        """Atomically transfer the Popen object, job handle and pgid once to ``CrossOSKillTree``."""
         with self._lock:
             if self._claimed:
                 raise RuntimeError("isolated_process_already_claimed")
@@ -600,7 +615,7 @@ def _win32_create_named_job() -> tuple[int, str]:
 
 
 def _win32_clone_startupinfo_with_handle(old_si: Any, handle_val: int) -> Any:
-    si = subprocess.STARTUPINFO()
+    si = _process.subprocess.STARTUPINFO()
     if old_si is not None:
         si.dwFlags = old_si.dwFlags
         si.hStdInput = old_si.hStdInput
@@ -620,6 +635,7 @@ def _win32_clone_startupinfo_with_handle(old_si: Any, handle_val: int) -> Any:
 
 def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
     """Spawn a subprocess atomically inside a Win32 Job Object (Windows) or process group (POSIX)."""
+    subprocess = _process.subprocess
     if is_native_win32():
         k32, ntdll, ctypes, wintypes = _win32_apis()[:4]
         job, job_name = _win32_create_named_job()
@@ -691,8 +707,7 @@ __all__ = [
     "_win32_apis",
     "close_proc_pipes",
     "close_win32_job",
-    "darwin_pgroup_has_no_live_members",
-    "darwin_pgroup_has_verified_descendant",
+    *_DARWIN_GROUP_HELPERS,
     "linux_boot_id",
     "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",

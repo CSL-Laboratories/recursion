@@ -32,16 +32,15 @@ a gate's shorter end is still taken, and the record is then refused by both cons
 from __future__ import annotations
 
 import json
-import logging
 import threading
 import weakref
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
-from recursion_core.approvals.effects import text_of
 from recursion_core.approvals.model import ApprovalRefused, restored
 from recursion_core.approvals.record import milliseconds, shape_problem, summary_of
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 __all__ = ["DDL", "LANE", "VERSION", "answered_event", "binding_of", "consume_in", "declare_end", "due", "end_of",
            "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline", "past_deadline", "pending",
@@ -53,6 +52,17 @@ DDL = ("CREATE TABLE approvals_records (approval_id TEXT PRIMARY KEY, state TEXT
        "expires_ms INTEGER NOT NULL, log_id TEXT NOT NULL, source TEXT NOT NULL, shown INTEGER NOT NULL, "
        "record TEXT NOT NULL); "
        "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+
+
+def __getattr__(name):
+    if name != "text_of":
+        raise AttributeError(name)
+    from recursion_core.approvals.effects import text_of
+    return globals().setdefault(name, text_of)
+
+
+def __dir__():
+    return sorted(set(globals()) | {"text_of"})
 
 
 def log_of(record: dict) -> str:
@@ -79,6 +89,7 @@ def answered_event(record: dict) -> dict:
 
 def insert(tx, record: dict, binding: dict | None) -> None:
     """A new request: its row, its private binding (an engine's), and ``approval.requested``, together."""
+    from recursion_core.approvals.effects import text_of
     tx.execute("INSERT INTO approvals_records VALUES (?, ?, ?, ?, ?, ?, ?)",
                (record["approval_id"], record["state"], milliseconds(record["expires_at"]), log_of(record),
                 record["source"], 0, text_of(record)))
@@ -131,6 +142,7 @@ def binding_of(tx, approval_id: str):
 
 def save(tx, record: dict, *, answered: bool = False) -> None:
     """Write a changed record back; with ``answered``, append ``approval.answered`` in the same transaction."""
+    from recursion_core.approvals.effects import text_of
     tx.execute("UPDATE approvals_records SET state = ?, expires_ms = ?, record = ? WHERE approval_id = ?",
                (record["state"], milliseconds(record["expires_at"]), text_of(record), record["approval_id"]))
     if answered:

@@ -2,9 +2,9 @@
 
 A slot is ``(run_id, run dir handle, result.json.tmp handle)`` minted off the hot path. Replenishment is
 paced around result publication: active-publish deferral (bounded by ``publish_defer_s``) is evaluated
-first, ahead of ``low_water``; above low water minting also yields to fresh refill debt (bounded by
-``debt_defer_s``) and a short quiet window after the last acquire or publish (``quiet_window_s``), while at
-or below ``low_water`` the pool bypasses ``debt_defer_s`` and ``quiet_window_s`` and refills at once.
+first. Above low water, minting also yields to fresh refill debt (bounded by ``debt_defer_s``) and a short
+quiet window after the last acquire or publish (``quiet_window_s``). At or below ``low_water``, the pool
+skips the quiet window and waits for debt only if ``defer_debt_at_low_water`` is enabled.
 Also hosts the handle-relative, reparse-refusing run-dir open helpers (re-exported by ``_inproc_fastpath``)."""
 
 from __future__ import annotations
@@ -116,18 +116,20 @@ def _unwrap_slot_handle(handle: Any) -> Any:
 class _Win32RunSlotPool:
     """Lazy pool of pre-minted ``(run_id, run dir handle, result.json.tmp handle)`` slots: dormant (no thread,
     no ``runs/``) until ``activate()``, then a refill thread keeps up to ``size`` slots ready off the hot path.
-    The refill thread never holds ``_cond`` while minting and mints one slot per pacing decision."""
+    The refill thread creates handles outside ``_cond`` and rechecks publication between the two creates."""
 
     def __init__(self, dir_creator: Any, size: int = 3, *, low_water: int = 1, quiet_window_s: float = 0.004,
-                 publish_defer_s: float = 0.02, debt_defer_s: float = 0.02) -> None:
+                 publish_defer_s: float = 0.02, debt_defer_s: float = 0.02, defer_debt_at_low_water: bool = False) -> None:
         self._creator, self._size, self._cond = dir_creator, max(0, int(size)), threading.Condition(threading.Lock())
         self._low_water = max(0, int(low_water))
         self._quiet_window_s, self._publish_defer_s = max(0.0, float(quiet_window_s)), max(0.0, float(publish_defer_s))
         self._debt_defer_s = max(0.0, float(debt_defer_s))
+        self._defer_debt_at_low_water = bool(defer_debt_at_low_water)
         self._ready: collections.deque[tuple[str, Path, Any, Any]] = collections.deque()
         self._claimed: dict[str, tuple[Path, Any, Any]] = {}
         self._in_flight: dict[str, float] = {}  # run_id -> acquired_at: refill debt until released
         self._publishing = 0
+        self._publish_waiters = 0
         self._publish_started = self._last_publish_end = self._last_acquire = 0.0
         self._activated = self._closed = False
         self._thread: threading.Thread | None = None
@@ -149,12 +151,32 @@ class _Win32RunSlotPool:
     def end_publish(self) -> None:
         with self._cond:
             if self._publishing > 0: self._publishing -= 1
-            if self._publishing == 0: self._publish_started = 0.0
-            self._last_publish_end = time.monotonic()
-            self._cond.notify_all()
+            now = time.monotonic()
+            self._last_publish_end = now
+            if self._publishing > 0: return
+            pub_end = self._publish_started + self._publish_defer_s if self._publish_started > 0.0 else 0.0
+            self._publish_started = 0.0
+            debt_end = (max(self._in_flight.values()) + self._debt_defer_s
+                        if self._in_flight and self._debt_defer_s > 0.0 else 0.0)
+            if (
+                self._publish_waiters > 0
+                or (not self._defer_debt_at_low_water and len(self._ready) <= self._low_water)
+                or debt_end <= now
+                or pub_end > debt_end  # the worker may be sleeping past the debt deadline
+            ):
+                self._cond.notify_all()
 
     def is_publishing(self) -> bool:
         return self._publishing > 0  # a lock-free hint: a stale read only shifts pacing by one cycle
+
+    def is_hot_path_busy(self) -> bool:
+        """Lock-free flusher hint covering active publication and fresh run-slot acquires."""
+        if self._publishing > 0:
+            return True
+        if not self._in_flight or self._debt_defer_s <= 0.0:
+            return False
+        last = self._last_acquire
+        return last > 0.0 and (time.monotonic() - last) < self._debt_defer_s
 
     def release_debt(self, run_id: str) -> None:
         """Idempotently retire ``run_id``'s refill debt (published, refused, cancelled, or aborted)."""
@@ -170,11 +192,13 @@ class _Win32RunSlotPool:
         if self._publishing > 0:
             rem = (self._publish_started + self._publish_defer_s) - now
             if rem > 0.0: return rem  # bounded: a hung publish never starves the pool
-        if len(self._ready) <= self._low_water: return 0.0
-        wait = 0.0
-        if self._in_flight:
-            debt_rem = (min(self._in_flight.values()) + self._debt_defer_s) - now
-            if debt_rem > wait: wait = debt_rem
+        debt_rem = 0.0
+        if self._in_flight and self._debt_defer_s > 0.0:
+            rem = (max(self._in_flight.values()) + self._debt_defer_s) - now
+            debt_rem = rem if rem > 0.0 else 0.0
+        if len(self._ready) <= self._low_water:
+            return debt_rem if self._defer_debt_at_low_water else 0.0
+        wait = debt_rem
         if self._quiet_window_s > 0.0:
             recent = max(self._last_acquire, self._last_publish_end)
             if recent > 0.0:
@@ -190,6 +214,21 @@ class _Win32RunSlotPool:
             if res and res[2] is not None: _hook("_win32_close_handle")(_unwrap_slot_handle(res[2]))
             return None
         run_dir, dir_h = Path(res[0]), res[2]
+        # Publication may have started while the directory was being created.
+        with self._cond:
+            self._publish_waiters += 1
+            try:
+                while not self._closed and self._publishing > 0:
+                    rem = (self._publish_started + self._publish_defer_s) - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._cond.wait(rem)
+            finally:
+                self._publish_waiters -= 1
+            closed = self._closed
+        if closed:
+            self._cleanup_slot(run_dir, dir_h, None)
+            return None
         try: tmp_h = _hook("_win32_create_slot_tmp")(dir_h)
         except Exception: tmp_h = None  # noqa: BLE001
         if tmp_h is None:
@@ -232,7 +271,7 @@ class _Win32RunSlotPool:
             if len(self._in_flight) > _DEBT_PRUNE_AT:
                 stale = now - max(self._debt_defer_s, 1.0)
                 for rid in [rid for rid, at in self._in_flight.items() if at < stale]: del self._in_flight[rid]
-            left = len(self._ready)  # low water: refill now; size-1: arm the bounded debt/quiet timer
+            left = len(self._ready)  # Recheck pacing at low water and when leaving a full pool.
             if left <= self._low_water or left == self._size - 1: self._cond.notify_all()
         return run_id, dir_h, tmp_h
 

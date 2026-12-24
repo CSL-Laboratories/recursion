@@ -11,10 +11,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import hmac
 import os
 import re
-import secrets
 import socket
 import stat
 import sys
@@ -26,11 +24,23 @@ from recursion_core.control_transport.errors import (
     InsecureSocketPath, PlatformNotSupported, RemoteBindRefused, TransportRefused,
 )
 from recursion_core.control_transport.unix import DEFAULT_SOCKET_NAME, _check_socket_ancestors, _is_bare_ipv6, _is_host
-from recursion_core.daemon._local_endpoint_win32 import (
-    cached_native_allowed_owners,
-    cached_protected_sddl,
-    fast_win32_read_verified_endpoint,
-)
+
+_WIN32_HELPERS = ("cached_native_allowed_owners", "cached_protected_sddl", "fast_win32_read_verified_endpoint")
+
+
+_endpoint = sys.modules[__name__]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(_WIN32_HELPERS))
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _WIN32_HELPERS:
+        raise AttributeError(name)
+    from . import _local_endpoint_win32
+    return globals().setdefault(name, getattr(_local_endpoint_win32, name))
+
 
 try:
     import fcntl
@@ -54,6 +64,7 @@ def is_lower_hex(value: object, length: int) -> bool:
 
 
 def auth_proof(token_bytes: bytes, domain: bytes, nonce: str) -> str:
+    import hmac
     return hmac.new(token_bytes, domain + nonce.encode("ascii"), hashlib.sha256).hexdigest()
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\:]*\]?:\d+$")
@@ -215,7 +226,7 @@ def win32_allowed_owners(real: Any, user_sid: str, *, is_native: bool) -> frozen
             owners.add(wpaths._sid_key(extra))
         return frozenset(owners)
     if is_native:
-        return cached_native_allowed_owners(user_sid)
+        return _endpoint.cached_native_allowed_owners(user_sid)
     return frozenset({wpaths._sid_key(user_sid)})
 
 
@@ -277,7 +288,7 @@ def win32_open_verified_dir(
     try:
         sid = real.current_user_sid()
         allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
-        sddl = cached_protected_sddl(sid) if is_native else wpaths.protected_sddl(sid)
+        sddl = _endpoint.cached_protected_sddl(sid) if is_native else wpaths.protected_sddl(sid)
         root, names = wpaths.split_root(wpaths.normalize_windows_path(directory))
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
@@ -351,7 +362,7 @@ def win32_read_verified_endpoint(
 ) -> tuple[dict[str, Any], tuple[int, int]]:
     directory, leaf = os.path.dirname(path), validate_single_name(os.path.basename(path))
     if api is None and is_native_win32():
-        fast = fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
+        fast = _endpoint.fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
         if fast is not None:
             return fast
     real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
@@ -421,7 +432,7 @@ def win32_write_endpoint(
     from recursion_core.win32 import _api as wapi
     from recursion_core.win32 import paths as wpaths
 
-    tmp_name = f".{leaf}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     tmp_path, final_path = os.path.join(directory, tmp_name), os.path.join(directory, leaf)
     fh: int | None = None
     created_tmp = False
@@ -529,8 +540,10 @@ def win32_unlink_owned_file(
             os.close(fd)
         if (st.st_dev, st.st_ino) != expected_ident:
             return False
-        if expected_payload is not None and not hmac.compare_digest(raw, expected_payload):
-            return False
+        if expected_payload is not None:
+            import hmac
+            if not hmac.compare_digest(raw, expected_payload):
+                return False
         os.unlink(os.path.join(directory, leaf))
         return True
     except (wpaths.Win32Refused, OSError):
@@ -655,7 +668,7 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
     so we skip both file fsync (``sync=False``) and parent directory fsync.
     """
     dir_fd = posix_open_verified_dir(directory, create=True)
-    tmp_name = f".{leaf}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     created = False
     try:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)

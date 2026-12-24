@@ -22,6 +22,7 @@ FILE_DISPOSITION_INFORMATION = 13
 _BIND_LOCK = threading.RLock()
 _BOUND_SET_INFO = None
 _CT_CACHE = None
+_RENAME_TEMPLATES: dict[bool, tuple[bytes, int]] = {}
 
 
 def _ct_types():
@@ -147,6 +148,9 @@ def unwrap_win32_handle(handle: Any) -> int | None:
 def ensure_nt_set_information_file(wapi: Any) -> Any:
     """Bind once per Win32 backend. Never share a request buffer or I/O status block."""
     global _BOUND_SET_INFO
+    fn = wapi._ntdll.NtSetInformationFile
+    if fn is _BOUND_SET_INFO:
+        return fn
     ctypes, wintypes, _, _ = _ct_types()
     with _BIND_LOCK:
         fn = wapi._ntdll.NtSetInformationFile
@@ -158,6 +162,17 @@ def ensure_nt_set_information_file(wapi: Any) -> Any:
             ]
             _BOUND_SET_INFO = fn
         return fn
+
+
+def _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes: bytes, replace_if_exists: bool):
+    filename_offset = rename_head_cls.FileName.offset
+    # Even a single WCHAR needs the full padded structure. FileNameLength excludes padding.
+    buf_len = max(ctypes.sizeof(rename_head_cls), filename_offset + len(utf16_bytes))
+    buf = ctypes.create_string_buffer(buf_len)
+    head = rename_head_cls(1 if replace_if_exists else 0, None, len(utf16_bytes))
+    ctypes.memmove(buf, ctypes.byref(head), filename_offset)
+    ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))
+    return buf, buf_len
 
 
 def rename_temp_handle_in_place(
@@ -180,13 +195,20 @@ def rename_temp_handle_in_place(
 
     if raw_h == wapi._INVALID:
         return False
-    filename_offset = rename_head_cls.FileName.offset
-    # Even a single WCHAR needs the full padded structure. FileNameLength excludes padding.
-    buf_len = max(ctypes.sizeof(rename_head_cls), filename_offset + len(utf16_bytes))
-    buf = ctypes.create_string_buffer(buf_len)
-    head = rename_head_cls(1 if replace_if_exists else 0, None, len(utf16_bytes))
-    ctypes.memmove(buf, ctypes.byref(head), filename_offset)
-    ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))
+    if type(target_leaf) is str and target_leaf == "result.json":
+        # Cache only immutable bytes. Every NT request owns its writable buffer and status block.
+        replace = bool(replace_if_exists)
+        template = _RENAME_TEMPLATES.get(replace)
+        if template is None:
+            with _BIND_LOCK:
+                template = _RENAME_TEMPLATES.get(replace)
+                if template is None:
+                    initial, length = _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes, replace)
+                    _RENAME_TEMPLATES[replace] = template = (initial.raw, length)
+        raw_bytes, buf_len = template
+        buf = ctypes.create_string_buffer(raw_bytes, buf_len)
+    else:
+        buf, buf_len = _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes, replace_if_exists)
     iosb = wapi._IO_STATUS_BLOCK()
     set_info = ensure_nt_set_information_file(wapi)
     try:

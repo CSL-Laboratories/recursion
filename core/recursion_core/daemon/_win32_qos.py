@@ -21,7 +21,7 @@ import threading
 from functools import cache
 
 __all__ = [
-    "apply_win32_background_qos", "enter_daemon_gil_tuning", "leave_daemon_gil_tuning",
+    "enter_daemon_gil_tuning", "leave_daemon_gil_tuning",
     "enter_daemon_runtime_tuning", "leave_daemon_runtime_tuning",
     "apply_win32_worker_qos", "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
     "opt_out_win32_ecoqos", "process_qos_applied",
@@ -32,7 +32,6 @@ _PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
 _THREAD_POWER_THROTTLING = 3
 _THREAD_PRIORITY_ABOVE_NORMAL = 1
-_THREAD_PRIORITY_BELOW_NORMAL = -1
 
 _LOCK = threading.Lock()
 _APPLIED: bool | None = None
@@ -153,27 +152,6 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
     return qos_ok and prio_ok
 
 
-def apply_win32_background_qos() -> bool:
-    """Lower only the calling background thread's priority, if supported."""
-    try:
-        ctypes = _win32_ctypes()
-        if ctypes is None:
-            return False
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_current = kernel32.GetCurrentThread
-        get_current.argtypes = ()
-        get_current.restype = ctypes.c_void_p
-        handle = get_current()
-        if not handle:
-            return False
-        set_priority = kernel32.SetThreadPriority
-        set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
-        set_priority.restype = ctypes.c_int
-        return bool(set_priority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
-    except Exception:  # Best effort even if a native binding is unavailable or rejects its arguments.
-        return False
-
-
 def enter_daemon_gc_tuning() -> bool:
     """Raise GC thresholds for a live daemon; refcounted, pair with ``leave``.
 
@@ -247,19 +225,27 @@ def leave_daemon_gil_tuning() -> None:
             _GIL_MODIFIED = False
 
 
-def enter_daemon_runtime_tuning() -> bool:
-    """Acquire both runtime settings as one lifetime."""
-    tuned = enter_daemon_gc_tuning()
+def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
+    """Acquire daemon GC and GIL runtime settings as one lifetime token."""
+    gc_tuned = enter_daemon_gc_tuning()
     try:
-        enter_daemon_gil_tuning()
+        gil_tuned = enter_daemon_gil_tuning()
     except BaseException:
-        leave_daemon_gc_tuning()
+        if gc_tuned:
+            leave_daemon_gc_tuning()
         raise
-    return tuned
+    return (gc_tuned, gil_tuned)
 
 
-def leave_daemon_runtime_tuning() -> None:
+def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool = (True, True)) -> None:
+    """Release only the runtime tuning references acquired by ``token``."""
+    if isinstance(token, tuple):
+        gc_tuned, gil_tuned = token
+    else:
+        gc_tuned = gil_tuned = bool(token)
     try:
-        leave_daemon_gil_tuning()
+        if gil_tuned:
+            leave_daemon_gil_tuning()
     finally:
-        leave_daemon_gc_tuning()
+        if gc_tuned:
+            leave_daemon_gc_tuning()

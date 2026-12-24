@@ -15,7 +15,7 @@ import unittest
 
 from recursion_core.daemon import plugins
 from recursion_core.daemon.tests import plugin_fixture as fx
-from recursion_core.plugin_security.tests.support import FakeGilProbe, needs_crypto
+from recursion_core.plugin_security.tests.support import FakeGilProbe, Key, needs_crypto
 
 LINUX = os.name == 'posix' and os.uname().sysname == 'Linux'
 LINUX_ONLY = ('Linux-only: the plugin host checks file ownership by uid; on Windows PluginHost refuses '
@@ -283,17 +283,19 @@ class RunningDaemonLabelTests(unittest.TestCase):
         try:
             config = Path(case.environ['XDG_CONFIG_HOME']) / 'recursion'
             source = fx.OPERATOR_SOURCE
+            key = Key()
             labels = {}
             expected = {}
             for plugin_id, label in (('label.verified', 'verified'), ('label.nonverified', 'non_verified'),
                                      ('label.plain', None)):
-                manifest = fx.write_plugin(config / 'plugins' / plugin_id, source, plugin_id=plugin_id,
-                                           permissions=PERMS)
+                manifest = fx.write_plugin(config / 'plugins' / plugin_id, source, key=key,
+                                           plugin_id=plugin_id, permissions=PERMS)
                 if label is not None:
                     labels[_digest(manifest)] = label
                 expected[plugin_id] = label or 'unlisted'
-            grants = [fx.grant_for(source, plugin_id=plugin_id, permissions=PERMS) for plugin_id in expected]
-            fx.write_install(config, grants=grants, registry_labels=labels)
+            grants = [fx.grant_for(source, key=key, plugin_id=plugin_id, permissions=('read', 'panel'))
+                      for plugin_id in expected]
+            fx.write_install(config, trusted={'dev': key.public}, grants=grants, registry_labels=labels)
             fx.ensure_revocation_store(case.state)
             _, composed = case.boot(plugin_options={'gil_probe': FakeGilProbe()})
             api = case.api(composed)
@@ -303,7 +305,7 @@ class RunningDaemonLabelTests(unittest.TestCase):
                 status = api.call('plugin.status', {'plugin_id': plugin_id})
                 self.assertEqual(status['code'], 'ok', status)
                 self.assertEqual(status['plugin']['registry_label'], label)
-                self.assertEqual(status['plugin']['trust'], 'unsigned')
+                self.assertEqual(status['plugin']['trust'], 'signed')
                 self.assertEqual(status['plugin']['state'], 'loaded')
                 self.assertNotIn('order', status['plugin']['permissions'])
                 self.assertEqual(listed[plugin_id]['registry_label'], label)

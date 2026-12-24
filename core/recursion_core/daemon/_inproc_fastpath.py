@@ -374,11 +374,6 @@ class _CoalescedStdoutFlusher:
                     or now - self._last_ts >= self._quiet_s or now - self._first_ts >= self._max_wait_s)
 
     def _run(self) -> None:
-        try:
-            from ._win32_qos import apply_win32_background_qos
-            apply_win32_background_qos()
-        except Exception:
-            pass
         me = threading.current_thread()
         while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:

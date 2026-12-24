@@ -435,7 +435,7 @@ class CrossOSDaemonRuntime:
         gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
         kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
         reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
-        plugins: Any = None, gc_tuned: bool = False,
+        plugins: Any = None, gc_tuned: tuple[bool, bool] | bool = False,
     ) -> None:
         if sys.platform.startswith("linux") and server.transport_kind == TRANSPORT_LOOPBACK_AUTH:
             raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -527,8 +527,8 @@ class CrossOSDaemonRuntime:
                             self._kill_tree.close()
         finally:
             if self._gc_tuned:
-                self._gc_tuned = False
-                leave_daemon_runtime_tuning()
+                tuned, self._gc_tuned = self._gc_tuned, False
+                leave_daemon_runtime_tuning(tuned)
 
     def __enter__(self) -> CrossOSDaemonRuntime:
         return self
@@ -581,13 +581,13 @@ def compose_local_runtime(
     hp_handler: Callable[..., Any] | None = None
     plugin_host: Any = None
     engine_mcp_server = None
-    gc_tuned = False
+    gc_tuned: tuple[bool, bool] | bool = False
 
     def _cleanup() -> None:
         nonlocal gc_tuned
         if gc_tuned:
-            gc_tuned = False
-            leave_daemon_runtime_tuning()
+            tuned, gc_tuned = gc_tuned, False
+            leave_daemon_runtime_tuning(tuned)
         with contextlib.suppress(Exception): daemon.close()
         if engine_mcp_server is not None:
             with contextlib.suppress(Exception): engine_mcp_server.close()

@@ -200,11 +200,6 @@ class PrelimBundleQueue:
         return ok
 
     def _run(self) -> None:
-        try:
-            from recursion_core.daemon._win32_qos import apply_win32_background_qos
-            apply_win32_background_qos()
-        except Exception:
-            pass
         ctrl = self._ctrl
         while True:
             with self._lock:

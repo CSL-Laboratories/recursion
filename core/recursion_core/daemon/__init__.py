@@ -64,6 +64,7 @@ def _with_mount_table(check):
         return check(dir_fd, read_lines)
 
     held_cgroup2_mount.__doc__ = check.__doc__
+    held_cgroup2_mount.__name__ = held_cgroup2_mount.__qualname__ = "held_cgroup2_mount"
     return held_cgroup2_mount
 
 
@@ -96,26 +97,18 @@ def __dir__():
 
 def __getattr__(name):
     if name in _STATE:
-        from ._state import (
-            end_words, require_free_threaded, read_boot_id, PlatformUnsupported,
-            require_posix, AlreadyRunning, RegistryIntegrityError, RegistryDurabilityError,
-            UserLock, Run, _require_private_dir, _create_private_file, _fsync_file,
-            _fsync_dir, _sync_directory, _pid_is_gone, errno, fcntl, stat, sysconfig,
-            dataclass, Path, log,
-        )
+        from . import _state as module
     elif name in _REGISTRY:
-        from ._registry import (
-            _TEMP_NAME, _RUNS_TABLE, _CONTROL_TABLE, Registry, sqlite3, json,
-            threading, time, ExitStack, closing, contextmanager,
-        )
+        from . import _registry as module
     elif name in _DAEMON:
-        from ._daemon import UnitNotLoaded, ServiceManager, Daemon, subprocess, TYPE_CHECKING, Callable, Protocol
+        from . import _daemon as module
     elif name in _CGROUP:
-        from ._cgroup import _read_held_file, read_held_cgroup, held_leaf_gone, held_cgroup2_mount
+        from . import _cgroup as module
     elif name in _SYSTEMD:
-        from ._systemd import _OBSERVED, SystemdUserManager, check_operator_linger, refuse_engine_user, signal
+        from . import _systemd as module
     elif name == "logging":
         import logging
+        return globals().setdefault(name, logging)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return globals().setdefault(name, locals()[name])
+    return globals().setdefault(name, getattr(module, name))

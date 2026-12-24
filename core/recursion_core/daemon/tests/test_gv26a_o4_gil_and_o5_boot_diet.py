@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import copy
+import importlib.util
+import inspect
 import logging
 import os
+import pickle
 import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import textwrap
+import threading
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +42,25 @@ def _gil_on():
     if GilProbe().gil_enabled():
         return nullcontext()
     return mock.patch.object(sys, "_is_gil_enabled", return_value=True)
+
+
+def _concurrent_reads(read):
+    barrier = threading.Barrier(8, timeout=15)
+
+    def worker(index):
+        barrier.wait()
+        return read(index)
+
+    with ThreadPoolExecutor(max_workers=barrier.parties) as pool:
+        return list(pool.map(worker, range(barrier.parties)))
+
+
+def _fresh_module(module):
+    # Load a second copy without replacing classes held by other tests.
+    spec = importlib.util.spec_from_file_location(module.__name__, module.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    return fresh
 
 
 @needs_crypto
@@ -82,6 +107,42 @@ class PluginActivationTests(unittest.TestCase):
         self.assertEqual(self.marker.read_bytes(), b"ran")
         self.assertEqual(self.health.poisoned, "gil_enabled_after_load:demo.changed")
         self.assertEqual(loader.active_plugins(), ())
+
+    def test_pre_exec_check_defaults_to_every_probe_except_the_legacy_double(self):
+        from recursion_core.plugin_security import loader as loader_module, runtime
+
+        class Derived(GilProbe):
+            pre_exec_check = False
+
+        class Wrapper:
+            def gil_enabled(self):
+                return GilProbe().gil_enabled()
+
+        class Duck:
+            pre_exec_check = False
+
+            def gil_enabled(self):
+                return True
+
+        class DerivedFake(FakeGilProbe):
+            pass
+
+        fresh = _fresh_module(runtime)
+        self.assertIsNot(fresh.GilProbe, GilProbe)
+        args = self._signed("demo.refused")
+        for probe in (GilProbe(), Derived(), fresh.GilProbe(), Wrapper(), Duck(), DerivedFake([True])):
+            with self.subTest(probe=type(probe)), _gil_on():
+                self.health = CoreHealth()
+                loader = self._loader(probe)
+                with (mock.patch.object(loader_module, "exec", wraps=exec, create=True) as execute,
+                      self.assertRaises(Refused) as caught):
+                    loader.load(*args)
+                execute.assert_not_called()
+                self.assertEqual(caught.exception.code, "core_poisoned_gil_enabled")
+                self.assertEqual(self.health.poisoned, "gil_enabled_after_load:demo.refused")
+                self.assertIn("compiled", [f["code"] for f in loader.last_findings])
+                self.assertFalse(self.marker.exists())
+                self.assertEqual(loader.active_plugins(), ())
 
     def test_fake_probe_checks_once_per_attempt_after_execution(self):
         probe = FakeGilProbe([False, True])
@@ -287,6 +348,138 @@ class LazyDaemonTests(unittest.TestCase):
             self.assertTrue(daemon.held_cgroup2_mount(99))
             read.assert_called_once_with("custom-table")
 
+    def test_mount_wrapper_pickle_and_signature(self):
+        check = daemon.held_cgroup2_mount
+        self.assertEqual(check.__name__, "held_cgroup2_mount")
+        self.assertEqual(check.__qualname__, "held_cgroup2_mount")
+        signature = inspect.signature(check)
+        self.assertEqual(list(signature.parameters), ["dir_fd", "mountinfo"])
+        self.assertIsNone(signature.parameters["mountinfo"].default)
+        self.assertIs(pickle.loads(pickle.dumps(check)), check)
+
+    def test_resend_uses_package_clock_and_live_bounds(self):
+        clock = mock.Mock()
+        clock.monotonic.return_value = 10
+        with mock.patch.object(daemon, "require_posix"), mock.patch.object(daemon, "time", clock):
+            service = daemon.Daemon(object(), object())
+            custom = daemon.Daemon(object(), object(), clock=lambda: 19)
+        self.assertIs(service.clock, clock.monotonic)
+        self.assertEqual(custom.clock(), 19)
+        with (mock.patch.object(daemon, "STOP_RESEND_BASE_S", 3),
+              mock.patch.object(daemon, "STOP_RESEND_MAX_S", 5)):
+            service._stop_send_failed("trial")
+            self.assertEqual(service._stop_resend["trial"], (13, 3))
+            service._stop_send_failed("trial")
+            self.assertEqual(service._stop_resend["trial"], (15, 5))
+
+    def test_recorded_kill_timeout_uses_package_default_and_instance_override(self):
+        with mock.patch.object(daemon, "require_posix"):
+            manager = daemon.SystemdUserManager()
+        unit = "recursion-run-demo.service"
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [10, 10, 10, 10, 11]
+        with (mock.patch.object(daemon, "RECORDED_KILL_WAIT_S", 0),
+              mock.patch.object(daemon, "time", clock),
+              mock.patch.object(manager, "_recorded_cgroup_live", return_value=True),
+              mock.patch.object(manager, "_kill_recorded_cgroup", return_value=True)):
+            self.assertIs(manager.recorded_cgroup_clear(unit, "/" + unit), False)
+            clock.sleep.assert_not_called()
+            manager.recorded_kill_wait_s = 1
+            self.assertIs(manager.recorded_cgroup_clear(unit, "/" + unit), False)
+            clock.sleep.assert_called_once_with(0.05)
+
+    def test_package_subprocess_drives_calls_and_exception_handling(self):
+        class ProcessError(Exception):
+            returncode = 5
+            stderr = "Unit demo not loaded"
+
+        with mock.patch.object(daemon, "require_posix"):
+            manager = daemon.SystemdUserManager()
+            service = daemon.Daemon(SimpleNamespace(all=lambda: []), manager)
+        runner = mock.Mock(side_effect=ProcessError)
+        replacement = SimpleNamespace(run=runner, CalledProcessError=ProcessError, SubprocessError=ProcessError)
+        with mock.patch.object(daemon, "subprocess", replacement):
+            with self.assertRaises(daemon.UnitNotLoaded):
+                manager.stop("demo")
+            runner.assert_called_once_with(["systemctl", "--user", "stop", "--", "demo"],
+                                           check=True, text=True, capture_output=True, timeout=15)
+            self.assertEqual(manager.observe("demo"), "unknown")
+            with mock.patch.object(daemon, "log") as log:
+                self.assertEqual(service.sweep(), [])
+                log.exception.assert_called_once()
+
+    def test_registry_uses_package_sqlite_json_and_run_id(self):
+        registry = object.__new__(daemon.Registry)
+        registry.path, registry.db, registry.lock = Path("unused"), None, threading.RLock()
+        registry.closed, registry._dir_durable = False, True
+        sql = mock.Mock()
+        with mock.patch.object(daemon, "sqlite3", sql):
+            registry._reopen()
+        sql.connect.assert_called_once_with(registry.path, check_same_thread=False, isolation_level=None)
+        registry.db.execute.return_value.fetchone.return_value = ("encoded",)
+        with mock.patch.object(daemon, "json") as codec:
+            codec.loads.return_value = {"cgroup": "/example"}
+            self.assertEqual(registry.control_identity("demo"), (True, "/example"))
+            self.assertEqual(registry.control_document("demo"), {"cgroup": "/example"})
+            self.assertEqual(codec.loads.call_args_list, [mock.call("encoded")] * 2)
+        with mock.patch.object(daemon, "RUN_ID") as pattern:
+            pattern.fullmatch.return_value = None
+            with self.assertRaises(ValueError):
+                registry.add("demo", "boot")
+            with self.assertRaises(ValueError):
+                registry.control_put("demo", "{}")
+            self.assertEqual(pattern.fullmatch.call_count, 2)
+
+    def test_package_terminal_state_and_cgroup_diagnostics(self):
+        registry = mock.Mock()
+        boot = mock.Mock()
+        run = daemon.Run("trial", "demo.service", True, "done", "boot", "")
+        with mock.patch.object(daemon, "require_posix"):
+            service = daemon.Daemon(registry, object(), boot_id=boot)
+        with (mock.patch.object(daemon, "TERMINAL", {"done"}),
+              mock.patch.object(daemon, "CGROUP_UNREAD", "unread"),
+              mock.patch.object(daemon, "CGROUP_UNRECORDED", "missing"),
+              mock.patch.object(daemon, "log")):
+            service._reconcile(run)
+            boot.assert_not_called()
+            registry.control_identity.return_value = (True, None)
+            self.assertEqual(service._recorded_cgroup_clear(run), (None, "missing"))
+            registry.control_identity.side_effect = ValueError
+            self.assertEqual(service._recorded_cgroup_clear(run), (None, "unread"))
+
+    def test_package_unit_slice_and_signal(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "custom.slice").mkdir()
+        group = "/custom.slice/demo.service"
+        with mock.patch.object(daemon, "require_posix"):
+            manager = daemon.SystemdUserManager(root)
+        with (mock.patch.object(daemon, "_SUPERVISED_SLICE", "custom.slice"),
+              mock.patch.object(daemon, "UNIT", daemon.re.compile(r"demo\.service"))):
+            self.assertEqual(manager._removal_directory("demo.service", group), root / group.lstrip("/"))
+        with (mock.patch.object(daemon, "signal") as signals,
+              mock.patch.object(daemon.os, "pidfd_open", return_value=42, create=True),
+              mock.patch.object(Path, "read_text", return_value="0::" + group),
+              mock.patch.object(daemon.os, "close") as close):
+            self.assertTrue(manager._kill_member(123, group))
+            signals.pidfd_send_signal.assert_called_once_with(42, signals.SIGKILL)
+            close.assert_called_once_with(42)
+
+    @unittest.skipUnless(LINUX, "POSIX registry and end record")
+    def test_package_schema_version_and_end_record(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = root / "runs" / "trial"
+        directory.mkdir(parents=True)
+        with (mock.patch.object(daemon, "SCHEMA_VERSION", 7),
+              mock.patch.object(daemon, "END_RECORD", "custom.json"),
+              mock.patch.object(daemon, "json", wraps=daemon.json) as codec):
+            registry = daemon.Registry(root)
+            self.addCleanup(registry.close)
+            registry.add("trial", "boot")
+            self.assertEqual(registry.db.execute("PRAGMA user_version").fetchone(), (7,))
+            daemon.Daemon(registry, object())._write_end_record("trial", {"exit": "done"})
+            codec.dump.assert_called_once()
+            self.assertEqual(codec.loads((directory / "custom.json").read_text()), {"exit": "done"})
+
     def test_lazy_logger_supports_both_assertlogs_forms(self):
         logger = lazy_logger("gv26a.test")
         self.assertIsInstance(logger, LazyLogger)
@@ -299,6 +492,157 @@ class LazyDaemonTests(unittest.TestCase):
         with self.assertLogs(logger, "ERROR") as captured:
             logger.error("error")
         self.assertEqual(captured.records[0].levelno, logging.ERROR)
+
+    def test_logger_mutations_and_patch_restoration(self):
+        lazy = lazy_logger("gv26a.mutations")
+        real = logging.getLogger(str(lazy))
+        self.addCleanup(real.setLevel, real.level)
+        self.addCleanup(setattr, real, "propagate", real.propagate)
+        self.addCleanup(setattr, real, "handlers", real.handlers)
+        handlers = [logging.NullHandler()]
+        lazy.handlers, lazy.propagate, lazy.level = handlers, False, logging.WARNING
+        self.assertIs(real.handlers, handlers)
+        self.assertIs(real.propagate, False)
+        self.assertEqual(real.level, logging.WARNING)
+        lazy.extra_flag = True
+        self.assertIs(real.extra_flag, True)
+        del lazy.extra_flag
+        self.assertFalse(hasattr(real, "extra_flag"))
+        original = real.error
+        with mock.patch.object(lazy, "error") as error:
+            self.assertIs(real.error, error)
+            real.error("patched")
+            error.assert_called_once_with("patched")
+        self.assertEqual(lazy.error, original)
+        self.assertEqual(real.error, original)
+        self.assertNotIn("error", vars(real))
+
+    def test_logger_round_trips_and_plain_name(self):
+        lazy = lazy_logger(lazy_logger("gv26a.roundtrip"))
+        self.assertIs(type(lazy._name), str)
+        for resolved in (False, True):
+            if resolved:
+                real = lazy._resolve()
+                self.assertIs(type(real.name), str)
+            for clone in (copy.copy(lazy), copy.deepcopy(lazy), pickle.loads(pickle.dumps(lazy))):
+                self.assertIsInstance(clone, LazyLogger)
+                self.assertEqual(clone, lazy)
+                self.assertIsNone(clone._logger)
+                self.assertIs(clone._resolve(), logging.getLogger(str(lazy)))
+            self.assertEqual(lazy._logger is not None, resolved)
+
+    def test_logger_with_uninitialized_slots(self):
+        lazy = str.__new__(LazyLogger, "gv26a.slots")
+        for name in ("_name", "_logger", "__deepcopy__"):
+            with self.assertRaises(AttributeError):
+                getattr(lazy, name)
+        self.assertIs(lazy._resolve(), logging.getLogger(str(lazy)))
+        del lazy._logger
+        self.assertIs(lazy._resolve(), logging.getLogger(str(lazy)))
+
+    def test_pickle_record_when_lazy_name_enters_logging_first(self):
+        lazy = lazy_logger("gv26a.record")
+        with self.assertLogs(lazy, "WARNING") as captured:
+            logging.getLogger(lazy).warning("warning %d", 42)
+        record, = captured.records
+        self.assertIsInstance(record.name, LazyLogger)
+        restored = pickle.loads(pickle.dumps(record))
+        self.assertEqual(restored.name, lazy)
+        self.assertEqual(restored.getMessage(), "warning 42")
+
+    def test_concurrent_logger_resolution(self):
+        lazy = lazy_logger("gv26a.concurrent")
+        results = _concurrent_reads(lambda _: lazy._resolve())
+        real = logging.getLogger(str(lazy))
+        self.assertIs(type(real.name), str)
+        self.assertIs(lazy._logger, real)
+        for result in results:
+            self.assertIs(result, real)
+
+
+class LazyExportTests(unittest.TestCase):
+    def test_publish_proxy_type_checks_and_patch_restoration(self):
+        from recursion_core.daemon import _crossos_store, _win32_result_publish
+
+        store = _crossos_store
+        if os.name == "nt":
+            # Exercise the POSIX branch without replacing the installed module.
+            with mock.patch.object(os, "name", "posix"):
+                store = _fresh_module(store)
+        proxy = store.RenameCapableTempFile
+        real = _win32_result_publish.RenameCapableTempFile
+        self.assertIsInstance(proxy, store._LazyPublishImport)
+
+        class Child(real):
+            pass
+
+        self.assertIsInstance(proxy(0), real)
+        self.assertIsInstance(Child(0), proxy)
+        self.assertNotIsInstance(object(), proxy)
+        self.assertTrue(issubclass(Child, proxy))
+        self.assertFalse(issubclass(int, proxy))
+        original = real.discard_renamed
+        with mock.patch.object(proxy, "discard_renamed") as patched:
+            self.assertIs(real.discard_renamed, patched)
+        self.assertIs(proxy.discard_renamed, original)
+        self.assertIs(real.discard_renamed, original)
+
+    def test_copied_constants_match_their_owners(self):
+        from recursion_core.control import credentials, scopes
+        from recursion_core.gui import client as gui_client, hooks as gui_hooks
+        from recursion_core.hostos import persistence
+        from recursion_core.win32 import lock, paths
+
+        self.assertEqual(scopes.PAGE_PRINCIPAL_ID, credentials.PAGE_DEVICE_ID)
+        self.assertEqual(persistence.WIN32_LOCK_NAME, lock.LOCK_NAME)
+        self.assertEqual(persistence.WIN32_STATE_NAME, paths.STATE_NAME)
+        self.assertEqual(gui_hooks.PAGE_CONTROL, gui_client.PAGE_CONTROL)
+
+    def test_route_starter_and_engine_share_lazy_lineage(self):
+        from recursion_core.daemon import _crossos_routes as routes, _mcp_endpoint as endpoint
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        factory = mock.Mock()
+        control = mock.Mock()
+        starter, server = routes.build_crossos_route_starter(
+            state_dir=root, runtime_dir=root, routes=None, routes_config=None,
+            environ={"RECURSION_LOOP_LOCAL_ENGINE": "test"}, credentials=None,
+            hooks=SimpleNamespace(engines={"recursion_loop": factory}), daemon=SimpleNamespace(manager=None),
+            kill_tree=None, reconciler=None, starter=mock.Mock(), control=control,
+            clock=lambda: 0, control_socket=None,
+        )
+        self.addCleanup(server.close)
+        scoped_api = factory.call_args.kwargs["mcp_api"]
+        self.assertIsNone(scoped_api._handler)
+        lineage = starter._lineage_provider()
+        self.assertIsInstance(lineage, endpoint.RunLineageStore)
+        self.assertIs(lineage, scoped_api._engine_handler.lineage)
+        self.assertIs(lineage, scoped_api._lineage)
+        self.assertIs(lineage.grants, starter._grants)
+        self.assertIs(starter._lineage_provider(), lineage)
+
+    def test_concurrent_first_lineage_and_handler_reads_construct_once(self):
+        from recursion_core.daemon import _crossos_routes as routes, _mcp_endpoint as endpoint
+
+        control = object()
+        grants = routes.RunCallerGrantStore()
+        scoped_api = routes._ScopedMcpAPI(control, grants=grants)
+
+        def read(index):
+            if index % 2:
+                return scoped_api._lineage, scoped_api._engine_handler
+            handler = scoped_api._engine_handler
+            return scoped_api._lineage, handler
+
+        with (mock.patch.object(endpoint, "RunLineageStore", wraps=endpoint.RunLineageStore) as make_store,
+              mock.patch.object(endpoint, "EngineMcpHandler", wraps=endpoint.EngineMcpHandler) as make_handler):
+            pairs = _concurrent_reads(read)
+            make_store.assert_called_once_with(grants=grants)
+            make_handler.assert_called_once_with(control, lineage=pairs[0][0])
+        for lineage, handler in pairs:
+            self.assertIs(handler, scoped_api._engine_handler)
+            self.assertIs(lineage, handler.lineage)
+            self.assertIs(lineage, scoped_api._lineage)
 
 
 class ColdImportTests(unittest.TestCase):
@@ -313,12 +657,54 @@ class ColdImportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_facade_import(self):
-        self._cold("import recursion_core.daemon", (
-            "logging", "traceback", "_colorize", "dataclasses", "inspect", "sqlite3", "subprocess",
+        self._cold("""
+            from recursion_core import daemon
+            assert not {"subprocess", "time", "json", "signal", "sqlite3"}.intersection(vars(daemon))
+        """, (
+            "logging", "traceback", "_colorize", "dataclasses", "inspect", "sqlite3", "subprocess", "json", "signal",
             "recursion_core.daemon._local_endpoint_win32", "recursion_core.win32",
             "recursion_core.daemon._state", "recursion_core.daemon._registry", "recursion_core.daemon._daemon",
             "recursion_core.daemon._cgroup", "recursion_core.daemon._systemd",
         ))
+
+    def test_unresolved_logger_copies_stay_cold(self):
+        self._cold("""
+            import copy, pickle
+            from recursion_core._lazy_log import LazyLogger, lazy_logger
+            lazy = lazy_logger("gv26a.cold")
+            for clone in (copy.copy(lazy), copy.deepcopy(lazy), pickle.loads(pickle.dumps(lazy))):
+                assert isinstance(clone, LazyLogger) and clone == lazy
+                assert clone._logger is None
+            assert lazy._logger is None
+        """, ("logging",))
+
+    def test_lazy_dir_does_not_resolve_exports(self):
+        self._cold("""
+            from recursion_core.daemon import _crossos_killtree, _crossos_registry, _local_endpoint
+            from recursion_core.events import db
+            for module, name in ((_crossos_killtree, "IsolatedProcess"), (_crossos_registry, "linux_boot_id"),
+                                 (_local_endpoint, "fast_win32_read_verified_endpoint"), (db, "LOG")):
+                assert name in dir(module), name
+                assert name not in vars(module), name
+        """, ("recursion_core.daemon._crossos_proc", "recursion_core.daemon._local_endpoint_win32", "logging"))
+
+    def test_runtime_annotations_stay_cold(self):
+        self._cold("""
+            import inspect, typing
+            from recursion_core.control.scopes import Authorizer
+            from recursion_core.daemon._crossos_proc import IsolatedProcess
+            from recursion_core.daemon._crossos_routes import _ScopedMcpAPI
+            from recursion_core.hostos.persistence import _map_win32_refusal
+            for func, name in ((IsolatedProcess.__init__, "process"), (_map_win32_refusal, "exc"),
+                               (Authorizer.__init__, "credentials"), (_ScopedMcpAPI.__init__, "lineage")):
+                hints = typing.get_type_hints(func)
+                signature = inspect.signature(func, eval_str=True)
+                assert hints[name] is signature.parameters[name].annotation is typing.Any, func
+            claim = IsolatedProcess.claim
+            result = inspect.signature(claim, eval_str=True).return_annotation
+            assert result == typing.get_type_hints(claim)["return"] == tuple[typing.Any, int | None, int | None]
+        """, ("subprocess", "recursion_core.win32", "recursion_core.control.credentials",
+              "recursion_core.daemon._mcp_endpoint"))
 
     def test_runtime_import(self):
         self._cold("import recursion_core.daemon.crossos_runtime", (

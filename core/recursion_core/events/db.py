@@ -122,6 +122,8 @@ try:
 except ImportError:          # Windows: the daemon does not run there. The fake does, and needs no lock file.
     fcntl = None
 
+def __dir__(): return sorted(set(globals()) | {'LOG'})
+
 def __getattr__(name):
     if name != 'LOG':
         raise AttributeError(name)
@@ -199,7 +201,6 @@ _READ_ONLY = type(type.__dict__)  # types.MappingProxyType, with no new import: 
 def _dotted(version: tuple[int, ...]) -> str:
     return '.'.join(str(part) for part in version)
 
-
 def load_sqlite_wal_table(path=SQLITE_WAL_TABLE_FILE) -> dict:
     """The table of SQLite releases that carry the WAL-reset repair, read from ``path`` and checked whole.
 
@@ -275,7 +276,6 @@ def load_sqlite_wal_table(path=SQLITE_WAL_TABLE_FILE) -> dict:
         seen.add(line)
         rows.append((line, patch, reason(where, row.get('reason'))))
     return {'first': first, 'repaired_from': repaired_from, 'rows': tuple(rows)}
-
 
 SQLITE_WAL_TABLE = load_sqlite_wal_table()  # read once, when the module is loaded
 SQLITE_WAL_FIRST = SQLITE_WAL_TABLE['first']                  # WAL, and the bug with it, begins here

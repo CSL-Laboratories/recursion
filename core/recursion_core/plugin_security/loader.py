@@ -43,7 +43,7 @@ from .manifest import (
     _bound_developer_key, effective_permissions, parse_manifest,
 )
 from .signing import key_id
-from .runtime import GilProbe
+from .runtime import GilProbe, should_run_pre_exec_gil_gate
 
 __all__ = ["CoreHealth", "LoadedPlugin", "PluginLoader"]
 
@@ -765,7 +765,7 @@ class PluginLoader:
 
     def _activate(self, manifest: Manifest, trust, kid, label, perms, code, findings,
                   package_verified: bool = False, dev_kid: str | None = None) -> LoadedPlugin:
-        if isinstance(self._gil, GilProbe) and self._gil_gate(manifest.plugin_id, findings):
+        if should_run_pre_exec_gil_gate(self._gil) and self._gil_gate(manifest.plugin_id, findings):
             raise Refused("core_poisoned_gil_enabled", manifest.plugin_id)
         before = set(sys.modules)
         module = types.ModuleType("csl_plugin_" + manifest.plugin_id.replace(".", "_").replace("-", "_"))

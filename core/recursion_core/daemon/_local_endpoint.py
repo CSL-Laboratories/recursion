@@ -33,13 +33,15 @@ _WIN32_HELPERS = ("cached_native_allowed_owners", "cached_protected_sddl", "fast
 _endpoint = sys.modules[__name__]
 
 
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(_WIN32_HELPERS))
+
+
 def __getattr__(name: str) -> Any:
     if name not in _WIN32_HELPERS:
         raise AttributeError(name)
-    from ._local_endpoint_win32 import (
-        cached_native_allowed_owners, cached_protected_sddl, fast_win32_read_verified_endpoint,
-    )
-    return globals().setdefault(name, locals()[name])
+    from . import _local_endpoint_win32
+    return globals().setdefault(name, getattr(_local_endpoint_win32, name))
 
 
 try:

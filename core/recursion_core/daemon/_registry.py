@@ -11,7 +11,8 @@ import time
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from . import RUN_ID, SCHEMA_VERSION, _override
+from recursion_core import daemon
+from . import _override
 from ._state import (
     RegistryIntegrityError, Run, _create_private_file, _fsync_file, _pid_is_gone,
     _require_private_dir, _sync_directory, log, require_posix,
@@ -67,7 +68,7 @@ class Registry:
         self._dir_durable = True
         try:
             self._reopen()
-        except sqlite3.Error as exc:
+        except _override("sqlite3", sqlite3).Error as exc:
             raise RegistryIntegrityError('registry is not open') from exc
         self._seal_files()
 
@@ -130,7 +131,7 @@ class Registry:
         _override("_create_private_file", _create_private_file)(tmp)
         with ExitStack() as cleanup:
             cleanup.callback(self._discard, tmp)
-            dest = sqlite3.connect(tmp, check_same_thread=False, isolation_level=None)
+            dest = _override("sqlite3", sqlite3).connect(tmp, check_same_thread=False, isolation_level=None)
             cleanup.enter_context(closing(dest))
             dest.execute('PRAGMA synchronous=FULL')
             # No rollback journal and no WAL sidecar. The temp file is discarded
@@ -170,10 +171,10 @@ class Registry:
         try:
             dest.execute('BEGIN IMMEDIATE')
             dest.execute(_RUNS_TABLE)
-            dest.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+            dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
             dest.execute('COMMIT')
-            if dest.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
-                dest.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+            if dest.execute('PRAGMA user_version').fetchone()[0] != daemon.SCHEMA_VERSION:
+                dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
             self._require_intact(dest)
             dest.close()
             dest = None
@@ -211,19 +212,20 @@ class Registry:
             raise RegistryIntegrityError('torn or partial registry')
         import urllib.parse
         uri = 'file:' + urllib.parse.quote(path.resolve().as_posix(), safe='/') + '?mode=ro'
+        sql = _override("sqlite3", sqlite3)
         try:
-            conn = sqlite3.connect(uri, uri=True)
-        except sqlite3.DatabaseError as exc:
+            conn = sql.connect(uri, uri=True)
+        except sql.DatabaseError as exc:
             raise RegistryIntegrityError('torn or partial registry') from exc
         try:
             try:
                 verdict = conn.execute('PRAGMA integrity_check').fetchone()
-            except sqlite3.DatabaseError as exc:
+            except sql.DatabaseError as exc:
                 raise RegistryIntegrityError('torn or partial registry') from exc
             if not verdict or verdict[0] != 'ok':
                 raise RegistryIntegrityError('torn or partial registry')
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version != SCHEMA_VERSION:
+            if version != daemon.SCHEMA_VERSION:
                 if version == 0:
                     raise RegistryIntegrityError('torn or partial registry')
                 raise RuntimeError(f'Unknown registry schema {version}; refusing to guess')
@@ -266,21 +268,22 @@ class Registry:
         """
         conn = self.db
         if conn is not None:
+            sql = _override("sqlite3", sqlite3)
             try:
                 conn.execute('PRAGMA query_only=OFF')
                 row = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
             except BaseException as exc:
                 try:
                     conn.execute('PRAGMA query_only=ON')
-                except sqlite3.Error:
+                except sql.Error:
                     pass
-                if not isinstance(exc, sqlite3.Error):
+                if not isinstance(exc, sql.Error):
                     raise
                 raise RegistryIntegrityError('registry checkpoint failed') from exc
             if row is None or row[0]:
                 try:
                     conn.execute('PRAGMA query_only=ON')
-                except sqlite3.Error:
+                except sql.Error:
                     pass
                 raise RegistryIntegrityError('registry checkpoint did not finish')
             try:
@@ -302,14 +305,15 @@ class Registry:
             self.db = None
         if drop_sidecars:
             self._drop_live_sidecars()
+        sql = _override("sqlite3", sqlite3)
         try:
             with ExitStack() as cleanup:
-                conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+                conn = sql.connect(self.path, check_same_thread=False, isolation_level=None)
                 cleanup.enter_context(closing(conn))
                 conn.execute('PRAGMA synchronous=FULL')
                 conn.execute('PRAGMA query_only=ON')
                 cleanup.pop_all()
-        except sqlite3.Error as exc:
+        except sql.Error as exc:
             self.db = None
             self._open_error = exc
             raise
@@ -328,7 +332,7 @@ class Registry:
         if self.db is None:
             try:
                 self._reopen()
-            except sqlite3.Error as exc:
+            except _override("sqlite3", sqlite3).Error as exc:
                 raise RegistryIntegrityError('registry is not open') from exc
         self._require_dir_durable()
 
@@ -353,11 +357,11 @@ class Registry:
                 except BaseException:
                     try:
                         dest.execute('ROLLBACK')
-                    except sqlite3.Error:
+                    except _override("sqlite3", sqlite3).Error:
                         pass
                     raise
-                if dest.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
-                    dest.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                if dest.execute('PRAGMA user_version').fetchone()[0] != daemon.SCHEMA_VERSION:
+                    dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
                 self._require_intact(dest)
                 dest.close()
                 dest = None
@@ -374,7 +378,7 @@ class Registry:
                 self._require_dir_durable()
                 try:
                     self._reopen()
-                except sqlite3.Error as exc:
+                except _override("sqlite3", sqlite3).Error as exc:
                     self.db = None
                     self._open_error = exc
                     raise RegistryIntegrityError('registry reopen failed') from exc
@@ -387,9 +391,9 @@ class Registry:
                 raise
 
     def add(self, run_id, boot_id):
-        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
-        now = time.time()
+        now = _override("time", time).time()
         with self._write() as db:
             db.execute('INSERT INTO runs VALUES (?, ?, 0, ?, ?, ?, ?, ?)',
                        (run_id, f'recursion-run-{run_id}.service', 'starting',
@@ -419,7 +423,7 @@ class Registry:
             cursor = db.execute(
                 "UPDATE runs SET stop=1, updated=?, state=CASE WHEN state IN "
                 "('terminated', 'lost_reboot') THEN state ELSE 'stopping' END "
-                "WHERE run_id=?", (time.time(), run_id))
+                "WHERE run_id=?", (_override("time", time).time(), run_id))
             if cursor.rowcount != 1:
                 raise KeyError(run_id)
 
@@ -433,14 +437,14 @@ class Registry:
             db.execute("UPDATE runs SET state=CASE WHEN stop=1 AND ?='running' "
                        "THEN 'stopping' ELSE ? END, detail=?, updated=? WHERE run_id=? "
                        "AND state NOT IN ('terminated', 'lost_reboot')",
-                       (value, value, detail[:500], time.time(), run_id))
+                       (value, value, detail[:500], _override("time", time).time(), run_id))
 
     # Control-API run records (CSL-798 record shape), one JSON document per run. They share
     # this file and its publish discipline, so a control record and the run row it belongs
     # to are covered by the same fsync, rename and directory-fsync barrier. The table is
     # additive: SCHEMA_VERSION stays 1 and a daemon that predates it ignores the table.
     def control_put(self, run_id, document):
-        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
         if not isinstance(document, str):
             raise ValueError('control record must be a JSON string')
@@ -473,7 +477,7 @@ class Registry:
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             return False, None
-        record = json.loads(row[0])
+        record = _override("json", json).loads(row[0])
         group = record.get('cgroup') if isinstance(record, dict) else False
         if group is None or group == '':
             return True, None
@@ -502,7 +506,7 @@ class Registry:
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             return None
-        record = json.loads(row[0])
+        record = _override("json", json).loads(row[0])
         if not isinstance(record, dict):
             raise ValueError('control record is not an object')
         return record

@@ -15,8 +15,9 @@ reviewed or accepted. The user daemon calls it (see "Called by the daemon" below
   revoked or colliding developer key, is refused `signature_invalid`) or `REQUIRE_SIGNED`
   (only a signature that verifies under a trusted, non-revoked key runs; none is
   `signature_missing`). `doctor()` never refuses on it. Verified is a label, not a
-  gate. Before executing plugin bytecode the loader checks the real `GilProbe`
-  and refuses to run top-level code if the GIL is on. It checks again after
+  gate. Before executing plugin bytecode the loader checks every probe and
+  refuses to run top-level code if the GIL is on. Only the legacy test double
+  `tests.support.FakeGilProbe` skips this first check. The loader checks after
   every load attempt to catch C extensions that enable the GIL during import.
   Either check poisons the core if the GIL is on. A key revoked while
   plugins run (host op `key.revoke`) turns off `order` for every active plugin under

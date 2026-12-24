@@ -265,7 +265,7 @@ class _BoundScopedMcpAPI:
 class _ScopedMcpAPI:
     """Local MCP capabilities with daemon-authoritative per-run grant lineage enforcement."""
 
-    def __init__(self, control, *, lineage: RunLineageStore | None = None,
+    def __init__(self, control, *, lineage: Any = None,
                  grants: RunCallerGrantStore | None = None) -> None:
         self._control, self._grants, self._initial_lineage = control, grants, lineage
         self._handler, self._lock = None, threading.Lock()

@@ -438,10 +438,8 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
         raise
 
 
-_DARWIN_HELPERS = (
-    "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
-    "darwin_read_create_time", "darwin_waitid_exited_nowait",
-)
+_DARWIN_GROUP_HELPERS = ("darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant")
+_DARWIN_HELPERS = (*_DARWIN_GROUP_HELPERS, "darwin_read_create_time", "darwin_waitid_exited_nowait")
 
 
 _process = sys.modules[__name__]
@@ -547,7 +545,7 @@ class IsolatedProcess:
     def __init__(
         self,
         *,
-        process: subprocess.Popen[Any],
+        process: Any,
         job_handle: int | None,
         pgid: int | None,
         create_time: str | None = None,
@@ -564,8 +562,8 @@ class IsolatedProcess:
         self._lock = threading.Lock()
         self._claimed = False
 
-    def claim(self) -> tuple[subprocess.Popen[Any], int | None, int | None]:
-        """Atomically transfer OS isolation ownership once to ``CrossOSKillTree``."""
+    def claim(self) -> tuple[Any, int | None, int | None]:
+        """Atomically transfer the Popen object, job handle and pgid once to ``CrossOSKillTree``."""
         with self._lock:
             if self._claimed:
                 raise RuntimeError("isolated_process_already_claimed")
@@ -709,8 +707,7 @@ __all__ = [
     "_win32_apis",
     "close_proc_pipes",
     "close_win32_job",
-    "darwin_pgroup_has_no_live_members",
-    "darwin_pgroup_has_verified_descendant",
+    *_DARWIN_GROUP_HELPERS,
     "linux_boot_id",
     "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",

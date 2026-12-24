@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from recursion_core import daemon
-from . import RECORDED_KILL_WAIT_S, UNIT, _SUPERVISED_SLICE, _override
+from . import _override
 from ._cgroup import held_cgroup2_mount, held_leaf_gone, read_held_cgroup
 from ._daemon import UnitNotLoaded
 from ._state import require_posix
@@ -22,6 +22,13 @@ _OBSERVED = ('LoadState', 'ActiveState', 'SubState', 'ControlGroup', 'Job', 'Inv
              'ExecMainStartTimestampMonotonic', 'MainPID')
 
 
+class _RecordedKillWait:
+    """Read the package default unless the manager overrides it."""
+
+    def __get__(self, instance, owner):
+        return daemon.RECORDED_KILL_WAIT_S
+
+
 class SystemdUserManager:
     """Independent transient user services: no PartOf/BindsTo daemon relationship."""
     def __init__(self, cgroup_root=Path('/sys/fs/cgroup')):
@@ -29,7 +36,8 @@ class SystemdUserManager:
         self.cgroup_root = cgroup_root
 
     def _call(self, argv):
-        return subprocess.run(argv, check=True, text=True, capture_output=True, timeout=15).stdout
+        return _override("subprocess", subprocess).run(
+            argv, check=True, text=True, capture_output=True, timeout=15).stdout
 
     def start(self, unit, argv):
         if not argv:
@@ -41,7 +49,7 @@ class SystemdUserManager:
     def stop(self, unit):
         try:
             self._call(['systemctl', '--user', 'stop', '--', unit])
-        except subprocess.CalledProcessError as exc:
+        except _override("subprocess", subprocess).CalledProcessError as exc:
             # systemctl exits 5 with "Failed to stop <unit>: Unit <unit> not loaded." for a
             # unit systemd has no record of. Anything else stays a plain stop failure.
             if exc.returncode == 5 and f'Unit {unit} not loaded' in (exc.stderr or ''):
@@ -210,7 +218,7 @@ class SystemdUserManager:
             return None
         return False
 
-    recorded_kill_wait_s = RECORDED_KILL_WAIT_S
+    recorded_kill_wait_s = _RecordedKillWait()
 
     def recorded_cgroup_clear(self, unit, group):
         """Read the cgroup a run was recorded with, for a unit systemd no longer knows.
@@ -225,20 +233,21 @@ class SystemdUserManager:
         in this cgroup. The subtree is then re-read until it is empty or the wait runs out.
         """
         if (not isinstance(group, str) or not group.startswith('/') or '..' in Path(group).parts
-                or not UNIT.fullmatch(unit) or Path(group).name != unit):
+                or not daemon.UNIT.fullmatch(unit) or Path(group).name != unit):
             return None
         directory = self.cgroup_root / group.lstrip('/')
         live = self._recorded_cgroup_live(directory, group)
         if live is not True or not self._kill_recorded_cgroup(directory, group):
             return None if live is None else not live
-        deadline = time.monotonic() + self.recorded_kill_wait_s
+        clock = _override("time", time)
+        deadline = clock.monotonic() + self.recorded_kill_wait_s
         while True:
             live = self._recorded_cgroup_live(directory, group)
             if live is False:
                 return True
-            if time.monotonic() >= deadline:
+            if clock.monotonic() >= deadline:
                 return None if live is None else False
-            time.sleep(0.05)
+            clock.sleep(0.05)
 
     def _identity_matches(self, info, identity):
         """True when no inode was recorded, or ``info`` is that inode. A bad identity is doubt."""
@@ -273,13 +282,13 @@ class SystemdUserManager:
         if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             return None
         if (not isinstance(group, str) or not group.startswith('/') or '\x00' in group
-                or '..' in Path(group).parts or not UNIT.fullmatch(unit)
+                or '..' in Path(group).parts or not daemon.UNIT.fullmatch(unit)
                 or Path(group).name != unit):
             return None
         parts = [part for part in group.split('/') if part]
         if not parts or any(part in ('.', '..') for part in parts):
             return None
-        if _SUPERVISED_SLICE not in parts[:-1]:
+        if daemon._SUPERVISED_SLICE not in parts[:-1]:
             return None
         directory = root
         try:
@@ -477,7 +486,8 @@ class SystemdUserManager:
             paths = [line.split(':', 2)[-1] for line in lines if line.startswith('0::')]
             if not any(path == group or path.startswith(group + '/') for path in paths):
                 return False  # the number was reused, or the cgroup file is not the kernel's
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            signals = _override("signal", signal)
+            signals.pidfd_send_signal(fd, signals.SIGKILL)
             return True
         except OSError:
             return False
@@ -488,7 +498,7 @@ class SystemdUserManager:
         """Attest the unit's processes are gone. A scripted observe() string is not this."""
         try:
             return self.observe(unit) in ('empty', 'gone')
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
             return False
 
     def observe(self, unit):
@@ -509,7 +519,7 @@ class SystemdUserManager:
         try:
             text = self._call(['systemctl', '--user', 'show', '--property=' + ','.join(_OBSERVED), '--', unit])
             props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
             return 'unknown'
         return self._observed(props)
 
@@ -544,7 +554,7 @@ class SystemdUserManager:
                 return 'empty'
             if populated == '1' and props.get('ActiveState') == 'active':
                 return 'running'
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
             pass
         return 'unknown'
 
@@ -563,7 +573,7 @@ class SystemdUserManager:
             return {}
         try:
             text = self._call(['systemctl', '--user', 'show', '--property=Id,' + ','.join(_OBSERVED), '--', *units])
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
             return {}
         wanted, shown, twice = set(units), {}, set()
         for block in text.split('\n\n'):

@@ -296,7 +296,7 @@ def _validate_lock_name(name: object) -> str:
     return name
 
 
-def _map_win32_refusal(exc: Win32Refused) -> PersistenceRefused:
+def _map_win32_refusal(exc: Any) -> PersistenceRefused:
     reason = exc.reason
     code = "unavailable" if reason in _WIN32_UNAVAILABLE else ("request_invalid" if reason in _WIN32_INVALID else "scope_refused")
     return PersistenceRefused(code, reason, reason)
@@ -780,9 +780,9 @@ def __dir__() -> list[str]:
 
 def __getattr__(name: str) -> Any:
     if name in _WIN32_EXPORTS:
-        from recursion_core.win32 import UserLock, Win32Refused
+        from recursion_core import win32
         from recursion_core.win32 import paths
-        value = locals()[name] if name in ("UserLock", "Win32Refused") else getattr(paths, name.removeprefix("win32_"))
+        value = getattr(win32, name) if name in ("UserLock", "Win32Refused") else getattr(paths, name.removeprefix("win32_"))
         return globals().setdefault(name, value)
     if name not in _LAZY_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

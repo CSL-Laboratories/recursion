@@ -10,10 +10,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from . import (
-    CGROUP_UNREAD, CGROUP_UNRECORDED, END_RECORD, RUN_ID, STOP_RESEND_BASE_S,
-    STOP_RESEND_MAX_S, TERMINAL, UNIT, _override,
-)
+from recursion_core import daemon
+from . import _override
 from ._state import _fsync_dir, end_words, log, read_boot_id, require_posix
 
 if TYPE_CHECKING:
@@ -56,6 +54,8 @@ class Daemon:
             if clock is not time.monotonic:
                 raise PortError('pass a clock or ports, not both: the ports carry the clock')
             clock = ports.clock.monotonic
+        elif clock is time.monotonic:
+            clock = _override("time", time).monotonic
         self.registry, self.manager, self.boot_id = registry, manager, boot_id
         self.lock = threading.RLock()
         self.closed = False
@@ -173,11 +173,11 @@ class Daemon:
 
     def _stop_send_failed(self, run_id):
         held = self._stop_resend.get(run_id)
-        wait = STOP_RESEND_BASE_S if held is None else min(held[1] * 2, STOP_RESEND_MAX_S)
+        wait = daemon.STOP_RESEND_BASE_S if held is None else min(held[1] * 2, daemon.STOP_RESEND_MAX_S)
         self._stop_resend[run_id] = (self.clock() + wait, wait)
 
     def _reconcile(self, run, detail='', send_stop=False, cgroup=None, observed=None):
-        if run.state in TERMINAL:
+        if run.state in daemon.TERMINAL:
             self._stop_resend.pop(run.run_id, None)
             return
         boot = self.boot_id()
@@ -197,7 +197,7 @@ class Daemon:
                     stopped = True
                 except UnitNotLoaded:
                     not_loaded = True
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, _override("subprocess", subprocess).SubprocessError):
                     self._stop_send_failed(run.run_id)
                     raise
                 self._stop_resend.pop(run.run_id, None)
@@ -234,7 +234,7 @@ class Daemon:
                     detail = detail or unread
             state = {'running': 'stopping' if run.stop_requested else 'running',
                      'empty': 'terminated'}.get(observation, 'unknown')
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, _override("subprocess", subprocess).SubprocessError) as exc:
             state, detail = 'unknown', detail or f'{type(exc).__name__}: {exc}'
         # 'empty' from a scripted observe(), or a unit name that is already gone,
         # is not termination while a listener is still attested alive.
@@ -277,7 +277,7 @@ class Daemon:
         A run with no directory of its own keeps its end in the row's detail only. A link is never
         followed, and a write that fails is logged, never raised.
         """
-        if not RUN_ID.fullmatch(run_id):
+        if not daemon.RUN_ID.fullmatch(run_id):
             return
         run_dir = Path(self.registry.directory) / 'runs' / run_id
         try:
@@ -286,7 +286,7 @@ class Daemon:
             return
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             return
-        tmp = run_dir / (END_RECORD + '.tmp')
+        tmp = run_dir / (daemon.END_RECORD + '.tmp')
         try:
             try:
                 os.unlink(tmp)
@@ -294,10 +294,10 @@ class Daemon:
                 pass
             fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(end, handle, sort_keys=True)
+                _override("json", json).dump(end, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, run_dir / END_RECORD)
+            os.replace(tmp, run_dir / daemon.END_RECORD)
             _override("_fsync_dir", _fsync_dir)(run_dir)  # the rename is durable only once the run's folder is
         except (OSError, TypeError, ValueError) as exc:
             _override("log", log).error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
@@ -326,11 +326,11 @@ class Daemon:
             recorded, group = self.registry.control_identity(run.run_id)
         except ValueError:
             _override("log", log).exception('control record of %s is unreadable; its cgroup was not walked', run.run_id)
-            return None, CGROUP_UNREAD
+            return None, daemon.CGROUP_UNREAD
         paths = [path for path in dict.fromkeys((group, cgroup)) if path is not None]
         if not paths:
-            return (None, CGROUP_UNRECORDED) if recorded else (True, '')
-        return self._walk_cgroups(run, paths), CGROUP_UNREAD
+            return (None, daemon.CGROUP_UNRECORDED) if recorded else (True, '')
+        return self._walk_cgroups(run, paths), daemon.CGROUP_UNREAD
 
     def _walk_cgroups(self, run, paths):
         """The manager's walk over each of ``paths``: False if any holds a live process, else
@@ -361,7 +361,7 @@ class Daemon:
         """One bulk read for non-terminal, non-stopped systemd runs; {} when unavailable or on error."""
         from ._in_process_launcher import owns_in_process_run
         many = getattr(self.manager, 'observe_many', None)
-        units = [r.unit for r in runs if r.state not in TERMINAL and not r.stop_requested and not owns_in_process_run(self, r)]
+        units = [r.unit for r in runs if r.state not in daemon.TERMINAL and not r.stop_requested and not owns_in_process_run(self, r)]
         if not callable(many) or not units:
             return {}
         try:
@@ -386,17 +386,17 @@ class Daemon:
             # Units of live (non-terminal) runs are left alone. Terminal runs' leftover
             # units and unknown units in the reserved namespace are stopped; unrelated
             # user services are never touched.
-            live = {r.unit for r in runs if r.state not in TERMINAL}
+            live = {r.unit for r in runs if r.state not in daemon.TERMINAL}
             try:
                 owned = self.manager.owned_units()
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, _override("subprocess", subprocess).SubprocessError):
                 _override("log", log).exception('listing run units failed; orphans not swept this pass')
                 owned = set()
             for unit in sorted(owned - live):
-                if UNIT.fullmatch(unit):
+                if daemon.UNIT.fullmatch(unit):
                     try:
                         self.manager.stop(unit)
-                    except (OSError, subprocess.SubprocessError):
+                    except (OSError, _override("subprocess", subprocess).SubprocessError):
                         _override("log", log).exception('stopping orphan %s failed', unit)
             return runs
 

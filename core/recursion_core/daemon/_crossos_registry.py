@@ -36,6 +36,8 @@ _PROC_EXPORTS = frozenset((
 ))
 _proc = sys.modules[__name__]  # Resolve through the module to honor patched process helpers.
 
+def __dir__(): return sorted(set(globals()) | _PROC_EXPORTS)
+
 def __getattr__(name):
     if name not in _PROC_EXPORTS:
         raise AttributeError(name)
@@ -66,12 +68,10 @@ def _observed_row(meta: dict | None) -> CrossOSObservedRow | None:
     return CrossOSObservedRow(obs["state"], str(obs.get("detail", "")), str(obs.get("unit") or meta.get("cgroup") or ""),
                               bool(obs.get("stop_requested")), ec)
 
-
 def _read_observed(registry, run_id: str) -> CrossOSObservedRow | None:
     if callable(getattr(type(registry), "get_meta_observed", None)):
         return registry.get_meta_observed(run_id)
     return _observed_row(registry.get_meta(run_id))
-
 
 def _read_field(registry, run_id: str, field: str) -> Any:
     if callable(getattr(type(registry), "get_meta_field", None)):

@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import types
 from collections.abc import Callable
+from typing import Any
 
 from recursion_core._lazy_log import lazy_logger
 
@@ -214,7 +215,7 @@ def _has_declared_grant(principal):
 class Authorizer:
     """``authorizer(principal, method, params) -> None | ("scope_refused", detail)``. See the module text."""
 
-    def __init__(self, *, scope_of: Callable[[str], str | None], credentials: CredentialStore | None = None,
+    def __init__(self, *, scope_of: Callable[[str], str | None], credentials: Any = None,
                  run_record: Callable[[str], dict | None] | None = None,
                  in_subtree: Callable[[str, str], bool] = _same_session,
                  page_scopes: frozenset[str] = PAGE_SCOPES) -> None:

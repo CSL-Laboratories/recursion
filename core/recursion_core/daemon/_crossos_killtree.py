@@ -23,16 +23,19 @@ from typing import Any
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from ._in_process_launcher import in_process_confirm, in_process_request_stop, in_process_run_id
 
+_PUBLIC_PROC_EXPORTS = (
+    "IsolatedProcess", "close_win32_job", "read_process_create_time",
+    "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
+)
 _PROC_EXPORTS = frozenset((
-    "IsolatedProcess", "_WAITID_ECHILD", "_WAITID_UNAVAILABLE", "_win32_apis", "close_win32_job",
+    *_PUBLIC_PROC_EXPORTS, "_WAITID_ECHILD", "_WAITID_UNAVAILABLE", "_win32_apis",
     "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
     "linux_pgroup_has_live_members", "linux_pgroup_has_verified_descendant", "_posix_leader_exited_nowait",
-    "read_process_create_time", "read_process_zombie_create_time", "spawn_isolated_process",
-    "terminate_win32_job", "verify_posix_process_group", "win32_handle_exit_code",
-    "_win32_job_active_processes", "win32_job_member_identities",
+    "read_process_zombie_create_time", "win32_handle_exit_code", "_win32_job_active_processes", "win32_job_member_identities",
 ))
 _proc = sys.modules[__name__]  # Resolve through the module to honor patched process helpers.
 
+def __dir__(): return sorted(set(globals()) | _PROC_EXPORTS)
 
 def __getattr__(name):
     if name not in _PROC_EXPORTS:
@@ -793,7 +796,4 @@ class CrossOSKillTree:
                 entry.confirm_in_flight = max(0, entry.confirm_in_flight - 1)
 
 
-__all__ = [
-    "CrossOSKillTree", "IsolatedProcess", "TrackedRun", "close_win32_job",
-    "read_process_create_time", "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
-]
+__all__ = sorted(("CrossOSKillTree", "TrackedRun", *_PUBLIC_PROC_EXPORTS))

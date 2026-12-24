@@ -321,6 +321,7 @@ class BetaDocsTests(unittest.TestCase):
 
     def test_every_fenced_command_matches_the_source(self):
         self.assertEqual(self.scripts, {
+            "recursion": "recursion_core._entrypoints:main",
             "recursiond": "recursion_core._entrypoints:main",
             "recursion-control": "recursion_core.control.__main__:main",
         })

@@ -26,7 +26,6 @@ Linux is the tested path. macOS uses the same AF_UNIX family and is designed in 
 from __future__ import annotations
 
 import errno
-import ipaddress
 import math
 import numbers
 import os
@@ -80,9 +79,7 @@ NOT_ADMITTED_FRAME = encode_frame(
 )
 # A connection on a reserved slot must send its one priority request within this long.
 RESERVED_TIMEOUT_S = 2.0
-# The names of the three counts of the reserved slots: the server's refusal of its own arguments always uses these.
-# The busy words of a reserved slot use the names the layer above passes, those a person changes (the daemon: its
-# settings rows).
+# Argument errors use these names. Busy replies use the caller's names (the daemon's settings rows).
 RESERVED_NAMES = ("reserved_connections", "reserved_local", "reserved_per_peer")
 # What a priority request is counted under when ``peer_of`` cannot name its peer: a peer, never this machine.
 UNNAMED_PEER = "(unreadable)"
@@ -154,9 +151,8 @@ def refuse_remote_bind(address: object) -> str:
 
 
 def __getattr__(name: str) -> Any:
-    # ``shown_address`` is imported the first time it is needed or asked for: only a refusal puts an address into
-    # words, so a socket path that is taken never imports it (nor urllib.parse with it). Once imported it is an
-    # attribute of this module as before, and ``_shown`` reads it from there, so a stand-in set there is used.
+    # Only refusals need shown_address and urllib.parse. Cache the function on the module
+    # so _shown also honors a stand-in installed here.
     if name == "shown_address":
         from ..shown_address import shown_address
 
@@ -190,8 +186,11 @@ def require_unix_transport() -> None:
 
 
 def _is_host(address: str) -> bool:
+    if "/" in address or "\\" in address:
+        return False
     if address in ("localhost", "*"):
         return True
+    import ipaddress
     try:
         ipaddress.ip_address(address.strip("[]"))
     except ValueError:
@@ -201,7 +200,8 @@ def _is_host(address: str) -> bool:
 
 def _is_bare_ipv6(address: str) -> bool:
     """True for an IPv6 literal given without brackets (``::1``, ``fe80::1%zone``)."""
-    if not address.startswith("[") and ":" in address:
+    if not address.startswith("[") and ":" in address and "/" not in address and "\\" not in address:
+        import ipaddress
         try:
             return isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
         except ValueError:

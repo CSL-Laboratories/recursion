@@ -1,4 +1,4 @@
-"""Win32 power throttling and thread priorities, plus daemon GC and GIL tuning.
+"""Win32 power, thread priority and timer tuning, plus daemon GC and GIL tuning.
 
 Windows 11 may place background or unfocused processes into EcoQoS, which
 lowers clock speed and scheduling priority. This module applies the
@@ -23,6 +23,7 @@ from functools import cache
 __all__ = [
     "enter_daemon_gil_tuning", "leave_daemon_gil_tuning",
     "enter_daemon_runtime_tuning", "leave_daemon_runtime_tuning",
+    "enter_daemon_timer_tuning", "leave_daemon_timer_tuning",
     "apply_win32_worker_qos", "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
     "opt_out_win32_ecoqos", "process_qos_applied",
 ]
@@ -46,6 +47,11 @@ _GIL_ACTIVE = 0
 _GIL_SAVED_INTERVAL: float | None = None
 _GIL_MODIFIED = False
 _DAEMON_GIL_SWITCH_INTERVAL = 0.001
+
+_TIMER_LOCK = threading.Lock()
+_TIMER_ACTIVE = 0
+_TIMER_WINMM = None
+_DAEMON_TIMER_PERIOD_MS = 1
 
 
 def _win32_ctypes():
@@ -152,6 +158,50 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
     return qos_ok and prio_ok
 
 
+def enter_daemon_timer_tuning() -> bool:
+    """Share one 1 ms Win32 timer request across live daemon runtimes."""
+    global _TIMER_ACTIVE, _TIMER_WINMM
+    ctypes = _win32_ctypes()
+    if ctypes is None:
+        return False
+    with _TIMER_LOCK:
+        if _TIMER_ACTIVE == 0:
+            try:
+                winmm = ctypes.WinDLL("winmm")
+                begin = winmm.timeBeginPeriod
+                begin.argtypes = (ctypes.c_uint,)
+                begin.restype = ctypes.c_uint
+                if begin(_DAEMON_TIMER_PERIOD_MS) != 0:
+                    return False
+            except (OSError, AttributeError, ValueError):
+                return False
+            _TIMER_WINMM = winmm
+        _TIMER_ACTIVE += 1
+        return True
+
+
+def leave_daemon_timer_tuning() -> None:
+    """End the matching timer request when the last runtime releases it."""
+    global _TIMER_ACTIVE, _TIMER_WINMM
+    with _TIMER_LOCK:
+        if _TIMER_ACTIVE <= 0:
+            _TIMER_ACTIVE = 0
+            return
+        _TIMER_ACTIVE -= 1
+        if _TIMER_ACTIVE == 0:
+            winmm, _TIMER_WINMM = _TIMER_WINMM, None
+            if winmm is not None:
+                try:
+                    end = winmm.timeEndPeriod
+                    ctypes = _win32_ctypes()
+                    if ctypes is not None:
+                        end.argtypes = (ctypes.c_uint,)
+                        end.restype = ctypes.c_uint
+                    end(_DAEMON_TIMER_PERIOD_MS)
+                except (OSError, AttributeError, ValueError):
+                    pass
+
+
 def enter_daemon_gc_tuning() -> bool:
     """Raise GC thresholds for a live daemon; refcounted, pair with ``leave``.
 
@@ -193,10 +243,14 @@ def leave_daemon_gc_tuning() -> None:
             _GC_MODIFIED = False
 
 
+def _gil_tuning_eligible() -> bool:
+    return sys.platform == "win32" and os.name == "nt" and bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+
+
 def enter_daemon_gil_tuning() -> bool:
     """Reduce GIL handoff delays for native Windows runtimes sharing this interpreter."""
     global _GIL_ACTIVE, _GIL_SAVED_INTERVAL, _GIL_MODIFIED
-    if sys.platform != "win32" or os.name != "nt" or not getattr(sys, "_is_gil_enabled", lambda: True)():
+    if not _gil_tuning_eligible():
         return False
     with _GIL_LOCK:
         if _GIL_ACTIVE == 0:
@@ -237,12 +291,22 @@ def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
     return (gc_tuned, gil_tuned)
 
 
-def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool = (True, True)) -> None:
+def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -> None:
     """Release only the runtime tuning references acquired by ``token``."""
     if isinstance(token, tuple):
-        gc_tuned, gil_tuned = token
+        gc_tuned, gil_tuned = bool(token[0]), bool(token[1])
+    elif token is False:
+        return
     else:
-        gc_tuned = gil_tuned = bool(token)
+        # Legacy callers may own only GC tuning if the GIL changed between entries.
+        with _GC_LOCK:
+            gc_active = _GC_ACTIVE
+        if gc_active <= 0:
+            return
+        with _GIL_LOCK:
+            gil_active = _GIL_ACTIVE
+        gc_tuned = True
+        gil_tuned = _gil_tuning_eligible() and gil_active >= gc_active
     try:
         if gil_tuned:
             leave_daemon_gil_tuning()

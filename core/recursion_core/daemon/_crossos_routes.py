@@ -7,7 +7,6 @@ import logging
 import os
 import stat
 import threading
-import tomllib
 import weakref
 from collections.abc import Mapping
 from contextlib import suppress
@@ -18,21 +17,14 @@ from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import ConnectionBreaker, RouteService
-from ._crossos_launcher import CrossOSProcessLauncher
 from ._crossos_store import _get_win32_fs, _win32_atomic_write_result, _win32_atomic_write_result_rel, _win32_publish_result_file
-from ._fleet_compose import _entry_option, parse_routes_data
-from ._in_process_launcher import (
-    InProcessHandle, InProcessLoopLauncher, _win32_delete_and_close, in_process_run_id, is_in_process_engine,
-)
+from ._in_process_launcher import InProcessHandle, InProcessLoopLauncher, _win32_delete_and_close, in_process_run_id, is_in_process_engine
 from ._local_transport import LocalControlServer
 from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, EngineMcpHandler, RunLineageStore
 from ._mcp_grants import RunCallerGrantStore
 from ._win32_qos import apply_win32_worker_qos
 from ._win32_result_publish import RenameCapableTempFile
-from .control_adapter import (
-    RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp, _wire_size,
-)
-from .launcher import RunContext, bound_run
+from .control_adapter import RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp, _wire_size
 
 log = logging.getLogger(__name__)
 
@@ -124,9 +116,14 @@ def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[st
                 raise RoutesUnreadable("routes_too_large")
         else:
             raise RoutesUnreadable("routes_permissions_refused")
-        data = tomllib.loads(raw.decode("utf-8")) if path.suffix.lower() == ".toml" else json.loads(raw, object_pairs_hook=_json_object)
+        if path.suffix.lower() == ".toml":
+            import tomllib
+            data = tomllib.loads(raw.decode("utf-8"))
+        else:
+            data = json.loads(raw, object_pairs_hook=_json_object)
     except (OSError, UnicodeError, ValueError) as exc:
         raise RoutesUnreadable(f"routes_unreadable:{type(exc).__name__}") from None
+    from ._fleet_compose import parse_routes_data
     return parse_routes_data(data, wired_engines=wired_engines,
                              default_wired=CROSSOS_WIRED_ENGINES, error_cls=RoutesUnreadable)
 
@@ -433,6 +430,7 @@ class _CrossOSRouteStarter(RouteStarter):
     def _start_in_process(self, params: Mapping[str, Any]) -> dict[str, str]:
         request, ws_dir = self._route_request(params, _clone_json_value)
         run_id = request["request_id"]
+        from ._run_context import RunContext, bound_run
         ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
         ctx._inproc_durable = self._query_durable_inproc(run_id)  # stop_pending can clear the registry flag
         self._claim_run(ctx)
@@ -701,8 +699,7 @@ def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):
 
 
 def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config, environ, credentials,
-                                hooks, daemon, kill_tree, reconciler, starter, control, clock,
-                                control_socket):
+                                hooks, daemon, kill_tree, reconciler, starter, control, clock, control_socket):
     env = dict(os.environ if environ is None else environ)
     path = resolve_routes_config_path(Path(state_dir), routes_config)
     parsed = load_crossos_routes(path) if path is not None else {}
@@ -737,6 +734,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 if isinstance(fb, Mapping) and fb.get("engine") not in factories:
                     raise RoutesUnreadable(f"engine_not_wired:{fb.get('engine')}")
         adapters, inproc_launcher = {}, None
+        if configured:
+            from ._fleet_compose import _entry_option
         for engine, factory in factories.items():
             entry = configured.get(engine)
             if engine == "recursion_loop":
@@ -753,12 +752,13 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 options = {"binary": entry["binary"]} if isinstance(entry, Mapping) and entry.get("binary") else {}
                 keys = {"pi": ("wrapper",), "hermes": ("wrapper",), "cursor": ("wrapper", "pin"),
                         "antigravity": ("antigravity_pin", "pin")}.get(engine)
-                if keys and (value := _entry_option(entry, *keys)) is not None:
+                if entry and keys and (value := _entry_option(entry, *keys)) is not None:
                     options[keys[-1]] = value
                 eager = bool(options)
 
             def _make_adapter(engine=engine, factory=factory, launcher=launcher, options=options):
                 if launcher is None:
+                    from ._crossos_launcher import CrossOSProcessLauncher
                     launcher = CrossOSProcessLauncher(engine, daemon, state_dir, kill_tree=kill_tree,
                                                       reconciler=reconciler, starter=starter)
                 return factory(launcher, clock, credentials, env, **options)

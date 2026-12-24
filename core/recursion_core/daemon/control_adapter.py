@@ -1,56 +1,24 @@
-"""The daemon's control-API adapter: one composition of registry, routes, Stop and surfaces (CSL-738).
+"""The daemon's control API for the owner-only Unix socket, CLI and loopback GUI (CSL-738).
 
-``compose_control`` builds, for the running daemon:
+``compose_control`` ties the durable run registry (CSL-798) to RouteService and the launchers.
+Every surface uses DaemonControl.call. UnitKillTree reports a successful Stop only after
+Daemon.stop attests to it (#916, CSLR-D-012 section 3.4). The socket reserves connections
+for Stop, limits each relayed key and bounds the first request's wait (ADV1-4).
 
-* ``DurableRunRegistry``: the control API's run records (CSL-798 shape, compare-and-swap on
-  the generation, attested Stop) stored in the daemon's own durable registry file;
-* ``RouteStarter``: ``run.start`` goes through ``routes.RouteService`` and the Claude Code and
-  Codex adapters, launched by ``launcher.ProductionLauncher``;
-* ``UnitKillTree``: ``run.stop`` goes through ``Daemon.stop`` (the #916 procedure) and answers
-  ``stopped`` only on the sweep's attestation;
-* ``DaemonControl``: the one object every surface calls. The owner-only Unix socket
-  (``control_transport.UnixControlServer``), the CLI behind it and the loopback GUI all end
-  in ``DaemonControl.call``, so there is one Stop path (PRODUCT.md d84cdd26, CSLR-D-012,
-  section 3.4 S6 line 888: Stop is the same on every surface).
+Reads combine stored records and observed unit state without writing. A run that ended
+on its own, was lost at reboot or cannot be observed keeps its old state in recorded_state.
+run.status includes the output tail and route result. run.list pages at the frame limit
+via next_after (ADV1-5). The durable breaker preserves trips, bindings and faults across
+restarts. Route and plugin inventories report unavailable sources explicitly.
 
-The socket keeps connections for ``run.stop`` when every ordinary one is taken, as three rows of the person's
-settings file (``STOP_RESERVE_ROWS``): how many in all, how many of those only a Stop from this machine may
-use, and how many one paired key may hold at once. A request a relay forwards for a paired key names that key
-in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
-every such connection, and a Stop made on this machine finds one while paired keys flood. It may still be
-answered busy in the instant when every such connection has been accepted and its request is not yet read,
-and while local connections that send nothing hold them, each until it is cut: how long such a connection
-may stay silent is the row ``STOP_SILENT_ROW``.
-
-What a surface reads is the stored record plus what the daemon last observed of the unit
-(``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and
-the route result once there is one (``result``). The control record's vocabulary has no word for a run that ended on its own
-or was lost at a reboot, so an answer shows ``state: "ended"`` or ``"lost_reboot"`` for such a
-run (``"unknown"`` when the unit could not be observed) and keeps the stored word in
-``recorded_state``. Reads never write. ``run.list`` is cut to what one socket frame carries, with
-``next_after`` naming the last run sent (ADV1-5; PRODUCT.md d84cdd26, CSLR-D-012, section 3.6: every
-surface is a client of the same control API); a list that fits is answered as it always was.
-
-Reads beyond the run records: ``route.list`` is the route inventory (the engines this daemon
-has adapters for, with what ``routes.json`` configured, the breaker's view of each connection,
-the surfaces it serves and the plugin rows), and ``plugin.list`` is the plugin registry as
-``plugins.PluginHost`` loaded it. ``plugin.status`` is one row of that registry, including the
-registry label the install recorded for that manifest. The GUI's ``GET /v1/routes`` and ``POST /v1/operator`` are
-those reads and the loaded operator plugin's O7 reads. A read with no source answers
-``unavailable: <reason>``, never an empty or invented answer.
-
-The route breaker is ``breaker.DurableRouteBreaker``: trips, run bindings and faults are kept in
-the plugin-security breaker store under the daemon's state directory and survive a restart.
-
-Not here: custody (an API-key route has no credential source and refuses; a route that brings
-its own credential, ``key_source: api_key_helper`` or ``passthrough``, is refused before launch,
-see ``route_unsupported``), the O7 interventions, bar evidence for any route (every route reads
-BETA), scopes on the socket beyond the uid check, and the Control MCP transport.
+Routes remain beta. Credential custody, O7 interventions, additional socket scopes and
+the Control MCP transport are outside this adapter. See route_unsupported for refusals.
 """
 from __future__ import annotations
 
 import errno
 import hmac
+import importlib
 import json
 import logging
 import os
@@ -63,35 +31,67 @@ import threading
 import time
 import uuid
 
-from recursion_core.control.api import ControlAPI
 from recursion_core.control import hooks as control_hooks
-from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
-from recursion_core import settings as settings_file
-from recursion_core.control_transport import UnixControlServer, with_ping_health
 from recursion_core.control_transport.unix import UNNAMED_PEER
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
-from recursion_core.gui.client import ControlClient
-from recursion_core.plugin_security import Refused
-from recursion_core.routes import ClaudeCodeAdapter, CodexAdapter, ConnectionBreaker, RouteService
-from recursion_core.routes import contract as route_contract
-from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
-from ._compose_lifecycle import (control_host_persistence_status, start_composition_locks,
-                                 start_composition_runtime, teardown_composition)
-from ._mcp_endpoint import prepare_route_mcp_request
-from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
 from ._flight_bridge import (PreStartObserverRegistry, ResultObserverRegistry, ServiceControlRegistry,
                              current_start_workspace, dispatch_run_api, resolve_launch_workspace)
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
                              _installed_profile_store_refusal, _unit_bytes, observe_run_record)
-from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
-from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
-                       bound_run, private_dir, require_launcher_platform)
-from .plugins import LEDGER_FILE, REVOCATION_FILE, PluginHost
+
+# The cross-OS runtime shares the control classes without composing the installed Linux daemon.
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    name: (module, name)
+    for module, names in (
+        ('recursion_core.control.api', ('ControlAPI',)),
+        ('recursion_core.control.client', ('socket_directory',)),
+        ('recursion_core.settings', ('owner_only_file',)),
+        ('recursion_core.control_transport', ('UnixControlServer', 'with_ping_health')),
+        ('recursion_core.gui.client', ('ControlClient',)),
+        ('recursion_core.plugin_security', ('Refused',)),
+        ('recursion_core.routes', ('ClaudeCodeAdapter', 'CodexAdapter', 'ConnectionBreaker', 'RouteService')),
+        ('recursion_core.daemon._compose_lifecycle', ('control_host_persistence_status', 'start_composition_locks',
+                                                     'start_composition_runtime', 'teardown_composition')),
+        ('recursion_core.daemon._mcp_endpoint', ('prepare_route_mcp_request',)),
+        ('recursion_core.daemon._fleet_compose', ('build_engine_adapters', 'make_fleet_launcher',
+                                                 'parse_routes_data', 'wired_engines_for')),
+        ('recursion_core.daemon.breaker', ('DurableRouteBreaker', 'open_breaker_store', 'store_path',
+                                          'store_probe_lease_s')),
+        ('recursion_core.daemon._run_context', ('RunContext', 'bound_run')),
+        ('recursion_core.daemon.launcher', ('EngineUnitManager', 'GuardedProductionLauncher', 'ProductionLauncher',
+                                           'UnitKillTree', 'private_dir', 'require_launcher_platform')),
+        ('recursion_core.daemon.plugins', ('LEDGER_FILE', 'REVOCATION_FILE', 'PluginHost')),
+    )
+    for name in names
+}
+_LAZY_IMPORTS['settings_file'] = ('recursion_core.settings', None)
+_LAZY_IMPORTS['route_contract'] = ('recursion_core.routes.contract', None)
+
+
+def _lazy(name):
+    """Honor patched globals on internal calls as well as external attribute access."""
+    if name in globals():
+        return globals()[name]
+    module, attr = _LAZY_IMPORTS[name]
+    source = importlib.import_module(module)
+    value = source if attr is None else getattr(source, attr)
+    return globals().setdefault(name, value)
+
+
+def __getattr__(name):
+    if name not in _LAZY_IMPORTS:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    return _lazy(name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+
 
 log = logging.getLogger(__name__)
 
@@ -103,26 +103,18 @@ OUTPUT_TAIL_LINES = 50
 ENDED, LOST_REBOOT = 'ended', 'lost_reboot'
 WIRED_ENGINES = ('claude_code', 'codex')  # the engines compose_control builds an adapter and a launcher for
 NO_BAR_EVIDENCE = 'no bar evidence is recorded by the daemon'
-# reconcile() asks again for a Stop whose request never got through only after a wait that doubles
-# from the base to the cap (ADV1-6).
+# reconcile() doubles the delay between Stop retries up to the cap (ADV1-6).
 STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
-# The settings rows of the socket connections kept for run.stop when every ordinary one is taken (ADV1-4): how
-# many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
+# Reserved run.stop connections (ADV1-4), total, local-only and per paired key.
 STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
                      'daemon.stop_reserved_per_peer')
-# The settings row of how long, in milliseconds, every connection has to send its whole first request; until it is
-# read the connection holds no slot, ordinary or kept for run.stop.
+# Connections hold no ordinary or reserved slot until the first request is read in full.
 STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
-# The settings rows of how long, in milliseconds, a connection may stay silent between requests, and of the largest
-# first request, in bytes, the socket reads before a connection holds a slot.
 CONTROL_IDLE_ROW = 'daemon.control_idle_ms'
 READING_FRAME_ROW = 'daemon.control_reading_frame_bytes'
-# The settings row of how many connections whose first request is not read yet the socket reads at once.
 READING_MAX_ROW = 'daemon.control_reading_max'
-# The settings row of how many connections may wait in the socket's listen queue.
 LISTEN_BACKLOG_ROW = 'daemon.control_listen_backlog'
-# Open descriptors kept for the daemon's own files above the socket's reading stage: the row above may be at most
-# the soft descriptor limit less this (a named figure, to become a row of its own).
+# Cap READING_MAX_ROW below the soft descriptor limit to leave room for the daemon's own files.
 DESCRIPTOR_MARGIN = 64
 # The member of a control request by which a relay names the paired key it forwards the request for. A request
 # without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
@@ -381,25 +373,26 @@ def load_routes(path, *, wired_engines=None):
     The file must be a regular file of ours that no one else can write. ``wired_engines`` defaults
     to ``WIRED_ENGINES``; ``compose_control`` passes ``hooks.engines.names()``.
     """
-    require_launcher_platform()  # the owner check below needs a uid
+    _lazy('require_launcher_platform')()  # the owner check below needs a uid
     path = Path(path)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         return {}
-    if not owner_only_file(info):
+    if not _lazy('owner_only_file')(info):
         raise RoutesUnreadable('routes file must be an operator-owned regular file, not group/other writable')
     try:
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
-    return parse_routes_data(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES, error_cls=RoutesUnreadable)
+    return _lazy('parse_routes_data')(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES,
+                                      error_cls=RoutesUnreadable)
 
 
 def route_connection(entry):
     """The connection key of a loaded route entry, or None when the entry names none."""
     try:
-        return route_contract.connection_key(entry['route'])
+        return _lazy('route_contract').connection_key(entry['route'])
     except (KeyError, TypeError):
         return None
 
@@ -548,9 +541,10 @@ class RouteStarter:
         entry = self._routes.get(engine)
         if entry is None:
             raise self._refuse(run_id, 'route_not_configured', engine)
+        contract = _lazy('route_contract')
         unsupported = route_unsupported(entry)
         if unsupported is not None:
-            raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, unsupported)
+            raise self._refuse(run_id, contract.LAUNCH_REFUSED, unsupported)
         if self._breaker_unavailable is not None:
             raise self._refuse(run_id, 'breaker_store_unavailable', self._breaker_unavailable)
         unbindable = route_unbindable(entry, self._breaker)
@@ -562,13 +556,13 @@ class RouteStarter:
         if raw_ws is not None:
             ws_dir = resolve_launch_workspace(raw_ws, state_dir=self._state, require_unit_safe=(os.name != 'nt'))
             if ws_dir is None:
-                raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, 'workspace_dir_invalid')
-        request = {'contract': route_contract.CONTRACT_VERSION, 'request_id': run_id,
+                raise self._refuse(run_id, contract.LAUNCH_REFUSED, 'workspace_dir_invalid')
+        request = {'contract': contract.CONTRACT_VERSION, 'request_id': run_id,
                    'tenant': params['tenant'], 'prompt': params['prompt'],
                    'deadline_s': entry['deadline_s'], 'route': clone(entry['route'])}
         if ws_dir is not None:
             request['workspace_dir'] = str(ws_dir)
-        mcp_err = prepare_route_mcp_request(
+        mcp_err = _lazy('prepare_route_mcp_request')(
             request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
             control_socket=self._control_socket, environ=self._environ, lineage=self._lineage)
         if mcp_err is not None:
@@ -587,7 +581,7 @@ class RouteStarter:
     def __call__(self, params):
         request, ws_dir = self._route_request(params, lambda route: json.loads(json.dumps(route)))
         run_id = request['request_id']
-        ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
+        ctx = _lazy('RunContext')(run_id, breaker=self._breaker, working_directory=ws_dir)
         self._claim_run(ctx)
         try:
             threading.Thread(target=self._drive, args=(ctx, request), name=f'recursion-run-{run_id}',
@@ -634,8 +628,9 @@ class RouteStarter:
     def _drive_prepared(self, ctx, complete_fn):
         interrupt = result = None
         try:
+            contract = _lazy('route_contract')
             try:
-                with bound_run(ctx):
+                with _lazy('bound_run')(ctx):
                     try:
                         result = complete_fn()
                     except BaseException as exc:
@@ -644,8 +639,8 @@ class RouteStarter:
                         else:
                             log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
                             interrupt = exc
-                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                       detail=f'route failure: {type(exc).__name__}')
+                        result = contract.result(ctx.run_id, contract.ENGINE_ERROR,
+                                                 detail=f'route failure: {type(exc).__name__}')
                 self._after_route(ctx, result, interrupt)
             except BaseException as exc:
                 # Interrupts in publication, finished or settle must still release and fence the child.
@@ -653,8 +648,8 @@ class RouteStarter:
                     log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
                     interrupt = exc
                 if result is None:
-                    result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
-                                                   detail=f'route failure: {type(exc).__name__}')
+                    result = contract.result(ctx.run_id, contract.ENGINE_ERROR,
+                                             detail=f'route failure: {type(exc).__name__}')
                 self._after_interrupt(ctx, result)
         finally:
             with self._lock:
@@ -801,7 +796,7 @@ class DaemonControl:
         self._flight_pre_start_observers = PreStartObserverRegistry()
         self._service_methods = ServiceControlRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
-        self._wired_engines = wired_engines_for(wired_engines, self._routes, default_wired=WIRED_ENGINES)
+        self._wired_engines = _lazy('wired_engines_for')(wired_engines, self._routes, default_wired=WIRED_ENGINES)
 
     def add_run_observer(self, observer): self._run_observers.add(observer)
     def remove_run_observer(self, observer): self._run_observers.remove(observer)
@@ -814,7 +809,7 @@ class DaemonControl:
     def unregister_control_method(self, method, handler=None): self._service_methods.unregister(method, handler)
     def registered_control_methods(self): return self._service_methods.names()
 
-    def host_persistence_status(self): return control_host_persistence_status(self)
+    def host_persistence_status(self): return _lazy('control_host_persistence_status')(self)
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
@@ -958,7 +953,7 @@ class DaemonControl:
                     record['blocker'] = f'{unbindable[0]}: {unbindable[1]}'
                 unsupported = route_unsupported(entry)
                 if unsupported is not None:  # every start on this route is refused, whatever the breaker says
-                    record['blocker'] = f'{route_contract.LAUNCH_REFUSED}: {unsupported}'
+                    record['blocker'] = f"{_lazy('route_contract').LAUNCH_REFUSED}: {unsupported}"
             records.append(record)
         records.append({'id': 'surface:cli', 'class': 'surface', 'surface': 'cli', 'sign_in': '', 'configured': True,
                         'maturity': 'beta', 'beta': True, 'bars': {}, 'blocker': NO_BAR_EVIDENCE})
@@ -1209,14 +1204,13 @@ def control_server(directory, handler, loaded):
                          f"set {READING_MAX_ROW} to {max(soft - DESCRIPTOR_MARGIN, 0)} or less in the settings file, "
                          f"or raise the limit (ulimit -n) before the daemon starts; the daemon does not start")
     total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
-    return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
-                             reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
-                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
-                             first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
-                             idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
-                             reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW),
-                             reading_max=reading_max, reading_max_name=READING_MAX_ROW,
-                             listen_backlog=_in_force(loaded, LISTEN_BACKLOG_ROW))
+    return _lazy('UnixControlServer')(
+        directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
+        reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
+        reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
+        first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000, idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
+        reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW), reading_max=reading_max,
+        reading_max_name=READING_MAX_ROW, listen_backlog=_in_force(loaded, LISTEN_BACKLOG_ROW))
 
 
 def _soft_descriptor_limit():
@@ -1235,7 +1229,7 @@ def _in_force(loaded, name):
     try:
         return loaded[name]
     except KeyError:
-        return settings_file.DECLARED[name].default
+        return _lazy('settings_file').DECLARED[name].default
 
 
 def peer_is_engine(pid):
@@ -1258,8 +1252,8 @@ def door_directory(directory):
     """
     path = Path(directory)
     if not path.exists() and not path.is_symlink():
-        return private_dir(path)
-    require_launcher_platform()
+        return _lazy('private_dir')(path)
+    _lazy('require_launcher_platform')()
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         raise PermissionError(f'{path} must be an operator-owned directory')
@@ -1335,11 +1329,12 @@ class Composition:
         self.plugins, self.breaker, self.hooks, self.context = plugins, breaker, hooks, context
         self._hostos_svc, self.mcp_server = hostos_svc, mcp_server
         self.engine_mcp_socket = getattr(mcp_server, 'path', None)
-        self.client = ControlClient(control.gui_transport)
+        self.client = _lazy('ControlClient')(control.gui_transport)
 
     def close(self):
-        teardown_composition(hooks=self.hooks, context=self.context, server=self.server, mcp_server=self.mcp_server,
-                             door=self.door, plugins=self.plugins, breaker=self.breaker, hostos_svc=self._hostos_svc)
+        _lazy('teardown_composition')(hooks=self.hooks, context=self.context, server=self.server,
+                                      mcp_server=self.mcp_server, door=self.door, plugins=self.plugins,
+                                      breaker=self.breaker, hostos_svc=self._hostos_svc)
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
@@ -1368,10 +1363,10 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     is opened and the services are started before the socket serves; a store that cannot be opened is logged and
     its methods answer ``store_absent``, while reads and Stop still work.
     """
-    require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
+    _lazy('require_launcher_platform')()  # Refuse before creating a socket, token file or state on Windows.
     environ = dict(os.environ if environ is None else environ)
     manager = daemon.manager
-    if not isinstance(manager, EngineUnitManager):
+    if not isinstance(manager, _lazy('EngineUnitManager')):
         raise TypeError('compose_control needs an EngineUnitManager')
     state_dir = Path(state_dir)
     config_dir = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion'
@@ -1394,44 +1389,48 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     for engine, entry in sorted(routes.items()):
         unsupported = route_unsupported(entry)
         if unsupported is not None:
-            log.error('route %s cannot start (%s): %s', engine, route_contract.LAUNCH_REFUSED, unsupported)
+            log.error('route %s cannot start (%s): %s', engine, _lazy('route_contract').LAUNCH_REFUSED, unsupported)
     stored = breaker = breaker_unavailable = None
-    route_breaker = ConnectionBreaker(clock)
+    route_breaker = _lazy('ConnectionBreaker')(clock)
+    refusal_type = _lazy('Refused')
     try:
-        stored, created = open_breaker_store(state_dir, clock=clock,
-                                             probe_lease_seconds=store_probe_lease_s(routes, route_breaker))
-    except (Refused, OSError, sqlite3.Error) as exc:
-        breaker_unavailable = exc.code if isinstance(exc, Refused) else type(exc).__name__
+        lease = _lazy('store_probe_lease_s')(routes, route_breaker)
+        stored, created = _lazy('open_breaker_store')(state_dir, clock=clock, probe_lease_seconds=lease)
+    except (refusal_type, OSError, sqlite3.Error) as exc:
+        breaker_unavailable = exc.code if isinstance(exc, refusal_type) else type(exc).__name__
         log.error('breaker store cannot be opened (%s): every start is refused; reads and Stop still work',
                   breaker_unavailable)
     else:
-        breaker = DurableRouteBreaker(route_breaker, stored)
+        breaker = _lazy('DurableRouteBreaker')(route_breaker, stored)
         if created and registry.list():
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
-    plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **{**(plugin_options or {}), 'require_signed': True})
-    launcher_factory = make_fleet_launcher(daemon, manager, state_dir, ProductionLauncher, GuardedProductionLauncher)
-    adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
-    service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
+    plugins = _lazy('PluginHost')(config_dir, state_dir, stored, plugin_dirs=plugin_dirs,
+                                  **{**(plugin_options or {}), 'require_signed': True})
+    launcher_factory = _lazy('make_fleet_launcher')(daemon, manager, state_dir, _lazy('ProductionLauncher'),
+                                                    _lazy('GuardedProductionLauncher'))
+    adapters = _lazy('build_engine_adapters')(hooks, routes, launcher_factory, clock, no_custody, environ)
+    service = _lazy('RouteService')(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable, environ=environ)
-    api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)
+    api = _lazy('ControlAPI')(registry, _lazy('UnitKillTree')(daemon), starter, time.time,
+                              confirm_timeout_s=confirm_timeout_s)
     control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
                             breaker=breaker, breaker_store='durable' if breaker is not None
                             else f'unavailable: {breaker_unavailable}', hooks=hooks,
                             wired_engines=hooks.engines.names())
-    directory = socket_directory(environ)
+    directory = _lazy('socket_directory')(environ)
     door = DeviceDoor(directory, publish=False)
     if loaded_settings is None:
-        loaded_settings = settings_file.load(environ)
-    server = control_server(directory, with_ping_health(control.handle), loaded_settings)
+        loaded_settings = _lazy('settings_file').load(environ)
+    server = control_server(directory, _lazy('with_ping_health')(control.handle), loaded_settings)
     log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
                                                          for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
     context = control_hooks.ServiceContext(daemon=daemon, registry=daemon.registry, control_registry=registry,
                                            control=control, store=None, state_dir=state_dir, clock=clock,
                                            closing=hooks.closing)
 
-    hostos_svc, mcp_server = start_composition_runtime(
+    hostos_svc, mcp_server = _lazy('start_composition_runtime')(
         hooks=hooks, context=context, server=server, door=door, plugins=plugins, breaker=breaker,
         control=control, starter=starter, runtime_dir=directory, state_dir=state_dir, log=log)
     return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context,

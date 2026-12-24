@@ -36,7 +36,10 @@ from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host, co
 from recursion_core.daemon._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
-from recursion_core.daemon._win32_qos import enter_daemon_runtime_tuning, leave_daemon_runtime_tuning, opt_out_win32_ecoqos
+from recursion_core.daemon._win32_qos import (
+    apply_win32_worker_qos, enter_daemon_runtime_tuning, leave_daemon_runtime_tuning,
+    enter_daemon_timer_tuning, leave_daemon_timer_tuning, opt_out_win32_ecoqos,
+)
 from recursion_core.daemon._local_endpoint import posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint
 from recursion_core.daemon._local_transport import (
     CheckedLocalControlAPI, LocalControlClient, LocalControlServer, TRANSPORT_LOOPBACK_AUTH,
@@ -435,7 +438,7 @@ class CrossOSDaemonRuntime:
         gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
         kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
         reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
-        plugins: Any = None, gc_tuned: tuple[bool, bool] | bool = False,
+        plugins: Any = None, gc_tuned: tuple[bool, bool] | bool = False, timer_tuned: bool = False,
     ) -> None:
         if sys.platform.startswith("linux") and server.transport_kind == TRANSPORT_LOOPBACK_AUTH:
             raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -445,9 +448,9 @@ class CrossOSDaemonRuntime:
         self.store, self.gui, self._door, self._kill_tree = store, gui, door, kill_tree
         self._run_registry, self._reconciler, self.plugins = run_registry, reconciler, plugins
         self._host_persistence_handler = host_persistence_handler
-        self._close_lock = threading.Lock()
-        self._closed = False
+        self._close_lock, self._closed = threading.Lock(), False
         self._engine_mcp_server, self._gc_tuned = None, gc_tuned
+        self._timer_tuned = timer_tuned
 
     @property
     def endpoint_path(self) -> str: return self.server.endpoint_path
@@ -500,10 +503,12 @@ class CrossOSDaemonRuntime:
             try:
                 if self._reconciler is not None:
                     with contextlib.suppress(Exception): self._reconciler.stop()
-                    with contextlib.suppress(Exception): self._reconciler.snapshot_before_shutdown()
+                    try:
+                        self._reconciler.snapshot_before_shutdown()
+                    except Exception:
+                        log.warning("snapshot_before_shutdown failed", exc_info=True)
                 if self.gui is not None:
-                    with contextlib.suppress(Exception):
-                        self.gui.__exit__(None, None, None)
+                    with contextlib.suppress(Exception): self.gui.__exit__(None, None, None)
             finally:
                 if self._host_persistence_handler is not None:
                     with contextlib.suppress(Exception):
@@ -511,7 +516,10 @@ class CrossOSDaemonRuntime:
                 # a terminal observation landing during adapter/launcher teardown still reaches registry.close()
                 flush_fn = getattr(self._daemon, "flush_pending", None) or getattr(getattr(self._daemon, "registry", None), "flush_pending", None)
                 if callable(flush_fn):
-                    with contextlib.suppress(Exception): flush_fn()
+                    try:
+                        flush_fn()
+                    except Exception:
+                        log.warning("flush_pending failed during shutdown", exc_info=True)
                 teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
                     teardown_composition(
@@ -526,30 +534,30 @@ class CrossOSDaemonRuntime:
                         with contextlib.suppress(Exception) if teardown_failed else contextlib.nullcontext():
                             self._kill_tree.close()
         finally:
-            if self._gc_tuned:
-                tuned, self._gc_tuned = self._gc_tuned, False
-                leave_daemon_runtime_tuning(tuned)
+            try:
+                if self._timer_tuned:
+                    self._timer_tuned = False
+                    leave_daemon_timer_tuning()
+            finally:
+                if self._gc_tuned:
+                    tuned, self._gc_tuned = self._gc_tuned, False
+                    leave_daemon_runtime_tuning(tuned)
 
-    def __enter__(self) -> CrossOSDaemonRuntime:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    def __enter__(self) -> CrossOSDaemonRuntime: return self
+    def __exit__(self, *exc: object) -> None: self.close()
 
 def compose_local_runtime(
     state_dir: str | os.PathLike[str], runtime_dir: str | os.PathLike[str], *,
     environ: Mapping[str, str] | None = None, routes: Mapping[str, Any] | None = None,
     routes_config: str | os.PathLike[str] | None = None, credentials: Callable[..., str] | None = None,
-    with_gui: bool = False, transport: str = "auto", gui_port: int = 0,
-    confirm_timeout_s: float = 5.0,
-    workspace_roots: tuple[str | os.PathLike[str], ...] = (),
-    config_dir: str | os.PathLike[str] | None = None,
-    plugin_dirs: Sequence[str | os.PathLike[str]] = (),
-    plugin_options: Mapping[str, Any] | None = None,
+    with_gui: bool = False, transport: str = "auto", gui_port: int = 0, confirm_timeout_s: float = 5.0,
+    workspace_roots: tuple[str | os.PathLike[str], ...] = (), config_dir: str | os.PathLike[str] | None = None,
+    plugin_dirs: Sequence[str | os.PathLike[str]] = (), plugin_options: Mapping[str, Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> CrossOSDaemonRuntime:
     """Boot a live cross-OS Recursion local daemon runtime on Windows, macOS, or Linux."""
     opt_out_win32_ecoqos()
+    apply_win32_worker_qos(elevate_priority=False)
     selected_kind = select_transport_kind(transport)
     if sys.platform.startswith("linux") and selected_kind == TRANSPORT_LOOPBACK_AUTH:
         raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -572,43 +580,42 @@ def compose_local_runtime(
         daemon=daemon, registry=daemon.registry, control_registry=None, control=None,
         store=None, state_dir=state_path, clock=clock, closing=hooks.closing,
     )
-    hostos_svc: Any = None
-    registry: DurableLocalRunRegistry | None = None
-    reconciler: CrossOSExitReconciler | None = None
-    control: DaemonControl | None = None
-    door: _LocalDeviceDoor | None = None
-    gui: LoopbackGUI | None = None
-    hp_handler: Callable[..., Any] | None = None
-    plugin_host: Any = None
-    engine_mcp_server = None
+    hostos_svc = registry = reconciler = control = None
+    door = gui = hp_handler = plugin_host = engine_mcp_server = None
     gc_tuned: tuple[bool, bool] | bool = False
+    timer_tuned = False
 
     def _cleanup() -> None:
-        nonlocal gc_tuned
-        if gc_tuned:
-            tuned, gc_tuned = gc_tuned, False
-            leave_daemon_runtime_tuning(tuned)
-        with contextlib.suppress(Exception): daemon.close()
-        if engine_mcp_server is not None:
-            with contextlib.suppress(Exception): engine_mcp_server.close()
-        if reconciler is not None:
-            with contextlib.suppress(Exception): reconciler.stop()
-        if gui is not None:
-            with contextlib.suppress(Exception): gui.__exit__(None, None, None)
-        if hp_handler is not None and control is not None:
-            with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
+        nonlocal gc_tuned, timer_tuned
         try:  # a secondary rollback failure never masks the startup error nor leaks kill-tree handles
+            with contextlib.suppress(Exception): daemon.close()
+            if engine_mcp_server is not None:
+                with contextlib.suppress(Exception): engine_mcp_server.close()
+            if reconciler is not None:
+                with contextlib.suppress(Exception): reconciler.stop()
+            if gui is not None:
+                with contextlib.suppress(Exception): gui.__exit__(None, None, None)
+            if hp_handler is not None and control is not None:
+                with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
             with contextlib.suppress(Exception):
                 teardown_composition(hooks=hooks, context=context, server=server, door=door,
                                      plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
         finally:
             with contextlib.suppress(Exception): kill_tree.close()
+            try:
+                if timer_tuned:
+                    timer_tuned = False
+                    with contextlib.suppress(Exception): leave_daemon_timer_tuning()
+            finally:
+                if gc_tuned:
+                    tuned, gc_tuned = gc_tuned, False
+                    with contextlib.suppress(Exception): leave_daemon_runtime_tuning(tuned)
 
     try:
         gc_tuned = enter_daemon_runtime_tuning()
+        timer_tuned = enter_daemon_timer_tuning()
         hostos_svc = start_composition_locks(
-            server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path,
-        )
+            server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path)
         verified_state = hostos_svc.status().get("state_dir")
         effective_state = Path(verified_state) if isinstance(verified_state, str) and verified_state else state_path
         registry = DurableLocalRunRegistry(effective_state, defer_ephemeral_runs=True)
@@ -639,10 +646,8 @@ def compose_local_runtime(
 
         reconciler.set_stop_settled_callback(_on_stop_settled)
         active_handler[0] = _make_control_handler(control, selected_kind, reconciler=reconciler)
-        context.state_dir = effective_state
-        context.registry = daemon.registry
-        context.control_registry = registry
-        context.control = control
+        context.state_dir, context.registry = effective_state, daemon.registry
+        context.control_registry, context.control = registry, control
         reconciler.adopt_on_startup()
         store = hooks.open_store(effective_state)
         context.store = store
@@ -674,7 +679,7 @@ def compose_local_runtime(
             state_dir=effective_state, runtime_dir=runtime_path, hooks=hooks, context=context,
             control=control, daemon=daemon, server=server, hostos_svc=hostos_svc, store=store,
             gui=gui, door=door, kill_tree=kill_tree, run_registry=registry, reconciler=reconciler,
-            host_persistence_handler=hp_handler, plugins=plugin_host, gc_tuned=gc_tuned,
+            host_persistence_handler=hp_handler, plugins=plugin_host, gc_tuned=gc_tuned, timer_tuned=timer_tuned,
         )
     except BaseException:
         _cleanup()
@@ -718,13 +723,11 @@ def _doctor_transport(
 ) -> dict[str, Any]:
     return _doctor_transport_impl(runtime_dir, native_win32=is_native_win32(), environ=environ)
 
-
 def __getattr__(name: str) -> Any:  # PEP 562: HostDesktopBackend loads lazily and stays patchable
     if name != "HostDesktopBackend":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from recursion_core.hostos._computer_use_host import HostDesktopBackend
     return globals().setdefault(name, HostDesktopBackend)
-
 
 def _doctor_desktop() -> dict[str, Any]:
     try:
@@ -738,7 +741,6 @@ def _doctor_desktop() -> dict[str, Any]:
         if disp else f"{caps['desktop_backend']} headless or display unavailable"
     )
     return _check_row("host.desktop", "ok" if disp else "warn", detail, caps)
-
 
 def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, Any]:
     wal_affected = events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version)
@@ -765,7 +767,6 @@ def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, A
         return _check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
     return _check_row("storage.event_store", "ok", "EventStore file present and ready", data)
 
-
 def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
                        runtime_dir: str | os.PathLike[str] | None = None, *,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -786,14 +787,12 @@ def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
         "checks": checks,
     }
 
-
 __all__ = [
     "CROSSOS_LOCAL_PRINCIPAL", "CrossOSDaemonRuntime", "CrossOSEventStore", "DOCTOR_SCHEMA",
     "DurableLocalRunRegistry", "IsolatedProcess", "adopt_persisted_process", "cli_main",
     "compose_local_runtime", "format_doctor_text", "open_crossos_event_store", "run_crossos_doctor",
     "run_local_doctor_cli", "run_local_serve_cli", "spawn_isolated_process",
 ]
-
 
 if __name__ == "__main__":
     sys.exit(cli_main())

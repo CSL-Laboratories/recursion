@@ -71,12 +71,15 @@ from __future__ import annotations
 
 import json
 import math
+from typing import TYPE_CHECKING
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
-from recursion_core.routes._mcp_inject import EphemeralMcpConfig, apply_codex_mcp_argv
 from recursion_core.routes.base import RouteAdapter, _Protocol, scalar
 from recursion_core.routes.launch import child_env
+
+if TYPE_CHECKING:
+    from recursion_core.routes._mcp_inject import EphemeralMcpConfig
 
 # Never inherited by a Codex child (B1 note).
 CODEX_CREDENTIAL_ENV = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY")
@@ -142,6 +145,8 @@ class CodexAdapter(RouteAdapter):
     def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
         if not mcp_inj.active or mcp_inj.spec is None:
             return list(argv)
+        from recursion_core.routes._mcp_inject import apply_codex_mcp_argv
+
         return apply_codex_mcp_argv(argv, mcp_inj.spec)
 
     def env(self, request: dict) -> dict[str, str]:

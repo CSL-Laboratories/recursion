@@ -111,10 +111,8 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 import weakref
@@ -1566,6 +1564,7 @@ class FakeStore(EventStore):
     _CHECK_SQLITE_WAL_BUG = False
 
     def __init__(self, log: list | None = None, *, clock: Callable[[], float] | None = None) -> None:
+        import shutil, tempfile
         folder = tempfile.mkdtemp(prefix='events-fake-store-')
         self._finalizer = weakref.finalize(self, shutil.rmtree, folder, True)
         self._setup(os.path.join(folder, 'events.sqlite3'), clock)

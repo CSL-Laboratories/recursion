@@ -28,7 +28,6 @@ from recursion_core.hostos.persistence import (
     canonical_lock_key,
 )
 
-from ._mcp_endpoint import RunLineageStore, build_engine_mcp_server
 
 __all__ = [
     "control_host_persistence_status",
@@ -126,6 +125,8 @@ def start_composition_runtime(
     log: Any,
 ) -> tuple[Any, Any]:
     """Acquire locks, open stores, start owner + engine-MCP sockets, and publish door with full rollback."""
+    from ._mcp_endpoint import RunLineageStore, build_engine_mcp_server
+
     hostos_svc = None
     mcp_server = None
 

@@ -79,7 +79,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import stat
 import tempfile
 import threading
@@ -901,6 +900,7 @@ def _unsafe_path(value: str) -> str | None:
     names = PATH_TOOLS
     if names is None:
         names = sorted({item for entry in entries if os.path.isdir(entry) for item in os.listdir(entry)})
+    import shutil
     for name in names:
         located = shutil.which(name, path=value)
         if located is not None and (cause := _unsafe_file(located)) is not None:

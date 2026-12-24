@@ -186,12 +186,13 @@ def _read_bounded_fd(fd: int) -> bytes:
     return b"".join(chunks)
 
 
-def _write_all_fd(fd: int, payload: bytes) -> None:
+def _write_all_fd(fd: int, payload: bytes, *, sync: bool = True) -> None:
     view = memoryview(payload)
     while view:
         written = os.write(fd, view)
         view = view[written:]
-    os.fsync(fd)
+    if sync:
+        os.fsync(fd)
 
 
 # -- Win32 handle-walk DACL helpers (lazy import; never loads DLLs on POSIX) --------------------------
@@ -657,15 +658,14 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
         created = True
         try:
             os.fchmod(fd, 0o600)
-            _write_all_fd(fd, payload)
+            # These descriptors are replaced on every boot and unlinked at shutdown.
+            _write_all_fd(fd, payload, sync=False)
             st = os.fstat(fd)
             ident = (st.st_dev, st.st_ino)
         finally:
             os.close(fd)
         os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         created = False
-        with contextlib.suppress(OSError):
-            os.fsync(dir_fd)
         return ident
     except BaseException:
         if created:

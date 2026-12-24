@@ -184,6 +184,37 @@ def compose_crossos_hooks(
     return hooks
 
 
+class _LazyEmptyLinuxPluginHost:
+    """Defer opening an unconfigured install until a plugin operation needs it."""
+
+    _is_lazy_empty_host = True
+
+    def __init__(self, cfg_dir: Path, state_path: Path, opts: dict[str, Any]) -> None:
+        self._cfg_dir, self._state_path, self._opts = cfg_dir, state_path, opts
+        self._lock = threading.Lock()
+        self._host = None
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("plugin_host_closed")
+            if self._host is None:
+                from .plugins import PluginHost
+                self._host = PluginHost(self._cfg_dir, self._state_path, **self._opts)
+            host = self._host
+        return getattr(host, name)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            host, self._host = self._host, None
+        if host is not None:
+            host.close()
+
+
 def build_crossos_plugin_host(
     state_dir: str | os.PathLike[str],
     *,
@@ -191,7 +222,7 @@ def build_crossos_plugin_host(
     environ: Mapping[str, str] | None = None,
     plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
-) -> PluginHost | None:
+) -> PluginHost | _LazyEmptyLinuxPluginHost | None:
     """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
         if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
@@ -229,6 +260,9 @@ def build_crossos_plugin_host(
     opts = dict(plugin_options or {})
     opts['require_signed'] = True  # forced, never setdefault: no caller option weakens the composed runtime
     dirs = tuple(plugin_dirs or ())
+    if (PluginHost is None and not dirs and opts.keys() == {"require_signed"}
+            and not os.path.lexists(cfg_dir / "plugins") and not os.path.lexists(cfg_dir / "plugin-generations")):
+        return _LazyEmptyLinuxPluginHost(cfg_dir, state_path, opts)
     if dirs or "plugin_dirs" not in opts:
         opts["plugin_dirs"] = dirs
     host_cls = PluginHost
@@ -246,6 +280,9 @@ def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any
     from recursion_core.control.mcp import hooks as mcp_hooks
 
     provider = mcp_hooks.provider_of(hooks)
+    if isinstance(plugin_host, _LazyEmptyLinuxPluginHost):
+        with plugin_host._lock:
+            plugin_host = plugin_host._host
     probe = gil_probe if gil_probe is not None else getattr(plugin_host, "_gil", None)
     if probe is None and GilProbe is not None:
         probe = GilProbe()

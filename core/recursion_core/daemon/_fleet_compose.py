@@ -5,9 +5,7 @@ from __future__ import annotations
 import math
 import os
 
-from recursion_core.child_env import profile_for as child_env_profile_for
-from recursion_core.daemon._fleet_launcher import IN_PROCESS_ENGINES, InProcessLoopLauncher, is_in_process_engine
-from recursion_core.routes.driver_hooks import DIRECT_LOOP_FACTORIES
+from recursion_core.daemon._in_process_launcher import IN_PROCESS_ENGINES, InProcessLoopLauncher, is_in_process_engine
 
 
 def _entry_option(entry, *keys):
@@ -70,6 +68,8 @@ def make_fleet_launcher(daemon, manager, state_dir, production_cls, guarded_cls)
     def factory(engine):
         if is_in_process_engine(engine):
             return InProcessLoopLauncher(engine, daemon=daemon, manager=manager, state_dir=state_dir)
+        from recursion_core.child_env import profile_for as child_env_profile_for
+
         if child_env_profile_for(engine) is not None:
             return production_cls(engine, daemon, manager, state_dir)
         return guarded_cls(engine, daemon, manager, state_dir)
@@ -116,6 +116,8 @@ def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, e
             options.update(_in_process_options(entry))
         adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
     if len(hooks.engines.names()) > 2 and isinstance(routes, dict):
+        from recursion_core.routes.driver_hooks import DIRECT_LOOP_FACTORIES
+
         for engine in sorted(IN_PROCESS_ENGINES):
             if engine in routes and engine not in adapters and engine in DIRECT_LOOP_FACTORIES:
                 entry = routes.get(engine)

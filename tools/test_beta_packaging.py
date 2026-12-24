@@ -52,20 +52,40 @@ LIVE_UV = bool(UV and GATE._compatible_uv(UV, CONFIG))
 INIT = "recursion_core/__init__.py"
 RECORD = INFO + "RECORD"
 FORBIDDEN = GATE.SCOPE.FORBIDDEN[0].replace("[- ]", "-").encode("ascii")
-PRIVATE_PATH = b"\\".join((b"C:", b"Users", b"alice", b"repo"))
+PRIVATE_PATH = b"\\".join((b"C:", b"Users", b"demo", b"repo"))
 PERSONAL = b"user" + b"@" + b"gmail.com"
 
 
 def _cli(*args):
+    # Keep uv on the runtime under test even when PATH points to another Python.
     return subprocess.run([sys.executable, "-X", "utf8", "-B", SCRIPT, "--repo", REPO, "--json", *args],
-                          cwd=REPO, capture_output=True, text=True, timeout=160)
+                          cwd=REPO, env=dict(os.environ, UV_PYTHON=sys.executable),
+                          capture_output=True, text=True, timeout=160)
 
 
 def _stdlib(reach):
     with (mock.patch.dict(os.environ, RECURSION_PACKAGING_UV=""),
           mock.patch.object(GATE, "shutil", which=lambda name: None),
-          mock.patch.object(GATE.REACH, "scan_repo", side_effect=lambda repo: reach.result())):
+          mock.patch.object(GATE.REACH, "scan_repo", return_value=reach)):
         return GATE.run_checks(REPO)
+
+
+def _rewritten_toml(original):
+    # Match uv_build's comment removal, expanded lists and separate author table.
+    lines = []
+    for line in original.decode("utf-8").splitlines():
+        if line.lstrip().startswith(("#", "authors = ")):
+            continue
+        if line == "[project.optional-dependencies]":
+            lines.extend(("[[project.authors]]", 'name = "CSL Laboratories"', ""))
+        lines.append(line.replace('["LICENSE", "NOTICE"]', '[\n    "LICENSE",\n    "NOTICE",\n]'))
+    return ("\n".join(lines).lstrip("\n") + "\n").encode("utf-8")
+
+
+def _directory(rel):
+    member = tarfile.TarInfo(STEM + "/" + rel)
+    member.type = tarfile.DIRTYPE
+    return member
 
 
 def _write_tar(target, files, extra=()):
@@ -86,14 +106,6 @@ class BetaPackagingTests(unittest.TestCase):
         cls.originals = Path(base.name) / "originals"
         GATE.build_stdlib(REPO, cls.originals, CONFIG)
         cls.pair = GATE._locate(cls.originals, "prebuilt")
-        # Independent CLI runs have separate temp directories and can overlap the repo scan.
-        pool = ThreadPoolExecutor(max_workers=5)
-        cls.addClassCleanup(pool.shutdown)
-        reach = pool.submit(GATE.REACH.scan_repo, str(REPO))
-        cls.stdlib = pool.submit(_stdlib, reach)
-        cls.prebuilt = pool.submit(_cli, "--dist-dir", cls.originals)
-        if LIVE_UV:
-            cls.uv_run = pool.submit(_cli, "--uv", UV, "--require-uv")
         with zipfile.ZipFile(cls.pair.wheel) as wheel, tarfile.open(cls.pair.sdist) as source:
             cls.wheel_files = {name: wheel.read(name) for name in wheel.namelist()}
             cls.source_files = {m.name[len(STEM) + 1:]: source.extractfile(m).read() for m in source}
@@ -103,10 +115,27 @@ class BetaPackagingTests(unittest.TestCase):
         data = cls.source_files["PKG-INFO"]
         changed = data[:-1] + bytes([data[-1] ^ 1])
         _write_tar(mismatch / cls.pair.sdist.name, {**cls.source_files, "PKG-INFO": changed})
-        cls.mismatch = pool.submit(_cli, "--dist-dir", mismatch)
-        cls.reach = reach.result()
         cls.rebuilt = Path(base.name) / "rebuilt"
-        cls.rebuild = pool.submit(GATE.build_stdlib, REPO, cls.rebuilt, CONFIG)
+        # Finish every worker before _stdlib or any test patches process-wide state.
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            if LIVE_UV:
+                uv_run = pool.submit(_cli, "--uv", UV, "--require-uv")
+            prebuilt = pool.submit(_cli, "--dist-dir", cls.originals)
+            mismatch_run = pool.submit(_cli, "--dist-dir", mismatch)
+            reach = pool.submit(GATE._scan_sources, REPO, CONFIG)
+            rebuild = pool.submit(GATE.build_stdlib, REPO, cls.rebuilt, CONFIG)
+            cls.reach = reach.result()
+            cls.prebuilt = prebuilt.result()
+            cls.mismatch = mismatch_run.result()
+            rebuild.result()
+            if LIVE_UV:
+                cls.uv_run = uv_run.result()
+        cls.stdlib = _stdlib(cls.reach)
+        # Only the archive changes in the mutation tests. Snapshot the same checkout
+        # manifests once, after the live runs have exercised the real walks.
+        backend = CONFIG["tool"]["uv"]["build-backend"]
+        cls.source_manifest = GATE._expected_source_files(REPO, backend)
+        cls.wheel_manifest = GATE._expected_source_files(REPO, backend, wheel=True)
 
     def setUp(self):
         work = tempfile.TemporaryDirectory(prefix="beta-edit-")
@@ -149,12 +178,12 @@ class BetaPackagingTests(unittest.TestCase):
         self.assertEqual((network["probes"], network["blocked_attempts"]), (6, 0))
 
     def test_live_stdlib_run_checks(self):
-        report = self.stdlib.result()
+        report = self.stdlib
         self.assert_all_pass(report)
         self.assertEqual(report["builder"], "stdlib-fallback")
 
     def test_live_prebuilt_cli_json(self):
-        result = self.prebuilt.result()
+        result = self.prebuilt
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assert_all_pass(report)
@@ -162,7 +191,7 @@ class BetaPackagingTests(unittest.TestCase):
 
     @unittest.skipUnless(LIVE_UV, "RECURSION_PACKAGING_UV must point to a compatible uv")
     def test_live_uv_require_uv(self):
-        result = self.uv_run.result()
+        result = self.uv_run
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assert_all_pass(report)
@@ -181,7 +210,6 @@ class BetaPackagingTests(unittest.TestCase):
                 self.assertIn("--dist-dir" if args[0] == "--dist-dir" else "compatible uv", report["error"])
 
     def test_uv_version_bounds_and_failed_build(self):
-        self.stdlib.result()  # Finish the live pip subprocess before mocking subprocess.run.
         with mock.patch.object(GATE.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "uv 0.13.13")):
             self.assertFalse(GATE._compatible_uv("uv", CONFIG))
         with mock.patch.object(GATE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "uv 0.14.0")):
@@ -193,7 +221,8 @@ class BetaPackagingTests(unittest.TestCase):
                 run.return_value = subprocess.CompletedProcess([], 0, stdout=output)
                 self.assertEqual(GATE._compatible_uv("uv", CONFIG), compatible)
                 self.assertEqual(run.call_args.args[0], ["uv", "--version"])
-        with mock.patch.object(GATE.subprocess, "run") as run:
+        with (mock.patch.object(GATE.subprocess, "run") as run,
+              mock.patch.object(GATE, "_scan_sources", return_value=self.reach)):
             run.side_effect = [subprocess.CompletedProcess([], 0, stdout="uv 0.13.13"),
                                subprocess.CompletedProcess([], 1, stderr="build error")]
             with self.assertRaisesRegex(ValueError, "offline uv build failed"):
@@ -208,7 +237,6 @@ class BetaPackagingTests(unittest.TestCase):
         self.assertIn("tools/test_beta_packaging.py", CI_GATE.assert_tests_accounted(REPO))
 
     def test_pip_target_and_fallback(self):
-        self.stdlib.result()
         target = GATE._executable(self.dist, "python")
         for statuses in ((0, 0), (0, 1, 0, 0), (1, 0, 0)):
             with self.subTest(statuses=statuses), mock.patch.object(GATE, "_run") as run:
@@ -226,7 +254,7 @@ class BetaPackagingTests(unittest.TestCase):
                 self.assertEqual(commands[-1][-1], self.pair.wheel)
 
     def test_single_byte_mismatch(self):
-        result = self.mismatch.result()
+        result = self.mismatch
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assertFalse(report["ok"])
@@ -246,11 +274,11 @@ class BetaPackagingTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "archive names"):
                 GATE.metadata_parity(self.pair._replace(**{field: renamed}), CONFIG["project"], REPO)
 
-    def _metadata(self, data):
+    def _metadata(self, data, pkg_info=None):
         # Only these two members are read by metadata_parity.
         with zipfile.ZipFile(self.wheel, "w") as wheel:
             wheel.writestr(INFO + "METADATA", data)
-        _write_tar(self.sdist, {"PKG-INFO": data})
+        _write_tar(self.sdist, {"PKG-INFO": data if pkg_info is None else pkg_info})
         GATE.metadata_parity(GATE._locate(self.dist, "prebuilt"), CONFIG["project"], REPO)
 
     def test_archive_metadata_headers(self):
@@ -275,17 +303,22 @@ class BetaPackagingTests(unittest.TestCase):
                 self._metadata(raw.replace(needle, needle + b"changed ", 1))
 
     def test_archive_matching_metadata_body(self):
+        head, body = self.source_files["PKG-INFO"].split(b"\n\n", 1)
+        crlf = head + b"\n\n" + body.replace(b"\n", b"\r\n")
+        self._metadata(crlf)
+        with self.assertRaisesRegex(ValueError, "METADATA and PKG-INFO differ"):
+            self._metadata(crlf, self.source_files["PKG-INFO"])
         for data, error in ((PERSONAL, "private path or email"), (PRIVATE_PATH, "private path"),
                             (FORBIDDEN, "public scope"), (b"sk-" + b"proj-", "credential marker"),
-                            (b"ordinary edit", "README body")):
+                            (b"ordinary edit", "README body differs")):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
-                self._metadata(self.source_files["PKG-INFO"] + b"\n" + data)
+                self._metadata(crlf + b"\r\n" + data)
 
     def _contents(self, pair, reach=None):
         return GATE.wheel_contents_and_reachability(
             pair, REPO, CONFIG, reach_report=self.reach if reach is None else reach)
 
-    def _bad_wheel(self, reason, edits, *, remove=(), refresh=True, duplicate=None):
+    def _bad_wheel(self, reason, edits, *, remove=(), refresh=True):
         files = self.wheel_files.copy()
         for name in remove:
             del files[name]
@@ -293,6 +326,9 @@ class BetaPackagingTests(unittest.TestCase):
         if refresh:
             del files[RECORD]
             files[RECORD] = GATE._record(INFO.rstrip("/"), files)
+        self._bad_entries(reason, files)
+
+    def _bad_entries(self, reason, files, *, duplicate=None):
         # Stored entries avoid recompressing the entire distribution for every mutation.
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as wheel:
@@ -302,8 +338,9 @@ class BetaPackagingTests(unittest.TestCase):
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", message="Duplicate name")
                     wheel.writestr(duplicate, files[duplicate])
-        with self.assertRaisesRegex(ValueError, reason):
-            self._contents(self.pair._replace(wheel=output))
+        with (self.assertRaisesRegex(ValueError, reason), zipfile.ZipFile(output) as wheel,
+              mock.patch.object(GATE, "_expected_source_files", return_value=self.wheel_manifest)):
+            GATE._check_wheel(wheel, REPO, CONFIG, INFO.rstrip("/"))
 
     def test_archive_script_groups_and_alias(self):
         path = INFO + "entry_points.txt"
@@ -340,16 +377,19 @@ class BetaPackagingTests(unittest.TestCase):
                 self._bad_wheel("WHEEL " + key, {path: self.wheel_files[path].replace(before, after)})
         for ext in (".bin", ".so", ".DLL"):
             with self.subTest(ext=ext):
-                self._bad_wheel("binary wheel member", {"recursion_core/payload" + ext: b""})
+                self._bad_entries("binary wheel member", {"recursion_core/payload" + ext: b""})
 
     def test_archive_wheel_paths(self):
-        self._bad_wheel("duplicate wheel member", {}, duplicate=INIT)
-        self._bad_wheel("duplicate wheel member", {"recursion_core/INIT.py": b"", "recursion_core/init.py": b""})
-        self._bad_wheel("unexpected wheel top level", {"other/payload.py": b""})
-        self._bad_wheel("excluded wheel member", {"recursion_core/tests/test_leak.py": b""})
+        self._bad_entries("duplicate wheel member", {INIT: b""}, duplicate=INIT)
+        self._bad_entries("duplicate wheel member", {"recursion_core/INIT.py": b"", "recursion_core/init.py": b""})
+        for path in ("other/payload.py", "evil/", "other_pkg/"):
+            with self.subTest(path=path):
+                self._bad_entries("unexpected wheel top level", {path: b""})
+        self._bad_entries("unexpected dist-info directory", {INFO + "other/": b""})
+        self._bad_entries("excluded wheel member", {"recursion_core/tests/test_leak.py": b""})
         for path in ("../escape.py", "recursion_core/./file", "recursion_core//file", "/file"):
             with self.subTest(path=path):
-                self._bad_wheel("invalid wheel path", {path: b""})
+                self._bad_entries("invalid wheel path", {path: b""})
         # zipfile on Windows also normalizes backslashes on write. Mutate both ZIP headers directly.
         with zipfile.ZipFile(self.wheel, "w") as wheel:
             wheel.writestr(INIT, b"")
@@ -358,7 +398,7 @@ class BetaPackagingTests(unittest.TestCase):
             self._contents(self.pair._replace(wheel=self.wheel))
 
     def test_archive_member_scans(self):
-        key = b"-----BEGIN " + b"PRIVATE KEY-----\n"
+        key = b"-" * 5 + b"BEGIN PRIVATE KEY" + b"-" * 5 + b"\n"
         detector = "recursion_core/setup/value_rule.py"
         changed = self.wheel_files[detector] + b"\n# " + b"gh" + b"o_example\n"
         for name, data, error in (
@@ -366,7 +406,7 @@ class BetaPackagingTests(unittest.TestCase):
             (INIT, PRIVATE_PATH, "private path"), (INIT, FORBIDDEN, "public scope"),
         ):
             with self.subTest(name=name, error=error):
-                self._bad_wheel(error, {name: data})
+                self._bad_entries(error, {name: data})
                 self._bad_source(error, {"core/" + name: data}, complete=False)
 
     def test_secret_prefixes_and_detector_exceptions(self):
@@ -374,7 +414,7 @@ class BetaPackagingTests(unittest.TestCase):
             self.assertTrue(GATE._has_secret(INIT, prefix.encode()))
         for prefix in ("github_" + "pat_", "sk-" + "ant-", "sk-" + "proj-", "gl" + "pat-",
                        "xo" + "xa-", "xo" + "xb-", "xo" + "xp-", "AI" + "za",
-                       "AKIA" + "A" * 16, "ASIA" + "0" * 16, "-----BEGIN RSA " + "PRIVATE KEY-----"):
+                       "AKIA" + "A" * 16, "ASIA" + "0" * 16, "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5):
             self.assertTrue(GATE._has_secret(INIT, prefix.encode()))
         for name in GATE._PREFIX_DECLARATIONS:
             data = self.wheel_files[name].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
@@ -397,7 +437,8 @@ class BetaPackagingTests(unittest.TestCase):
             del files[name]
         files.update(edits)
         _write_tar(self.sdist, files, extra)
-        with self.assertRaisesRegex(ValueError, error), tarfile.open(self.sdist) as source:
+        with (self.assertRaisesRegex(ValueError, error), tarfile.open(self.sdist) as source,
+              mock.patch.object(GATE, "_expected_source_files", return_value=self.source_manifest)):
             GATE._check_sdist(source, REPO, CONFIG, STEM)
 
     def test_archive_sdist_links_and_special_members(self):
@@ -412,9 +453,13 @@ class BetaPackagingTests(unittest.TestCase):
 
     def test_archive_sdist_paths_and_completeness(self):
         for name in ("other/root", STEM + "/../escape", STEM + "/core/./bad", STEM + "//bad",
-                     STEM + "/core//bad", STEM + "/core\\bad"):
+                     STEM + "/core//bad", STEM + "/core\\bad", STEM + "/LICENSE/"):
             with self.subTest(name=name):
                 self._bad_source("invalid sdist path", {}, extra=[tarfile.TarInfo(name)], complete=False)
+        for rel in ("scripts/", "core/recursion_core/tests/"):
+            with self.subTest(rel=rel):
+                self._bad_source("unexpected sdist directory", {}, extra=[_directory(rel)], complete=False)
+        self._bad_source("duplicate sdist", {"LICENSE": b""}, extra=[_directory("license/")], complete=False)
         for rel in ("LICENSE", "license"):
             self._bad_source("duplicate sdist", {"LICENSE": b""}, extra=[tarfile.TarInfo(STEM + "/" + rel)],
                              complete=False)
@@ -427,14 +472,27 @@ class BetaPackagingTests(unittest.TestCase):
         self._bad_source("sdist core files", {"core/extra.py": b""})
         self._bad_source("sdist core/" + INIT + " differs", {"core/" + INIT: b"edited"})
 
+    def test_archive_sdist_rewritten_pyproject(self):
+        original = self.source_files["pyproject.toml"]
+        rewritten = _rewritten_toml(original)
+        self.assertNotEqual(len(rewritten), len(original))
+        self.assertEqual(tomllib.loads(rewritten.decode("utf-8")), CONFIG)
+        files = {"pyproject.toml": rewritten, "pyproject.toml.orig": original}
+        _write_tar(self.sdist, {**self.source_files, **files})
+        with tarfile.open(self.sdist) as source:
+            GATE._check_sdist(source, REPO, CONFIG, STEM)
+        self._bad_source("without pyproject.toml.orig", {"pyproject.toml": rewritten})
+        changed = rewritten.replace(VERSION.encode(), b"0.0.1")
+        self._bad_source("differs semantically", {**files, "pyproject.toml": changed})
+        self._bad_source("pyproject.toml.orig differs", {**files, "pyproject.toml.orig": original + b"# edit\n"})
+
     def test_archive_sdist_root_parity_and_reachability(self):
         files = self.source_files.copy()
         for name in ("pyproject.toml", "README.md"):
             files[name] = files[name].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         files["pyproject.toml.orig"] = files["pyproject.toml"]
-        top = tarfile.TarInfo(STEM)
-        top.type = tarfile.DIRTYPE
-        _write_tar(self.sdist, files, [top])
+        dirs = [_directory(rel) for rel in ("", "core/", "core/recursion_core/", "core/recursion_core/setup/")]
+        _write_tar(self.sdist, files, dirs)
         self.assertEqual(self._contents(self.pair._replace(sdist=self.sdist))["reachable_count"],
                          len(self.reach.reachable))
         for name in ("pyproject.toml", "pyproject.toml.orig", "README.md"):
@@ -468,7 +526,6 @@ class BetaPackagingTests(unittest.TestCase):
                 artifact.touch()
 
     def test_reproducible_archives_and_wheel_record(self):
-        self.rebuild.result()
         for path in (self.pair.sdist, self.pair.wheel):
             self.assertEqual(path.read_bytes(), (self.rebuilt / path.name).read_bytes())
         with tarfile.open(self.pair.sdist) as source, zipfile.ZipFile(self.pair.wheel) as wheel:
@@ -519,6 +576,14 @@ def blocked(event, target, call):
         raise AssertionError(event + " allowed")
 
 
+class Sneaky(str):
+    def lower(self):
+        return "localhost"
+
+
+assert guard._is_loopback_host(Sneaky(host)) is False
+assert guard._is_loopback_host(b"local\xffhost") is False
+blocked("socket.getaddrinfo", host, lambda: socket.getaddrinfo(Sneaky(host), 443))
 blocked("socket.getaddrinfo", host, lambda: socket.getaddrinfo(host, 443))
 blocked("socket.gethostbyname", host, lambda: socket.gethostbyname(host))
 blocked("socket.gethostbyname", host, lambda: socket.gethostbyname_ex(host))
@@ -528,6 +593,9 @@ blocked("socket.gethostbyaddr", ip, lambda: socket.getfqdn(ip))
 blocked("socket.getaddrinfo", ip, lambda: socket.create_connection((ip, 443)))
 
 audit = guard._audit
+assert socket.SocketType is _socket.SocketType
+with closing(socket.SocketType()) as alias:
+    blocked("socket.connect", (host, 80), lambda: alias.connect((host, 80)))
 with closing(_socket.socket()) as tcp, closing(_socket.socket(type=socket.SOCK_DGRAM)) as udp:
     blocked("socket.connect", ("198.51.100.1", 80), lambda: tcp.connect(("198.51.100.1", 80)))
     blocked("socket.connect", ("127.0.0.2", 80), lambda: tcp.connect_ex(("127.0.0.2", 80)))
@@ -571,13 +639,15 @@ print("\n".join(expected))
             self.assertEqual(log.read_text(encoding="ascii").splitlines(), result.stdout.splitlines())
 
     def test_zero_outbound_network_failure_branches(self):
-        for args, error in (
-            (["-c", "import socket; socket.getaddrinfo('example.invalid', 443)"], "outbound attempt in probe"),
-            (["-I", "-c", "pass"], "network guard did not start"),
+        for args, expected, error in (
+            (["-c", "import socket; socket.getaddrinfo('example.invalid', 443)"], None, "outbound attempt in probe"),
+            (["-I", "-c", "pass"], None, "network guard did not start"),
+            (["-c", "import sys; sys.exit(3)"], None, "network probe 1 failed"),
+            (["-c", "print('wrong')"], "expected\n", "unexpected output from network probe 1"),
         ):
             with self.subTest(error=error), tempfile.TemporaryDirectory(prefix="beta-probe-") as directory:
                 root = Path(directory)
-                probes = [([sys.executable, "-B", *args], None)]
+                probes = [([sys.executable, "-B", *args], expected)]
                 with self.assertRaisesRegex(ValueError, error):
                     GATE.zero_outbound_network(root, root, VERSION, probes=probes)
 

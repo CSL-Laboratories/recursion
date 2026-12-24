@@ -143,6 +143,10 @@ def _write_wheel(path, info, files):
             wheel.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=3)
 
 
+# Cache only the pure glob decision. Each walk still sees added and removed files.
+_matches_exclusion = lru_cache(maxsize=4096)(REACH.is_excluded)
+
+
 def _expected_source_files(repo, backend, *, wheel=False):
     root = repo / backend["module-root"]
     package = root / backend["module-name"]
@@ -154,7 +158,7 @@ def _expected_source_files(repo, backend, *, wheel=False):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         prefix = Path(folder).relative_to(root if wheel else repo).as_posix() + "/"
         for name in names:
-            if not name.endswith(skip) and not REACH.is_excluded(prefix + name, patterns):
+            if not name.endswith(skip) and not _matches_exclusion(prefix + name, patterns):
                 files.add(prefix + name)
     return files
 
@@ -219,12 +223,20 @@ def _compatible_uv(uv, config):
                 _version(bounds[1]) <= _version(match[1]) < _version(bounds[2]))
 
 
+def _scan_sources(repo, config):
+    # Overlap checkout checks with uv. _scan reuses only identical archive names and bytes.
+    report = REACH.scan_repo(str(repo))
+    for name in _expected_source_files(repo, config["tool"]["uv"]["build-backend"]):
+        _scan(name.removeprefix("core/"), (repo / name).read_bytes())
+    return report
+
+
 def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
     incompatible = "no compatible uv executable for " + config["build-system"]["requires"][0]
     if dist_dir is not None:
         _require(not require_uv, "--dist-dir cannot be combined with --require-uv")
         _require(uv is None or _compatible_uv(uv, config), incompatible)
-        return _locate(Path(dist_dir).resolve(), "prebuilt")
+        return _locate(Path(dist_dir).resolve(), "prebuilt"), None
     dist = tmp / "dist"
     explicit = uv is not None
     if not explicit:
@@ -232,16 +244,18 @@ def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
     if uv:
         uv = shutil.which(uv) or str(Path(uv).resolve())
     if _compatible_uv(uv, config):
-        result = subprocess.run(
-            [uv, "build", "--offline", "--no-config", "--out-dir", dist], cwd=repo,
-            env=dict(os.environ, UV_CACHE_DIR=str(tmp / "uv-cache"), UV_NO_CONFIG="1"),
-            capture_output=True, text=True, errors="replace", timeout=120,
-        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reach = pool.submit(_scan_sources, repo, config)
+            result = subprocess.run(
+                [uv, "build", "--offline", "--no-config", "--out-dir", dist], cwd=repo,
+                env=dict(os.environ, UV_CACHE_DIR=str(tmp / "uv-cache"), UV_NO_CONFIG="1"),
+                capture_output=True, text=True, errors="replace", timeout=120,
+            )
         _require(result.returncode == 0, "offline uv build failed: " + result.stderr[-1000:])
-        return _locate(dist, "uv")
+        return _locate(dist, "uv"), reach
     _require(not (require_uv or explicit), incompatible)
     build_stdlib(repo, dist, config)
-    return _locate(dist, "stdlib-fallback")
+    return _locate(dist, "stdlib-fallback"), None
 
 
 def _tar_bytes(archive, name):
@@ -270,7 +284,8 @@ def metadata_parity(archives, project, repo):
     # Scan the original text and decoded values, including encoded or folded headers.
     _scan("metadata", raw + b"\n" + "\n".join(headers.values()).encode("utf-8"))
     readme = project["readme"]
-    _require(body.decode("utf-8") == (repo / readme).read_text(encoding="utf-8"), "README body differs")
+    _require(body.replace(b"\r\n", b"\n") == (repo / readme).read_bytes().replace(b"\r\n", b"\n"),
+             "README body differs")
     _require(project["name"] == "csl-recursion" and project["requires-python"] == ">=3.12",
              "unexpected project name or Python requirement")
     _require(project["description"].strip(), "missing Summary")
@@ -366,6 +381,7 @@ def _check_record(files, record):
 def _check_wheel(wheel, repo, config, info):
     backend = config["tool"]["uv"]["build-backend"]
     patterns = _patterns(backend, "wheel-exclude")
+    prefix = info + "/"
     files, seen = {}, set()
     for entry in wheel.infolist():
         # On Windows zipfile converts backslashes to slashes in filename.
@@ -376,13 +392,15 @@ def _check_wheel(wheel, repo, config, info):
         seen.add(rel.lower())
         _require(not _excluded(rel, patterns), f"excluded wheel member: {name}")
         _require(not rel.lower().endswith(BINARY), f"binary wheel member: {name}")
+        top_dir = entry.is_dir() and rel in ("recursion_core", info)
+        _require(top_dir or rel.startswith(("recursion_core/", prefix)), "unexpected wheel top level")
         if entry.is_dir():
+            if rel.startswith(prefix):
+                _require(rel == prefix + "licenses", f"unexpected dist-info directory: {name}")
             continue
-        _require(name.startswith(("recursion_core/", info + "/")), "unexpected wheel top level")
         files[name] = wheel.read(entry)
         _scan(name, files[name])
 
-    prefix = info + "/"
     required = {"METADATA", "WHEEL", "RECORD", "entry_points.txt"}
     required.update("licenses/" + name for name in config["project"]["license-files"])
     _require({n[len(prefix):] for n in files if n.startswith(prefix)} == required, "incorrect dist-info files")
@@ -412,17 +430,23 @@ def _check_sdist(source, repo, config, stem):
     patterns = _patterns(backend, "source-exclude")
     readme = config["project"]["readme"]
     required = {"PKG-INFO", "pyproject.toml", readme, *backend["source-include"]}
+    expected_core = _expected_source_files(repo, backend)
+    allowed_dirs = {"core"}
+    for path in expected_core:
+        allowed_dirs.update(path[:i] for i, char in enumerate(path) if char == "/")
     core_files, root_files, seen = {}, {}, set()
     for member in source:
         _require((member.isfile() or member.isdir()) and not member.linkname, "unsafe sdist member type")
         if member.isdir() and member.name == stem:
             continue
-        rel = member.name[len(stem) + 1:].rstrip("/")
+        _require(not (member.isfile() and member.name.endswith("/")), "invalid sdist path")
+        rel = member.name[len(stem) + 1:].removesuffix("/")
         _require(member.name.startswith(stem + "/") and _valid_path(rel), "invalid sdist path")
-        if member.isdir():
-            continue
         _require(rel.lower() not in seen, f"duplicate sdist member: {rel}")
         seen.add(rel.lower())
+        if member.isdir():
+            _require(rel in allowed_dirs, f"unexpected sdist directory: {rel}")
+            continue
         with source.extractfile(member) as handle:
             data = handle.read()
         _scan(rel.removeprefix("core/"), data)
@@ -436,11 +460,19 @@ def _check_sdist(source, repo, config, stem):
     _require(not missing, f"missing sdist files: {sorted(missing)}")
     for name in LEGAL:
         _require(root_files[name] == (repo / name).read_bytes(), f"sdist {name} differs from repo")
-    for name in {readme, "pyproject.toml", "pyproject.toml.orig"} & root_files.keys():
-        expected = (repo / name.removesuffix(".orig")).read_bytes()
-        _require(root_files[name].replace(b"\r\n", b"\n") == expected.replace(b"\r\n", b"\n"),
-                 f"sdist {name} differs from repo")
-    _require(set(core_files) == _expected_source_files(repo, backend), "sdist core files differ from repo")
+    _require(root_files[readme].replace(b"\r\n", b"\n") == (repo / readme).read_bytes().replace(b"\r\n", b"\n"),
+             f"sdist {readme} differs from repo")
+    # uv_build can reformat the project file while preserving the original alongside it.
+    repo_toml = (repo / "pyproject.toml").read_bytes().replace(b"\r\n", b"\n")
+    sdist_toml = root_files["pyproject.toml"].replace(b"\r\n", b"\n")
+    orig_toml = root_files.get("pyproject.toml.orig")
+    if orig_toml is not None:
+        _require(orig_toml.replace(b"\r\n", b"\n") == repo_toml, "sdist pyproject.toml.orig differs from repo")
+    if sdist_toml != repo_toml:
+        _require(orig_toml is not None, "sdist pyproject.toml differs from repo without pyproject.toml.orig")
+        _require(tomllib.loads(sdist_toml.decode("utf-8")) == tomllib.loads(repo_toml.decode("utf-8")),
+                 "sdist pyproject.toml differs semantically from repo")
+    _require(set(core_files) == expected_core, "sdist core files differ from repo")
     for name, data in core_files.items():
         _require(data == (repo / name).read_bytes(), f"sdist {name} differs from repo")
 
@@ -462,9 +494,12 @@ import sys
 
 
 def _is_loopback_host(host):
-    if isinstance(host, bytes):
-        host = host.decode("ascii", "ignore")
-    return isinstance(host, str) and host.lower() in ("127.0.0.1", "::1", "localhost")
+    if type(host) is bytes:
+        try:
+            host = host.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+    return type(host) is str and host.lower() in ("127.0.0.1", "::1", "localhost")
 
 
 def _is_loopback_addr(sock, addr):
@@ -547,7 +582,7 @@ class _GuardedSocket(_socket.socket):
             return super().sendmsg(buffers, ancdata, flags, address)
 
 
-_socket.socket = _GuardedSocket
+_socket.socket = _socket.SocketType = _GuardedSocket
 with open(LOADED, "w", encoding="ascii") as handle:
     handle.write("ready\n")
 '''
@@ -613,12 +648,14 @@ def isolated_venv_smoke(wheel, tmp, cwd, version):
             answer = _run([script, "--version"], cwd, env)
             _require((answer.stdout, answer.stderr) == (version + "\n", ""), f"unexpected {name} version")
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(check_script, SCRIPTS))
     python = _executable(tmp, "python")
-    answer = _run([python, "-I", "-c", IMPORT], cwd, env)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        scripts = [pool.submit(check_script, name) for name in SCRIPTS]
+        answer = _run([python, "-I", "-c", IMPORT], cwd, env)
+        absent = _run([python, "-I", "-c", "import recursion_core.setup.tests"], cwd, env, check=False)
+        for script in scripts:
+            script.result()
     _require(answer.stdout == version + "\n", "unexpected installed package version")
-    absent = _run([python, "-I", "-c", "import recursion_core.setup.tests"], cwd, env, check=False)
     _require(absent.returncode != 0 and "ModuleNotFoundError" in absent.stderr, "tests import did not fail as expected")
 
 
@@ -671,10 +708,15 @@ def run_checks(repo_dir=REPO, dist_dir=None, uv=None, require_uv=False):
     project = config["project"]
     with tempfile.TemporaryDirectory(prefix="beta-") as directory:
         tmp = Path(directory).resolve()
-        archives = _acquire(repo, config, tmp, dist_dir, uv, require_uv)
+        archives, reach = _acquire(repo, config, tmp, dist_dir, uv, require_uv)
+
+        def check_contents():
+            report = reach.result() if reach is not None else None
+            return wheel_contents_and_reachability(archives, repo, config, report)
+
         checks = {
             "metadata_parity": _check(metadata_parity, archives, project, repo),
-            "wheel_contents_and_reachability": _check(wheel_contents_and_reachability, archives, repo, config),
+            "wheel_contents_and_reachability": _check(check_contents),
         }
         # Never install an artifact that failed static checks.
         cwd = tmp / "empty"

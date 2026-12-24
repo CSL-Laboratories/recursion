@@ -290,7 +290,7 @@ class _Person(unittest.TestCase):
         return settings.tier_in_force(plugin, cls, loaded, policy_caps=caps, **declared)
 
 
-@unittest.skipUnless(hasattr(os, "geteuid"), "the settings file is read only where there is an owner check")
+@unittest.skipUnless(hasattr(os, "geteuid"), "the owner check needs a uid")
 class TheClassFirstValuesAreRowsThePersonSets(_Person):
     def test_the_four_rows_exist_the_persons_alone_with_their_first_values(self) -> None:
         expect = {"look": ("model_sets", ("model_sets", "model_tunes", "person_only")),
@@ -468,7 +468,7 @@ class TheClassFirstValuesAreRowsThePersonSets(_Person):
                 with self.subTest(file=text, cls=cls, **declared):
                     self.assertEqual("person_only", self.resolve(loaded, cls, policy=policy, **declared))
 
-    def test_a_policy_line_that_raises_is_refused_at_start_with_words_naming_the_file(self) -> None:
+    def test_a_policy_line_that_raises_is_rejected_on_startup_naming_the_file(self) -> None:
         policy = self.policy('[tiers.first_tier]\nwork = "model_tunes"\nlook = "model_tunes"\nreach = "model_sets"\n'
                              'colour = "person_only"\n')
         self.assertEqual({}, dict(policy.first_tier))
@@ -559,7 +559,7 @@ RISK_STAND_IN = settings.Setting(
 SHOWN_STAND_INS = (row("stand_in.sets", tier="model_sets"), tunable(), RISK_STAND_IN)
 
 
-@unittest.skipUnless(hasattr(os, "geteuid"), "the settings file is read only where there is an owner check")
+@unittest.skipUnless(hasattr(os, "geteuid"), "the owner check needs a uid")
 class EachRowSaysItsTierWhereItIsShown(_Person):
     """The command and the start log give one line per row, ``tier: <row name> <token>``, after today's lines,
     which keep their text: the rows' own lines, the person's caps per plugin and the lines for risk rows the file

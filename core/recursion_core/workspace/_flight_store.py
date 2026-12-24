@@ -9,10 +9,8 @@ import base64
 import contextlib
 import errno
 import hashlib
-import hmac
 import json
 import os
-import secrets
 import stat
 import threading
 import time
@@ -40,6 +38,8 @@ __all__ = [
 ]
 
 def _compute_envelope_hmac(hmac_key: bytes, body: Mapping[str, Any]) -> str:
+    import hmac
+
     return hmac.new(hmac_key, canonical_json(body).encode("ascii"), hashlib.sha256).hexdigest()
 
 
@@ -47,6 +47,8 @@ def _serialize_bundle_envelope(
     bundle_id: str, bundle: FlightBundle, *, hmac_key: bytes, source: str, recorded_seq: int,
     recorded_at: float, promoted: bool, promotion_reason: str, rubric_dict: dict[str, Any] | None = None,
 ) -> bytes:
+    import hmac
+
     zdr = persist.export_zdr_bundle(bundle, redact_env_secrets=True)
     redacted_amb = _redact_ambient(bundle.ambient_boundary)
     redacted_digest = redacted_amb.digest()
@@ -75,6 +77,8 @@ def _serialize_bundle_envelope(
 def _deserialize_bundle_envelope(
     expected_bundle_id: str, raw_bytes: bytes, *, hmac_key: bytes | None,
 ) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]]:
+    import hmac
+
     try:
         doc = json.loads(raw_bytes.decode("ascii"))
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -294,7 +298,7 @@ class FlightBundleStore:
         self._flight_dir = (state_dir / FLIGHT_SUBDIR) if state_dir is not None else None
         self._bundles_dir = (self._flight_dir / BUNDLES_SUBDIR) if self._flight_dir is not None else None
         self._key_path = (self._flight_dir / HMAC_KEY_FILENAME) if self._flight_dir is not None else None
-        self._hmac_key: bytes | None = None if self._flight_dir is not None else secrets.token_bytes(32)
+        self._hmac_key: bytes | None = None if self._flight_dir is not None else os.urandom(32)
         self._evicted_count = 0
         self._seq_counter = 0
         # bundle_id -> (recorded_seq, mtime_ns, size_bytes)
@@ -416,10 +420,10 @@ class FlightBundleStore:
             if existing is not None:
                 return existing
             if self._key_path is None:
-                self._hmac_key = secrets.token_bytes(32)
+                self._hmac_key = os.urandom(32)
                 return self._hmac_key
             self.ensure_dirs()
-            fresh = secrets.token_bytes(32)
+            fresh = os.urandom(32)
             payload = (fresh.hex() + "\n").encode("ascii")
             flags = (
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -660,7 +664,7 @@ class FlightBundleStore:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
             )
-            tmp_path = bundles_dir / f".{bundle_id}.{secrets.token_hex(6)}.tmp"
+            tmp_path = bundles_dir / f".{bundle_id}.{os.urandom(6).hex()}.tmp"
             fd = os.open(os.fspath(tmp_path), flags, 0o600)
             try:
                 view = memoryview(payload)
@@ -694,6 +698,8 @@ class FlightBundleStore:
             )
 
     def list_summaries(self) -> list[dict[str, Any]]:
+        import hmac
+
         with self._io_lock:
             if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
                 return []

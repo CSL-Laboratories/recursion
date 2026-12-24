@@ -719,11 +719,11 @@ class InProcessLoopLauncher:
         if argv is not None and (not isinstance(argv, list) or not all(isinstance(a, str) and '\0' not in a for a in argv)):
             raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'argv_malformed')
         if env is not None:
-            from recursion_core.child_env import policy as _env_policy
             if not isinstance(env, dict): raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
             for name, value in env.items():
                 if not isinstance(name, str) or not isinstance(value, str) or '\0' in name or '\0' in value:
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
+                from recursion_core.child_env import policy as _env_policy
                 if _env_policy._DENIED.search(name):
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'in_process_env_denied:{name}')
         ctx, inproc_cgroup = _current_run_context(), None

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import secrets
+import os
 import threading
 import uuid
 from collections.abc import Mapping
@@ -120,7 +120,7 @@ class DaemonSessionsBridge:
         self._registry = control_registry if control_registry is not None else getattr(control, "registry", None)
         self._lock = threading.RLock()
         self._tls = threading.local()
-        self._nonce = secrets.token_hex(12)
+        self._nonce = os.urandom(12).hex()
         # run_id -> (kind, target_id, tenant) where kind in {"session", "session_turn", "subagent", "aborted_turn"}
         self._managed_runs: dict[str, tuple[str, str, str]] = {}
         # Unforgeable bridge-issued client_key -> (kind, target_id, tenant) while start is in flight.

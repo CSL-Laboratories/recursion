@@ -11,8 +11,8 @@ import signal
 import socket
 import stat
 import sys
-import sysconfig
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -130,6 +130,8 @@ def check_row(check_id: str, state: str, detail: str, data: dict[str, Any]) -> d
 
 
 def doctor_python() -> dict[str, Any]:
+    import sysconfig
+
     major, minor, micro = sys.version_info[:3]
     ft_build = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     gil_enabled = bool(sys._is_gil_enabled()) if hasattr(sys, "_is_gil_enabled") else True
@@ -358,9 +360,11 @@ def run_local_serve_cli(
     if not (0 <= int(args.gui_port) <= 65535):
         print("usage error: --gui-port must be between 0 and 65535", file=err)
         return EXIT_USAGE
-    def_state, def_rt = default_local_dirs(environ)
-    state_dir = os.path.abspath(args.state_dir or def_state)
-    runtime_dir = os.path.abspath(args.runtime_dir or def_rt)
+    state_dir, runtime_dir = args.state_dir, args.runtime_dir
+    if not state_dir or not runtime_dir:
+        def_state, def_rt = default_local_dirs(environ)
+        state_dir, runtime_dir = state_dir or def_state, runtime_dir or def_rt
+    state_dir, runtime_dir = os.path.abspath(state_dir), os.path.abspath(runtime_dir)
 
     try:
         if sys.platform.startswith("linux") and select_transport_kind(args.transport) == TRANSPORT_LOOPBACK_AUTH:
@@ -373,6 +377,7 @@ def run_local_serve_cli(
         ) as rt:
             status_doc: dict[str, Any] = {
                 "code": "ok",
+                "gil_enabled": bool(getattr(sys, "_is_gil_enabled", lambda: True)()),
                 "endpoint_path": rt.server.path,
                 "transport": rt.transport_kind,
                 "state_dir": str(rt.state_dir),
@@ -394,12 +399,8 @@ def run_local_serve_cli(
             stop_event = threading.Event()
             prev_handlers: list[tuple[int, Any]] = []
             try:
-                if stdout is None and stdin is None and threading.current_thread() is threading.main_thread():
-                    gc.collect()
-                    if hasattr(gc, "freeze"):
-                        gc.freeze()
-                        froze_gc = True
-                if threading.current_thread() is threading.main_thread():
+                main_thread = threading.current_thread() is threading.main_thread()
+                if main_thread:
                     def _on_signal(_signum: int, _frame: Any) -> None:
                         stop_event.set()
 
@@ -423,8 +424,15 @@ def run_local_serve_cli(
                         stop_event.set()
 
                     threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
+                # Leave the first requests free of a process-wide collection pause.
+                freeze_at = time.monotonic() + 0.5 if main_thread and stdout is None and stdin is None else None
                 while not stop_event.wait(0.2):
-                    pass
+                    if freeze_at is not None and time.monotonic() >= freeze_at:
+                        freeze_at = None
+                        gc.collect()
+                        if hasattr(gc, "freeze"):
+                            gc.freeze()
+                            froze_gc = True
             finally:
                 if froze_gc and hasattr(gc, "unfreeze"):
                     gc.unfreeze()

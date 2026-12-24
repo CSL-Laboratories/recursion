@@ -110,6 +110,8 @@ from typing import Callable
 from recursion_core.control._lazy_log import lazy_logger
 from .canonical import canonical, parse
 from .errors import Refused
+# how long an approval can be answered and then taken; the approval queue reads it too
+from .limits import APPROVAL_DEADLINE_SECONDS
 
 log = lazy_logger(__name__)
 
@@ -130,7 +132,6 @@ OPERATOR_PRINCIPAL = {"kind": "owner", "id": OPERATOR}
 
 # The gate's figures. Each becomes a row of the person's one settings file once that file is in this tree;
 # until then each is this one named value, and a caller may pass its own to the gate.
-APPROVAL_DEADLINE_SECONDS = 300  # how long an approval can be answered and then taken; the approval queue reads it too
 TOMBSTONES_KEPT = 4096  # without a store: how many used, vetoed or expired approvals are remembered
 STALL_SECONDS = None  # how long a run waits on an unanswered approval before it stalls and the approval ends; None: the deadline
 # The shortest stall time the gate takes. Not a choice a person makes: the gate's clock counts whole seconds, and a

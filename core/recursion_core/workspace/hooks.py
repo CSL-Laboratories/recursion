@@ -87,6 +87,7 @@ class WorkspaceFlightService:
             raise ValueError(
                 f"max_cache_ram_bytes must be an int in [{_MIN_FLIGHT_BUDGET_BYTES}, {_DEFAULT_MAX_RAM_BYTES}]"
             )
+        self._build_lock = threading.Lock()
         self._lock = threading.RLock()
         self._inflight_cond = threading.Condition(self._lock)
         self._inflight_ops = 0
@@ -101,6 +102,8 @@ class WorkspaceFlightService:
         self._max_cache_ram_bytes = max_cache_ram_bytes
         # The DaemonFlightController is built on first flight use; the service owns control wiring.
         self._flight_ctrl: Any = None
+        self._pending_flight_events: list[tuple[str, Any, Any]] = []
+        self._replaying_flight_events = False
         self._attached_control: Any = None
         self._attached_starter: Any = None
         self._start_context: Any = None
@@ -112,28 +115,41 @@ class WorkspaceFlightService:
 
     @_flight.setter
     def _flight(self, value: Any) -> None:
-        with self._lock:
+        with self._build_lock, self._lock:
             self._flight_ctrl = value
 
     def _ensure_flight(self) -> Any:
         existing = self._flight_ctrl
         if existing is not None:
             return existing
-        from recursion_core.workspace import _flight_control as flight_control
-
-        with self._lock:
+        # Always take the build lock first. The serving thread can still enqueue
+        # starts while imports, preparation and observer callbacks run.
+        with self._build_lock:
             if self._flight_ctrl is not None:
                 return self._flight_ctrl
+            from recursion_core.workspace import _flight_control as flight_control
+
             ctrl = flight_control.DaemonFlightController(
                 self,
                 budget_bytes=self._flight_budget_bytes,
                 workspace_roots=self._workspace_roots,
                 max_cache_ram_bytes=self._max_cache_ram_bytes,
             )
-            if self._started:
-                ctrl.prepare(self._start_context)
-            self._flight_ctrl = ctrl
-            return ctrl
+            with self._lock:
+                started, start_ctx = self._started, self._start_context
+            if started:
+                ctrl.prepare(start_ctx)
+            while True:
+                with self._lock:
+                    if not self._pending_flight_events:
+                        self._replaying_flight_events = False
+                        self._flight_ctrl = ctrl
+                        return ctrl
+                    self._replaying_flight_events = True
+                    pending = list(self._pending_flight_events)
+                    self._pending_flight_events.clear()
+                for method, params, answer in pending:
+                    ctrl.on_run_event(method, params, answer)
 
     @property
     def ready(self) -> bool:
@@ -225,33 +241,50 @@ class WorkspaceFlightService:
     def start(self, context) -> None:
         """Bind daemon state directory, register live flight control methods, and attach run observer."""
         self._detach_control_wiring()
-        with self._lock:
-            raw_dir = getattr(context, "state_dir", None)
-            self._state_dir = Path(os.fspath(raw_dir)) if raw_dir is not None else None
-            self._stopping = False
-            self._start_context = context
-            self._started = True
-            existing = self._flight_ctrl
-        if existing is not None:
-            existing.prepare(context)
-        with self._lock:
-            self._ready = True
+        with self._build_lock:
+            with self._lock:
+                raw_dir = getattr(context, "state_dir", None)
+                self._state_dir = Path(os.fspath(raw_dir)) if raw_dir is not None else None
+                self._stopping = False
+                self._start_context = context
+                self._started = True
+                self._pending_flight_events.clear()
+                self._replaying_flight_events = False
+                existing = self._flight_ctrl
+            if existing is not None:
+                existing.prepare(context)
+            with self._lock:
+                self._ready = True
         self._attach_control_wiring(context)
 
     def stop(self, context=None) -> None:
         """Detach live control wiring, drain in-flight ops, and shut down all flight recorders (idempotent)."""
-        with self._lock:
-            self._ready = False
-            self._stopping = True
-            self._started = False
-            self._start_context = None
-            existing = self._flight_ctrl
         self._detach_control_wiring()
+        # An unpublished controller may be replaying a batch with an empty
+        # buffer. Wait for publication before deciding whether to build one.
+        while True:
+            with self._build_lock, self._lock:
+                existing = self._flight_ctrl
+                pending = existing is None and bool(self._pending_flight_events)
+                if not pending and not self._inflight_ops:
+                    self._ready = False
+                    self._stopping = True
+                    self._started = False
+                    self._start_context = None
+                    break
+            if pending:
+                self._ensure_flight()
+                continue
+            # Queued writes own an in-flight op and require a ready recorder.
+            # close() alone may discard preliminary bundles without a result.
+            if existing is not None:
+                existing._prelim.drain()
+            with self._lock:
+                while self._inflight_ops:
+                    self._inflight_cond.wait()
         if existing is not None:
             existing.stop(context)
         with self._lock:
-            while self._inflight_ops > 0:
-                self._inflight_cond.wait()
             recorders = list(self._recorders.values())
             self._recorders.clear()
         for rec in recorders:
@@ -259,12 +292,51 @@ class WorkspaceFlightService:
 
     # -- Run lifecycle observers: build the flight controller only when there is work for it ------
 
+    def _buffer_start_locked(self, params: Any, answer: Mapping) -> bool:
+        if not (
+            answer.get("code") in ("started", "start_unconfirmed")
+            and answer.get("duplicate") is not True
+            and isinstance(params, Mapping)
+            and params.get("engine") == "recursion_loop"
+            and "workspace_dir" not in params and "cwd" not in params
+            and len(self._pending_flight_events) < 256
+        ):
+            return False
+        run = answer.get("run")
+        observed = run.get("observed") if isinstance(run, Mapping) else None
+        if isinstance(observed, Mapping) and observed.get("detail") == "result_publish_failed":
+            return False
+        snapshot = dict(answer)
+        if isinstance(run, Mapping):
+            snapshot["run"] = dict(run)
+            if isinstance(observed, Mapping):
+                snapshot["run"]["observed"] = dict(observed)
+        self._pending_flight_events.append(("run.start", dict(params), snapshot))
+        return True
+
     def _on_run_event(self, method: str, params: Any = None, answer: Any = None) -> None:
         if not isinstance(answer, Mapping) or not self.ready:
             return
-        if self._flight_ctrl is None and method in ("run.status", "run.stop"):
-            return  # no controller yet means no live run is tracked
-        self._ensure_flight().on_run_event(method, params, answer)
+        existing = self._flight_ctrl
+        if existing is not None:
+            existing.on_run_event(method, params, answer)
+            return
+        with self._lock:
+            if not self._ready or self._stopping:
+                return
+            if self._flight_ctrl is None:
+                if method in ("run.status", "run.stop") and not (
+                    self._pending_flight_events or self._replaying_flight_events
+                ):
+                    return
+                if method == "run.start" and self._buffer_start_locked(params, answer):
+                    return
+            # Keep shutdown from overtaking an event waiting for the builder.
+            self._inflight_ops += 1
+        try:
+            self._ensure_flight().on_run_event(method, params, answer)
+        finally:
+            self.leave_flight_op()
 
     def _on_run_pre_start(self, stage: str, token: str, params: Any = None) -> None:
         if not self.ready:
@@ -278,9 +350,14 @@ class WorkspaceFlightService:
         self._ensure_flight().on_run_pre_start(stage, token, params)
 
     def _on_run_result(self, run_id: str, result: Any = None) -> None:
-        if type(run_id) is not str or not self.ready:
+        # Admission must span the gap between publishing the controller and
+        # handing it the result, or shutdown can persist only the start.
+        if type(run_id) is not str or not self.enter_flight_op():
             return
-        self._ensure_flight().on_run_result(run_id, result)
+        try:
+            self._ensure_flight().on_run_result(run_id, result)
+        finally:
+            self.leave_flight_op()
 
     def dispatch(self, method: str, params=None) -> dict:
         """Dispatch one live causal flight control method (``flight.status/list/record/replay/grade``)."""

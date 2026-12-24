@@ -88,6 +88,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
+from ._egress_url import _BASE_URL, _bad_bracket_host, _host_addresses, _ip_forms, _unsafe_base_url
+
 __all__ = [
     "BASE_NAMES",
     "ENGINE_PROFILES",
@@ -211,11 +213,6 @@ _PERSPECTIVE = re.compile(r"^/(?:proc|dev/fd|dev/std(?:in|out|err))(?:/|$)")
 _PROXY_URL = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?P<userinfo>[^@/]*@)?"
     r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?\Z"
-)
-# A route base URL: http(s)://host[:port][/path]. No user name or password, no query, no fragment.
-_BASE_URL = re.compile(
-    r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^@/?#]*@)?"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?(?P<path>/[A-Za-z0-9._~/-]*)?\Z"
 )
 # The one base a subscription route may name without the user's say: Anthropic's own API, as (scheme, host, port).
 _OFFICIAL_ORIGIN = ("https", "api.anthropic.com", 443)
@@ -584,41 +581,6 @@ def _trusted_origins(value: object) -> frozenset[tuple[str, str, int]] | None:
             return None
         origins.add(_origin(entry))
     return frozenset(origins)
-
-
-def _bad_bracket_host(host: str) -> bool:
-    """A bracketed host that is not an IPv6 address (``[:::]``, ``[1:2:3]``): no engine could reach it.
-
-    The patterns only limit the characters between the brackets, so the address is parsed here
-    (Devin, "Invalid IPv6 gateway reaches child"). A zone id never gets this far: the patterns have no ``%``.
-    """
-
-    if not host.startswith("["):
-        return False
-    try:
-        ipaddress.IPv6Address(host[1:-1])
-    except ValueError:
-        return True
-    return False
-
-
-def _unsafe_base_url(value: object) -> str | None:
-    """A route base URL is http(s)://host[:port][/path]: no user name or password, no query, no fragment."""
-
-    if not isinstance(value, str):
-        return "base_url_malformed"
-    match = _BASE_URL.match(value)
-    if match is None or match["scheme"].lower() not in ("http", "https"):
-        return "base_url_malformed"
-    if match["userinfo"] is not None:
-        return "base_url_userinfo"
-    if _bad_bracket_host(match["host"]):
-        return "base_url_malformed"
-    if match["port"] is not None and not 0 < int(match["port"]) < 65536:
-        return "base_url_malformed"
-    if ".." in (match["path"] or "").split("/"):
-        return "base_url_malformed"
-    return None
 
 
 def _unsafe_value(name: str, value: str) -> str | None:
@@ -1207,40 +1169,6 @@ def _no_proxy_bypass(lists: list[tuple[str, str]], hosts: tuple[str, ...]) -> En
 
 _UNFOLDED_WHY = "is unparseable: its characters don't fold to a host name with confidence"
 _FOREIGN_WHY = "is unparseable: a name that is not ASCII after folding can't be compared with a punycode (xn--) host"
-
-
-def _ip_forms(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> set:
-    """An address and its other family's spelling: ``10.1.2.3`` and ``::ffff:10.1.2.3`` are one endpoint."""
-
-    if address.version == 4:
-        return {address, ipaddress.IPv6Address(f"::ffff:{address}")}
-    return {address} | ({address.ipv4_mapped} if address.ipv4_mapped is not None else set())
-
-
-def _host_addresses(host: str) -> set:
-    """The addresses a base URL host names when it is an IP literal, else none. No name is resolved.
-
-    An IPv4 host is read the way URL parsers read it (``127.1``, ``0x7f.0.0.1``, ``2130706433``), so a short or
-    hex spelling of an address a NO_PROXY entry names is still that address.
-    """
-
-    try:
-        return _ip_forms(ipaddress.ip_address(host))
-    except ValueError:
-        pass
-    # One to four dot-separated numbers, decimal, 0x hex or 0-led octal; the last fills the bytes that remain.
-    parts = host.split(".")
-    try:
-        numbers = [int(part, 16 if part.startswith("0x") else 8 if part.startswith("0") and part != "0" else 10)
-                   for part in parts]
-        if len(parts) > 4 or not all(re.fullmatch(r"0x[0-9a-f]*|[0-9]+", part) for part in parts):
-            return set()
-        if any(number > 255 for number in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
-            return set()
-        packed = sum(number << (8 * (3 - i)) for i, number in enumerate(numbers[:-1])) + numbers[-1]
-        return _ip_forms(ipaddress.IPv4Address(packed))
-    except ValueError:
-        return set()
 
 
 def _loopback_host(host: str) -> bool:

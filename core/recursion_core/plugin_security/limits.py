@@ -12,3 +12,4 @@ from __future__ import annotations
 
 ARTIFACT = "plugin.py"                  # the one package file the daemon reads beside the manifest
 MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES = 64 * 1024, 8 * 1024 * 1024
+APPROVAL_DEADLINE_SECONDS = 300

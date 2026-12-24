@@ -1,29 +1,10 @@
-"""Live native direct streaming agentic loop (``recursion_loop`` engine).
-
-Implements ``routes.base.RouteAdapter`` and ``factory(launcher, clock, credentials,
-environ, **options)`` plus ``DirectLoopSession`` for stateful multi-turn streaming
-without spawning an external CLI binary.
-
-Wires all three serving helpers directly into the live hot path:
-  * ``routes.serving_profile``: profile selection, ordered tool results, billed reuse.
-  * ``routes.prompt_cache_plan``: strict header guard, 4-tier prompt planning,
-    deterministic prefix anchors, and ``CacheLedger`` prefix-hit accounting.
-  * ``routes.compaction_guard``: TTL-aware compaction hysteresis, Tier 0/1 byte-exact
-    preservation across Tier 2 history compaction, L0 pin preservation, and active
-    stream ``DisplaySyncState`` metering.
-
-Every outbound call flows through ``child_env.egress_broker`` and
-``routes.engines.local_uds`` with zero-custody auth injection and cancellable
-streaming + tool execution.
-"""
+"""Native direct streaming loop. Load turn dependencies only on first use."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import math
 import threading
@@ -31,27 +12,8 @@ import time
 import weakref
 from typing import Any
 
-from recursion_core.child_env.egress_broker import (
-    AuthProvider, DEFAULT_POLICY, EgressBroker, EgressPolicy, EgressRefused, bearer_auth_provider,
-)
-from recursion_core.routes import compaction_guard as cg
 from recursion_core.routes import contract as c
-from recursion_core.routes import prompt_cache_plan as pcp
-from recursion_core.routes import serving_profile as sp
-from recursion_core.routes import usage as u
-from recursion_core.routes._mcp_inject import (
-    DirectLoopMcpBridge, build_direct_loop_mcp_bridge, resolve_direct_loop_mcp,
-)
 from recursion_core.routes.base import Credentials, RouteAdapter
-from recursion_core.routes.engines._loop_helpers import (
-    CombinedCancel, TurnUsageAccumulator, accepts_cancel_event, accumulate_tool_deltas,
-    combine_cancel, compact_history_records, openai_messages, openai_tools, run_tool_cancellable,
-)
-from recursion_core.routes.engines.local_uds import (
-    DEFAULT_LIMITS, LocalUdsClient, StreamCancelled, StreamHttpError,
-    StreamLimitExceeded, StreamLimits, StreamProtocolError, StreamTimeout,
-    ToolCallDelta, resolve_local_profile,
-)
 
 __all__ = [
     "CombinedCancel", "DEFAULT_SYSTEM_PROMPT", "DEFAULT_WATERMARKS", "DirectLoopConfig",
@@ -61,10 +23,6 @@ __all__ = [
 
 ENGINE = "recursion_loop"
 DEFAULT_SYSTEM_PROMPT = "You are a direct local Recursion agentic loop."
-DEFAULT_WATERMARKS = cg.CompactionWatermarks(
-    low_water=4_096, soft_water=16_384, high_water=24_576, hard_water=32_768,
-    cooldown_turns=1, min_gain_tokens=64, max_attempts=3,
-)
 _MAX_TURNS_CEILING = 32
 _ALLOWED_API_KEY_ENVS = (
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "RECURSION_LOOP_API_KEY",
@@ -74,43 +32,112 @@ _TOOL_FINISH_REASONS = frozenset({"tool_calls", "tool_use", "function_call"})
 ToolExecutor = Callable[..., Any]
 
 
-@dataclass(frozen=True, slots=True)
+_ALIASES = {"cg", "pcp", "sp", "u"}
+_EXPORTS = {
+    module_name: source for source, names in (
+        ("recursion_core.child_env.egress_broker", "AuthProvider DEFAULT_POLICY EgressBroker EgressPolicy EgressRefused bearer_auth_provider"),
+        (".._mcp_inject", "DirectLoopMcpBridge build_direct_loop_mcp_bridge resolve_direct_loop_mcp"),
+        ("._loop_helpers", "CombinedCancel TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas "
+                           "combine_cancel compact_history_records openai_messages openai_tools run_tool_cancellable"),
+        (".local_uds", "DEFAULT_LIMITS LocalUdsClient StreamCancelled StreamHttpError StreamLimitExceeded "
+                       "StreamLimits StreamProtocolError StreamTimeout ToolCallDelta resolve_local_profile"),
+        ("datetime", "datetime timezone"),
+    ) for module_name in names.split()
+}
+_DEFAULT_LOCK = threading.Lock()
+
+
+def _load_alias(name):
+    if name == "cg": from recursion_core.routes import compaction_guard as mod
+    elif name == "pcp": from recursion_core.routes import prompt_cache_plan as mod
+    elif name == "sp": from recursion_core.routes import serving_profile as mod
+    elif name == "u": from recursion_core.routes import usage as mod
+    else: raise AttributeError(name)
+    return mod
+
+
+def __dir__():
+    return sorted(set(globals()) | _ALIASES | _EXPORTS.keys() | {"DEFAULT_WATERMARKS"})
+
+
+def __getattr__(name):
+    if name == "DEFAULT_WATERMARKS":
+        cg = _rt.cg
+        with _DEFAULT_LOCK:
+            if name not in globals():
+                globals()[name] = cg.CompactionWatermarks(
+                    low_water=4096, soft_water=16384, high_water=24576, hard_water=32768,
+                    cooldown_turns=1, min_gain_tokens=64, max_attempts=3,
+                )
+            return globals()[name]
+    if name in _ALIASES:
+        value = _load_alias(name)
+    elif name in _EXPORTS:
+        from importlib import import_module
+        value = getattr(import_module(_EXPORTS[name], __package__), name)
+    else:
+        raise AttributeError(name)
+    return globals().setdefault(name, value)
+
+
+class _Runtime:
+    """Resolve module exports for internal use and postponed annotations."""
+    def __getattr__(self, name):
+        return vars(self).setdefault(name, __getattr__(name))
+
+
+_rt = _Runtime()
+
+
 class DirectLoopConfig:
-    """Configuration for a direct streaming ``recursion_loop`` session or adapter."""
-
-    endpoint: str | None = field(default=None, repr=False)
-    local_engine: str | None = None
-    serving_profile: sp.Profile | str | None = None
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT
-    tools: tuple[Mapping[str, Any], ...] = ()
-    rules: tuple[str, ...] = ()
-    facts: Mapping[str, Any] | None = None
-    watermarks: cg.CompactionWatermarks = DEFAULT_WATERMARKS
-    capacity_tokens: int | None = None
-    plan_settings: pcp.PlanSettings = pcp.DEFAULT_SETTINGS
-    egress_policy: EgressPolicy = DEFAULT_POLICY
-    stream_limits: StreamLimits = DEFAULT_LIMITS
-    max_turns: int = 8
-    constraint_ledger: cg.ConstraintLedger | None = None
-    keep_recent_history: int = 2
-
-    def __post_init__(self) -> None:
-        if type(self.max_turns) is not int or not 1 <= self.max_turns <= _MAX_TURNS_CEILING:
+    """Immutable configuration for a direct streaming session or adapter."""
+    def __init__(
+        self, endpoint: str | None = None, local_engine: str | None = None,
+        serving_profile: _rt.sp.Profile | str | None = None, system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        tools: tuple[Mapping[str, Any], ...] = (), rules: tuple[str, ...] = (), facts: Mapping[str, Any] | None = None,
+        watermarks: _rt.cg.CompactionWatermarks = None, capacity_tokens: int | None = None,
+        plan_settings: _rt.pcp.PlanSettings = None, egress_policy: _rt.EgressPolicy = None,
+        stream_limits: _rt.StreamLimits = None, max_turns: int = 8,
+        constraint_ledger: _rt.cg.ConstraintLedger | None = None, keep_recent_history: int = 2,
+    ) -> None:
+        if type(max_turns) is not int or not 1 <= max_turns <= _MAX_TURNS_CEILING:
             raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
-        if type(self.keep_recent_history) is not int or self.keep_recent_history < 0:
+        if type(keep_recent_history) is not int or keep_recent_history < 0:
             raise ValueError("keep_recent_history must be a non-negative integer")
+        if watermarks is None: watermarks = _rt.DEFAULT_WATERMARKS
+        if plan_settings is None: plan_settings = _rt.pcp.DEFAULT_SETTINGS
+        if egress_policy is None: egress_policy = _rt.DEFAULT_POLICY
+        if stream_limits is None: stream_limits = _rt.DEFAULT_LIMITS
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
+
+    def __setattr__(self, name, value): raise AttributeError(f"cannot assign to field {name!r}")
+    def __delattr__(self, name): raise AttributeError(f"cannot delete field {name!r}")
+    def _values(self): return tuple(getattr(self, key) for key in self.__slots__)
+    def __hash__(self): return hash(self._values())
+    def __reduce__(self): return type(self), self._values()
+    def __eq__(self, other):
+        return self._values() == other._values() if type(self) is type(other) else NotImplemented
+    def __repr__(self):
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k != "endpoint")
+        return f"DirectLoopConfig({fields})"
 
 
-def _select_serving_profile(explicit: sp.Profile | str | None, local_engine: str | None, endpoint: str) -> sp.Profile:
-    if isinstance(explicit, sp.Profile):
+def _select_serving_profile(explicit: _rt.sp.Profile | str | None, local_engine: str | None, endpoint: str) -> _rt.sp.Profile:
+    if isinstance(explicit, _rt.sp.Profile):
         return explicit
     if isinstance(explicit, str) and explicit:
-        return sp.PROFILES[explicit] if explicit in sp.PROFILES else resolve_local_profile(explicit).serving_profile
+        return _rt.sp.PROFILES[explicit] if explicit in _rt.sp.PROFILES else _rt.resolve_local_profile(explicit).serving_profile
     if local_engine is not None:
-        return resolve_local_profile(local_engine).serving_profile
+        return _rt.resolve_local_profile(local_engine).serving_profile
     if endpoint.lower().startswith(("unix:", "http://127.", "http://[::1]", "http://localhost")):
-        return sp.PROFILES["vllm_apc_v1"]
-    return sp.PROFILES["openai_responses_v1"]
+        return _rt.sp.PROFILES["vllm_apc_v1"]
+    return _rt.sp.PROFILES["openai_responses_v1"]
 
 
 _RFC3339_CACHE: tuple[int, str] = (-1, "")
@@ -119,24 +146,26 @@ _RFC3339_CACHE: tuple[int, str] = (-1, "")
 def _rfc3339_utc(epoch_s: float) -> str:
     global _RFC3339_CACHE
     sec = math.floor(round(epoch_s, 6))
-    if sec == _RFC3339_CACHE[0]: return _RFC3339_CACHE[1]
+    cached_sec, cached_text = _RFC3339_CACHE
+    if sec == cached_sec: return cached_text
+    from datetime import datetime, timezone
     text = datetime.fromtimestamp(sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _RFC3339_CACHE = (sec, text)
     return text
 
 
-def _prompt_tokens(settings: pcp.PlanSettings) -> Callable[[sp.Prompt], int]:
-    return lambda prompt: pcp.estimated_tokens(sum(len(t) for t in prompt.tiers), settings)
+def _prompt_tokens(settings: _rt.pcp.PlanSettings) -> Callable[[_rt.sp.Prompt], int]:
+    return lambda prompt: _rt.pcp.estimated_tokens(sum(len(t) for t in prompt.tiers), settings)
 
 
 _HEAD_CACHE_LOCK = threading.Lock()
-_HEAD_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]] = OrderedDict()
+_HEAD_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, _rt.pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]] = OrderedDict()
 _HEAD_CACHE_MAX = 16
 
 
 def _cached_head_and_tools(
-    system_prompt: str, rules: tuple[str, ...], settings: pcp.PlanSettings, tools_ref: tuple[dict[str, Any], ...],
-) -> tuple[pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]:
+    system_prompt: str, rules: tuple[str, ...], settings: _rt.pcp.PlanSettings, tools_ref: tuple[dict[str, Any], ...],
+) -> tuple[_rt.pcp.CompiledHead, tuple[dict[str, Any], ...], bytes]:
     key = (system_prompt, rules, settings, id(tools_ref))
     with _HEAD_CACHE_LOCK:
         hit = _HEAD_CACHE.get(key)
@@ -146,8 +175,8 @@ def _cached_head_and_tools(
     blocks: list[tuple[str, Any]] = [("system", system_prompt)]
     blocks.extend(("tool", dict(tool)) for tool in tools_ref)
     blocks.extend(("policy", rule) for rule in rules)
-    head = pcp.compile_head(blocks, settings=settings)
-    oa_tools = tuple(openai_tools(tools_ref))
+    head = _rt.pcp.compile_head(blocks, settings=settings)
+    oa_tools = tuple(_rt.openai_tools(tools_ref))
     tools_json = json.dumps(oa_tools, separators=(",", ":"), ensure_ascii=False).encode("utf-8") if oa_tools else b""
     with _HEAD_CACHE_LOCK:
         _HEAD_CACHE[key] = (tools_ref, head, oa_tools, tools_json)
@@ -162,10 +191,10 @@ class DirectLoopSession:
 
     def __init__(
         self, *, endpoint: str, model: str, config: DirectLoopConfig | None = None,
-        client: LocalUdsClient | None = None, tool_executor: ToolExecutor | None = None,
+        client: _rt.LocalUdsClient | None = None, tool_executor: ToolExecutor | None = None,
         clock: Callable[[], float] = time.monotonic, wall_clock: Callable[[], float] = time.time,
         stream_id: str = "direct-main", mcp_api: Any = None, mcp_socket: str | None = None,
-        mcp_environ: Mapping[str, str] | None = None, mcp_bridge: DirectLoopMcpBridge | None = None,
+        mcp_environ: Mapping[str, str] | None = None, mcp_bridge: _rt.DirectLoopMcpBridge | None = None,
     ) -> None:
         cfg = config if config is not None else DirectLoopConfig(endpoint=endpoint)
         if not isinstance(endpoint, str) or not endpoint:
@@ -174,10 +203,10 @@ class DirectLoopSession:
             raise ValueError("model must be a non-empty token")
         self._config, self._endpoint, self._model = cfg, endpoint, model
         self._profile = _select_serving_profile(cfg.serving_profile, cfg.local_engine, endpoint)
-        self._plan_settings = pcp.check_settings(cfg.plan_settings)
+        self._plan_settings = _rt.pcp.check_settings(cfg.plan_settings)
         self._owns_broker = client is None
-        self._broker = EgressBroker(cfg.egress_policy) if client is None else client.broker
-        self._client = client if client is not None else LocalUdsClient(
+        self._broker = _rt.EgressBroker(cfg.egress_policy) if client is None else client.broker
+        self._client = client if client is not None else _rt.LocalUdsClient(
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
         self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools) if cfg.tools else ()
@@ -185,23 +214,22 @@ class DirectLoopSession:
         self._openai_tools_json: bytes | None = None
         self._tool_blocks_cache: tuple[tuple[str, dict[str, Any]], ...] | None = None
         self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
-        self._mcp_bridge: DirectLoopMcpBridge | None = None
-        self._ledger = pcp.CacheLedger(self._profile, self._plan_settings)
-        self._compactor = cg.CompactionController(self._profile, cfg.watermarks, capacity_tokens=cfg.capacity_tokens)
-        self._display = cg.DisplaySyncState(stream_id)
+        self._mcp_bridge: _rt.DirectLoopMcpBridge | None = None
+        self._ledger = _rt.pcp.CacheLedger(self._profile, self._plan_settings)
+        self._compactor = _rt.cg.CompactionController(self._profile, cfg.watermarks, capacity_tokens=cfg.capacity_tokens)
+        self._display = _rt.cg.DisplaySyncState(stream_id)
         self._history: list[dict[str, Any]] = []
-        self._last_prompt: sp.Prompt | None = None
+        self._last_prompt: _rt.sp.Prompt | None = None
         self._last_turn_at: float | None = None
-        self._turn_counter = 0
-        self._display_rev = 0
+        self._turn_counter = self._display_rev = 0
         self._lock = threading.RLock()
         if mcp_bridge is not None or mcp_api is not None or mcp_socket is not None:
-            bridge = mcp_bridge if mcp_bridge is not None else build_direct_loop_mcp_bridge(
+            bridge = mcp_bridge if mcp_bridge is not None else _rt.build_direct_loop_mcp_bridge(
                 api=mcp_api, socket_path=mcp_socket, fallback_executor=tool_executor, environ=mcp_environ,
             )
             self._attach_mcp_bridge(bridge)
 
-    def _attach_mcp_bridge(self, bridge: DirectLoopMcpBridge) -> None:
+    def _attach_mcp_bridge(self, bridge: _rt.DirectLoopMcpBridge) -> None:
         self._mcp_bridge = bridge
         if not self._tools and self._tool_executor is None:
             self._tools = bridge.tools
@@ -210,9 +238,7 @@ class DirectLoopSession:
             return
         self.register_tool_provider(bridge.tools, bridge.tool_executor)
 
-    def register_tool_provider(
-        self, tools: Sequence[Mapping[str, Any]], executor: ToolExecutor,
-    ) -> tuple[str, ...]:
+    def register_tool_provider(self, tools: Sequence[Mapping[str, Any]], executor: ToolExecutor) -> tuple[str, ...]:
         """Register additional tool definitions and chain ``executor`` for those tool names."""
         with self._lock:
             merged: dict[str, dict[str, Any]] = {str(t.get("name", "")): dict(t) for t in self._tools if t.get("name")}
@@ -226,13 +252,11 @@ class DirectLoopSession:
                 merged[name] = entry
             if provider_names:
                 self._tools = tuple(merged.values())
-                self._openai_tools_cache = None
-                self._openai_tools_json = None
-                self._tool_blocks_cache = None
+                self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
             prev = self._tool_executor
             owned = frozenset(provider_names)
-            exec_cancel = accepts_cancel_event(executor)
-            prev_cancel = accepts_cancel_event(prev) if prev is not None else False
+            exec_cancel = _rt.accepts_cancel_event(executor)
+            prev_cancel = _rt.accepts_cancel_event(prev) if prev is not None else False
 
             def chained(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
                 if name in owned:
@@ -248,15 +272,15 @@ class DirectLoopSession:
     def tools(self) -> tuple[dict[str, Any], ...]:
         with self._lock: return tuple(dict(item) for item in self._tools)
     @property
-    def mcp_bridge(self) -> DirectLoopMcpBridge | None: return self._mcp_bridge
+    def mcp_bridge(self) -> _rt.DirectLoopMcpBridge | None: return self._mcp_bridge
     @property
-    def profile(self) -> sp.Profile: return self._profile
+    def profile(self) -> _rt.sp.Profile: return self._profile
     @property
-    def cache_ledger(self) -> pcp.CacheLedger: return self._ledger
+    def cache_ledger(self) -> _rt.pcp.CacheLedger: return self._ledger
     @property
-    def compaction_controller(self) -> cg.CompactionController: return self._compactor
+    def compaction_controller(self) -> _rt.cg.CompactionController: return self._compactor
     @property
-    def display_sync(self) -> cg.DisplaySyncState: return self._display
+    def display_sync(self) -> _rt.cg.DisplaySyncState: return self._display
     @property
     def history(self) -> tuple[dict[str, Any], ...]:
         with self._lock: return tuple(dict(item) for item in self._history)
@@ -269,11 +293,8 @@ class DirectLoopSession:
     def __exit__(self, *exc: object) -> None: self.close()
 
     def _pinned_rules(self) -> tuple[str, ...]:
-        if self._config.constraint_ledger is None:
-            return self._config.rules
-        pinned = list(self._config.constraint_ledger.render_pinned_block())
-        pinned.extend(self._config.rules)
-        return tuple(pinned)
+        ledger = self._config.constraint_ledger
+        return (*ledger.render_pinned_block(), *self._config.rules) if ledger is not None else self._config.rules
 
     def _tool_blocks(self) -> tuple[tuple[str, dict[str, Any]], ...]:
         cached = self._tool_blocks_cache
@@ -285,7 +306,7 @@ class DirectLoopSession:
     def _cached_openai_tools(self) -> list[dict[str, Any]]:
         cached = self._openai_tools_cache
         if cached is None:
-            cached = openai_tools(self._tools)
+            cached = _rt.openai_tools(self._tools)
             self._openai_tools_cache = cached
         return cached
 
@@ -299,7 +320,7 @@ class DirectLoopSession:
         blocks.extend((("clock", now_rfc3339), ("counter", ("turn", turn_index)), ("turn", turn_prompt)))
         return blocks
 
-    def _fast_compiled_head(self, rules: tuple[str, ...]) -> pcp.CompiledHead | None:
+    def _fast_compiled_head(self, rules: tuple[str, ...]) -> _rt.pcp.CompiledHead | None:
         sys_prompt = self._config.system_prompt
         if self._config.facts is not None or type(sys_prompt) is not str or any(type(r) is not str for r in rules):
             return None
@@ -312,7 +333,7 @@ class DirectLoopSession:
         return head
 
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
-                        *, inter_turn_gap_s: int | None = None) -> tuple[pcp.RequestPlan, list[dict[str, Any]]]:
+                        *, inter_turn_gap_s: int | None = None) -> tuple[_rt.pcp.RequestPlan, list[dict[str, Any]]]:
         now_wall, now_mono = self._wall(), self._clock()
         gap_s = (0 if self._last_turn_at is None else max(0, int(now_mono - self._last_turn_at))) \
             if inter_turn_gap_s is None else max(0, int(inter_turn_gap_s))
@@ -322,13 +343,13 @@ class DirectLoopSession:
         head = self._fast_compiled_head(rules)
         tail_blocks = (("clock", stamp), ("counter", ("turn", self._turn_counter)), ("turn", turn_prompt))
 
-        def _make_plan(hist: Sequence[Mapping[str, Any]]) -> pcp.RequestPlan:
+        def _make_plan(hist: Sequence[Mapping[str, Any]]) -> _rt.pcp.RequestPlan:
             if head is not None:
-                return pcp.plan_request_with_head(
+                return _rt.pcp.plan_request_with_head(
                     self._profile, head, hist, tail_blocks, headers=outbound_headers, settings=self._plan_settings,
                 )
             blocks = self._build_blocks(hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
-            return pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
+            return _rt.pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
 
         plan = _make_plan(self._history)
         previous = self._last_prompt if self._last_prompt is not None else plan.prompt
@@ -337,16 +358,16 @@ class DirectLoopSession:
         token_counter = _prompt_tokens(self._plan_settings)
         compacted_history: list[dict[str, Any]] | None = None
 
-        def do_compact(cand: sp.Prompt) -> sp.Prompt:
+        def do_compact(cand: _rt.sp.Prompt) -> _rt.sp.Prompt:
             nonlocal compacted_history
             before, wm = token_counter(cand), self._config.watermarks
             best_hist: list[dict[str, Any]] | None = None
-            best_prompt: sp.Prompt | None = None
+            best_prompt: _rt.sp.Prompt | None = None
             for keep in range(self._config.keep_recent_history, -1, -1):
-                trial_hist = compact_history_records(self._history, keep_recent=keep)
+                trial_hist = _rt.compact_history_records(self._history, keep_recent=keep)
                 trial_prompt = (
-                    pcp.partition_with_head(head, trial_hist, tail_blocks, settings=self._plan_settings)
-                    if head is not None else pcp.partition(
+                    _rt.pcp.partition_with_head(head, trial_hist, tail_blocks, settings=self._plan_settings)
+                    if head is not None else _rt.pcp.partition(
                         self._build_blocks(trial_hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp),
                         settings=self._plan_settings,
                     )
@@ -394,9 +415,9 @@ class DirectLoopSession:
         pending_events: list[dict] = []
         for idx, call in enumerate(calls):
             if cancel_event is not None and cancel_event.is_set():
-                raise StreamCancelled("cancelled before tool call")
+                raise _rt.StreamCancelled("cancelled before tool call")
             if self._clock() >= deadline_at:
-                raise StreamTimeout("deadline exceeded before tool call")
+                raise _rt.StreamTimeout("deadline exceeded before tool call")
             name, call_id = str(call.get("name", "")), str(call.get("id", f"call_{idx}"))
             raw_args = str(call.get("arguments", "{}"))
             try:
@@ -410,22 +431,22 @@ class DirectLoopSession:
             elif self._tool_executor is None:
                 output = {"error": "tool_executor_unavailable"}
             else:
-                output = run_tool_cancellable(
+                output = _rt.run_tool_cancellable(
                     self._tool_executor, name, parsed,
                     cancel_event=cancel_event, deadline_at=deadline_at,
                     clock=self._clock, on_worker=on_worker, on_worker_done=on_worker_done,
                 )
             if cancel_event is not None and cancel_event.is_set():
-                raise StreamCancelled("cancelled after tool call")
+                raise _rt.StreamCancelled("cancelled after tool call")
             text_out = output if isinstance(output, str) else json.dumps(output, sort_keys=True, separators=(",", ":"))
             pending_events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
             raw_results.append((idx, {"role": "tool", "tool_call_id": call_id, "name": name, "content": text_out}))
         events.extend(pending_events)
-        return sp.ordered_results(raw_results)
+        return _rt.sp.ordered_results(raw_results)
 
     def run_turn(
         self, prompt: str, *, request_id: str = "direct-1", connection_id: str = "local:default",
-        deadline_at: float | None = None, cancel_event: Any = None, auth_provider: AuthProvider | None = None,
+        deadline_at: float | None = None, cancel_event: Any = None, auth_provider: _rt.AuthProvider | None = None,
         headers: Mapping[str, str] = (), proxy_env: Mapping[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None, inter_turn_gap_s: int | None = None,
         on_worker: Callable[[threading.Thread], None] | None = None,
@@ -436,7 +457,7 @@ class DirectLoopSession:
             eff_deadline = deadline_at if deadline_at is not None else self._clock() + 60.0
             events: list[dict] = []
             text_parts: list[str] = []
-            usage_acc = TurnUsageAccumulator(ENGINE, connection_id, self._model, self._profile)
+            usage_acc = _rt.TurnUsageAccumulator(ENGINE, connection_id, self._model, self._profile)
             turn_input = prompt
 
             def _finish(code: str | None, *, detail: str = "", include_text: bool = True,
@@ -461,12 +482,12 @@ class DirectLoopSession:
                         turn_input, outbound_headers, events,
                         inter_turn_gap_s=inter_turn_gap_s if round_idx == 0 else 0,
                     )
-                except (pcp.HeaderRefused, pcp.HeadJitter, sp.PrefixJitter) as exc:
+                except (_rt.pcp.HeaderRefused, _rt.pcp.HeadJitter, _rt.sp.PrefixJitter) as exc:
                     return _finish(c.LAUNCH_REFUSED, include_text=False, detail=str(exc))
-                except cg.CompactionRefused as exc:
+                except _rt.cg.CompactionRefused as exc:
                     detail = "context_full" if "context full" in str(exc) else "compaction_refused"
                     return _finish(c.ENGINE_ERROR, detail=detail)
-                messages = openai_messages(self._config.system_prompt, self._pinned_rules(),
+                messages = _rt.openai_messages(self._config.system_prompt, self._pinned_rules(),
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
                 if self._tools:
@@ -475,7 +496,7 @@ class DirectLoopSession:
                     else:
                         payload["tools"] = self._cached_openai_tools()
                 round_text: list[str] = []
-                tool_deltas: list[ToolCallDelta] = []
+                tool_deltas: list[_rt.ToolCallDelta] = []
                 round_finish_reason: str | None = None
                 round_usage: dict[str, int] = {}
                 try:
@@ -495,27 +516,27 @@ class DirectLoopSession:
                                 elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
                                     tool_deltas.append(chunk.tool_call)
                                 elif chunk.kind == "usage" and chunk.usage is not None:
-                                    for key in u.COUNTS:
-                                        val = u.whole(chunk.usage.get(key))
+                                    for key in _rt.u.COUNTS:
+                                        val = _rt.u.whole(chunk.usage.get(key))
                                         if val is not None:
                                             round_usage[key] = val
                                 elif chunk.kind == "done":
                                     round_finish_reason = chunk.finish_reason
                     finally:
                         usage_acc.record_round(round_usage)
-                except EgressRefused as exc:
+                except _rt.EgressRefused as exc:
                     return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
-                except StreamCancelled:
+                except _rt.StreamCancelled:
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
-                except StreamTimeout:
+                except _rt.StreamTimeout:
                     if cancel_event is not None and cancel_event.is_set():
                         return _finish(c.ENGINE_EXITED, detail="cancelled")
                     return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
-                except StreamLimitExceeded:
+                except _rt.StreamLimitExceeded:
                     return _finish(c.ENGINE_ERROR, detail="output_limit")
-                except StreamProtocolError as exc:
+                except _rt.StreamProtocolError as exc:
                     return _finish(c.PROTOCOL_ERROR, detail=str(exc))
-                except StreamHttpError as exc:
+                except _rt.StreamHttpError as exc:
                     usage_acc.emit_turn(events)
                     return self._http_error_result(request_id, exc, text_parts, events)
                 except OSError as exc:
@@ -524,7 +545,7 @@ class DirectLoopSession:
                     return _finish(c.ENGINE_ERROR, detail=f"engine io: {type(exc).__name__}")
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
-                calls = accumulate_tool_deltas(tool_deltas)
+                calls = _rt.accumulate_tool_deltas(tool_deltas)
                 norm_reason = (round_finish_reason or "").strip().lower()
                 if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
                     safe_reason = "".join(
@@ -544,9 +565,9 @@ class DirectLoopSession:
                             calls, cancel_event, eff_deadline, events,
                             on_worker=on_worker, on_worker_done=on_worker_done,
                         )
-                    except StreamCancelled:
+                    except _rt.StreamCancelled:
                         return _finish(c.ENGINE_EXITED, detail="cancelled")
-                    except StreamTimeout:
+                    except _rt.StreamTimeout:
                         return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
                     if cancel_event is not None and cancel_event.is_set():
                         return _finish(c.ENGINE_EXITED, detail="cancelled")
@@ -562,7 +583,7 @@ class DirectLoopSession:
                 return _finish(None, unread_if_empty=True)
             return _finish(c.ENGINE_ERROR, detail="max_turns_exceeded")
 
-    def _http_error_result(self, request_id: str, exc: StreamHttpError,
+    def _http_error_result(self, request_id: str, exc: _rt.StreamHttpError,
                            text_parts: list[str], events: list[dict]) -> dict:
         if exc.status_code == 429 or exc.error_type in ("rate_limit", "rate_limit_exceeded"):
             reset_at = self._clock() + exc.retry_after_s if exc.retry_after_s is not None else None
@@ -581,22 +602,18 @@ class DirectLoopSession:
 
 def run_direct_turn(
     endpoint: str, model: str, prompt: str, *, config: DirectLoopConfig | None = None,
-    auth_provider: AuthProvider | None = None, tool_executor: ToolExecutor | None = None,
+    auth_provider: _rt.AuthProvider | None = None, tool_executor: ToolExecutor | None = None,
     cancel_event: Any = None, deadline_s: float = 60.0, clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time, on_delta: Callable[[str], None] | None = None,
 ) -> dict:
     """One-shot direct streaming turn helper backed by ``DirectLoopSession``."""
-    with DirectLoopSession(
-        endpoint=endpoint, model=model, config=config,
-        tool_executor=tool_executor, clock=clock, wall_clock=wall_clock,
-    ) as session:
-        return session.run_turn(
-            prompt, deadline_at=clock() + deadline_s, cancel_event=cancel_event,
-            auth_provider=auth_provider, on_delta=on_delta,
-        )
+    with DirectLoopSession(endpoint=endpoint, model=model, config=config, tool_executor=tool_executor,
+                           clock=clock, wall_clock=wall_clock) as session:
+        return session.run_turn(prompt, deadline_at=clock() + deadline_s, cancel_event=cancel_event,
+                                auth_provider=auth_provider, on_delta=on_delta)
 
 
-def _close_broker_safe(broker: EgressBroker) -> None:
+def _close_broker_safe(broker: _rt.EgressBroker) -> None:
     close_fn = getattr(broker, "close", None)
     if callable(close_fn):
         with contextlib.suppress(Exception):
@@ -609,29 +626,14 @@ class RecursionLoopAdapter(RouteAdapter):
     engine = ENGINE
 
     def __init__(
-        self,
-        launcher,
-        clock: Callable[[], float],
-        credentials: Credentials,
-        parent_env: Mapping[str, str],
-        *,
-        endpoint: str | None = None,
-        local_engine: str | None = None,
-        serving_profile: sp.Profile | str | None = None,
-        egress_policy: EgressPolicy = DEFAULT_POLICY,
-        plan_settings: pcp.PlanSettings = pcp.DEFAULT_SETTINGS,
-        watermarks: cg.CompactionWatermarks = DEFAULT_WATERMARKS,
-        stream_limits: StreamLimits = DEFAULT_LIMITS,
-        tool_executor: ToolExecutor | None = None,
-        tools: Sequence[Mapping[str, Any]] = (),
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-        rules: Sequence[str] = (),
-        facts: Mapping[str, Any] | None = None,
-        max_turns: int = 8,
-        binary: str | None = None,
-        wall_clock: Callable[[], float] | None = None,
-        mcp_api: Any = None,
-        mcp_socket: str | None = None,
+        self, launcher, clock: Callable[[], float], credentials: Credentials, parent_env: Mapping[str, str], *,
+        endpoint: str | None = None, local_engine: str | None = None, serving_profile: _rt.sp.Profile | str | None = None,
+        egress_policy: _rt.EgressPolicy = None, plan_settings: _rt.pcp.PlanSettings = None,
+        watermarks: _rt.cg.CompactionWatermarks = None, stream_limits: _rt.StreamLimits = None,
+        tool_executor: ToolExecutor | None = None, tools: Sequence[Mapping[str, Any]] = (),
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT, rules: Sequence[str] = (), facts: Mapping[str, Any] | None = None,
+        max_turns: int = 8, binary: str | None = None, wall_clock: Callable[[], float] | None = None,
+        mcp_api: Any = None, mcp_socket: str | None = None,
     ) -> None:
         super().__init__(launcher, clock, credentials, parent_env, wall_clock=wall_clock)
         self._endpoint, self._local_engine, self._serving_profile = endpoint, local_engine, serving_profile
@@ -643,11 +645,11 @@ class RecursionLoopAdapter(RouteAdapter):
         self._max_turns, self._binary = max_turns, binary
         self._mcp_api, self._mcp_socket = mcp_api, mcp_socket
         self._client_lock = threading.Lock()
-        self._shared_broker: EgressBroker | None = None
-        self._shared_client: LocalUdsClient | None = None
+        self._shared_broker: _rt.EgressBroker | None = None
+        self._shared_client: _rt.LocalUdsClient | None = None
         self._closed = False
 
-    def _get_shared_client(self) -> LocalUdsClient | None:
+    def _get_shared_client(self) -> _rt.LocalUdsClient | None:
         client = self._shared_client
         if client is not None and not self._closed:
             return client
@@ -655,11 +657,11 @@ class RecursionLoopAdapter(RouteAdapter):
             if self._closed:
                 return None
             if self._shared_client is None:
-                broker = EgressBroker(self._egress_policy)
+                policy = self._egress_policy if self._egress_policy is not None else _rt.DEFAULT_POLICY
+                limits = self._stream_limits if self._stream_limits is not None else _rt.DEFAULT_LIMITS
+                broker = _rt.EgressBroker(policy)
                 self._shared_broker = broker
-                self._shared_client = LocalUdsClient(
-                    broker=broker, limits=self._stream_limits, clock=self._clock,
-                )
+                self._shared_client = _rt.LocalUdsClient(broker=broker, limits=limits, clock=self._clock)
                 weakref.finalize(self, _close_broker_safe, broker)
             return self._shared_client
 
@@ -674,10 +676,11 @@ class RecursionLoopAdapter(RouteAdapter):
         if callable(close_ln):
             close_ln()
 
-    def _auth_provider_for(self, request: Mapping[str, Any]) -> AuthProvider | None:
+    def _auth_provider_for(self, request: Mapping[str, Any]) -> _rt.AuthProvider | None:
         conn = request["route"]["connection"]
         if conn["kind"] != "api_key":
             return None
+        from recursion_core.child_env.egress_broker import EgressRefused, bearer_auth_provider
         env_name = conn.get("credential_env", "")
         if env_name not in _ALLOWED_API_KEY_ENVS:
             raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {env_name} not allowed for {self.engine}")
@@ -707,6 +710,7 @@ class RecursionLoopAdapter(RouteAdapter):
             auth_provider = self._auth_provider_for(request)
             for_run = getattr(self._mcp_api, "for_run", None)
             default_api = for_run(rid) if callable(for_run) else self._mcp_api
+            from recursion_core.routes._mcp_inject import resolve_direct_loop_mcp
             mcp_bridge = resolve_direct_loop_mcp(
                 request, self._parent_env, default_api=default_api,
                 default_socket=self._mcp_socket, fallback_executor=self._tool_executor,
@@ -735,9 +739,9 @@ class RecursionLoopAdapter(RouteAdapter):
             _release_handle()
 
         def _execute() -> dict:
-            cancel_event = combine_cancel(request.get("cancel_event"), getattr(handle, "cancel_event", None) if handle is not None else None)
             entered, session = False, None
             try:
+                cancel_event = _rt.combine_cancel(request.get("cancel_event"), getattr(handle, "cancel_event", None))
                 cfg = DirectLoopConfig(
                     endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
                     serving_profile=route.get("serving_profile") or self._serving_profile,
@@ -755,26 +759,26 @@ class RecursionLoopAdapter(RouteAdapter):
                 )
                 headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
                 caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
-                handle_delta = getattr(handle, "publish_delta", None) if handle is not None else None
+                handle_delta = getattr(handle, "publish_delta", None)
                 if callable(caller_delta) and callable(handle_delta):
                     def on_delta(chunk: str) -> None: handle_delta(chunk); caller_delta(chunk)
                 else:
                     on_delta = handle_delta if callable(handle_delta) else caller_delta
-                enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
+                enter_loop = getattr(handle, "enter_loop", None)
                 if callable(enter_loop): enter_loop(); entered = True
                 res = session.run_turn(
                     request["prompt"], request_id=rid, connection_id=c.connection_key(route),
                     deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
                     headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
-                    on_worker=getattr(handle, "track_worker", None) if handle is not None else None,
-                    on_worker_done=getattr(handle, "worker_done", None) if handle is not None else None,
+                    on_worker=getattr(handle, "track_worker", None),
+                    on_worker_done=getattr(handle, "worker_done", None),
                 )
-                mark_done = getattr(handle, "mark_completed", None) if handle is not None else None
+                mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done):
                     mark_done(0 if res["code"] is None else (-15 if res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled" else 1))
                 return res
             except ValueError as exc:
-                mark_done = getattr(handle, "mark_completed", None) if handle is not None else None
+                mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done): mark_done(1)
                 return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
             finally:

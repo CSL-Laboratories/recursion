@@ -11,10 +11,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import hmac
 import os
 import re
-import secrets
 import socket
 import stat
 import sys
@@ -66,6 +64,7 @@ def is_lower_hex(value: object, length: int) -> bool:
 
 
 def auth_proof(token_bytes: bytes, domain: bytes, nonce: str) -> str:
+    import hmac
     return hmac.new(token_bytes, domain + nonce.encode("ascii"), hashlib.sha256).hexdigest()
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\:]*\]?:\d+$")
@@ -433,7 +432,7 @@ def win32_write_endpoint(
     from recursion_core.win32 import _api as wapi
     from recursion_core.win32 import paths as wpaths
 
-    tmp_name = f".{leaf}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     tmp_path, final_path = os.path.join(directory, tmp_name), os.path.join(directory, leaf)
     fh: int | None = None
     created_tmp = False
@@ -541,8 +540,10 @@ def win32_unlink_owned_file(
             os.close(fd)
         if (st.st_dev, st.st_ino) != expected_ident:
             return False
-        if expected_payload is not None and not hmac.compare_digest(raw, expected_payload):
-            return False
+        if expected_payload is not None:
+            import hmac
+            if not hmac.compare_digest(raw, expected_payload):
+                return False
         os.unlink(os.path.join(directory, leaf))
         return True
     except (wpaths.Win32Refused, OSError):
@@ -667,7 +668,7 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
     so we skip both file fsync (``sync=False``) and parent directory fsync.
     """
     dir_fd = posix_open_verified_dir(directory, create=True)
-    tmp_name = f".{leaf}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     created = False
     try:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)

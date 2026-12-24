@@ -15,8 +15,10 @@ reviewed or accepted. The user daemon calls it (see "Called by the daemon" below
   revoked or colliding developer key, is refused `signature_invalid`) or `REQUIRE_SIGNED`
   (only a signature that verifies under a trusted, non-revoked key runs; none is
   `signature_missing`). `doctor()` never refuses on it. Verified is a label, not a
-  gate. After every load attempt it reads
-  `sys._is_gil_enabled()` and poisons the core if the GIL is on. A key revoked while
+  gate. Before executing plugin bytecode the loader checks the real `GilProbe`
+  and refuses to run top-level code if the GIL is on. It checks again after
+  every load attempt to catch C extensions that enable the GIL during import.
+  Either check poisons the core if the GIL is on. A key revoked while
   plugins run (host op `key.revoke`) turns off `order` for every active plugin under
   that key at once (PRODUCT.md 4.4). The
   revocation is written to an installer-created SQLite store
@@ -92,8 +94,11 @@ runtime check. The quote is frozen in
 `policy.SAME_UID_FALLBACK_POLICY` and `tests/test_o69_policy.py` checks this section
 against it.
 
-Production runtime: CPython 3.14 free-threaded, started with `-X gil=0`
-(`runtime.require_production_runtime`). Signature checks need `cryptography`
+`runtime.require_production_runtime` is a standalone check for CPython 3.14t
+started with `-X gil=0` and the GIL off. For Linux systemd, `recursiond serve`
+re-execs with `-X gil=0` and `daemon/__main__.py` calls
+`daemon.require_free_threaded()` at startup. `compose_local_runtime` enforces
+`GilProbe` at plugin load and execution time. Signature checks need `cryptography`
 (`requirements.txt`); without it every verification refuses, and the daemon loads no
 plugin at all (next section).
 
@@ -101,8 +106,8 @@ plugin at all (next section).
 
 Spec: PRODUCT.md d84cdd26 (CSLR-D-012), sections 4.1 to 4.3. `daemon/plugins.py`
 (`PluginHost`, built by `daemon/control_adapter.compose_control` at daemon start) is the
-only place the daemon loads plugin code, and it does so only through `PluginLoader.load`:
-the daemon reads each installed plugin as bytes and never imports one by name.
+Linux plugin host. Windows and macOS use `CrossOSPluginLoaderHost`. Both paths
+read installed plugins as bytes and use `PluginLoader.load` to execute them.
 
 - Installed plugins are `$XDG_CONFIG_HOME/recursion/plugins/<name>/` (`manifest.json`,
   `manifest.sig`, `plugin.py`) plus every `--plugin DIR`. Trusted keys, grants and reserved

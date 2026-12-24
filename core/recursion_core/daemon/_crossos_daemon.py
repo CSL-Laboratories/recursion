@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import stat
 import threading
@@ -14,15 +13,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control.registry import EMPTY
 from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
-from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
+from .control_adapter import DaemonControl
 from ._crossos_registry import CrossOSObservedRow, _read_field, _read_observed
 from ._ephem_sqlite_flusher import _retry_close
 from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 _RESULT_BYTES = 65536
 
 
@@ -395,6 +395,7 @@ class CrossOSProcessManager:
         if type(pid) is not int or pid <= 0:
             return False
         if os.name == "nt":
+            from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
             k32, _ntdll, ctypes = _win32_apis()[:3]
             handle = k32.OpenProcess(0x1000 | 0x100000, False, pid)
             if not handle:
@@ -489,3 +490,13 @@ class CrossOSDaemon:
         with self.lock:
             self.closed = True
         self.registry.flush_pending()
+
+
+class _PosixDaemonControl(DaemonControl):
+    """Hold a publishing in-process run until its result is committed."""
+
+    def _observe(self, run, *, full):
+        from ._flight_bridge import _hold_publishing_run
+
+        super()._observe(run, full=full)
+        _hold_publishing_run(self, run, run.get("run_id"), full=full)

@@ -60,16 +60,14 @@ method table that raises is not caught here: S5 refuses that call ``authorizer_f
 
 from __future__ import annotations
 
-import inspect
-import logging
 import types
 from collections.abc import Callable
 
-from recursion_core.control.credentials import ALL_SCOPES, PAGE_DEVICE_ID, SCOPE_REFUSED, CredentialStore, ceiling
+from recursion_core._lazy_log import lazy_logger
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
-PAGE_PRINCIPAL_ID = PAGE_DEVICE_ID   # control/hooks.py DEVICE: the page's door; reserved against every grant
+PAGE_PRINCIPAL_ID = "page"   # control/hooks.py DEVICE: the page's door; reserved against every grant
 # The page's device principal: read, run, approve (the brief's recommended option (a); the owner decides).
 PAGE_SCOPES = frozenset({"read", "run", "approve"})
 STOP_METHOD = "run.stop"
@@ -180,6 +178,39 @@ def _read_declared_grant(principal):
     return reader("grant")
 
 
+_CREDENTIAL_EXPORTS = ("ALL_SCOPES", "PAGE_DEVICE_ID", "SCOPE_REFUSED", "CredentialStore", "ceiling")
+
+
+def __getattr__(name):
+    if name not in _CREDENTIAL_EXPORTS:
+        raise AttributeError(name)
+    from . import credentials
+    return globals().setdefault(name, getattr(credentials, name))
+
+
+def __dir__():
+    return sorted(set(globals()).union(_CREDENTIAL_EXPORTS))
+
+
+def _credential(name):
+    # Preserve overrides even if the host has since unloaded this module.
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
+def _has_declared_grant(principal):
+    import inspect
+
+    # Each class's own dictionary first, read past any metaclass: a metaclass answering __dict__ hid a
+    # declaration from getattr_static (round 7, Sol 1); then the instance and the metaclass as before.
+    # A shadowed instance dictionary counts as a declaration: absence cannot be shown (round 8, Astra 1,
+    # Sol 1), so the grant is read with the type's reader and, if that fails, the principal holds nothing.
+    return (_instance_dictionary_shadowed(type(principal))
+            or _special(type(principal), "grant") is not _ABSENT
+            or _special(type(type(principal)), "grant") is not _ABSENT
+            or inspect.getattr_static(principal, "grant", _ABSENT) is not _ABSENT
+            or inspect.getattr_static(type(principal), "grant", _ABSENT) is not _ABSENT)
+
+
 class Authorizer:
     """``authorizer(principal, method, params) -> None | ("scope_refused", detail)``. See the module text."""
 
@@ -208,16 +239,7 @@ class Authorizer:
         """Scopes for a kind and id already read by the caller. Does not read them again."""
 
         try:
-            # Each class's own dictionary first, read past any metaclass: a metaclass answering __dict__ hid a
-            # declaration from getattr_static (round 7, Sol 1); then the instance and the metaclass as before.
-            # A shadowed instance dictionary counts as a declaration: absence cannot be shown (round 8, Astra 1,
-            # Sol 1), so the grant is read with the type's reader and, if that fails, the principal holds nothing.
-            declared = (_instance_dictionary_shadowed(type(principal))
-                        or _special(type(principal), "grant") is not _ABSENT
-                        or _special(type(type(principal)), "grant") is not _ABSENT
-                        or inspect.getattr_static(principal, "grant", _ABSENT) is not _ABSENT
-                        or inspect.getattr_static(type(principal), "grant", _ABSENT) is not _ABSENT)
-            if declared:
+            if _has_declared_grant(principal):
                 # Declared on the principal, its class or its metaclass: read with the type's own reader, a
                 # custom __getattribute__ included, but never a __getattr__ fallback, so no default stands in
                 # for a read that failed; such a failure, AttributeError included, is unreadable (the round-3
@@ -234,7 +256,7 @@ class Authorizer:
             # is a token principal, and one that also claims those kinds holds nothing (round 5, DeepSeek F5).
             return frozenset()
         if kind in ("owner", "internal"):
-            held = ALL_SCOPES
+            held = _credential("ALL_SCOPES")
         elif grant is not None:
             # A token principal: its one verified grant, while it is live, and only if it is this identity's.
             held = (self._credentials.grant_scopes(grant, kind, pid)
@@ -245,9 +267,10 @@ class Authorizer:
             held = self._credentials.held(kind, pid)   # host-attributed: the identity's live grants
         else:
             held = frozenset()   # a device, session or agent principal holds only what its own grant gives
-        return held & ceiling(kind)
+        return held & _credential("ceiling")(kind)
 
     def __call__(self, principal, method, params) -> Verdict:
+        SCOPE_REFUSED, ALL_SCOPES = _credential("SCOPE_REFUSED"), _credential("ALL_SCOPES")
         if _attr(principal, "in_run_unit", True) is not False:
             return (SCOPE_REFUSED, "peer is inside a run unit")
         # One pair for the scope calculation and for Stop. A second read let a principal answer plugin
@@ -279,6 +302,7 @@ class Authorizer:
         return None
 
     def _stop(self, principal, params, kind, pid) -> Verdict:
+        SCOPE_REFUSED = _credential("SCOPE_REFUSED")
         if kind in ("owner", "device"):
             return None    # with run: any run, including one whose record names no principal
         if kind not in ("session", "plugin"):

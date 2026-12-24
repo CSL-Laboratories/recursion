@@ -155,6 +155,56 @@ def doctor_sqlite() -> dict[str, Any]:
     )
 
 
+def doctor_persistence(state_dir: str | os.PathLike[str] | None, *, native_win32: bool) -> dict[str, Any]:
+    from recursion_core.hostos.persistence import persistence_for
+    backend = persistence_for(sys.platform)
+    desc = backend.describe_host()
+    native_ok = native_win32 if desc["platform"] == "win32" else (hasattr(os, "geteuid") and events_db.fcntl is not None)
+    data: dict[str, Any] = {**desc, "ready": native_ok}
+    if not native_ok:
+        return check_row("host.persistence", "warn", f"{desc['supervisor']} unavailable on simulated host", data)
+    if state_dir is None:
+        return check_row("host.persistence", "ok", f"{desc['supervisor']} ({desc['lock_backend']}) ready", data)
+    target = os.path.abspath(os.fspath(state_dir))
+    data["checked_path"] = target
+    try:
+        checked = backend.verify_state_root(target, create=False, repair=False)
+        data.update(state_root_verified=checked.verified, resolved_state_dir=checked.path)
+        return check_row("host.persistence", "ok", f"state root verified at {checked.path}", data)
+    except PersistenceRefused as exc:
+        data.update(state_root_verified=False, reason=exc.reason)
+        if exc.reason in ("state_dir_missing", "localappdata_missing"):
+            return check_row("host.persistence", "warn", f"state root not initialized ({exc.reason})", data)
+        return check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
+
+
+def doctor_event_store(state_dir: str | os.PathLike[str] | None, *, native_win32: bool) -> dict[str, Any]:
+    from recursion_core.events import hooks as events_hooks
+    wal_affected = events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version)
+    lock_ready = events_db.fcntl is not None or native_win32
+    lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if native_win32 else "none")
+    data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
+    if wal_affected: return check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
+    if not lock_ready: return check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+    if state_dir is None: return check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
+    folder = os.path.abspath(os.fspath(state_dir))
+    if native_win32 and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
+        candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
+    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
+    data["store_path"] = candidate
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        data["exists"] = False
+        return check_row("storage.event_store", "ok", "EventStore ready (will initialize on boot)", data)
+    except OSError as exc:
+        return check_row("storage.event_store", "fail", f"EventStore path unreadable ({type(exc).__name__})", data)
+    data["exists"] = True
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
+        return check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
+    return check_row("storage.event_store", "ok", "EventStore file present and ready", data)
+
+
 def doctor_transport(
     runtime_dir: str | os.PathLike[str] | None,
     *,

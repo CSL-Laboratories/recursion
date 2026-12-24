@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import sqlite3
 import threading
 import time
@@ -13,10 +12,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control.registry import _copy_record
 from recursion_core.events import db as events_db
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)

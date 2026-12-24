@@ -99,7 +99,6 @@ from __future__ import annotations
 
 import copy
 import datetime
-import logging
 import math
 import secrets
 import sqlite3
@@ -108,6 +107,7 @@ import time
 import weakref
 from typing import Callable
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.model import ApprovalRefused
@@ -122,7 +122,7 @@ except ImportError:  # pragma: no cover - a tree without EVENTS' store
 
 __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 # PROVISIONAL (recommended, not decided; pending owner policy on option (b), per AGENTS.md). A plugin
 # effect's deadline is the gate's one named value, so the gate and the queue cannot disagree on it.

@@ -8,7 +8,6 @@ nested-effect checks uniformly for registered S13 service methods (such as ``fli
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import stat
@@ -18,11 +17,12 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
 from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, _is_publish_failed, in_process_run_id
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 _START_CTX = threading.local()
 _HOLD_GUARD = threading.local()  # ids of runs _hold_publishing_run is re-observing on this thread
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400

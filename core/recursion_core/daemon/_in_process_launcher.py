@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import collections, contextlib, dataclasses, json, logging, os, queue, re, stat, sys, threading, time, uuid, weakref
+import collections, contextlib, dataclasses, json, os, queue, re, stat, sys, threading, time, uuid, weakref
 from pathlib import Path
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import contract as _route_contract
@@ -13,7 +14,7 @@ from . import RUN_ID, TERMINAL, UNIT
 from ._crossos_store import _win32_close_handle, _win32_create_result_tmp, _win32_delete_and_close, _win32_open_stdout_fd
 from ._run_context import _current
 
-log = logging.getLogger('recursion_core.daemon.launcher')
+log = lazy_logger('recursion_core.daemon.launcher')
 
 _ENGINE_NAME_RE = re.compile(r'[a-z][a-z0-9_]*')
 IN_PROCESS_ENGINES, IN_PROCESS_CGROUP_PREFIX, MAX_IN_PROCESS_OUTPUT_BYTES = frozenset({'recursion_loop'}), '/in-process/', 1024 * 1024 * 1024

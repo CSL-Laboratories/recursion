@@ -108,7 +108,6 @@ import collections
 import contextlib
 import hashlib
 import json
-import logging
 import os
 import re
 import sqlite3
@@ -123,7 +122,11 @@ try:
 except ImportError:          # Windows: the daemon does not run there. The fake does, and needs no lock file.
     fcntl = None
 
-LOG = logging.getLogger(__name__)
+def __getattr__(name):
+    if name != 'LOG':
+        raise AttributeError(name)
+    import logging
+    return globals().setdefault(name, logging.getLogger(__name__))
 
 __all__ = [
     'APPLICATION_ID', 'CommitUnknown', 'EVENT_SCHEMA', 'EVENT_TYPES', 'EventStore', 'FakeStore', 'LockOrderError',
@@ -162,14 +165,12 @@ _HELPER_DDL = (
 
 # ------------------------------------------------------------------------------------------- refusals
 
-
 class StoreError(RuntimeError):
     """A refusal of the helper. ``str(exc)`` is its code; ``detail`` says more where there is more to say."""
 
     def __init__(self, code: str, detail: str = '') -> None:
         super().__init__(code)
         self.code, self.detail = code, detail
-
 
 # The WAL-reset bug: the ONE rule and the ONE table for every store that keeps a person's data in WAL mode.
 #
@@ -194,7 +195,6 @@ _SQLITE_WAL_ROW_KEYS = frozenset({'line', 'first_repaired_patch', 'reason'})
 _SQLITE_WAL_VERSION_TEXT = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)')
 _SQLITE_WAL_LINE_TEXT = re.compile(r'([0-9]+)\.([0-9]+)')
 _READ_ONLY = type(type.__dict__)  # types.MappingProxyType, with no new import: events/tests/test_db.py pins them
-
 
 def _dotted(version: tuple[int, ...]) -> str:
     return '.'.join(str(part) for part in version)
@@ -1062,7 +1062,7 @@ class EventStore:
         with self._guard:
             if self._failed is None:
                 self._failed = why or getattr(exc, 'sqlite_errorname', None) or type(exc).__name__
-        LOG.error('event store failed (%s): %s', self._failed, exc)
+        __getattr__('LOG').error('event store failed (%s): %s', self._failed, exc)
 
     def _lane_tables_only(self, action, first, second, database, source) -> int:
         if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
@@ -1332,7 +1332,7 @@ class EventStore:
                     except (KeyboardInterrupt, SystemExit):
                         raise
                     except BaseException:    # noqa: BLE001 - a subscriber's failure is its own, CancelledError too
-                        with contextlib.suppress(Exception): LOG.exception('an event-store subscriber failed')
+                        with contextlib.suppress(Exception): __getattr__('LOG').exception('an event-store subscriber failed')
         except BaseException:
             with self._publish_guard:
                 self._publishing = False

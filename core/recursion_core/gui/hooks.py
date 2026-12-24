@@ -22,18 +22,18 @@ transport it wrapped, unchanged (Stop, the route inventory, the O7 reads).
 from __future__ import annotations
 
 import json
-import logging
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control.hooks import DEVICE
 
-from .client import PAGE_CONTROL
 
 __all__ = [
     "PAGE_METHODS", "WIDGET_COMPILER", "WIDGET_TRACKER", "WorkspaceWidgets",
     "bind_page", "page_transport", "register",
 ]
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
+PAGE_CONTROL = "/v1/control"
 
 # What the workspace calls. run.stop is not here: Stop goes through the page's own Stop path
 # (``POST /v1/runs/stop``), which keeps its reserved request threads in ``daemon/gui.py``.

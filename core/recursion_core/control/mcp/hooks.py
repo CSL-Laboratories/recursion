@@ -22,7 +22,6 @@ every legacy and GV-2 contract test remains intact. The full live extension tool
 from __future__ import annotations
 
 import json
-import logging
 import os
 import threading
 import weakref
@@ -30,6 +29,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
     from recursion_core.control.mcp.tools import Tool
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 # Mirrors ``_ext_host_config.MCP_EXTENSIONS_FILE`` so importing the registrant loads no extension runtime.
 MCP_EXTENSIONS_FILE = "mcp-extensions.json"

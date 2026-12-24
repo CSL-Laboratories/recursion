@@ -32,16 +32,16 @@ a gate's shorter end is still taken, and the record is then refused by both cons
 from __future__ import annotations
 
 import json
-import logging
 import threading
 import weakref
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals.effects import text_of
 from recursion_core.approvals.model import ApprovalRefused, restored
 from recursion_core.approvals.record import milliseconds, shape_problem, summary_of
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 __all__ = ["DDL", "LANE", "VERSION", "answered_event", "binding_of", "consume_in", "declare_end", "due", "end_of",
            "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline", "past_deadline", "pending",

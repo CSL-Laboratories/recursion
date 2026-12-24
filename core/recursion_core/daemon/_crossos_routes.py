@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import stat
 import threading
@@ -13,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
 from recursion_core.hostos.persistence import is_native_win32
@@ -20,20 +20,17 @@ from recursion_core.routes import ConnectionBreaker, RouteService
 from ._crossos_store import _get_win32_fs, _win32_atomic_write_result, _win32_atomic_write_result_rel, _win32_publish_result_file
 from ._in_process_launcher import InProcessHandle, InProcessLoopLauncher, _win32_delete_and_close, in_process_run_id, is_in_process_engine
 from ._local_transport import LocalControlServer
-from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, EngineMcpHandler, RunLineageStore
 from ._mcp_grants import RunCallerGrantStore
 from ._win32_qos import apply_win32_worker_qos
-from ._win32_result_publish import RenameCapableTempFile
 from .control_adapter import RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp, _wire_size
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 CROSSOS_WIRED_ENGINES = (
     "claude_code", "codex", "opencode", "grok", "grok_build", "antigravity",
     "gemini_cli", "cursor", "pi", "hermes", "devin", "recursion_loop",
 )
 _MAX_ROUTES_BYTES = 262144
-
 
 def _read_win32_verified_routes_bytes(path: Path) -> bytes:
     """Open and read a Windows routes file via kernel handle with strict owner-SID + protected DACL verification."""
@@ -92,7 +89,6 @@ def _read_win32_verified_routes_bytes(path: Path) -> bytes:
             real.release_handle(file_h)
         real.release_handle(dir_h)
 
-
 def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[str, dict[str, Any]]:
     path = Path(path)
     try:
@@ -127,7 +123,6 @@ def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[st
     return parse_routes_data(data, wired_engines=wired_engines,
                              default_wired=CROSSOS_WIRED_ENGINES, error_cls=RoutesUnreadable)
 
-
 def resolve_routes_config_path(state_dir: Path, routes_config: str | os.PathLike[str] | None) -> Path | None:
     path = Path(routes_config) if routes_config is not None else Path(state_dir) / "routes.toml"
     try:
@@ -139,7 +134,6 @@ def resolve_routes_config_path(state_dir: Path, routes_config: str | os.PathLike
     except OSError:
         raise RoutesUnreadable("routes_unreadable") from None
     return path
-
 
 def ensure_default_recursion_loop_route(parsed_routes, *, environ=None):
     env = os.environ if environ is None else environ
@@ -157,7 +151,6 @@ def ensure_default_recursion_loop_route(parsed_routes, *, environ=None):
     parsed_routes["recursion_loop"] = {"route": route, "deadline_s": (entry or {}).get("deadline_s", 120.0)}
     return parsed_routes
 
-
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -165,7 +158,6 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"duplicate_key:{k}")
         out[k] = v
     return out
-
 
 class _LazyEngineMcpServer:
     """Starts the dedicated scoped engine-MCP endpoint on first RouteStarter launch."""
@@ -201,7 +193,6 @@ class _LazyEngineMcpServer:
             self._grants.clear()
         if srv is not None:
             srv.close()
-
 
 class _LazyRouteAdapter:
     """Thread-safe proxy that builds its engine adapter on first use; an unused proxy closes as a no-op."""
@@ -256,7 +247,6 @@ class _LazyRouteAdapter:
             raise AttributeError(name)
         return getattr(self._ensure(), name)
 
-
 class _BoundScopedMcpAPI:
     """Per-run bound facade forwarding in-process MCP calls under a verified ``caller_run_id``."""
 
@@ -272,16 +262,28 @@ class _BoundScopedMcpAPI:
     def call(self, method: str, params=None) -> dict[str, Any]:
         return self._parent.call_as(self._run_id, method, params)
 
-
 class _ScopedMcpAPI:
     """Local MCP capabilities with daemon-authoritative per-run grant lineage enforcement."""
 
     def __init__(self, control, *, lineage: RunLineageStore | None = None,
                  grants: RunCallerGrantStore | None = None) -> None:
-        self._control = control
-        self._lineage = lineage if lineage is not None else RunLineageStore()
-        self._grants = grants
-        self._engine_handler = EngineMcpHandler(control, lineage=self._lineage)
+        self._control, self._grants, self._initial_lineage = control, grants, lineage
+        self._handler, self._lock = None, threading.Lock()
+
+    @property
+    def _engine_handler(self):
+        from ._mcp_endpoint import EngineMcpHandler, RunLineageStore
+        with self._lock:
+            if self._handler is None:
+                lineage = self._initial_lineage
+                if lineage is None:
+                    lineage = RunLineageStore(grants=self._grants)
+                self._handler = EngineMcpHandler(self._control, lineage=lineage)
+            return self._handler
+
+    @property
+    def _lineage(self):
+        return self._engine_handler.lineage
 
     @property
     def _mcp_provider(self):
@@ -291,11 +293,13 @@ class _ScopedMcpAPI:
         return _BoundScopedMcpAPI(self, run_id)
 
     def call(self, method, params=None):
+        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
         if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
             return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
         return self._control._answer(method, dict(params or {}), 0, control_hooks.OWNER)
 
     def call_as(self, caller_run_id: str, method: str, params=None) -> dict[str, Any]:
+        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
         if type(caller_run_id) is not str or not caller_run_id:
             return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
         if self._grants is not None and not self._grants.is_active(caller_run_id):
@@ -309,6 +313,7 @@ class _ScopedMcpAPI:
         return {"code": "scope_refused", "detail": detail}
 
     def handle(self, message, _conn):
+        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
         if not isinstance(message, Mapping) or message.get("op") != "control" or "relayed_for" in message:
             return {"ok": False, "error": {"code": "scope_refused"}}
         method, params = message.get("method"), message.get("params")
@@ -327,7 +332,6 @@ class _ScopedMcpAPI:
             return {"ok": False, "error": {"code": "scope_refused", "detail": "caller_lineage_unavailable"}}
         return {"ok": True, "result": self.call(method, params)}
 
-
 def _clone_json_value(value: Any) -> Any:
     t = type(value)
     if t is str or t is int or t is float or t is bool or value is None:
@@ -338,14 +342,12 @@ def _clone_json_value(value: Any) -> Any:
         return [_clone_json_value(item) for item in value]
     return json.loads(json.dumps(value))
 
-
 class _WorkerSlot:
     __slots__ = ("wake", "task")
 
     def __init__(self) -> None:
         self.wake = threading.Semaphore(0)
         self.task: tuple[Any, tuple[Any, ...]] | None = None
-
 
 class _RouteWorkerPool:
     """Bounded warm daemon worker pool eliminating per-run OS CreateThread spikes."""
@@ -399,7 +401,6 @@ class _RouteWorkerPool:
             self._idle.clear()
         for slot in idle:
             slot.wake.release()
-
 
 class _CrossOSRouteStarter(RouteStarter):
     """``RouteStarter`` with warm in-process workers, failed-start grant revocation, and fast ephemeral results."""
@@ -570,6 +571,7 @@ class _CrossOSRouteStarter(RouteStarter):
                 log.exception("could not notify %s of publication failure for %s", name, run_id)
 
     def _publish_win32_inproc(self, ctx, path, raw) -> bool:
+        from ._win32_result_publish import RenameCapableTempFile
         use_hardlink = self._is_durable_inproc_ctx(ctx)
         launcher = self._inproc_launcher if self._inproc_launcher is not None else getattr(self, "_launcher", None)
         pool = getattr(launcher, "_slot_pool", None)
@@ -691,12 +693,10 @@ class _CrossOSRouteStarter(RouteStarter):
                 self.results[run_id] = result
         return False
 
-
 def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):
     from recursion_core.routes import driver_hooks
 
     return driver_hooks._make_cli_fleet_factory("grok_build")(launcher, clock, credentials, environ, **options)
-
 
 def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config, environ, credentials,
                                 hooks, daemon, kill_tree, reconciler, starter, control, clock, control_socket):
@@ -710,8 +710,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                   if isinstance(v, dict) and isinstance(v.get("route"), dict)
                   and "deadline_s" in v and not callable(v.get("starter"))}
     grants = RunCallerGrantStore()
-    lineage = RunLineageStore(grants=grants)
-    scoped_api = _ScopedMcpAPI(control, lineage=lineage, grants=grants)
+    scoped_api = _ScopedMcpAPI(control, grants=grants)
     mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
     socket_path = os.path.join(os.path.abspath(os.fspath(runtime_dir)), mcp_name)
     # Always serve engine MCP behind scoped_api on every OS: CrossOSProcessLauncher runs
@@ -779,7 +778,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 inproc_launcher.close()
 
         server._on_close = _close_route_resources
-        route_starter.configure_mcp(engine_mcp_socket=socket_path, control_socket=control_socket, lineage=lineage)
+        route_starter.configure_mcp(engine_mcp_socket=socket_path, control_socket=control_socket,
+                                    lineage_provider=lambda: scoped_api._lineage)
         route_starter.add_result_observer(grants.revoke_result)
         route_starter.add_result_observer(starter.record_result_and_notify)
         starter._routes, starter._route_starter = parsed, route_starter

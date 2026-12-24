@@ -10,19 +10,19 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import logging
 import secrets
 import threading
 import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from recursion_core._lazy_log import lazy_logger
 from recursion_core.sessions.store import (
     ENGINE_FAMILIES, MAX_MESSAGE_BYTES, TERMINAL_SUBAGENT_STATUSES, SessionError, SessionRecord, SubagentRecord,
 )
 from recursion_core.sessions.subagents import CrossFamilyOrchestrator
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 _ACTIVE_DAEMON_STATES = frozenset({"starting", "running"})
 _FAILED_DAEMON_STATES = frozenset({"start_failed", "failed", "lost_reboot"})

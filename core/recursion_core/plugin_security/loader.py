@@ -765,6 +765,8 @@ class PluginLoader:
 
     def _activate(self, manifest: Manifest, trust, kid, label, perms, code, findings,
                   package_verified: bool = False, dev_kid: str | None = None) -> LoadedPlugin:
+        if isinstance(self._gil, GilProbe) and self._gil_gate(manifest.plugin_id, findings):
+            raise Refused("core_poisoned_gil_enabled", manifest.plugin_id)
         before = set(sys.modules)
         module = types.ModuleType("csl_plugin_" + manifest.plugin_id.replace(".", "_").replace("-", "_"))
         failure: BaseException | None = None

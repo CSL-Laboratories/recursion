@@ -100,7 +100,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import heapq
-import logging
 import re
 import secrets
 import threading
@@ -108,10 +107,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
+from recursion_core._lazy_log import lazy_logger
 from .canonical import canonical, parse
 from .errors import Refused
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 
 __all__ = ["APPROVAL_DEADLINE_SECONDS", "EFFECT_SCHEMA", "OPERATOR_PRINCIPAL", "SAYS", "SCOPE_FIELDS",
            "STALL_SECONDS", "TOMBSTONES_KEPT", "ApprovalGate", "check_effect", "effect_digest", "words_for"]

@@ -26,11 +26,21 @@ from recursion_core.control_transport.errors import (
     InsecureSocketPath, PlatformNotSupported, RemoteBindRefused, TransportRefused,
 )
 from recursion_core.control_transport.unix import DEFAULT_SOCKET_NAME, _check_socket_ancestors, _is_bare_ipv6, _is_host
-from recursion_core.daemon._local_endpoint_win32 import (
-    cached_native_allowed_owners,
-    cached_protected_sddl,
-    fast_win32_read_verified_endpoint,
-)
+
+_WIN32_HELPERS = ("cached_native_allowed_owners", "cached_protected_sddl", "fast_win32_read_verified_endpoint")
+
+
+_endpoint = sys.modules[__name__]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _WIN32_HELPERS:
+        raise AttributeError(name)
+    from ._local_endpoint_win32 import (
+        cached_native_allowed_owners, cached_protected_sddl, fast_win32_read_verified_endpoint,
+    )
+    return globals().setdefault(name, locals()[name])
+
 
 try:
     import fcntl
@@ -215,7 +225,7 @@ def win32_allowed_owners(real: Any, user_sid: str, *, is_native: bool) -> frozen
             owners.add(wpaths._sid_key(extra))
         return frozenset(owners)
     if is_native:
-        return cached_native_allowed_owners(user_sid)
+        return _endpoint.cached_native_allowed_owners(user_sid)
     return frozenset({wpaths._sid_key(user_sid)})
 
 
@@ -277,7 +287,7 @@ def win32_open_verified_dir(
     try:
         sid = real.current_user_sid()
         allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
-        sddl = cached_protected_sddl(sid) if is_native else wpaths.protected_sddl(sid)
+        sddl = _endpoint.cached_protected_sddl(sid) if is_native else wpaths.protected_sddl(sid)
         root, names = wpaths.split_root(wpaths.normalize_windows_path(directory))
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
@@ -351,7 +361,7 @@ def win32_read_verified_endpoint(
 ) -> tuple[dict[str, Any], tuple[int, int]]:
     directory, leaf = os.path.dirname(path), validate_single_name(os.path.basename(path))
     if api is None and is_native_win32():
-        fast = fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
+        fast = _endpoint.fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
         if fast is not None:
             return fast
     real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)

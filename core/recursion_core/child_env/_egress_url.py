@@ -1,4 +1,4 @@
-"""Shared base URL grammar and literal IP checks for child environments and direct egress."""
+"""Base URL grammar and literal IP checks for the direct egress broker."""
 
 from __future__ import annotations
 
@@ -86,14 +86,6 @@ def _bad_bracket_host(host: str) -> bool:
     return False
 
 
-def _unsafe_base_url(value: object) -> str | None:
-    """A route base URL is http(s)://host[:port][/path]: no user name or password, no query, no fragment."""
-
-    if not isinstance(value, str):
-        return "base_url_malformed"
-    return _base_url_problem(_BASE_URL.match(value))
-
-
 def _base_url_problem(match: re.Match[str] | None) -> str | None:
     if match is None or match["scheme"].lower() not in ("http", "https"):
         return "base_url_malformed"
@@ -108,25 +100,15 @@ def _base_url_problem(match: re.Match[str] | None) -> str | None:
     return None
 
 
-def _ip_forms(address: _url.ipaddress.IPv4Address | _url.ipaddress.IPv6Address) -> set:
-    """An address and its other family's spelling: ``10.1.2.3`` and ``::ffff:10.1.2.3`` are one endpoint."""
+def _parse_host_ip(host: str) -> _url.ipaddress.IPv4Address | _url.ipaddress.IPv6Address | None:
+    """Parse an IP literal without resolving names, returning None for other hosts.
 
-    ipaddress = _get_ip_tables()[0]
-    if address.version == 4:
-        return {address, ipaddress.IPv6Address(f"::ffff:{address}")}
-    return {address} | ({address.ipv4_mapped} if address.ipv4_mapped is not None else set())
-
-
-def _host_addresses(host: str) -> set:
-    """The addresses a base URL host names when it is an IP literal, else none. No name is resolved.
-
-    An IPv4 host is read the way URL parsers read it (``127.1``, ``0x7f.0.0.1``, ``2130706433``), so a short or
-    hex spelling of an address a NO_PROXY entry names is still that address.
+    Recognize short, hexadecimal and octal IPv4 spellings so the broker can reject obfuscated hosts.
     """
 
     ipaddress = _get_ip_tables()[0]
     try:
-        return _ip_forms(ipaddress.ip_address(host))
+        return ipaddress.ip_address(host)
     except ValueError:
         pass
     # One to four dot-separated numbers, decimal, 0x hex or 0-led octal; the last fills the bytes that remain.
@@ -135,13 +117,13 @@ def _host_addresses(host: str) -> set:
         numbers = [int(part, 16 if part.startswith("0x") else 8 if part.startswith("0") and part != "0" else 10)
                    for part in parts]
         if len(parts) > 4 or not all(re.fullmatch(r"0x[0-9a-f]*|[0-9]+", part) for part in parts):
-            return set()
+            return None
         if any(number > 255 for number in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
-            return set()
+            return None
         packed = sum(number << (8 * (3 - i)) for i, number in enumerate(numbers[:-1])) + numbers[-1]
-        return _ip_forms(ipaddress.IPv4Address(packed))
+        return ipaddress.IPv4Address(packed)
     except ValueError:
-        return set()
+        return None
 
 
 _LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]")

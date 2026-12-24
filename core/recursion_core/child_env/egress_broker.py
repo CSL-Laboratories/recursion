@@ -24,8 +24,8 @@ import time
 from typing import Any
 
 from ._egress_url import (
-    _BASE_URL, _IP_NAMES, _LOOPBACK, _get_ip_tables, _host_addresses, _is_canonical_loopback,
-    _base_url_problem, _parse_ip, validate_ip_address,
+    _BASE_URL, _IP_NAMES, _LOOPBACK, _get_ip_tables, _is_canonical_loopback,
+    _base_url_problem, _parse_host_ip, _parse_ip, validate_ip_address,
 )
 from recursion_core.child_env._egress_pool import (
     EgressConnectionPool, StalePooledWriteError, close_socket_quietly as _safe_shut, send_all_track_zero,
@@ -400,7 +400,7 @@ def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
     path = match["path"] or ""
     literal = scheme == "http" and host_lower in _LOOPBACK
     canonical_ip = _parse_ip(bare_host, literal=literal)
-    if not literal and canonical_ip is None and _host_addresses(bare_host):
+    if not literal and canonical_ip is None and _parse_host_ip(bare_host) is not None:
         raise _egress_err("host_obfuscated", target)
     if scheme == "http":
         if not _is_canonical_loopback(host_lower, parsed_ip=canonical_ip, _parsed_bare=bare_host):
@@ -472,16 +472,16 @@ def _format_http_request(target: EgressTarget, method: str, path: str,
                          headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
                          auth_provider: AuthProvider | None = None) -> bytes:
     if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
-        raise _egress_err("http_method_invalid", target.origin)
+        raise EgressRefused("http_method_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
     if not isinstance(path, str) or not _REQ_PATH_RE.fullmatch(path):
-        raise _egress_err("http_path_invalid", target.origin)
+        raise EgressRefused("http_path_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
     if not isinstance(body, (bytes, bytearray)):
         raise TypeError("body must be bytes")
     pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
     clean: dict[str, str] = {}
     for pair in pairs:
         if type(pair) is not tuple or len(pair) != 2:
-            raise _egress_err("header_malformed", target.origin)
+            raise EgressRefused("header_malformed", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
         name, val = _validate_header_pair(pair[0], pair[1], allow_credential=False)
         if name in clean:
             raise EgressRefused("header_duplicate", name)
@@ -503,7 +503,7 @@ def _format_http_request(target: EgressTarget, method: str, path: str,
         injected = auth_provider(target)
         if injected is not None:
             if type(injected) is not tuple or len(injected) != 2:
-                raise _egress_err("auth_provider_malformed", target.origin)
+                raise EgressRefused("auth_provider_malformed", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
             auth_name, auth_val = _validate_header_pair(injected[0], injected[1], allow_credential=True)
             if auth_name not in _CRED_HEADERS:
                 raise EgressRefused("auth_provider_header_not_allowed", auth_name)
@@ -744,7 +744,8 @@ class EgressBroker:
         strict_policy = self._policy if self._policy.resolve_dns else self._policy._replace(resolve_dns=True)
         validated = validate_egress(target, policy=strict_policy, env=env, resolver=resolver,
                                     cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
-        if validated.proxy_required: raise _egress_err("proxy_not_supported", validated.origin)
+        if validated.proxy_required:
+            raise EgressRefused("proxy_not_supported", _broker.shown_address(validated.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
         rem_s = _need_rem(cancel_event, deadline_at, clock, "connect")
         pool = self._conn_pool
         open_key = self._pool_key(validated, ssl_context) if pool is not None else None
@@ -757,7 +758,8 @@ class EgressBroker:
                 if pooled is not None: return pooled, validated
         if validated.transport == "uds":
             af_unix = getattr(socket, "AF_UNIX", None)
-            if af_unix is None or validated.uds_path is None: raise _egress_err("uds_unsupported", validated.origin)
+            if af_unix is None or validated.uds_path is None:
+                raise EgressRefused("uds_unsupported", _broker.shown_address(validated.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
             sock = socket.socket(af_unix, socket.SOCK_STREAM)
             try:
                 _connect_socket(sock, validated.uds_path, deadline_at, cancel_event=cancel_event, clock=clock)

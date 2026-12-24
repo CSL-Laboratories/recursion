@@ -12,10 +12,8 @@ any control request.
 from __future__ import annotations
 
 import contextlib
-import hmac
 import json
 import os
-import secrets
 import select
 import selectors
 import socket
@@ -41,9 +39,7 @@ from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PeerRefused, PlatformNotSupported, RemoteBindRefused,
     TransportBusy, TransportRefused,
 )
-from recursion_core.control_transport.framing import (
-    HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, write_frame,
-)
+from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, write_frame
 from recursion_core.control_transport.handlers import Connection, Handler, Message
 from recursion_core.control_transport.peercred import PeerCred
 from recursion_core.control_transport.unix import (
@@ -146,7 +142,7 @@ class _LoopbackAuthServer:
                     with contextlib.suppress(OSError): sock.setsockopt(socket.SOL_SOCKET, excl, 1)
                 sock.bind(("127.0.0.1", 0)); sock.listen(self._listen_backlog); sock.setblocking(False)
                 host, port = sock.getsockname()
-                token = secrets.token_hex(32)
+                token = os.urandom(32).hex()
                 payload = json.dumps({
                     "v": ENDPOINT_VERSION, "transport": TRANSPORT_LOOPBACK_AUTH, "host": host, "port": port,
                     "token": token, "pid": os.getpid(), "started_ns": time.time_ns(),
@@ -190,6 +186,7 @@ class _LoopbackAuthServer:
                 if self._use_win32() else posix_read_verified_endpoint(self._path)
             )
         except TransportRefused: return
+        import hmac
         if current_ident == ident and hmac.compare_digest(doc["token"].encode("ascii"), token_bytes):
             with contextlib.suppress(OSError): os.unlink(self._path)
 
@@ -325,6 +322,7 @@ class _LoopbackAuthServer:
         except FrameError:
             self._refuse_conn(staged.conn, "auth_bad_frame")
             return False
+        import hmac
         nonce, proof = msg.get("nonce"), msg.get("proof")
         if (
             set(msg) != {"op", "nonce", "proof"} or msg.get("op") != AUTH_OP
@@ -563,7 +561,8 @@ class LocalControlClient:
             sock.connect((info["host"], info["port"]))
             if win_fast: sock.settimeout(self._timeout_s)
             if sock.getpeername() != ("127.0.0.1", info["port"]): raise RemoteBindRefused("remote_bind_refused: unexpected peer endpoint")
-            token_bytes, nonce = info["token"].encode("ascii"), secrets.token_hex(16)
+            import hmac
+            token_bytes, nonce = info["token"].encode("ascii"), os.urandom(16).hex()
             c_proof = auth_proof(token_bytes, AUTH_CLIENT_DOMAIN, nonce)
             expected_s_proof = auth_proof(token_bytes, AUTH_SERVER_DOMAIN, nonce).encode("ascii")
             write_frame(sock, {"op": AUTH_OP, "nonce": nonce, "proof": c_proof}, max_bytes=AUTH_MAX_BYTES)

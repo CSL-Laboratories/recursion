@@ -10,9 +10,7 @@ revokes on run completion or stop.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import os
-import secrets
 import sys
 import threading
 
@@ -53,7 +51,7 @@ class RunCallerGrantStore:
         """Mint a fresh 256-bit capability grant for ``run_id``, revoking any previous grant."""
         if type(run_id) is not str or not RUN_ID.fullmatch(run_id):
             raise ValueError("invalid_run_id")
-        grant = secrets.token_hex(32)
+        grant = os.urandom(32).hex()
         digest = hashlib.sha256(grant.encode("ascii")).digest()
         with self._lock:
             previous = self._run_to_digest.pop(run_id, None)
@@ -67,6 +65,7 @@ class RunCallerGrantStore:
         """Resolve a presented grant to its active ``run_id`` in constant time, or ``None``."""
         if not is_valid_grant(grant):
             return None
+        import hmac
         assert isinstance(grant, str)
         digest = hashlib.sha256(grant.encode("ascii")).digest()
         with self._lock:

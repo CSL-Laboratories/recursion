@@ -16,14 +16,13 @@ the Control MCP transport are outside this adapter. See route_unsupported for re
 """
 from __future__ import annotations
 
+import binascii
 import errno
-import hmac
 import importlib
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import sqlite3
 import stat
 import threading
@@ -1279,7 +1278,7 @@ class DeviceDoor:
     def __init__(self, directory, *, publish=True):
         door_directory(directory)
         self.path = Path(directory) / DEVICE_TOKEN_FILE
-        self._token = secrets.token_urlsafe(32)
+        self._token = binascii.b2a_base64(os.urandom(32), newline=False).rstrip(b"=").replace(b"+", b"-").replace(b"/", b"_").decode("ascii")
         self._published = None  # (device, inode) of the token file this door wrote
         if publish:
             self.publish()
@@ -1307,6 +1306,7 @@ class DeviceDoor:
                 name, _, value = part.strip().partition('=')
                 if name == DEVICE_COOKIE:
                     offered.append(value)
+        import hmac
         return any(hmac.compare_digest(value.encode('utf-8', 'replace'), self._token.encode())
                    for value in offered)
 

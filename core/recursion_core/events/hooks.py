@@ -17,19 +17,32 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 import weakref
 
 from recursion_core.events import db as events_db
-from recursion_core.events import turn_codec, turnlog
 from recursion_core.events.db import EventStore, StoreError
-from recursion_core.events.turnlog import (
-    EffectTicket,
-    Resumed,
-    TurnConflict,
-    TurnLog,
-    TurnLogRefusal,
-)
+
+# Qualify postponed annotations so get_type_hints also resolves lazy exports.
+_hooks = sys.modules[__name__]
+_TURNLOG_TYPES = frozenset(("EffectTicket", "Resumed", "TurnConflict", "TurnLog", "TurnLogRefusal"))
+
+
+def __dir__():
+    return sorted(set(globals()) | _TURNLOG_TYPES | {"turn_codec", "turnlog"})
+
+
+def __getattr__(name):
+    if name == "turn_codec":
+        from recursion_core.events import turn_codec as value
+    elif name == "turnlog" or name in _TURNLOG_TYPES:
+        from recursion_core.events import turnlog
+        value = turnlog if name == "turnlog" else getattr(turnlog, name)
+    else:
+        raise AttributeError(name)
+    return globals().setdefault(name, value)
+
 
 __all__ = [
     'EffectTicket',
@@ -80,6 +93,8 @@ def open_store(state_dir) -> EventStore | None:
 
 
 def _target_turnlog_path(state_dir, filename: str) -> str:
+    from recursion_core.events.turnlog import TurnLogRefusal
+
     try:
         folder = os.fspath(state_dir)
     except TypeError:
@@ -100,8 +115,10 @@ def open_turnlog(
     codec: str = 'zlib',
     synchronous: str = 'FULL',
     clock=None,
-) -> TurnLog:
+) -> _hooks.TurnLog:
     """Open a live TBW1 ``TurnLog`` inside ``state_dir`` with SHA-256 blob deduplication."""
+    from recursion_core.events import turnlog
+
     target = _target_turnlog_path(state_dir, filename)
     return turnlog.TurnLog(
         target,
@@ -113,7 +130,7 @@ def open_turnlog(
     )
 
 
-def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> TurnLog:
+def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks.TurnLog:
     """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` under a synchronization lock."""
     if hooks is None:
         raise TypeError('hooks')
@@ -137,7 +154,7 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> TurnLo
         return log_handle
 
 
-def turnlog_of(hooks) -> TurnLog | None:
+def turnlog_of(hooks) -> _hooks.TurnLog | None:
     """Return the TBW1 ``TurnLog`` bound to ``hooks``, or None."""
     if hooks is None:
         return None
@@ -162,12 +179,12 @@ def unbind_turnlog(hooks) -> None:
 
 
 def append_flight_turn(
-    log_handle: TurnLog,
+    log_handle: _hooks.TurnLog,
     *,
     turn_id: str,
     kind: str,
     payload: dict,
-    ticket: EffectTicket | None = None,
+    ticket: _hooks.EffectTicket | None = None,
 ) -> int:
     """Append one zero-truncation turn record to ``log_handle`` (deduplicating large blobs)."""
     return log_handle.append_turn(
@@ -178,11 +195,17 @@ def append_flight_turn(
 
 def encode_flight_frame(
     record: dict,
-    prev_digest: bytes = turn_codec.GENESIS,
+    prev_digest: bytes = None,
     *,
-    codec: int = turn_codec.CODEC_ZLIB,
+    codec: int = None,
 ) -> tuple[bytes, bytes]:
     """Encode a validated TBW1 turn record and return ``(frame_bytes, sha256_digest)``."""
+    from recursion_core.events import turn_codec
+
+    if prev_digest is None:
+        prev_digest = turn_codec.GENESIS
+    if codec is None:
+        codec = turn_codec.CODEC_ZLIB
     turn_codec.validate_record(record)
     frame = turn_codec.encode_frame(record, prev_digest, codec=codec)
     return frame, turn_codec.frame_digest(frame)
@@ -190,10 +213,12 @@ def encode_flight_frame(
 
 def decode_flight_frame(
     frame: bytes,
-    expected_prev: bytes = turn_codec.GENESIS,
+    expected_prev: bytes = None,
 ) -> dict:
     """Decode and validate one chained TBW1 turn frame."""
-    return turn_codec.decode_frame(frame, expected_prev)
+    from recursion_core.events import turn_codec
+
+    return turn_codec.decode_frame(frame, turn_codec.GENESIS if expected_prev is None else expected_prev)
 
 
 def register(hooks) -> None:

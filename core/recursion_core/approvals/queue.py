@@ -98,9 +98,8 @@ an engine's tool call, 300 seconds for a plugin's effect.
 from __future__ import annotations
 
 import copy
-import datetime
 import math
-import secrets
+import os
 import sqlite3
 import threading
 import time
@@ -112,7 +111,7 @@ from recursion_core.approvals import model
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.model import ApprovalRefused
 from recursion_core.approvals.record import SURFACES, binding_problem, milliseconds
-from recursion_core.plugin_security.approval import APPROVAL_DEADLINE_SECONDS
+from recursion_core.plugin_security.limits import APPROVAL_DEADLINE_SECONDS
 
 try:  # EVENTS' store: a COMMIT that raised may or may not have been made durable
     from recursion_core.events.db import CommitUnknown as _CommitUnknown
@@ -124,8 +123,7 @@ __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
 log = lazy_logger(__name__)
 
-# PROVISIONAL (recommended, not decided; pending owner policy on option (b), per AGENTS.md). A plugin
-# effect's deadline is the gate's one named value, so the gate and the queue cannot disagree on it.
+# Provisional owner policy. Keep in sync with plugin_security.approval without loading the plugin gate.
 DEADLINE_SECONDS = {"engine_tool": 15 * 60, "plugin_effect": APPROVAL_DEADLINE_SECONDS}
 RETRY_SECONDS = 1.0  # the deadline worker's pause after a failure before it tries again
 _CONSUME_ATTEMPTS = 12  # a consumption refused by a concurrent writer is read again this many times (about 0.4 s)
@@ -176,6 +174,8 @@ def _wake_waiters_of(store, approval_ids) -> None:
 
 def timestamp_of(seconds: float) -> str:
     """Epoch seconds as a record timestamp (UTC, milliseconds)."""
+    import datetime
+
     moment = datetime.datetime.fromtimestamp(int(seconds * 1000) / 1000, datetime.timezone.utc)
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
 
@@ -187,7 +187,7 @@ class ApprovalQueue:
                  mint: Callable[[], str] | None = None, retry_seconds: float = RETRY_SECONDS) -> None:
         self._clock = clock
         self._deadlines = dict(DEADLINE_SECONDS if deadlines is None else deadlines)
-        self._mint = mint or (lambda: "apr-" + secrets.token_hex(16))
+        self._mint = mint or (lambda: "apr-" + os.urandom(16).hex())
         self._retry = retry_seconds
         self._store = None
         self._lock = threading.Lock()  # guards the fields below; never held across a store transaction

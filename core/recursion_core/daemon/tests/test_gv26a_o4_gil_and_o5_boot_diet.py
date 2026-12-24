@@ -650,13 +650,30 @@ class LazyExportTests(unittest.TestCase):
 
 
 class ColdImportTests(unittest.TestCase):
-    def _cold(self, code, forbidden, *args):
+    @staticmethod
+    def _signing_imports():
+        modules = ("recursion_core.plugin_security.signing",)
+        spec = importlib.util.find_spec("cryptography")
+        if spec and spec.origin:
+            crypto_site = str(Path(spec.origin).resolve().parents[1])
+            return (*modules, "cryptography"), (crypto_site,)
+        return modules, ()
+
+    def _cold(self, code, forbidden, *args, extra_paths=(), discoverable=()):
         cmd = [sys.executable, "-I", "-S", "-B"]
         if sysconfig.get_config_var("Py_GIL_DISABLED"):
             cmd.extend(["-X", "gil=0"])
-        body = "import sys\nsys.path.insert(0, sys.argv[1])\n" + textwrap.dedent(code)
+        body = "import sys\nsys.path.insert(0, sys.argv[1])\n"
+        for path in extra_paths:
+            body += f"sys.path.append({path!r})\n"
+        body += textwrap.dedent(code)
         body += f"\nloaded = sorted(set({forbidden!r}).intersection(sys.modules))\n"
         body += "if loaded: raise AssertionError(loaded)\n"
+        if discoverable:
+            # Looking up a dotted name can import its parent, so check only after the snapshot.
+            body += "import importlib.util\n"
+            body += f"for mod in {discoverable!r}:\n"
+            body += "    assert importlib.util.find_spec(mod) is not None, mod\n"
         proc = subprocess.run([*cmd, "-c", body, str(CORE), *args], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
@@ -672,8 +689,12 @@ class ColdImportTests(unittest.TestCase):
         ))
 
     def test_plugin_approval_import_stays_cold(self):
-        self._cold("from recursion_core.plugin_security import ApprovalGate",
-                   ("logging", "traceback", "_colorize", "cryptography"))
+        discoverable, extra_paths = self._signing_imports()
+        self._cold(
+            "from recursion_core.plugin_security import ApprovalGate",
+            ("logging", "traceback", "_colorize", *discoverable),
+            extra_paths=extra_paths, discoverable=discoverable,
+        )
 
     def test_unresolved_logger_copies_stay_cold(self):
         self._cold("""
@@ -732,6 +753,7 @@ class ColdImportTests(unittest.TestCase):
         # The fresh interpreter does not inherit setUpModule's SQLite stub.
         if db.sqlite_wal_affected(sqlite_wal_stub.FOUND):
             self.skipTest("SQLite WAL refusal")
+        discoverable, extra_paths = self._signing_imports()
         with tempfile.TemporaryDirectory(prefix="gv26-") as tmp:
             self._cold("""
                 from recursion_core import _entrypoints
@@ -741,13 +763,13 @@ class ColdImportTests(unittest.TestCase):
                 if result:
                     raise AssertionError(result)
             """, (
-                "logging", "traceback", "_colorize", "cryptography", "recursion_core.daemon._local_endpoint_win32",
+                "logging", "traceback", "_colorize", *discoverable, "recursion_core.daemon._local_endpoint_win32",
                 "recursion_core.win32", "recursion_core.daemon._inproc_fastpath",
                 "recursion_core.daemon._win32_run_slots", "recursion_core.daemon._win32_result_publish",
                 "recursion_core.daemon._crossos_darwin", "recursion_core.control_transport.windows",
                 "recursion_core.daemon._crossos_proc", "recursion_core.daemon._mcp_endpoint",
                 "recursion_core.control.credentials", "recursion_core.gui.client",
-            ), tmp)
+            ), tmp, extra_paths=extra_paths, discoverable=discoverable)
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

@@ -19,7 +19,8 @@ try:
 except ImportError:
     yaml = None
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
 PROD, TEST, BUILD = "release.yml", "release-testpypi.yml", "release-build.yml"
 CALL = "./.github/workflows/release-build.yml"
 BUILD_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
@@ -29,6 +30,23 @@ VERSION_ENV = {
     "EXPECTED_VERSION": "${{ inputs.expected_version }}",
 }
 SBOM = "sbom/csl-recursion.cdx.json"
+
+
+def _git_blob(relpath: str, root: Path = ROOT) -> bytes | None:
+    if not (root / ".git").exists():
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{relpath}"],
+            capture_output=True, timeout=30, check=False,
+        )
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _workflow_text(raw: bytes) -> str:
+    return raw.decode("ascii").replace("\r\n", "\n")
 
 
 def fields(block):
@@ -85,36 +103,84 @@ class ReleaseWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = {name: (WORKFLOWS / name).read_bytes() for name in (PROD, TEST, BUILD)}
-        cls.docs = {name: fields(data.decode("ascii")) for name, data in cls.raw.items()}
+        cls.text = {name: _workflow_text(data) for name, data in cls.raw.items()}
+        cls.docs = {name: fields(text) for name, text in cls.text.items()}
         cls.jobs = {name: {key: fields(body) for key, body in fields(doc["jobs"]).items()}
                     for name, doc in cls.docs.items()}
         cls.build = steps(cls.jobs[BUILD]["build"])
+
+    def check_workflow_bytes(self, raw: bytes, *, blob: bytes | None, os_name: str = os.name) -> None:
+        self.assertTrue(raw.isascii())
+        self.assertTrue(raw.endswith(b"\n"))
+        if blob is not None:
+            self.assertTrue(blob.isascii())
+            self.assertNotIn(b"\r", blob)
+            self.assertTrue(blob.endswith(b"\n"))
+        # Windows core.autocrlf may add CRLF pairs, but never bare CRs.
+        self.assertNotIn(b"\r", raw.replace(b"\r\n", b"\n") if os_name == "nt" else raw)
 
     def test_bytes_and_workflow_structure(self):
         expected = {BUILD: ["build"], PROD: ["build", "publish", "github-release"],
                     TEST: ["build", "publish-testpypi"]}
         for name, data in self.raw.items():
             with self.subTest(workflow=name):
-                self.assertTrue(data.isascii())
-                self.assertNotIn(b"\r", data)
-                self.assertTrue(data.endswith(b"\n"))
+                blob = _git_blob(f".github/workflows/{name}")
+                self.check_workflow_bytes(data, blob=blob)
                 self.assertEqual(list(self.jobs[name]), expected[name])
                 self.assertEqual(fields(self.docs[name]["permissions"]), {"contents": "read"})
                 if yaml is not None:
-                    parsed = yaml.load(data, Loader=yaml.BaseLoader)
+                    parsed = yaml.load(self.text[name], Loader=yaml.BaseLoader)
                     self.assertEqual(list(parsed["jobs"]), expected[name])
                     self.assertEqual(set(parsed["on"]), set(fields(self.docs[name]["on"])))
 
-    def test_action_pins_and_script_isolation(self):
+    def test_line_ending_policy(self):
+        lf, crlf = b"jobs:\n", b"jobs:\r\n"
+        self.check_workflow_bytes(crlf, blob=lf, os_name="nt")
+        with self.assertRaises(AssertionError):
+            self.check_workflow_bytes(crlf, blob=lf, os_name="posix")
+        for platform in ("nt", "posix"):
+            for blob in (crlf, b"\xff\n", b"jobs:"):
+                with self.subTest(platform=platform, blob=blob), self.assertRaises(AssertionError):
+                    self.check_workflow_bytes(lf, blob=blob, os_name=platform)
+            for raw in (b"jobs:\rbuild:\n", b"\xff\n", b"jobs:"):
+                with self.subTest(platform=platform, raw=raw), self.assertRaises(AssertionError):
+                    self.check_workflow_bytes(raw, blob=lf, os_name=platform)
+
+    def test_git_blob(self):
+        relpath = f".github/workflows/{PROD}"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(_git_blob(relpath, root=Path(tmp)))
+        if (ROOT / ".git").exists():
+            blob = _git_blob(relpath)
+            self.assertIsNotNone(blob)
+            self.assertNotIn(b"\r", blob)
+            self.assertTrue(blob.endswith(b"\n"))
+
+    def test_crlf_checkout_parsing(self):
         for name, data in self.raw.items():
             with self.subTest(workflow=name):
-                text = data.decode("ascii")
+                lf = data.replace(b"\r\n", b"\n")
+                crlf = lf.replace(b"\n", b"\r\n")
+                self.check_workflow_bytes(crlf, blob=lf, os_name="nt")
+                text = _workflow_text(crlf)
+                self.assertNotIn("\r", text)
+                self.assertEqual(fields(text), self.docs[name])
+                self.check_action_pins(text)
+
+    def check_action_pins(self, text):
+        uses = re.findall(r"(?m)^ *(?:- )?uses: *(.*)$", text)
+        self.assertTrue(uses)
+        for use in uses:
+            if use != CALL:
+                self.assertRegex(use, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+
+    def test_action_pins_and_script_isolation(self):
+        for name, text in self.text.items():
+            with self.subTest(workflow=name):
                 self.assertNotRegex(text, r"(?i)secrets\s*[.\[]|password|TWINE_USERNAME|"
                                           r"(?:TEST_)?PYPI_API_TOKEN|pypi-[A-Za-z0-9_-]{16,}")
                 self.assertNotIn("cache: pip", text)
-                for use in re.findall(r"(?m)^ *(?:- )?uses: *(.*)$", text):
-                    if use != CALL:
-                        self.assertRegex(use, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+                self.check_action_pins(text)
                 for job in self.jobs[name].values():
                     if "steps" not in job:
                         continue

@@ -5,9 +5,13 @@ Recursion supervises coding agent sessions on one Linux machine. A per-user daem
 `recursion-control` is its command-line client. A Stop answers `stopped` only with proof
 that the session's control group is empty or removed; otherwise it answers `pending`.
 
-This build runs on Linux only. On Windows and macOS every `recursiond` command answers
-`platform_unsupported` and changes nothing. Nothing is published to a package index: you
-install from a checkout of this repository.
+The sections below cover installing and running the Linux systemd user daemon
+from a repository checkout. On Windows and macOS, systemd commands such as
+`recursiond install` and `recursiond up` return `platform_unsupported`.
+
+For the `v0.1.0b1` beta local runtime on Linux, macOS, and Windows, see the
+[install guide](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-INSTALL.md)
+and the [five-minute demo walkthrough](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-DEMO-WALKTHROUGH.md).
 
 ## Requirements
 

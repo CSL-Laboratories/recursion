@@ -148,8 +148,8 @@ def _win32_write_stdout(run_dir_str: str, payload: bytes, dir_opener: Any = None
     if dir_h is None: return False
     fh = sd = None
     try:
-        from recursion_core.daemon._local_endpoint_win32 import cached_protected_sddl
-        real = wapi.Api()
+        from recursion_core.daemon._local_endpoint_win32 import _get_native_api, cached_protected_sddl
+        real = _get_native_api()
         sid = real.current_user_sid()
         opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
         sd = wapi._sddl_to_sd(cached_protected_sddl(sid))  # a fresh stdout.jsonl is born owner-only
@@ -374,6 +374,11 @@ class _CoalescedStdoutFlusher:
                     or now - self._last_ts >= self._quiet_s or now - self._first_ts >= self._max_wait_s)
 
     def _run(self) -> None:
+        try:
+            from ._win32_qos import apply_win32_background_qos
+            apply_win32_background_qos()
+        except Exception:
+            pass
         me = threading.current_thread()
         while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:

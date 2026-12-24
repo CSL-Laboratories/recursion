@@ -5,11 +5,11 @@ comes back ``unsigned`` with a specific reason. Whether such a plugin may *run* 
 execution decision, made here, from the classification the verifier already produced:
 
 * ``CLASSIFY_ONLY``: no decision; the loader's standalone default (classification only).
-* ``ALLOW_MISSING``: a genuinely absent ``manifest.sig`` loads as unsigned; a present
-  signature that fails verification is refused, and a revoked or colliding developer key
-  is refused even with no signature. The direct Linux operator host's default.
-* ``REQUIRE_SIGNED``: only a signature that verifies under a trusted, non-revoked key
-  runs. The cross-OS local runtime's policy.
+* ``ALLOW_MISSING`` is the standalone ``PluginHost()`` default. An absent ``manifest.sig``
+  permits unsigned loading. A failing signature or a revoked or colliding key is refused.
+* ``REQUIRE_SIGNED`` requires a valid signature under a trusted, non-revoked key.
+  Both ``compose_control()`` (the installed Linux daemon) and ``compose_local_runtime()``
+  enforce it unconditionally.
 
 This module reads no file, builds no trust store, opens no connection and implements no
 cryptography: it consumes the verifier's verdict and raises a typed refusal.

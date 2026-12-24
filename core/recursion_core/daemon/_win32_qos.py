@@ -1,4 +1,4 @@
-"""Win32 process power-throttling (EcoQoS) opt-out and daemon GC tuning.
+"""Win32 power throttling and thread priorities, plus daemon GC and GIL tuning.
 
 Windows 11 may place background or unfocused processes into EcoQoS, which
 lowers clock speed and scheduling priority. This module applies the
@@ -14,13 +14,15 @@ Cyclic GC is never disabled.
 
 from __future__ import annotations
 
-import ctypes
 import gc
 import os
 import sys
 import threading
+from functools import cache
 
 __all__ = [
+    "apply_win32_background_qos", "enter_daemon_gil_tuning", "leave_daemon_gil_tuning",
+    "enter_daemon_runtime_tuning", "leave_daemon_runtime_tuning",
     "apply_win32_worker_qos", "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
     "opt_out_win32_ecoqos", "process_qos_applied",
 ]
@@ -30,6 +32,7 @@ _PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
 _THREAD_POWER_THROTTLING = 3
 _THREAD_PRIORITY_ABOVE_NORMAL = 1
+_THREAD_PRIORITY_BELOW_NORMAL = -1
 
 _LOCK = threading.Lock()
 _APPLIED: bool | None = None
@@ -39,13 +42,37 @@ _GC_ACTIVE = 0
 _GC_SAVED_THRESHOLD: tuple[int, int, int] | None = None
 _GC_MODIFIED = False
 
+_GIL_LOCK = threading.Lock()
+_GIL_ACTIVE = 0
+_GIL_SAVED_INTERVAL: float | None = None
+_GIL_MODIFIED = False
+_DAEMON_GIL_SWITCH_INTERVAL = 0.001
 
-class _PowerThrottlingState(ctypes.Structure):
-    _fields_ = (
-        ("Version", ctypes.c_uint32),
-        ("ControlMask", ctypes.c_uint32),
-        ("StateMask", ctypes.c_uint32),
-    )
+
+def _win32_ctypes():
+    if sys.platform != "win32" or os.name != "nt":
+        return None
+    try:
+        import ctypes
+    except ImportError:
+        return None
+    if getattr(ctypes, "windll", None) is None or getattr(ctypes, "WinDLL", None) is None:
+        return None
+    return ctypes
+
+
+@cache
+def _power_throttling_state_type():
+    import ctypes
+
+    class _PowerThrottlingState(ctypes.Structure):
+        _fields_ = (
+            ("Version", ctypes.c_uint32),
+            ("ControlMask", ctypes.c_uint32),
+            ("StateMask", ctypes.c_uint32),
+        )
+
+    return _PowerThrottlingState
 
 
 def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
@@ -56,9 +83,8 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
     is consulted so simulated environments never record a result.
     """
     global _APPLIED
-    if sys.platform != "win32" or os.name != "nt":
-        return False
-    if getattr(ctypes, "windll", None) is None or getattr(ctypes, "WinDLL", None) is None:
+    ctypes = _win32_ctypes()
+    if ctypes is None:
         return False
     with _LOCK:
         if not force and _APPLIED is not None:
@@ -71,7 +97,8 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
             set_info = kernel32.SetProcessInformation
             set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
             set_info.restype = ctypes.c_int
-            state = _PowerThrottlingState(
+            state_type = _power_throttling_state_type()
+            state = state_type(
                 _PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
                 0,
@@ -92,9 +119,8 @@ def process_qos_applied() -> bool | None:
 def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
     """Best-effort opt-out of EcoQoS (ThreadPowerThrottling) + optional THREAD_PRIORITY_ABOVE_NORMAL
     for a dedicated worker thread. No-op returning False on non-Windows or on API error; never raises."""
-    if sys.platform != "win32" or os.name != "nt":
-        return False
-    if getattr(ctypes, "windll", None) is None or getattr(ctypes, "WinDLL", None) is None:
+    ctypes = _win32_ctypes()
+    if ctypes is None:
         return False
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -110,7 +136,8 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
         set_info = kernel32.SetThreadInformation
         set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
         set_info.restype = ctypes.c_int
-        state = _PowerThrottlingState(1, 1, 0)
+        state_type = _power_throttling_state_type()
+        state = state_type(1, 1, 0)
         qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
     except (OSError, AttributeError, ValueError):
         qos_ok = False
@@ -124,6 +151,27 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
     except (OSError, AttributeError, ValueError):
         prio_ok = False
     return qos_ok and prio_ok
+
+
+def apply_win32_background_qos() -> bool:
+    """Lower only the calling background thread's priority, if supported."""
+    try:
+        ctypes = _win32_ctypes()
+        if ctypes is None:
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current = kernel32.GetCurrentThread
+        get_current.argtypes = ()
+        get_current.restype = ctypes.c_void_p
+        handle = get_current()
+        if not handle:
+            return False
+        set_priority = kernel32.SetThreadPriority
+        set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        set_priority.restype = ctypes.c_int
+        return bool(set_priority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
+    except Exception:  # Best effort even if a native binding is unavailable or rejects its arguments.
+        return False
 
 
 def enter_daemon_gc_tuning() -> bool:
@@ -165,3 +213,53 @@ def leave_daemon_gc_tuning() -> None:
                 gc.set_threshold(*_GC_SAVED_THRESHOLD)
             _GC_SAVED_THRESHOLD = None
             _GC_MODIFIED = False
+
+
+def enter_daemon_gil_tuning() -> bool:
+    """Reduce GIL handoff delays for native Windows runtimes sharing this interpreter."""
+    global _GIL_ACTIVE, _GIL_SAVED_INTERVAL, _GIL_MODIFIED
+    if sys.platform != "win32" or os.name != "nt" or not getattr(sys, "_is_gil_enabled", lambda: True)():
+        return False
+    with _GIL_LOCK:
+        if _GIL_ACTIVE == 0:
+            prev = sys.getswitchinterval()
+            _GIL_SAVED_INTERVAL = prev
+            _GIL_MODIFIED = False
+            if prev > _DAEMON_GIL_SWITCH_INTERVAL:
+                sys.setswitchinterval(_DAEMON_GIL_SWITCH_INTERVAL)
+                _GIL_MODIFIED = True
+        _GIL_ACTIVE += 1
+        return True
+
+
+def leave_daemon_gil_tuning() -> None:
+    """Restore the caller's switch interval after the last runtime exits."""
+    global _GIL_ACTIVE, _GIL_SAVED_INTERVAL, _GIL_MODIFIED
+    with _GIL_LOCK:
+        if _GIL_ACTIVE <= 0:
+            _GIL_ACTIVE = 0
+            return
+        _GIL_ACTIVE -= 1
+        if _GIL_ACTIVE == 0:
+            if _GIL_MODIFIED and _GIL_SAVED_INTERVAL is not None:
+                sys.setswitchinterval(_GIL_SAVED_INTERVAL)
+            _GIL_SAVED_INTERVAL = None
+            _GIL_MODIFIED = False
+
+
+def enter_daemon_runtime_tuning() -> bool:
+    """Acquire both runtime settings as one lifetime."""
+    tuned = enter_daemon_gc_tuning()
+    try:
+        enter_daemon_gil_tuning()
+    except BaseException:
+        leave_daemon_gc_tuning()
+        raise
+    return tuned
+
+
+def leave_daemon_runtime_tuning() -> None:
+    try:
+        leave_daemon_gil_tuning()
+    finally:
+        leave_daemon_gc_tuning()

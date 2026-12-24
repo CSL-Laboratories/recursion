@@ -36,7 +36,7 @@ from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host, co
 from recursion_core.daemon._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
-from recursion_core.daemon._win32_qos import enter_daemon_gc_tuning, leave_daemon_gc_tuning, opt_out_win32_ecoqos
+from recursion_core.daemon._win32_qos import enter_daemon_runtime_tuning, leave_daemon_runtime_tuning, opt_out_win32_ecoqos
 from recursion_core.daemon._local_endpoint import posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint
 from recursion_core.daemon._local_transport import (
     CheckedLocalControlAPI, LocalControlClient, LocalControlServer, TRANSPORT_LOOPBACK_AUTH,
@@ -528,7 +528,7 @@ class CrossOSDaemonRuntime:
         finally:
             if self._gc_tuned:
                 self._gc_tuned = False
-                leave_daemon_gc_tuning()
+                leave_daemon_runtime_tuning()
 
     def __enter__(self) -> CrossOSDaemonRuntime:
         return self
@@ -587,7 +587,7 @@ def compose_local_runtime(
         nonlocal gc_tuned
         if gc_tuned:
             gc_tuned = False
-            leave_daemon_gc_tuning()
+            leave_daemon_runtime_tuning()
         with contextlib.suppress(Exception): daemon.close()
         if engine_mcp_server is not None:
             with contextlib.suppress(Exception): engine_mcp_server.close()
@@ -605,7 +605,7 @@ def compose_local_runtime(
             with contextlib.suppress(Exception): kill_tree.close()
 
     try:
-        gc_tuned = enter_daemon_gc_tuning()
+        gc_tuned = enter_daemon_runtime_tuning()
         hostos_svc = start_composition_locks(
             server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path,
         )

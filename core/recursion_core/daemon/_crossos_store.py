@@ -16,7 +16,7 @@ from typing import Any
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
 from recursion_core.daemon._win32_result_publish import (
     RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
-    rename_temp_handle_in_place, unwrap_win32_handle,
+    rename_temp_handle_posix as rename_temp_handle_in_place, unwrap_win32_handle,
 )
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks

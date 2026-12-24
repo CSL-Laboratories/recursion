@@ -12,21 +12,28 @@ from recursion_core.hostos.persistence import is_native_win32
 
 __all__ = [
     "WIN32_EPHEM_RESULT_ACCESS", "FILE_RENAME_INFORMATION", "FILE_DISPOSITION_INFORMATION",
+    "FILE_RENAME_INFORMATION_EX", "FILE_RENAME_POSIX_SEMANTICS", "FILE_RENAME_REPLACE_IF_EXISTS",
     "RenameCapableTempFile", "create_rename_capable_slot_tmp", "unwrap_win32_handle",
-    "ensure_nt_set_information_file", "rename_temp_handle_in_place", "mark_handle_delete_on_close",
+    "ensure_nt_set_information_file", "rename_temp_handle_in_place", "rename_temp_handle_posix",
+    "mark_handle_delete_on_close",
 ]
 
 WIN32_EPHEM_RESULT_ACCESS = 0x40110000  # GENERIC_WRITE | SYNCHRONIZE | DELETE
 FILE_RENAME_INFORMATION = 10
 FILE_DISPOSITION_INFORMATION = 13
+FILE_RENAME_INFORMATION_EX = 65
+FILE_RENAME_REPLACE_IF_EXISTS = 0x1
+FILE_RENAME_POSIX_SEMANTICS = 0x2
+_RENAME_EX_UNSUPPORTED_NTSTATUS = frozenset({0xC0000003, 0xC00000BB, 0xC000000D})
 _BIND_LOCK = threading.RLock()
 _BOUND_SET_INFO = None
 _CT_CACHE = None
+_RENAME_EX_HEAD = None
 
 
 def _ct_types():
     """Load ctypes and Win32 struct definitions lazily so cold imports stay ctypes-free."""
-    global _CT_CACHE
+    global _CT_CACHE, _RENAME_EX_HEAD
     if _CT_CACHE is not None:
         return _CT_CACHE
     with _BIND_LOCK:
@@ -43,9 +50,18 @@ def _ct_types():
                 ("FileName", ctypes.c_wchar * 1),
             ]
 
+        class _FileRenameInfoExHead(ctypes.Structure):
+            _fields_ = [
+                ("Flags", ctypes.c_ulong),
+                ("RootDirectory", wintypes.HANDLE),
+                ("FileNameLength", ctypes.c_ulong),
+                ("FileName", ctypes.c_wchar * 1),
+            ]
+
         class _FileDispositionInfo(ctypes.Structure):
             _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
 
+        _RENAME_EX_HEAD = _FileRenameInfoExHead
         _CT_CACHE = (ctypes, wintypes, _FileRenameInfoHead, _FileDispositionInfo)
         return _CT_CACHE
 
@@ -53,6 +69,9 @@ def _ct_types():
 def __getattr__(name: str) -> Any:
     if name == "_FileRenameInfoHead":
         return _ct_types()[2]
+    if name == "_FileRenameInfoExHead":
+        _ct_types()
+        return _RENAME_EX_HEAD
     if name == "_FileDispositionInfo":
         return _ct_types()[3]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -194,6 +213,49 @@ def rename_temp_handle_in_place(
     except OSError:
         return False
     return (int(status) & 0x80000000) == 0
+
+
+def rename_temp_handle_posix(
+    handle: Any, target_leaf: str = "result.json", *, replace_if_exists: bool = False,
+) -> bool:
+    """Use POSIX rename semantics, retrying only when the extended request is unsupported."""
+    raw_h = unwrap_win32_handle(handle)
+    if not raw_h or not isinstance(target_leaf, str) or target_leaf in ("", ".", ".."):
+        return False
+    if any(ch in target_leaf for ch in "\\/\0:"):
+        return False
+    try:
+        utf16_bytes = target_leaf.encode("utf-16-le")
+    except UnicodeEncodeError:
+        return False
+    if not 0 < len(utf16_bytes) <= 0xFFFF:
+        return False
+    ctypes = _ct_types()[0]
+    from recursion_core.win32 import _api as wapi
+
+    if raw_h == wapi._INVALID:
+        return False
+    rename_head_cls = _RENAME_EX_HEAD
+    filename_offset = rename_head_cls.FileName.offset
+    buf_len = max(ctypes.sizeof(rename_head_cls), filename_offset + len(utf16_bytes))
+    buf = ctypes.create_string_buffer(buf_len)
+    head = rename_head_cls.from_buffer(buf)
+    head.Flags = FILE_RENAME_POSIX_SEMANTICS | (FILE_RENAME_REPLACE_IF_EXISTS if replace_if_exists else 0)
+    head.RootDirectory = None
+    head.FileNameLength = len(utf16_bytes)
+    ctypes.memmove(ctypes.addressof(buf) + filename_offset, utf16_bytes, len(utf16_bytes))
+    iosb = wapi._IO_STATUS_BLOCK()
+    try:
+        set_info = ensure_nt_set_information_file(wapi)
+        status = set_info(raw_h, ctypes.byref(iosb), buf, buf_len, FILE_RENAME_INFORMATION_EX)
+    except OSError:
+        return False
+    code = int(status) & 0xFFFFFFFF
+    if (code & 0x80000000) == 0:
+        return True
+    if code in _RENAME_EX_UNSUPPORTED_NTSTATUS:
+        return rename_temp_handle_in_place(raw_h, target_leaf, replace_if_exists=replace_if_exists)
+    return False
 
 
 def mark_handle_delete_on_close(handle: Any) -> bool:

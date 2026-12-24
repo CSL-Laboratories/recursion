@@ -1356,7 +1356,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     the daemon has no credential custody for (``route_unsupported``) is logged here and refused
     ``launch_refused`` at each start; the other routes are not affected.
 
-    Linux retains ``ALLOW_MISSING`` for unsigned plugin compatibility here, while ``compose_local_runtime()`` is signed-only.
+    Both ``compose_control()`` and ``compose_local_runtime()`` enforce ``REQUIRE_SIGNED``. No ``plugin_options`` can weaken ``require_signed``.
     Operator plugins under ``$XDG_CONFIG_HOME/recursion/plugins`` and in ``plugin_dirs`` are
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
@@ -1409,7 +1409,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
         if created and registry.list():
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
-    plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **(plugin_options or {}))
+    plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **{**(plugin_options or {}), 'require_signed': True})
     launcher_factory = make_fleet_launcher(daemon, manager, state_dir, ProductionLauncher, GuardedProductionLauncher)
     adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)

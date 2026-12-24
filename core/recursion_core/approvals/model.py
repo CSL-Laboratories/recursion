@@ -27,8 +27,6 @@ from __future__ import annotations
 import copy
 import re
 
-from recursion_core.approvals import effects
-from recursion_core.approvals.effects import EffectRefused
 from recursion_core.approvals.record import (STATES, SURFACES, TimestampRefused, approver_problem, binding_problem,
                                              effect_problem, milliseconds, shape_problem)
 
@@ -39,6 +37,17 @@ TARGET_MEMBERS = {"engine_tool": ("kind", "engine", "session_id", "run_id"),
                   "plugin_effect": ("schema", "plugin_id", "run_id")}
 _NEEDS = {"approval.open": ("command_id", "approval_id", "surface"),
           "approval.answer": ("command_id", "approval_id", "surface", "expected_revision", "digest", "answer")}
+
+
+def __dir__():
+    return sorted(set(globals()) | {"effects", "EffectRefused"})
+
+
+def __getattr__(name):
+    if name not in ("effects", "EffectRefused"):
+        raise AttributeError(name)
+    from recursion_core.approvals import effects
+    return globals().setdefault(name, effects if name == "effects" else effects.EffectRefused)
 
 
 class ApprovalRefused(Exception):
@@ -61,6 +70,7 @@ def restored(record: dict) -> dict:
     """A private copy of a record as the core holds it: an engine call's numbers in their bound form."""
     held = copy.deepcopy(record)
     if type(held) is dict and held.get("source") == "engine_tool" and type(held.get("effect")) is dict:
+        from recursion_core.approvals import effects
         held["effect"] = effects.normalised(held["effect"])
     return held
 
@@ -193,6 +203,8 @@ def change(record: dict, effect: object = None, expires_at: object = None) -> di
     _require_shape(record)
     if effect is None and expires_at is None:
         raise ApprovalRefused("nothing_to_change")
+    from recursion_core.approvals import effects
+
     candidate = restored(record)
     source = record["source"]
     if effect is not None:
@@ -206,7 +218,7 @@ def change(record: dict, effect: object = None, expires_at: object = None) -> di
         try:
             effects.lines_of(source, new)  # the renderer's own refusal first, by its code
             bound = effects.bind(source, new)
-        except EffectRefused as refused:
+        except effects.EffectRefused as refused:
             raise ApprovalRefused(refused.code) from None
         except (KeyError, TypeError):
             raise ApprovalRefused("effect") from None
@@ -234,6 +246,7 @@ def consume(record: dict, kept: object, revision: object, digest: object, bindin
         raise ApprovalRefused("already_consumed")
     if record["state"] != "approved":
         raise ApprovalRefused("not_approved")
+    from recursion_core.approvals import effects
     if effects.record_problems(record):
         raise ApprovalRefused("record_invalid")
     held = copy.deepcopy(record)
@@ -255,9 +268,11 @@ def consume(record: dict, kept: object, revision: object, digest: object, bindin
 def new_request(*, approval_id: str, source: str, effect: dict, session_id, run_id, turn_id,
                 requested_at: str, expires_at: str, display: list = ()) -> dict:
     """A pending record for a newly bound effect, checked whole before it exists."""
+    from recursion_core.approvals import effects
+
     try:
         bound = effects.bind(source, effect)
-    except EffectRefused as refused:
+    except effects.EffectRefused as refused:
         raise ApprovalRefused(refused.code) from None
     _at(requested_at)
     if _at(expires_at) <= _at(requested_at):

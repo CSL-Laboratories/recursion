@@ -14,7 +14,6 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -94,21 +93,58 @@ def _agent_entry(
     }
 
 
-@dataclass(frozen=True, slots=True)
-class SessionRecord:
+class _FrozenRecord:
+    """Value semantics shared by the three immutable snapshots."""
+    __slots__ = ()
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name):
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def _values(self):
+        return tuple(getattr(self, name) for name in self.__slots__)
+
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return self._values() == other._values()
+
+    def __hash__(self):
+        return hash(self._values())
+
+    def __repr__(self):
+        fields = ", ".join(f"{name}={getattr(self, name)!r}" for name in self.__slots__)
+        return f"{type(self).__qualname__}({fields})"
+
+    def __reduce__(self):
+        return type(self), self._values()
+
+    def _replace(self, **changes):
+        values = {name: getattr(self, name) for name in self.__slots__}
+        values.update(changes)
+        return type(self)(**values)
+
+    __replace__ = _replace
+
+
+class SessionRecord(_FrozenRecord):
     """Immutable snapshot of one live or ended session."""
 
-    session_id: str
-    thread_id: str
-    engine: str
-    family: str
-    status: str
-    turns: tuple[dict[str, Any], ...]
-    created_at: float
-    updated_at: float
-    tenant: str = "default"
-    revision: int = 1
-    parent_session_id: str | None = None
+    def __init__(
+        self, session_id: str, thread_id: str, engine: str, family: str, status: str,
+        turns: tuple[dict[str, Any], ...], created_at: float, updated_at: float,
+        tenant: str = "default", revision: int = 1, parent_session_id: str | None = None,
+    ) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    # The typed constructor declares the fields in their public order.
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
     def to_dict(self) -> dict[str, Any]:
         out = {k: getattr(self, k) for k in self.__slots__}
@@ -116,29 +152,23 @@ class SessionRecord:
         return out
 
 
-@dataclass(frozen=True, slots=True)
-class SubagentRecord:
+class SubagentRecord(_FrozenRecord):
     """Immutable snapshot of one cross-family subagent in a thread lineage."""
 
-    subagent_id: str
-    parent_run_id: str
-    parent_thread_id: str
-    child_thread_id: str
-    target_engine: str
-    target_family: str
-    role: str
-    prompt: str
-    depth: int
-    status: str
-    result: Any
-    error: str | None
-    created_at: float
-    completed_at: float | None
-    parent_engine: str = ""
-    parent_family: str = ""
-    root_thread_id: str = ""
-    child_run_id: str | None = None
-    handoff_ms: float = 0.0
+    def __init__(
+        self, subagent_id: str, parent_run_id: str, parent_thread_id: str, child_thread_id: str,
+        target_engine: str, target_family: str, role: str, prompt: str, depth: int, status: str,
+        result: Any, error: str | None, created_at: float, completed_at: float | None,
+        parent_engine: str = "", parent_family: str = "", root_thread_id: str = "",
+        child_run_id: str | None = None, handoff_ms: float = 0.0,
+    ) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
     def to_dict(self) -> dict[str, Any]:
         out = {k: getattr(self, k) for k in self.__slots__}
@@ -146,19 +176,20 @@ class SubagentRecord:
         return out
 
 
-@dataclass(frozen=True, slots=True)
-class ThreadMessage:
+class ThreadMessage(_FrozenRecord):
     """Immutable typed message delivered between two agents in one thread lineage."""
 
-    message_id: str
-    thread_id: str
-    from_agent_id: str
-    to_agent_id: str
-    from_family: str
-    to_family: str
-    body: str
-    seq: int
-    created_at: float
+    def __init__(
+        self, message_id: str, thread_id: str, from_agent_id: str, to_agent_id: str,
+        from_family: str, to_family: str, body: str, seq: int, created_at: float,
+    ) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
     def to_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -322,7 +353,7 @@ class SessionStore:
             turn: dict[str, Any] = {"turn_id": f"turn-{uuid.uuid4().hex[:12]}", "index": len(rec.turns) + 1, "prompt": body, "created_at": now}
             if metadata:
                 turn["metadata"] = copy.deepcopy(metadata)
-            updated = replace(rec, status="active", turns=rec.turns + (turn,), updated_at=now, revision=rec.revision + 1)
+            updated = rec._replace(status="active", turns=rec.turns + (turn,), updated_at=now, revision=rec.revision + 1)
             self._sessions[sid] = updated
             self._thread_stopped.discard(rec.thread_id)
             agents = self._thread_agents.get(rec.thread_id)
@@ -339,7 +370,7 @@ class SessionStore:
             rec = self._sessions.get(session_id)
             if rec is None:
                 raise SessionError("session_unknown", session_id)
-            updated = replace(rec, status=status, updated_at=now, revision=rec.revision + 1)
+            updated = rec._replace(status=status, updated_at=now, revision=rec.revision + 1)
             self._sessions[session_id] = updated
             if status in ("stopping", "stopped", "ended"):
                 self._thread_stopped.add(rec.thread_id)
@@ -472,7 +503,7 @@ class SessionStore:
                         or (child_run_id in self._subagents and child_run_id != subagent_id)
                         or child_run_id in self._root_runs or child_run_id in self._sessions):
                     raise SessionError("conflict", "run_exists")
-            updated = replace(rec, child_run_id=child_run_id if child_run_id is not None else rec.child_run_id, handoff_ms=handoff_ms if handoff_ms is not None else rec.handoff_ms)
+            updated = rec._replace(child_run_id=child_run_id if child_run_id is not None else rec.child_run_id, handoff_ms=handoff_ms if handoff_ms is not None else rec.handoff_ms)
             self._subagents[subagent_id] = updated
             if child_run_id:
                 self._run_to_subagent[child_run_id] = subagent_id
@@ -484,7 +515,7 @@ class SessionStore:
             rec = self._subagents.get(subagent_id)
             if rec is None:
                 raise SessionError("subagent_unknown", subagent_id)
-            updated = replace(rec, status="stopping", completed_at=None)
+            updated = rec._replace(status="stopping", completed_at=None)
             self._subagents[subagent_id] = updated
             self._thread_stopped.add(rec.child_thread_id)
             agents = self._thread_agents.get(rec.root_thread_id)
@@ -505,7 +536,7 @@ class SessionStore:
                 raise SessionError("subagent_unknown", subagent_id)
             if rec.status in TERMINAL_SUBAGENT_STATUSES:
                 return rec
-            updated = replace(rec, status=status, result=copy.deepcopy(result), error=error, completed_at=now)
+            updated = rec._replace(status=status, result=copy.deepcopy(result), error=error, completed_at=now)
             self._subagents[subagent_id] = updated
             if status == "stopped":
                 self._thread_stopped.add(rec.child_thread_id)

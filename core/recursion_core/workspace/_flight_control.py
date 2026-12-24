@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import collections
 import hashlib
-import logging
 import os
 import sqlite3
 import stat
@@ -19,6 +18,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
@@ -39,7 +39,7 @@ from recursion_core.workspace._types import (
     DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json,
 )
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 _EARLY_PUBLISH_FAILED = object()
 __all__ = [
     "BUNDLES_SUBDIR", "DEFAULT_FLIGHT_BUDGET_BYTES", "DEFAULT_LIST_LIMIT", "DEFAULT_MAX_CACHE_RAM_BYTES",

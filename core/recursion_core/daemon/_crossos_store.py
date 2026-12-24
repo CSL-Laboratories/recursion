@@ -43,9 +43,9 @@ else:
         globals()[_name] = _LazyPublishImport(_name)
 
 from recursion_core.events import db as events_db
-from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import is_native_win32
 
+_STORE_FILE = "events.sqlite3"  # events.hooks.STORE_FILE
 log = lazy_logger("recursion_core.daemon.crossos_store")
 
 
@@ -275,11 +275,10 @@ def open_crossos_event_store(
         raise events_db.StoreError("state_dir_not_a_folder") from None
     if not isinstance(folder, str) or not os.path.isdir(folder):
         raise events_db.StoreError("state_dir_not_a_folder")
-    db_path = os.path.join(folder, events_hooks.STORE_FILE)
+    db_path = os.path.join(folder, _STORE_FILE)
     if events_db.fcntl is not None:
         return events_db.EventStore(db_path, clock=clock)
     return CrossOSEventStore(db_path, clock=clock)
-
 
 RUNS_DB_FILE = "crossos_runs.sqlite3"
 _RUNS_SCHEMA_SQL = (
@@ -356,16 +355,17 @@ def _posix_tighten_sidecars(db_path: str) -> None:
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
-        for stmt in (
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=FULL",
-            "PRAGMA busy_timeout=5000",
-            "PRAGMA wal_autocheckpoint=4000",
-        ):
-            conn.execute(stmt)
-        conn.executescript(_RUNS_SCHEMA_SQL)
-        _ensure_meta_columns(conn)
-        conn.commit()
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA wal_autocheckpoint=4000")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        if version < 1:
+            conn.executescript(_RUNS_SCHEMA_SQL)
+            _ensure_meta_columns(conn)
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
     except BaseException:
         conn.close()
         raise

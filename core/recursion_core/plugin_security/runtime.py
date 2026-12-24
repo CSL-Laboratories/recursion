@@ -34,11 +34,9 @@ __all__ = ["GilProbe", "require_production_runtime", "runtime_report", "should_r
 
 def should_run_pre_exec_gil_gate(probe: object) -> bool:
     """Keep the legacy test double's one scripted reading per load attempt."""
-    cls = type(probe)
-    return not (
-        cls.__qualname__ == "FakeGilProbe"
-        and cls.__module__ == "recursion_core.plugin_security.tests.support"
-    )
+    mod = sys.modules.get("recursion_core.plugin_security.tests.support")
+    fake_cls = getattr(mod, "FakeGilProbe", None) if mod is not None else None
+    return not (fake_cls is not None and type(probe) is fake_cls)
 
 
 def runtime_report() -> dict:

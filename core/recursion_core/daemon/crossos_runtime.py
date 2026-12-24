@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import binascii
 import contextlib
-import hmac
 import os
-import secrets
 import signal
 import sys
 import threading
@@ -326,7 +325,8 @@ class _LocalDeviceDoor:
 
     def __init__(self, runtime_dir: Path | None = None) -> None:
         self._runtime_dir = runtime_dir
-        self._token = secrets.token_urlsafe(32)
+        self._token = (binascii.b2a_base64(os.urandom(32), newline=False).rstrip(b"=")
+                       .replace(b"+", b"-").replace(b"/", b"_").decode("ascii"))
         self._token_bytes = self._token.encode("ascii")
         self._published: tuple[int, int] | None = None
         self._published_win32 = False
@@ -367,6 +367,7 @@ class _LocalDeviceDoor:
                 name, _, value = part.strip().partition("=")
                 if name == _runtime.DEVICE_COOKIE:
                     offered.append(value)
+        import hmac
         return any(hmac.compare_digest(val.encode("utf-8", "replace"), self._token_bytes) for val in offered)
 
     def close(self) -> None:

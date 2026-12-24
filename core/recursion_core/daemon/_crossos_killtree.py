@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
@@ -48,34 +47,41 @@ def __getattr__(name):
 _MAX_TRACKED_RUNS = 4096
 _ASYNC_STOP_ESCALATE_S = 0.25
 
-@dataclass
+_FACTORY = object()
+
 class TrackedRun:
-    run_id: str
-    cgroup: str
-    process: Any | None = None
-    job_handle: int | None = None
-    job_name: str | None = None
-    adopted_win32_handles: list[int] = field(default_factory=list)
-    adopted_leader_handle: int | None = None
-    crash_unverified_tree: bool = False
-    unknown_reported: bool = False
-    pgid: int | None = None
-    create_time: str | None = None
-    adopted_posix: bool = False
-    stop_verified_group: bool = False
-    stop_requested: bool = False
-    stop_escalate_at: float | None = None
-    terminate_fn: Callable[[], None] | None = None
-    is_alive_fn: Callable[[], bool] | None = None
-    on_exit: Callable[[], None] | None = None
-    escalated: bool = False
-    confirmed_empty: bool = False
-    leader_reaped: bool = False
-    confirm_in_flight: int = 0
-    exit_code: int | None = None
-    capture_stdout: bool = False
-    stdout_bytes: bytes | None = None
-    io_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    def __init__(
+        self, run_id: str, cgroup: str, process: Any | None = None, job_handle: int | None = None,
+        job_name: str | None = None, adopted_win32_handles: list[int] = _FACTORY,
+        adopted_leader_handle: int | None = None, crash_unverified_tree: bool = False,
+        unknown_reported: bool = False, pgid: int | None = None, create_time: str | None = None,
+        adopted_posix: bool = False, stop_verified_group: bool = False, stop_requested: bool = False,
+        stop_escalate_at: float | None = None, terminate_fn: Callable[[], None] | None = None,
+        is_alive_fn: Callable[[], bool] | None = None, on_exit: Callable[[], None] | None = None,
+        escalated: bool = False, confirmed_empty: bool = False, leader_reaped: bool = False,
+        confirm_in_flight: int = 0, exit_code: int | None = None, capture_stdout: bool = False,
+        stdout_bytes: bytes | None = None, io_lock: threading.Lock = _FACTORY,
+    ) -> None:
+        if adopted_win32_handles is _FACTORY:
+            adopted_win32_handles = []
+        if io_lock is _FACTORY:
+            io_lock = threading.Lock()
+        values = locals()
+        for name in self.__slots__:
+            setattr(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(getattr(self, key) == getattr(other, key) for key in self.__slots__)
+
+    def __repr__(self):
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k != "io_lock")
+        return f"{type(self).__qualname__}({fields})"
 
 def _posix_killpg_zero_gone(pgid: int) -> bool:
     try:
@@ -334,10 +340,8 @@ class CrossOSKillTree:
     def snapshot_win32_members(self) -> dict[str, list[tuple[int, str]] | None]:
         """Snapshot complete ``[(pid, create_time), ...]`` inside every verified Win32 Job (None if incomplete)."""
         with self._lock:
-            entries = [
-                e for e in self._runs.values()
-                if not e.confirmed_empty and not e.crash_unverified_tree and e.job_handle is not None
-            ]
+            entries = [e for e in self._runs.values()
+                       if not e.confirmed_empty and not e.crash_unverified_tree and e.job_handle is not None]
         out: dict[str, list[tuple[int, str]] | None] = {}
         for entry in entries:
             with entry.io_lock:
@@ -440,10 +444,8 @@ class CrossOSKillTree:
     def poll_all_natural_exits(self) -> list[tuple[str, str, int | None]]:
         """Check all active non-stopping OS-managed runs and return those that exited naturally."""
         with self._lock:
-            candidates = [
-                e for e in self._runs.values()
-                if not e.confirmed_empty and not e.stop_requested and e.is_alive_fn is None
-            ]
+            candidates = [e for e in self._runs.values()
+                          if not e.confirmed_empty and not e.stop_requested and e.is_alive_fn is None]
         exited: list[tuple[str, str, int | None]] = []
         for entry in candidates:
             done, rc = self.poll_entry_exit(entry)
@@ -750,9 +752,8 @@ class CrossOSKillTree:
             if entry.confirmed_empty:
                 return EMPTY
             entry.confirm_in_flight += 1
-            entry.stop_escalate_at = (
-                async_deadline if entry.stop_escalate_at is None else min(entry.stop_escalate_at, async_deadline)
-            )
+            prior = entry.stop_escalate_at
+            entry.stop_escalate_at = async_deadline if prior is None else min(prior, async_deadline)
         try:
             if entry.pgid is not None and entry.is_alive_fn is None:
                 return self._confirm_posix(entry, deadline, escalate_at)

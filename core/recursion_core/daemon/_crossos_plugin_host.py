@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import sqlite3
 import stat
 import sys
@@ -211,7 +210,7 @@ def _create_store_without_dirfd(
     stores._check_ancestors(store_dir, "revocation_store")
     stores._check_entry(store_dir, "revocation_store", folder=True, required=True)
     refuse_sqlite_wal_bug()
-    tmp = os.path.join(store_dir, f".{REVOCATION_FILE}.{secrets.token_hex(8)}.tmp")
+    tmp = os.path.join(store_dir, f".{REVOCATION_FILE}.{os.urandom(8).hex()}.tmp")
     try:
         manifest_create_revocation_store(tmp)
         for check in range(2):

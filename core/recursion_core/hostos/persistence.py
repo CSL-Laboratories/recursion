@@ -18,7 +18,6 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
 from typing import Any
 
 WIN32_LOCK_NAME = "recursion-daemon.lock"
@@ -53,40 +52,55 @@ class PersistenceRefused(RuntimeError):
         return {"code": self.code, "reason": self.reason, "detail": self.detail}
 
 
-@dataclass(frozen=True, slots=True)
-class ServicePlan:
+class _FrozenRecord:
+    __slots__ = ()
+
+    def _values(self): return tuple(getattr(self, k) for k in self.__slots__)
+    def __setattr__(self, name, value): raise AttributeError(f"cannot assign to field {name!r}")
+    def __delattr__(self, name): raise AttributeError(f"cannot delete field {name!r}")
+    def __reduce__(self): return type(self), self._values()
+    def __hash__(self): return hash(self._values())
+    def __eq__(self, other):
+        return self._values() == other._values() if type(self) is type(other) else NotImplemented
+    def __repr__(self):
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__)
+        return f"{type(self).__qualname__}({fields})"
+    def to_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__slots__}
+
+
+class ServicePlan(_FrozenRecord):
     """Non-executing cross-OS service persistence plan."""
 
-    platform: str
-    supervisor: str
-    action: str
-    unit_name: str
-    commands: tuple[tuple[str, ...], ...]
-    artifact_kind: str
-    artifact_text: str
-    state_dir: str
-    lock_path: str
-    cli_gate_status: str
+    def __init__(
+        self, platform: str, supervisor: str, action: str, unit_name: str, commands: tuple[tuple[str, ...], ...],
+        artifact_kind: str, artifact_text: str, state_dir: str, lock_path: str, cli_gate_status: str,
+    ) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
+
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
     def to_dict(self) -> dict[str, Any]:
-        out = asdict(self)
+        out = super().to_dict()
         out["commands"] = [list(cmd) for cmd in self.commands]
         return out
 
 
-@dataclass(frozen=True, slots=True)
-class StateRootCheck:
+class StateRootCheck(_FrozenRecord):
     """Result of verifying a platform-native owner-only state directory."""
 
-    platform: str
-    path: str
-    acl_backend: str
-    verified: bool
-    repaired: bool
-    owner: str
+    def __init__(self, platform: str, path: str, acl_backend: str, verified: bool, repaired: bool, owner: str) -> None:
+        values = locals()
+        for name in self.__slots__:
+            object.__setattr__(self, name, values[name])
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    __annotations__ = __init__.__annotations__.copy()
+    del __annotations__["return"]
+    __slots__ = __match_args__ = tuple(__annotations__)
 
 
 _PROCESS_LOCKS_LOCK = threading.Lock()
@@ -95,12 +109,8 @@ _PROCESS_HELD_LOCKS: dict[str, weakref.WeakSet[InstanceLock]] = {}
 
 def is_native_win32() -> bool:
     """True only on real native Windows CPython (never simulated-Windows on POSIX)."""
-    return (
-        sys.platform == "win32"
-        and os.name == "nt"
-        and os.path.__name__ == "ntpath"
-        and hasattr(sys, "getwindowsversion")
-    )
+    return (sys.platform == "win32" and os.name == "nt"
+            and os.path.__name__ == "ntpath" and hasattr(sys, "getwindowsversion"))
 
 
 def canonical_lock_key(path: str) -> str:
@@ -145,13 +155,8 @@ class InstanceLock:
     """Held cross-OS single-instance daemon persistence lock."""
 
     def __init__(
-        self,
-        path: str,
-        backend: str,
-        releaser: Callable[[], None],
-        *,
-        service_owned: bool = False,
-        verifier: Callable[[], None] | None = None,
+        self, path: str, backend: str, releaser: Callable[[], None], *,
+        service_owned: bool = False, verifier: Callable[[], None] | None = None,
     ) -> None:
         self.path, self.backend = path, backend
         self._releaser: Callable[[], None] | None = releaser
@@ -335,13 +340,8 @@ class HostPersistence:
     def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock: raise NotImplementedError
 
     def verify_and_acquire_lock(
-        self,
-        state_dir: str | None = None,
-        *,
-        create: bool = True,
-        repair: bool = True,
-        service_owned: bool = False,
-        **kwargs: Any,
+        self, state_dir: str | None = None, *, create: bool = True, repair: bool = True,
+        service_owned: bool = False, **kwargs: Any,
     ) -> tuple[StateRootCheck, InstanceLock]:
         """Verify the state root and acquire the single-instance lock in one operation."""
         checked = self.verify_state_root(state_dir, create=create, repair=repair, **kwargs)

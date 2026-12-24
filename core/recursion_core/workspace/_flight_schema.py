@@ -10,17 +10,35 @@ import math
 import os
 import re
 import stat
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from recursion_core.vfs import names as vfs_names
-from recursion_core.workspace import replay, split_rubric
 from recursion_core.workspace._types import (
     DEFAULT_MAX_RAM_BYTES,
     AmbientBoundary,
     FlightBundle,
 )
+
+# Resolve postponed annotations through the same lazy exports as external callers.
+_schema = sys.modules[__name__]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"replay", "split_rubric"})
+
+
+def __getattr__(name: str) -> Any:
+    if name == "replay":
+        from recursion_core.workspace import replay as value
+    elif name == "split_rubric":
+        from recursion_core.workspace import split_rubric as value
+    else:
+        raise AttributeError(name)
+    return globals().setdefault(name, value)
+
 
 FLIGHT_METHODS = frozenset({
     "flight.status",
@@ -332,7 +350,9 @@ def _check_json_finite(obj: Any, depth: int = 0) -> bool:
     return False
 
 
-def _parse_rubric(raw: Any) -> tuple[split_rubric.SplitRubric | None, dict[str, Any] | None]:
+def _parse_rubric(raw: Any) -> tuple[_schema.split_rubric.SplitRubric | None, dict[str, Any] | None]:
+    from recursion_core.workspace import split_rubric
+
     if not isinstance(raw, Mapping):
         return None, {"code": "request_invalid", "detail": "rubric"}
     for key in raw:
@@ -408,7 +428,9 @@ def _parse_rubric(raw: Any) -> tuple[split_rubric.SplitRubric | None, dict[str, 
 def _parse_actions(
     raw: Any,
     field_name: str = "steps",
-) -> tuple[tuple[replay.TrajectoryAction, ...] | None, dict[str, Any] | None]:
+) -> tuple[tuple[_schema.replay.TrajectoryAction, ...] | None, dict[str, Any] | None]:
+    from recursion_core.workspace import replay
+
     if not isinstance(raw, list) or len(raw) > MAX_STEPS:
         return None, {"code": "request_invalid", "detail": field_name}
     actions: list[replay.TrajectoryAction] = []
@@ -646,7 +668,9 @@ def _parse_base_files(raw: Any, max_total_bytes: int) -> tuple[dict[str, bytes] 
     return out, None
 
 
-def _default_rubric_for_bundle(bundle: FlightBundle) -> split_rubric.SplitRubric:
+def _default_rubric_for_bundle(bundle: FlightBundle) -> _schema.split_rubric.SplitRubric:
+    from recursion_core.workspace import split_rubric
+
     checks: list[split_rubric.RubricCheck] = [
         split_rubric.RubricCheck("tools_clean", "all_tool_exits_ok", weight=1.0),
     ]

@@ -36,7 +36,6 @@ code and never truncated, which is what the published rules say too.
 from __future__ import annotations
 
 import copy
-import decimal
 import hashlib
 import json
 import re
@@ -93,6 +92,8 @@ def _strict_integer(token: str):
 
 
 def _strict_number(token: str):
+    import decimal
+
     try:
         exact = decimal.Decimal(token)
     except decimal.InvalidOperation:

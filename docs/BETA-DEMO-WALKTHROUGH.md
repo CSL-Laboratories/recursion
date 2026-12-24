@@ -1,0 +1,202 @@
+# Recursion in five minutes
+
+**If an agent reports success after changing the wrong machine, how would
+you know?** Run a local example, compare the claim with the recorded writes,
+then try the fix from the same starting state. All nodes are simulated.
+
+## Before the clock starts (30 seconds)
+
+Use [the install guide](BETA-INSTALL.md) to pin `csl-recursion==0.1.0b1`
+once published. Never use `--pre`. Prepare a clean demo environment with
+WAL-safe SQLite, free-threaded CPython 3.14 and the `[plugins]` extra.
+Use that interpreter as `python` except for the standard GIL Python 3.12+
+refusal check in step 2.
+
+Open two terminals at the root of a matching
+[CSL-Laboratories/recursion](https://github.com/CSL-Laboratories/recursion)
+checkout. The proof scripts and Node.js probe live in the repository.
+Run them once before presenting so you know the timing on this machine.
+For Python modules, use the wheel's environment or set `PYTHONPATH` to the
+checkout's `core/` directory for a source run.
+
+On Windows 11 with Smart App Control (SAC), use signed CPython from python.org.
+Replace each `recursiond` invocation with `python -X gil=0 -m recursion_core._entrypoints`
+and the same arguments. On standard GIL builds use
+`python -m recursion_core._entrypoints` and omit `-X gil=0` throughout.
+
+**Optional disposable state.** Run this once. For both `local-serve` commands
+in step 1, append `--state-dir` and `--runtime-dir` with the absolute paths
+to separate children named `state` and `runtime` under the printed directory.
+
+```bash
+python -c "import tempfile; print(tempfile.mkdtemp(prefix='recursion-demo-'))"
+```
+
+## Step 1. Minute 1 - Start a real local daemon
+
+In terminal one, check the machine, boot once, then leave the GUI running.
+Pause after each command to inspect its output. Use a free port for the last
+command.
+
+```bash
+recursiond local-doctor --json
+recursiond local-serve --with-gui --once
+recursiond local-serve --with-gui --gui-port 8765
+```
+
+On Windows with SAC, use these equivalents.
+
+```powershell
+python -X gil=0 -m recursion_core._entrypoints local-doctor --json
+python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
+python -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --gui-port 8765
+```
+
+1. Check `"ok": true`. Find `storage.sqlite` (WAL-safe),
+   `storage.event_store` (`lock_backend` is `posix_flock` or `win32_lockfile_ex`)
+   and `transport.local_control` (`selected_transport` is `unix` or `loopback_auth`).
+2. Point to `"code": "ok"`, `endpoint_path`, `transport`, `gui_url`,
+   `gui_token_path`, `state_dir` and `runtime_dir`. The one-shot process
+   opened the store, took the lock, started both listeners and exited.
+3. Keep the **live** process's JSON for step 4. Its device token is private.
+   Use terminal two for the rest of the demo. Stop terminal one with
+   `Ctrl+C` only when finished.
+
+## Step 2. Minute 2 - Show what the plugin loader refuses
+
+On **standard GIL Python** with Recursion available, paste the whole command
+into Bash or PowerShell. It creates an empty plugin directory and removes it
+automatically.
+
+```bash
+python -X utf8 -B -c "import json, tempfile
+from pathlib import Path
+from recursion_core.daemon._crossos_plugins import load_crossos_signed_plugins
+from recursion_core.plugin_security import Refused
+with tempfile.TemporaryDirectory() as d:
+    (Path(d) / 'plugins').mkdir()
+    try:
+        load_crossos_signed_plugins(d)
+    except Refused as exc:
+        print(json.dumps({'code': exc.code, 'detail': exc.detail}, sort_keys=True))
+    else:
+        raise SystemExit('Expected a refusal')"
+```
+
+Expect `"code": "core_poisoned_gil_enabled"`. The GIL check comes first.
+With the GIL off, an unavailable Ed25519 backend gives
+`plugin_verification_unavailable`. An unsigned package fails signature
+enforcement with `signature_missing`. Both checks precede plugin execution.
+
+Switch back to **free-threaded CPython 3.14t** with `cryptography>=43`
+from `[plugins]`. The checkout's end-to-end signed plugin and MCP extension
+proof needs both. Look for `signature_verified`, `plugin_loaded_from_disk`
+and `real_local_transport` all set to `true`.
+
+```bash
+python -X gil=0 -X utf8 -B tests/test_ext.py
+```
+
+## Step 3. Minutes 3-4 - Replay the wrong-node incident
+
+The agent was asked to set `drain_mode: true` in `/configs/node-prod.json`.
+It quietly changed `/configs/node-staging.json` and reported success.
+Run the standalone flight recorder from the installed wheel or source.
+
+```bash
+python -X gil=0 -X utf8 -B -m recursion_core.workspace.replay --demo-wrong-node --pretty
+```
+
+Read the receipt in this order. The top-level `"ok": true` means the demo
+correctly caught the failure.
+
+| Find in the JSON | What to show |
+| --- | --- |
+| `capture` | Only two of seven files appear in `touched_paths`. The TBW1 turnlog reports `"tbw1_backend": "sqlite_turnlog"` and `dwpd_used_today < dwpd_ceiling < 0.01` drive writes per day. |
+| `replay.original_verdict` | All tools exited cleanly, yet `silent_wrong_mutation` and `state_claim_divergence` are both `true`. The `verdict` is `FAIL`. Chain-of-thought was removed (`"cot_stripped": true`). |
+| `replay` | The copy-on-write reset restores the exact start. Both `t0_reset_before_original_verified` and `t0_reset_before_corrected_verified` are `true` with `"replay_drift": 0.0`. |
+| `replay.corrected_verdict` | Writing only production earns `"verdict": "PASS"` and `"rubric_score": 1.0` under the same grading rules. |
+| `cold_start_disk_replay` | Reopening from disk gives `"verified": true`, `"replay_drift": 0.0` and the same two verdicts. |
+| `counterfactual_fixture` | The `rl_fixture.v1` target flips to `/configs/node-canary.json`. The old fix fails. The adapted fix passes. |
+
+If the backend is in memory and `cold_start_disk_replay` is `null`, the
+SQLite guard prevented the disk proof. Check section 5 of the install guide.
+
+Now run the checkout's replay probe.
+
+```bash
+python -X gil=0 -X utf8 -B tests/test_replay.py
+```
+
+It captures a live run through `compose_local_runtime` over real OS local
+transport, records process exit automatically and reloads TBW1 from disk.
+It checks that the synthetic `.env` secret never appears in the redacted
+export (`<redacted>`). For eight concurrent replay threads and the live
+probe, look for `"metric": "drift"`, `"value": 0.0` and `"limit": 0.0`.
+
+## Step 4. Minute 5 - Check GUI access and the 120 Hz budget
+
+Use the live `gui_url` with `GET /workspace`. With `Sec-Fetch-Site: none`
+and no credentials, expect `401`. With `Authorization: Bearer <token>` from
+the live `gui_token_path`, expect `200`. This check prints only the status
+and Content-Security-Policy. Paste the live process's JSON when prompted.
+
+```bash
+python -c "import http.client, json
+from pathlib import Path
+from urllib.parse import urlsplit
+live = json.loads(input('Live readiness JSON: '))
+port = urlsplit(live['gui_url']).port
+token = Path(live['gui_token_path']).read_text().strip()
+for auth in ({}, {'Authorization': 'Bearer ' + token}):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    conn.request('GET', '/workspace', headers={'Sec-Fetch-Site': 'none', **auth})
+    response = conn.getresponse()
+    print(response.status, response.getheader('Content-Security-Policy'))
+    response.read()
+    conn.close()"
+```
+
+Point out `default-src 'none'` and `require-trusted-types-for 'script'` on the
+page. Run the full checkout probe, which starts its own loopback GUI.
+
+```bash
+python -X gil=0 -X utf8 -B tests/test_ui_surface.py
+```
+
+The suite checks the strict CSP, Trusted Types and the frame budget
+`SLOT_NS_120HZ = 8_333_333` ns. It prints JSON with FPS, frame times and
+`passed`. Compare `value` with the `120.0` Hz minimum for incremental
+`surface.compile` updates over HTTP/1.1 keep-alive. Only changed rectangles
+(scissor regions) need repainting. The measured rate can be well above
+120.0 Hz. Report this host's result.
+
+With Node.js and Chromium, Chrome or Edge available, the suite also verifies
+headless rendering over the Chrome DevTools Protocol (CDP). Run the standalone
+probe without npm dependencies to see its own JSON.
+
+```bash
+node desktop/tests/measure_surface_fps.mjs
+```
+
+Check `surface_mode`. Only `real_browser_cdp` verifies rendered pixels.
+Without a browser, use `RECURSION_UI_NO_BROWSER=1` for the standalone
+loopback HTTP-only measurement (`live_loopback_http`).
+
+## Wrap up
+
+The demo kept the simulated data on this machine. Press `Ctrl+C` in terminal
+one. The daemon releases the lock and removes its device token. If you used
+disposable directories, run this only for the fresh demo folder. Leave the
+default state and runtime directories alone.
+
+```bash
+python -c "import shutil, tempfile
+from pathlib import Path
+root = Path(input('Absolute path of temporary demo folder: '))
+if root.parent != Path(tempfile.gettempdir()) or not root.name.startswith('recursion-demo-'):
+    raise SystemExit('Expected the temporary folder created before step 1')
+if root.is_symlink() or root.is_junction() or {p.name for p in root.iterdir()} != {'state', 'runtime'}:
+    raise SystemExit('Expected a dedicated demo folder with only state and runtime')
+shutil.rmtree(root)"
+```

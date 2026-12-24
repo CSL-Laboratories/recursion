@@ -9,6 +9,10 @@ This build runs on Linux only. On Windows and macOS every `recursiond` command a
 `platform_unsupported` and changes nothing. Nothing is published to a package index: you
 install from a checkout of this repository.
 
+For the beta local runtime on Linux, macOS, and Windows, start with
+[docs/BETA-INSTALL.md](docs/BETA-INSTALL.md) and try the five-minute demo in
+[docs/BETA-DEMO-WALKTHROUGH.md](docs/BETA-DEMO-WALKTHROUGH.md).
+
 ## Requirements
 
 - Linux with a systemd user manager.

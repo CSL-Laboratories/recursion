@@ -46,7 +46,6 @@ Windows DLL.
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 import threading
@@ -54,6 +53,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.hostos.persistence import (
     WIN32_STATE_NAME,
     InstanceLock,
@@ -77,7 +77,7 @@ __all__ = [
     "status_of",
 ]
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 SERVICE_NAME = "hostos.persistence"
 
 _SERVICE_LOCKS_LOCK = threading.Lock()

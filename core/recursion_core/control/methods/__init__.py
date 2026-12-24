@@ -188,13 +188,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
-log = logging.getLogger(__name__)
+from recursion_core.control._lazy_log import lazy_logger
+log = lazy_logger(__name__)
 
 BUILT_IN = ('run.start', 'run.status', 'run.list', 'run.stop', 'route.list', 'plugin.list')
 MANDATORY = (*BUILT_IN, 'methods.list')    # every daemon answers these; none can answer 'unsupported'

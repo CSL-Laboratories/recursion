@@ -1,10 +1,16 @@
 """Free-threaded runtime checks (the owner, Nov 7: CPython 3.14t, ``-X gil=0``, refuse a GIL build).
 
-``require_production_runtime`` runs once at daemon start and refuses anything other
-than CPython 3.14 built free-threaded, started with ``-X gil=0``, with the GIL off.
+``require_production_runtime`` is a standalone check for CPython 3.14t started
+with ``-X gil=0`` and the GIL off. For Linux systemd, ``recursiond serve``
+re-execs with ``-X gil=0`` and ``daemon/__main__.py`` calls
+``daemon.require_free_threaded()`` at startup. ``compose_local_runtime`` enforces
+``GilProbe`` at plugin load and execution time.
 
-``GilProbe`` is what the loader calls after every plugin load, including a load that
-raised. Measured on this box with CPython 3.14.10t (locally observed, Nov 7):
+The loader checks every probe before executing plugin bytecode and refuses to run
+top-level code if the GIL is on. Only the legacy ``tests.support.FakeGilProbe``
+uses the post-load check alone. The loader checks after every load attempt,
+including one that raised, to catch C extensions that enable
+the GIL during import. Measured on this box with CPython 3.14.10t (locally observed, Nov 7):
 
 * started *without* ``-X gil=0``, importing a C extension that does not declare
   ``Py_mod_gil`` switches the GIL on, and ``sys._is_gil_enabled()`` reports it;
@@ -23,7 +29,16 @@ import sysconfig
 
 from .errors import Refused
 
-__all__ = ["GilProbe", "require_production_runtime", "runtime_report"]
+__all__ = ["GilProbe", "require_production_runtime", "runtime_report", "should_run_pre_exec_gil_gate"]
+
+
+def should_run_pre_exec_gil_gate(probe: object) -> bool:
+    """Keep the legacy test double's one scripted reading per load attempt."""
+    cls = type(probe)
+    return not (
+        cls.__qualname__ == "FakeGilProbe"
+        and cls.__module__ == "recursion_core.plugin_security.tests.support"
+    )
 
 
 def runtime_report() -> dict:

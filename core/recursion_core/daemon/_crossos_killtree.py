@@ -22,26 +22,28 @@ from typing import Any
 
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from ._in_process_launcher import in_process_confirm, in_process_request_stop, in_process_run_id
-from recursion_core.daemon._crossos_proc import (
-    IsolatedProcess,
-    _WAITID_ECHILD,
-    _WAITID_UNAVAILABLE,
-    _win32_apis,
-    close_win32_job,
-    darwin_pgroup_has_no_live_members,
-    darwin_pgroup_has_verified_descendant,
-    linux_pgroup_has_live_members,
-    linux_pgroup_has_verified_descendant,
-    posix_leader_exited_nowait as _posix_leader_exited_nowait,
-    read_process_create_time,
-    read_process_zombie_create_time,
-    spawn_isolated_process,
-    terminate_win32_job,
-    verify_posix_process_group,
-    win32_handle_exit_code,
-    win32_job_active_processes as _win32_job_active_processes,
-    win32_job_member_identities,
+
+_PUBLIC_PROC_EXPORTS = (
+    "IsolatedProcess", "close_win32_job", "read_process_create_time",
+    "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
 )
+_PROC_EXPORTS = frozenset((
+    *_PUBLIC_PROC_EXPORTS, "_WAITID_ECHILD", "_WAITID_UNAVAILABLE", "_win32_apis",
+    "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "linux_pgroup_has_live_members", "linux_pgroup_has_verified_descendant", "_posix_leader_exited_nowait",
+    "read_process_zombie_create_time", "win32_handle_exit_code", "_win32_job_active_processes", "win32_job_member_identities",
+))
+_proc = sys.modules[__name__]  # Resolve through the module to honor patched process helpers.
+
+def __dir__(): return sorted(set(globals()) | _PROC_EXPORTS)
+
+def __getattr__(name):
+    if name not in _PROC_EXPORTS:
+        raise AttributeError(name)
+    from . import _crossos_proc
+    key = name[1:] if name in ("_posix_leader_exited_nowait", "_win32_job_active_processes") else name
+    return globals().setdefault(name, getattr(_crossos_proc, key))
+
 
 _MAX_TRACKED_RUNS = 4096
 _ASYNC_STOP_ESCALATE_S = 0.25
@@ -92,20 +94,20 @@ def _posix_pgroup_alive(pgid: int) -> bool | None:
     except PermissionError:
         if sys.platform == "darwin":
             uid = os.geteuid() if hasattr(os, "geteuid") else None
-            if darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
+            if _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
                 return False
         return True
     except OSError:
         return None
     if sys.platform.startswith("linux"):
-        live = linux_pgroup_has_live_members(pgid)
+        live = _proc.linux_pgroup_has_live_members(pgid)
         if live is False:
             return False
         if live is None and _posix_killpg_zero_gone(pgid):
             return False
     elif sys.platform == "darwin":
         uid = os.geteuid() if hasattr(os, "geteuid") else None
-        if darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
+        if _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
             return False
     return True
 
@@ -119,7 +121,7 @@ def _posix_killpg(pgid: int, sig: int) -> bool:
     except PermissionError:
         if sys.platform == "darwin":
             uid = os.geteuid() if hasattr(os, "geteuid") else None
-            return darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid)
+            return _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid)
         return False
     except OSError:
         return False
@@ -128,7 +130,7 @@ def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
     """Return ``(matches, gone)`` for an adopted POSIX process group leader."""
     if entry.pgid is None or not entry.create_time:
         return False, False
-    cur = read_process_create_time(entry.pgid)
+    cur = _proc.read_process_create_time(entry.pgid)
     if cur is None:
         return False, True
     if cur != entry.create_time:
@@ -142,7 +144,7 @@ def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
     """True when ``entry.pgid`` is a zombie (``Z``) whose kernel identity and pgid still match."""
     if entry.pgid is None or not entry.create_time:
         return False
-    z_ct = read_process_zombie_create_time(entry.pgid)
+    z_ct = _proc.read_process_zombie_create_time(entry.pgid)
     if z_ct is None or z_ct != entry.create_time:
         return False
     try:
@@ -162,7 +164,7 @@ def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
         or not hasattr(os, "waitpid")
     ):
         return False
-    z_ct = read_process_zombie_create_time(entry.pgid)
+    z_ct = _proc.read_process_zombie_create_time(entry.pgid)
     if z_ct is not None and z_ct != entry.create_time:
         return False
     if z_ct != entry.create_time:
@@ -193,8 +195,8 @@ def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
     if entry.stop_verified_group:
         return _posix_pgroup_alive(entry.pgid) is True
     return (
-        linux_pgroup_has_verified_descendant(entry.pgid, entry.create_time)
-        or darwin_pgroup_has_verified_descendant(entry.pgid, entry.create_time)
+        _proc.linux_pgroup_has_verified_descendant(entry.pgid, entry.create_time)
+        or (sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(entry.pgid, entry.create_time))
     )
 
 
@@ -206,22 +208,22 @@ def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
         if entry.confirmed_empty:
             return
         if entry.job_handle is not None and not entry.crash_unverified_tree:
-            terminate_win32_job(entry.job_handle)
+            _proc.terminate_win32_job(entry.job_handle)
             return
         if entry.adopted_win32_handles:
             if entry.job_handle is not None:
                 with contextlib.suppress(OSError):
-                    terminate_win32_job(entry.job_handle)
-            k32, _ntdll, ctypes = _win32_apis()[:3]
+                    _proc.terminate_win32_job(entry.job_handle)
+            k32, _ntdll, ctypes = _proc._win32_apis()[:3]
             for h in entry.adopted_win32_handles:
-                active, _rc = win32_handle_exit_code(h)
+                active, _rc = _proc.win32_handle_exit_code(h)
                 if active is not False and not k32.TerminateProcess(h, 1):
-                    still, _rc2 = win32_handle_exit_code(h)
+                    still, _rc2 = _proc.win32_handle_exit_code(h)
                     if still is not False:
                         raise OSError(ctypes.get_last_error(), "TerminateProcess failed")
             return
         if entry.job_handle is not None:
-            terminate_win32_job(entry.job_handle)
+            _proc.terminate_win32_job(entry.job_handle)
             return
         if entry.pgid is not None:
             sig = getattr(signal, "SIGKILL", 9) if force else signal.SIGTERM
@@ -261,14 +263,14 @@ def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
             any_active = False
             any_unknown = False
             for h in entry.adopted_win32_handles:
-                active, rc = win32_handle_exit_code(h)
+                active, rc = _proc.win32_handle_exit_code(h)
                 if active is None:
                     any_unknown = True
                 elif active:
                     any_active = True
                 elif h == entry.adopted_leader_handle and rc is not None and entry.exit_code is None:
                     entry.exit_code = rc
-            job_active = _win32_job_active_processes(entry.job_handle) if entry.job_handle is not None else 0
+            job_active = _proc._win32_job_active_processes(entry.job_handle) if entry.job_handle is not None else 0
             if job_active is None:
                 return None
             if any_active or job_active > 0:
@@ -277,7 +279,7 @@ def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
                 return None
             return False
         if entry.job_handle is not None:
-            active = _win32_job_active_processes(entry.job_handle)
+            active = _proc._win32_job_active_processes(entry.job_handle)
             if active is None:
                 return None
             if entry.process is not None:
@@ -341,7 +343,7 @@ class CrossOSKillTree:
             with entry.io_lock:
                 if entry.confirmed_empty or entry.crash_unverified_tree or entry.job_handle is None:
                     continue
-                members = win32_job_member_identities(entry.job_handle)
+                members = _proc.win32_job_member_identities(entry.job_handle)
             out[entry.run_id] = members
         return out
 
@@ -372,7 +374,7 @@ class CrossOSKillTree:
                     if _posix_pgroup_alive(entry.pgid) is False:
                         finalize = True
                 else:
-                    exited = _posix_leader_exited_nowait(entry.process)
+                    exited = _proc._posix_leader_exited_nowait(entry.process)
                     if exited is True:
                         if not entry.escalated and _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
@@ -383,7 +385,7 @@ class CrossOSKillTree:
                                 entry.leader_reaped = True
                                 if _posix_pgroup_alive(entry.pgid) is False:
                                     finalize = True
-                    elif exited == _WAITID_ECHILD:
+                    elif exited == _proc._WAITID_ECHILD:
                         if _posix_pgroup_alive(entry.pgid) is False:
                             finalize = True
         return self._finalize_empty(entry, skip_if_stop_requested=True) if finalize else False
@@ -512,8 +514,8 @@ class CrossOSKillTree:
                     if _posix_pgroup_alive(entry.pgid) is False:
                         finalize = True
                 elif entry.process is not None and entry.process.returncode is None:
-                    exited = _posix_leader_exited_nowait(entry.process)
-                    if exited == _WAITID_ECHILD:
+                    exited = _proc._posix_leader_exited_nowait(entry.process)
+                    if exited == _proc._WAITID_ECHILD:
                         return False, None
                     if not entry.escalated and (exited is True or due_escalate):
                         if _posix_killpg(entry.pgid, sigkill):
@@ -605,9 +607,9 @@ class CrossOSKillTree:
                     entry.stdout_bytes = captured
             entry.process = None
             if job is not None:
-                close_win32_job(job)
+                _proc.close_win32_job(job)
             for h in handles:
-                close_win32_job(h)
+                _proc.close_win32_job(h)
         if on_exit is not None:
             with contextlib.suppress(Exception):
                 on_exit()
@@ -623,9 +625,9 @@ class CrossOSKillTree:
                 handles, entry.adopted_win32_handles = list(entry.adopted_win32_handles), []
                 entry.adopted_leader_handle = None
                 if job is not None:
-                    close_win32_job(job)
+                    _proc.close_win32_job(job)
                 for h in handles:
-                    close_win32_job(h)
+                    _proc.close_win32_job(h)
 
     def request_stop(self, cgroup: str) -> None:
         if in_process_run_id(cgroup) is not None:
@@ -707,8 +709,8 @@ class CrossOSKillTree:
                     if entry.process is None or entry.process.returncode is not None:
                         return UNKNOWN
                     if not entry.escalated:
-                        exited = _posix_leader_exited_nowait(entry.process)
-                        if exited == _WAITID_ECHILD:
+                        exited = _proc._posix_leader_exited_nowait(entry.process)
+                        if exited == _proc._WAITID_ECHILD:
                             return UNKNOWN
                         if exited is True or time.monotonic() >= escalate_at:
                             if _posix_killpg(entry.pgid, sigkill):
@@ -794,7 +796,4 @@ class CrossOSKillTree:
                 entry.confirm_in_flight = max(0, entry.confirm_in_flight - 1)
 
 
-__all__ = [
-    "CrossOSKillTree", "IsolatedProcess", "TrackedRun", "close_win32_job",
-    "read_process_create_time", "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
-]
+__all__ = sorted(("CrossOSKillTree", "TrackedRun", *_PUBLIC_PROC_EXPORTS))

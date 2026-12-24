@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import stat
 import threading
 from collections.abc import Mapping
 from pathlib import Path
 
-log = logging.getLogger(__name__)
+from recursion_core.control._lazy_log import lazy_logger
+log = lazy_logger(__name__)
 
 # The installer's unit is a short regular file. A larger file at that name is not treated as one.
 _UNIT_MARKER_MAX = 16384

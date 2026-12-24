@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import sqlite3
 import stat
@@ -13,16 +12,41 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
-from recursion_core.daemon._win32_result_publish import (
-    RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
-    rename_temp_handle_in_place, unwrap_win32_handle,
-)
+if os.name == "nt":
+    from recursion_core.daemon._win32_result_publish import (
+        RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
+        rename_temp_handle_in_place, unwrap_win32_handle,
+    )
+else:
+    # POSIX callers can still simulate the Windows API. Global lookups inside
+    # publish functions bypass module __getattr__, including isinstance checks.
+    class _LazyPublishImport:
+        __slots__ = ("_name",)
+        def __init__(self, name):
+            object.__setattr__(self, "_name", name)
+
+        def _resolve(self):
+            from . import _win32_result_publish
+            return getattr(_win32_result_publish, self._name)
+
+        def __call__(self, *args, **kwargs): return self._resolve()(*args, **kwargs)
+        def __instancecheck__(self, obj): return isinstance(obj, self._resolve())
+        def __subclasscheck__(self, cls): return issubclass(cls, self._resolve())
+        def __getattr__(self, name): return getattr(self._resolve(), name)
+        def __setattr__(self, name, value): setattr(self._resolve(), name, value)
+        def __delattr__(self, name): delattr(self._resolve(), name)
+
+    for _name in ("RenameCapableTempFile", "create_rename_capable_slot_tmp", "mark_handle_delete_on_close",
+                  "rename_temp_handle_in_place", "unwrap_win32_handle"):
+        globals()[_name] = _LazyPublishImport(_name)
+
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.hostos.persistence import is_native_win32
 
-log = logging.getLogger("recursion_core.daemon.crossos_store")
+log = lazy_logger("recursion_core.daemon.crossos_store")
 
 
 def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozenset[str], str]:

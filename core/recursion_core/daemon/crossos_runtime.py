@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import datetime
 import hmac
-import logging
 import os
 import secrets
 import signal
-import stat
 import sys
 import threading
 import time
@@ -17,70 +14,100 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
 from recursion_core.control_transport.errors import TransportRefused
 from recursion_core.control_transport.handlers import TRANSPORT_VERSION
-from recursion_core.daemon._compose_lifecycle import start_composition_locks, teardown_composition
-from recursion_core.daemon._crossos_cli import (
-    check_row as _check_row, cli_main, doctor_python as _doctor_python, doctor_sqlite as _doctor_sqlite,
-    doctor_transport as _doctor_transport_impl, format_doctor_text, run_local_doctor_cli, run_local_serve_cli,
-)
-from recursion_core.daemon._crossos_killtree import (
-    CrossOSKillTree, IsolatedProcess, TrackedRun, close_win32_job, read_process_create_time,
-    spawn_isolated_process, terminate_win32_job, verify_posix_process_group,
-)
-from recursion_core.daemon._crossos_registry import CrossOSExitReconciler, DurableLocalRunRegistry, adopt_persisted_process
-from recursion_core.daemon._crossos_daemon import CrossOSDaemon
-from recursion_core.daemon._crossos_plugins import build_crossos_plugin_host, compose_crossos_hooks as _compose_crossos_hooks, wire_crossos_plugin_security
-from recursion_core.daemon._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
-from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
-from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
 from recursion_core.daemon._win32_qos import (
     apply_win32_worker_qos, enter_daemon_runtime_tuning, leave_daemon_runtime_tuning,
     enter_daemon_timer_tuning, leave_daemon_timer_tuning, opt_out_win32_ecoqos,
 )
-from recursion_core.daemon._local_endpoint import posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint
+from recursion_core.daemon._local_endpoint import is_native_win32, posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint
 from recursion_core.daemon._local_transport import (
     CheckedLocalControlAPI, LocalControlClient, LocalControlServer, TRANSPORT_LOOPBACK_AUTH,
     TRANSPORT_UNIX, check_local_endpoint, local_endpoint_path, select_transport_kind,
 )
-from recursion_core.daemon.control_adapter import (
-    DEVICE_COOKIE, DEVICE_TOKEN_FILE, RELAYED_FOR_UNREADABLE, RELAYED_PEER, DaemonControl,
-    StartRefused, _wire_size, admit_peer, peer_is_engine, relayed_for,
-)
-from recursion_core.daemon._inproc_fastpath import CrossOSControlAPI, CrossOSDaemonControl, wire_crossos_inproc_fastpath
-from recursion_core.events import db as events_db
-from recursion_core.events import hooks as events_hooks
-from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32, normalize_platform, persistence_for
 
-log = logging.getLogger(__name__)
+log = lazy_logger(__name__)
 DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
 # Off-Linux local principal, distinct from the Linux cgroup-verified OWNER ("local"): Windows loopback
 # peers have pid=None and macOS has no cgroup ancestry. Linux always enforces admit_peer/handle.
 CROSSOS_LOCAL_PRINCIPAL = control_hooks.Principal("owner", "crossos_local")
 _STRIPPED_CHILD_ENV_KEYS = frozenset({"RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS"})
 
+_runtime = sys.modules[__name__]  # Use module lookup internally too, so patches override lazy exports.
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HostDesktopBackend":
+        from recursion_core.hostos._computer_use_host import HostDesktopBackend
+    elif name in ("start_composition_locks", "teardown_composition"):
+        from ._compose_lifecycle import start_composition_locks, teardown_composition
+    elif name in (
+        "_check_row", "cli_main", "_doctor_python", "_doctor_sqlite", "_doctor_transport_impl",
+        "format_doctor_text", "run_local_doctor_cli", "run_local_serve_cli",
+    ):
+        from ._crossos_cli import (
+            check_row as _check_row, cli_main, doctor_python as _doctor_python, doctor_sqlite as _doctor_sqlite,
+            doctor_transport as _doctor_transport_impl, format_doctor_text, run_local_doctor_cli, run_local_serve_cli,
+        )
+    elif name in (
+        "CrossOSKillTree", "IsolatedProcess", "TrackedRun", "close_win32_job", "read_process_create_time",
+        "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
+    ):
+        from . import _crossos_killtree
+        return globals().setdefault(name, getattr(_crossos_killtree, name))
+    elif name in ("CrossOSExitReconciler", "DurableLocalRunRegistry", "adopt_persisted_process"):
+        from ._crossos_registry import CrossOSExitReconciler, DurableLocalRunRegistry, adopt_persisted_process
+    elif name == "CrossOSDaemon":
+        from ._crossos_daemon import CrossOSDaemon
+    elif name in ("build_crossos_plugin_host", "_compose_crossos_hooks", "wire_crossos_plugin_security"):
+        from ._crossos_plugins import (
+            build_crossos_plugin_host, compose_crossos_hooks as _compose_crossos_hooks, wire_crossos_plugin_security,
+        )
+    elif name in ("CROSSOS_WIRED_ENGINES", "build_crossos_route_starter"):
+        from ._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
+    elif name in ("CrossOSEventStore", "open_crossos_event_store"):
+        from ._crossos_store import CrossOSEventStore, open_crossos_event_store
+    elif name in ("ResultObserverRegistry", "current_start_workspace"):
+        from ._flight_bridge import ResultObserverRegistry, current_start_workspace
+    elif name in (
+        "DEVICE_COOKIE", "DEVICE_TOKEN_FILE", "RELAYED_FOR_UNREADABLE", "RELAYED_PEER", "DaemonControl",
+        "StartRefused", "_wire_size", "admit_peer", "peer_is_engine", "relayed_for",
+    ):
+        from . import control_adapter
+        return globals().setdefault(name, getattr(control_adapter, name))
+    elif name in ("PersistenceRefused", "normalize_platform", "persistence_for"):
+        from recursion_core.hostos.persistence import PersistenceRefused, normalize_platform, persistence_for
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, locals()[name])
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))
+
 class _CrossOSStarter:
     """Local starter facade compatible with ``DaemonControl`` and ``WorkspaceFlightService``."""
 
     supports_workspace_dir = True
 
-    def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: CrossOSKillTree | None = None,
-                 reconciler: CrossOSExitReconciler | None = None) -> None:
+    def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: _runtime.CrossOSKillTree | None = None,
+                 reconciler: _runtime.CrossOSExitReconciler | None = None) -> None:
         self._routes = dict(routes or {})
         self._kill_tree, self._reconciler = kill_tree, reconciler
         self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = self._daemon_registry = None
         self.results: dict[str, dict[str, Any]] = {}
         self.failures: dict[str, dict[str, Any]] = {}
-        self._result_observers = ResultObserverRegistry()
+        self._result_observers = _runtime.ResultObserverRegistry()
         self._result_lock = threading.Lock()
         self._notified_results: set[str] = set()
         self._notifying_results: set[str] = set()
         self._pid_lock = threading.Lock()
         self._active_pids: set[int] = set()
 
-    def set_reconciler(self, reconciler: CrossOSExitReconciler | None) -> None: self._reconciler = reconciler
+    def set_reconciler(self, reconciler: _runtime.CrossOSExitReconciler | None) -> None: self._reconciler = reconciler
 
     def add_result_observer(self, observer: Callable[..., Any]) -> None: self._result_observers.add(observer)
 
@@ -177,7 +204,7 @@ class _CrossOSStarter:
         launcher = entry.get("starter") if isinstance(entry, Mapping) else None
         if callable(launcher):
             safe_params = dict(params)
-            ws_hint = current_start_workspace()
+            ws_hint = _runtime.current_start_workspace()
             if ws_hint is not None and "workspace_dir" not in safe_params:
                 safe_params["workspace_dir"] = ws_hint
             if isinstance(safe_params.get("env"), Mapping):
@@ -187,7 +214,7 @@ class _CrossOSStarter:
             term_primary, term_fallback = launched.pop("terminate", None), launched.pop("request_stop", None)
             term_fn = term_primary or term_fallback
             alive_fn = launched.pop("is_alive", None)
-            if isinstance(iso, IsolatedProcess) and proc is None:
+            if isinstance(iso, _runtime.IsolatedProcess) and proc is None:
                 proc = iso.process
             raw_pid = launched.get("pid")
             if raw_pid is None and proc is not None:
@@ -199,14 +226,14 @@ class _CrossOSStarter:
             if self._kill_tree is not None and self._kill_tree.is_retired_cgroup(cgroup, run_id):
                 cgroup = f"{cgroup}#{run_id}"
             if self._kill_tree is not None:
-                if isinstance(iso, IsolatedProcess) or proc is not None:
+                if isinstance(iso, _runtime.IsolatedProcess) or proc is not None:
                     owned_job: int | None = None
                     job_name: str | None = None
                     verified_pgid: int | None = None
                     claimed = os_registered = False
                     create_time: str | None = None
                     try:
-                        if isinstance(iso, IsolatedProcess):
+                        if isinstance(iso, _runtime.IsolatedProcess):
                             proc, owned_job, _iso_pgid = iso.claim()
                             claimed = True
                             create_time, job_name = iso.create_time, iso.job_name
@@ -214,13 +241,13 @@ class _CrossOSStarter:
                             if owned_job is None:
                                 raise RuntimeError("isolated_job_required")
                         elif os.name != "nt":
-                            verified_pgid = verify_posix_process_group(proc)
+                            verified_pgid = _runtime.verify_posix_process_group(proc)
                         else:
                             raise RuntimeError("process_tree_isolation_unavailable")
                         if create_time is None and pid is not None:
-                            create_time = read_process_create_time(pid, proc=proc)
+                            create_time = _runtime.read_process_create_time(pid, proc=proc)
                         launched["cgroup"] = cgroup
-                        self._kill_tree.register(TrackedRun(
+                        self._kill_tree.register(_runtime.TrackedRun(
                             run_id=run_id, cgroup=cgroup, process=proc, job_handle=owned_job,
                             job_name=job_name, pgid=verified_pgid, create_time=create_time,
                             capture_stdout=not launched.get("owns_pipes"),
@@ -237,26 +264,26 @@ class _CrossOSStarter:
                             self._kill_tree.unregister(cgroup, run_id=run_id)
                         if owned_job is not None:
                             with contextlib.suppress(OSError):
-                                terminate_win32_job(owned_job)
-                            close_win32_job(owned_job)
-                        elif isinstance(iso, IsolatedProcess) and not claimed:
+                                _runtime.terminate_win32_job(owned_job)
+                            _runtime.close_win32_job(owned_job)
+                        elif isinstance(iso, _runtime.IsolatedProcess) and not claimed:
                             iso.terminate_and_close()
                         if verified_pgid is not None and proc is not None and proc.returncode is None and hasattr(os, "killpg"):
                             with contextlib.suppress(OSError):
                                 os.killpg(verified_pgid, getattr(signal, "SIGKILL", 9))
-                        if proc is not None and (claimed or not isinstance(iso, IsolatedProcess)):
+                        if proc is not None and (claimed or not isinstance(iso, _runtime.IsolatedProcess)):
                             with contextlib.suppress(Exception):
                                 if proc.returncode is None and proc.poll() is None:
                                     proc.kill()
                         if pid is not None:
                             self.release_pid(pid)
                         self.failures[run_id] = {"code": "launch_refused", "detail": str(exc)}
-                        raise StartRefused("launch_refused", str(exc)) from None
+                        raise _runtime.StartRefused("launch_refused", str(exc)) from None
                 elif callable(term_fn) and callable(alive_fn):
                     cb_registered = False
                     try:
                         launched["cgroup"] = cgroup
-                        self._kill_tree.register(TrackedRun(
+                        self._kill_tree.register(_runtime.TrackedRun(
                             run_id=run_id, cgroup=cgroup, terminate_fn=term_fn, is_alive_fn=alive_fn,
                             on_exit=(lambda p=pid: self.release_pid(p)) if pid is not None else None,
                         ))
@@ -273,7 +300,7 @@ class _CrossOSStarter:
                         if pid is not None:
                             self.release_pid(pid)
                         self.failures[run_id] = {"code": "launch_refused", "detail": str(exc)}
-                        raise StartRefused("launch_refused", str(exc)) from None
+                        raise _runtime.StartRefused("launch_refused", str(exc)) from None
                 else:
                     if callable(term_fn):
                         with contextlib.suppress(Exception):
@@ -281,18 +308,18 @@ class _CrossOSStarter:
                     if pid is not None:
                         self.release_pid(pid)
                     self.failures[run_id] = {"code": "launch_refused", "detail": "stoppable_handle_required"}
-                    raise StartRefused("launch_refused", "stoppable_handle_required")
+                    raise _runtime.StartRefused("launch_refused", "stoppable_handle_required")
             return {k: v for k, v in launched.items() if isinstance(v, str)}
         if self._route_starter is not None and engine in self._route_starter._routes:
             if callable(self._ensure_engine_mcp) and engine != "recursion_loop":
                 self._ensure_engine_mcp()
             try:
                 return self._route_starter(params)
-            except StartRefused as exc:
+            except _runtime.StartRefused as exc:
                 self.failures[run_id] = {"code": exc.code, "detail": exc.detail}
                 raise
         self.failures[run_id] = {"code": "route_not_configured", "detail": engine}
-        raise StartRefused("route_not_configured", engine)
+        raise _runtime.StartRefused("route_not_configured", engine)
 
 class _LocalDeviceDoor:
     """Per-runtime CSPRNG token door (publishes owner-only ``gui-device-token`` on POSIX and Windows)."""
@@ -312,20 +339,20 @@ class _LocalDeviceDoor:
     def token_path(self) -> str | None:
         if self._published is None or self._runtime_dir is None:
             return None
-        return str(self._runtime_dir / DEVICE_TOKEN_FILE)
+        return str(self._runtime_dir / _runtime.DEVICE_TOKEN_FILE)
 
     def publish(self) -> None:
         if self._runtime_dir is None:
             return
         if hasattr(os, "geteuid"):
             self._published = posix_write_endpoint(
-                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
+                os.fspath(self._runtime_dir), _runtime.DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
             )
             self._published_win32 = False
             return
         if is_native_win32():
             self._published = win32_write_endpoint(
-                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
+                os.fspath(self._runtime_dir), _runtime.DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
             )
             self._published_win32 = True
 
@@ -338,7 +365,7 @@ class _LocalDeviceDoor:
         if isinstance(cookie, str):
             for part in cookie.split(";"):
                 name, _, value = part.strip().partition("=")
-                if name == DEVICE_COOKIE:
+                if name == _runtime.DEVICE_COOKIE:
                     offered.append(value)
         return any(hmac.compare_digest(val.encode("utf-8", "replace"), self._token_bytes) for val in offered)
 
@@ -349,7 +376,7 @@ class _LocalDeviceDoor:
             return
         if was_win32:
             win32_unlink_owned_file(
-                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, published, expected_payload=self._token_bytes + b"\n",
+                os.fspath(self._runtime_dir), _runtime.DEVICE_TOKEN_FILE, published, expected_payload=self._token_bytes + b"\n",
             )
             return
         try:
@@ -357,9 +384,9 @@ class _LocalDeviceDoor:
         except (TransportRefused, OSError):
             return
         try:
-            info = os.lstat(DEVICE_TOKEN_FILE, dir_fd=dir_fd)
+            info = os.lstat(_runtime.DEVICE_TOKEN_FILE, dir_fd=dir_fd)
             if (info.st_dev, info.st_ino) == published:
-                os.unlink(DEVICE_TOKEN_FILE, dir_fd=dir_fd)
+                os.unlink(_runtime.DEVICE_TOKEN_FILE, dir_fd=dir_fd)
         except OSError:
             pass
         finally:
@@ -368,7 +395,7 @@ class _LocalDeviceDoor:
 def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
     """Return peer admission predicate: strict Linux cgroup ``admit_peer``, or cross-OS owner/PID check."""
     if sys.platform.startswith("linux"):
-        return admit_peer
+        return _runtime.admit_peer
     expected_uid = os.geteuid() if hasattr(os, "geteuid") else 0
 
     def _crossos_admit(cred: Any) -> bool:
@@ -382,7 +409,7 @@ def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
     return _crossos_admit
 
 def _make_control_handler(
-    control: DaemonControl, transport_kind: str, reconciler: CrossOSExitReconciler | None = None,
+    control: _runtime.DaemonControl, transport_kind: str, reconciler: _runtime.CrossOSExitReconciler | None = None,
 ):
     """Use Linux peer checks for every control frame. Off Linux use the local owner or relayed peer."""
 
@@ -405,8 +432,8 @@ def _make_control_handler(
         if sys.platform.startswith("linux"):
             if (
                 op == "control"
-                and relayed_for(message) != RELAYED_FOR_UNREADABLE
-                and not peer_is_engine(getattr(getattr(conn, "peer", None), "pid", None))
+                and _runtime.relayed_for(message) != _runtime.RELAYED_FOR_UNREADABLE
+                and not _runtime.peer_is_engine(getattr(getattr(conn, "peer", None), "pid", None))
             ):
                 _pre_reconcile(message.get("method"), message.get("params"))
             return control.handle(message, conn)
@@ -415,11 +442,11 @@ def _make_control_handler(
         method, params = message.get("method"), message.get("params")
         if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
             return {"ok": False, "error": {"code": "request_invalid"}}
-        if relayed_for(message) == RELAYED_FOR_UNREADABLE:
+        if _runtime.relayed_for(message) == _runtime.RELAYED_FOR_UNREADABLE:
             return {"ok": False, "error": {"code": "request_invalid", "detail": "relayed_for must be a valid paired key id"}}
         _pre_reconcile(method, params)
-        reserved = _wire_size(message["id"]) + len(',"id":') if "id" in message else 0
-        principal = RELAYED_PEER if relayed_for(message) is not None else CROSSOS_LOCAL_PRINCIPAL
+        reserved = _runtime._wire_size(message["id"]) + len(',"id":') if "id" in message else 0
+        principal = _runtime.RELAYED_PEER if _runtime.relayed_for(message) is not None else CROSSOS_LOCAL_PRINCIPAL
         return {"ok": True, "result": control._answer(method, params, reserved, principal)}
 
     return handle
@@ -429,11 +456,11 @@ class CrossOSDaemonRuntime:
 
     def __init__(
         self, *, state_dir: Path, runtime_dir: Path, hooks: control_hooks.Hooks,
-        context: control_hooks.ServiceContext, control: DaemonControl, daemon: CrossOSDaemon,
-        server: LocalControlServer, hostos_svc: Any, store: events_db.EventStore | None,
+        context: control_hooks.ServiceContext, control: _runtime.DaemonControl, daemon: _runtime.CrossOSDaemon,
+        server: LocalControlServer, hostos_svc: Any, store: Any,
         gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
-        kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
-        reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
+        kill_tree: _runtime.CrossOSKillTree | None = None, run_registry: _runtime.DurableLocalRunRegistry | None = None,
+        reconciler: _runtime.CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
         plugins: Any = None, gc_tuned: tuple[bool, bool] | bool = False, timer_tuned: bool = False,
     ) -> None:
         if sys.platform.startswith("linux") and server.transport_kind == TRANSPORT_LOOPBACK_AUTH:
@@ -477,7 +504,7 @@ class CrossOSDaemonRuntime:
 
     def status(self) -> dict[str, Any]:
         return {
-            "closed": self.closed, "platform": normalize_platform(sys.platform),
+            "closed": self.closed, "platform": _runtime.normalize_platform(sys.platform),
             "transport_kind": self.transport_kind, "endpoint_path": self.server.path,
             "state_dir": str(self.state_dir), "runtime_dir": str(self.runtime_dir),
             "event_store_open": self.store is not None and not self.closed,
@@ -523,7 +550,7 @@ class CrossOSDaemonRuntime:
                         log.warning("flush_pending failed during shutdown", exc_info=True)
                 teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
-                    teardown_composition(
+                    _runtime.teardown_composition(
                         hooks=self.hooks, context=self.context, server=self.server, door=self._door,
                         plugins=self._plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
                 except BaseException:
@@ -564,9 +591,9 @@ def compose_local_runtime(
         raise TransportRefused("linux_requires_unix_peercred_transport")
     state_path = Path(os.path.abspath(os.fspath(state_dir)))
     runtime_path = Path(os.path.abspath(os.fspath(runtime_dir)))
-    hooks = _compose_crossos_hooks(workspace_roots=workspace_roots)
-    kill_tree = CrossOSKillTree()
-    daemon = CrossOSDaemon()
+    hooks = _runtime._compose_crossos_hooks(workspace_roots=workspace_roots)
+    kill_tree = _runtime.CrossOSKillTree()
+    daemon = _runtime.CrossOSDaemon()
     starter = _CrossOSStarter(routes=routes, kill_tree=kill_tree)
     active_handler: list[Callable[[dict[str, Any], Any], dict[str, Any]] | None] = [None]
 
@@ -599,8 +626,8 @@ def compose_local_runtime(
             if hp_handler is not None and control is not None:
                 with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
             with contextlib.suppress(Exception):
-                teardown_composition(hooks=hooks, context=context, server=server, door=door,
-                                     plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
+                _runtime.teardown_composition(hooks=hooks, context=context, server=server, door=door,
+                                              plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
         finally:
             with contextlib.suppress(Exception): kill_tree.close()
             try:
@@ -615,29 +642,37 @@ def compose_local_runtime(
     try:
         gc_tuned = enter_daemon_runtime_tuning()
         timer_tuned = enter_daemon_timer_tuning()
-        hostos_svc = start_composition_locks(
+        hostos_svc = _runtime.start_composition_locks(
             server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path)
         verified_state = hostos_svc.status().get("state_dir")
         effective_state = Path(verified_state) if isinstance(verified_state, str) and verified_state else state_path
-        registry = DurableLocalRunRegistry(effective_state, defer_ephemeral_runs=True)
-        reconciler = CrossOSExitReconciler(registry, kill_tree, starter)
+        registry = _runtime.DurableLocalRunRegistry(effective_state, defer_ephemeral_runs=True)
+        reconciler = _runtime.CrossOSExitReconciler(registry, kill_tree, starter)
         starter.set_reconciler(reconciler)
         daemon.bind(registry, kill_tree, reconciler)
         starter._daemon_registry = daemon.registry
-        api: ControlAPI = CrossOSControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
-        plugin_host = build_crossos_plugin_host(
+        if is_native_win32():
+            from ._inproc_fastpath import CrossOSControlAPI, CrossOSDaemonControl, wire_crossos_inproc_fastpath
+            api_cls, control_cls = CrossOSControlAPI, CrossOSDaemonControl
+        else:
+            from ._crossos_daemon import _PosixDaemonControl
+            api_cls, control_cls = ControlAPI, _PosixDaemonControl
+            wire_crossos_inproc_fastpath = None
+        api: ControlAPI = api_cls(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
+        plugin_host = _runtime.build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
         )
-        control = CrossOSDaemonControl(
+        control = control_cls(
             api, registry, daemon, starter, effective_state,
-            routes=dict(routes or {}), plugins=plugin_host, hooks=hooks, wired_engines=CROSSOS_WIRED_ENGINES,
+            routes=dict(routes or {}), plugins=plugin_host, hooks=hooks, wired_engines=_runtime.CROSSOS_WIRED_ENGINES,
         )
-        _route_starter, engine_mcp_server = build_crossos_route_starter(
+        _route_starter, engine_mcp_server = _runtime.build_crossos_route_starter(
             state_dir=effective_state, runtime_dir=runtime_path, routes=routes, routes_config=routes_config,
             environ=environ, credentials=credentials, hooks=hooks, daemon=daemon, kill_tree=kill_tree,
             reconciler=reconciler, starter=starter, control=control, clock=clock, control_socket=server.path,
         )
-        wire_crossos_inproc_fastpath(api, control, _route_starter)
+        if wire_crossos_inproc_fastpath is not None:
+            wire_crossos_inproc_fastpath(api, control, _route_starter)
 
         def _on_stop_settled(run_id: str) -> None:
             engine_mcp_server.revoke_grant(run_id)
@@ -653,7 +688,7 @@ def compose_local_runtime(
         store = hooks.open_store(effective_state)
         context.store = store
         hooks.start_services(context)
-        wire_crossos_plugin_security(hooks, plugin_host=plugin_host)
+        _runtime.wire_crossos_plugin_security(hooks, plugin_host=plugin_host)
         reconciler.start()
 
         def _host_persistence_method(_method: str, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -689,91 +724,48 @@ def compose_local_runtime(
     return runtime
 
 def _doctor_platform() -> dict[str, Any]:
-    norm, native_win = normalize_platform(sys.platform), is_native_win32()
+    norm, native_win = _runtime.normalize_platform(sys.platform), is_native_win32()
     sim_win = os.name == "nt" and not native_win
-    return _check_row(
+    return _runtime._check_row(
         "platform.host",
         "warn" if sim_win else "ok",
         f"simulated windows environment ({sys.platform})" if sim_win else f"native {norm} host ({sys.platform})",
         {"sys_platform": sys.platform, "os_name": os.name, "normalized": norm, "native_win32": native_win},
     )
 
-def _doctor_persistence(state_dir: str | os.PathLike[str] | None) -> dict[str, Any]:
-    backend = persistence_for(sys.platform)
-    desc = backend.describe_host()
-    native_ok = is_native_win32() if desc["platform"] == "win32" else (hasattr(os, "geteuid") and events_db.fcntl is not None)
-    data: dict[str, Any] = {**desc, "ready": native_ok}
-    if not native_ok:
-        return _check_row("host.persistence", "warn", f"{desc['supervisor']} unavailable on simulated host", data)
-    if state_dir is None:
-        return _check_row("host.persistence", "ok", f"{desc['supervisor']} ({desc['lock_backend']}) ready", data)
-    target = os.path.abspath(os.fspath(state_dir))
-    data["checked_path"] = target
-    try:
-        checked = backend.verify_state_root(target, create=False, repair=False)
-        data.update(state_root_verified=checked.verified, resolved_state_dir=checked.path)
-        return _check_row("host.persistence", "ok", f"state root verified at {checked.path}", data)
-    except PersistenceRefused as exc:
-        data.update(state_root_verified=False, reason=exc.reason)
-        if exc.reason in ("state_dir_missing", "localappdata_missing"):
-            return _check_row("host.persistence", "warn", f"state root not initialized ({exc.reason})", data)
-        return _check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
+def _doctor_persistence(state_dir):
+    from ._crossos_cli import doctor_persistence
+    return doctor_persistence(state_dir, native_win32=is_native_win32())
 
 def _doctor_transport(
     runtime_dir: str | os.PathLike[str] | None, *, environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    return _doctor_transport_impl(runtime_dir, native_win32=is_native_win32(), environ=environ)
-
-def __getattr__(name: str) -> Any:  # PEP 562: HostDesktopBackend loads lazily and stays patchable
-    if name != "HostDesktopBackend":
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from recursion_core.hostos._computer_use_host import HostDesktopBackend
-    return globals().setdefault(name, HostDesktopBackend)
+    return _runtime._doctor_transport_impl(runtime_dir, native_win32=is_native_win32(), environ=environ)
 
 def _doctor_desktop() -> dict[str, Any]:
     try:
-        caps = __getattr__("HostDesktopBackend")(native_desktop=True).capabilities()
+        caps = _runtime.HostDesktopBackend(native_desktop=True).capabilities()
     except Exception as exc:  # noqa: BLE001
-        return _check_row("host.desktop", "fail", f"desktop probe failed ({type(exc).__name__})",
+        return _runtime._check_row("host.desktop", "fail", f"desktop probe failed ({type(exc).__name__})",
                           {"display_available": False, "error": type(exc).__name__})
     disp = bool(caps.get("display_available"))
     detail = (
         f"{caps['desktop_backend']} display ready ({caps['width']}x{caps['height']})"
         if disp else f"{caps['desktop_backend']} headless or display unavailable"
     )
-    return _check_row("host.desktop", "ok" if disp else "warn", detail, caps)
+    return _runtime._check_row("host.desktop", "ok" if disp else "warn", detail, caps)
 
-def _doctor_event_store(state_dir: str | os.PathLike[str] | None) -> dict[str, Any]:
-    wal_affected = events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version)
-    lock_ready = events_db.fcntl is not None or is_native_win32()
-    lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if is_native_win32() else "none")
-    data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
-    if wal_affected: return _check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
-    if not lock_ready: return _check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
-    if state_dir is None: return _check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
-    folder = os.path.abspath(os.fspath(state_dir))
-    if is_native_win32() and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
-        candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
-    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
-    data["store_path"] = candidate
-    try:
-        st = os.lstat(candidate)
-    except FileNotFoundError:
-        data["exists"] = False
-        return _check_row("storage.event_store", "ok", "EventStore ready (will initialize on boot)", data)
-    except OSError as exc:
-        return _check_row("storage.event_store", "fail", f"EventStore path unreadable ({type(exc).__name__})", data)
-    data["exists"] = True
-    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
-        return _check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
-    return _check_row("storage.event_store", "ok", "EventStore file present and ready", data)
+def _doctor_event_store(state_dir):
+    from ._crossos_cli import doctor_event_store
+    return doctor_event_store(state_dir, native_win32=is_native_win32())
 
 def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
                        runtime_dir: str | os.PathLike[str] | None = None, *,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return a strictly read-only, structured JSON doctor report natively on Windows, macOS, and Linux."""
+    import datetime
     checks = [
-        _doctor_platform(), _doctor_python(), _doctor_sqlite(),
+        _doctor_platform(), _runtime._doctor_python(), _runtime._doctor_sqlite(),
         _doctor_persistence(state_dir), _doctor_transport(runtime_dir, environ=environ),
         _doctor_desktop(), _doctor_event_store(state_dir),
     ]
@@ -782,7 +774,7 @@ def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "platform": {
             "sys_platform": sys.platform, "os_name": os.name,
-            "normalized": normalize_platform(sys.platform), "native_win32": is_native_win32(),
+            "normalized": _runtime.normalize_platform(sys.platform), "native_win32": is_native_win32(),
         },
         "ok": all(row["state"] != "fail" for row in checks),
         "checks": checks,
@@ -796,4 +788,4 @@ __all__ = [
 ]
 
 if __name__ == "__main__":
-    sys.exit(cli_main())
+    sys.exit(_runtime.cli_main())

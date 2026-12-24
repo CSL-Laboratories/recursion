@@ -379,8 +379,8 @@ class EphemeralSqliteFlusher:
 
     def _run(self) -> None:
         try:
-            from ._win32_qos import apply_win32_background_qos
-            apply_win32_background_qos()
+            from ._win32_qos import apply_win32_worker_qos
+            apply_win32_worker_qos(elevate_priority=False)
         except Exception:  # noqa: BLE001
             pass
         while self._wait_for_batch():

@@ -151,14 +151,18 @@ class _Win32RunSlotPool:
     def end_publish(self) -> None:
         with self._cond:
             if self._publishing > 0: self._publishing -= 1
-            if self._publishing == 0: self._publish_started = 0.0
             now = time.monotonic()
             self._last_publish_end = now
-            if self._publishing == 0 and (
+            if self._publishing > 0: return
+            pub_end = self._publish_started + self._publish_defer_s if self._publish_started > 0.0 else 0.0
+            self._publish_started = 0.0
+            debt_end = (max(self._in_flight.values()) + self._debt_defer_s
+                        if self._in_flight and self._debt_defer_s > 0.0 else 0.0)
+            if (
                 self._publish_waiters > 0
                 or (not self._defer_debt_at_low_water and len(self._ready) <= self._low_water)
-                or not self._in_flight or self._debt_defer_s <= 0.0
-                or min(self._in_flight.values()) + self._debt_defer_s <= now
+                or debt_end <= now
+                or pub_end > debt_end  # the worker may be sleeping past the debt deadline
             ):
                 self._cond.notify_all()
 
@@ -166,8 +170,13 @@ class _Win32RunSlotPool:
         return self._publishing > 0  # a lock-free hint: a stale read only shifts pacing by one cycle
 
     def is_hot_path_busy(self) -> bool:
-        """Lock-free flusher hint covering both claimed runs and result publication."""
-        return self._publishing > 0 or bool(self._in_flight)
+        """Lock-free flusher hint covering active publication and fresh run-slot acquires."""
+        if self._publishing > 0:
+            return True
+        if not self._in_flight or self._debt_defer_s <= 0.0:
+            return False
+        last = self._last_acquire
+        return last > 0.0 and (time.monotonic() - last) < self._debt_defer_s
 
     def release_debt(self, run_id: str) -> None:
         """Idempotently retire ``run_id``'s refill debt (published, refused, cancelled, or aborted)."""
@@ -185,7 +194,7 @@ class _Win32RunSlotPool:
             if rem > 0.0: return rem  # bounded: a hung publish never starves the pool
         debt_rem = 0.0
         if self._in_flight and self._debt_defer_s > 0.0:
-            rem = (min(self._in_flight.values()) + self._debt_defer_s) - now
+            rem = (max(self._in_flight.values()) + self._debt_defer_s) - now
             debt_rem = rem if rem > 0.0 else 0.0
         if len(self._ready) <= self._low_water:
             return debt_rem if self._defer_debt_at_low_water else 0.0

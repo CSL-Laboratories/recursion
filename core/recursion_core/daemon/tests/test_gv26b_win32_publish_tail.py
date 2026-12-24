@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +21,15 @@ from recursion_core.daemon import _win32_qos as qos, _win32_result_publish as pu
 from recursion_core.hostos.persistence import is_native_win32
 
 
+def _run_cold(code, *modules):
+    core = Path(__file__).resolve().parents[3]
+    code = "import sys\nsys.path.insert(0, sys.argv[1])\n" + code
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(core), *modules],
+                            capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise AssertionError(result.stderr)
+
+
 class BackgroundQosTests(unittest.TestCase):
     def setUp(self):
         import ctypes
@@ -28,35 +37,54 @@ class BackgroundQosTests(unittest.TestCase):
         self.kernel = mock.Mock()
         self.kernel.GetCurrentThread.return_value = 123
         self.kernel.SetThreadInformation.return_value = self.kernel.SetThreadPriority.return_value = 1
-        self.enterContext(mock.patch.object(sys, "platform", "win32"))
-        self.enterContext(mock.patch.object(os, "name", "nt"))
-        self.enterContext(mock.patch.object(ctypes, "windll", object(), create=True))
-        self.dll = self.enterContext(mock.patch.object(ctypes, "WinDLL", return_value=self.kernel, create=True))
+        self.dll = mock.Mock(return_value=self.kernel)
+        shim = SimpleNamespace(WinDLL=self.dll, byref=ctypes.byref, sizeof=ctypes.sizeof,
+                               Structure=ctypes.Structure, c_void_p=ctypes.c_void_p,
+                               c_int=ctypes.c_int, c_uint32=ctypes.c_uint32)
+        self.enterContext(mock.patch.object(qos, "_win32_ctypes", return_value=shim))
 
     def test_platform_and_loader_guards(self):
-        import ctypes
+        _run_cold("""
+from types import SimpleNamespace
+from recursion_core.daemon import _win32_qos as qos
 
-        for obj, name, value in ((sys, "platform", "linux"), (os, "name", "posix"),
-                                 (ctypes, "windll", None), (ctypes, "WinDLL", None)):
-            with self.subTest(name=name), mock.patch.object(obj, name, value):
-                self.assertIs(qos.apply_win32_background_qos(), False)
-        self.dll.assert_not_called()
+qos.sys = SimpleNamespace(platform="win32")
+qos.os = SimpleNamespace(name="nt")
+loader = sys.modules["ctypes"] = SimpleNamespace(windll=object(), WinDLL=object())
+assert qos._win32_ctypes() is loader
+for obj, name, value in ((qos.sys, "platform", "linux"), (qos.os, "name", "posix"),
+                         (loader, "windll", None), (loader, "WinDLL", None)):
+    original = getattr(obj, name)
+    setattr(obj, name, value)
+    assert qos._win32_ctypes() is None, name
+    assert qos.apply_win32_background_qos() is False, name
+    assert qos.apply_win32_worker_qos() is False, name
+    setattr(obj, name, original)
+sys.modules["ctypes"] = None
+assert qos._win32_ctypes() is None
+""")
 
-    def test_only_current_thread_opts_out_and_yields_priority(self):
+    def test_only_current_thread_opts_out_and_sets_requested_priority(self):
         import ctypes
 
         self.assertIn("apply_win32_background_qos", qos.__all__)
-        self.assertIs(qos.apply_win32_background_qos(), True)
-        self.dll.assert_called_once_with("kernel32", use_last_error=True)
-        self.kernel.GetCurrentThread.assert_called_once_with()
-        self.kernel.SetThreadInformation.assert_called_once()
-        handle, kind, ptr, size = self.kernel.SetThreadInformation.call_args.args
-        state = ptr._obj
-        self.assertEqual((handle, kind, size), (123, 3, ctypes.sizeof(state)))
-        self.assertEqual((state.Version, state.ControlMask, state.StateMask), (1, 1, 0))
-        self.kernel.SetThreadPriority.assert_called_once_with(123, -1)
-        self.kernel.SetPriorityClass.assert_not_called()
-        self.kernel.SetProcessInformation.assert_not_called()
+        for apply, kwargs, priority in (
+            (qos.apply_win32_background_qos, {}, -1),
+            (qos.apply_win32_worker_qos, {}, 1),
+            (qos.apply_win32_worker_qos, {"elevate_priority": False}, None),
+        ):
+            with self.subTest(priority=priority):
+                self.dll.reset_mock()
+                self.kernel.reset_mock()
+                self.assertIs(apply(**kwargs), True)
+                self.dll.assert_called_once_with("kernel32", use_last_error=True)
+                state = self.kernel.SetThreadInformation.call_args.args[2]._obj
+                self.assertEqual((state.Version, state.ControlMask, state.StateMask), (1, 1, 0))
+                calls = [mock.call.GetCurrentThread(),
+                         mock.call.SetThreadInformation(123, 3, mock.ANY, ctypes.sizeof(state))]
+                if priority is not None:
+                    calls.append(mock.call.SetThreadPriority(123, priority))
+                self.assertEqual(self.kernel.method_calls, calls)
 
     def test_errors_and_refusals(self):
         for method in ("GetCurrentThread", "SetThreadInformation", "SetThreadPriority"):
@@ -142,8 +170,32 @@ class SlotPoolTests(unittest.TestCase):
         pool.close()
         self.worker_qos.assert_called_once_with(elevate_priority=False)
 
-    def test_low_water_debt_is_optional_and_bounded_by_oldest_acquire(self):
-        for defer, expected in ((False, 0.0), (True, 2.0)):
+    def test_hot_path_hint_expires_during_a_long_run_and_clears_on_release(self):
+        pool = self._pool(debt_defer_s=0.025)
+        pool._activated = True  # exercise acquire() without starting the refill thread
+        pool._ready.extend((rid, None, None, None) for rid in ("long", "short"))
+        now = 0.001
+        with mock.patch.object(slots, "time", SimpleNamespace(monotonic=lambda: now)):
+            self.assertFalse(pool.is_hot_path_busy())
+            long_run = pool.acquire()[0]
+            self.assertTrue(pool.is_hot_path_busy())
+            now = pool._last_acquire + 0.026
+            self.assertIn(long_run, pool._in_flight)
+            self.assertFalse(pool.is_hot_path_busy())
+            pool.begin_publish()
+            now += 10.0
+            self.assertTrue(pool.is_hot_path_busy())
+            pool.release_debt(long_run)
+            self.assertTrue(pool.is_hot_path_busy())
+            pool.end_publish()
+            self.assertFalse(pool.is_hot_path_busy())
+            short_run = pool.acquire()[0]
+            self.assertTrue(pool.is_hot_path_busy())
+            pool.release_debt(short_run)
+            self.assertFalse(pool.is_hot_path_busy())
+
+    def test_low_water_debt_is_optional_and_bounded_by_newest_acquire(self):
+        for defer, expected in ((False, 0.0), (True, 4.0)):
             pool = self._pool(low_water=1, quiet_window_s=10.0, debt_defer_s=5.0, defer_debt_at_low_water=defer)
             pool._in_flight.update({"run-a": 100.0, "run-b": 102.0})
             pool._last_acquire = 102.0
@@ -152,8 +204,25 @@ class SlotPoolTests(unittest.TestCase):
                     if ready:
                         pool._ready.append(("run-c", None, None, None))
                     self.assertEqual(pool._mint_wait_locked(103.0), expected)
-                    self.assertEqual(pool._mint_wait_locked(105.0), 0.0)
-                    self.assertEqual(pool._mint_wait_locked(106.0), 0.0)
+                    self.assertEqual(pool._mint_wait_locked(105.0), 2.0 if defer else 0.0)
+                    self.assertEqual(pool._mint_wait_locked(107.0), 0.0)
+                    self.assertEqual(pool._mint_wait_locked(108.0), 0.0)
+
+    def test_fresh_acquire_defers_refill_only_until_its_debt_is_released(self):
+        for low_water, defer in ((0, False), (1, True)):
+            with self.subTest(low_water=low_water, defer=defer):
+                pool = self._pool(size=3, low_water=low_water, quiet_window_s=0.0,
+                                  debt_defer_s=0.025, defer_debt_at_low_water=defer)
+                pool._activated = True
+                pool._ready.extend((rid, None, None, None) for rid in ("long", "fresh", "spare"))
+                clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100.0, 110.0]))
+                with mock.patch.object(slots, "time", clock):
+                    long_run = pool.acquire()[0]
+                    fresh = pool.acquire()[0]
+                self.assertAlmostEqual(pool._mint_wait_locked(110.005), 0.020)
+                pool.release_debt(fresh)
+                self.assertEqual(pool._in_flight, {long_run: 100.0})
+                self.assertEqual(pool._mint_wait_locked(110.006), 0.0)
 
     def test_empty_pool_waits_until_all_fresh_debt_is_released(self):
         pool = self._pool(size=2, low_water=0, quiet_window_s=0.0, debt_defer_s=5.0, defer_debt_at_low_water=True)
@@ -189,6 +258,20 @@ class SlotPoolTests(unittest.TestCase):
                 pool.begin_publish()
                 pool.end_publish()
                 self.assertEqual(wake.call_count, int(notify))
+
+    def test_end_publish_wakes_worker_sleeping_past_newest_debt_deadline(self):
+        for publish_defer, notify in ((2.0, False), (3.0, False), (4.0, True)):
+            pool = self._pool(low_water=0, publish_defer_s=publish_defer, debt_defer_s=5.0)
+            pool._ready.append(("spare", None, None, None))
+            pool._in_flight.update({"long": 90.0, "fresh": 100.0})  # newest debt expires at 105
+            clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[102.0, 103.0]))
+            with (self.subTest(publish_defer=publish_defer), mock.patch.object(slots, "time", clock),
+                  mock.patch.object(pool._cond, "notify_all") as wake):
+                pool.begin_publish()
+                self.assertEqual(pool._mint_wait_locked(102.0), publish_defer)
+                pool.end_publish()
+                self.assertEqual(wake.call_count, int(notify))
+                self.assertEqual(pool._mint_wait_locked(103.0), 2.0)
 
     def test_only_last_publisher_wakes_workers_that_can_progress(self):
         now = 100.0
@@ -256,22 +339,15 @@ class SlotPoolTests(unittest.TestCase):
 
 class LauncherAndFlusherTests(unittest.TestCase):
     def test_cold_imports_and_lazy_fastpath(self):
-        code = """
-import importlib, sys
-sys.path.insert(0, sys.argv[1])
+        _run_cold("""
+import importlib
 from recursion_core.daemon import _in_process_launcher as launcher
 assert launcher._FASTPATH_MOD is None
 assert 'recursion_core.daemon._inproc_fastpath' not in sys.modules
 for module in sys.argv[2:]:
     importlib.import_module('recursion_core.daemon.' + module)
     assert 'ctypes' not in sys.modules, module
-"""
-        core = Path(__file__).resolve().parents[3]
-        modules = ("_win32_qos", "_win32_run_slots", "_win32_result_publish", "_inproc_fastpath",
-                   "_ephem_sqlite_flusher")
-        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(core), *modules],
-                                capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
+""", "_win32_qos", "_win32_run_slots", "_win32_result_publish", "_inproc_fastpath", "_ephem_sqlite_flusher")
 
     def test_fastpath_caches_first_import(self):
         with mock.patch.object(launcher, "_FASTPATH_MOD", None):
@@ -279,7 +355,7 @@ for module in sys.argv[2:]:
             with mock.patch.object(daemon, "_inproc_fastpath", object()):
                 self.assertIs(launcher._fastpath(), fp)
 
-    def test_background_qos_precedes_two_batches_even_if_it_raises(self):
+    def test_normal_priority_worker_qos_precedes_two_batches_even_if_it_raises(self):
         for fails in (False, True):
             for stdout in (False, True):
                 with self.subTest(fails=fails, stdout=stdout):
@@ -288,7 +364,7 @@ for module in sys.argv[2:]:
     def _exercise_worker(self, stdout, fails):
         events = queue.Queue()
 
-        def tune():
+        def tune(*, elevate_priority):
             events.put(("qos", threading.current_thread().name))
             if fails:
                 raise RuntimeError("QoS unavailable")
@@ -299,7 +375,8 @@ for module in sys.argv[2:]:
             return True
 
         name = "inproc-stdout-flush" if stdout else "ephem-sqlite-flush"
-        with (mock.patch.object(qos, "apply_win32_background_qos", side_effect=tune) as apply,
+        with (mock.patch.object(qos, "apply_win32_worker_qos", side_effect=tune) as apply,
+              mock.patch.object(qos, "apply_win32_background_qos") as background,
               mock.patch.object(fp, "_write_stdout_safe", write)):
             if stdout:
                 flusher = fp._CoalescedStdoutFlusher(batch_size=1)
@@ -320,7 +397,58 @@ for module in sys.argv[2:]:
                     flusher.close()
                 else:
                     flusher.join(flusher.begin_close())
-            apply.assert_called_once_with()
+            apply.assert_called_once_with(elevate_priority=False)
+            background.assert_not_called()
+
+    def test_busy_stdout_backs_off_through_budget_and_resets_when_idle(self):
+        flusher = fp._CoalescedStdoutFlusher(quiet_s=0.08, max_wait_s=1.5, publish_yield_s=0.002,
+                                            publish_busy=lambda: True)
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+
+        def advance(timeout):
+            nonlocal now
+            self.assertGreater(timeout, 0.0)
+            now += timeout
+
+        with flusher._cond, mock.patch.object(flusher._cond, "wait", side_effect=advance) as wait:
+            flusher._first_ts = clock.monotonic()
+            while flusher._yield_to_publish_locked(clock.monotonic()):
+                self.assertLessEqual(wait.call_count, 12)
+            self.assertAlmostEqual(now, 101.5)
+            delays = [call.args[0] for call in wait.call_args_list]
+            self.assertEqual(delays[:-1], [0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128] + [0.25] * 4)
+            self.assertAlmostEqual(delays[-1], 0.246)
+            self.assertEqual(flusher._yield_step, 0.002)
+
+            flusher._first_ts = clock.monotonic()
+            self.assertTrue(flusher._yield_to_publish_locked(clock.monotonic()))
+            wait.assert_called_with(0.002)
+            self.assertEqual(flusher._yield_step, 0.004)
+            flusher._publish_busy = lambda: False
+            self.assertFalse(flusher._yield_to_publish_locked(clock.monotonic()))
+            self.assertEqual(flusher._yield_step, 0.002)
+
+    def test_busy_stdout_worker_writes_at_budget_with_bounded_waits(self):
+        flusher = fp._CoalescedStdoutFlusher(quiet_s=0.005, max_wait_s=0.12, publish_yield_s=0.002,
+                                            publish_busy=lambda: True)
+        landed = queue.Queue()
+
+        def write(key, payload, opener):
+            landed.put((time.monotonic(), key, payload))
+            return True
+
+        with (mock.patch.object(fp, "_write_stdout_safe", write),
+              mock.patch.object(flusher._cond, "wait", wraps=flusher._cond.wait) as wait):
+            try:
+                start = time.monotonic()
+                self.assertTrue(flusher.enqueue("run-a", b"delta"))
+                written, key, payload = landed.get(timeout=3)
+            finally:
+                flusher.close()
+            self.assertEqual((key, payload), ("run-a", b"delta"))
+            self.assertGreaterEqual(written, start + 0.12)
+            self.assertLessEqual(wait.call_count, 10)
 
 
 class RenameTests(unittest.TestCase):

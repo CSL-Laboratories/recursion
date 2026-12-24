@@ -216,6 +216,7 @@ class _CoalescedStdoutFlusher:
         # yields briefly while publish_busy() reports hot path activity, never past the max_wait_s budget.
         self._max_dirs_per_cycle, self._publish_busy = max(1, int(max_dirs_per_cycle)), publish_busy
         self._publish_yield_s = max(0.0, float(publish_yield_s))
+        self._yield_step = self._publish_yield_s
         self._dir_opener, self._on_flushed = dir_opener, on_flushed
         self._write_lock, self._cond = threading.Lock(), threading.Condition(threading.Lock())
         self._pending: dict[str, list[Any]] = {}  # key -> [bytes, first_seq, last_seq, finalized, first_ts], FIFO
@@ -375,21 +376,23 @@ class _CoalescedStdoutFlusher:
 
     def _run(self) -> None:
         try:
-            from ._win32_qos import apply_win32_background_qos
-            apply_win32_background_qos()
+            from ._win32_qos import apply_win32_worker_qos
+            apply_win32_worker_qos(elevate_priority=False)
         except Exception:  # noqa: BLE001
             pass
         me = threading.current_thread()
         while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:
                 while True:
-                    if self._thread is not me or (self._closed and not self._pending): return
-                    if self._closed: break
+                    if self._thread is not me: return
                     if not self._pending:
+                        self._yield_step = self._publish_yield_s
+                        if self._closed: return
                         if not self._cond.wait(self._idle_exit_s) and not self._pending and not self._closed:
                             self._thread = None
                             return
                         continue
+                    if self._closed: break
                     now = time.monotonic()
                     if self._batch_ready_locked(now):
                         if self._yield_to_publish_locked(now): continue
@@ -397,8 +400,10 @@ class _CoalescedStdoutFlusher:
                     self._cond.wait(max(0.0, min(self._last_ts + self._quiet_s, self._first_ts + self._max_wait_s) - now))
             with self._write_lock:  # taken only after the wait above: never held while sleeping
                 with self._cond:
-                    if self._thread is not me or (self._closed and not self._pending): return
-                    if not self._pending: continue
+                    if self._thread is not me: return
+                    if not self._pending:
+                        self._yield_step = self._publish_yield_s
+                        continue
                     if self._closed:  # one key per write: a close() that gave up never leaves a large batch behind
                         batch = self._pop_oldest_locked(1)
                     elif self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
@@ -406,19 +411,27 @@ class _CoalescedStdoutFlusher:
                         self._first_ts = 0.0  # drain() and backpressure write everything now
                     else:  # an ordinary background cycle stays short: the oldest dirs first, the rest next cycle
                         batch = self._pop_oldest_locked(self._max_dirs_per_cycle)
+                    self._yield_step = self._publish_yield_s
                     self._start_locked(batch)
                     if self._drain_waiters: self._cond.notify_all()  # budget freed: wake backpressured callers
                 self._write_batch_locked(batch)
 
     def _yield_to_publish_locked(self, now: float) -> bool:
-        """Wait briefly (True) while the hot path is busy and the oldest bytes still have deferral budget."""
+        """Back off while the hot path is busy, bounded by the oldest bytes' deferral budget."""
         busy_fn = self._publish_busy
-        if self._drain_waiters or self._closed or busy_fn is None or self._publish_yield_s <= 0.0: return False
+        if self._drain_waiters or self._closed or busy_fn is None or self._publish_yield_s <= 0.0:
+            self._yield_step = self._publish_yield_s
+            return False
         try: busy = bool(busy_fn())
         except Exception: busy = False  # noqa: BLE001 - a broken probe never delays a flush
         budget_end = self._first_ts + self._max_wait_s
-        if not busy or now >= budget_end: return False
-        self._cond.wait(min(self._publish_yield_s, budget_end - now))
+        if not busy or now >= budget_end:
+            self._yield_step = self._publish_yield_s
+            return False
+        step = self._yield_step if self._yield_step > 0.0 else self._publish_yield_s
+        cap = max(self._publish_yield_s, 0.25)
+        self._yield_step = min(cap, step * 2.0)
+        self._cond.wait(min(step, budget_end - now))
         return True
 
     def _retire_failed_locked(self, key: str) -> None:

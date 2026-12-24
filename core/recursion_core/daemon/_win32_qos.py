@@ -123,9 +123,8 @@ def process_qos_applied() -> bool | None:
         return _APPLIED
 
 
-def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
-    """Best-effort opt-out of EcoQoS (ThreadPowerThrottling) + optional THREAD_PRIORITY_ABOVE_NORMAL
-    for a dedicated worker thread. No-op returning False on non-Windows or on API error; never raises."""
+def _apply_thread_qos(priority: int | None) -> bool:
+    """Opt the current thread out of EcoQoS and optionally set its priority."""
     ctypes = _win32_ctypes()
     if ctypes is None:
         return False
@@ -148,50 +147,33 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
         qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
     except (OSError, AttributeError, ValueError):
         qos_ok = False
-    if not elevate_priority:
+    if priority is None:
         return qos_ok
     try:
         set_priority = kernel32.SetThreadPriority
         set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
         set_priority.restype = ctypes.c_int
-        prio_ok = bool(set_priority(handle, _THREAD_PRIORITY_ABOVE_NORMAL))
+        prio_ok = bool(set_priority(handle, priority))
     except (OSError, AttributeError, ValueError):
         prio_ok = False
     return qos_ok and prio_ok
+
+
+def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
+    """Opt out of EcoQoS and optionally raise the worker to THREAD_PRIORITY_ABOVE_NORMAL.
+
+    Return False on non-Windows or on API failure. Disabling elevation leaves priority unchanged.
+    """
+    return _apply_thread_qos(_THREAD_PRIORITY_ABOVE_NORMAL if elevate_priority else None)
 
 
 def apply_win32_background_qos() -> bool:
-    """Yield CPU priority on a flusher thread but opt out of EcoQoS to keep lock holds short."""
-    ctypes = _win32_ctypes()
-    if ctypes is None:
-        return False
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_current = kernel32.GetCurrentThread
-        get_current.argtypes = ()
-        get_current.restype = ctypes.c_void_p
-        handle = get_current()
-        if not handle:
-            return False
-    except (OSError, AttributeError, ValueError):
-        return False
-    try:
-        set_info = kernel32.SetThreadInformation
-        set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
-        set_info.restype = ctypes.c_int
-        state_type = _power_throttling_state_type()
-        state = state_type(1, 1, 0)
-        qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
-    except (OSError, AttributeError, ValueError):
-        qos_ok = False
-    try:
-        set_priority = kernel32.SetThreadPriority
-        set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
-        set_priority.restype = ctypes.c_int
-        prio_ok = bool(set_priority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
-    except (OSError, AttributeError, ValueError):
-        prio_ok = False
-    return qos_ok and prio_ok
+    """Opt out of EcoQoS and set THREAD_PRIORITY_BELOW_NORMAL only for lock-free background threads.
+
+    Never use this on threads that hold locks shared with RPC or engine hot paths.
+    Windows user-mode locks do not inherit priority.
+    """
+    return _apply_thread_qos(_THREAD_PRIORITY_BELOW_NORMAL)
 
 
 def enter_daemon_timer_tuning() -> bool:

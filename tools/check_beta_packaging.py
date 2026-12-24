@@ -3,6 +3,9 @@
 
 Run python -X utf8 -B tools/check_beta_packaging.py --help for options.
 Exit 0 on success, 1 for a failed check, 2 for usage or acquisition errors.
+
+The guard observes CPython socket audit events. Localhost depends on the host
+resolver, and non-Python child binaries are outside Python audit hooks.
 """
 from __future__ import annotations
 
@@ -24,8 +27,11 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -41,8 +47,13 @@ PRIVATE = re.compile(
     r"[a-z]:[\\/]Users[\\/]|/(?:Users|home)/[a-z0-9._-]+/|"
     r"@(?:(?:gmail|yahoo|hotmail|outlook|icloud|protonmail)\.com|proton\.me)\b", re.I,
 )
-SECRET = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|ghp_|github_pat_|sk-ant-|AKIA[0-9A-Z]{16}")
-IMPORT = "import sys, recursion_core; assert 'ctypes' not in sys.modules; print(recursion_core.__version__)"
+SECRET = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_|github_pat_|sk-ant-|sk-proj-|"
+    r"glpat-|xox[abp]-|AIza|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"
+)
+BINARY = (".so", ".pyd", ".dll", ".dylib", ".exe", ".bin", ".o", ".a", ".lib", ".class", ".jar", ".wasm")
+COLD = "assert 'socket' not in sys.modules and 'ctypes' not in sys.modules"
+IMPORT = f"import sys, recursion_core; {COLD}; print(recursion_core.__version__)"
 
 
 def _load_tool(name):
@@ -54,7 +65,7 @@ def _load_tool(name):
 
 
 REACH = _load_tool("check_wheel_reachability")
-SCOPE = _load_tool("check_public_scope") if Path(__file__).with_name("check_public_scope.py").is_file() else None
+SCOPE = _load_tool("check_public_scope")
 
 
 class Archives(NamedTuple):
@@ -100,7 +111,7 @@ def _metadata(repo, project):
 
 def _write_sdist(path, stem, files):
     # Suppress both the host timestamp and the optional filename in the gzip header.
-    with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as gz:
+    with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=3) as gz:
         with tarfile.open(fileobj=gz, mode="w") as archive:
             for name, data in sorted(files.items()):
                 member = tarfile.TarInfo(f"{stem}/{name}")
@@ -109,20 +120,43 @@ def _write_sdist(path, stem, files):
                 archive.addfile(member, io.BytesIO(data))
 
 
-def _write_wheel(path, info, files):
+def _digest(data):
+    return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+
+
+def _record(info, files):
     record = io.StringIO(newline="")
     writer = csv.writer(record, lineterminator="\n")
     for name, data in sorted(files.items()):
-        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
-        writer.writerow((name, "sha256=" + digest, len(data)))
+        writer.writerow((name, _digest(data), len(data)))
     writer.writerow((info + "/RECORD", "", ""))
-    files[info + "/RECORD"] = record.getvalue().encode("utf-8")
+    return record.getvalue().encode("utf-8")
+
+
+def _write_wheel(path, info, files):
+    files[info + "/RECORD"] = _record(info, files)
     with zipfile.ZipFile(path, "w") as wheel:
         for name, data in sorted(files.items()):
             entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
-            wheel.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+            wheel.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=3)
+
+
+def _expected_source_files(repo, backend, *, wheel=False):
+    root = repo / backend["module-root"]
+    package = root / backend["module-name"]
+    _require(package.is_dir(), "missing module directory")
+    patterns = _patterns(backend, "wheel-exclude" if wheel else "source-exclude")
+    skip = (".pyc", ".pyo", ".sh") if wheel else (".pyc", ".pyo")
+    files = set()
+    for folder, dirs, names in os.walk(package):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        prefix = Path(folder).relative_to(root if wheel else repo).as_posix() + "/"
+        for name in names:
+            if not name.endswith(skip) and not REACH.is_excluded(prefix + name, patterns):
+                files.add(prefix + name)
+    return files
 
 
 def build_stdlib(repo: Path, dist: Path, config: dict) -> None:
@@ -146,22 +180,11 @@ def build_stdlib(repo: Path, dist: Path, config: dict) -> None:
     source = {"PKG-INFO": metadata}
     for name in ("pyproject.toml", project["readme"], *backend["source-include"]):
         source[name] = (repo / name).read_bytes()
-    source_exclude = _patterns(backend, "source-exclude")
-    wheel_exclude = _patterns(backend, "wheel-exclude")
-    package = root / backend["module-name"]
-    _require(package.is_dir(), "missing module directory")
-    for folder, dirs, names in os.walk(package):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
-        for name in names:
-            if name.endswith((".pyc", ".pyo")):
-                continue
-            path = Path(folder) / name
-            src = path.relative_to(repo).as_posix()
-            rel = path.relative_to(root).as_posix()
-            if not REACH.is_excluded(src, source_exclude):
-                source[src] = path.read_bytes()
-            if not name.endswith(".sh") and not REACH.is_excluded(rel, wheel_exclude):
-                wheel[rel] = source[src] if src in source else path.read_bytes()
+    for name in _expected_source_files(repo, backend):
+        source[name] = (repo / name).read_bytes()
+    for name in _expected_source_files(repo, backend, wheel=True):
+        src = backend["module-root"] + "/" + name
+        wheel[name] = source[src] if src in source else (root / name).read_bytes()
     dist.mkdir(parents=True, exist_ok=True)
     _write_sdist(dist / (stem + ".tar.gz"), stem, source)
     _write_wheel(dist / (stem + "-py3-none-any.whl"), info, wheel)
@@ -197,10 +220,15 @@ def _compatible_uv(uv, config):
 
 
 def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
+    incompatible = "no compatible uv executable for " + config["build-system"]["requires"][0]
     if dist_dir is not None:
+        _require(not require_uv, "--dist-dir cannot be combined with --require-uv")
+        _require(uv is None or _compatible_uv(uv, config), incompatible)
         return _locate(Path(dist_dir).resolve(), "prebuilt")
     dist = tmp / "dist"
-    uv = uv or os.environ.get("RECURSION_PACKAGING_UV") or shutil.which("uv")
+    explicit = uv is not None
+    if not explicit:
+        uv = os.environ.get("RECURSION_PACKAGING_UV") or shutil.which("uv")
     if uv:
         uv = shutil.which(uv) or str(Path(uv).resolve())
     if _compatible_uv(uv, config):
@@ -211,7 +239,7 @@ def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
         )
         _require(result.returncode == 0, "offline uv build failed: " + result.stderr[-1000:])
         return _locate(dist, "uv")
-    _require(not require_uv, "no compatible uv executable for " + config["build-system"]["requires"][0])
+    _require(not (require_uv or explicit), incompatible)
     build_stdlib(repo, dist, config)
     return _locate(dist, "stdlib-fallback")
 
@@ -223,36 +251,58 @@ def _tar_bytes(archive, name):
         return data.read()
 
 
-def metadata_parity(archives, project):
+def _requirement(value):
+    value = re.sub(r"\s*;\s*", "; ", value)
+    return re.sub(r"""extra\s*==\s*(['"])([\w.-]+)\1$""", r"extra == '\2'", value)
+
+
+def metadata_parity(archives, project, repo):
     stem = _stem(project)
     _require(archives.wheel.name == stem + "-py3-none-any.whl" and archives.sdist.name == stem + ".tar.gz",
              "archive names disagree with the pure-Python distribution name or version")
     with zipfile.ZipFile(archives.wheel) as wheel, tarfile.open(archives.sdist, "r:gz") as source:
         raw = wheel.read(stem + ".dist-info/METADATA")
         _require(raw == _tar_bytes(source, stem + "/PKG-INFO"), "METADATA and PKG-INFO differ")
-    text = raw.decode("utf-8")
-    headers = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
+    head, body = raw.split(b"\n\n", 1)
+    headers = BytesParser(policy=policy.default).parsebytes(head, headersonly=True)
     _require(not headers.defects, "invalid metadata headers")
+    _require("Author-email" not in headers and "Maintainer-email" not in headers, "email header in metadata")
+    # Scan the original text and decoded values, including encoded or folded headers.
+    _scan("metadata", raw + b"\n" + "\n".join(headers.values()).encode("utf-8"))
+    readme = project["readme"]
+    _require(body.decode("utf-8") == (repo / readme).read_text(encoding="utf-8"), "README body differs")
     _require(project["name"] == "csl-recursion" and project["requires-python"] == ">=3.12",
              "unexpected project name or Python requirement")
-    for key, value in (("Name", project["name"]), ("Version", project["version"]),
-                       ("Requires-Python", project["requires-python"]), ("License-Expression", "Apache-2.0")):
-        _require(headers.get_all(key) == [value], f"invalid {key}")
-    _require(set(LEGAL) <= set(headers.get_all("License-File", [])), "missing License-File")
-    _require(headers.get("Summary", "").strip(), "missing Summary")
-    _require("Development Status :: 4 - Beta" in headers.get_all("Classifier", []), "missing beta classifier")
-    urls = [s.partition(",")[2].strip() for s in headers.get_all("Project-URL", [])]
-    _require(URL in urls, "missing repository Project-URL")
+    _require(project["description"].strip(), "missing Summary")
+    _require(project["license"] == "Apache-2.0" and set(LEGAL) <= set(project["license-files"]),
+             "invalid license or missing License-File")
+    classifiers = project["classifiers"]
+    _require("Development Status :: 4 - Beta" in classifiers and
+             not any(c.startswith("License ::") for c in classifiers), "invalid classifiers")
     _require(project["dependencies"] == [], "project has runtime dependencies")
-    for dep in headers.get_all("Requires-Dist", []):
-        _require(re.fullmatch(r"""[^;]+;\s*extra\s*==\s*(['"])[\w.-]+\1\s*""", dep),
-                 "Requires-Dist must be gated by an extra")
-    _require("Author-email" not in headers and "Maintainer-email" not in headers, "email header in metadata")
-    # Check both raw bytes decoded as UTF-8 and any encoded/folded header values.
-    text += "\n" + "\n".join(str(v) for v in headers.values())
-    _require(not PRIVATE.search(text), "private path or email in metadata")
-    _require(not SECRET.search(text), "credential marker in metadata")
-    _require(SCOPE is None or not SCOPE.PATTERN.search(text), "public scope violation in metadata")
+    extras = project["optional-dependencies"]
+    expected = {
+        "Metadata-Version": ["2.4"], "Name": [project["name"]], "Version": [project["version"]],
+        "Summary": [project["description"]], "Author": [", ".join(a["name"] for a in project["authors"])],
+        "License-Expression": [project["license"]], "License-File": project["license-files"],
+        "Classifier": classifiers, "Requires-Python": [project["requires-python"]],
+        "Provides-Extra": list(extras),
+    }
+    if readme.endswith(".md"):
+        expected["Description-Content-Type"] = ["text/markdown"]
+    _require(set(headers.keys()) <= {*expected, "Project-URL", "Requires-Dist"}, "unexpected metadata header")
+    for key, values in expected.items():
+        _require(sorted(headers.get_all(key, [])) == sorted(values), f"invalid {key}")
+    pairs = []
+    for value in headers.get_all("Project-URL", []):
+        label, sep, url = value.partition(",")
+        _require(sep, "invalid Project-URL")
+        pairs.append((label.strip(), url.strip()))
+    _require(sorted(pairs) == sorted(project["urls"].items()) and URL in [u for _, u in pairs],
+             "invalid Project-URL")
+    deps = project["dependencies"] + [f"{dep}; extra == '{k}'" for k, items in extras.items() for dep in items]
+    _require(sorted(map(_requirement, headers.get_all("Requires-Dist", []))) == sorted(map(_requirement, deps)),
+             "invalid Requires-Dist")
 
 
 # These runtime detectors contain literal prefix strings. Match only their exact declarations
@@ -262,18 +312,30 @@ _PREFIX_DECLARATIONS = {
     "recursion_core/routes/prompt_cache_plan.py": 'SUBSCRIPTION_MARKS = ("sk-ant-oat", "oauth")',
     "recursion_core/subscription_routes/policy.py": '_OAUTH_PREFIXES = ("sk-ant-oat",)',
     "recursion_core/setup/value_rule.py":
-        '    "sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",',
+        '    "sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",\n'
+        '    "glpat-", "xoxa-", "xoxb-", "xoxp-", "xoxs-", "aiza", "hf_", "npm_",',
 }
 
 
 def _has_secret(name, data):
-    text = SCOPE.decode(data) if SCOPE else data.decode("utf-8", "replace")
+    text = SCOPE.decode(data) if isinstance(data, bytes) else data
+    name = name.removeprefix("core/")
     if name in _PREFIX_DECLARATIONS:
         declaration = "\n" + _PREFIX_DECLARATIONS[name] + "\n"
         text = text.replace("\r\n", "\n").replace(declaration, "\n", 1)
     return SECRET.search(text)
 
 
+# A source file usually occurs in both archives. Reuse only exact name and byte matches.
+@lru_cache(maxsize=512)
+def _scan(name, data):
+    text = SCOPE.decode(data)
+    _require(not _has_secret(name, text), f"credential marker in {name}")
+    _require(not PRIVATE.search(text), f"private path or email in {name}")
+    _require(not SCOPE.PATTERN.search(text), f"public scope violation in {name}")
+
+
+@lru_cache(maxsize=1024)
 def _excluded(name, patterns):
     parts = name.lower().split("/")
     base = parts[-1]
@@ -285,102 +347,207 @@ def _excluded(name, patterns):
             or REACH.is_excluded(name, patterns))
 
 
-def _check_wheel(wheel, repo, config, info):
-    names = wheel.namelist()
-    _require(len(names) == len(set(names)), "duplicate wheel member")
-    _require({n.split("/")[0] for n in names} == {"recursion_core", info}, "unexpected wheel top level")
-    patterns = _patterns(config["tool"]["uv"]["build-backend"], "wheel-exclude")
-    for name in names:
-        rel = name.removesuffix("/")
-        _require("\\" not in name and not {"", ".", ".."}.intersection(rel.split("/")), "invalid wheel path")
-        _require(not _excluded(rel, patterns), f"excluded wheel member: {name}")
-        _require(not _has_secret(name, wheel.read(name)), f"credential marker in wheel member: {name}")
+def _valid_path(name):
+    return "\\" not in name and not {"", ".", ".."}.intersection(name.split("/"))
 
+
+def _check_record(files, record):
+    seen = set()
+    for row in csv.reader(io.StringIO(files[record].decode("utf-8"), newline=""), strict=True):
+        _require(len(row) == 3, "invalid RECORD row")
+        name, digest, size = row
+        _require(name not in seen and name in files, f"duplicate or unknown RECORD path: {name}")
+        seen.add(name)
+        expected = ("", "") if name == record else (_digest(files[name]), str(len(files[name])))
+        _require((digest, size) == expected, f"invalid RECORD digest or size: {name}")
+    _require(seen == set(files), "incomplete RECORD")
+
+
+def _check_wheel(wheel, repo, config, info):
+    backend = config["tool"]["uv"]["build-backend"]
+    patterns = _patterns(backend, "wheel-exclude")
+    files, seen = {}, set()
+    for entry in wheel.infolist():
+        # On Windows zipfile converts backslashes to slashes in filename.
+        name = entry.orig_filename
+        rel = name.removesuffix("/")
+        _require(name == entry.filename and _valid_path(rel), "invalid wheel path")
+        _require(rel.lower() not in seen, f"duplicate wheel member: {name}")
+        seen.add(rel.lower())
+        _require(not _excluded(rel, patterns), f"excluded wheel member: {name}")
+        _require(not rel.lower().endswith(BINARY), f"binary wheel member: {name}")
+        if entry.is_dir():
+            continue
+        _require(name.startswith(("recursion_core/", info + "/")), "unexpected wheel top level")
+        files[name] = wheel.read(entry)
+        _scan(name, files[name])
+
+    prefix = info + "/"
+    required = {"METADATA", "WHEEL", "RECORD", "entry_points.txt"}
+    required.update("licenses/" + name for name in config["project"]["license-files"])
+    _require({n[len(prefix):] for n in files if n.startswith(prefix)} == required, "incorrect dist-info files")
+    _check_record(files, prefix + "RECORD")
+    headers = BytesParser(policy=policy.default).parsebytes(files[prefix + "WHEEL"], headersonly=True)
+    _require(not headers.defects, "invalid WHEEL headers")
+    for key, value in (("Wheel-Version", "1.0"), ("Root-Is-Purelib", "true"), ("Tag", "py3-none-any")):
+        _require(headers.get_all(key) == [value], f"invalid WHEEL {key}")
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
-    parser.read_string(wheel.read(info + "/entry_points.txt").decode("utf-8"))
-    scripts = dict(parser["console_scripts"])
-    _require(scripts == config["project"]["scripts"] == SCRIPTS, "incorrect console_scripts")
+    parser.read_string(files[prefix + "entry_points.txt"].decode("utf-8"))
+    _require(set(parser.sections()) == {"console_scripts"} and not parser.defaults(), "invalid entry point groups")
+    _require(dict(parser["console_scripts"]) == config["project"]["scripts"] == SCRIPTS, "incorrect console_scripts")
+
+    package = {name for name in files if name.startswith("recursion_core/")}
+    _require(package == _expected_source_files(repo, backend, wheel=True), "wheel package files differ from repo")
     for name in LEGAL:
         expected = (repo / name).read_bytes()
-        for prefix in ("recursion_core/", info + "/licenses/"):
-            _require(wheel.read(prefix + name) == expected, f"wheel {prefix}{name} differs from repo")
+        for path in ("recursion_core/" + name, prefix + "licenses/" + name):
+            _require(files[path] == expected, f"wheel {path} differs from repo")
+    for name in package:
+        _require(files[name] == (repo / backend["module-root"] / name).read_bytes(), f"wheel {name} differs from repo")
 
 
 def _check_sdist(source, repo, config, stem):
-    patterns = _patterns(config["tool"]["uv"]["build-backend"], "source-exclude")
-    files = set()
+    backend = config["tool"]["uv"]["build-backend"]
+    patterns = _patterns(backend, "source-exclude")
+    readme = config["project"]["readme"]
+    required = {"PKG-INFO", "pyproject.toml", readme, *backend["source-include"]}
+    core_files, root_files, seen = {}, {}, set()
     for member in source:
-        top, _, rel = member.name.partition("/")
-        _require(top == stem and "\\" not in rel and ".." not in rel.split("/"), "invalid sdist path")
+        _require((member.isfile() or member.isdir()) and not member.linkname, "unsafe sdist member type")
+        if member.isdir() and member.name == stem:
+            continue
+        rel = member.name[len(stem) + 1:].rstrip("/")
+        _require(member.name.startswith(stem + "/") and _valid_path(rel), "invalid sdist path")
+        if member.isdir():
+            continue
+        _require(rel.lower() not in seen, f"duplicate sdist member: {rel}")
+        seen.add(rel.lower())
+        with source.extractfile(member) as handle:
+            data = handle.read()
+        _scan(rel.removeprefix("core/"), data)
         if rel.startswith("core/"):
             _require(not _excluded(rel, patterns), f"excluded sdist member: {rel}")
-        if member.isfile():
-            _require(rel not in files, f"duplicate sdist member: {rel}")
-            files.add(rel)
-    missing = {"pyproject.toml", "README.md", "PKG-INFO", *LEGAL} - files
+            core_files[rel] = data
+        else:
+            _require(rel in required or rel == "pyproject.toml.orig", f"unexpected sdist member: {rel}")
+            root_files[rel] = data
+    missing = required - root_files.keys()
     _require(not missing, f"missing sdist files: {sorted(missing)}")
     for name in LEGAL:
-        _require(_tar_bytes(source, stem + "/" + name) == (repo / name).read_bytes(),
+        _require(root_files[name] == (repo / name).read_bytes(), f"sdist {name} differs from repo")
+    for name in {readme, "pyproject.toml", "pyproject.toml.orig"} & root_files.keys():
+        expected = (repo / name.removesuffix(".orig")).read_bytes()
+        _require(root_files[name].replace(b"\r\n", b"\n") == expected.replace(b"\r\n", b"\n"),
                  f"sdist {name} differs from repo")
+    _require(set(core_files) == _expected_source_files(repo, backend), "sdist core files differ from repo")
+    for name, data in core_files.items():
+        _require(data == (repo / name).read_bytes(), f"sdist {name} differs from repo")
 
 
-def wheel_contents_and_reachability(archives, repo, config):
+def wheel_contents_and_reachability(archives, repo, config, reach_report=None):
     stem = _stem(config["project"])
     with zipfile.ZipFile(archives.wheel) as wheel, tarfile.open(archives.sdist, "r:gz") as source:
         _check_wheel(wheel, repo, config, stem + ".dist-info")
         _check_sdist(source, repo, config, stem)
         modules = {name for name in wheel.namelist() if name.endswith(".py")}
-    report = REACH.scan_repo(str(repo))
+    report = REACH.scan_repo(str(repo)) if reach_report is None else reach_report
     _require(report.ok, f"wheel reachability failed: {report.as_dict()}")
     _require(modules == set(report.reachable), "wheel modules differ from reachable repo modules")
     return {"reachable_count": len(modules)}
 
 
 _GUARD = r'''
-import socket
-
-_connect = socket.socket.connect
-_connect_ex = socket.socket.connect_ex
-_create_connection = socket.create_connection
-_sendto = socket.socket.sendto
+import sys
 
 
-def _check(method, address, sock=None):
-    if isinstance(address, tuple) and address and address[0] in ("127.0.0.1", "::1", "localhost"):
+def _is_loopback_host(host):
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "ignore")
+    return isinstance(host, str) and host.lower() in ("127.0.0.1", "::1", "localhost")
+
+
+def _is_loopback_addr(sock, addr):
+    if isinstance(addr, tuple) and addr:
+        return _is_loopback_host(addr[0])
+    if sock is not None and isinstance(addr, (str, bytes)):
+        af_unix = getattr(sys.modules.get("_socket"), "AF_UNIX", None)
+        return af_unix is not None and getattr(sock, "family", None) == af_unix
+    return False
+
+
+def _audit(event, args):
+    if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
+        sock = args[0] if args else None
+        addr = args[1] if len(args) > 1 else None
+        if event == "socket.sendmsg" and addr is None:
+            af_unix = getattr(sys.modules.get("_socket"), "AF_UNIX", None)
+            if sock is not None and af_unix is not None and getattr(sock, "family", None) == af_unix:
+                return
+            try:
+                peer = sock.getpeername() if sock is not None else None
+            except OSError:
+                peer = None
+            allowed = _is_loopback_addr(sock, peer)
+        else:
+            allowed = _is_loopback_addr(sock, addr)
+    elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+        # gethostbyname_ex shares gethostbyname. getfqdn uses gethostbyaddr.
+        addr = args[0] if args else None
+        allowed = _is_loopback_host(addr)
+    elif event == "socket.getnameinfo":
+        addr = args[0] if args else None
+        allowed = isinstance(addr, tuple) and addr and _is_loopback_host(addr[0])
+    else:
         return
-    if (sock is not None and sock.family == getattr(socket, "AF_UNIX", None)
-            and isinstance(address, (str, bytes))):
-        return
-    with open(LOG, "a", encoding="ascii") as handle:
-        handle.write(method + " " + ascii(address) + "\n")
-    raise RuntimeError("blocked outbound " + method)
+    if not allowed:
+        with open(LOG, "a", encoding="ascii") as handle:
+            handle.write(f"{event} {ascii(addr)}\n")
+        raise RuntimeError("blocked outbound " + event)
 
 
-def connect(self, address):
-    _check("connect", address, self)
-    return _connect(self, address)
+sys.addaudithook(_audit)
+
+# CPython may resolve a hostname in its sockaddr converter before issuing the
+# socket audit event. Submit those addresses to the same hook before conversion.
+# Numeric addresses still exercise CPython's own events. Keep socket.py cold.
+import _socket
 
 
-def connect_ex(self, address):
-    _check("connect_ex", address, self)
-    return _connect_ex(self, address)
+class _GuardedSocket(_socket.socket):
+    __slots__ = ()
+
+    def _before_resolution(self, event, addr):
+        if isinstance(addr, tuple) and addr:
+            try:
+                _socket.inet_pton(self.family, addr[0])
+            except (OSError, ValueError, TypeError):
+                sys.audit(event, self, addr)
+
+    def connect(self, addr, /):
+        self._before_resolution("socket.connect", addr)
+        return super().connect(addr)
+
+    def connect_ex(self, addr, /):
+        self._before_resolution("socket.connect", addr)
+        return super().connect_ex(addr)
+
+    def bind(self, addr, /):
+        self._before_resolution("socket.bind", addr)
+        return super().bind(addr)
+
+    def sendto(self, data, *args):
+        if args:
+            self._before_resolution("socket.sendto", args[-1])
+        return super().sendto(data, *args)
+
+    if hasattr(_socket.socket, "sendmsg"):
+        def sendmsg(self, buffers, ancdata=(), flags=0, address=None, /):
+            self._before_resolution("socket.sendmsg", address)
+            return super().sendmsg(buffers, ancdata, flags, address)
 
 
-def create_connection(address, *args, **kwargs):
-    _check("create_connection", address)
-    return _create_connection(address, *args, **kwargs)
-
-
-def sendto(self, data, *args):
-    _check("sendto", args[-1], self)
-    return _sendto(self, data, *args)
-
-
-socket.socket.connect = connect
-socket.socket.connect_ex = connect_ex
-socket.create_connection = create_connection
-socket.socket.sendto = sendto
+_socket.socket = _GuardedSocket
 with open(LOADED, "w", encoding="ascii") as handle:
     handle.write("ready\n")
 '''
@@ -419,11 +586,11 @@ def _executable(tmp, name):
 
 def _install(wheel, tmp, cwd, env):
     venv = [sys.executable, "-m", "venv"]
-    install = ["--no-deps", "--no-index", "--no-cache-dir", "-q", wheel]
+    install = ["--no-deps", "--no-index", "--no-cache-dir", "--no-compile", "-q", wheel]
     python = _executable(tmp, "python")
     created = _run([*venv, "--without-pip", tmp / "venv"], cwd, env, check=False)
     if created.returncode == 0:
-        fast = _run([sys.executable, "-m", "pip", "install", "--python", python, *install],
+        fast = _run([sys.executable, "-m", "pip", "--python", python, "install", *install],
                     cwd, env, check=False)
         if fast.returncode == 0:
             return
@@ -434,7 +601,8 @@ def _install(wheel, tmp, cwd, env):
 def isolated_venv_smoke(wheel, tmp, cwd, version):
     env = _clean_env()
     _install(wheel, tmp, cwd, env)
-    for name in SCRIPTS:
+
+    def check_script(name):
         script = _executable(tmp, name)
         _require(script.is_file() and os.access(script, os.X_OK), f"missing executable: {name}")
         help_text = _run([script, "--help"], cwd, env).stdout
@@ -444,6 +612,9 @@ def isolated_venv_smoke(wheel, tmp, cwd, version):
             _require("install" in help_text and "serve" in help_text, f"unexpected {name} help")
             answer = _run([script, "--version"], cwd, env)
             _require((answer.stdout, answer.stderr) == (version + "\n", ""), f"unexpected {name} version")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_script, SCRIPTS))
     python = _executable(tmp, "python")
     answer = _run([python, "-I", "-c", IMPORT], cwd, env)
     _require(answer.stdout == version + "\n", "unexpected installed package version")
@@ -451,27 +622,35 @@ def isolated_venv_smoke(wheel, tmp, cwd, version):
     _require(absent.returncode != 0 and "ModuleNotFoundError" in absent.stderr, "tests import did not fail as expected")
 
 
-def zero_outbound_network(tmp, cwd, version):
-    guard, log = tmp / "guard", tmp / "blocked.log"
-    loaded = write_network_guard(guard, log)
-    env = dict(_clean_env(), PYTHONPATH=str(guard))
+def zero_outbound_network(tmp, cwd, version, probes=None):
     python = _executable(tmp, "python")
     alias = _executable(tmp, "recursion")
-    probes = [
-        ([python, "-B", "-c", IMPORT], version + "\n"),
-        ([python, "-B", "-c", "import sys, recursion_core._entrypoints; assert 'ctypes' not in sys.modules"], ""),
-        ([alias, "--help"], None),
-        ([_executable(tmp, "recursiond"), "--help"], None),
-        ([alias, "--version"], version + "\n"),
-        ([python, "-B", "-m", "recursion_core._entrypoints", "--help"], None),
-    ]
-    for number, (argv, expected) in enumerate(probes, 1):
+    if probes is None:
+        probes = [
+            ([python, "-B", "-c", IMPORT], version + "\n"),
+            ([python, "-B", "-c", f"import sys, recursion_core._entrypoints; {COLD}"], ""),
+            ([alias, "--help"], None),
+            ([_executable(tmp, "recursiond"), "--help"], None),
+            ([alias, "--version"], version + "\n"),
+            ([python, "-B", "-m", "recursion_core._entrypoints", "--help"], None),
+        ]
+
+    def run_probe(item):
+        number, (argv, expected) = item
+        # Separate markers and logs prevent one probe from masking another.
+        guard = tmp / f"guard-{number}"
+        log = guard / "blocked.log"
+        loaded = write_network_guard(guard, log)
         loaded.unlink(missing_ok=True)
+        env = dict(_clean_env(), PYTHONPATH=str(guard))
         answer = _run(argv, cwd, env, check=False)
         _require(loaded.is_file(), f"network guard did not start for probe {number}")
         _require(log.stat().st_size == 0, f"outbound attempt in probe {number}")
         _require(answer.returncode == 0, f"network probe {number} failed: {answer.stderr[-800:]}")
         _require(expected is None or answer.stdout == expected, f"unexpected output from network probe {number}")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(run_probe, enumerate(probes, 1)))
     return {"probes": len(probes), "blocked_attempts": 0}
 
 
@@ -479,7 +658,8 @@ def _check(function, *args):
     try:
         return {"ok": True, **(function(*args) or {})}
     except (OSError, KeyError, ValueError, RuntimeError, EOFError, configparser.Error,
-            tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+            tarfile.TarError, zipfile.BadZipFile, zlib.error, NotImplementedError, csv.Error,
+            subprocess.SubprocessError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -493,7 +673,7 @@ def run_checks(repo_dir=REPO, dist_dir=None, uv=None, require_uv=False):
         tmp = Path(directory).resolve()
         archives = _acquire(repo, config, tmp, dist_dir, uv, require_uv)
         checks = {
-            "metadata_parity": _check(metadata_parity, archives, project),
+            "metadata_parity": _check(metadata_parity, archives, project, repo),
             "wheel_contents_and_reachability": _check(wheel_contents_and_reachability, archives, repo, config),
         }
         # Never install an artifact that failed static checks.

@@ -34,7 +34,7 @@ from ._local_endpoint import (
     validate_single_name, win32_acquire_endpoint_lock, win32_read_verified_endpoint, win32_write_endpoint,
 )
 from ._local_transport_helpers import (
-    _ConnWorkerPool, _check_reply, _close_clients, _close_idle_bucket, _endpoint_fingerprint,
+    _ConnWorkerPool, _apply_worker_qos, _check_reply, _close_clients, _close_idle_bucket, _endpoint_fingerprint,
     _is_socket_idle_healthy, _map_call_err, _read_and_check_reply, _read_frame_fast, _unavail,
 )
 from recursion_core.control_transport.errors import (
@@ -237,6 +237,7 @@ class _LoopbackAuthServer:
         _close_quietly(conn)
 
     def _accept_loop(self) -> None:
+        _apply_worker_qos()
         sock, wake_r, selector = self._sock, self._wake_r, None
         try:
             assert sock is not None and wake_r is not None
@@ -795,6 +796,5 @@ class CheckedLocalControlAPI:
 __all__ = [
     "AUTH_MAX_BYTES", "AUTH_OP", "AUTH_TIMEOUT_S", "CheckedLocalControlAPI", "ENDPOINT_FILE",
     "ENDPOINT_VERSION", "LocalControlClient", "LocalControlServer", "MAX_ENDPOINT_FILE_BYTES",
-    "TRANSPORT_LOOPBACK_AUTH", "TRANSPORT_UNIX", "check_local_endpoint", "local_endpoint_path",
-    "select_transport_kind",
+    "TRANSPORT_LOOPBACK_AUTH", "TRANSPORT_UNIX", "check_local_endpoint", "local_endpoint_path", "select_transport_kind",
 ]

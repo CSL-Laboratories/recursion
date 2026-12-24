@@ -10,7 +10,7 @@ import stat
 import threading
 import time
 import uuid
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,13 @@ from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
 
 log = logging.getLogger(__name__)
 _RESULT_BYTES = 65536
+
+
+def _observed_row_dict(row: CrossOSObservedRow) -> dict[str, Any]:
+    return {
+        "state": row.state, "detail": row.detail, "unit": row.unit,
+        "stop_requested": row.stop_requested, "exit_code": row.exit_code,
+    }
 
 
 def capture_unread_stdout(process) -> bytes | None:
@@ -176,7 +183,7 @@ class CrossOSDaemonRegistry:
                     self._in_mem[run_id] = row
                 else:
                     self._registry.save_process_meta(run_id, pid=None, process_create_time=None, pgid=None,
-                                                     cgroup=group, observed=asdict(row))
+                                                     cgroup=group, observed=_observed_row_dict(row))
                 return row
 
     def state(self, run_id: str, new_state: str, detail: str = "", *,
@@ -194,7 +201,7 @@ class CrossOSDaemonRegistry:
                     if has_result:
                         self._pending_persist.discard(run_id)
                         self._shutdown_rows.pop(run_id, None)
-                        self._registry.save_observation(run_id, observed=asdict(row), cgroup=row.unit)
+                        self._registry.save_observation(run_id, observed=_observed_row_dict(row), cgroup=row.unit)
                         self._in_mem.pop(run_id, None)
                     elif self._shutting_down:
                         if self._enqueue_shutdown(run_id, row):
@@ -217,17 +224,17 @@ class CrossOSDaemonRegistry:
                     self._shutdown_rows.pop(run_id, None)
                     self._registry.save_process_meta(
                         run_id, pid=None, process_create_time=None, pgid=None,
-                        cgroup=row.unit, observed=asdict(row),
+                        cgroup=row.unit, observed=_observed_row_dict(row),
                     )
                     if eff_code is not None:
-                        self._registry.save_observation(run_id, observed=asdict(row), exit_code=eff_code)
+                        self._registry.save_observation(run_id, observed=_observed_row_dict(row), exit_code=eff_code)
                     self._in_mem.pop(run_id, None)
                 else:
                     self._in_mem[run_id] = row
             else:
                 if new_state in ("terminated", "lost_reboot", "unknown"):
                     self._shutdown_rows.pop(run_id, None)
-                self._registry.save_observation(run_id, observed=asdict(row), exit_code=eff_code)
+                self._registry.save_observation(run_id, observed=_observed_row_dict(row), exit_code=eff_code)
             return row
 
     def persist_in_process_result(self, run_id: str, result: dict[str, Any]) -> bool:
@@ -242,13 +249,13 @@ class CrossOSDaemonRegistry:
                 if self._enqueue_shutdown(run_id, row, result=result):
                     self._shutdown_rows.pop(run_id, None)
                     return True
-                observed = asdict(row)
+                observed = _observed_row_dict(row)
             else:
                 row = self._in_mem.get(run_id)
                 if row is None:
                     self._pending_persist.discard(run_id)
                     return False
-                observed = asdict(row)
+                observed = _observed_row_dict(row)
                 enqueued = (
                     getattr(self._registry, "_defer_ephemeral_runs", False)
                     and callable(getattr(type(self._registry), "enqueue_ephemeral_observation", None))
@@ -281,7 +288,7 @@ class CrossOSDaemonRegistry:
         if not callable(getattr(type(self._registry), "enqueue_shutdown_observation", None)):
             return False
         return self._registry.enqueue_shutdown_observation(
-            run_id, observed=asdict(row), result=result, exit_code=row.exit_code,
+            run_id, observed=_observed_row_dict(row), result=result, exit_code=row.exit_code,
             cgroup=row.unit, durable=self._is_durable_run(run_id),
         )
 
@@ -289,7 +296,7 @@ class CrossOSDaemonRegistry:
         shutdown_write = getattr(type(self._registry), "_shutdown_write", None)
         with shutdown_write(self._registry) if shutdown_write else contextlib.nullcontext():
             self._registry.save_process_meta(
-                rid, pid=None, process_create_time=None, pgid=None, cgroup=row.unit, observed=asdict(row),
+                rid, pid=None, process_create_time=None, pgid=None, cgroup=row.unit, observed=_observed_row_dict(row),
             )
 
     def flush_pending(self) -> None:
@@ -332,10 +339,10 @@ class CrossOSDaemonRegistry:
                 self._in_mem[run_id] = row
                 self._registry.save_process_meta(
                     run_id, pid=None, process_create_time=None, pgid=None,
-                    cgroup=row.unit, observed=asdict(row),
+                    cgroup=row.unit, observed=_observed_row_dict(row),
                 )
             else:
-                self._registry.save_observation(run_id, observed=asdict(row))
+                self._registry.save_observation(run_id, observed=_observed_row_dict(row))
 
     def control_identity(self, run_id: str) -> tuple[str, str] | None:
         with self._lock:
@@ -409,7 +416,7 @@ class CrossOSProcessManager:
         return {"exit_code": obs.exit_code, "state": obs.state}
 
     def observe(self, unit: str) -> dict[str, Any]:
-        return asdict(self._observations.get(self._run_id(unit)))
+        return _observed_row_dict(self._observations.get(self._run_id(unit)))
 
     def stop(self, unit: str) -> None:
         group, _pid = self.unit_identity(unit)

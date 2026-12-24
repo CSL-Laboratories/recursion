@@ -112,13 +112,13 @@ the daemon reads each installed plugin as bytes and never imports one by name.
   or destination, compile or import failure) is kept out. Its typed code and findings are
   in the inventory (`plugin.list` on the control socket, and a `plugin:<id>` row on the
   GUI's route table), and the daemon keeps running without it.
-- Signature policy by path. The direct Linux `PluginHost` and `compose_control` use
-  `ALLOW_MISSING`: a genuinely unsigned plugin (no `manifest.sig`) still loads as unsigned
-  under a bound manual grant, but a present signature that fails (bad, untrusted, empty,
-  non-ASCII) or a revoked developer key is refused before any plugin code runs.
-  `PluginHost(require_signed=True)` selects `REQUIRE_SIGNED`. The cross-OS
-  `compose_local_runtime` always uses `REQUIRE_SIGNED` on every OS, and no
-  `plugin_options` value weakens it. No manual grant or registry label overrides a
+- Signature policy by path. Both `compose_control()` (the installed Linux systemd
+  daemon) and `compose_local_runtime()` always enforce `REQUIRE_SIGNED`. No
+  `plugin_options` value weakens it. Standalone `PluginHost()` defaults to
+  `ALLOW_MISSING` unless passed `require_signed=True`. Under `ALLOW_MISSING`, a
+  genuinely unsigned plugin (no `manifest.sig`) still loads as unsigned under a
+  bound manual grant. A present signature that fails verification or a revoked
+  or colliding key is refused. No manual grant or registry label overrides a
   signature refusal.
 - **No verification, no load.** If `cryptography` cannot be imported, no signature can be
   checked, so the daemon refuses every installed plugin with

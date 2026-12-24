@@ -16,7 +16,7 @@ import unittest
 
 from recursion_core.control.client import SocketAPI
 from recursion_core.daemon.tests import plugin_fixture as fx
-from recursion_core.plugin_security.tests.support import needs_crypto
+from recursion_core.plugin_security.tests.support import Key, needs_crypto
 
 REAL_RUNTIME = (sys.platform.startswith('linux') and sys.implementation.name == 'cpython'
                 and sys.version_info[:2] == (3, 14) and sysconfig.get_config_var('Py_GIL_DISABLED'))
@@ -38,8 +38,9 @@ class RealEntryTests(unittest.TestCase):
         for program in bins.iterdir():
             program.chmod(0o700)
         config = tmp / 'config' / 'recursion'
-        fx.write_install(config, grants=[fx.grant_for(fx.OPERATOR_SOURCE)])
-        fx.write_plugin(config / 'plugins' / 'fixture')
+        key = Key()
+        fx.write_install(config, trusted={'dev': key.public}, grants=[fx.grant_for(fx.OPERATOR_SOURCE, key=key)])
+        fx.write_plugin(config / 'plugins' / 'fixture', key=key)
         fx.ensure_revocation_store(tmp / 'state' / 'recursion')
         runtime = tmp / 'runtime'
         runtime.mkdir(mode=0o700)

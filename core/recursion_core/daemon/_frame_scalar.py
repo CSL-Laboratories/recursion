@@ -8,6 +8,41 @@ import re
 _SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 
+def _clean_ascii_tree(value):
+    """Check exact built-in containers without building a parallel tree or visiting scalar leaves twice."""
+    stack = [value]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if not node:
+            continue
+        identity = id(node)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        if type(node) is dict:
+            for key in node:
+                if type(key) is not str or not key.isascii():
+                    return False
+            node = node.values()
+        for v in node:
+            t = type(v)
+            if t is str:
+                if not v.isascii():
+                    return False
+            elif v is None or t is int or t is bool:
+                continue
+            elif t is float:
+                if not math.isfinite(v):
+                    return False
+            elif t is dict or t is list or t is tuple:
+                if v:
+                    stack.append(v)
+            else:
+                return False
+    return True
+
+
 def _frame_scalar(value, *, surrogate=_SURROGATE):
     """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
 
@@ -23,6 +58,21 @@ def _frame_scalar(value, *, surrogate=_SURROGATE):
     The walk is an explicit stack. A call per nesting level raised ``RecursionError``
     out of ``run.list`` on a result the frame encoder can send.
     """
+    if surrogate is _SURROGATE:
+        t = type(value)
+        if t is str:
+            return value if value.isascii() else _SURROGATE.sub('\ufffd', value)
+        if value is None or t is int or t is bool:
+            return value
+        if t is float:
+            return value if math.isfinite(value) else None
+        if (t is dict or t is list or t is tuple) and _clean_ascii_tree(value):
+            return value
+    return _rewrite_frame_scalar(value, surrogate)
+
+
+def _rewrite_frame_scalar(value, surrogate):
+    """Keep the regex closure and rewrite bookkeeping off the clean ASCII path."""
     def frame_text(text):
         if type(text) is str:
             return surrogate.sub('\ufffd', text)

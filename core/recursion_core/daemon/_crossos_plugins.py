@@ -32,12 +32,8 @@ PluginHost: Any = None
 GilProbe: Any = None
 
 __all__ = [
-    "CrossOSPluginLoaderHost",
-    "build_crossos_plugin_host",
-    "compose_crossos_hooks",
-    "default_crossos_plugin_config_dir",
-    "load_crossos_signed_plugins",
-    "open_crossos_revocation_store",
+    "CrossOSPluginLoaderHost", "build_crossos_plugin_host", "compose_crossos_hooks",
+    "default_crossos_plugin_config_dir", "load_crossos_signed_plugins", "open_crossos_revocation_store",
     "wire_crossos_plugin_security",
 ]
 
@@ -184,14 +180,72 @@ def compose_crossos_hooks(
     return hooks
 
 
+class _LazyEmptyLinuxPluginHost:
+    """Defer host construction while preserving the empty install observed at boot."""
+
+    _is_lazy_empty_host = True
+
+    def __init__(self, cfg_dir: Path, state_path: Path, opts: dict[str, Any]) -> None:
+        self._cfg_dir, self._state_path, self._opts = cfg_dir, state_path, opts
+        self._lock = threading.Lock()
+        self._host = None
+        self._init_error: Exception | None = None
+        self._closed = False
+
+    def _ensure_host(self) -> Any:
+        with self._lock:
+            if self._host is not None:
+                return self._host
+            if self._init_error is not None:
+                raise self._init_error.with_traceback(None) from None
+            try:
+                from .plugins import PluginHost
+                host = PluginHost(self._cfg_dir, self._state_path, **self._opts, _empty_boot_verdict=True)
+            except Exception as exc:
+                self._init_error = exc
+                raise
+            if self._closed:
+                host.close()
+            self._host = host
+            return host
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(self._ensure_host(), name)
+
+    @property
+    def registries(self):
+        return self._host.registries if self._host is not None else ()
+
+    def route_records(self):
+        return self._host.route_records() if self._host is not None else []
+
+    def status(self, plugin_id):
+        if self._host is not None:
+            return self._host.status(plugin_id)
+        if not isinstance(plugin_id, str) or not plugin_id:
+            return {"code": "request_invalid", "detail": "plugin_id"}
+        return {"code": "plugin_unknown", "detail": plugin_id}
+
+    def inventory(self):
+        return self._ensure_host().inventory()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            host = self._host
+        if host is not None:
+            host.close()
+
+
 def build_crossos_plugin_host(
-    state_dir: str | os.PathLike[str],
-    *,
-    config_dir: str | os.PathLike[str] | None = None,
-    environ: Mapping[str, str] | None = None,
-    plugin_dirs: Sequence[str | os.PathLike[str]] = (),
+    state_dir: str | os.PathLike[str], *, config_dir: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None, plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
-) -> PluginHost | None:
+) -> PluginHost | _LazyEmptyLinuxPluginHost | None:
     """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
         if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
@@ -229,6 +283,9 @@ def build_crossos_plugin_host(
     opts = dict(plugin_options or {})
     opts['require_signed'] = True  # forced, never setdefault: no caller option weakens the composed runtime
     dirs = tuple(plugin_dirs or ())
+    if (PluginHost is None and not dirs and opts.keys() == {"require_signed"}
+            and not os.path.lexists(cfg_dir / "plugins") and not os.path.lexists(cfg_dir / "plugin-generations")):
+        return _LazyEmptyLinuxPluginHost(cfg_dir, state_path, opts)
     if dirs or "plugin_dirs" not in opts:
         opts["plugin_dirs"] = dirs
     host_cls = PluginHost
@@ -238,14 +295,13 @@ def build_crossos_plugin_host(
 
 
 def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any = None, gil_probe: Any = None) -> Any:
-    """Enforce ``require_free_threaded=True`` with a real ``GilProbe`` on the composed daemon runtime.
-
-    With no explicit probe the provider substitutes a real ``GilProbe`` when it applies the
-    setting, either now (runtime already built) or when the extension runtime is constructed.
-    """
+    """Require free threading. The provider supplies a real GilProbe when it builds the runtime."""
     from recursion_core.control.mcp import hooks as mcp_hooks
 
     provider = mcp_hooks.provider_of(hooks)
+    if isinstance(plugin_host, _LazyEmptyLinuxPluginHost):
+        with plugin_host._lock:
+            plugin_host = plugin_host._host
     probe = gil_probe if gil_probe is not None else getattr(plugin_host, "_gil", None)
     if probe is None and GilProbe is not None:
         probe = GilProbe()
@@ -263,23 +319,14 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
     from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
 
     if raw is None:
-        return {
-            "trusted_keys": {},
-            "grants": {},
-            "reserved": ReservedEffects(),
-            "authority_anchor": None,
-            "registry_labels": {},
-        }
+        return {"trusted_keys": {}, "grants": {}, "reserved": ReservedEffects(),
+                "authority_anchor": None, "registry_labels": {}}
     cache_key = (raw, path_label)
     cached = _INSTALL_CACHE.get(cache_key)
     if cached is not None:
-        return {
-            "trusted_keys": dict(cached["trusted_keys"]),
-            "grants": dict(cached["grants"]),
-            "reserved": cached["reserved"],
-            "authority_anchor": cached["authority_anchor"],
-            "registry_labels": dict(cached["registry_labels"]),
-        }
+        return {"trusted_keys": dict(cached["trusted_keys"]), "grants": dict(cached["grants"]),
+                "reserved": cached["reserved"], "authority_anchor": cached["authority_anchor"],
+                "registry_labels": dict(cached["registry_labels"])}
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -321,13 +368,8 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
         if refused:
             raise SecurityRefused("plugin_install_config_invalid", "grant value")
         grants[item["plugin_id"]] = Grant(
-            item["plugin_id"],
-            item["artifact_sha256"],
-            signer,
-            tuple(perms),
-            item.get("unsigned_order_acknowledged", False),
-            item.get("order_after_revoked_key"),
-            generation,
+            item["plugin_id"], item["artifact_sha256"], signer, tuple(perms),
+            item.get("unsigned_order_acknowledged", False), item.get("order_after_revoked_key"), generation,
             developer_key_id=item.get("developer_key_id"),
         )
     reserved = data.get("reserved", {})
@@ -350,23 +392,15 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
         labels = _registry_labels(data.get("registry_labels", {}))
     except PluginRefused as exc:
         raise SecurityRefused(exc.code, exc.detail) from None
-    parsed = {
-        "trusted_keys": keys,
-        "grants": grants,
-        "reserved": ReservedEffects(frozenset(hosts), tuple(prefixes)),
-        "authority_anchor": anchor,
-        "registry_labels": labels,
-    }
+    parsed = {"trusted_keys": keys, "grants": grants,
+              "reserved": ReservedEffects(frozenset(hosts), tuple(prefixes)),
+              "authority_anchor": anchor, "registry_labels": labels}
     with _INSTALL_CACHE_LOCK:
         if cache_key not in _INSTALL_CACHE and len(_INSTALL_CACHE) >= _INSTALL_CACHE_MAX:
             _INSTALL_CACHE.pop(next(iter(_INSTALL_CACHE)))
-        _INSTALL_CACHE[cache_key] = {
-            "trusted_keys": dict(keys),
-            "grants": dict(grants),
-            "reserved": parsed["reserved"],
-            "authority_anchor": anchor,
-            "registry_labels": dict(labels),
-        }
+        _INSTALL_CACHE[cache_key] = {"trusted_keys": dict(keys), "grants": dict(grants),
+                                     "reserved": parsed["reserved"], "authority_anchor": anchor,
+                                     "registry_labels": dict(labels)}
     return parsed
 
 
@@ -693,14 +727,9 @@ def _load_plugins_posix(
 
 
 def load_crossos_signed_plugins(
-    config_dir: str | os.PathLike[str],
-    *,
-    state_dir: str | os.PathLike[str] | None = None,
-    registry: Any = None,
-    gate: ApprovalGate | None = None,
-    breaker: ConnectionBreaker | None = None,
-    require_free_threaded: bool = True,
-    gil_probe: Any = None,
+    config_dir: str | os.PathLike[str], *, state_dir: str | os.PathLike[str] | None = None,
+    registry: Any = None, gate: ApprovalGate | None = None, breaker: ConnectionBreaker | None = None,
+    require_free_threaded: bool = True, gil_probe: Any = None,
 ) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
     """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
 

@@ -19,7 +19,6 @@ import sys
 import sysconfig
 import threading
 import time
-import urllib.parse
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol
@@ -483,6 +482,7 @@ class Registry:
             os.close(fd)
         if header != b'SQLite format 3\x00':
             raise RegistryIntegrityError('torn or partial registry')
+        import urllib.parse
         uri = 'file:' + urllib.parse.quote(path.resolve().as_posix(), safe='/') + '?mode=ro'
         try:
             conn = sqlite3.connect(uri, uri=True)

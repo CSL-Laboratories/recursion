@@ -192,7 +192,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         self._closed = False
         self._store_dead = False
         self._shutdown_writes = 0
-        self._ephem_flusher = EphemeralSqliteFlusher(self._db_lock, self._flush_ephemeral_batch_locked)
+        timing = (dict(idle_window_s=0.04, max_defer_s=0.45, batch_size=128)
+                  if defer_ephemeral_runs and is_native_win32() else {})
+        self._ephem_flusher = EphemeralSqliteFlusher(self._db_lock, self._flush_ephemeral_batch_locked, **timing)
         self._ephemeral_sync_tls = threading.local()
         self._conn: sqlite3.Connection | None = None
         self._initialized = False

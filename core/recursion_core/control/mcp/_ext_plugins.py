@@ -449,6 +449,8 @@ class PluginToolRegistry:
 
         if plugin_host is None:
             return 0
+        if getattr(type(plugin_host), "_is_lazy_empty_host", False) is True:
+            plugin_host = plugin_host._ensure_host()
         with self._lock:
             self._plugin_host = plugin_host
             host_health = getattr(plugin_host, "health", None)

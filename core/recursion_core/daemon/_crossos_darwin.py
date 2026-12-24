@@ -7,10 +7,8 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
-import subprocess
 import sys
 import threading
 from typing import Any
@@ -35,42 +33,69 @@ _PROC_BSDINFO_SIZE = 136
 _MAX_PGRP_PIDS = 4096
 
 
-class _DarwinSigInfo(ctypes.Structure):
-    """64-bit Darwin ``siginfo_t`` prefix (128 bytes total, ``si_pid`` at offset 12)."""
-
-    _fields_ = [
-        ("si_signo", ctypes.c_int),
-        ("si_errno", ctypes.c_int),
-        ("si_code", ctypes.c_int),
-        ("si_pid", ctypes.c_int32),
-        ("_pad", ctypes.c_byte * 112),
-    ]
-
-
-class _DarwinProcBsdInfo(ctypes.Structure):
-    """Exact XNU ``struct proc_bsdinfo`` (136 bytes on 64-bit Darwin arm64 & x86_64)."""
-
-    _fields_ = [
-        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
-        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
-        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
-        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
-    ]
-
-
-assert ctypes.sizeof(_DarwinProcBsdInfo) == _PROC_BSDINFO_SIZE  # noqa: S101
-assert ctypes.sizeof(_DarwinSigInfo) == 128  # noqa: S101
-
-_LIB_LOCK = threading.Lock()
+_LIB_LOCK = threading.RLock()
+_CT_CACHE = None
 _LIB_LOADED = False
 _LIB_SYSTEM: Any = None
+
+
+def _darwin_ctypes():
+    """Bind the two XNU layouts once, only on demand."""
+    global _CT_CACHE
+    if _CT_CACHE is not None:
+        return _CT_CACHE
+    with _LIB_LOCK:
+        if _CT_CACHE is not None:
+            return _CT_CACHE
+        import ctypes
+
+        class _DarwinSigInfo(ctypes.Structure):
+            """64-bit Darwin ``siginfo_t`` prefix (128 bytes total, ``si_pid`` at offset 12)."""
+
+            _fields_ = [
+                ("si_signo", ctypes.c_int),
+                ("si_errno", ctypes.c_int),
+                ("si_code", ctypes.c_int),
+                ("si_pid", ctypes.c_int32),
+                ("_pad", ctypes.c_byte * 112),
+            ]
+
+        class _DarwinProcBsdInfo(ctypes.Structure):
+            """Exact XNU ``struct proc_bsdinfo`` (136 bytes on 64-bit Darwin arm64 & x86_64)."""
+
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        assert ctypes.sizeof(_DarwinProcBsdInfo) == _PROC_BSDINFO_SIZE  # noqa: S101
+        assert ctypes.sizeof(_DarwinSigInfo) == 128  # noqa: S101
+        _CT_CACHE = ctypes, _DarwinSigInfo, _DarwinProcBsdInfo
+        return _CT_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "subprocess":  # Retain the patch point for the ps fallback.
+        import subprocess
+        return subprocess
+    if name == "_DarwinSigInfo":
+        return _darwin_ctypes()[1]
+    if name == "_DarwinProcBsdInfo":
+        return _darwin_ctypes()[2]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def _darwin_lib() -> Any:
@@ -83,6 +108,7 @@ def _darwin_lib() -> Any:
         if sys.platform != "darwin":
             _LIB_LOADED = True
             return None
+        ctypes = _darwin_ctypes()[0]
         try:
             lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
             lib.waitid.argtypes = (ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
@@ -107,7 +133,8 @@ def darwin_proc_bsdinfo(pid: int) -> _DarwinProcBsdInfo | None:
     lib = _darwin_lib()
     if lib is None:
         return None
-    info = _DarwinProcBsdInfo()
+    ctypes, _, proc_info = _darwin_ctypes()
+    info = proc_info()
     ret = int(lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, _PROC_PIDTBSDINFO_FINDZOMB, ctypes.byref(info), _PROC_BSDINFO_SIZE))
     if ret != _PROC_BSDINFO_SIZE or int(info.pbi_pid) != pid:
         return None
@@ -122,7 +149,8 @@ def darwin_waitid_exited_nowait(pid: int) -> bool | str:
     if lib is None:
         return _WAITID_UNAVAILABLE
     flags = _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT
-    info = _DarwinSigInfo()
+    ctypes, sig_info, _ = _darwin_ctypes()
+    info = sig_info()
     for _ in range(3):
         ctypes.memset(ctypes.byref(info), 0, ctypes.sizeof(info))
         ctypes.set_errno(0)
@@ -149,9 +177,13 @@ def darwin_waitid_exited_nowait(pid: int) -> bool | str:
 
 def _darwin_ps_fallback(pid: int, *, zombie: bool) -> str | None:
     """Corrected BSD ``ps`` fallback (two separate ``-o`` flags) used ONLY if ``libSystem`` fails to load."""
+    sub = globals().get("subprocess")
+    if sub is None:
+        import subprocess as sub
+
     try:
         env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
-        done = subprocess.run(
+        done = sub.run(
             ["/bin/ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
             capture_output=True, text=True, timeout=2.0, env=env,
         )
@@ -162,7 +194,7 @@ def _darwin_ps_fallback(pid: int, *, zombie: bool) -> str | None:
             return None
         is_z = parts[0].startswith("Z")
         return f"darwin:{parts[1].strip()}" if (is_z if zombie else not is_z) else None
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, sub.SubprocessError):
         return None
 
 
@@ -209,6 +241,7 @@ def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) ->
     lib = _darwin_lib()
     if lib is None:
         return False
+    ctypes = _darwin_ctypes()[0]
     buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
     ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
     if ret <= 0:
@@ -235,6 +268,7 @@ def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = N
     lib = _darwin_lib()
     if lib is None:
         return False
+    ctypes = _darwin_ctypes()[0]
     buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
     ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
     if ret <= 0 or ret >= ctypes.sizeof(buf):

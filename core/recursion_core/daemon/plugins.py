@@ -913,7 +913,7 @@ class PluginHost:
 
     def __init__(self, config_dir, state_dir, breaker=None, *, plugin_dirs=(), verification_available=None,
                  gil_probe=None, clock=time.time, operator_deadline_s=OPERATOR_DEADLINE_S,
-                 operator_turn_wait_s=OPERATOR_TURN_WAIT_S, require_signed=False):
+                 operator_turn_wait_s=OPERATOR_TURN_WAIT_S, require_signed=False, _empty_boot_verdict=False):
         if type(require_signed) is not bool:
             raise ValueError('require_signed must be a bool')
         require_launcher_platform()  # Windows: typed PlatformUnsupported; no plugin file is opened
@@ -960,7 +960,7 @@ class PluginHost:
         other = unavailable_reason() if not available and verification_available is None else None
         why = CRYPTOGRAPHY_MISSING if other is None else f'{other}; see crypto.verifier_backend'
         self.verification = 'available' if available else f'unavailable: {why}'
-        sources = self._sources(plugin_dirs)
+        sources = [] if _empty_boot_verdict else self._sources(plugin_dirs)
         if not sources:
             return
         if not available:

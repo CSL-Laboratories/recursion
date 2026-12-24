@@ -8,11 +8,14 @@ contract result with a typed code, so the same tests can drive a later port thro
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import limits as lim
-from recursion_core.routes.base import RouteAdapter
 from recursion_core.routes.breaker import ConnectionBreaker
+
+if TYPE_CHECKING:
+    from recursion_core.routes.base import RouteAdapter
 
 
 class RouteService:

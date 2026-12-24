@@ -198,6 +198,11 @@ class _Win32RunSlotPool:
         return run_id, run_dir, dir_h, tmp_h
 
     def _refill_loop(self) -> None:
+        try:
+            from ._win32_qos import apply_win32_worker_qos
+            apply_win32_worker_qos(elevate_priority=False)
+        except Exception:
+            pass
         delay = 0.0
         while True:
             with self._cond:

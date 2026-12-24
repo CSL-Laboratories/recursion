@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import gc
 import json
@@ -13,9 +12,9 @@ import socket
 import stat
 import sys
 import sysconfig
-import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 from recursion_core.control.hooks import HookError
@@ -30,7 +29,6 @@ from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
 from recursion_core.events import db as events_db
 from recursion_core.events.db import StoreError
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32
-from recursion_core.shown_address import shown_address
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 
@@ -39,9 +37,53 @@ class _CliUsage(Exception):
     pass
 
 
-class _CliParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        raise _CliUsage(message)
+def _make_cli_parser(prog: str, description: str) -> Any:
+    import argparse
+
+    class _CliParser(argparse.ArgumentParser):
+        def error(self, message: str) -> None:
+            raise _CliUsage(message)
+
+    return _CliParser(prog=prog, description=description)
+
+
+_SERVE_VALUES = {
+    "--routes": "routes_config", "--config-dir": "config_dir", "--state-dir": "state_dir",
+    "--runtime-dir": "runtime_dir", "--transport": "transport", "--gui-port": "gui_port",
+}
+_TRANSPORTS = ("auto", "unix", "loopback_auth")
+
+
+def _fast_parse_local_serve(argv: Sequence[str]) -> SimpleNamespace | None:
+    """Handle exact options only. Leave ambiguous tokens and all diagnostics to argparse."""
+    args = SimpleNamespace(routes_config=None, config_dir=None, state_dir=None, runtime_dir=None,
+                           transport="auto", with_gui=False, gui_port=0, once=False)
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--once":
+            args.once = True
+            continue
+        if token == "--with-gui":
+            args.with_gui = True
+            continue
+        flag, inline, value = token.partition("=")
+        dest = _SERVE_VALUES.get(flag)
+        if dest is None:
+            return None
+        if not inline:
+            value = next(tokens, None)
+            if value is None or (value.startswith("-") and value != "-" and not value[1:].isdecimal()):
+                return None
+        if flag == "--transport" and value not in _TRANSPORTS:
+            return None
+        if flag == "--gui-port":
+            try:
+                args.gui_port = int(value)
+            except ValueError:
+                return None
+        else:
+            setattr(args, dest, value)
+    return args
 
 
 def default_local_dirs(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -63,10 +105,13 @@ def default_local_dirs(environ: Mapping[str, str] | None = None) -> tuple[str, s
         return sdir, rdir
     xdg_state = (env.get("XDG_STATE_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
     xdg_rt = (env.get("XDG_RUNTIME_DIR") or "").strip()
-    uid = os.geteuid() if hasattr(os, "geteuid") else 0
     sdir = state_env or os.path.join(xdg_state, "recursion")
-    rdir = runtime_env or (os.path.join(xdg_rt, "recursion") if xdg_rt else os.path.join(tempfile.gettempdir(), f"recursion-runtime-{uid}"))
-    return sdir, rdir
+    if runtime_env or xdg_rt:
+        return sdir, runtime_env or os.path.join(xdg_rt, "recursion")
+    import tempfile
+
+    uid = os.geteuid() if hasattr(os, "geteuid") else 0
+    return sdir, os.path.join(tempfile.gettempdir(), f"recursion-runtime-{uid}")
 
 
 def format_doctor_text(report: Mapping[str, Any], *, prefix: str = "") -> str:
@@ -145,19 +190,19 @@ def doctor_transport(
         return check_row("transport.local_control", "fail", f"{type(exc).__name__}: {exc}", data)
 
 
-def configure_local_doctor_parser(parser: argparse.ArgumentParser) -> None:
+def configure_local_doctor_parser(parser: Any) -> None:
     parser.add_argument("--json", action="store_true", help="print one JSON doctor report")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="optional state directory to inspect")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="optional runtime directory to inspect")
 
 
-def configure_local_serve_parser(parser: argparse.ArgumentParser) -> None:
+def configure_local_serve_parser(parser: Any) -> None:
     parser.add_argument("--routes", dest="routes_config", default=None, help="owner-only TOML or JSON routes file")
     parser.add_argument("--config-dir", dest="config_dir", default=None,
                         help="plugin config directory (default: $XDG_CONFIG_HOME/recursion or ~/.config/recursion)")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="durable state directory path")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="owner-only runtime directory path")
-    parser.add_argument("--transport", default="auto", choices=("auto", "unix", "loopback_auth"),
+    parser.add_argument("--transport", default="auto", choices=_TRANSPORTS,
                         help="local control transport mode (default: auto)")
     parser.add_argument("--with-gui", dest="with_gui", action="store_true", help="also serve the loopback GUI")
     parser.add_argument("--gui-port", dest="gui_port", type=int, default=0, help="loopback GUI port (default: ephemeral 0)")
@@ -176,7 +221,7 @@ def run_local_doctor_cli(
 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    parser = _CliParser(prog=prog, description="Read-only cross-OS local runtime readiness check.")
+    parser = _make_cli_parser(prog, "Read-only cross-OS local runtime readiness check.")
     configure_local_doctor_parser(parser)
     try:
         args = parser.parse_args(list(argv))
@@ -232,7 +277,7 @@ def _refusal_code_for(exc: BaseException) -> str:
 
 
 def run_local_serve_cli(
-    argv: Sequence[str],
+    argv: Iterable[str],
     *,
     prog: str = "recursiond local-serve",
     stdout: Any = None,
@@ -247,15 +292,18 @@ def run_local_serve_cli(
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     inp = sys.stdin if stdin is None else stdin
-    parser = _CliParser(prog=prog, description="Run the cross-OS local Recursion daemon in the foreground.")
-    configure_local_serve_parser(parser)
-    try:
-        args = parser.parse_args(list(argv))
-    except _CliUsage as exc:
-        print(f"usage error: {exc}", file=err)
-        return EXIT_USAGE
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+    argv = list(argv)
+    args = _fast_parse_local_serve(argv)
+    if args is None:
+        parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.")
+        configure_local_serve_parser(parser)
+        try:
+            args = parser.parse_args(argv)
+        except _CliUsage as exc:
+            print(f"usage error: {exc}", file=err)
+            return EXIT_USAGE
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else EXIT_USAGE
 
     if not (0 <= int(args.gui_port) <= 65535):
         print("usage error: --gui-port must be between 0 and 65535", file=err)
@@ -281,6 +329,8 @@ def run_local_serve_cli(
                 "runtime_dir": str(rt.runtime_dir),
             }
             if rt.gui is not None and rt.gui.server is not None:
+                from recursion_core.shown_address import shown_address
+
                 status_doc["gui_url"] = shown_address(
                     f"http://127.0.0.1:{int(rt.gui.server.server_port)}", schemes=("http",),
                 )

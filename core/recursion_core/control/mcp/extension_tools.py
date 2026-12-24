@@ -18,37 +18,22 @@ All schemas adhere strictly to ``control/mcp/tools.py``'s supported JSON Schema 
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import stat
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp import socket_check
 from recursion_core.control.mcp import tools as mcp_table
-from recursion_core.control.mcp._ext_computer_use import (
-    ComputerUseBridge,
-    build_computer_use_effect,
-    computer_use_arguments_digest,
-)
-from recursion_core.control.mcp._ext_plugins import (
-    CONTROL_ENVELOPE_KEYS,
-    PluginToolRegistry,
-    RegisteredPluginTool,
-    build_plugin_effect,
-    plugin_arguments_digest,
-)
-from recursion_core.control.mcp._ext_dispatch import (
-    AllowlistedMcpServer,
-    CodeModeExecutor,
-    ExtensionRuntime,
-    ExternalMcpBridge,
-)
 from recursion_core.control.mcp.tools import Tool, check_arguments
-from recursion_core.gui import codemode
+
+if TYPE_CHECKING:
+    from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
 
 __all__ = [
     "AllowlistedMcpServer",
@@ -75,16 +60,52 @@ __all__ = [
     "make_dispatcher",
 ]
 
+_LAZY_EXPORTS = {
+    name: module
+    for module, names in (
+        ("recursion_core.control.mcp._ext_computer_use", (
+            "ComputerUseBridge", "build_computer_use_effect", "computer_use_arguments_digest",
+        )),
+        ("recursion_core.control.mcp._ext_plugins", (
+            "PluginToolRegistry", "RegisteredPluginTool", "build_plugin_effect", "plugin_arguments_digest",
+        )),
+        ("recursion_core.control.mcp._ext_dispatch", (
+            "AllowlistedMcpServer", "CodeModeExecutor", "ExtensionRuntime", "ExternalMcpBridge",
+        )),
+    )
+    for name in names
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module), name)
+    return globals().setdefault(name, value)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
 EXTENSIONS_ENV = "RECURSION_MCP_EXTENSIONS"
 HOST_TOOLS_ENV = "RECURSION_MCP_HOST_TOOLS"
 _TRUSTED_MARKERS = ("gui-device-token", "mcp-extensions.json")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+_MISSING = object()
+
+# Mirror gui.codemode and _ext_plugins so static descriptors need no extension runtime.
+_MAX_SOURCE_CHARS = 65536
+_PAYLOAD_MIN = 192
+_PAYLOAD_CAP = 511
+CONTROL_ENVELOPE_KEYS = frozenset({"approval_id", "effect", "connection", "run_id"})
 
 _CODEMODE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "source": {"type": "string", "minLength": 1, "maxLength": codemode.MAX_SOURCE_CHARS},
+        "source": {"type": "string", "minLength": 1, "maxLength": _MAX_SOURCE_CHARS},
         "inputs": {"type": "object"},
         "grants": {"type": "string", "maxLength": 4096},
         "mode": {"type": "string", "minLength": 1, "maxLength": 16},
@@ -92,8 +113,8 @@ _CODEMODE_SCHEMA: dict[str, Any] = {
         "deadline_ms": {"type": "integer", "minimum": 10, "maximum": 30_000},
         "max_payload_bytes": {
             "type": "integer",
-            "minimum": codemode.PAYLOAD_MIN,
-            "maximum": codemode.PAYLOAD_CAP,
+            "minimum": _PAYLOAD_MIN,
+            "maximum": _PAYLOAD_CAP,
         },
         "publish_widget": {"type": "string", "minLength": 1, "maxLength": 8},
         "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -347,6 +368,27 @@ def _provider_for_api(api: Any) -> Any:
         return None
 
 
+def _peek_provider_runtime(provider: Any) -> Any:
+    """Avoid constructing a runtime for tool discovery on an empty install."""
+    if provider is None:
+        return None
+    if not isinstance(provider, mcp_hooks.MCPOrchestrationService):
+        return getattr(provider, "runtime", None)
+    runtime = provider._runtime
+    if runtime is not None:
+        return runtime
+    ctrl = provider._pending_control
+    # The public property materializes the host, even as a getattr default.
+    plugins = getattr(ctrl, "_plugins", _MISSING)
+    if plugins is _MISSING:
+        plugins = getattr(ctrl, "plugins", None)
+    if plugins is None or (
+        getattr(type(plugins), "_is_lazy_empty_host", False) is True and getattr(plugins, "_host", None) is None
+    ):
+        return None
+    return provider.runtime
+
+
 def _tools_from_exported_dicts(items: Any) -> list[Tool]:
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         return []
@@ -395,15 +437,12 @@ def composed_extension_tool_table(
 
     if plugin_tools is not None:
         dynamic.extend(_tools_from_exported_dicts(plugin_tools))
-    elif runtime is not None:
-        dynamic.extend(runtime.plugins.tool_descriptors())
-        if want_host is None and runtime.host_tools_enabled:
-            want_host = True
     else:
-        provider = _provider_for_api(api)
-        if provider is not None and getattr(provider, "runtime", None) is not None:
-            dynamic.extend(provider.runtime.plugins.tool_descriptors())
-            if want_host is None and provider.runtime.host_tools_enabled:
+        if runtime is None:
+            runtime = _peek_provider_runtime(_provider_for_api(api))
+        if runtime is not None:
+            dynamic.extend(runtime.plugins.tool_descriptors())
+            if want_host is None and runtime.host_tools_enabled:
                 want_host = True
         elif query_api and api is not None and callable(getattr(api, "call", None)):
             try:
@@ -439,8 +478,7 @@ def cached_direct_loop_tool_bundle(
 ) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
     """Return ``(raw_tools, openai_defs, tool_names)``, caching immutable static tool sets."""
     if not is_socket:
-        prov = _provider_for_api(api) if extensions_enabled else None
-        rt = getattr(prov, "runtime", None) if prov is not None else None
+        rt = _peek_provider_runtime(_provider_for_api(api)) if extensions_enabled else None
         has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
         if not has_dyn:
             want_host = _host_tools_env_flag(environ) if extensions_enabled else False

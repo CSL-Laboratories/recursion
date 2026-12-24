@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
 from recursion_core.routes import contract as c
-from recursion_core.routes._mcp_inject import EphemeralMcpConfig, prepare_engine_mcp
 from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
+
+if TYPE_CHECKING:
+    from recursion_core.routes._mcp_inject import EphemeralMcpConfig
 
 # credentials(connection_id, env_name) -> secret value. Owned by the core's custody layer (A3), injected.
 Credentials = Callable[[str, str], str]
@@ -36,6 +39,8 @@ class RouteAdapter:
         return c.vendor_reset(epoch, self._clock, self._wall)
 
     def run(self, request: dict, deadline_at: float) -> dict:
+        from recursion_core.routes._mcp_inject import prepare_engine_mcp
+
         rid = request["request_id"]
         try:
             base_argv, base_env = self.argv(request), self.env(request)

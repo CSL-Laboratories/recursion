@@ -89,7 +89,8 @@ class PyprojectTests(unittest.TestCase):
     def test_distribution_command_and_dependencies(self):
         project = _pyproject()["project"]
         self.assertEqual(project["name"], "csl-recursion")
-        self.assertEqual(project["scripts"], {"recursiond": "recursion_core._entrypoints:main",
+        self.assertEqual(project["scripts"], {"recursion": "recursion_core._entrypoints:main",
+                                              "recursiond": "recursion_core._entrypoints:main",
                                               "recursion-control": "recursion_core.control.__main__:main"})
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["optional-dependencies"], {"plugins": ["cryptography>=43"]})
@@ -115,7 +116,7 @@ class PyprojectTests(unittest.TestCase):
 
     def test_every_console_script_target_imports_to_a_callable(self):
         scripts = _pyproject()["project"]["scripts"]
-        self.assertEqual(sorted(scripts), ["recursion-control", "recursiond"])
+        self.assertEqual(sorted(scripts), ["recursion", "recursion-control", "recursiond"])
         for name, target in scripts.items():
             with self.subTest(command=name):
                 module, colon, attribute = target.partition(":")

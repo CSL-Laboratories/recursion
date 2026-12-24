@@ -1,7 +1,9 @@
-# Distribution csl-recursion: the import package recursion_core (from core/), the recursiond command and
-# the recursion-control command (the control client of a running daemon).
+# Distribution csl-recursion: the import package recursion_core (from core/), the recursion and
+# recursiond commands, and the recursion-control command (the control client of a running daemon).
 # The owner, 2026-11-11: the distribution is csl-recursion and the daemon command is recursiond.
-# Nothing is published to any package index ("Do not publish anything to a registry").
+# Owner decision, 2026-12-24: pure-Python beta v0.1.0b1 packaging is authorized for PyPI Trusted
+# Publishing; actual git tagging and registry publishing remain human-gated with founders.
+# Optional Rust native acceleration ships separately in a future csl-recursion-native beta package.
 # Licence: Apache-2.0, as PEP 639 metadata below. LICENSE and NOTICE also ride as byte-equal package copies in
 # core/recursion_core/ and as root files in the sdist (source-include), as before.
 
@@ -13,7 +15,7 @@ build-backend = "uv_build"
 
 [project]
 name = "csl-recursion"
-version = "0.1.0"
+version = "0.1.0b1"
 description = "Recursion: a provider-neutral core with a per-user Linux daemon and its control clients."
 readme = "README.md"
 license = "Apache-2.0"
@@ -38,11 +40,14 @@ classifiers = [
 plugins = ["cryptography>=43"]
 
 [project.scripts]
+recursion = "recursion_core._entrypoints:main"
 recursiond = "recursion_core._entrypoints:main"
 recursion-control = "recursion_core.control.__main__:main"
 
 [project.urls]
+Homepage = "https://github.com/CSL-Laboratories/recursion"
 Repository = "https://github.com/CSL-Laboratories/recursion"
+Issues = "https://github.com/CSL-Laboratories/recursion/issues"
 
 [tool.uv.build-backend]
 module-root = "core"

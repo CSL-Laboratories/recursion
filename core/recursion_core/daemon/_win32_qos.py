@@ -24,7 +24,8 @@ __all__ = [
     "enter_daemon_gil_tuning", "leave_daemon_gil_tuning",
     "enter_daemon_runtime_tuning", "leave_daemon_runtime_tuning",
     "enter_daemon_timer_tuning", "leave_daemon_timer_tuning",
-    "apply_win32_worker_qos", "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
+    "apply_win32_background_qos", "apply_win32_worker_qos",
+    "enter_daemon_gc_tuning", "leave_daemon_gc_tuning",
     "opt_out_win32_ecoqos", "process_qos_applied",
 ]
 
@@ -33,6 +34,7 @@ _PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
 _THREAD_POWER_THROTTLING = 3
 _THREAD_PRIORITY_ABOVE_NORMAL = 1
+_THREAD_PRIORITY_BELOW_NORMAL = -1
 
 _LOCK = threading.Lock()
 _APPLIED: bool | None = None
@@ -153,6 +155,40 @@ def apply_win32_worker_qos(*, elevate_priority: bool = True) -> bool:
         set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
         set_priority.restype = ctypes.c_int
         prio_ok = bool(set_priority(handle, _THREAD_PRIORITY_ABOVE_NORMAL))
+    except (OSError, AttributeError, ValueError):
+        prio_ok = False
+    return qos_ok and prio_ok
+
+
+def apply_win32_background_qos() -> bool:
+    """Yield CPU priority on a flusher thread but opt out of EcoQoS to keep lock holds short."""
+    ctypes = _win32_ctypes()
+    if ctypes is None:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current = kernel32.GetCurrentThread
+        get_current.argtypes = ()
+        get_current.restype = ctypes.c_void_p
+        handle = get_current()
+        if not handle:
+            return False
+    except (OSError, AttributeError, ValueError):
+        return False
+    try:
+        set_info = kernel32.SetThreadInformation
+        set_info.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        set_info.restype = ctypes.c_int
+        state_type = _power_throttling_state_type()
+        state = state_type(1, 1, 0)
+        qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
+    except (OSError, AttributeError, ValueError):
+        qos_ok = False
+    try:
+        set_priority = kernel32.SetThreadPriority
+        set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        set_priority.restype = ctypes.c_int
+        prio_ok = bool(set_priority(handle, _THREAD_PRIORITY_BELOW_NORMAL))
     except (OSError, AttributeError, ValueError):
         prio_ok = False
     return qos_ok and prio_ok

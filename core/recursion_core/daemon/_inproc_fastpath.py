@@ -213,7 +213,7 @@ class _CoalescedStdoutFlusher:
         self._max_queued_bytes, self._max_pending_runs = max(1, int(max_queued_bytes)), max(1, int(max_pending_runs))
         self._backpressure_timeout_s = max(0.0, float(backpressure_timeout_s))
         # A background cycle writes at most max_dirs_per_cycle run dirs (drain()/backpressure write all) and
-        # yields briefly while publish_busy() reports a result publish, never past the max_wait_s budget.
+        # yields briefly while publish_busy() reports hot path activity, never past the max_wait_s budget.
         self._max_dirs_per_cycle, self._publish_busy = max(1, int(max_dirs_per_cycle)), publish_busy
         self._publish_yield_s = max(0.0, float(publish_yield_s))
         self._dir_opener, self._on_flushed = dir_opener, on_flushed
@@ -374,6 +374,11 @@ class _CoalescedStdoutFlusher:
                     or now - self._last_ts >= self._quiet_s or now - self._first_ts >= self._max_wait_s)
 
     def _run(self) -> None:
+        try:
+            from ._win32_qos import apply_win32_background_qos
+            apply_win32_background_qos()
+        except Exception:  # noqa: BLE001
+            pass
         me = threading.current_thread()
         while True:  # once closed, keeps draining what is queued (one key a cycle) until nothing is left
             with self._cond:
@@ -406,7 +411,7 @@ class _CoalescedStdoutFlusher:
                 self._write_batch_locked(batch)
 
     def _yield_to_publish_locked(self, now: float) -> bool:
-        """Wait briefly (True) while a result publish is busy and the oldest bytes still have deferral budget."""
+        """Wait briefly (True) while the hot path is busy and the oldest bytes still have deferral budget."""
         busy_fn = self._publish_busy
         if self._drain_waiters or self._closed or busy_fn is None or self._publish_yield_s <= 0.0: return False
         try: busy = bool(busy_fn())

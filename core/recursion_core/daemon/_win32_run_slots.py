@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import collections, os, sys, threading, time, uuid
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.daemon import RUN_ID
 from recursion_core.daemon._crossos_store import _win32_close_handle, _win32_delete_and_close

@@ -21,7 +21,10 @@ import os
 import struct
 import threading
 from collections.abc import Callable
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.win32 import paths as wpaths

@@ -11,7 +11,10 @@ import copy
 import threading
 import time
 from collections.abc import Callable, Mapping
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.sessions.store import (
     MAX_THREAD_INBOX,
@@ -30,12 +33,15 @@ DEFAULT_AWAIT_TIMEOUT_MS = 30_000
 MAX_TIMEOUT_MS = 300_000
 AWAIT_REFRESH_INTERVAL_S = 0.025
 
-Starter = Callable[[dict[str, Any]], Any]
-TurnStarter = Callable[[dict[str, Any]], Mapping[str, Any] | None]
-Stopper = Callable[[SubagentRecord], Mapping[str, Any] | None]
-SessionStopper = Callable[[SessionRecord], Mapping[str, Any] | None]
-RefreshHook = Callable[[str | None], None]
-RoutePolicy = Callable[[dict[str, Any]], str | tuple[str, str] | None]
+if TYPE_CHECKING:
+    Starter = Callable[[dict[str, Any]], Any]
+    TurnStarter = Callable[[dict[str, Any]], Mapping[str, Any] | None]
+    Stopper = Callable[[SubagentRecord], Mapping[str, Any] | None]
+    SessionStopper = Callable[[SessionRecord], Mapping[str, Any] | None]
+    RefreshHook = Callable[[str | None], None]
+    RoutePolicy = Callable[[dict[str, Any]], str | tuple[str, str] | None]
+else:
+    Starter = TurnStarter = Stopper = SessionStopper = RefreshHook = RoutePolicy = Callable
 
 
 def _mapping(params: object) -> dict[str, Any]:

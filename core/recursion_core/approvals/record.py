@@ -12,9 +12,11 @@ from __future__ import annotations
 import datetime
 import re
 
-__all__ = ["APPROVER_KINDS", "STATES", "SURFACES", "TimestampRefused", "approver_problem", "binding_problem",
-           "effect_problem", "milliseconds", "shape_problem", "summary_of", "summary_problem"]
+__all__ = ["APPROVAL_DEADLINE_SECONDS", "APPROVER_KINDS", "STATES", "SURFACES", "TimestampRefused",
+           "approver_problem", "binding_problem", "effect_problem", "milliseconds", "shape_problem",
+           "summary_of", "summary_problem"]
 
+APPROVAL_DEADLINE_SECONDS = 300  # Shared by the queue and the plugin gate for plugin effects.
 STATES = ("pending", "approved", "denied", "expired", "consumed", "vetoed")
 SURFACES = ("cli", "tui", "page", "phone")
 APPROVER_KINDS = ("owner", "device")

@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
@@ -38,7 +38,9 @@ from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
 from recursion_core.sessions.subagents import MAX_TIMEOUT_MS, CrossFamilyOrchestrator
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from typing import Any, BinaryIO
     from recursion_core.control.mcp import server
     from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
     from recursion_core.control.mcp.tools import Tool
@@ -420,7 +422,6 @@ class MCPOrchestrationService:
     def _load_extensions_configs(self, context: Any) -> None:
         """Load owner-only extension configs ambient -> explicit (explicit wins); fail-closed on invalid files."""
 
-        from recursion_core.control.client import socket_path
         from recursion_core.control_transport import PlatformNotSupported
 
         candidates: list[str] = []
@@ -432,7 +433,14 @@ class MCPOrchestrationService:
             if runtime_dir:
                 candidates.append(str(Path(runtime_dir) / MCP_EXTENSIONS_FILE))
         try:
-            sock_dir = os.path.dirname(socket_path(None))
+            client = sys.modules.get("recursion_core.control.client")
+            if client is not None:
+                sock_dir = os.path.dirname(client.socket_path(None))
+            elif os.name != "nt" and hasattr(os, "getuid"):
+                from recursion_core.hostos import select
+                sock_dir = str(Path(select().runtime_dir(None, create=False)) / "recursion")
+            else:
+                sock_dir = None
             if sock_dir:
                 candidates.append(os.path.join(sock_dir, MCP_EXTENSIONS_FILE))
         except PlatformNotSupported:

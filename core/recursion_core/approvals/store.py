@@ -87,9 +87,16 @@ def answered_event(record: dict) -> dict:
         "revision": record["revision"], "state": record["state"]})
 
 
+# An insert by any writer (including the plugin gate) invalidates an empty backlog
+# seen during startup. A rolled-back insert just causes a conservative recheck.
+insert_generation = object()
+
+
 def insert(tx, record: dict, binding: dict | None) -> None:
     """A new request: its row, its private binding (an engine's), and ``approval.requested``, together."""
     from recursion_core.approvals.effects import text_of
+    global insert_generation
+    insert_generation = object()
     tx.execute("INSERT INTO approvals_records VALUES (?, ?, ?, ?, ?, ?, ?)",
                (record["approval_id"], record["state"], milliseconds(record["expires_at"]), log_of(record),
                 record["source"], 0, text_of(record)))

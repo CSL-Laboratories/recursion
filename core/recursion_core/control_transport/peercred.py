@@ -12,7 +12,8 @@ from __future__ import annotations
 import socket
 import struct
 import sys
-from dataclasses import dataclass
+
+from recursion_core.control._lazy_record import lazy_dataclass
 
 _UCRED = struct.Struct("=iII")  # pid_t, uid_t, gid_t
 # xucred: u_int cr_version; uid_t cr_uid; short cr_ngroups; gid_t cr_groups[16]
@@ -23,7 +24,7 @@ _SOL_LOCAL = 0
 _LOCAL_PEERCRED = 0x001
 
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class PeerCred:
     pid: int | None
     uid: int

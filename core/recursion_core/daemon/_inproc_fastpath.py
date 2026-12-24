@@ -5,10 +5,14 @@ Opt-in: ``InProcessLoopLauncher`` enables it on native Win32 with a cached ``run
 
 from __future__ import annotations
 
-import collections, itertools, logging, os, stat, threading, time
+import collections, itertools, os, stat, threading, time
 from collections.abc import Mapping, Sequence
-from typing import Any
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.api import ControlAPI
 from recursion_core.daemon import RUN_ID
 from recursion_core.daemon._crossos_store import (  # noqa: F401 - close/delete stay patchable slot-pool hooks
@@ -22,7 +26,7 @@ from recursion_core.daemon._win32_run_slots import (  # noqa: F401 - re-exported
 from recursion_core.daemon.control_adapter import OUTPUT_TAIL_BYTES, OUTPUT_TAIL_LINES, DaemonControl
 from recursion_core.hostos.persistence import is_native_win32
 
-log = logging.getLogger("recursion_core.daemon.inproc_fastpath")
+log = lazy_logger("recursion_core.daemon.inproc_fastpath")
 _STDOUT_NAME = "stdout.jsonl"
 _SPILL_BYTES = 256 * 1024
 

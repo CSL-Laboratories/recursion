@@ -8,7 +8,10 @@ There is no network listener; network-shaped addresses raise ``RemoteBindRefused
 from __future__ import annotations
 
 import sys
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from .errors import (
     FrameError,

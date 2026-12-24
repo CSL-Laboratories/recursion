@@ -61,8 +61,14 @@ method table that raises is not caught here: S5 refuses that call ``authorizer_f
 from __future__ import annotations
 
 import types
+import sys
 from collections.abc import Callable
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+else:
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
 from recursion_core.control._lazy_log import lazy_logger
 

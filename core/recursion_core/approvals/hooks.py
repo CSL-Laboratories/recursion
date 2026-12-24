@@ -16,7 +16,6 @@ import weakref
 
 from recursion_core.approvals import model
 from recursion_core.approvals.queue import ApprovalQueue
-from recursion_core.control.commands import approval as approval_commands
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.control.methods.approval import handlers
 
@@ -42,11 +41,24 @@ def install_tenant(principal, params) -> str:
     return INSTALL_TENANT
 
 
+NAMES = ("approval",)
+
+
+def _approval_parser(family):
+    from recursion_core.control.commands import approval
+    return approval.parser(family)
+
+
+def _approval_dispatch(args, client):
+    from recursion_core.control.commands import approval
+    return approval.dispatch(args, client)
+
+
 def install(hooks, queue: ApprovalQueue) -> ApprovalQueue:
     hooks.service(queue)
     for name, handler in handlers(queue).items():
         hooks.methods.register(name, handler, tenant=None if name == "approval.list" else install_tenant)
-    hooks.commands.register(approval_commands.NAMES, approval_commands.parser, approval_commands.dispatch)
+    hooks.commands.register(NAMES, _approval_parser, _approval_dispatch)
     _QUEUES[hooks] = queue
     return queue
 

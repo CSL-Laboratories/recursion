@@ -17,7 +17,10 @@ import socket
 import stat
 import sys
 import threading
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._integrity import loads as _strict_loads
 from recursion_core.control_transport.errors import (

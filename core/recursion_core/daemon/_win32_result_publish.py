@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+from recursion_core.control._lazy_record import lazy_dataclass, lazy_field
 from recursion_core.hostos.persistence import is_native_win32
 
 __all__ = [
@@ -70,12 +73,12 @@ def _file_id(handle: int) -> bytes | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
+@lazy_dataclass(frozen=True, slots=True)
 class RenameCapableTempFile:
     """Distinguish a DELETE-capable slot from a conventional durable temp handle."""
 
     handle: int
-    _identity: bytes | None = field(init=False, default=None, repr=False, compare=False)
+    _identity: bytes | None = lazy_field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Minted off the publication path. A failed close can be reported after rename.

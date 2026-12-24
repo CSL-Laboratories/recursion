@@ -6,18 +6,25 @@ layer above (#327); ``with_ping_health`` answers liveness and hands every other 
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+    Message = dict[str, Any]
+else:
+    Message = dict
+    # Keep postponed hints resolvable when typing is imported after this module.
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
+
+from recursion_core.control._lazy_record import lazy_dataclass, lazy_field
 from .peercred import PeerCred
-
-Message = dict[str, Any]
 
 TRANSPORT_VERSION = 1
 
 
-@dataclass
+@lazy_dataclass()
 class Connection:
     """Who is behind a frame: handed to the handler with every request on one connection.
 
@@ -30,7 +37,7 @@ class Connection:
 
     conn_id: int
     peer: PeerCred
-    state: dict[str, Any] = field(default_factory=dict)
+    state: dict[str, Any] = lazy_field(default_factory=dict)
 
 
 Handler = Callable[[Message, Connection], Message]

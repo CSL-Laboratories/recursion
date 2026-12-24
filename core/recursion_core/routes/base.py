@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
 
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
     from recursion_core.routes._mcp_inject import EphemeralMcpConfig
 

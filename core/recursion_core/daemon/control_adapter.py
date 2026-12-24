@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -72,7 +73,6 @@ _LAZY_IMPORTS['settings_file'] = ('recursion_core.settings', None)
 _LAZY_IMPORTS['route_contract'] = ('recursion_core.routes.contract', None)
 _MISSING = object()
 
-
 def _lazy(name):
     """Honor patched globals on internal calls as well as external attribute access."""
     val = globals().get(name, _MISSING)
@@ -83,16 +83,13 @@ def _lazy(name):
     value = source if attr is None else getattr(source, attr)
     return globals().setdefault(name, value)
 
-
 def __getattr__(name):
     if name not in _LAZY_IMPORTS:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
     return _lazy(name)
 
-
 def __dir__():
     return sorted(set(globals()) | set(_LAZY_IMPORTS))
-
 
 log = lazy_logger(__name__)
 
@@ -142,7 +139,6 @@ _STATUS_RESULT_KEYS = ('contract', 'request_id', 'status', 'code', 'text', 'limi
                        'retry_at', 'breaker_effect', 'limit_notice')
 _LIST_RESULT_KEYS = ('status', 'code', 'detail')
 
-
 def _wire_size(value):
     """Bytes ``value`` takes with the control frame's JSON separators.
 
@@ -154,10 +150,8 @@ def _wire_size(value):
     return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
         'utf-8', 'surrogatepass'))
 
-
 def _frame_scalar(value):
     return _frame_scalar_impl(value, surrogate=_SURROGATE)
-
 
 def _fit_prefix(short, key, kind, empty, *, force=False):
     """Keep the longest prefix that fits. Unless forced, preserve a value if even emptying it cannot help."""
@@ -179,10 +173,8 @@ def _fit_prefix(short, key, kind, empty, *, force=False):
             hi = mid - 1
     short[key] = value[:lo]
 
-
 def _fit_chars(short, key, *, force=False): _fit_prefix(short, key, str, '', force=force)
 def _fit_items(short, key, *, force=False): _fit_prefix(short, key, list, [], force=force)
-
 
 def _drop_if_that_fits(short, key):
     """Replace a bulky object with ``None`` when that is what brings ``short`` under the budget."""
@@ -192,7 +184,6 @@ def _drop_if_that_fits(short, key):
     short[key] = None
     if _wire_size(short) > RESULT_STATUS_BYTES:
         short[key] = saved
-
 
 def _status_result(result):
     """The route result as ``run.status`` carries it: whole while it fits ``RESULT_STATUS_BYTES``.
@@ -250,7 +241,6 @@ def _status_result(result):
                 _fit_items(short, 'events', force=True)
     return short
 
-
 def _open_regular(path):
     """``path`` open for reading, or ``OSError`` when it is not a regular file.
 
@@ -268,7 +258,6 @@ def _open_regular(path):
     except BaseException:
         os.close(fd)
         raise
-
 
 def _clear_result_temp(tmp):
     """Remove a stale or planted ``result.json.tmp`` so the result can be written beside it.
@@ -288,7 +277,6 @@ def _clear_result_temp(tmp):
             raise
         os.rmdir(tmp)
 
-
 def _discard_opened_result_temp(tmp):
     """Remove a result temp this write opened, after that write failed.
 
@@ -306,11 +294,9 @@ def _discard_opened_result_temp(tmp):
     except OSError:
         return
 
-
 # -- registry ------------------------------------------------------------------------------------
 class ControlRecordInvalid(ValueError):
     """A stored control record is not a JSON object for the run it is filed under."""
-
 
 class DurableRunRegistry(InMemoryRunRegistry):
     """The control API's registry, with every stored record written to the daemon registry first.
@@ -343,7 +329,6 @@ class DurableRunRegistry(InMemoryRunRegistry):
         if self._durable is not None:
             self._durable.control_put(rec['run_id'], json.dumps(rec, sort_keys=True))
         super()._store(rec)
-
 
 def pid_alive(manager):
     """``pid -> bool`` for the registry: only a positive "gone" is not alive."""
@@ -504,6 +489,7 @@ class RouteStarter:
     """
 
     supports_workspace_dir = True
+    _lineage_grants = None
 
     def __init__(self, service, routes, daemon, state_dir, *, start_timeout_s=20.0, exit_grace_s=5.0,
                  breaker=None, breaker_unavailable=None, engine_mcp_socket=None, control_socket=None,
@@ -520,8 +506,8 @@ class RouteStarter:
         self.failures = {}   # run_id -> {"code", "detail"} of a start that did not launch
         self.results = {}    # run_id -> route result, when it could not be written to the run directory
 
-    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None, lineage_provider=None):
-        self._lineage_provider = lineage_provider
+    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None, lineage_provider=None, grants=None):
+        self._lineage_provider, self._lineage_grants = lineage_provider, grants
         self._engine_mcp_socket, self._control_socket, self._lineage = engine_mcp_socket, control_socket, lineage
 
     def add_result_observer(self, observer): self._result_observers.add(observer)
@@ -562,6 +548,20 @@ class RouteStarter:
                    'deadline_s': entry['deadline_s'], 'route': clone(entry['route'])}
         if ws_dir is not None:
             request['workspace_dir'] = str(ws_dir)
+        if (self._engine_mcp_socket is None and self._control_socket is None
+                and self._lineage_provider is None and self._lineage is None):
+            return request, ws_dir
+        route = request['route']
+        # Before the endpoint exists no caller can be bound. Leave socket collisions to the full resolver.
+        if (self._lineage_grants is not None and 'recursion_core.daemon._mcp_endpoint' not in sys.modules
+                and 'prepare_route_mcp_request' not in globals() and type(route) is dict and route.get('engine') == 'recursion_loop'
+                and route.get('mcp_socket') is None and route.get('control_socket') is None
+                and not (self._environ or {}).get('RECURSION_CONTROL_SOCKET')):
+            if route.get('inject_mcp') is not False:
+                if route.get('inject_mcp') is True and self._engine_mcp_socket:
+                    route['mcp_socket'] = str(self._engine_mcp_socket)
+                request['_mcp_caller_grant'] = self._lineage_grants.issue(run_id)
+            return request, ws_dir
         mcp_err = _lazy('prepare_route_mcp_request')(
             request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
             control_socket=self._control_socket, environ=self._environ,

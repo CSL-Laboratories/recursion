@@ -11,7 +11,12 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+else:
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
 from recursion_core.routes import contract as c
 from recursion_core.routes.base import Credentials, RouteAdapter
@@ -705,11 +710,9 @@ class RecursionLoopAdapter(RouteAdapter):
             auth_provider = self._auth_provider_for(request)
             for_run = getattr(self._mcp_api, "for_run", None)
             default_api = for_run(rid) if callable(for_run) else self._mcp_api
-            from recursion_core.routes._mcp_inject import resolve_direct_loop_mcp
-            mcp_bridge = resolve_direct_loop_mcp(
-                request, self._parent_env, default_api=default_api,
-                default_socket=self._mcp_socket, fallback_executor=self._tool_executor,
-            )
+            from recursion_core.routes._mcp_options import prepare_direct_loop_mcp
+            mcp_bridge, defer_mcp = prepare_direct_loop_mcp(
+                request, self._parent_env, default_api, self._mcp_socket, self._tool_executor)
         except c.RouteError as exc:
             return c.result(rid, exc.code, detail=exc.detail), None, None
         handle = None
@@ -734,8 +737,10 @@ class RecursionLoopAdapter(RouteAdapter):
             _release_handle()
 
         def _execute() -> dict:
-            entered, session = False, None
+            entered, session, mark_done = False, None, None
             try:
+                mark_done = getattr(handle, "mark_completed", None)
+                bridge = defer_mcp() if defer_mcp else mcp_bridge
                 cancel_event = _rt.combine_cancel(request.get("cancel_event"), getattr(handle, "cancel_event", None))
                 cfg = DirectLoopConfig(
                     endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
@@ -750,7 +755,7 @@ class RecursionLoopAdapter(RouteAdapter):
                 session = DirectLoopSession(
                     endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
                     tool_executor=self._tool_executor, clock=self._clock, wall_clock=self._wall,
-                    stream_id=rid, mcp_bridge=mcp_bridge,
+                    stream_id=rid, mcp_bridge=bridge,
                 )
                 headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
                 caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
@@ -768,12 +773,13 @@ class RecursionLoopAdapter(RouteAdapter):
                     on_worker=getattr(handle, "track_worker", None),
                     on_worker_done=getattr(handle, "worker_done", None),
                 )
-                mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done):
                     mark_done(0 if res["code"] is None else (-15 if res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled" else 1))
                 return res
+            except c.RouteError as exc:
+                if callable(mark_done): mark_done(1)
+                return c.result(rid, exc.code, detail=exc.detail)
             except ValueError as exc:
-                mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done): mark_done(1)
                 return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
             finally:

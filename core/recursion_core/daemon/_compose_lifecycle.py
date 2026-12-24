@@ -17,7 +17,10 @@ state-root lock held across the lifetime of all composition-managed stores
 from __future__ import annotations
 
 import os
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import UnixControlServer

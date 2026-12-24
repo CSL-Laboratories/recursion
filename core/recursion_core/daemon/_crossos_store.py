@@ -10,7 +10,9 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
@@ -47,7 +49,6 @@ from recursion_core.hostos.persistence import is_native_win32
 
 _STORE_FILE = "events.sqlite3"  # events.hooks.STORE_FILE
 log = lazy_logger("recursion_core.daemon.crossos_store")
-
 
 def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozenset[str], str]:
     from recursion_core.win32 import _api as wapi
@@ -109,7 +110,6 @@ def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozense
         if handle is not None:
             real.release_handle(handle)
 
-
 def _win32_check_existing_file(
     real: Any, dir_h: object, name: str, sid: str, allowed_owners: frozenset[str], sddl: str, code: str,
 ) -> None:
@@ -144,7 +144,6 @@ def _win32_check_existing_file(
         raise events_db.StoreError("store_unavailable", f"{code}_unreadable") from None
     finally:
         real.release_handle(fh)
-
 
 def _win32_harden_file_dacl(
     real: Any, dir_h: object, name: str, sid: str, allowed_owners: frozenset[str], sddl: str,
@@ -281,6 +280,7 @@ def open_crossos_event_store(
     return CrossOSEventStore(db_path, clock=clock)
 
 RUNS_DB_FILE = "crossos_runs.sqlite3"
+_RUNS_SCHEMA_VERSION = 1
 _RUNS_SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS crossos_runs ("
     "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL);"
@@ -361,10 +361,10 @@ def _init_runs_conn(db_path: str) -> sqlite3.Connection:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             conn.execute("PRAGMA journal_mode=WAL")
-        if version < 1:
+        if version < _RUNS_SCHEMA_VERSION:
             conn.executescript(_RUNS_SCHEMA_SQL)
             _ensure_meta_columns(conn)
-            conn.execute("PRAGMA user_version=1")
+            conn.execute(f"PRAGMA user_version={_RUNS_SCHEMA_VERSION}")
             conn.commit()
     except BaseException:
         conn.close()

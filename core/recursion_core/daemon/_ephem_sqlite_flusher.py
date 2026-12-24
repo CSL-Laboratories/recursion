@@ -5,35 +5,43 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+    _Record = dict[str, Any]
+else:
+    _Record = dict
+    # Keep postponed hints resolvable when typing is imported after this module.
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
 from recursion_core.control._lazy_log import lazy_logger
+from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.registry import _copy_record
 from recursion_core.events import db as events_db
 
 log = lazy_logger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
+@lazy_dataclass(frozen=True, slots=True)
 class _FrozenRunJson:
     """An already-validated ``json.dumps(rec, sort_keys=True)`` run record snapshot."""
 
     payload: str
 
 
-@dataclass(frozen=True, slots=True)
+@lazy_dataclass(frozen=True, slots=True)
 class _FrozenMetaRow:
     """An already-validated meta row prefix: every ``_META_UPSERT`` column but ``updated_at``."""
 
     prefix: tuple[Any, ...]
 
 
-_Record = dict[str, Any]
 _Entry = tuple[str, _Record | _FrozenMetaRow, _Record | _FrozenRunJson | None]
 _RunRow = tuple[str, str, float]
 _DATA_ERRORS = (TypeError, ValueError, OverflowError)

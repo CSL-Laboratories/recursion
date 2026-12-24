@@ -32,7 +32,12 @@ from __future__ import annotations
 import copy
 import threading
 from collections.abc import Callable
-from typing import Protocol
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Protocol
+else:
+    Protocol = object
 
 # Answers from KillTree.confirm. EMPTY: the cgroup holds no process and this Stop did not remove
 # its directory. REMOVED: this Stop removed that directory after the empty walk. Only those two

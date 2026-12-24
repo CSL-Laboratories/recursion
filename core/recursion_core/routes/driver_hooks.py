@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from typing import Any
     from recursion_core.routes import _fleet_drivers as fleet
     from recursion_core.routes.profile_route import ProfileRouteAdapter
     from recursion_core.subscription_routes import WrapperInstall

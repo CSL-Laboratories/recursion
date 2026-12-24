@@ -11,7 +11,9 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
@@ -592,10 +594,7 @@ def compose_local_runtime(
         raise TransportRefused("linux_requires_unix_peercred_transport")
     state_path = Path(os.path.abspath(os.fspath(state_dir)))
     runtime_path = Path(os.path.abspath(os.fspath(runtime_dir)))
-    hooks = _runtime._compose_crossos_hooks(workspace_roots=workspace_roots)
-    kill_tree = _runtime.CrossOSKillTree()
-    daemon = _runtime.CrossOSDaemon()
-    starter = _CrossOSStarter(routes=routes, kill_tree=kill_tree)
+    hooks = kill_tree = daemon = starter = server = context = None
     active_handler: list[Callable[[dict[str, Any], Any], dict[str, Any]] | None] = [None]
 
     def _dispatch_frame(message: dict[str, Any], conn: Any) -> dict[str, Any]:
@@ -604,20 +603,15 @@ def compose_local_runtime(
             return {"ok": False, "error": {"code": "unavailable", "detail": "runtime_starting"}}
         return fn(message, conn)
 
-    server = LocalControlServer(runtime_path, _dispatch_frame, transport=selected_kind, admit=_make_admit_predicate(starter))
-    context = control_hooks.ServiceContext(
-        daemon=daemon, registry=daemon.registry, control_registry=None, control=None,
-        store=None, state_dir=state_path, clock=clock, closing=hooks.closing,
-    )
     hostos_svc = registry = reconciler = control = None
     door = gui = hp_handler = plugin_host = engine_mcp_server = None
     gc_tuned: tuple[bool, bool] | bool = False
     timer_tuned = False
 
     def _cleanup() -> None:
-        nonlocal gc_tuned, timer_tuned
         try:  # a secondary rollback failure never masks the startup error nor leaks kill-tree handles
-            with contextlib.suppress(Exception): daemon.close()
+            if daemon is not None:
+                with contextlib.suppress(Exception): daemon.close()
             if engine_mcp_server is not None:
                 with contextlib.suppress(Exception): engine_mcp_server.close()
             if reconciler is not None:
@@ -626,23 +620,37 @@ def compose_local_runtime(
                 with contextlib.suppress(Exception): gui.__exit__(None, None, None)
             if hp_handler is not None and control is not None:
                 with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
-            with contextlib.suppress(Exception):
-                _runtime.teardown_composition(hooks=hooks, context=context, server=server, door=door,
-                                              plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
+            if hooks is not None:
+                with contextlib.suppress(Exception):
+                    _runtime.teardown_composition(hooks=hooks, context=context, server=server, door=door,
+                                                  plugins=plugin_host, breaker=registry, hostos_svc=hostos_svc)
         finally:
-            with contextlib.suppress(Exception): kill_tree.close()
             try:
-                if timer_tuned:
-                    timer_tuned = False
-                    with contextlib.suppress(Exception): leave_daemon_timer_tuning()
+                if kill_tree is not None:
+                    with contextlib.suppress(Exception): kill_tree.close()
             finally:
-                if gc_tuned:
-                    tuned, gc_tuned = gc_tuned, False
-                    with contextlib.suppress(Exception): leave_daemon_runtime_tuning(tuned)
+                _release_tuning()
+
+    def _release_tuning():
+        try:
+            if timer_tuned:
+                with contextlib.suppress(Exception): leave_daemon_timer_tuning()
+        finally:
+            if gc_tuned:
+                with contextlib.suppress(Exception): leave_daemon_runtime_tuning(gc_tuned)
 
     try:
         gc_tuned = enter_daemon_runtime_tuning()
         timer_tuned = enter_daemon_timer_tuning()
+        hooks = _runtime._compose_crossos_hooks(workspace_roots=workspace_roots)
+        kill_tree = _runtime.CrossOSKillTree()
+        daemon = _runtime.CrossOSDaemon()
+        starter = _CrossOSStarter(routes=routes, kill_tree=kill_tree)
+        server = LocalControlServer(runtime_path, _dispatch_frame, transport=selected_kind, admit=_make_admit_predicate(starter))
+        context = control_hooks.ServiceContext(
+            daemon=daemon, registry=daemon.registry, control_registry=None, control=None,
+            store=None, state_dir=state_path, clock=clock, closing=hooks.closing,
+        )
         hostos_svc = _runtime.start_composition_locks(
             server=server, hooks=hooks, context=context, runtime_dir=runtime_path, state_dir=state_path)
         verified_state = hostos_svc.status().get("state_dir")

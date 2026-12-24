@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import collections, contextlib, dataclasses, json, os, queue, re, stat, sys, threading, time, uuid, weakref
+import collections, contextlib, json, os, queue, re, stat, sys, threading, time, uuid, weakref
 from pathlib import Path
-
 from recursion_core.control._lazy_log import lazy_logger
+from recursion_core.control._lazy_record import replace_record
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import contract as _route_contract
@@ -365,7 +365,7 @@ def _pin_in_mem_publish_failed(target, run_id):
         if cur is None:
             from ._crossos_registry import CrossOSObservedRow
             cur = CrossOSObservedRow('terminated', 'result_publish_failed', f'{IN_PROCESS_CGROUP_PREFIX}recursion-run-{run_id}.service')
-        with lock: in_mem[run_id] = dataclasses.replace(in_mem.get(run_id) or cur, state='terminated', detail='result_publish_failed')
+        with lock: in_mem[run_id] = replace_record(in_mem.get(run_id) or cur, state='terminated', detail='result_publish_failed')
     except Exception: log.exception('in-process publish-failure pin failed for %s', run_id)  # noqa: BLE001
 def _state_or_pin(target, run_id, state_val, detail, *, daemon=None):
     try: target.state(run_id, state_val, detail)

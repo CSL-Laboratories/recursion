@@ -27,26 +27,10 @@ and the object the method handlers and the engine drivers call:
 * ``sweep()`` writes ``expired`` and ``approval.answered`` for every pending request whose deadline has come.
   The worker started by ``start`` calls it at each deadline. A failure of the worker withdraws ``ready``
   and the worker tries again; a row that cannot be read is set aside, never retried for ever.
-* ``recover()`` at a start of a queue that is not started (the first start, or one after a stop): an engine's
-  request still pending belonged to a driver that died with the daemon, so it ends as expired, never approved;
-  an engine's request approved but not carried out loses its binding, so nothing can carry it out through the
-  dead driver; deadlines that passed while the daemon was down are written. Whether the queue runs is its own
-  record that it was started and not stopped, not the life of its worker thread: while it runs its drivers
-  count as alive, so recovery does nothing there. A second start while the queue runs ends no request and
-  retires no binding, and its answer says so (``already_running``); one that finds its deadline worker ended
-  without a stop (an interruption raised inside a sweep) starts it again, recovers nothing, and says so in its
-  answer (``worker_restarted``) and in the log. ``start`` answers ``{"code", "says"}``: ``started``,
-  ``already_running``, ``worker_restarted``, ``store_absent`` or ``stopped``, each with its sentence in
-  ``START_SAYS``. While a start runs no surface is offered anything: the start offers what no surface
-  took to every surface subscribed then, once its worker runs, and nothing at all if it fails. A start that
-  raises before it lets the surfaces through (a failure, or an interruption anywhere from the moment it holds
-  the surfaces back) lets them through all the same, so each new request is offered to every surface at once.
-  If it had published its own worker, that worker is withdrawn (``ready`` too) and kept for ``stop`` to join,
-  and the queue is left not started; if not, a worker an earlier start left running is left as it was, and so
-  is ``ready``. One interrupted while it offers the backlog leaves the queue started; what it had not offered
-  stays unshown. (A second interruption that lands inside that withdrawal itself is not covered.) A second
-  start while the queue runs holds the surfaces back the same way: one that subscribes during it is offered
-  nothing until that start's own offering, and nothing at all if it fails.
+* ``recover()`` retires a dead driver's bindings and expires its pending requests. A queue that
+  still counts as running has live drivers even when the deadline worker needs restarting.
+  Surfaces subscribed before or during a start are offered the backlog only once the worker runs.
+  A failed start releases them for new requests and withdraws any worker it published.
 * With no event store composed (S13's ``ServiceContext.store`` is None, which the seams allow: "or None when no
   event store is composed"), a start attaches nothing and starts nothing, and returns: the queue stays not
   ``ready`` (S13: ready "only when the initialisation the service needs has succeeded"), so the other services
@@ -104,14 +88,16 @@ import sqlite3
 import threading
 import time
 import weakref
-from typing import Callable
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Callable
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.model import ApprovalRefused
-from recursion_core.approvals.record import SURFACES, binding_problem, milliseconds
-from recursion_core.plugin_security.limits import APPROVAL_DEADLINE_SECONDS
+from recursion_core.approvals.record import APPROVAL_DEADLINE_SECONDS, SURFACES, binding_problem, milliseconds
 
 try:  # EVENTS' store: a COMMIT that raised may or may not have been made durable
     from recursion_core.events.db import CommitUnknown as _CommitUnknown
@@ -123,7 +109,7 @@ __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
 log = lazy_logger(__name__)
 
-# Provisional owner policy. Keep in sync with plugin_security.approval without loading the plugin gate.
+# Provisional owner policy.
 DEADLINE_SECONDS = {"engine_tool": 15 * 60, "plugin_effect": APPROVAL_DEADLINE_SECONDS}
 RETRY_SECONDS = 1.0  # the deadline worker's pause after a failure before it tries again
 _CONSUME_ATTEMPTS = 12  # a consumption refused by a concurrent writer is read again this many times (about 0.4 s)
@@ -274,6 +260,7 @@ class ApprovalQueue:
                 # this start runs (subscribe_requested adds it), so no surface is offered anything during the
                 # start. Inside the guarded region, so a start interrupted even as this is taken lets them go.
                 self._late = list(self._requested)
+            self._empty_at = None
             self.recover()
             worker = threading.Thread(target=self._run, args=(generation,), name="approvals-deadlines",
                                       daemon=True)
@@ -323,7 +310,8 @@ class ApprovalQueue:
         # subscriber makes while this offers ends the offering, and the start then says it is stopped.
         if self._stops_here() != stops:
             return "stopped"
-        self._offer_backlog()
+        if self._empty_at is not rows.insert_generation or not _standard_recovery(self):
+            self._offer_backlog()
         if self._stops_here() != stops:
             return "stopped"
         if restarted:
@@ -680,6 +668,11 @@ class ApprovalQueue:
         if running:
             return {"closed": closed, "retired": retired, "expired": [], "told": [], "at": now, "running": True}
         with self._store.transaction() as tx:
+            if _standard_recovery(self) and not tx.execute(
+                "SELECT 1 FROM approvals_records WHERE state IN ('pending', 'approved') LIMIT 1"
+            ):
+                self._empty_at = rows.insert_generation
+                return {"closed": [], "retired": [], "expired": [], "told": [], "at": now, "running": False}
             engine = rows.unresolved_engine(tx)
         for approval_id in engine:
             try:
@@ -791,3 +784,13 @@ class ApprovalQueue:
                 raise ApprovalRefused(refusal)  # after the commit, so an expiry that was due is kept
             return record
         raise ApprovalRefused("store_busy")
+
+
+_READS = (rows.unresolved_engine, rows.due, rows.unshown)
+_STEPS = (ApprovalQueue.sweep, ApprovalQueue._offer_unshown, ApprovalQueue._offer_backlog)
+
+
+def _standard_recovery(queue):
+    """A custom recovery step may have work even with no pending or approved rows."""
+    return (all(getattr(rows, fn.__name__) is fn for fn in _READS)
+            and all(getattr(getattr(queue, fn.__name__), "__func__", None) is fn for fn in _STEPS))

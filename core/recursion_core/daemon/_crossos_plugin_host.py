@@ -10,14 +10,15 @@ import threading
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
 from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.daemon._local_endpoint import (
     is_native_win32, win32_allowed_owners, win32_check_or_repair_owned, win32_open_verified_dir,
 )
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from typing import Any
     from recursion_core.plugin_security import ApprovalGate, CoreHealth, PluginLoader
 
 __all__ = ["CrossOSPluginLoaderHost", "harden_crossos_revocation_sidecars", "open_crossos_revocation_store"]

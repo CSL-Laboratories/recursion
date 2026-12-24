@@ -14,7 +14,10 @@ import os
 import threading
 import uuid
 from collections.abc import Mapping
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.sessions.store import (

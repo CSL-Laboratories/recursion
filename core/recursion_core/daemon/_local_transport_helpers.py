@@ -10,7 +10,10 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,

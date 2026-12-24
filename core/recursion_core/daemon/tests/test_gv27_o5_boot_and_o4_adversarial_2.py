@@ -11,6 +11,8 @@ import sys
 import sysconfig
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +20,7 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from recursion_core.daemon.tests.test_gv26a_o4_gil_and_o5_boot_diet import _gil_on
 from recursion_core.events import db as events_db
@@ -218,10 +221,8 @@ class P21ReadinessTelemetryTests(unittest.TestCase):
         ) as child:
             try:
                 line = reader.submit(child.stdout.readline).result(timeout=30)
-                if not once:
-                    child.stdin.close()
-                child.wait(timeout=15)
-                self.assertEqual(child.returncode, 0, line + child.stderr.read())
+                extra_out, err = child.communicate(timeout=15)
+                self.assertEqual(child.returncode, 0, line + extra_out + err)
                 self.assertTrue(line, "no readiness line")
                 ready = json.loads(line)
                 self.assertEqual(ready["code"], "ok")
@@ -459,10 +460,10 @@ class Gv27RuntimeParityAndConcurrencyTests(unittest.TestCase):
             self.assertEqual(warm.get(rid), saved)
             self.assertEqual(warm.get_meta(rid)["member_pids"], [(42, "created")])
 
-    def _service(self, state_dir):
+    def _service(self, state_dir, **kwargs):
         from recursion_core.workspace.hooks import WorkspaceFlightService
 
-        svc = WorkspaceFlightService()
+        svc = WorkspaceFlightService(**kwargs)
         svc.start(SimpleNamespace(state_dir=state_dir))
         self.addCleanup(svc.stop)
         self.assertTrue(svc.ready)
@@ -482,6 +483,7 @@ class Gv27RuntimeParityAndConcurrencyTests(unittest.TestCase):
         listed = svc.dispatch("flight.list", {})
         self.assertIsNotNone(svc._flight_ctrl)
         self.assertEqual(svc._pending_flight_events, [])
+        self.assertEqual(svc._pending_flight_bytes, 0)
         self.assertEqual(listed["code"], "ok", listed)
         self.assertEqual([row["bundle_id"] for row in listed["bundles"]], ["run-gv27buf1"])
         self.assertEqual(listed["bundles"][0]["source"], "daemon_run")
@@ -495,16 +497,141 @@ class Gv27RuntimeParityAndConcurrencyTests(unittest.TestCase):
         self.assertTrue(result["active"])
         self.assertTrue(result["recorded"])
 
+    def test_deferred_start_reaches_disk_without_a_result_or_query(self):
+        from recursion_core.workspace import hooks
+
+        self.assertEqual(hooks._FLIGHT_DEFER_FLUSH_S, 1.0)
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        svc = self._service(state)
+        self._buffer_start(svc)
+        path = state / "flight" / "bundles" / "run-gv27buf1.json"
+        deadline = time.monotonic() + 10
+        while not path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(path.is_file(), "deferred flight write never reached disk")
+        doc = json.loads(path.read_bytes())
+        self.assertEqual(doc["bundle_id"], "run-gv27buf1")
+        self.assertEqual(doc["bundle"]["run_id"], "run-gv27buf1")
+        self._assert_recorded(svc)
+
     def test_stop_flushes_buffered_start_to_disk(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         svc = self._service(state)
         self._buffer_start(svc)
+        timer = svc._defer_thread
+        self.assertTrue(timer.is_alive())
         svc.stop()
+        self.assertFalse(timer.is_alive())
+        self.assertTrue(svc._defer_thread is None or not svc._defer_thread.is_alive())
+        self.assertNotIn("workspace-flight-defer", [t.name for t in threading.enumerate()])
         self.assertFalse(svc.ready)
         self.assertIsNotNone(svc._flight_ctrl)
         self.assertEqual(svc._pending_flight_events, [])
+        self.assertEqual(svc._pending_flight_bytes, 0)
         self.assertTrue((state / "flight" / "bundles" / "run-gv27buf1.json").is_file())
         self._assert_recorded(self._service(state))
+
+    def test_stop_waits_for_admitted_deferred_drain(self):
+        from recursion_core.workspace import hooks
+        from recursion_core.workspace._flight_handlers import PrelimBundleQueue
+
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        svc = self._service(state)
+        entered, release, stopping = threading.Event(), threading.Event(), threading.Event()
+        original = PrelimBundleQueue.drain
+
+        def drain(queue, *args, **kwargs):
+            if threading.current_thread().name == "workspace-flight-defer":
+                entered.set()
+                release.wait(10)
+            else:
+                stopping.set()
+            original(queue, *args, **kwargs)
+
+        with (patch.object(hooks, "_FLIGHT_DEFER_FLUSH_S", 0), patch.object(PrelimBundleQueue, "drain", drain),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            svc._on_run_event("run.start", {"engine": "recursion_loop"},
+                              {"code": "started", "run": {"run_id": "run-gv27buf1"}})
+            try:
+                self.assertTrue(entered.wait(5))
+                timer = svc._defer_thread
+                stop = pool.submit(svc.stop)
+                self.assertTrue(stopping.wait(5))
+                self.assertFalse(stop.done())
+            finally:
+                release.set()
+            stop.result(timeout=10)
+        self.assertFalse(timer.is_alive())
+        self.assertEqual(svc._inflight_ops, 0)
+        self.assertTrue((state / "flight" / "bundles" / "run-gv27buf1.json").is_file())
+
+    def test_large_prompt_forces_immediate_replay_and_keeps_both_starts(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        svc = self._service(state, max_cache_ram_bytes=8192)
+        self._buffer_start(svc)
+        self.assertGreater(svc._pending_flight_bytes, 0)
+        svc._on_run_event("run.start", {"engine": "recursion_loop", "prompt": "x" * 5000},
+                          {"code": "started", "run": {"run_id": "run-gv27buf2"}})
+        self.assertIsNotNone(svc._flight_ctrl)
+        self.assertEqual(svc._pending_flight_events, [])
+        self.assertEqual(svc._pending_flight_bytes, 0)
+        listed = svc.dispatch("flight.list", {})
+        self.assertCountEqual([row["bundle_id"] for row in listed["bundles"]], ["run-gv27buf1", "run-gv27buf2"])
+
+    def test_interrupted_replay_keeps_unfinished_starts_ahead_of_new_arrivals(self):
+        from recursion_core.workspace import hooks
+        from recursion_core.workspace._flight_control import DaemonFlightController
+
+        svc = self._service(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        original = DaemonFlightController.on_run_event
+        seen = []
+
+        def start(n):
+            svc._on_run_event("run.start", {"engine": "recursion_loop"},
+                              {"code": "started", "run": {"run_id": f"run-gv27buf{n}"}})
+
+        def replay(ctrl, method, params, answer):
+            seen.append(answer["run"]["run_id"])
+            if len(seen) == 2:
+                start(4)
+                raise KeyboardInterrupt
+            original(ctrl, method, params, answer)
+
+        with (patch.object(hooks, "_FLIGHT_DEFER_FLUSH_S", 60),
+              patch.object(DaemonFlightController, "on_run_event", replay)):
+            for n in (1, 2, 3):
+                start(n)
+            with self.assertRaises(KeyboardInterrupt):
+                svc._ensure_flight()
+            self.assertFalse(svc._replaying_flight_events)
+            pending = svc._pending_flight_events
+            self.assertEqual([event[2]["run"]["run_id"] for event in pending],
+                             ["run-gv27buf2", "run-gv27buf3", "run-gv27buf4"])
+            self.assertEqual(svc._pending_flight_bytes, sum(
+                hooks._approx_payload_bytes(event, limit=hooks._MAX_PENDING_FLIGHT_BYTES) for event in pending
+            ))
+            svc._ensure_flight()
+        self.assertEqual(seen, ["run-gv27buf1", "run-gv27buf2", "run-gv27buf2", "run-gv27buf3", "run-gv27buf4"])
+        self.assertEqual(svc._pending_flight_bytes, 0)
+        self.assertEqual(svc.dispatch("flight.list", {})["total_count"], 4)
+
+    def test_failed_build_during_stop_still_shuts_down_recorders_and_timer(self):
+        svc = self._service(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        recorder = svc.recorder("gv27", turnlog_dir=None)
+        self._buffer_start(svc)
+        timer = svc._defer_thread
+        with patch.object(svc, "_ensure_flight", side_effect=RuntimeError("build failed")):
+            with self.assertRaisesRegex(RuntimeError, "build failed"):
+                svc.stop()
+        self.assertFalse(timer.is_alive())
+        self.assertIsNone(svc._defer_cancel)
+        self.assertFalse(svc._ready or svc._started)
+        self.assertTrue(svc._stopping)
+        self.assertIsNone(svc._start_context)
+        self.assertEqual(svc._pending_flight_events, [])
+        self.assertEqual(svc._pending_flight_bytes, 0)
+        self.assertEqual(svc._recorders, {})
+        self.assertTrue(recorder._stopped)
 
     def test_idle_stop_keeps_controller_cold(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -580,6 +707,24 @@ class Gv27RuntimeParityAndConcurrencyTests(unittest.TestCase):
         row = CrossOSObservedRow("terminated", "done", run.cgroup, exit_code=run.exit_code)
         self.assertEqual(asdict(row), dict(state="terminated", detail="done", unit="cg",
                                            stop_requested=False, exit_code=0))
+
+    def test_loop_runtime_observes_patches_before_and_after_lazy_resolution(self):
+        _isolated("""
+            from unittest.mock import patch
+            from recursion_core.routes.engines import recursion_loop as loop
+
+            assert "LocalUdsClient" not in vars(loop)
+            with patch.object(loop, "LocalUdsClient", create=True) as client:
+                assert loop._rt.LocalUdsClient is client
+            from recursion_core.routes.engines.local_uds import LocalUdsClient
+            assert loop._rt.LocalUdsClient is loop.LocalUdsClient is LocalUdsClient
+
+            from recursion_core.routes.engines._loop_helpers import combine_cancel
+            assert loop._rt.combine_cancel is loop.combine_cancel is combine_cancel
+            with patch.object(loop, "combine_cancel") as combine:
+                assert loop._rt.combine_cancel is combine
+            assert loop._rt.combine_cancel is loop.combine_cancel is combine_cancel
+        """)
 
     def test_eight_threads_publish_one_value_per_lazy_export(self):
         # A fresh interpreter guarantees cold exports even after other tests have resolved them.

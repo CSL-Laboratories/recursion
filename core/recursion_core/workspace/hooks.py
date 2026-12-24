@@ -36,6 +36,9 @@ MAX_FLIGHT_BUDGET_BYTES = 500_000_000
 DEFAULT_FLIGHT_BUDGET_BYTES = MAX_FLIGHT_BUDGET_BYTES
 _MIN_FLIGHT_BUDGET_BYTES = 1024
 _DEFAULT_MAX_RAM_BYTES = 32 * 1024 * 1024
+_FLIGHT_DEFER_FLUSH_S = 1.0
+_MAX_PENDING_FLIGHT_EVENTS = 256
+_MAX_PENDING_FLIGHT_BYTES = 4 * 1024 * 1024
 FLIGHT_METHODS = frozenset({
     "flight.status",
     "flight.list",
@@ -58,6 +61,27 @@ __all__ = [
 
 _SERVICES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _UNSET = object()
+
+
+def _approx_payload_bytes(obj, *, limit):
+    """Charge payloads without serializing them. Deep or cyclic inputs bypass buffering."""
+    def measure(value, remaining, depth):
+        if isinstance(value, str):
+            return 8 + len(value) * (1 if value.isascii() else 4)
+        if isinstance(value, (bytes, bytearray)):
+            return 8 + len(value)
+        if not isinstance(value, (Mapping, list, tuple)):
+            return 16
+        if depth >= 32 or len(value) * 8 > remaining:
+            return remaining + 1
+        size = 16
+        for item in value.items() if isinstance(value, Mapping) else value:
+            size += measure(item, remaining - size, depth + 1)
+            if size > remaining:
+                break
+        return size
+
+    return measure(obj, limit, 0)
 
 
 class WorkspaceFlightService:
@@ -103,7 +127,15 @@ class WorkspaceFlightService:
         # The DaemonFlightController is built on first flight use; the service owns control wiring.
         self._flight_ctrl: Any = None
         self._pending_flight_events: list[tuple[str, Any, Any]] = []
+        self._pending_flight_bytes = 0
+        self._pending_byte_cap = min(
+            _MAX_PENDING_FLIGHT_BYTES, max(1, (self._max_cache_ram_bytes or _DEFAULT_MAX_RAM_BYTES) // 2)
+        )
         self._replaying_flight_events = False
+        self._interrupted_flight: Any = None
+        self._defer_start_lock = threading.Lock()
+        self._defer_cancel: threading.Event | None = None
+        self._defer_thread: threading.Thread | None = None
         self._attached_control: Any = None
         self._attached_starter: Any = None
         self._start_context: Any = None
@@ -117,6 +149,23 @@ class WorkspaceFlightService:
     def _flight(self, value: Any) -> None:
         with self._build_lock, self._lock:
             self._flight_ctrl = value
+            if self._defer_cancel is not None:
+                self._defer_cancel.set()
+
+    def _build_flight(self) -> Any:
+        from recursion_core.workspace import _flight_control as flight_control
+
+        ctrl = flight_control.DaemonFlightController(
+            self,
+            budget_bytes=self._flight_budget_bytes,
+            workspace_roots=self._workspace_roots,
+            max_cache_ram_bytes=self._max_cache_ram_bytes,
+        )
+        with self._lock:
+            started, start_ctx = self._started, self._start_context
+        if started:
+            ctrl.prepare(start_ctx)
+        return ctrl
 
     def _ensure_flight(self) -> Any:
         existing = self._flight_ctrl
@@ -127,29 +176,42 @@ class WorkspaceFlightService:
         with self._build_lock:
             if self._flight_ctrl is not None:
                 return self._flight_ctrl
-            from recursion_core.workspace import _flight_control as flight_control
-
-            ctrl = flight_control.DaemonFlightController(
-                self,
-                budget_bytes=self._flight_budget_bytes,
-                workspace_roots=self._workspace_roots,
-                max_cache_ram_bytes=self._max_cache_ram_bytes,
-            )
-            with self._lock:
-                started, start_ctx = self._started, self._start_context
-            if started:
-                ctrl.prepare(start_ctx)
+            # Resume the same controller so completed starts keep their live run state.
+            ctrl = self._interrupted_flight
+            if ctrl is None:
+                ctrl = self._build_flight()
             while True:
                 with self._lock:
                     if not self._pending_flight_events:
                         self._replaying_flight_events = False
+                        self._interrupted_flight = None
                         self._flight_ctrl = ctrl
+                        if self._defer_cancel is not None:
+                            self._defer_cancel.set()
                         return ctrl
+                    # Keep this prefix charged against both caps while new starts append.
                     self._replaying_flight_events = True
                     pending = list(self._pending_flight_events)
-                    self._pending_flight_events.clear()
-                for method, params, answer in pending:
-                    ctrl.on_run_event(method, params, answer)
+                    batch_bytes = self._pending_flight_bytes
+                completed = 0
+                try:
+                    for idx, (method, params, answer) in enumerate(pending):
+                        ctrl.on_run_event(method, params, answer)
+                        completed = idx + 1
+                finally:
+                    with self._lock:
+                        # On interruption pending[idx:] stays ahead of concurrent arrivals.
+                        del self._pending_flight_events[:completed]
+                        self._pending_flight_bytes -= batch_bytes
+                        if completed < len(pending):
+                            self._interrupted_flight = ctrl
+                            self._replaying_flight_events = False
+                            self._pending_flight_bytes = sum(
+                                _approx_payload_bytes(event, limit=self._pending_byte_cap)
+                                for event in self._pending_flight_events
+                            )
+                    if completed < len(pending):
+                        ctrl._prelim.drain()  # successful writes still need a ready recorder
 
     @property
     def ready(self) -> bool:
@@ -241,6 +303,7 @@ class WorkspaceFlightService:
     def start(self, context) -> None:
         """Bind daemon state directory, register live flight control methods, and attach run observer."""
         self._detach_control_wiring()
+        self._cancel_and_join_defer()
         with self._build_lock:
             with self._lock:
                 raw_dir = getattr(context, "state_dir", None)
@@ -249,8 +312,12 @@ class WorkspaceFlightService:
                 self._start_context = context
                 self._started = True
                 self._pending_flight_events.clear()
+                self._pending_flight_bytes = 0
                 self._replaying_flight_events = False
                 existing = self._flight_ctrl
+                interrupted, self._interrupted_flight = self._interrupted_flight, None
+            if interrupted is not None:
+                interrupted.stop(context)
             if existing is not None:
                 existing.prepare(context)
             with self._lock:
@@ -259,19 +326,45 @@ class WorkspaceFlightService:
 
     def stop(self, context=None) -> None:
         """Detach live control wiring, drain in-flight ops, and shut down all flight recorders (idempotent)."""
-        self._detach_control_wiring()
-        # An unpublished controller may be replaying a batch with an empty
-        # buffer. Wait for publication before deciding whether to build one.
+        with self._lock:
+            if self._defer_cancel is not None:
+                self._defer_cancel.set()
+            defer_thread = self._defer_thread
+        try:
+            self._detach_control_wiring()
+            existing = self._drain_flight()
+            if existing is not None:
+                existing.stop(context)
+        finally:
+            with self._build_lock, self._lock:
+                self._ready = False
+                self._stopping = True
+                self._started = False
+                self._start_context = None
+                self._pending_flight_events.clear()
+                self._pending_flight_bytes = 0
+                self._replaying_flight_events = False
+                interrupted, self._interrupted_flight = self._interrupted_flight, None
+                recorders = list(self._recorders.values())
+                self._recorders.clear()
+            self._cancel_and_join_defer(defer_thread)
+            if interrupted is not None or recorders:
+                from contextlib import ExitStack
+
+                with ExitStack() as cleanup:
+                    for rec in reversed(recorders):
+                        cleanup.callback(rec.shutdown)
+                    if interrupted is not None:
+                        interrupted.stop(context)
+
+    def _drain_flight(self) -> Any:
         while True:
             with self._build_lock, self._lock:
                 existing = self._flight_ctrl
                 pending = existing is None and bool(self._pending_flight_events)
                 if not pending and not self._inflight_ops:
-                    self._ready = False
-                    self._stopping = True
-                    self._started = False
-                    self._start_context = None
-                    break
+                    self._stopping = True  # close admission atomically with the last check
+                    return existing
             if pending:
                 self._ensure_flight()
                 continue
@@ -282,13 +375,49 @@ class WorkspaceFlightService:
             with self._lock:
                 while self._inflight_ops:
                     self._inflight_cond.wait()
-        if existing is not None:
-            existing.stop(context)
-        with self._lock:
-            recorders = list(self._recorders.values())
-            self._recorders.clear()
-        for rec in recorders:
-            rec.shutdown()
+
+    def _cancel_and_join_defer(self, prior: threading.Thread | None = None) -> None:
+        # Serialize with Thread.start() so we never join an unstarted worker.
+        with self._defer_start_lock, self._lock:
+            if self._defer_cancel is not None:
+                self._defer_cancel.set()
+            self._defer_cancel = None
+            thread, self._defer_thread = self._defer_thread or prior, None
+        if thread is not None and thread.ident is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _start_defer_thread(self, cancel_ev: threading.Event, delay: float) -> None:
+        with self._defer_start_lock:
+            thread = threading.Thread(target=self._deferred_flight_flush, args=(cancel_ev, delay),
+                                      name="workspace-flight-defer", daemon=True)
+            with self._lock:
+                if cancel_ev.is_set() or self._defer_cancel is not cancel_ev or self._defer_thread is not None:
+                    return
+                self._defer_thread = thread
+            try:
+                thread.start()
+                return
+            except RuntimeError:
+                with self._lock:
+                    self._defer_thread = None
+        self._deferred_flight_flush(cancel_ev, 0)  # no worker available, flush synchronously
+
+    def _deferred_flight_flush(self, cancel_ev: threading.Event, delay: float) -> None:
+        if cancel_ev.wait(delay) or not self.enter_flight_op():
+            return
+        try:
+            with self._lock:
+                if cancel_ev.is_set() or self._flight_ctrl is not None or not self._pending_flight_events:
+                    return
+            ctrl = self._ensure_flight()
+            ctrl._prelim.drain()
+        except Exception:  # noqa: BLE001 - background observer
+            log.debug("deferred flight flush failed", exc_info=True)
+        finally:
+            with self._lock:
+                if self._defer_cancel is cancel_ev:
+                    self._defer_cancel = self._defer_thread = None
+            self.leave_flight_op()
 
     # -- Run lifecycle observers: build the flight controller only when there is work for it ------
 
@@ -299,7 +428,7 @@ class WorkspaceFlightService:
             and isinstance(params, Mapping)
             and params.get("engine") == "recursion_loop"
             and "workspace_dir" not in params and "cwd" not in params
-            and len(self._pending_flight_events) < 256
+            and len(self._pending_flight_events) < _MAX_PENDING_FLIGHT_EVENTS
         ):
             return False
         run = answer.get("run")
@@ -311,7 +440,13 @@ class WorkspaceFlightService:
             snapshot["run"] = dict(run)
             if isinstance(observed, Mapping):
                 snapshot["run"]["observed"] = dict(observed)
-        self._pending_flight_events.append(("run.start", dict(params), snapshot))
+        event = ("run.start", dict(params), snapshot)
+        remaining = self._pending_byte_cap - self._pending_flight_bytes
+        size = _approx_payload_bytes(event, limit=remaining)
+        if size > remaining:
+            return False
+        self._pending_flight_events.append(event)
+        self._pending_flight_bytes += size
         return True
 
     def _on_run_event(self, method: str, params: Any = None, answer: Any = None) -> None:
@@ -321,6 +456,7 @@ class WorkspaceFlightService:
         if existing is not None:
             existing.on_run_event(method, params, answer)
             return
+        cancel_ev = None
         with self._lock:
             if not self._ready or self._stopping:
                 return
@@ -330,9 +466,15 @@ class WorkspaceFlightService:
                 ):
                     return
                 if method == "run.start" and self._buffer_start_locked(params, answer):
-                    return
-            # Keep shutdown from overtaking an event waiting for the builder.
-            self._inflight_ops += 1
+                    if len(self._pending_flight_events) != 1 or self._defer_cancel is not None:
+                        return
+                    self._defer_cancel = cancel_ev = threading.Event()
+            if cancel_ev is None:
+                # Keep shutdown from overtaking an event waiting for the builder.
+                self._inflight_ops += 1
+        if cancel_ev is not None:
+            self._start_defer_thread(cancel_ev, _FLIGHT_DEFER_FLUSH_S)
+            return
         try:
             self._ensure_flight().on_run_event(method, params, answer)
         finally:

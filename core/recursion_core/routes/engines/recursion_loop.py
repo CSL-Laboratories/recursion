@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import json
 import math
+import sys
 import threading
 import time
 import weakref
@@ -80,13 +81,7 @@ def __getattr__(name):
     return globals().setdefault(name, value)
 
 
-class _Runtime:
-    """Resolve module exports for internal use and postponed annotations."""
-    def __getattr__(self, name):
-        return vars(self).setdefault(name, __getattr__(name))
-
-
-_rt = _Runtime()
+_rt = sys.modules[__name__]
 
 
 class DirectLoopConfig:

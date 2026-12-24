@@ -189,7 +189,7 @@ class _LazyEmptyLinuxPluginHost:
         self._cfg_dir, self._state_path, self._opts = cfg_dir, state_path, opts
         self._lock = threading.Lock()
         self._host = None
-        self._init_error: BaseException | None = None
+        self._init_error: Exception | None = None
         self._closed = False
 
     def _ensure_host(self) -> Any:
@@ -197,11 +197,11 @@ class _LazyEmptyLinuxPluginHost:
             if self._host is not None:
                 return self._host
             if self._init_error is not None:
-                raise self._init_error
+                raise self._init_error.with_traceback(None) from None
             try:
                 from .plugins import PluginHost
                 host = PluginHost(self._cfg_dir, self._state_path, **self._opts, _empty_boot_verdict=True)
-            except BaseException as exc:
+            except Exception as exc:
                 self._init_error = exc
                 raise
             if self._closed:
@@ -210,6 +210,8 @@ class _LazyEmptyLinuxPluginHost:
             return host
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         return getattr(self._ensure_host(), name)
 
     @property
@@ -227,19 +229,7 @@ class _LazyEmptyLinuxPluginHost:
         return {"code": "plugin_unknown", "detail": plugin_id}
 
     def inventory(self):
-        if self._host is not None:
-            return self._host.inventory()
-        import importlib.util
-        try:
-            spec = importlib.util.find_spec("cryptography.hazmat.primitives.asymmetric.ed25519")
-        except (ImportError, ValueError):
-            spec = None
-        if spec is None:
-            return self._ensure_host().inventory()
-        return {"plugins": [], "verification": "available", "core_poisoned": None,
-                "authority_profile": "not configured", "approvals_drawn": 0,
-                "approval_surface": "none: no surface can approve or veto yet, so no effect is authorized",
-                "containment": "none: plugins run in the daemon process and uid"}
+        return self._ensure_host().inventory()
 
     def close(self) -> None:
         with self._lock:

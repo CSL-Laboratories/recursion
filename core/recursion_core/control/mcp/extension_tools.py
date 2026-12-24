@@ -383,7 +383,7 @@ def _peek_provider_runtime(provider: Any) -> Any:
     if plugins is _MISSING:
         plugins = getattr(ctrl, "plugins", None)
     if plugins is None or (
-        getattr(plugins, "_is_lazy_empty_host", False) and getattr(plugins, "_host", None) is None
+        getattr(type(plugins), "_is_lazy_empty_host", False) is True and getattr(plugins, "_host", None) is None
     ):
         return None
     return provider.runtime

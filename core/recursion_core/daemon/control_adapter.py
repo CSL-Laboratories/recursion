@@ -802,7 +802,7 @@ class DaemonControl:
     @property
     def plugins(self):
         host = self._plugins
-        return host._ensure_host() if getattr(host, '_is_lazy_empty_host', False) else host
+        return host._ensure_host() if getattr(type(host), '_is_lazy_empty_host', False) is True else host
 
     @plugins.setter
     def plugins(self, value):

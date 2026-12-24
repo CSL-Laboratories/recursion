@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -558,10 +559,10 @@ class LocalServeParserTests(unittest.TestCase):
 class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
     def test_empty_reads_and_close_do_not_import_plugins(self):
         _run_cold("""
-            import importlib.util
+            import copy
             import tempfile
             from pathlib import Path
-            from unittest import mock
+            from unittest import TestCase, mock
             from recursion_core.daemon import _crossos_plugins as xplug
             assert xplug.PluginHost is None
             with tempfile.TemporaryDirectory() as root, mock.patch.object(xplug.sys, "platform", "linux"):
@@ -574,15 +575,9 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
                 for invalid in ("", None, 1):
                     assert host.status(invalid) == {"code": "request_invalid", "detail": "plugin_id"}
                 assert host.status("late") == {"code": "plugin_unknown", "detail": "late"}
-                # The isolated interpreter has no site packages.
-                with mock.patch.object(importlib.util, "find_spec", return_value=object()) as find:
-                    assert host.inventory() == {
-                        "plugins": [], "verification": "available", "core_poisoned": None,
-                        "authority_profile": "not configured", "approvals_drawn": 0,
-                        "approval_surface": "none: no surface can approve or veto yet, so no effect is authorized",
-                        "containment": "none: plugins run in the daemon process and uid",
-                    }
-                    find.assert_called_once_with("cryptography.hazmat.primitives.asymmetric.ed25519")
+                assert not hasattr(host, "__len__")
+                assert copy.copy(host)._host is None
+                TestCase().assertRaises(AttributeError, getattr, host, "__custom__")
                 assert host._host is None
                 assert "recursion_core.daemon.plugins" not in sys.modules
                 host.close()
@@ -592,31 +587,81 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
                 assert "recursion_core.daemon.plugins" not in sys.modules
         """)
 
-    def test_inventory_defers_to_host_when_backend_is_missing(self):
+    def test_inventory_reports_failed_self_test_despite_available_spec(self):
         from recursion_core.daemon import plugins
 
-        for missing in (None, ModuleNotFoundError("cryptography")):
-            with (self.subTest(missing=missing),
-                  mock.patch("importlib.util.find_spec", return_value=None, side_effect=missing),
-                  mock.patch.object(plugins, "PluginHost") as factory):
-                host = xplug._LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {"require_signed": True})
-                with closing(host):
-                    self.assertIs(host.inventory(), factory.return_value.inventory.return_value)
-                    self.assertIs(host._host, factory.return_value)
+        config, state = Path("config"), Path("state")
+        reason = "ed25519 self-test failed"
+        verification = f"unavailable: {reason}; see crypto.verifier_backend"
+        lazy = xplug._LazyEmptyLinuxPluginHost(config, state, {"require_signed": True})
+        with (closing(lazy), mock.patch("importlib.util.find_spec", return_value=object()) as find,
+              mock.patch.object(plugins, "backend_available", return_value=False),
+              mock.patch.object(plugins, "unavailable_reason", return_value=reason)):
+            if _LINUX:
+                with closing(plugins.PluginHost(config, state, require_signed=True, _empty_boot_verdict=True)) as real:
+                    actual = lazy.inventory()
+                    self.assertEqual(actual, real.inventory())
+                    self.assertEqual(actual["verification"], verification)
+            else:
+                with mock.patch.object(plugins, "PluginHost") as factory:
+                    inventory = factory.return_value.inventory
+                    inventory.return_value = {
+                        "plugins": [], "verification": verification, "core_poisoned": None,
+                        "authority_profile": "not configured", "approvals_drawn": 0,
+                        "approval_surface": "none: no surface can approve or veto yet, so no effect is authorized",
+                        "containment": "none: plugins run in the daemon process and uid",
+                    }
+                    self.assertIs(lazy.inventory(), inventory.return_value)
+                    self.assertIs(lazy._host, factory.return_value)
+                    factory.assert_called_once_with(config, state, require_signed=True, _empty_boot_verdict=True)
+                    inventory.assert_called_once_with()
+            find.assert_not_called()
 
     def test_construction_failure_is_cached_across_attribute_reads(self):
         from recursion_core.daemon import plugins
 
         host = xplug._LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {"require_signed": True})
-        error = KeyboardInterrupt("interrupted")
+        with mock.patch.object(plugins, "PluginHost", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, getattr, host, "health")
+            self.assertIsNone(host._init_error)
+        error = RuntimeError("construction failed")
         with mock.patch.object(plugins, "PluginHost", side_effect=error) as factory:
-            for attr in ("health", "records"):
-                with self.assertRaises(KeyboardInterrupt) as caught:
+            with self.assertRaises(RuntimeError) as caught:
+                host.health
+            self.assertIs(caught.exception, error)
+            for attr in ("records", "health"):
+                try:
                     getattr(host, attr)
-                self.assertIs(caught.exception, error)
+                except RuntimeError as exc:
+                    self.assertIs(exc, error)
+                    frames = traceback.extract_tb(exc.__traceback__)
+                    self.assertEqual([f.name for f in frames[1:]], ["__getattr__", "_ensure_host"])
+                else:
+                    self.fail("expected cached construction failure")
             host.close()
             factory.assert_called_once()
         self.assertIsNone(host._host)
+
+    def test_magic_mock_is_not_a_lazy_host(self):
+        from recursion_core.control.mcp import extension_tools as ext, hooks
+
+        host = mock.MagicMock(_host=None, loader=None)
+        ctrl = control_adapter.DaemonControl(None, None, None, None, "state", plugins=host)
+        rt = runtime.CrossOSDaemonRuntime(
+            state_dir=Path("state"), runtime_dir=Path("rt"), hooks=None, context=None, control=ctrl,
+            daemon=None, server=mock.Mock(transport_kind=runtime.TRANSPORT_UNIX), hostos_svc=None,
+            store=None, plugins=host,
+        )
+        self.assertIs(ctrl.plugins, host)
+        self.assertIs(rt.plugins, host)
+        provider = hooks.MCPOrchestrationService()
+        provider._attach_control(ctrl)
+        self.addCleanup(provider._detach_control)
+        mcp = ext._peek_provider_runtime(provider)  # Binds ctrl.plugins via PluginToolRegistry.bind_plugin_host.
+        self.assertIsNotNone(mcp)
+        self.addCleanup(mcp.close)
+        self.assertIs(mcp.plugins.plugin_host, host)
+        host._ensure_host.assert_not_called()
 
     def test_first_attribute_after_close_uses_a_closed_host(self):
         from recursion_core.daemon import plugins
@@ -695,8 +740,6 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
             fx.write_plugin(config / "plugins" / "late", source, key=key, plugin_id="late")
             fx.write_install(config, trusted={"dev": key.public}, grants=[fx.grant_for(source, key=key, plugin_id="late")])
 
-            listed = rt.control.call("plugin.list")
-            self.assertEqual((listed["code"], listed["plugins"]), ("ok", []))
             self.assertEqual(rt.control.call("plugin.status", {"plugin_id": "late"}),
                              {"code": "plugin_unknown", "detail": "late"})
             routes = rt.control.call("route.list")
@@ -704,8 +747,10 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
             self.assertEqual([row for row in routes["routes"] if row["class"] == "plugin"], [])
             self.assertIsNone(lazy._host)
 
-            host = rt.plugins
+            listed = rt.control.call("plugin.list")
+            host = lazy._host
             self.assertIsInstance(host, PluginHost)
+            self.assertIs(rt.plugins, host)
             self.assertIs(rt.control.plugins, host)
             self.assertIs(mcp_hooks.provider_of(rt.hooks).runtime.plugins.plugin_host, host)
             self.assertEqual(host.inventory()["plugins"], [])
@@ -713,6 +758,7 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
             self.assertEqual((host.records, host.registries), ([], ()))
             self.assertEqual(host.verification, "available")
             self.assertIsNone(host.loader)
+            self.assertFalse((rt.state_dir / STORE_DIR / REVOCATION_FILE).exists())
         self.assertFalse(marker.exists())
         self.assertFalse((state / STORE_DIR / REVOCATION_FILE).exists())
 

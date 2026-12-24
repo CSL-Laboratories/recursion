@@ -69,8 +69,7 @@ class _CrossOSStarter:
     def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: CrossOSKillTree | None = None,
                  reconciler: CrossOSExitReconciler | None = None) -> None:
         self._routes = dict(routes or {})
-        self._kill_tree = kill_tree
-        self._reconciler = reconciler
+        self._kill_tree, self._reconciler = kill_tree, reconciler
         self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = self._daemon_registry = None
         self.results: dict[str, dict[str, Any]] = {}
         self.failures: dict[str, dict[str, Any]] = {}
@@ -81,14 +80,11 @@ class _CrossOSStarter:
         self._pid_lock = threading.Lock()
         self._active_pids: set[int] = set()
 
-    def set_reconciler(self, reconciler: CrossOSExitReconciler | None) -> None:
-        self._reconciler = reconciler
+    def set_reconciler(self, reconciler: CrossOSExitReconciler | None) -> None: self._reconciler = reconciler
 
-    def add_result_observer(self, observer: Callable[..., Any]) -> None:
-        self._result_observers.add(observer)
+    def add_result_observer(self, observer: Callable[..., Any]) -> None: self._result_observers.add(observer)
 
-    def remove_result_observer(self, observer: Callable[..., Any]) -> None:
-        self._result_observers.remove(observer)
+    def remove_result_observer(self, observer: Callable[..., Any]) -> None: self._result_observers.remove(observer)
 
     def restore_persisted_result(self, run_id: str, result: Mapping[str, Any]) -> None:
         with self._result_lock:
@@ -446,12 +442,17 @@ class CrossOSDaemonRuntime:
         self.hooks, self.context, self.control = hooks, context, control
         self._daemon, self.server, self.hostos_service = daemon, server, hostos_svc
         self.store, self.gui, self._door, self._kill_tree = store, gui, door, kill_tree
-        self._run_registry, self._reconciler, self.plugins = run_registry, reconciler, plugins
-        self._host_persistence_handler = host_persistence_handler
+        self._run_registry, self._reconciler = run_registry, reconciler
+        self._plugins, self._host_persistence_handler = plugins, host_persistence_handler
         self._close_lock, self._closed = threading.Lock(), False
-        self._engine_mcp_server, self._gc_tuned = None, gc_tuned
-        self._timer_tuned = timer_tuned
+        self._engine_mcp_server, self._gc_tuned, self._timer_tuned = None, gc_tuned, timer_tuned
 
+    @property
+    def plugins(self) -> Any:
+        host = self._plugins
+        return host._ensure_host() if getattr(host, "_is_lazy_empty_host", False) else host
+    @plugins.setter
+    def plugins(self, value: Any) -> None: self._plugins = value
     @property
     def endpoint_path(self) -> str: return self.server.endpoint_path
     @property
@@ -524,7 +525,7 @@ class CrossOSDaemonRuntime:
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
                     teardown_composition(
                         hooks=self.hooks, context=self.context, server=self.server, door=self._door,
-                        plugins=self.plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
+                        plugins=self._plugins, breaker=self._run_registry, hostos_svc=self.hostos_service)
                 except BaseException:
                     teardown_failed = True
                     raise

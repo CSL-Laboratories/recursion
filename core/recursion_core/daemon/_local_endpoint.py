@@ -649,6 +649,11 @@ def posix_read_verified_endpoint(path: str) -> tuple[dict[str, Any], tuple[int, 
 
 
 def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int, int]:
+    """Publish a 0600 endpoint or token atomically by renaming a temporary file.
+
+    These ephemeral files are replaced on every boot and unlinked at shutdown,
+    so we skip both file fsync (``sync=False``) and parent directory fsync.
+    """
     dir_fd = posix_open_verified_dir(directory, create=True)
     tmp_name = f".{leaf}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     created = False
@@ -658,7 +663,6 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
         created = True
         try:
             os.fchmod(fd, 0o600)
-            # These descriptors are replaced on every boot and unlinked at shutdown.
             _write_all_fd(fd, payload, sync=False)
             st = os.fstat(fd)
             ident = (st.st_dev, st.st_ino)

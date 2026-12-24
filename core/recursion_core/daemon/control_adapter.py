@@ -71,12 +71,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
 }
 _LAZY_IMPORTS['settings_file'] = ('recursion_core.settings', None)
 _LAZY_IMPORTS['route_contract'] = ('recursion_core.routes.contract', None)
+_MISSING = object()
 
 
 def _lazy(name):
     """Honor patched globals on internal calls as well as external attribute access."""
-    if name in globals():
-        return globals()[name]
+    val = globals().get(name, _MISSING)
+    if val is not _MISSING:
+        return val
     module, attr = _LAZY_IMPORTS[name]
     source = importlib.import_module(module)
     value = source if attr is None else getattr(source, attr)
@@ -784,10 +786,9 @@ class DaemonControl:
     def __init__(self, api, registry, daemon, starter, state_dir, *, routes=None, plugins=None, breaker=None,
                  breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None, wired_engines=None):
         self.api, self.registry, self.daemon, self.starter = api, registry, daemon, starter
-        self._list_reply_bytes = list_reply_bytes
-        self._state = Path(state_dir)
-        self._routes, self.plugins, self._breaker = dict(routes or {}), plugins, breaker
-        self._breaker_store = breaker_store
+        self._list_reply_bytes, self._state = list_reply_bytes, Path(state_dir)
+        self._routes, self._plugins = dict(routes or {}), plugins
+        self._breaker, self._breaker_store = breaker, breaker_store
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
@@ -797,6 +798,15 @@ class DaemonControl:
         self._service_methods = ServiceControlRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
         self._wired_engines = _lazy('wired_engines_for')(wired_engines, self._routes, default_wired=WIRED_ENGINES)
+
+    @property
+    def plugins(self):
+        host = self._plugins
+        return host._ensure_host() if getattr(host, '_is_lazy_empty_host', False) else host
+
+    @plugins.setter
+    def plugins(self, value):
+        self._plugins = value
 
     def add_run_observer(self, observer): self._run_observers.add(observer)
     def remove_run_observer(self, observer): self._run_observers.remove(observer)
@@ -820,15 +830,13 @@ class DaemonControl:
             return self._list(params, reserved_bytes)
         if method == 'route.list':
             return {'code': 'ok', 'routes': self.route_records(), 'breaker_store': self._breaker_store}
-        if method == 'plugin.list':
-            if self.plugins is None:
+        if method in ('plugin.list', 'plugin.status'):
+            host = self._plugins
+            if host is None:
                 return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
-            return {'code': 'ok', **self.plugins.inventory()}
-        if method == 'plugin.status':
-            if self.plugins is None:
-                return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
-            body = params if isinstance(params, dict) else {}
-            return self.plugins.status(body.get('plugin_id'))
+            if method == 'plugin.list':
+                return {'code': 'ok', **host.inventory()}
+            return host.status(params.get('plugin_id') if isinstance(params, dict) else None)
         if self._hooks is not None and (method == 'methods.list' or method in self._hooks.methods.registered()):
             if principal is RELAYED_PEER:
                 return {'code': 'scope_refused', 'detail': 'relayed'}
@@ -910,11 +918,7 @@ class DaemonControl:
         return self._answer(method, params, 0, principal)
 
     def route_records(self, *, wired_engines=None):
-        """The route inventory: what this daemon can launch, what it serves, and its plugins.
-
-        Read from the routes the daemon loaded and the plugin host, at the time of the call.
-        No bar is claimed: the daemon records no bar evidence, so every row is beta (O50).
-        """
+        """Read current routes, surfaces and plugins. All rows are beta without bar evidence (O50)."""
         if wired_engines is not None:
             engines = tuple(wired_engines)
         else:
@@ -957,12 +961,13 @@ class DaemonControl:
             records.append(record)
         records.append({'id': 'surface:cli', 'class': 'surface', 'surface': 'cli', 'sign_in': '', 'configured': True,
                         'maturity': 'beta', 'beta': True, 'bars': {}, 'blocker': NO_BAR_EVIDENCE})
-        if self.plugins is not None:
-            panels = sum(len(entry.get('panels', ())) for entry in self.plugins.registries)
+        host = self._plugins
+        if host is not None:
+            panels = sum(len(entry.get('panels', ())) for entry in host.registries)
             records.append({'id': 'plugin_panels', 'class': 'plugin_panels', 'sign_in': '', 'configured': panels > 0,
                             'maturity': 'beta', 'beta': True, 'bars': {},
                             'blocker': f'{panels} panel(s) from loaded plugins; {NO_BAR_EVIDENCE}'})
-            records.extend(self.plugins.route_records())
+            records.extend(host.route_records())
         return records
 
     def _row(self, run_id):
@@ -1143,27 +1148,22 @@ class DaemonControl:
     # -- GUI -----------------------------------------------------------------------------------
     def gui_transport(self, method, path, body):
         """The GUI client's transport, in process: Stop, the route inventory and the O7 reads."""
-        if (method, path) == ('POST', '/v1/runs/stop'):
-            try:
-                payload = json.loads(body or b'')
-            except ValueError:
-                payload = None
-            if not isinstance(payload, dict):
-                return 400, b'{"error": "request_invalid"}'
-            answer = self.call('run.stop', {'run_id': payload.get('run_id')})
-            return 200, json.dumps(answer, sort_keys=True).encode()
         if (method, path) == ('GET', '/v1/routes'):
             return 200, json.dumps({'routes': self.route_records()}, sort_keys=True).encode()
-        if (method, path) == ('POST', '/v1/operator'):
+        if method == 'POST' and path in ('/v1/runs/stop', '/v1/operator'):
             try:
                 payload = json.loads(body or b'')
             except ValueError:
                 payload = None
             if not isinstance(payload, dict):
                 return 400, b'{"error": "request_invalid"}'
-            if self.plugins is None:
+            if path == '/v1/runs/stop':
+                answer = self.call('run.stop', {'run_id': payload.get('run_id')})
+                return 200, json.dumps(answer, sort_keys=True).encode()
+            host = self._plugins if hasattr(self, '_plugins') else getattr(self, 'plugins', None)
+            if host is None:
                 return 503, b'{"error": "unavailable: no plugin host is composed"}'
-            status, answer = self.plugins.operator(payload)
+            status, answer = host.operator(payload)
             return status, json.dumps(answer, sort_keys=True).encode()
         return 404, b'{"error": "not_found"}'
 

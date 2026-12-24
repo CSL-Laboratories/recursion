@@ -295,16 +295,14 @@ def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -
     """Release only the runtime tuning references acquired by ``token``."""
     if isinstance(token, tuple):
         gc_tuned, gil_tuned = bool(token[0]), bool(token[1])
-    elif token is False:
+    elif token is False or (isinstance(token, int) and not token):
         return
     else:
         # Legacy callers may own only GC tuning if the GIL changed between entries.
-        with _GC_LOCK:
-            gc_active = _GC_ACTIVE
+        with _GC_LOCK, _GIL_LOCK:
+            gc_active, gil_active = _GC_ACTIVE, _GIL_ACTIVE
         if gc_active <= 0:
             return
-        with _GIL_LOCK:
-            gil_active = _GIL_ACTIVE
         gc_tuned = True
         gil_tuned = _gil_tuning_eligible() and gil_active >= gc_active
     try:

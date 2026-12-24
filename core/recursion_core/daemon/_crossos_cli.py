@@ -13,7 +13,7 @@ import stat
 import sys
 import sysconfig
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -277,7 +277,7 @@ def _refusal_code_for(exc: BaseException) -> str:
 
 
 def run_local_serve_cli(
-    argv: Sequence[str],
+    argv: Iterable[str],
     *,
     prog: str = "recursiond local-serve",
     stdout: Any = None,
@@ -292,12 +292,13 @@ def run_local_serve_cli(
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     inp = sys.stdin if stdin is None else stdin
+    argv = list(argv)
     args = _fast_parse_local_serve(argv)
     if args is None:
         parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.")
         configure_local_serve_parser(parser)
         try:
-            args = parser.parse_args(list(argv))
+            args = parser.parse_args(argv)
         except _CliUsage as exc:
             print(f"usage error: {exc}", file=err)
             return EXIT_USAGE

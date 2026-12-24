@@ -94,6 +94,7 @@ HOST_TOOLS_ENV = "RECURSION_MCP_HOST_TOOLS"
 _TRUSTED_MARKERS = ("gui-device-token", "mcp-extensions.json")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+_MISSING = object()
 
 # Mirror gui.codemode and _ext_plugins so static descriptors need no extension runtime.
 _MAX_SOURCE_CHARS = 65536
@@ -377,7 +378,10 @@ def _peek_provider_runtime(provider: Any) -> Any:
     if runtime is not None:
         return runtime
     ctrl = provider._pending_control
-    plugins = getattr(ctrl, "plugins", None) if ctrl is not None else None
+    # The public property materializes the host, even as a getattr default.
+    plugins = getattr(ctrl, "_plugins", _MISSING)
+    if plugins is _MISSING:
+        plugins = getattr(ctrl, "plugins", None)
     if plugins is None or (
         getattr(plugins, "_is_lazy_empty_host", False) and getattr(plugins, "_host", None) is None
     ):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import subprocess
 import sys
@@ -110,21 +111,50 @@ class ComposeControlSignatureTests(unittest.TestCase):
 
 
 class ColdImportTests(unittest.TestCase):
+    @unittest.skipUnless(_LINUX, "Linux empty plugin host")
+    def test_empty_runtime_stays_cold_through_tool_discovery_and_teardown(self):
+        _run_cold("""
+            import tempfile
+            from pathlib import Path
+            from recursion_core.control.mcp import extension_tools as ext, hooks
+            from recursion_core.daemon.crossos_runtime import compose_local_runtime
+            from recursion_core.events.tests.sqlite_wal_stub import setUpModule
+
+            setUpModule()
+            excluded = {"recursion_core.daemon.plugins", "recursion_core.control.mcp._ext_dispatch",
+                        "recursion_core.control.mcp._ext_plugins", "cryptography"}
+            with tempfile.TemporaryDirectory(prefix="gv25-cold-") as root:
+                base = Path(root)
+                env = {"HOME": root, "XDG_CONFIG_HOME": root, "PATH": "/usr/bin:/bin"}
+                with compose_local_runtime(base / "state", base / "rt", environ=env) as rt:
+                    provider = hooks.provider_of(rt.hooks)
+                    assert provider._runtime is None and rt._plugins._host is None
+                    for _ in range(2):
+                        ext.cached_direct_loop_tool_bundle(
+                            rt.control, is_socket=False, extensions_enabled=True, environ=env)
+                    assert provider._runtime is None and rt._plugins._host is None
+                assert rt._plugins._closed and rt._plugins._host is None
+                assert excluded.isdisjoint(sys.modules), sorted(excluded.intersection(sys.modules))
+        """)
+
     def test_empty_extension_discovery_keeps_runtime_cold(self):
         _run_cold("""
             from pathlib import Path
             from types import SimpleNamespace
             from recursion_core.control.mcp import extension_tools as ext, hooks
             from recursion_core.daemon._crossos_plugins import _LazyEmptyLinuxPluginHost
+            from recursion_core.daemon.control_adapter import DaemonControl
 
             excluded = {"cryptography", "ctypes", "recursion_core.plugin_security",
                         "recursion_core.control.mcp._ext_computer_use", "recursion_core.control.mcp._ext_dispatch",
-                        "recursion_core.control.mcp._ext_plugins", "recursion_core.gui.codemode"}
+                        "recursion_core.control.mcp._ext_plugins", "recursion_core.gui.codemode",
+                        "recursion_core.daemon.plugins"}
             assert excluded.isdisjoint(sys.modules), sorted(excluded.intersection(sys.modules))
             host = _LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {})
-            for plugins in (None, host):
+            for api in (SimpleNamespace(plugins=None, _answer=lambda *args: None),
+                        SimpleNamespace(plugins=host, _answer=lambda *args: None),
+                        DaemonControl(None, None, None, None, "state", plugins=host)):
                 provider = hooks.MCPOrchestrationService()
-                api = SimpleNamespace(plugins=plugins, _answer=lambda *args: None)
                 provider._attach_control(api)
                 assert provider._pending_control is api
                 _, _, names = ext.cached_direct_loop_tool_bundle(
@@ -179,6 +209,7 @@ class ColdImportTests(unittest.TestCase):
                 discovered = names(api)
                 self.assertIsNotNone(provider._runtime)
                 self.addCleanup(provider._runtime.close)
+                self.assertIs(provider.runtime.plugins.plugin_host, host)
                 self.assertIn("plugin_demo_ping", discovered)
                 for existing in (hooks.MCPOrchestrationService(runtime=provider.runtime),
                                  SimpleNamespace(runtime=provider.runtime)):
@@ -314,6 +345,24 @@ class ColdImportTests(unittest.TestCase):
             self.assertIs(control_adapter._in_force({}, row), mock.sentinel.default)
             self.assertEqual(control_adapter._in_force({row: 3}, row), 3)
 
+    def test_lazy_import_honors_explicit_none(self):
+        with mock.patch.object(control_adapter, "settings_file", None):
+            self.assertIsNone(control_adapter._lazy("settings_file"))
+
+
+class EphemeralRunTimingTests(unittest.TestCase):
+    def test_only_deferred_native_windows_runs_use_longer_flush_window(self):
+        from recursion_core.daemon import _crossos_registry as registry
+
+        for native, deferred in ((False, False), (False, True), (True, False), (True, True)):
+            with (self.subTest(native=native, deferred=deferred),
+                  mock.patch.object(registry, "is_native_win32", return_value=native),
+                  mock.patch.object(registry, "_open_runs_sqlite", return_value=(mock.MagicMock(), "runs")),
+                  closing(registry.DurableLocalRunRegistry("state", defer_ephemeral_runs=deferred)) as reg):
+                flusher = reg._ephem_flusher
+                timing = (flusher._idle_window_s, flusher._max_defer_s, flusher._batch_size)
+                self.assertEqual(timing, (0.04, 0.45, 128) if native and deferred else (0.025, 0.25, 64))
+
 
 class RuntimeTuningTokenTests(unittest.TestCase):
     def setUp(self):
@@ -322,6 +371,12 @@ class RuntimeTuningTokenTests(unittest.TestCase):
         ))
         self.enterContext(mock.patch.object(qos, "_gil_tuning_eligible", return_value=True))
         self.write_interval = self.enterContext(mock.patch.object(sys, "setswitchinterval"))
+
+    def test_integer_zero_releases_neither_reference(self):
+        qos._GC_ACTIVE = 1
+        qos.leave_daemon_runtime_tuning(0)
+        self.assertEqual((qos._GC_ACTIVE, qos._GIL_ACTIVE), (1, 1))
+        self.write_interval.assert_not_called()
 
     def test_missing_token_without_gc_owner_leaves_gil_alone(self):
         for args in ((), (None,)):
@@ -461,6 +516,15 @@ class RuntimeShutdownWarningTests(unittest.TestCase):
 
 
 class LocalServeParserTests(unittest.TestCase):
+    def test_iterator_fallback_reports_original_unknown_argument(self):
+        err = io.StringIO()
+        with (mock.patch.object(cli, "opt_out_win32_ecoqos"),
+              mock.patch.object(cli, "default_local_dirs", side_effect=AssertionError("started serving"))):
+            rc = cli.run_local_serve_cli(iter(["--unknown"]), stderr=err)
+        self.assertEqual(rc, cli.EXIT_USAGE)
+        self.assertIn("usage error:", err.getvalue())
+        self.assertIn("--unknown", err.getvalue())
+
     def test_supported_arguments_match_argparse(self):
         parser = cli._make_cli_parser("recursiond local-serve", "Serve locally")
         cli.configure_local_serve_parser(parser)
@@ -492,8 +556,9 @@ class LocalServeParserTests(unittest.TestCase):
 
 
 class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
-    def test_empty_install_can_close_without_importing_plugins(self):
+    def test_empty_reads_and_close_do_not_import_plugins(self):
         _run_cold("""
+            import importlib.util
             import tempfile
             from pathlib import Path
             from unittest import mock
@@ -504,22 +569,72 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
                 config.mkdir()
                 host = xplug.build_crossos_plugin_host(Path(root) / "state", config_dir=config)
                 assert isinstance(host, xplug._LazyEmptyLinuxPluginHost)
+                assert host.registries == ()
+                assert host.route_records() == []
+                for invalid in ("", None, 1):
+                    assert host.status(invalid) == {"code": "request_invalid", "detail": "plugin_id"}
+                assert host.status("late") == {"code": "plugin_unknown", "detail": "late"}
+                # The isolated interpreter has no site packages.
+                with mock.patch.object(importlib.util, "find_spec", return_value=object()) as find:
+                    assert host.inventory() == {
+                        "plugins": [], "verification": "available", "core_poisoned": None,
+                        "authority_profile": "not configured", "approvals_drawn": 0,
+                        "approval_surface": "none: no surface can approve or veto yet, so no effect is authorized",
+                        "containment": "none: plugins run in the daemon process and uid",
+                    }
+                    find.assert_called_once_with("cryptography.hazmat.primitives.asymmetric.ed25519")
                 assert host._host is None
                 assert "recursion_core.daemon.plugins" not in sys.modules
                 host.close()
                 host.close()
                 assert host._closed
-                try:
-                    host.inventory()
-                except RuntimeError as exc:
-                    assert str(exc) == "plugin_host_closed", exc
-                else:
-                    raise AssertionError("a closed host allowed inventory access")
                 assert host._host is None
                 assert "recursion_core.daemon.plugins" not in sys.modules
         """)
 
-    def test_inventory_materializes_signed_host_once_and_close_delegates(self):
+    def test_inventory_defers_to_host_when_backend_is_missing(self):
+        from recursion_core.daemon import plugins
+
+        for missing in (None, ModuleNotFoundError("cryptography")):
+            with (self.subTest(missing=missing),
+                  mock.patch("importlib.util.find_spec", return_value=None, side_effect=missing),
+                  mock.patch.object(plugins, "PluginHost") as factory):
+                host = xplug._LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {"require_signed": True})
+                with closing(host):
+                    self.assertIs(host.inventory(), factory.return_value.inventory.return_value)
+                    self.assertIs(host._host, factory.return_value)
+
+    def test_construction_failure_is_cached_across_attribute_reads(self):
+        from recursion_core.daemon import plugins
+
+        host = xplug._LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {"require_signed": True})
+        error = KeyboardInterrupt("interrupted")
+        with mock.patch.object(plugins, "PluginHost", side_effect=error) as factory:
+            for attr in ("health", "records"):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    getattr(host, attr)
+                self.assertIs(caught.exception, error)
+            host.close()
+            factory.assert_called_once()
+        self.assertIsNone(host._host)
+
+    def test_first_attribute_after_close_uses_a_closed_host(self):
+        from recursion_core.daemon import plugins
+
+        host = xplug._LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {"require_signed": True})
+        real = SimpleNamespace(records=[], close=mock.Mock())
+        with mock.patch.object(plugins, "PluginHost", return_value=real) as factory:
+            host.close()
+            factory.assert_not_called()
+            with self.assertRaises(AttributeError):
+                getattr(host, "unknown_attribute")
+            real.close.assert_called_once_with()
+            self.assertIs(host.records, real.records)
+            host.close()
+            real.close.assert_called_once_with()
+            factory.assert_called_once()
+
+    def test_materializes_signed_host_once_and_retains_it_after_close(self):
         from recursion_core.daemon import plugins
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gv25-host-")))
@@ -533,28 +648,73 @@ class LazyEmptyLinuxPluginHostTests(unittest.TestCase):
         real_host = plugins.PluginHost
         with mock.patch.object(plugins, "PluginHost", side_effect=real_host if _LINUX else None) as factory:
             if not _LINUX:
-                factory.return_value.inventory.return_value = {"plugins": []}
-            self.assertEqual(host.inventory()["plugins"], [])
-            materialized = host._host
+                factory.return_value = SimpleNamespace(records=[], close=mock.Mock(), inventory=lambda: {"plugins": []})
+            materialized = host._ensure_host()
+            self.assertIs(host._ensure_host(), materialized)
             if _LINUX:
                 self.assertIsInstance(materialized, real_host)
             self.assertEqual(host.inventory()["plugins"], [])
-            factory.assert_called_once_with(config, state, require_signed=True)
+            factory.assert_called_once_with(config, state, require_signed=True, _empty_boot_verdict=True)
 
         original_close = materialized.close
 
         def check_close():
             self.assertFalse(host._lock.locked())
-            self.assertIsNone(host._host)
+            self.assertIs(host._host, materialized)
             original_close()
 
         with mock.patch.object(materialized, "close", side_effect=check_close) as close:
             host.close()
             host.close()
             close.assert_called_once_with()
-        self.assertIsNone(host._host)
-        with self.assertRaisesRegex(RuntimeError, "^plugin_host_closed$"):
-            host.inventory()
+        self.assertIs(host._host, materialized)
+        self.assertIs(host.records, materialized.records)
+        self.assertEqual(host.inventory(), materialized.inventory())
+        with self.assertRaises(AttributeError):
+            getattr(host, "unknown_attribute")
+
+    @unittest.skipUnless(_LINUX, "Linux empty plugin host")
+    @needs_crypto
+    def test_late_signed_plugin_cannot_change_empty_boot_verdict_or_host_identity(self):
+        from recursion_core.control.mcp import hooks as mcp_hooks
+        from recursion_core.daemon.breaker import STORE_DIR
+        from recursion_core.daemon.plugins import PluginHost, REVOCATION_FILE
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gv25-late-")))
+        config, state, marker = root / "recursion", root / "state", root / "ran"
+        config.mkdir(mode=0o700)
+        env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": "/usr/bin:/bin"}
+        with runtime.compose_local_runtime(state, root / "rt", environ=env) as rt:
+            lazy = rt._plugins
+            self.assertIsInstance(lazy, xplug._LazyEmptyLinuxPluginHost)
+            self.assertIs(rt.control._plugins, lazy)
+            self.assertIsNone(lazy._host)
+            key = Key()
+            source = (f"with open({str(marker)!r}, 'w') as f:\n    f.write('ran')\n".encode()
+                      + fx.OPERATOR_SOURCE)
+            fx.write_plugin(config / "plugins" / "late", source, key=key, plugin_id="late")
+            fx.write_install(config, trusted={"dev": key.public}, grants=[fx.grant_for(source, key=key, plugin_id="late")])
+
+            listed = rt.control.call("plugin.list")
+            self.assertEqual((listed["code"], listed["plugins"]), ("ok", []))
+            self.assertEqual(rt.control.call("plugin.status", {"plugin_id": "late"}),
+                             {"code": "plugin_unknown", "detail": "late"})
+            routes = rt.control.call("route.list")
+            self.assertEqual(routes["code"], "ok")
+            self.assertEqual([row for row in routes["routes"] if row["class"] == "plugin"], [])
+            self.assertIsNone(lazy._host)
+
+            host = rt.plugins
+            self.assertIsInstance(host, PluginHost)
+            self.assertIs(rt.control.plugins, host)
+            self.assertIs(mcp_hooks.provider_of(rt.hooks).runtime.plugins.plugin_host, host)
+            self.assertEqual(host.inventory()["plugins"], [])
+            self.assertEqual(listed, {"code": "ok", **host.inventory()})
+            self.assertEqual((host.records, host.registries), ([], ()))
+            self.assertEqual(host.verification, "available")
+            self.assertIsNone(host.loader)
+        self.assertFalse(marker.exists())
+        self.assertFalse((state / STORE_DIR / REVOCATION_FILE).exists())
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

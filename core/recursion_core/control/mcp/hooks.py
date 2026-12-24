@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted

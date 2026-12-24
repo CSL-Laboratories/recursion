@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested, _copy_record
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite

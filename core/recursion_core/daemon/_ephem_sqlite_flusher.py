@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import _copy_record
 from recursion_core.events import db as events_db
 

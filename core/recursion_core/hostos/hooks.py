@@ -53,7 +53,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.hostos.persistence import (
     WIN32_STATE_NAME,
     InstanceLock,

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
 if os.name == "nt":
     from recursion_core.daemon._win32_result_publish import (

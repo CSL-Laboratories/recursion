@@ -35,7 +35,7 @@ import json
 import threading
 import weakref
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals.effects import text_of
 from recursion_core.approvals.model import ApprovalRefused, restored

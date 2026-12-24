@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core.control_transport.unix import UNNAMED_PEER

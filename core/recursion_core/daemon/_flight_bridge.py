@@ -17,7 +17,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
 from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, _is_publish_failed, in_process_run_id

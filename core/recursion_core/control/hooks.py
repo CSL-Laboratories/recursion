@@ -167,7 +167,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.commands import CommandTable
 from recursion_core.control.methods import MethodTable, Signal, canonical_text
 

@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.sessions.store import (
     ENGINE_FAMILIES, MAX_MESSAGE_BYTES, TERMINAL_SUBAGENT_STATUSES, SessionError, SessionRecord, SubagentRecord,
 )

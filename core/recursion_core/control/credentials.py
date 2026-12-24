@@ -98,7 +98,7 @@ try:
 except ImportError:   # not POSIX: the store refuses to open (the end of the module text)
     fcntl = None
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
 
 SCOPES = ("read", "run", "approve", "manage")

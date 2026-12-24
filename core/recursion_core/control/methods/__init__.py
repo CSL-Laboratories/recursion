@@ -193,7 +193,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
 
 BUILT_IN = ('run.start', 'run.status', 'run.list', 'run.stop', 'route.list', 'plugin.list')

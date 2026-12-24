@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from recursion_core.vfs import publish as vfs_publish
     from recursion_core.workspace import flight_recorder, replay, split_rubric
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
 
 # Mirrors ``_flight_schema`` / ``_types`` so importing the registrant loads no flight or VFS modules.

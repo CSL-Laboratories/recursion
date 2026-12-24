@@ -107,7 +107,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from .canonical import canonical, parse
 from .errors import Refused
 

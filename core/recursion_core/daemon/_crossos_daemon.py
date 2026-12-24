@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import EMPTY
 from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID

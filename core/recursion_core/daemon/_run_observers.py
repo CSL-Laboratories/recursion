@@ -8,7 +8,7 @@ import threading
 from collections.abc import Mapping
 from pathlib import Path
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
 
 # The installer's unit is a short regular file. A larger file at that name is not treated as one.

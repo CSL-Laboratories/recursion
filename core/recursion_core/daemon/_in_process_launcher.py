@@ -5,7 +5,7 @@ from __future__ import annotations
 import collections, contextlib, dataclasses, json, os, queue, re, stat, sys, threading, time, uuid, weakref
 from pathlib import Path
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import contract as _route_contract

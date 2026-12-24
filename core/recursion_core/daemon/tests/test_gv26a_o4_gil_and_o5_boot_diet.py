@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from recursion_core import daemon
-from recursion_core._lazy_log import LazyLogger, lazy_logger
+from recursion_core.control._lazy_log import LazyLogger, lazy_logger
 from recursion_core.daemon import _crossos_plugins as plugins
 from recursion_core.daemon.tests import plugin_fixture as fx
 from recursion_core.plugin_security import CoreHealth, PluginLoader, Refused, ReservedEffects, TrustStore
@@ -191,6 +191,10 @@ class PluginActivationTests(unittest.TestCase):
         config, state = self._install()
         with _gil_on():
             host = plugins.build_crossos_plugin_host(state, config_dir=config)
+        if (sys.platform == "win32" or os.name == "nt") and not plugins.is_native_win32():
+            # Simulated Windows cannot verify the installed plugin's ACLs.
+            self.assertIsNone(host)
+            return
         self.addCleanup(host.close)
         self._assert_refused(host)
 
@@ -667,10 +671,14 @@ class ColdImportTests(unittest.TestCase):
             "recursion_core.daemon._cgroup", "recursion_core.daemon._systemd",
         ))
 
+    def test_plugin_approval_import_stays_cold(self):
+        self._cold("from recursion_core.plugin_security import ApprovalGate",
+                   ("logging", "traceback", "_colorize", "cryptography"))
+
     def test_unresolved_logger_copies_stay_cold(self):
         self._cold("""
             import copy, pickle
-            from recursion_core._lazy_log import LazyLogger, lazy_logger
+            from recursion_core.control._lazy_log import LazyLogger, lazy_logger
             lazy = lazy_logger("gv26a.cold")
             for clone in (copy.copy(lazy), copy.deepcopy(lazy), pickle.loads(pickle.dumps(lazy))):
                 assert isinstance(clone, LazyLogger) and clone == lazy
@@ -719,8 +727,10 @@ class ColdImportTests(unittest.TestCase):
     @unittest.skipUnless(LINUX, "POSIX local-serve boot")
     def test_clean_linux_local_serve_once(self):
         from recursion_core.events import db
+        from recursion_core.events.tests import sqlite_wal_stub
 
-        if db.sqlite_wal_affected(db.sqlite3.sqlite_version):
+        # The fresh interpreter does not inherit setUpModule's SQLite stub.
+        if db.sqlite_wal_affected(sqlite_wal_stub.FOUND):
             self.skipTest("SQLite WAL refusal")
         with tempfile.TemporaryDirectory(prefix="gv26-") as tmp:
             self._cold("""
@@ -731,7 +741,7 @@ class ColdImportTests(unittest.TestCase):
                 if result:
                     raise AssertionError(result)
             """, (
-                "logging", "traceback", "_colorize", "recursion_core.daemon._local_endpoint_win32",
+                "logging", "traceback", "_colorize", "cryptography", "recursion_core.daemon._local_endpoint_win32",
                 "recursion_core.win32", "recursion_core.daemon._inproc_fastpath",
                 "recursion_core.daemon._win32_run_slots", "recursion_core.daemon._win32_result_publish",
                 "recursion_core.daemon._crossos_darwin", "recursion_core.control_transport.windows",
@@ -739,6 +749,8 @@ class ColdImportTests(unittest.TestCase):
                 "recursion_core.control.credentials", "recursion_core.gui.client",
             ), tmp)
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 
 if __name__ == "__main__":
     unittest.main()

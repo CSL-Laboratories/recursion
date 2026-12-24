@@ -64,7 +64,7 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 
 log = lazy_logger(__name__)
 

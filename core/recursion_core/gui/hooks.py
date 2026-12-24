@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 
-from recursion_core._lazy_log import lazy_logger
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.hooks import DEVICE
 
 

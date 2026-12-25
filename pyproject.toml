@@ -38,6 +38,8 @@ classifiers = [
 [project.optional-dependencies]
 # Plugin signatures are checked with cryptography; without it every plugin is refused, never loaded unchecked.
 plugins = ["cryptography>=43"]
+# Optional Rust micro-kernel accelerator; pure-Python fallback remains complete without it.
+native = ["csl-recursion-native==0.1.0b1"]
 
 [project.scripts]
 recursion = "recursion_core._entrypoints:main"

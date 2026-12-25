@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import os
 import re
 import secrets
@@ -78,6 +79,18 @@ class LpacSlot:
     commands_run: int = 0
     state: SlotState = SlotState.COLD
     profile_created_count: int = 0
+    winsta_name: str | None = None
+
+
+def _window_station_name(slot: LpacSlot) -> str:
+    name = slot.winsta_name
+    if name is not None:
+        if (not isinstance(name, str) or not name.strip() or len(name) > 240
+                or any(ch in "\\/" or ord(ch) < 0x20 for ch in name)):
+            raise ValueError("invalid window station name")
+        return name
+    tag = hashlib.sha256(slot.appcontainer_name.encode("utf-8")).hexdigest()[:16]
+    return f"csl-ws-{tag}-{slot.slot_id}"
 
 
 class LpacBackend(Protocol):
@@ -115,7 +128,9 @@ class LpacPool:
         self._requested = tuple(capabilities)
         self._check_caps(self._requested)
         self.backend = backend if backend is not None else Win32LpacBackend(worker_argv)
-        self.slots = [LpacSlot(i, f"csl.slot.{i}.{nonce}", capabilities=self._requested)
+        pool_tag = hashlib.sha256(f"{nonce}:{secrets.token_hex(8)}".encode("ascii")).hexdigest()[:16]
+        self.slots = [LpacSlot(i, f"csl.slot.{i}.{nonce}", capabilities=self._requested,
+                               winsta_name=f"csl-ws-{pool_tag}-{i}")
                       for i in range(pool_size)]
         self._condition = threading.Condition(threading.Lock())
         self._pool_job, self._closed = 0, False
@@ -332,24 +347,40 @@ class Win32LpacBackend:
 
     def _descriptor(self, sddl):
         ptr = self.c.c_void_p()
-        self._ok(self.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl, 1, self.c.byref(ptr), None))
+        convert = getattr(self.a, "ConvertStringSecurityDescriptorToSecurityDescriptorW")
+        self._ok(convert(sddl, 1, self.c.byref(ptr), None))
         return ptr
 
     def create_desktop(self, slot):
-        c, u = self.c, self.u
+        """Named CreateWindowStationW requires a Windows service or elevated privileges.
 
-        class Security(c.Structure):
+        Never fall back to the interactive WinSta0 station.
+        """
+        c, u = self.c, self.u
+        ws_name = _window_station_name(slot)
+
+        class SECURITY_ATTRIBUTES(c.Structure):
             _fields_ = [("length", c.c_uint), ("sd", c.c_void_p), ("inherit", c.c_int)]
 
         sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;GA;;;{slot.appcontainer_sid})")
-        attr = Security(c.sizeof(Security), sd, False)
+        attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), sd, False)
         station = desk = None
         try:
             with _NATIVE_LOCK:
                 old = self._ok(u.GetProcessWindowStation())
-                station = self._ok(u.CreateWindowStationW(
-                    f"csl-ws-{slot.slot_id}", CWF_CREATE_ONLY, 0xF037F, c.byref(attr)))
+                station = u.CreateWindowStationW(ws_name, CWF_CREATE_ONLY, 0xF037F, c.byref(attr))
+                if not station:
+                    err = c.get_last_error()
+                    cause = c.WinError(err) if hasattr(c, "WinError") else OSError(err, f"winerror={err}")
+                    if err == 5:
+                        raise LpacRefused(
+                            "E_LPAC_PLATFORM",
+                            f"CreateWindowStationW({ws_name!r}) denied (winerror=5): dedicated "
+                            "non-interactive WindowStation creation requires Windows service/elevated "
+                            "privileges; refusing fallback to interactive WinSta0",
+                        ) from cause
+                    raise LpacRefused("E_LPAC_PLATFORM",
+                                      f"CreateWindowStationW({ws_name!r}) failed (winerror={err})") from cause
                 self._ok(u.SetProcessWindowStation(c.c_void_p(station)))
                 try:
                     desk = self._ok(u.CreateDesktopW("csl-desk", None, None, 0, 0xF01FF, c.byref(attr)))
@@ -429,8 +460,8 @@ class Win32LpacBackend:
             buf, keepalive = self._attributes(attributes, handles, child)
             si, pi = Startup(), Process()
             si.cb, si.flags = c.sizeof(si), 0x100
-            si.desktop = f"csl-ws-{slot.slot_id}\\csl-desk"
-            si.stdin, si.stdout, si.stderr, si.attrs = *handles, handles[1], c.addressof(buf)
+            si.desktop = f"{_window_station_name(slot)}\\csl-desk"
+            si.stdin, si.stdout, si.stderr, si.attrs = *handles, handles[1], c.cast(c.byref(buf), ptr)
             cmd = c.create_unicode_buffer(subprocess.list2cmdline(self._argv))
             env = c.create_unicode_buffer("SystemRoot=" + os.environ["SystemRoot"] + "\0")
             self._ok(k.CreateProcessW(self._argv[0], cmd, None, None, True, flags, env,
@@ -468,11 +499,11 @@ class Win32LpacBackend:
     def access_check(self, slot):
         c, a = self.c, self.a
         primary, imp_token = c.c_void_p(), c.c_void_p()
-        SecurityImpersonation, TokenImpersonation = 2, 2
+        SECURITY_IMPERSONATION, TOKEN_IMPERSONATION = 2, 2
         with ExitStack() as stack:
             self._ok(a.OpenProcessToken(c.c_void_p(slot.worker_handle), 0xA, c.byref(primary)))
             stack.callback(self.k.CloseHandle, primary)
-            self._ok(a.DuplicateTokenEx(primary, 0x8, None, SecurityImpersonation, TokenImpersonation,
+            self._ok(a.DuplicateTokenEx(primary, 0x8, None, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION,
                                         c.byref(imp_token)))
             stack.callback(self.k.CloseHandle, imp_token)
             owner_sid = self._current_user_sid()

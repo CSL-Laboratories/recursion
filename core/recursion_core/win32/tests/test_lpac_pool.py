@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import hashlib
 import os
 import secrets
 import subprocess
@@ -26,10 +27,8 @@ class RecordingBackend:
 
     def __init__(self, status=True, mask=2):
         self.result = status, mask
-        self.calls = []
-        self.profiles = []
+        self.calls, self.profiles, self.launches = [], [], []
         self.jobs = {}
-        self.launches = []
         self._lock = threading.Lock()
         self._active = set()
         self._next_handle = 100
@@ -121,6 +120,7 @@ class LpacTests(unittest.TestCase):
         with self.assertRaises(lp.LpacRefused) as result:
             method(*args, **kwargs)
         self.assertEqual(result.exception.code, code)
+        return result.exception
 
     def names(self):
         return [name for name, _ in self.backend.calls]
@@ -141,12 +141,9 @@ class LpacTests(unittest.TestCase):
     def test_accesscheck_mask_not_0x2(self):
         """AT-W30B-02. Never resume on a false status or inexact grant."""
         for status, mask, code in (
-            (True, 3, "E_LPAC_ACCESS_MASK"),
-            (True, 0, "E_LPAC_ACCESS_MASK"),
-            (True, 6, "E_LPAC_ACCESS_MASK"),
-            (True, 2.0, "E_LPAC_ACCESS_MASK"),
-            (False, 2, "E_LPAC_ACCESSCHECK"),
-            (False, 0, "E_LPAC_ACCESSCHECK"),
+            (True, 3, "E_LPAC_ACCESS_MASK"), (True, 0, "E_LPAC_ACCESS_MASK"),
+            (True, 6, "E_LPAC_ACCESS_MASK"), (True, 2.0, "E_LPAC_ACCESS_MASK"),
+            (False, 2, "E_LPAC_ACCESSCHECK"), (False, 0, "E_LPAC_ACCESSCHECK"),
             (1, 2, "E_LPAC_ACCESSCHECK"),
         ):
             with self.subTest(status=status, mask=mask):
@@ -194,11 +191,9 @@ class LpacTests(unittest.TestCase):
 
     def test_pool_shape_and_profile_names(self):
         for bad in (0, -1, 17, 4.0, True):
-            with self.assertRaises(ValueError):
-                self.pool(bad)
+            self.assertRaises(ValueError, self.pool, bad)
         for nonce in ("", "123", "X" * 16, "0" * 17):
-            with self.assertRaises(ValueError):
-                self.pool(install_nonce_hex16=nonce)
+            self.assertRaises(ValueError, self.pool, install_nonce_hex16=nonce)
         self.assertEqual(lp.POOL_SIZE_DEFAULT, 4)
         self.assertEqual(lp.POOL_SIZE_MAX, 16)
         pool = self.pool(16, install_nonce_hex16="0123456789abcdef")
@@ -376,20 +371,22 @@ class LpacTests(unittest.TestCase):
         for slot in pool.slots:
             slot.state = STATE.BUSY
         self.backend.terminate_job = mock.Mock(side_effect=[OSError("first abort"), None])
-        with self.assertRaisesRegex(OSError, "first abort"):
-            pool.close(timeout=0)
+        self.assertRaisesRegex(OSError, "first abort", pool.close, timeout=0)
         self.assertEqual(self.backend.terminate_job.call_args_list, [mock.call(s) for s in pool.slots])
         self.assertTrue(all(s.state is STATE.QUARANTINED for s in pool.slots))
         self.assertEqual(self.backend.calls[-1], ("close", pool._pool_job))
         self.assertFalse(self.backend.jobs)
 
+    def mock_native(self, argv=()):
+        dlls = (ctypes, mock.Mock(), mock.Mock(), mock.Mock(), None, None)
+        with mock.patch.object(lp, "_native", return_value=dlls):
+            return lp.Win32LpacBackend(argv)
+
     def test_native_close_releases_all_handles_after_slot_failure(self):
         for failure in ("TerminateJobObject", "CloseDesktop", "CloseWindowStation"):
             with self.subTest(failure=failure):
-                kernel, user = mock.Mock(), mock.Mock()
-                dlls = (ctypes, kernel, mock.Mock(), user, None, None)
-                with mock.patch.object(lp, "_native", return_value=dlls):
-                    api = lp.Win32LpacBackend()
+                api = self.mock_native()
+                kernel, user = api.k, api.u
                 slots = [
                     lp.LpacSlot(0, "first", slot_job=11, desktop=12, winsta=13, worker_handle=14),
                     lp.LpacSlot(1, "second", slot_job=21, desktop=22, winsta=23, worker_handle=24),
@@ -400,10 +397,8 @@ class LpacTests(unittest.TestCase):
                 with mock.patch.object(os, "close") as close, self.assertRaisesRegex(OSError, failure):
                     api.close(slots, 99)
                 for call, handles in (
-                    (kernel.TerminateJobObject, [11, 21]),
-                    (user.CloseDesktop, [12, 22]),
-                    (user.CloseWindowStation, [13, 23]),
-                    (kernel.CloseHandle, [11, 15, 14, 21, 25, 24, 99]),
+                    (kernel.TerminateJobObject, [11, 21]), (kernel.CloseHandle, [11, 15, 14, 21, 25, 24, 99]),
+                    (user.CloseDesktop, [12, 22]), (user.CloseWindowStation, [13, 23]),
                 ):
                     self.assertEqual([item.args[0].value for item in call.call_args_list], handles)
                 self.assertCountEqual(close.call_args_list, [mock.call(fd) for fd in (16, 17, 26, 27)])
@@ -434,9 +429,8 @@ class LpacTests(unittest.TestCase):
                 self.assertIs(slot.state, STATE.QUARANTINED)
 
     def test_concurrent_job_termination_closes_handles_once(self):
-        kernel = mock.Mock()
-        with mock.patch.object(lp, "_native", return_value=(ctypes, kernel, mock.Mock(), mock.Mock(), None, None)):
-            api = lp.Win32LpacBackend()
+        api = self.mock_native()
+        kernel = api.k
         slot = lp.LpacSlot(0, "local", slot_job=1, worker_handle=2)
         api._workers[2] = (3, 4, 5)
         with mock.patch.object(os, "close") as close, ThreadPoolExecutor(8) as threads:
@@ -450,9 +444,8 @@ class LpacTests(unittest.TestCase):
 
     @unittest.skipUnless(NATIVE, "requires Windows CRT descriptors")
     def test_get_process_times_failure_releases_launch_resources(self):
-        kernel = mock.Mock()
-        with mock.patch.object(lp, "_native", return_value=(ctypes, kernel, mock.Mock(), mock.Mock(), None, None)):
-            api = lp.Win32LpacBackend([sys.executable])
+        api = self.mock_native([sys.executable])
+        kernel = api.k
         slot = lp.LpacSlot(0, "local")
         pipe = os.pipe
         descriptors = []
@@ -463,8 +456,7 @@ class LpacTests(unittest.TestCase):
             return pair
 
         def create(*args):
-            args[-1]._obj.process = 100
-            args[-1]._obj.thread = 101
+            args[-1]._obj.process, args[-1]._obj.thread = 100, 101
             return True
 
         kernel.CreateProcessW.side_effect = create
@@ -480,8 +472,7 @@ class LpacTests(unittest.TestCase):
         self.assertCountEqual([call.args[0].value for call in kernel.CloseHandle.call_args_list], [100, 101])
         self.assertEqual(len(descriptors), 4)
         for fd in descriptors:
-            with self.assertRaises(OSError):
-                os.fstat(fd)
+            self.assertRaises(OSError, os.fstat, fd)
 
     def test_native_check_failure_quarantines(self):
         pool = self.pool()
@@ -517,23 +508,89 @@ class LpacTests(unittest.TestCase):
             closing.result()
         self.assertEqual(self.names()[-1], "close")
 
+    def window_station_backend(self):
+        api = self.mock_native([sys.executable])
+        api.u.GetProcessWindowStation.return_value = 10
+        api.u.CreateWindowStationW.return_value = 11
+        api.u.CreateDesktopW.return_value = 12
+        api._descriptor = mock.Mock(return_value=123)
+        return api
+
     def test_create_window_station_is_create_only(self):
-        user = mock.Mock()
-        user.GetProcessWindowStation.return_value = 10
-        user.CreateWindowStationW.return_value = 11
-        user.CreateDesktopW.return_value = 12
-        with mock.patch.object(lp, "_native", return_value=(ctypes, mock.Mock(), mock.Mock(), user, None, None)):
-            api = lp.Win32LpacBackend()
-        with mock.patch.object(api, "_descriptor", return_value=123):
-            self.assertEqual(api.create_desktop(lp.LpacSlot(7, "local")), (11, 12))
+        api = self.window_station_backend()
+        slot = lp.LpacSlot(7, "local")
+        ws_name = lp._window_station_name(slot)
+        self.assertEqual(ws_name, f"csl-ws-{hashlib.sha256(b'local').hexdigest()[:16]}-7")
+        self.assertEqual(api.create_desktop(slot), (11, 12))
         self.assertEqual(lp.CWF_CREATE_ONLY, 0x1)
-        user.CreateWindowStationW.assert_called_once_with("csl-ws-7", 0x1, 0xF037F, mock.ANY)
+        api.u.CreateWindowStationW.assert_called_once_with(ws_name, 0x1, 0xF037F, mock.ANY)
+
+    def test_invalid_window_station_name(self):
+        for name in ("", "   ", "station\\desktop", "a/b", "station\0suffix", "a\x1fb", "a\nb", "a" * 241, 0):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^invalid window station name$"):
+                lp._window_station_name(lp.LpacSlot(0, "local", winsta_name=name))
+
+    def test_create_window_station_failure(self):
+        for err in (5, 183):
+            with self.subTest(err=err), mock.patch.object(ctypes, "get_last_error", return_value=err, create=True):
+                api = self.window_station_backend()
+                api.u.CreateWindowStationW.return_value = 0
+                exc = self.refused("E_LPAC_PLATFORM", api.create_desktop, lp.LpacSlot(0, "local"))
+                self.assertIsInstance(exc.__cause__, OSError)
+                self.assertIn(f"winerror={err}", str(exc))
+                if err == 5:
+                    self.assertIn("WinSta0", str(exc))
+                api.u.CreateWindowStationW.assert_called_once_with(mock.ANY, 0x1, 0xF037F, mock.ANY)
+                api.u.SetProcessWindowStation.assert_not_called()
+                api.u.CreateDesktopW.assert_not_called()
+                api.u.OpenWindowStationW.assert_not_called()
+                api.u.CloseWindowStation.assert_not_called()
+                api.k.LocalFree.assert_called_once_with(123)
+
+    @unittest.skipUnless(NATIVE, "requires live Windows")
+    def test_native_non_elevated_window_station_denied(self):
+        if ctypes.WinDLL("shell32").IsUserAnAdmin():
+            self.skipTest("requires non-elevated Windows token")
+        api = lp.Win32LpacBackend()
+        slot = self.pool().slots[0]
+        slot.appcontainer_sid = "S-1-15-2-1-2-3-4-5-6-7"
+        exc = self.refused("E_LPAC_PLATFORM", api.create_desktop, slot)
+        self.assertIn("winerror=5", str(exc))
+        self.assertIn("WinSta0", str(exc))
+
+    def test_window_station_names_are_pool_specific(self):
+        # Hold entropy fixed across installs, then vary it for a restart of the first install.
+        with mock.patch.object(secrets, "token_hex", side_effect=["a" * 16, "a" * 16, "b" * 16]):
+            pools = [self.pool(2, install_nonce_hex16=nonce) for nonce in ("0" * 16, "1" * 16, "0" * 16)]
+        names = [pool.slots[0].winsta_name for pool in pools]
+        self.assertEqual(len(set(names)), 3)
+        for pool, name in zip(pools, names):
+            self.assertRegex(name, r"^csl-ws-[0-9a-f]{16}-0$")
+            self.assertEqual(pool.slots[1].winsta_name, name[:-1] + "1")
+
+    @unittest.skipUnless(NATIVE, "requires Windows CRT descriptors")
+    def test_launch_uses_created_pool_window_station(self):
+        api = self.window_station_backend()
+        slot = self.pool().slots[0]
+        ws_name = slot.winsta_name
+        self.addCleanup(api.close, [slot], 0)
+        slot.winsta, slot.desktop = api.create_desktop(slot)
+        api.u.CreateWindowStationW.assert_called_once_with(ws_name, 0x1, 0xF037F, mock.ANY)
+        self.assertEqual(api.u.CreateDesktopW.call_args.args[0], "csl-desk")
+
+        def create(*args):
+            self.assertEqual(args[-2]._obj.desktop, f"{ws_name}\\csl-desk")
+            args[-1]._obj.process, args[-1]._obj.thread = 100, 101
+            return True
+
+        api.k.CreateProcessW.side_effect = create
+        with mock.patch.object(api, "_attributes", return_value=(ctypes.create_string_buffer(1), {})):
+            api.launch(slot, {}, lp.WORKER_FLAGS)
+        api.k.CreateProcessW.assert_called_once()
 
     def test_access_check_owner_and_package_passes(self):
         owner = "S-1-5-21-100-200-300-1001"
-        dlls = (ctypes, mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
-        with mock.patch.object(lp, "_native", return_value=dlls):
-            api = lp.Win32LpacBackend()
+        api = self.mock_native()
         with mock.patch.object(api, "_current_user_sid", return_value=owner), \
                 mock.patch.object(api, "_descriptor") as descriptor:
             api.access_check(lp.LpacSlot(0, "local", worker_handle=123))

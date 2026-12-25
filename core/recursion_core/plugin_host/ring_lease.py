@@ -160,6 +160,12 @@ class Lease:
 class LeasedRing:
     """One queue that many producers put into and readers lease from, frame by frame and in place."""
 
+    @classmethod
+    def open_v2(cls, descriptor, buf, *, role: str = "consumer", mac_key: bytes | None = None):
+        from recursion_core.plugin_host import shm_ring
+
+        return shm_ring.ShmRing.attach(buf, mac_key=mac_key, role=role, descriptor=descriptor)
+
     def __init__(self, buffer, offset=0, *, epoch, cap, slots, create=False) -> None:
         size = queue_bytes(cap, slots)
         _whole(epoch, 1, U64, "epoch")
@@ -522,8 +528,12 @@ class SlabPool:
         _whole(slot_count, 1, 1 << 16, "slot_count")
         _whole(slot_size, 1, 1 << 24, "slot_size")
         self.slot_count, self.slot_size = slot_count, slot_size
-        self._memory = bytearray(slot_count * slot_size)
+        self._slabs = [bytearray(slot_size) for _ in range(slot_count)]
+        self._pins = [0] * slot_count
         self._generations = [0] * slot_count
+        self._epoch = 1
+        self._retired_epoch = 0
+        self._slot_epochs = [1] * slot_count
         self._held = [False] * slot_count
         self._free = deque(range(slot_count))
         self._lock = threading.Lock()
@@ -534,6 +544,7 @@ class SlabPool:
             if not self._free:
                 raise Refused("exhausted", "every slab is held")
             slot_id = self._free.popleft()
+            self._slot_epochs[slot_id] = self._epoch
             self._held[slot_id] = True
             return slot_id, self._generations[slot_id]
 
@@ -545,20 +556,82 @@ class SlabPool:
             raise Refused("stale_generation", f"slab {slot_id} is not held at generation {generation}")
 
     def free(self, slot_id, generation) -> None:
-        """Give a slab back. Refuses a slab that is free, or a generation that is not its current one."""
+        """Give a current slab back after its readers release it."""
         with self._lock:
             self._check(slot_id, generation)
-            self._generations[slot_id] = generation + 1
-            self._held[slot_id] = False
-            self._free.append(slot_id)
+            self._return_slot(slot_id)
+
+    def _return_slot(self, slot_id):
+        if self._pins[slot_id] or self._has_live_view(slot_id):
+            raise Refused("E_LEASE_STALE_EPOCH", "slab still has readers")
+        self._generations[slot_id] += 1
+        self._held[slot_id] = False
+        self._free.append(slot_id)
+
+    @property
+    def epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+    def slot_epoch(self, slot_id) -> int:
+        with self._lock:
+            _whole(slot_id, 0, self.slot_count - 1, "slot_id")
+            return self._slot_epochs[slot_id]
+
+    def advance_epoch(self) -> int:
+        with self._lock:
+            self._epoch += 1
+            return self._epoch
+
+    def pin(self, slot_id, generation) -> int:
+        with self._lock:
+            self._check(slot_id, generation)
+            self._pins[slot_id] += 1
+            return self._pins[slot_id]
+
+    def unpin(self, slot_id, generation) -> int:
+        with self._lock:
+            self._check(slot_id, generation)
+            if not self._pins[slot_id]:
+                raise Refused("E_LEASE_STALE_EPOCH", "slab is not pinned")
+            self._pins[slot_id] -= 1
+            return self._pins[slot_id]
+
+    def _has_live_view(self, slot_id: int) -> bool:
+        # The buffer protocol forbids resizing until the last export is released.
+        slab = self._slabs[slot_id]
+        try:
+            slab.append(0)
+            slab.pop()
+        except BufferError:
+            return True
+        return False
+
+    def retire(self, epoch: int) -> bool:
+        with self._lock:
+            if type(epoch) is not int or not self._retired_epoch < epoch < self._epoch:
+                return False
+            if any(born <= epoch and (self._pins[i] or self._has_live_view(i))
+                   for i, born in enumerate(self._slot_epochs)):
+                return False
+            self._retired_epoch = epoch
+            return True
+
+    def reclaim(self, slot_id, generation, *, retire_epoch: int | None = None) -> None:
+        with self._lock:
+            self._check(slot_id, generation)
+            limit = self._retired_epoch
+            if retire_epoch is not None:
+                limit = min(retire_epoch, limit) if type(retire_epoch) is int else -1
+            if limit < 0 or self._slot_epochs[slot_id] > limit:
+                raise Refused("E_LEASE_STALE_EPOCH", "slab has not retired")
+            self._return_slot(slot_id)
 
     def view(self, slot_id, generation) -> memoryview:
         """A writable view of a held slab; refused for a stale generation. The caller releases it."""
         with self._lock:
             self._check(slot_id, generation)
-            start = slot_id * self.slot_size
-            with memoryview(self._memory) as whole:
-                return whole[start:start + self.slot_size]
+            return memoryview(self._slabs[slot_id])
 
     def generation(self, slot_id) -> int:
         with self._lock:

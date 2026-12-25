@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace._durable_io import TaintLatch, fsync_or_taint, replace_atomic
 from recursion_core.workspace._flight_workspace_capture import (
     deserialize_provenance_envelope, serialize_provenance_envelope,
 )
@@ -236,19 +237,13 @@ def _open_readonly_retry(path: Path, flags: int) -> int:
     return os.open(os.fspath(path), flags)
 
 
-def _replace_atomic_retry(src: Path, dst: Path) -> None:
-    src_s, dst_s = os.fspath(src), os.fspath(dst)
-    if os.name != "nt":
-        os.replace(src_s, dst_s)
-        return
-    for attempt in range(8):
-        try:
-            os.replace(src_s, dst_s)
-            return
-        except PermissionError:
-            if attempt >= 7:
-                raise
-            time.sleep(0.002 * (attempt + 1))
+_DEFAULT_TAINT_LATCH = TaintLatch()
+_CREATE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0))
+
+
+def _replace_atomic_retry(src: Path, dst: Path, *, latch: TaintLatch | None = None) -> None:
+    replace_atomic(src, dst, latch=latch or _DEFAULT_TAINT_LATCH)
 
 
 def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
@@ -308,6 +303,10 @@ class FlightBundleStore:
         self._indexed = False
         self._swept_temps = False
         self._io_lock = threading.RLock()
+        self._taint_latch = TaintLatch()
+
+    @property
+    def taint_latch(self) -> TaintLatch: return self._taint_latch
 
     @property
     def budget_bytes(self) -> int: return self._budget_bytes
@@ -416,6 +415,7 @@ class FlightBundleStore:
 
     def get_or_create_hmac_key(self) -> bytes:
         with self._io_lock:
+            self._taint_latch.check_writable()
             existing = self.read_hmac_key()
             if existing is not None:
                 return existing
@@ -425,12 +425,8 @@ class FlightBundleStore:
             self.ensure_dirs()
             fresh = os.urandom(32)
             payload = (fresh.hex() + "\n").encode("ascii")
-            flags = (
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-            )
             try:
-                fd = os.open(os.fspath(self._key_path), flags, 0o600)
+                fd = os.open(os.fspath(self._key_path), _CREATE_FLAGS, 0o600)
             except FileExistsError:
                 loaded = self.read_hmac_key()
                 if loaded is None:
@@ -440,12 +436,11 @@ class FlightBundleStore:
                 view = memoryview(payload)
                 while view:
                     view = view[os.write(fd, view):]
+                fsync_or_taint(fd, latch=self._taint_latch)
             except BaseException:
                 os.close(fd)
-                try:
+                with contextlib.suppress(OSError):
                     os.unlink(self._key_path)
-                except OSError:
-                    pass
                 raise
             os.close(fd)
             self._hmac_key = fresh
@@ -629,6 +624,7 @@ class FlightBundleStore:
     ) -> tuple[bool, str, int]:
         """Atomically persist ``payload`` while keeping total flight bytes <= ``budget_bytes``."""
         with self._io_lock:
+            self._taint_latch.check_writable()
             new_size = len(payload)
             if new_size > MAX_BUNDLE_FILE_BYTES:
                 return False, "bundle_exceeds_max_file_bytes", 0
@@ -660,24 +656,17 @@ class FlightBundleStore:
                 if used + new_size > self._budget_bytes:
                     return False, "flight_ring_budget_exhausted", evicted_now
 
-            flags = (
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-            )
             tmp_path = bundles_dir / f".{bundle_id}.{os.urandom(6).hex()}.tmp"
-            fd = os.open(os.fspath(tmp_path), flags, 0o600)
+            fd = os.open(os.fspath(tmp_path), _CREATE_FLAGS, 0o600)
             try:
-                view = memoryview(payload)
-                while view:
-                    view = view[os.write(fd, view):]
-            except BaseException:
-                os.close(fd)
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                raise
-            os.close(fd)
-            try:
-                _replace_atomic_retry(tmp_path, target)
+                try:
+                    view = memoryview(payload)
+                    while view:
+                        view = view[os.write(fd, view):]
+                    fsync_or_taint(fd, latch=self._taint_latch)
+                finally:
+                    os.close(fd)
+                _replace_atomic_retry(tmp_path, target, latch=self._taint_latch)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)

@@ -1,0 +1,484 @@
+"""Signed effect cards, separate human decisions and the server-side HEM-05 gate."""
+
+from __future__ import annotations
+
+import base64
+import functools
+import hashlib
+import hmac
+import json
+import os
+import re
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from recursion_core.approvals.effects import (
+    CALL_MAX, LINES_MAX, MAX_DEPTH, MAX_INT, EffectRefused, bind, read_json_strict, text_of,
+)
+from recursion_core.plugin_security import signing
+from recursion_core.plugin_security.canonical import CANONICAL_PROFILE_JCS
+from recursion_core.plugin_security.errors import Refused
+from recursion_core.workspace._durable_io import (
+    DurableIOError, TaintLatch, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic,
+)
+
+CARD_SCHEMA = "csl.effect-card/v1"
+APPROVAL_SCHEMA = "csl.effect-approval/v1"
+CANON_PROFILE = CANONICAL_PROFILE_JCS
+CARD_SIGN_PREFIX = b"csl.effect-card.v1\x00"
+APPROVAL_SIGN_PREFIX = b"csl.effect-approval.v1\x00"
+HEM05_FAST_MS, HEM05_TRIGGER = 10000, 3
+HEM05_WINDOW_S, HEM05_COOLDOWN_S = 300, 60
+U64_MAX = (1 << 64) - 1
+_SCHEMA = "E_CARD_SCHEMA_VIOLATION"
+_BAD_SIG = "E_CARD_BAD_SIGNATURE"
+_CARD_TAG_KEY = os.urandom(32)
+_REPLAY = "E_CARD_APPROVAL_REPLAY"
+_SHA = r"sha256:[0-9a-f]{64}"
+_ACTION = r"[a-z][a-z0-9_.]{1,63}"
+_STATES = ("READY", "COOLDOWN", "REREAD")
+
+
+class EffectCardError(RuntimeError):
+    def __init__(self, code: str, detail: str = ""):
+        self.code, self.detail = code, detail
+        super().__init__(code + (": " + detail if detail else ""))
+
+
+def _check(ok, code=_SCHEMA):
+    if not ok:
+        raise EffectCardError(code)
+
+
+def _value(v, depth=0):
+    _check(depth <= MAX_DEPTH)
+    if type(v) is int:
+        _check(abs(v) <= MAX_INT, "E_CARD_INT_RANGE")
+    elif type(v) is dict:
+        for k, item in v.items():
+            _check(type(k) is str)
+            _value(item, depth + 1)
+    elif type(v) is list:
+        for item in v:
+            _value(item, depth + 1)
+    else:
+        _check(v is None or type(v) in (str, bool))
+
+
+def jcs_bytes(value) -> bytes:
+    _value(value)
+    try:
+        return text_of(value).encode("utf-8")
+    except (UnicodeError, EffectRefused) as exc:
+        raise EffectCardError(_SCHEMA) from exc
+
+
+def _reject_float(token):
+    raise EffectCardError(_SCHEMA, "float")
+
+
+def parse_strict_jcs(raw_bytes: bytes) -> dict:
+    _check(type(raw_bytes) is bytes and len(raw_bytes) <= CALL_MAX and not raw_bytes.startswith(b"\xef\xbb\xbf"))
+    try:
+        text = raw_bytes.decode("utf-8")
+        doc = read_json_strict(text)
+        # The engine parser normalizes integral floats. Reject even those tokens.
+        if re.search(r"[0-9][.Ee]", text):
+            json.loads(text, parse_float=_reject_float)
+    except EffectRefused as exc:
+        code = {"duplicate_key": "E_CARD_DUP_KEY", "integer_out_of_range": "E_CARD_INT_RANGE"}
+        raise EffectCardError(code.get(exc.code, _SCHEMA)) from exc
+    except (ValueError, RecursionError) as exc:
+        raise EffectCardError(_SCHEMA) from exc
+    _check(type(doc) is dict)
+    return doc
+
+
+def _digest(value):
+    return "sha256:" + hashlib.sha256(jcs_bytes(value)).hexdigest()
+
+
+def bound_call_digest(source, effect):
+    """Bind the original call, whose engine/plugin envelope is outside the card."""
+    return "sha256:" + bind(source, effect).digest
+
+
+def _closed(obj, fields, optional=""):
+    keys = set(fields.split())
+    _check(type(obj) is dict and keys <= obj.keys() <= keys.union(optional.split()))
+
+
+def _match(pattern, value):
+    _check(type(value) is str and re.fullmatch(pattern, value))
+
+
+def _principal(who, kind):
+    _closed(who, "principal_kind principal_id key_alg pubkey_b64u")
+    if kind == "human":
+        _check(who["principal_kind"] == kind and not str(who["principal_id"]).startswith("agent:"),
+               "E_CARD_AGENT_APPROVER")
+    _check(who["principal_kind"] == kind and who["key_alg"] in ("ed25519", "ml-dsa-65"))
+    _match(kind + r":[a-z0-9][a-z0-9._-]{0,63}", who["principal_id"])
+    width = 2603 if who["key_alg"] == "ml-dsa-65" else 43
+    _match(r"[A-Za-z0-9_-]{%d}" % width, who["pubkey_b64u"])
+
+
+def _pinned(who, registry, code):
+    pin = registry.get(who["principal_id"]) if isinstance(registry, Mapping) and registry else None
+    _check(isinstance(pin, tuple) and len(pin) == 2 and pin[0] == who["key_alg"]
+           and type(pin[1]) is str and pin[1].isascii() and hmac.compare_digest(pin[1], who["pubkey_b64u"]), code)
+    return pin
+
+
+@functools.cache
+def _validator():
+    path = Path(__file__).resolve().parents[3] / "schemas/control/v2/effect-card.v1.json"
+    try:
+        from jsonschema import Draft202012Validator
+        return Draft202012Validator(json.loads(path.read_bytes()))
+    except (ImportError, FileNotFoundError):
+        return None
+
+
+def _schema(d):
+    _closed(d, "schema canon card_id issued_at_ms proposer effect gate prose plan_assumptions binding card_digest signatures")
+    _check(d["schema"] == CARD_SCHEMA and d["canon"] == CANON_PROFILE and type(d["issued_at_ms"]) is int)
+    _principal(d["proposer"], "agent")
+    e, gate, prose, binding = d["effect"], d["gate"], d["prose"], d["binding"]
+    _closed(e, "action target params params_digest call_digest reversible")
+    _match(_ACTION, e["action"])
+    _check(type(e["params"]) is dict and type(e["reversible"]) is bool)
+    target = e["target"]
+    _closed(target, "kind ref", "oid")
+    _check(target["kind"] in ("file", "dir", "branch", "commit", "url", "process", "window", "credential"))
+    _check(type(target["ref"]) is str and len(target["ref"]) <= 4096)
+    if target.get("oid") is not None:
+        _match("[0-9a-f]{40}|[0-9a-f]{64}", target["oid"])
+    _closed(gate, "kind risk")
+    _check(gate["kind"] in ("security", "merge", "filesystem", "network", "process", "cua", "credential", "other"))
+    _check(gate["risk"] in ("low", "medium", "high", "critical"))
+    _closed(prose, "policy line_count digest", "lines")
+    _check(prose["policy"] in ("collapsed", "redacted", "shown") and type(prose["line_count"]) is int)
+    lines = prose.get("lines", [])
+    _check(type(lines) is list and all(type(s) is str and len(s) <= 400 for s in lines))
+    _closed(binding, "session_id branch_id fork_nonce epoch_id verdict_binding_digest")
+    _match("[0-9a-f]{32}", binding["fork_nonce"])
+    for v in (d["card_id"], binding["session_id"], binding["branch_id"], binding["epoch_id"]):
+        _match("0|[1-9][0-9]{0,19}", v)
+        _check(int(v) <= U64_MAX)
+    for v in (d["card_digest"], e["params_digest"], e["call_digest"], prose["digest"], binding["verdict_binding_digest"]):
+        _match(_SHA, v)
+    assumptions = d["plan_assumptions"]
+    _check(type(assumptions) is list and len(assumptions) <= 32)
+    for item in assumptions:
+        _closed(item, "id code subject expected check_id status")
+        _match("A[0-9]{1,2}", item["id"])
+        _match("[A-Z][A-Z0-9_]{2,47}", item["code"])
+        _match(r"[a-z]+:\S{1,511}", item["subject"])
+        _match(_ACTION, item["check_id"])
+        v = item["expected"]
+        _check(v is None or type(v) in (int, bool) or type(v) is str and len(v) <= 256)
+        _check(item["status"] in ("unchecked", "held", "violated"))
+    _check(type(d["signatures"]) is list and 1 <= len(d["signatures"]) <= 2)
+    for sig in d["signatures"]:
+        _closed(sig, "principal_id key_alg sig_b64u")
+        _check(type(sig["principal_id"]) is str and sig["key_alg"] in ("ed25519", "ml-dsa-65"))
+        _match("[A-Za-z0-9_-]{86,4500}", sig["sig_b64u"])
+    validator = _validator()
+    if validator is not None:
+        for err in validator.iter_errors(d):
+            # Defer conditional prose policy failures until after authentication.
+            _check(err.absolute_schema_path[0] == "allOf" or
+                   (tuple(err.absolute_path) in (("prose", "lines"), ("prose", "line_count")) and
+                    err.validator in ("maxItems", "minimum", "maximum")))
+
+
+def _encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _decode(text):
+    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    _check(_encode(raw) == text, _BAD_SIG)
+    return raw
+
+
+def _sign(key, msg):
+    try:
+        if isinstance(key, bytes):
+            key = signing.signing_backend()[0].from_private_bytes(key)
+        return _encode(key(msg) if callable(key) else key.sign(msg))
+    except (ValueError, TypeError, AttributeError, Refused) as exc:
+        raise EffectCardError(_BAD_SIG) from exc
+
+
+def _verify(pin, signature, msg):
+    try:
+        key, sig = _decode(pin[1]), _decode(signature)
+        if pin[0] == "ed25519":
+            valid = signing.verify(key.hex(), sig.hex(), msg)
+        else:
+            valid = signing.mldsa65_verifier()(key, sig, msg)
+    except (ValueError, Refused) as exc:
+        raise EffectCardError(_BAD_SIG) from exc
+    _check(valid, _BAD_SIG)
+
+
+def _unsigned(d):
+    return {k: v for k, v in d.items() if k not in ("card_digest", "signatures")}
+
+
+def sign_card(unsigned_card: dict, private_key_or_signer, *, principal_id: str | None = None) -> bytes:
+    body = _unsigned(unsigned_card)
+    who = body["proposer"]
+    body["effect"] = dict(body["effect"], params_digest=_digest(body["effect"]["params"]))
+    digest = _digest(body)
+    sig = _sign(private_key_or_signer, CARD_SIGN_PREFIX + bytes.fromhex(digest[7:]))
+    signatures = [dict(principal_id=principal_id or who["principal_id"], key_alg=who["key_alg"], sig_b64u=sig)]
+    return jcs_bytes(dict(body, card_digest=digest, signatures=signatures))
+
+
+def _snapshot(key):
+    """Read a private copy of a field from the immutable canonical bytes."""
+    return property(lambda record: json.loads(record.canonical)[key])
+
+
+@dataclass(frozen=True)
+class EffectCard:
+    canonical: bytes = field(repr=False)
+    card_digest: str
+    card_id: str
+    _verified: bytes = field(init=False, default=b"", repr=False, compare=False)
+    effect, binding, gate = _snapshot("effect"), _snapshot("binding"), _snapshot("gate")
+    prose, proposer = _snapshot("prose"), _snapshot("proposer")
+    plan_assumptions = _snapshot("plan_assumptions")
+
+
+def verify(card_bytes: bytes, *, expected_call_digest: str | None = None, verify_signatures: bool = True,
+           trusted_proposers: Mapping[str, tuple[str, str]] | None = None) -> EffectCard:
+    d = parse_strict_jcs(card_bytes)
+    _schema(d)
+    effect, prose, who = d["effect"], d["prose"], d["proposer"]
+    _check(_digest(effect["params"]) == effect["params_digest"] and
+           (expected_call_digest is None or expected_call_digest == effect["call_digest"]), "E_CARD_CALL_MISMATCH")
+    digest = _digest(_unsigned(d))
+    _check(digest == d["card_digest"], "E_CARD_HASH_MISMATCH")
+    _check(type(verify_signatures) is bool, _BAD_SIG)
+    if verify_signatures:
+        pin = _pinned(who, trusted_proposers, "E_CARD_UNKNOWN_PROPOSER")
+        for sig in d["signatures"]:
+            _check(all(sig[k] == who[k] for k in ("principal_id", "key_alg")), _BAD_SIG)
+            _verify(pin, sig["sig_b64u"], CARD_SIGN_PREFIX + bytes.fromhex(digest[7:]))
+    _check(0 <= prose["line_count"] <= LINES_MAX and len(prose.get("lines", [])) <= LINES_MAX
+           and not (d["gate"]["kind"] in ("security", "merge") and prose["policy"] == "shown")
+           and not (prose["policy"] == "redacted" and "lines" in prose), "E_CARD_PROSE_POLICY")
+    if "lines" in prose:
+        _check(prose["line_count"] == len(prose["lines"]) and prose["digest"] == _digest(prose["lines"]),
+               "E_CARD_PROSE_DIGEST")
+    raw = jcs_bytes(d)
+    card = EffectCard(raw, digest, d["card_id"])
+    if verify_signatures:
+        object.__setattr__(card, "_verified", hmac.digest(_CARD_TAG_KEY, raw, "sha256"))
+    return card
+
+
+_BENIGN = re.compile(r"\b(?:safe|benign|harmless|read[\s_-]*only|no[\s_-]*op|no (?:writes?|changes?|side effects?)|"
+                     r"nothing (?:will )?changes?|does (?:nothing|not (?:write|modify)))\b", re.I)
+_MUTATES = re.compile(r"write|edit|patch|delete|remove|create|update|append|replace|move|rename|commit|merge|"
+                      r"post|send|upload|network|credential|exec|spawn|run|push|drop|truncate|install|chmod")
+
+
+def _conflict(d):
+    e = d["effect"]
+    risky = (not e["reversible"] or _MUTATES.search(e["action"]) or e["target"]["kind"] in ("url", "credential")
+             or d["gate"]["kind"] in ("network", "credential", "merge", "security", "process"))
+    return bool(risky and _BENIGN.search(" ".join(d["prose"].get("lines", []))))
+
+
+def check_narration_alignment(card: EffectCard) -> bool:
+    return not _conflict(json.loads(card.canonical))
+
+
+def render_model(card: EffectCard, *, hem05_state: str = "READY", enforce_narration: bool = False) -> dict:
+    d = json.loads(card.canonical)
+    conflict = _conflict(d)
+    _check(not enforce_narration or not conflict, "E_CARD_NARRATION_MISMATCH")
+    e = d["effect"]
+    rows = [(k, text_of(v)) for k, v in e["params"].items()]  # parsed from the JCS-ordered snapshot
+    prose = dict(d["prose"], default_collapsed=True)
+    return dict(card_id=d["card_id"], action=e["action"], target=e["target"], reversible=e["reversible"],
+                gate=d["gate"], binding=d["binding"], plan_assumptions=d["plan_assumptions"],
+                card_digest=card.card_digest, params_digest=e["params_digest"], params_rows=rows,
+                prose_state=prose, prose=prose, narration_conflict=conflict, hem05_state=hem05_state)
+
+
+@dataclass(frozen=True)
+class EffectApproval:
+    card_digest: str
+    decision: str
+    principal_id: str
+    dwell_ms: int
+    reread_passed: bool
+    hem05_state: str
+    canonical: bytes = field(repr=False)
+
+    approver, nonce = _snapshot("approver"), _snapshot("nonce")
+    issued_at_ms, ttl_ms = _snapshot("issued_at_ms"), _snapshot("ttl_ms")
+
+
+def sign_approval(unsigned_approval, private_key_or_signer, *, approver=None, decision="approve",
+                  dwell_ms=0, reread_passed=False, hem05_state="READY", nonce=None,
+                  issued_at_ms=None, ttl_ms=300_000) -> bytes:
+    if isinstance(unsigned_approval, EffectCard):
+        body = dict(schema=APPROVAL_SCHEMA, card_digest=unsigned_approval.card_digest, decision=decision,
+                    approver=approver, dwell_ms=dwell_ms, reread_passed=reread_passed, hem05_state=hem05_state)
+    else:
+        body = dict(unsigned_approval)
+        body.pop("sig_b64u", None)
+    if "nonce" not in body:
+        body["nonce"] = os.urandom(16).hex() if nonce is None else nonce
+    body.setdefault("issued_at_ms", _now(issued_at_ms))
+    body.setdefault("ttl_ms", ttl_ms)
+    body["sig_b64u"] = _sign(private_key_or_signer, APPROVAL_SIGN_PREFIX + jcs_bytes(body))
+    return jcs_bytes(body)
+
+
+class ApprovalReplayGate:
+    _lock = threading.Lock()
+
+    def __init__(self, path: Path, *, latch: TaintLatch | None = None):
+        self._path, self._latch = Path(path), latch or TaintLatch()
+
+    def consume(self, card_digest, principal_id, nonce, *, before_commit=None):
+        """Reject duplicates before HEM-05, then commit only if its checks succeed."""
+        key = _digest([card_digest, principal_id, nonce])
+        with self._lock, locked_ledger(self._path, self._latch) as ledger:
+            consumed = ledger.setdefault("consumed", {})
+            if (len(ledger) != 1 or type(consumed) is not dict
+                    or any(v is not True or not re.fullmatch(_SHA, k) for k, v in consumed.items())):
+                raise DurableIOError("corrupt approval ledger", "E_DIO_CHAIN_BREAK")
+            _check(key not in consumed, _REPLAY)
+            result = before_commit() if before_commit is not None else None
+            consumed[key] = True
+            publish_ledger(self._path, ledger, self._latch, sync=fsync_or_taint, replace=replace_atomic)
+            return result
+
+
+def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: FatigueGovernor | None = None,
+                    trusted_approvers: Mapping[str, tuple[str, str]] | None = None,
+                    replay_ledger: Path | ApprovalReplayGate | None = None,
+                    now_ms: int | None = None, param_table_scrolled_end: bool = False,
+                    typed_digest_suffix: str = "") -> EffectApproval:
+    if (not isinstance(card, EffectCard) or type(card.canonical) is not bytes or type(card._verified) is not bytes
+            or not hmac.compare_digest(card._verified, hmac.digest(_CARD_TAG_KEY, card.canonical, "sha256"))):
+        raise EffectCardError(_BAD_SIG, "unverified card")
+    d = parse_strict_jcs(approval_bytes)
+    _closed(d, "schema card_digest decision approver nonce issued_at_ms ttl_ms "
+               "dwell_ms reread_passed hem05_state sig_b64u")
+    _check(d["schema"] == APPROVAL_SCHEMA and d["decision"] in ("approve", "deny"))
+    _match("[0-9a-f]{32}", d["nonce"])
+    _check(type(d["issued_at_ms"]) is int and 0 < d["issued_at_ms"] <= MAX_INT)
+    _check(type(d["ttl_ms"]) is int and 0 < d["ttl_ms"] <= 86_400_000)
+    _check(type(d["dwell_ms"]) is int and d["dwell_ms"] >= 0 and type(d["reread_passed"]) is bool)
+    _check(d["hem05_state"] in _STATES)
+    who = d["approver"]
+    _principal(who, "human")
+    _match(_SHA, d["card_digest"])
+    _check(who["pubkey_b64u"] != card.proposer["pubkey_b64u"], "E_CARD_AGENT_APPROVER")
+    pin = _pinned(who, trusted_approvers, "E_CARD_UNKNOWN_APPROVER")
+    _check(d["card_digest"] == card.card_digest == _digest(_unsigned(json.loads(card.canonical))),
+           "E_CARD_HASH_MISMATCH")
+    signature = d.pop("sig_b64u")
+    _match("[A-Za-z0-9_-]{86,4500}", signature)
+    _verify(pin, signature, APPROVAL_SIGN_PREFIX + jcs_bytes(d))
+    now = _now(now_ms)
+    _check(type(now) is int and d["issued_at_ms"] <= now <= d["issued_at_ms"] + d["ttl_ms"], "E_CARD_EXPIRED")
+    if d["decision"] == "approve":
+        _check(check_narration_alignment(card), "E_CARD_NARRATION_MISMATCH")
+    gate = ApprovalReplayGate(replay_ledger) if isinstance(replay_ledger, Path) else replay_ledger
+    if not isinstance(gate, ApprovalReplayGate):
+        raise EffectCardError(_REPLAY, "replay ledger required")
+    if isinstance(governor, FatigueGovernor) and gate._path.resolve() == governor._path.resolve():
+        raise EffectCardError(_REPLAY, "separate replay ledger required")
+
+    def check_fatigue():
+        if governor is None:
+            if d["decision"] == "approve" and d["hem05_state"] == "REREAD":
+                _check(d["reread_passed"] is True, "E_HEM05_REREAD_REQUIRED")
+            return d["hem05_state"]
+        return governor.submit_decision(who["principal_id"], card, d["decision"], now_ms=now,
+                                        reread_passed=d["reread_passed"], typed_digest_suffix=typed_digest_suffix,
+                                        param_table_scrolled_end=param_table_scrolled_end)
+
+    state = gate.consume(card.card_digest, who["principal_id"], d["nonce"], before_commit=check_fatigue)
+    return EffectApproval(card.card_digest, d["decision"], who["principal_id"], d["dwell_ms"],
+                          d["reread_passed"], state, jcs_bytes(dict(d, sig_b64u=signature)))
+
+
+def _now(ms):
+    return time.time_ns() // 1_000_000 if ms is None else ms
+
+
+def _state(row, now):
+    if (type(row) is not dict or type(row.get("fast", [])) is not list
+            or any(type(t) is not int for t in row.get("fast", []))
+            or row.get("until") is not None and type(row["until"]) is not int):
+        raise DurableIOError("corrupt fatigue ledger", "E_DIO_CHAIN_BREAK")
+    if row.get("until") is None:
+        return "READY"
+    return "COOLDOWN" if now < row["until"] else "REREAD"
+
+
+class FatigueGovernor:
+    """Wall-clock deadlines survive restarts. A missing visibility event always counts as fast."""
+    _lock = threading.Lock()
+
+    def __init__(self, path: Path, *, latch: TaintLatch | None = None):
+        self._path, self._latch = Path(path), latch or TaintLatch()
+        self._visible = {}
+
+    def record_visible(self, principal_id: str, card_digest: str, *, now_ms: int | None = None) -> int:
+        with self._lock:
+            now = _now(now_ms)
+            self._visible[principal_id, card_digest] = now
+            return now
+
+    def state_of(self, principal_id: str, *, now_ms: int | None = None) -> str:
+        with self._lock, locked_ledger(self._path, self._latch) as ledger:
+            return _state(ledger.get(principal_id, {}), _now(now_ms))
+
+    def submit_decision(self, principal_id: str, card: EffectCard, decision: str, *,
+                        now_ms: int | None = None, param_table_scrolled_end: bool = False,
+                        typed_digest_suffix: str = "", reread_passed: bool = True) -> str:
+        _check(decision in ("approve", "deny"))
+        now = _now(now_ms)
+        if decision == "deny":
+            # A denial never advances the window. Surface corrupt state separately.
+            try:
+                return self.state_of(principal_id, now_ms=now)
+            except OSError as err:
+                if isinstance(err, DurableIOError) and err.code == "E_DIO_CHAIN_BREAK":
+                    raise
+                return "COOLDOWN"
+        with self._lock, locked_ledger(self._path, self._latch) as ledger:
+            row = ledger.setdefault(principal_id, {})
+            state = _state(row, now)
+            _check(state != "COOLDOWN", "E_HEM05_COOLDOWN")
+            key = principal_id, card.card_digest
+            if state == "REREAD":
+                _check(reread_passed is True and param_table_scrolled_end is True and
+                       typed_digest_suffix == card.effect["params_digest"][-6:], "E_HEM05_REREAD_REQUIRED")
+                row.clear()
+            else:
+                fast = [t for t in row.get("fast", []) if now - t <= HEM05_WINDOW_S * 1000]
+                if now - self._visible.get(key, now) < HEM05_FAST_MS:
+                    fast.append(now)
+                row["fast"] = fast
+                if len(fast) >= HEM05_TRIGGER:
+                    row["until"] = now + HEM05_COOLDOWN_S * 1000
+            publish_ledger(self._path, ledger, self._latch, sync=fsync_or_taint, replace=replace_atomic)
+            self._visible.pop(key, None)
+            return _state(row, now)

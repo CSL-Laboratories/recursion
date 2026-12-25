@@ -19,20 +19,27 @@ import contextlib
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
+import struct
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
-from recursion_core.events import turn_codec
+from recursion_core.events import turn_codec, turnlog
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs.capture import snapshot_from_files
 from recursion_core.vfs.overlay import Branch, Head, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace._durable_io import (
+    DurableIOError, TaintLatch, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic,
+)
 from recursion_core.workspace._types import EvidenceProvenance
 from recursion_core.workspace.flight_recorder import (
     AmbientBoundary, CausalFlightRecorder, DEFAULT_MAX_RAM_BYTES, FlightBundle,
@@ -44,11 +51,122 @@ __all__ = [
     "CounterfactualRLFixture", "RL_FIXTURE_SCHEMA", "ReplayDriftError", "ReplayReport",
     "TrajectoryAction", "actions_from_bundle", "compile_counterfactual_rl_fixture",
     "execute_trajectory", "load_bundle_from_turnlog", "main", "replay_and_grade",
-    "reset_to_t0", "run_wrong_node_demo",
+    "reset_to_t0", "run_wrong_node_demo", "VERDICT_BINDING_DOMAIN", "verify_tbw1_chain",
+    "compute_verdict_binding_digest", "mint_fork_nonce", "ResumeToken", "ConsumeOnceResumeGate",
+    "classify_terminal_status", "MAX_CONSUMED_PER_BRANCH",
 ]
 
 RL_FIXTURE_SCHEMA = "rl_fixture.v1"
 DEMO_SCHEMA = "wrong_node_replay_demo.v1"
+
+
+VERDICT_BINDING_DOMAIN = b"csl.verdict.v1\x00"
+MAX_CONSUMED_PER_BRANCH = 4096
+_FORK_NONCE = re.compile("[0-9a-f]{32}")
+
+
+def verify_tbw1_chain(frames: Sequence[bytes]) -> list[dict]:
+    prev = turn_codec.GENESIS
+    records = []
+    for idx, frame in enumerate(frames):
+        try:
+            if type(frame) is not bytes:
+                raise TypeError("expected bytes")
+            record = turn_codec.decode_frame(frame, prev)
+            expected_seq = idx + 1
+            if type(record["seq"]) is not int or record["seq"] != expected_seq:
+                raise DurableIOError(
+                    f"tbw1 chain break at index {idx}: expected seq {expected_seq}, got {record['seq']}",
+                    code="E_DIO_CHAIN_BREAK",
+                )
+            records.append(record)
+            prev = turn_codec.frame_digest(frame)
+        except (turn_codec.TurnFrameError, TypeError) as exc:
+            raise DurableIOError(f"tbw1 chain break at index {idx}: {exc}", code="E_DIO_CHAIN_BREAK") from exc
+    return records
+
+
+def compute_verdict_binding_digest(workspace_tree_oid: str, check_spec_oid: str, epoch_id: int, *,
+                                   oid_format: str = "sha256") -> str:
+    width = 64 if oid_format == "sha256" else 40 if oid_format == "sha1" else 0
+    oids = (workspace_tree_oid, check_spec_oid)
+    if (not width or type(epoch_id) is not int or not 0 <= epoch_id < 1 << 64
+            or any(type(x) is not str or len(x) != width or not re.fullmatch("[0-9a-f]+", x) for x in oids)):
+        raise DurableIOError("invalid object format, oid or epoch", code="E_DIO_VERDICT_BINDING")
+    body = VERDICT_BINDING_DOMAIN + bytes.fromhex(workspace_tree_oid + check_spec_oid)
+    return "sha256:" + hashlib.sha256(body + struct.pack(">Q", epoch_id)).hexdigest()
+
+
+def mint_fork_nonce() -> str:
+    return secrets.token_hex(16)
+
+
+@dataclass(frozen=True)
+class ResumeToken:
+    session_id: str
+    branch_id: str
+    fork_nonce: str
+    epoch_id: int
+    verdict_binding_digest: str
+    oid_format: str = "sha256"
+
+
+class ConsumeOnceResumeGate:
+    _lock = threading.Lock()
+
+    def __init__(self, ledger_path: Path, *, latch: TaintLatch | None = None,
+                 max_consumed_per_branch: int = MAX_CONSUMED_PER_BRANCH):
+        if type(max_consumed_per_branch) is not int or max_consumed_per_branch < 0:
+            raise ValueError("invalid resume ledger capacity")
+        self._max_consumed_per_branch = max_consumed_per_branch
+        self._path = Path(ledger_path)
+        self._latch = latch or TaintLatch()
+
+    def consume(self, token: ResumeToken, *, workspace_tree_oid: str, check_spec_oid: str,
+                min_epoch_id: int = 0) -> ResumeToken:
+        self._latch.check_writable()
+        if not isinstance(token, ResumeToken) or not all(
+            type(v) is str and v for v in (token.session_id, token.branch_id)
+        ):
+            raise DurableIOError("missing resume discriminator", code="E_DIO_RESUME_DISCRIMINATOR")
+        if type(token.fork_nonce) is not str or not _FORK_NONCE.fullmatch(token.fork_nonce):
+            raise DurableIOError("invalid fork_nonce", code="E_DIO_RESUME_DISCRIMINATOR")
+        digest = compute_verdict_binding_digest(workspace_tree_oid, check_spec_oid, token.epoch_id,
+                                                oid_format=token.oid_format)
+        if digest != token.verdict_binding_digest or type(min_epoch_id) is not int or token.epoch_id < min_epoch_id:
+            raise DurableIOError("workspace verdict mismatch", code="E_DIO_VERDICT_BINDING")
+        with self._lock, locked_ledger(self._path, self._latch) as ledger:
+            session_map = ledger.setdefault(token.session_id, {})
+            if type(session_map) is not dict:
+                raise DurableIOError("corrupt resume ledger", code="E_DIO_CHAIN_BREAK")
+            branch = session_map.setdefault(token.branch_id, {"epoch": 0, "consumed": {}})
+            if type(branch) is not dict:
+                raise DurableIOError("corrupt resume ledger", code="E_DIO_CHAIN_BREAK")
+            epoch, consumed = branch.get("epoch"), branch.get("consumed")
+            if (type(epoch) is not int or not 0 <= epoch < 1 << 64 or type(consumed) is not dict
+                    or any(not _FORK_NONCE.fullmatch(k) or type(v) is not int or not 0 <= v <= epoch
+                           for k, v in consumed.items())):
+                raise DurableIOError("corrupt resume ledger", code="E_DIO_CHAIN_BREAK")
+            if token.epoch_id < epoch:
+                raise DurableIOError("stale resume epoch", code="E_DIO_VERDICT_BINDING")
+            if token.fork_nonce in consumed:
+                raise DurableIOError("resume already consumed", code="E_DIO_RESUME_REPLAYED")
+            if len(consumed) >= self._max_consumed_per_branch:
+                raise DurableIOError("resume ledger capacity exceeded", code="E_DIO_CHAIN_BREAK")
+            consumed[token.fork_nonce] = token.epoch_id
+            branch["epoch"] = token.epoch_id
+            publish_ledger(self._path, ledger, self._latch, sync=fsync_or_taint, replace=replace_atomic)
+        return token
+
+
+def classify_terminal_status(exit_code: int, terminal_event_seen: bool, *, strict: bool = False) -> str:
+    if exit_code != 0:
+        return "FAILED"
+    if terminal_event_seen:
+        return "COMPLETED"
+    if strict:
+        raise DurableIOError("exit 0 without terminal event", code="E_REPLAY_UNTERMINATED")
+    return "ABORTED_UNTERMINATED"
 
 
 class ReplayDriftError(RuntimeError):
@@ -550,7 +668,7 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
         )
         cold_disk_replay: dict | None = None
         if db_path is not None:
-            with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            with contextlib.closing(turnlog._open_conn(db_path.resolve(), readonly=True)) as conn:
                 blob_rows = conn.execute("SELECT count(*) FROM blobs").fetchone()[0]
             cold_bundle = load_bundle_from_turnlog(db_path, "wrong-node-001", inline_threshold=4096)
             cold_rep = replay_and_grade(

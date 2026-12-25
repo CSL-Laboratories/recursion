@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "csl:schemas/control/v2/causal-ring.v2.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema","ring_id","transport","data_off","data_len","rec_align",
+               "flags","epoch_base","max_frame_bytes","producer_principal","consumer_principal"],
+  "properties": {
+    "schema": {"const": "csl.causal-ring/v2"},
+    "ring_id": {"$ref": "#/$defs/u64str"},
+    "transport": {"enum": ["memfd", "win32_section"]},
+    "data_off": {"const": 4096},
+    "data_len": {"type": "integer", "minimum": 4194304, "maximum": 268435456},
+    "rec_align": {"const": 64},
+    "flags": {"type": "object", "additionalProperties": false,
+              "required": ["mac_blake3","crc_required","v1_frame_payload"],
+              "properties": {"mac_blake3": {"type": "boolean"},
+                             "crc_required": {"const": true},
+                             "v1_frame_payload": {"const": true}}},
+    "epoch_base": {"$ref": "#/$defs/u64str"},
+    "max_frame_bytes": {"const": 1048576},
+    "seals": {"const": ["F_SEAL_GROW","F_SEAL_SEAL","F_SEAL_SHRINK"]},
+    "section_name_nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "producer_principal": {"$ref": "#/$defs/principal"},
+    "consumer_principal": {"$ref": "#/$defs/principal"}
+  },
+  "allOf": [
+    {"if": {"properties": {"transport": {"const": "memfd"}}},
+     "then": {"required": ["seals"], "not": {"required": ["section_name_nonce"]}}},
+    {"if": {"properties": {"transport": {"const": "win32_section"}}},
+     "then": {"required": ["section_name_nonce"], "not": {"required": ["seals"]}}}
+  ],
+  "$defs": {
+    "u64str": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+    "principal": {"type": "string", "pattern": "^(agent|host):[a-z0-9][a-z0-9._-]{0,63}$"}
+  }
+}

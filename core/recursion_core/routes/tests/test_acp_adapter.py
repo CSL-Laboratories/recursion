@@ -1,0 +1,330 @@
+"""Session-bound MCP, ACP streams and the two admitted CLI bridges."""
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from functools import partial
+from pathlib import Path
+from unittest import mock
+
+from recursion_core.approvals import effect_card
+from recursion_core.fleet import arbitration, blackboard, quota_broker as quota
+from recursion_core.fleet import taint_airlock as air, wire_admission as wire
+from recursion_core.fleet.tests.test_taint_airlock import public_key
+from recursion_core.fleet.tests.test_wire_admission import EPOCH, SCHEMA, fake_cli
+from recursion_core.plugin_security import signing
+from recursion_core.routes import acp_adapter as acp
+from recursion_core.routes.claude_code import ClaudeCodeAdapter
+from recursion_core.routes.codex import CodexAdapter
+
+
+SLOT = wire.SpawnSlot("one", workdir="work")
+TURN = wire.TurnInput("t", "summarize")
+CLAUDE_DONE = {"type": "result", "subtype": "success"}
+CODEX_DONE = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+ROUTE_ARGS = (None, lambda: 0, None, {})
+
+
+def reply(number, **result):
+    return dict(jsonrpc="2.0", id=number, result=result)
+
+
+def handshake(version=2):
+    return [reply(1, protocolVersion=version, agentCapabilities=SCHEMA), reply(2, sessionId="s")]
+
+
+class Frames(list):
+    def __init__(self, *messages):
+        super().__init__(messages)
+        self.responses = []
+
+    def respond(self, message):
+        self.responses.append(message)
+
+
+class ConstraintTests(unittest.TestCase):
+    def setUp(self):
+        self.headers = {"Mcp-Method": "tools/call", "Mcp-Name": "bb.read_since",
+                        "Mcp-Session-Id": "s", "Mcp-Protocol-Version": "2026-07-28"}
+        self.body = {"method": "tools/call", "params": {"name": "bb.read_since", "arguments": {}}}
+
+    def test_json_schema_plus_mcp_tools_refused(self):
+        adapter = acp.AcpAdapter(handshake())
+        session = adapter.start(SLOT)
+        schema = {"type": "json_schema", "json_schema": {"type": "object"}}
+        tools = ({"name": "bb.read_since"},)
+        request = dict(response_format=schema, tools=tools)
+        turn = wire.TurnInput("t", "read", **request)
+        for fn, args in ((adapter.send, (session, turn)), (acp.validate_turn_constraints, (request,)),
+                         (adapter.validate_turn_constraints, (turn,))):
+            with self.assertRaises(acp.AcpError) as caught:
+                fn(*args)
+            self.assertEqual(caught.exception.code, acp.E_ROUTE_DUAL_CONSTRAINT)
+        self.assertFalse(session.prompted)
+        self.assertEqual(len(session.outgoing), 2)
+        acp.validate_turn_constraints(dict(response_format=schema, tools=[]))
+        adapter.send(session, wire.TurnInput("t", "read", tools=tools))
+        self.assertTrue(session.prompted)
+
+    def test_stateless_mcp_causal_bus_refused(self):
+        for changes in (
+            {}, dict(session_id=None), dict(session_id=""), dict(session_id=" "),
+            dict(session_id="other"), dict(session_id="s", stateless=True),
+            dict(session_id="s", body=dict(self.body, stateless=True)),
+            dict(session_id="s", transport_kind="tcp_public"),
+        ):
+            with self.subTest(changes=changes):
+                options = dict(headers=self.headers, body=self.body) | changes
+                with self.assertRaises(acp.AcpError) as caught:
+                    acp.validate_mcp_causal_request(**options)
+                error = caught.exception
+                self.assertEqual(error.code, acp.E_ACP_STATELESS_CAUSAL)
+                self.assertEqual(error.http_status, 400)
+                self.assertEqual(error.rpc_error, {"code": -32600, "data": {"reason": "stateless_refused"}})
+
+    def test_method_name_and_case_collision_refusals(self):
+        for changes in ({"Mcp-Method": "tools/list"}, {"Mcp-Name": "bb.append"},
+                        {"mcp-method": "tools/call"}, {"MCP-NAME": "other"}, {"Mcp-Name": ""}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(acp.AcpError) as caught:
+                    acp.validate_mcp_causal_request(self.headers | changes, self.body, session_id="s")
+                error = caught.exception
+                self.assertEqual(error.code, acp.E_ACP_HEADER_MISMATCH)
+                self.assertEqual(error.http_status, 400)
+                self.assertEqual(error.rpc_error, {"code": -32020, "data": {"reason": "header_mismatch"}})
+
+    def test_local_transports_accept_matching_case_insensitive_headers(self):
+        claude = ClaudeCodeAdapter(*ROUTE_ARGS)
+        for kind in ("loopback", "unix_socket"):
+            for validate in (acp.validate_mcp_causal_request, claude.check_acp_bridge):
+                headers = {key.lower(): value for key, value in self.headers.items()}
+                self.assertEqual(validate(headers, self.body, session_id="s", transport_kind=kind), self.body)
+
+
+class ApprovalCase(unittest.TestCase):
+    def setUp(self):
+        self.key = signing.signing_backend()[0].generate()
+        build = partial(wire.build_permission_effect_card, signer=self.key)
+        self.enterContext(mock.patch.object(wire, "build_permission_effect_card", side_effect=build))
+        self.cards = []
+
+    def approve(self, document):
+        self.assertEqual(document["schema"], "csl.effect-card/v1")
+        card = effect_card.verify(
+            effect_card.jcs_bytes(document),
+            trusted_proposers={"agent:wire": ("ed25519", public_key(self.key))},
+        )
+        self.cards.append(card)
+        return "approve"
+
+
+class SessionTests(ApprovalCase):
+    def test_v1_v2_full_lifecycle_and_permission_response(self):
+        params = dict(sessionId="s", toolCall={"title": "read"}, options=[
+            dict(kind="reject_once", optionId="no"), dict(kind="allow_once", optionId="yes"),
+        ])
+        permission = dict(jsonrpc="2.0", id=17, method="session/request_permission", params=params)
+        update = dict(jsonrpc="2.0", method="session/update", params=dict(sessionId="s", update={"text": "ok"}))
+        terminal = reply(3, stopReason="end_turn")
+        for version in (1, 2):
+            with self.subTest(version=version):
+                messages = [*handshake(version), permission, update, terminal]
+                reader = io.StringIO("".join(json.dumps(msg) + "\n" for msg in messages))
+                writer = io.StringIO()
+                adapter = acp.AcpAdapter(reader=reader, writer=writer, protocol_version=version,
+                                         approval_handler=self.approve, pinned_schema_epoch=EPOCH)
+                session = adapter.start(SLOT)
+                self.assertEqual((session.protocol_version, session.session_id), (version, "s"))
+                adapter.send(session, TURN)
+                events = list(adapter.events(session))
+                self.assertEqual(events, [
+                    wire.WireEvent("session/update", update["params"], EPOCH),
+                    wire.WireEvent("session/prompt", terminal["result"], EPOCH, True),
+                ])
+                self.assertEqual(adapter.finish(session), wire.TerminalResult(True, 0, terminal, "end_turn"))
+                self.assertEqual(session.incoming, messages)
+                sent = [json.loads(line) for line in writer.getvalue().splitlines()]
+                self.assertEqual([m["method"] for m in sent[:3]], ["initialize", "session/new", "session/prompt"])
+                self.assertEqual(sent[0]["params"]["protocolVersion"], version)
+                self.assertEqual(sent[1]["params"], {"cwd": "work", "mcpServers": []})
+                self.assertEqual(sent[2]["params"], dict(sessionId="s", prompt=[dict(type="text", text=TURN.prompt)]))
+                self.assertEqual(sent[3], reply(17, outcome=dict(outcome="selected", optionId="yes")))
+                card = self.cards[-1]
+                self.assertEqual(card.effect["params"], params)
+                self.assertEqual(card.effect["target"]["ref"], "s")
+        self.assertEqual(len(self.cards), 2)
+
+    def test_denial_never_selects_an_allow_option(self):
+        for options, expected in (
+            ([dict(kind="allow_once", optionId="yes")], dict(outcome="cancelled")),
+            ([dict(kind="reject_once", optionId="no")], dict(outcome="selected", optionId="no")),
+        ):
+            request = dict(jsonrpc="2.0", id=7, method="session/request_permission", params=dict(options=options))
+            adapter = acp.AcpAdapter([*handshake(), request, reply(3, stopReason="cancelled")])
+            session = adapter.start(SLOT)
+            adapter.send(session, TURN)
+            self.assertTrue(list(adapter.events(session))[-1].is_terminal)
+            self.assertEqual(session.outgoing[-1], reply(7, outcome=expected))
+
+    def test_version_and_handshake_refusals(self):
+        for version in (3, True, "2"):
+            with self.assertRaisesRegex(acp.AcpError, acp.E_ACP_PROTOCOL_VERSION):
+                acp.AcpAdapter(protocol_version=version)
+            with self.assertRaisesRegex(acp.AcpError, acp.E_ACP_PROTOCOL_VERSION):
+                acp.AcpAdapter(handshake(version)).start(SLOT)
+        for messages in ([], [reply(2, protocolVersion=2)], [handshake()[0], reply(2, sessionId=" ")]):
+            with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_HANDSHAKE):
+                acp.AcpAdapter(messages).start(SLOT)
+
+    def test_acp_probe_and_launch_epoch_drift_cleanup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = fake_cli(root)
+        pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+        child = mock.Mock()
+        child.stdout = io.StringIO(json.dumps(reply(1, protocolVersion=2, schema={"revision": 3})))
+        launcher = mock.Mock(return_value=child)
+        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
+                                 launcher=launcher)
+        report = adapter.probe()
+        self.assertEqual((report.binary_sha256, report.schema_epoch, report.tokens_spent), (pin, EPOCH, 0))
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_SCHEMA_EPOCH):
+            adapter.start(SLOT)
+        spec, slot = launcher.call_args.args
+        self.assertEqual((spec.target, slot), (str(binary), SLOT))
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with()
+
+    def test_one_prompt_and_matching_session_only(self):
+        foreign = dict(jsonrpc="2.0", method="session/update", params=dict(sessionId="other"))
+        adapter = acp.AcpAdapter([*handshake(), foreign])
+        session = adapter.start(SLOT)
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+            list(adapter.events(session))
+        adapter.send(session, TURN)
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+            adapter.send(session, TURN)
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+            list(adapter.events(session))
+
+    def test_stdio_frame_boundaries_and_duplicate_fields(self):
+        for bad in (b"[]", b"\xff", b'{"jsonrpc":"2.0","id":1,"id":2}',
+                    b'{"jsonrpc":"1.0"}', b" " * wire.MAX_FRAME_BYTES + b"{}"):
+            with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+                acp.AcpAdapter([bad]).start(SLOT)
+
+
+class TerminalTests(unittest.TestCase):
+    @staticmethod
+    def drive_acp(frames, *, exit_code):
+        adapter = acp.AcpAdapter([*handshake(), *frames])
+        session = adapter.start(SLOT)
+        session.exit_code = exit_code
+        adapter.send(session, TURN)
+        list(adapter.events(session))
+        return adapter.finish(session)
+
+    def test_terminal_and_exit_matrix(self):
+        controller = wire.FleetAdmissionController()
+        claude = ClaudeCodeAdapter(*ROUTE_ARGS, admission=controller.admit_turn("claude_code"))
+        codex = CodexAdapter(*ROUTE_ARGS, admission=controller.admit_turn("codex", cwnd_sum=2))
+        for drive, terminal, nonterminal in (
+            (self.drive_acp, reply(3, stopReason="end_turn"), reply(3, stopReason="")),
+            (claude.drive_duplex, CLAUDE_DONE, {"type": "assistant"}),
+            (codex.drive_fleet, CODEX_DONE, dict(method="turn/completed", params={"turn": {"status": "inProgress"}})),
+        ):
+            with self.subTest(drive=drive.__name__):
+                result = drive([terminal], exit_code=0)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.terminal_frame, terminal)
+                for frames in ([], [nonterminal]):
+                    with self.assertRaises(wire.WireAdmissionError) as caught:
+                        drive(frames, exit_code=0)
+                    self.assertEqual(caught.exception.code, wire.E_WIRE_NO_TERMINAL_FRAME)
+                with self.assertRaises(wire.WireAdmissionError) as caught:
+                    drive([terminal], exit_code=9)
+                self.assertEqual(caught.exception.code, wire.E_WIRE_EXIT_AFTER_TERMINAL)
+                self.assertEqual(caught.exception.terminal_frame, terminal)
+                failure = drive([], exit_code=9)
+                self.assertFalse(failure.ok)
+                self.assertEqual((failure.exit_code, failure.error_code), (9, wire.E_WIRE_NO_TERMINAL_FRAME))
+
+    def test_removed_codex_surface(self):
+        for kwargs in (dict(mode="mcp-server"), dict(binary="codex mcp-server")):
+            with self.assertRaises(wire.WireAdmissionError) as caught:
+                CodexAdapter(**kwargs)
+            self.assertEqual(caught.exception.code, wire.E_WIRE_REMOVED_SURFACE)
+
+
+class RouteIntegrationTests(ApprovalCase):
+    def test_claude_permission_quota_and_airlock(self):
+        lock = air.TaintAirlock()
+        broker = quota.QuotaBroker(clock=lambda: 10)
+        broker.register_credential("local", quota.CredKind.CONSUMER_CLI)
+        ticket = wire.FleetAdmissionController().admit_turn("claude_code")
+        adapter = ClaudeCodeAdapter(*ROUTE_ARGS, admission=ticket, airlock=lock, quota_broker=broker)
+        params = dict(subtype="can_use_tool", tool_name="read", input={"path": "one"})
+        request = dict(type="control_request", request_id="r", request=params)
+        frames = Frames(request, CLAUDE_DONE)
+        options = dict(agent_id="agent:a", quota_key="local", target_ref="workspace")
+        self.assertTrue(adapter.drive_duplex(frames, permission_handler=self.approve, **options).ok)
+        card, = self.cards
+        self.assertEqual((card.effect["params"], card.effect["action"]), (params, "tool.request"))
+        self.assertEqual(frames.responses, [dict(type="control_response", response=dict(
+            subtype="success", request_id="r", response=dict(behavior="allow", updatedInput=params["input"])))])
+        self.assertEqual(broker.state("local").cwnd, 2)
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+            adapter.drive_duplex(frames, **options)
+        self.assertEqual(frames.responses[-1]["response"]["response"]["behavior"], "deny")
+        self.assertEqual(broker.state("local").inflight, 0)
+        throttle = dict(type="rate_limit_event", rate_limit_info={"status": "rejected"}, retry_after_s=6)
+        adapter.drive_duplex([throttle, CLAUDE_DONE], **options)
+        self.assertEqual(broker.state("local").retry_after_until, 16)
+        with self.assertRaisesRegex(quota.QuotaBrokerError, quota.E_QUOTA_BACKPRESSURE):
+            adapter.drive_duplex(frames, **options)
+        lock.ingest_untrusted("agent:a", air.TOOL_OUTPUT)
+        with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
+            adapter.drive_duplex(frames, permission_handler=self.approve, **options)
+        self.assertEqual(len(self.cards), 1)
+
+    def test_codex_exec_patch_approvals_append_and_oracle(self):
+        board = self.enterContext(blackboard.Blackboard())
+        lease = board.issue_lease("agent:runner")
+        oracles = []
+        report = wire.ProbeReport("codex", "fixture", "f" * 64, "1", True, EPOCH)
+        ticket = wire.FleetAdmissionController().admit_turn("codex", probe_report=report)
+        adapter = CodexAdapter(*ROUTE_ARGS, admission=ticket, blackboard=board, arbitration=oracles.append)
+        for command, patch, answer in (
+            ("execCommandApproval", "applyPatchApproval", "approved"),
+            ("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "accept"),
+        ):
+            frames = Frames(dict(id=1, method=command, params=dict(cwd="work", command="test")),
+                            dict(id=2, method=patch, params=dict(cwd="work", file="a")), CODEX_DONE)
+            result = adapter.drive_fleet(frames, approval_handler=self.approve, blackboard_lease=lease)
+            self.assertTrue(result.ok)
+            self.assertEqual(frames.responses, [dict(id=i, result=dict(decision=answer)) for i in (1, 2)])
+            for i, (action, gate) in enumerate((("command.exec", "process"), ("file.patch", "filesystem"))):
+                card = self.cards[-2 + i]
+                self.assertEqual((card.effect["action"], card.gate["kind"]), (action, gate))
+                self.assertEqual(card.effect["params"], frames[i]["params"])
+                self.assertEqual(card.effect["target"]["ref"], "work")
+        self.assertEqual(oracles, [arbitration.OracleResult("codex", "wire", True, False)] * 2)
+        entries = board.read_since()
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertEqual((entry["type"], entry["author"]), ("result", lease.author))
+            self.assertEqual(entry["body"], dict(schema_epoch=EPOCH, exit_code=0, ok=True))
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+            adapter.drive_fleet(frames, blackboard_lease=lease)
+        self.assertEqual(frames.responses[-1]["result"], {"decision": "decline"})
+        with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_LEASE):
+            adapter.drive_fleet([CODEX_DONE])
+        self.assertEqual(board.read_since(), entries)
+        self.assertEqual(len(oracles), 2)
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+if __name__ == "__main__":
+    unittest.main()

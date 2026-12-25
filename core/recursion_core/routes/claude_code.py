@@ -155,8 +155,11 @@ def _method_var_missing(name: str, value: str | None) -> bool:
 class ClaudeCodeAdapter(RouteAdapter):
     engine = "claude_code"
 
-    def __init__(self, *args, binary: str = "claude", **kwargs) -> None:
+    def __init__(self, *args, binary: str = "claude", admission=None, require_admission: bool = False,
+                 serving_guard=None, quota_broker=None, airlock=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._admission, self._require_admission = admission, require_admission
+        self._serving_guard, self._quota_broker, self._airlock = serving_guard, quota_broker, airlock
         # Anthropic's own binary, unmodified: no wrapper name here. Its exact path, hash and version are
         # the R2a launch check's job (CSL-732), not this adapter's.
         if not isinstance(binary, str) or not (
@@ -167,7 +170,88 @@ class ClaudeCodeAdapter(RouteAdapter):
             raise ValueError("Claude Code routes launch the claude binary itself")
         self._binary = binary
 
+    def wire_probe(self, binary_path, *, pinned_fingerprints, pinned_schema_epoch, **kwargs):
+        from recursion_core.fleet.wire_admission import probe_cli_binary
+        return probe_cli_binary(binary_path, adapter_name=self.engine, pinned_fingerprints=pinned_fingerprints,
+                                pinned_schema_epoch=pinned_schema_epoch, **kwargs)
+
+    def check_serving_config(self, config):
+        from recursion_core.routes.local_serving_guard import check
+        guard = self._serving_guard or check
+        return getattr(guard, "check", guard)(config)
+
+    def check_acp_bridge(self, headers, body, *, session_id, transport_kind="loopback"):
+        from recursion_core.routes.acp_adapter import validate_mcp_causal_request
+        return validate_mcp_causal_request(headers, body, session_id=session_id, transport_kind=transport_kind)
+
+    def _check_admission(self, request):
+        if self._require_admission or request.get("require_admission"):
+            from recursion_core.fleet.wire_admission import verify_admission
+            verify_admission(request.get("admission") or self._admission, self.engine)
+
+    def drive_duplex(self, frames, *, exit_code: int = 0, admission=None, quota_key=None, agent_id=None,
+                     target_ref="", permission_handler=None):
+        from recursion_core import fleet
+        from recursion_core.fleet import wire_admission as wire, quota_broker, taint_airlock
+
+        decision: fleet.AdmissionDecision = wire.verify_admission(admission or self._admission, self.engine)
+        if self._airlock is not None:
+            if not agent_id:
+                raise taint_airlock.TaintAirlockError(taint_airlock.E_AIRLOCK_FENCED, "missing agent")
+            self._airlock.check_turn(agent_id)
+            self._airlock.check_egress(agent_id, channel="route", target_ref=target_ref or self.engine)
+        broker = self._quota_broker
+        if broker is not None:
+            if not quota_key:
+                raise quota_broker.QuotaBrokerError(quota_broker.E_QUOTA_NO_CREDENTIAL)
+            broker.acquire_slot(quota_key)
+        terminal, throttle, retry = None, None, 0
+        try:
+            for frame in wire.cli_frames(frames):
+                kind = frame.get("type")
+                if kind == "result":
+                    terminal = frame
+                    if frame.get("error") == "rate_limit":
+                        throttle, retry = 429, frame.get("retry_after_s", retry)
+                    break
+                info = frame.get("rate_limit_info")
+                if kind == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
+                    throttle, retry = 429, frame.get("retry_after_s", 0)
+                if kind in ("permission_prompt", "permission_request", "control_request", "permission_prompt_tool"):
+                    params = frame.get("request", frame)
+                    if not isinstance(params, dict):
+                        raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid permission request")
+                    if kind == "control_request" and params.get("subtype") != "can_use_tool":
+                        continue
+                    card = wire.build_permission_effect_card(params, adapter_name=decision.adapter_name,
+                                                             target_ref=target_ref, action="tool.request")
+                    allowed = permission_handler is not None and permission_handler(card) == "approve"
+                    if hasattr(frames, "respond"):
+                        answer = {"behavior": "allow", "updatedInput": params.get("input", {})} if allowed else {
+                            "behavior": "deny", "message": "Permission denied"}
+                        frames.respond(dict(type="control_response", response=dict(
+                            subtype="success", request_id=frame.get("request_id"), response=answer)))
+                    if not allowed:
+                        raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "permission denied")
+            result = wire.evaluate_terminal_invariant(terminal, terminal is not None, exit_code)
+        except BaseException:
+            if broker is not None:
+                if throttle:
+                    broker.record_throttle(quota_key, throttle, retry)
+                else:
+                    broker.release_slot(quota_key)
+            raise
+        if broker is not None:
+            if throttle:
+                broker.record_throttle(quota_key, throttle, retry)
+            elif result.ok and not terminal.get("is_error"):
+                broker.record_success(quota_key)
+            else:
+                broker.release_slot(quota_key)
+        return result
+
     def argv(self, request: dict) -> list[str]:
+        self._check_admission(request)
         route = request["route"]
         kind = route["connection"]["kind"]
         bare = route.get("bare", False)
@@ -249,6 +333,7 @@ class ClaudeCodeAdapter(RouteAdapter):
                            "(billing_ack=api_key_helper), the API-key route, or cancel")
 
     def drive(self, process, request, deadline_at, events):
+        self._check_admission(request)
         rid, model = request["request_id"], request["route"]["model"]
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))

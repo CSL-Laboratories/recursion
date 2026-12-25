@@ -1,0 +1,319 @@
+name: Wave 3A W3.1c fleet
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - core/recursion_core/fleet/__init__.py
+      - core/recursion_core/fleet/wire_admission.py
+      - core/recursion_core/fleet/quota_broker.py
+      - core/recursion_core/fleet/blackboard.py
+      - core/recursion_core/fleet/taint_airlock.py
+      - core/recursion_core/fleet/arbitration.py
+      - core/recursion_core/routes/acp_adapter.py
+      - core/recursion_core/routes/local_serving_guard.py
+      - core/recursion_core/fleet/tests/test_wire_admission.py
+      - core/recursion_core/fleet/tests/test_quota_broker.py
+      - core/recursion_core/fleet/tests/test_blackboard.py
+      - core/recursion_core/fleet/tests/test_taint_airlock.py
+      - core/recursion_core/fleet/tests/test_arbitration.py
+      - core/recursion_core/routes/tests/test_acp_adapter.py
+      - core/recursion_core/routes/tests/test_local_serving_guard.py
+      - .github/workflows/wave3a-w31c-fleet.yml
+      - core/recursion_core/routes/claude_code.py
+      - core/recursion_core/routes/codex.py
+      - core/CORE-PACKAGES.toml
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w31c-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  W31C_TESTS: >-
+    core/recursion_core/fleet/tests/test_wire_admission.py
+    core/recursion_core/fleet/tests/test_quota_broker.py
+    core/recursion_core/fleet/tests/test_blackboard.py
+    core/recursion_core/fleet/tests/test_taint_airlock.py
+    core/recursion_core/fleet/tests/test_arbitration.py
+    core/recursion_core/routes/tests/test_acp_adapter.py
+    core/recursion_core/routes/tests/test_local_serving_guard.py
+
+jobs:
+  ownership-and-fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned dependencies
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: Check ownership, frozen seams, source hygiene and line budgets
+        env:
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python -I -B - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", "-c", "core.longpaths=true", *args])
+
+          def code(raw):
+              return sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in raw.splitlines())
+
+          limits = {
+              "core/recursion_core/fleet/__init__.py": 120,
+              "core/recursion_core/fleet/wire_admission.py": 450,
+              "core/recursion_core/fleet/quota_broker.py": 450,
+              "core/recursion_core/fleet/blackboard.py": 450,
+              "core/recursion_core/fleet/taint_airlock.py": 450,
+              "core/recursion_core/fleet/arbitration.py": 400,
+              "core/recursion_core/routes/acp_adapter.py": 400,
+              "core/recursion_core/routes/local_serving_guard.py": 300,
+          }
+          routes = {"core/recursion_core/routes/claude_code.py": 480, "core/recursion_core/routes/codex.py": 520}
+          tests = set(os.environ["W31C_TESTS"].split())
+          added = set(limits) | tests | {".github/workflows/wave3a-w31c-fleet.yml"}
+          modified = set(routes) | {"core/CORE-PACKAGES.toml"}
+          assert len(tests) == 7 and len(added) == 16 and len(modified) == 3 and added.isdisjoint(modified)
+          if (os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+                  and os.environ["GITHUB_HEAD_REF"].startswith("csl-238-wave3a-w31c")):
+              head = os.environ["HEAD_SHA"]
+              base = git("merge-base", os.environ["BASE_SHA"], head).decode().strip()
+              changes = git("diff", "--name-status", "--no-renames", "-z", base, head).decode().split("\0")[:-1]
+              actual = set(zip(changes[::2], changes[1::2], strict=True))
+              for _, name in actual:
+                  path = Path(name)
+                  if "liaison-alignment" in path.parts or path.name in ("AGENTS.md", "CLAUDE.md"):
+                      raise SystemExit(f"E_WIRE_FENCE_PATH {name}")
+              frozen = [
+                  "core/recursion_core/_native.py", "core/recursion_core/plugin_host/polyglot_abi.py",
+                  "core/recursion_core/events/db.py", "eval/FROZEN.sha256", "eval/scorecard/stats.py",
+                  "pyproject.toml", "AGENTS.md", "CLAUDE.md",
+              ]
+              git("diff", "--exit-code", base, head, "--", *frozen)
+              expected = {("A", name) for name in added} | {("M", name) for name in modified}
+              if actual != expected:
+                  raise SystemExit(f"Expected 16A + 3M, differences {sorted(actual ^ expected)}")
+              delta = sum(code(git("show", f"{head}:{name}")) - code(git("show", f"{base}:{name}"))
+                          for name in routes)
+              assert delta <= 200, delta
+              print("Combined route code delta", delta)
+
+          production = test_lines = 0
+          for name in sorted(added | modified):
+              raw = Path(name).read_bytes()
+              lines = raw.splitlines()
+              assert raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"), name
+              assert all(line.rstrip() == line for line in lines), name
+              assert len(lines) <= routes.get(name, 800), name
+              if name in limits:
+                  assert code(raw) <= limits[name], name
+                  production += code(raw)
+              elif name in tests:
+                  test_lines += len(lines)
+          assert production <= 2400, production
+          assert 1500 < test_lines < 3000, test_lines
+          print("New production code", production, "test lines", test_lines)
+          PY
+      - name: Check Entry 533 and credential store access in the source AST
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B -m unittest \
+            recursion_core.fleet.tests.test_wire_admission.Entry533Tests \
+            recursion_core.fleet.tests.test_quota_broker.OAuthFenceTests
+      - name: Check product, packaging, scheduling and regression contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+          python -X utf8 -B tools/check_beta_packaging.py --json
+          python -X utf8 -B tools/test_ci_scheduling.py
+          export PYTHONPATH=core
+          python -X utf8 -B core/tests/test_core_list.py
+          python -X utf8 -B -m unittest core/recursion_core/control/tests/test_recovery.py
+          python -X utf8 -B core/recursion_core/shown_address/tests/test_shown_address.py
+          python -X utf8 -B core/recursion_core/plugin_security/tests/test_lazy_backend.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_launch_guards.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_codex_protocol.py
+
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python-version: ["3.14", "3.14t"]
+    steps:
+      - name: Configure Windows checkout
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned dependencies
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: Verify free-threaded imports
+        if: matrix.python-version == '3.14t'
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B - <<'PY'
+          import sys
+          assert sys._is_gil_enabled() is False
+          from recursion_core import fleet
+          from recursion_core.fleet import wire_admission, quota_broker, blackboard, taint_airlock, arbitration
+          from recursion_core.routes import acp_adapter, local_serving_guard, claude_code, codex
+          assert sys._is_gil_enabled() is False
+          PY
+      - name: Run all seven fleet and route suites
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          read -r -a suites <<< "$W31C_TESTS"
+          python -X utf8 -B -m unittest -v "${suites[@]}"
+      - name: Run existing route, control and platform regressions
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          python -X utf8 -B core/tests/test_core_list.py
+          python -X utf8 -B -m unittest core/recursion_core/control/tests/test_recovery.py
+          python -X utf8 -B core/recursion_core/shown_address/tests/test_shown_address.py
+          python -X utf8 -B core/recursion_core/plugin_security/tests/test_lazy_backend.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_launch_guards.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_codex_protocol.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_routes.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_driver_hooks_fleet.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_claude_code_not_signed_in.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_codex_r3_finding_4.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_usage_claude_code.py
+          python -X utf8 -B core/recursion_core/routes/tests/test_usage_codex.py
+          python -X utf8 -B core/recursion_core/child_env/tests/test_simulated_windows.py
+
+  no-network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned dependencies
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: Run the fleet suites with outbound sockets blocked
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          isolate=()
+          if unshare -r -n true 2>/dev/null; then
+            isolate=(unshare -r -n)
+          fi
+          "${isolate[@]}" python -X utf8 -B - <<'PY'
+          import ctypes
+          import errno
+          import ipaddress
+          import os
+          import socket
+          import sys
+
+          # A Python audit hook does not survive exec. If there is an external
+          # interface, deny socket creation in this process and its children.
+          if any(name != "lo" for _, name in socket.if_nameindex()):
+              lib = ctypes.CDLL("libseccomp.so.2")
+              lib.seccomp_init.restype = ctypes.c_void_p
+              lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+              ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
+              if not ctx:
+                  raise SystemExit("Cannot initialize network isolation")
+              try:
+                  nr = lib.seccomp_syscall_resolve_name(b"socket")
+                  deny = 0x00050000 | errno.EPERM  # SCMP_ACT_ERRNO
+                  if nr < 0 or lib.seccomp_rule_add(ctx, deny, nr, 0) or lib.seccomp_load(ctx):
+                      raise SystemExit("Cannot enforce network isolation")
+              finally:
+                  lib.seccomp_release(ctx)
+
+          blocked = []
+
+          def audit(event, args):
+              if not event.startswith("socket."):
+                  return
+              if event == "socket.__new__" and args[1] in (socket.AF_INET, socket.AF_INET6):
+                  return
+              if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
+                  target = args[-1]
+                  if isinstance(target, tuple) and target and isinstance(target[0], str):
+                      try:
+                          if ipaddress.ip_address(target[0]).is_loopback:
+                              return
+                      except ValueError:
+                          pass
+              blocked.append(event)
+              raise PermissionError(f"Non-loopback socket event refused: {event}")
+
+          sys.addaudithook(audit)
+          # Exercise the hook without issuing a syscall or resolving a name.
+          sys.audit("socket.connect", None, ("::1", 1))
+          try:
+              sys.audit("socket.connect", None, ("192.0.2.1", 1))
+          except PermissionError:
+              assert blocked.pop() == "socket.connect"
+          else:
+              raise SystemExit("Socket audit hook inactive")
+
+          import unittest
+          paths = os.environ["W31C_TESTS"].split()
+          assert len(set(paths)) == len(paths) == 7
+          run = unittest.main(module=None, argv=["unittest", "-v", *paths], exit=False)
+          if blocked or not run.result.wasSuccessful() or run.result.skipped:
+              raise SystemExit(f"Fleet isolation check failed, blocked events {blocked}")
+          PY

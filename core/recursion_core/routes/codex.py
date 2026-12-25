@@ -133,13 +133,72 @@ def check_daemon_config(config: object) -> None:
 class CodexAdapter(RouteAdapter):
     engine = "codex"
 
-    def __init__(self, *args, binary: str = "codex", daemon: dict | None = None, **kwargs) -> None:
+    def __init__(self, *args, binary: str = "codex", daemon: dict | None = None, mode: str | None = None,
+                 admission=None, require_admission: bool = False, serving_guard=None, blackboard=None,
+                 arbitration=None, **kwargs) -> None:
+        if mode == "mcp-server" or isinstance(binary, str) and "mcp-server" in binary:
+            from recursion_core.fleet.wire_admission import WireAdmissionError, E_WIRE_REMOVED_SURFACE
+            raise WireAdmissionError(E_WIRE_REMOVED_SURFACE, "codex mcp-server is removed")
         super().__init__(*args, **kwargs)
+        self._admission, self._require_admission = admission, require_admission
+        self._serving_guard, self._blackboard, self._arbitration = serving_guard, blackboard, arbitration
         if daemon is not None:
             check_daemon_config(daemon)
         self._binary, self._daemon = binary, daemon
 
+    def wire_probe(self, binary_path, *, pinned_fingerprints, pinned_schema_epoch, **kwargs):
+        from recursion_core.fleet.wire_admission import probe_cli_binary
+        return probe_cli_binary(binary_path, adapter_name=self.engine, pinned_fingerprints=pinned_fingerprints,
+                                pinned_schema_epoch=pinned_schema_epoch, **kwargs)
+
+    def check_serving_config(self, config):
+        from recursion_core.routes.local_serving_guard import check
+        guard = self._serving_guard or check
+        return getattr(guard, "check", guard)(config)
+
+    def _check_admission(self, request):
+        if self._require_admission or request.get("require_admission"):
+            from recursion_core.fleet.wire_admission import verify_admission
+            verify_admission(request.get("admission") or self._admission, self.engine)
+
+    def drive_fleet(self, frames, *, exit_code: int = 0, admission=None, approval_handler=None, blackboard_lease=None):
+        from recursion_core.fleet import wire_admission as wire, blackboard, arbitration
+
+        decision = wire.verify_admission(admission or self._admission, self.engine)
+        terminal, turn = None, None
+        for frame in wire.cli_frames(frames):
+            method, params = frame.get("method"), frame.get("params", {})
+            if method == wire.CODEX_TERMINAL and "id" not in frame:
+                terminal = frame
+                turn = params.get("turn") if isinstance(params, dict) else None
+                break
+            if isinstance(method, str) and method in wire.CODEX_APPROVALS and "id" in frame:
+                if not isinstance(params, dict):
+                    raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid approval request")
+                action, accept, decline = wire.CODEX_APPROVALS[method]
+                card = wire.build_permission_effect_card(params, adapter_name=self.engine,
+                                                         action=action, target_ref=params.get("cwd", ""),
+                                                         gate_kind="filesystem" if action == "file.patch" else "process")
+                allowed = approval_handler is not None and approval_handler(card) == "approve"
+                if hasattr(frames, "respond"):
+                    frames.respond(dict(id=frame["id"], result=dict(decision=accept if allowed else decline)))
+                if not allowed:
+                    raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "approval denied")
+        valid = isinstance(turn, dict) and turn.get("status") in ("completed", "failed", "interrupted")
+        result = wire.evaluate_terminal_invariant(terminal, valid, exit_code)
+        if self._blackboard is not None:
+            if not isinstance(blackboard_lease, blackboard.BBLease):
+                raise blackboard.BlackboardError(blackboard.E_BB_LEASE)
+            self._blackboard.append("result", blackboard_lease.author,
+                                    dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=result.ok),
+                                    lease=blackboard_lease)
+        if self._arbitration is not None:
+            passed = result.ok and turn["status"] == "completed"
+            self._arbitration(arbitration.OracleResult(self.engine, "wire", passed, False))
+        return result
+
     def argv(self, request: dict) -> list[str]:
+        self._check_admission(request)
         return [self._binary, *NO_UPDATE_OVERRIDE, "app-server"]
 
     def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
@@ -154,6 +213,7 @@ class CodexAdapter(RouteAdapter):
         return child_env(self._parent_env, extra_names=("CODEX_HOME",), never=CODEX_CREDENTIAL_ENV, credential=cred)
 
     def drive(self, process, request, deadline_at, events):
+        self._check_admission(request)
         rid, model = request["request_id"], request["route"]["model"]
         rpc = _Rpc(self, process, deadline_at, events, model, c.connection_key(request["route"]))
         try:

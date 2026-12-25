@@ -1,0 +1,159 @@
+//! Python argument handling and detached work on private buffers.
+
+use crate::alloc_guard::{alloc_large_guarded, copy_py_bytes_like, ensure_not_forked};
+use crate::boundary::{self, GuardedBuf, RingRecordHeader};
+use crate::{contract_err, NativeContractError, Status, StatusExt, MAX_FRAME_BYTES};
+use csl_crypto_jcs as crypto;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+// A checksum or MAC may include the frame prefix and authentication tag.
+const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
+
+pub fn bounded_input(obj: &Bound<'_, PyAny>, cap: usize, code: &'static str) -> PyResult<Vec<u8>> {
+    copy_py_bytes_like(obj, cap).map_err(|err| {
+        if err.is_instance_of::<NativeContractError>(obj.py()) {
+            contract_err(obj.py(), code, "input length")
+        } else {
+            err
+        }
+    })
+}
+
+pub fn output(py: Python<'_>, result: Status<Vec<u8>>) -> PyResult<Py<PyBytes>> {
+    let bytes = result.map_err(|code| contract_err(py, code, "encoding"))?;
+    Ok(PyBytes::new(py, &bytes).unbind())
+}
+
+#[pyfunction]
+pub fn ed25519_verify_strict(
+    py: Python<'_>,
+    pubkey: &Bound<'_, PyAny>,
+    msg: &Bound<'_, PyAny>,
+    sig: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    ensure_not_forked()?;
+    let key = bounded_input(pubkey, 32, "E_SIG_LEN")?;
+    let data = copy_py_bytes_like(msg, MAX_INPUT)?;
+    let signature = bounded_input(sig, 64, "E_SIG_LEN")?;
+    py.detach(|| crypto::verify_ed25519_strict(&key, &data, &signature))
+        .status()
+        .map_err(|code| contract_err(py, code, "Ed25519"))
+}
+
+#[pyfunction]
+#[pyo3(signature = (pubkey, msg, sig, ctx=None))]
+pub fn mldsa65_verify(
+    py: Python<'_>,
+    pubkey: &Bound<'_, PyAny>,
+    msg: &Bound<'_, PyAny>,
+    sig: &Bound<'_, PyAny>,
+    ctx: Option<&Bound<'_, PyAny>>,
+) -> PyResult<bool> {
+    ensure_not_forked()?;
+    let context = ctx.map(|v| bounded_input(v, 255, "E_SIG_CTX_LEN"))
+        .transpose()?.unwrap_or_default();
+    let key = bounded_input(pubkey, 1952, "E_SIG_LEN")?;
+    let data = copy_py_bytes_like(msg, MAX_INPUT)?;
+    let signature = bounded_input(sig, 3309, "E_SIG_LEN")?;
+    py.detach(|| crypto::verify_mldsa65(&key, &data, &signature, &context))
+        .status()
+        .map_err(|code| contract_err(py, code, "ML-DSA-65"))
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, *, key=None, derive_context=None, out_len=32))]
+pub fn blake3_hash(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    key: Option<&Bound<'_, PyAny>>,
+    derive_context: Option<String>,
+    out_len: usize,
+) -> PyResult<Py<PyBytes>> {
+    ensure_not_forked()?;
+    let bytes = copy_py_bytes_like(data, MAX_INPUT)?;
+    let secret = key.map(|v| bounded_input(v, 32, "E_HASH_KEY_LEN")).transpose()?;
+    let hash = || crypto::blake3_hash(&bytes, secret.as_deref(), derive_context.as_deref(), out_len).status();
+    let large = bytes.len().max(out_len) > 4096 || derive_context.as_ref().is_some_and(|s| s.len() > 4096);
+    output(py, if large { py.detach(hash) } else { hash() })
+}
+
+#[pyfunction]
+pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
+    ensure_not_forked()?;
+    let bytes = copy_py_bytes_like(data, MAX_INPUT)?;
+    let checksum = || crypto::crc32c_masked(&bytes);
+    Ok(if bytes.len() > 4096 { py.detach(checksum) } else { checksum() })
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, *, max_out))]
+pub fn lz4_compress_bounded(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    max_out: usize,
+) -> PyResult<Py<PyBytes>> {
+    ensure_not_forked()?;
+    let bytes = bounded_input(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
+    let compress = || boundary::compress_bounded(&bytes, max_out).status();
+    output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, *, expected_len, max_out=1048576))]
+pub fn lz4_decompress_bounded(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    expected_len: usize,
+    max_out: usize,
+) -> PyResult<Py<PyBytes>> {
+    ensure_not_forked()?;
+    let bytes = bounded_input(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
+    let decompress = || boundary::decompress(&bytes, expected_len, max_out).status();
+    let large = bytes.len().max(expected_len) > 4096;
+    output(py, if large { py.detach(decompress) } else { decompress() })
+}
+
+// Private scratch covers the entire aligned record. A maximum-sized frame
+// crosses the heap threshold once its header is included.
+pub fn seal(
+    key: Option<&[u8]>, ring_id: u64, kind: u16, seq: u64, epoch: u64, body: &[u8],
+) -> Status<GuardedBuf> {
+    let mut header = RingRecordHeader {
+        payload_len: body.len() as u32,
+        kind,
+        rflags: u16::from(key.is_some()),
+        seq,
+        epoch,
+        crc: 0,
+        reserved: 0,
+    };
+    let size = header.length().status()?.next_multiple_of(64);
+    let mut frame = alloc_large_guarded(size, MAX_INPUT)?;
+    let prefix = &boundary::encode_ring_record_header(&header)[..24];
+    let tag = key.map(|k| crypto::compute_record_tag(k, ring_id, prefix, body))
+        .transpose().status()?;
+    header.crc = crypto::record_crc32c(prefix, body, tag.as_ref().map(|t| &t[..])).status()?;
+    frame.write_from_slice(0, &boundary::encode_ring_record_header(&header)).status()?;
+    frame.write_from_slice(32, body).status()?;
+    if let Some(t) = tag {
+        frame.write_from_slice(32 + body.len(), &t).status()?;
+    }
+    Ok(frame)
+}
+
+pub fn check_record(
+    key: Option<&[u8]>, ring_id: u64, hdr: &RingRecordHeader, prefix: &[u8], body: &[u8],
+) -> Status<()> {
+    let (payload, suffix) = body.split_at(hdr.payload_len as usize);
+    let tag = key.map(|_| suffix);
+    if crypto::record_crc32c(prefix, payload, tag).status()? != hdr.crc {
+        return Err("E_RING_CRC");
+    }
+    if let Some(k) = key {
+        if !crypto::verify_record_tag(k, ring_id, prefix, payload, suffix).status()? {
+            return Err("E_RING_FRAME_CORRUPT");
+        }
+    }
+    Ok(())
+}

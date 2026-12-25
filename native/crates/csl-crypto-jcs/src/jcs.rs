@@ -1,0 +1,588 @@
+//! Strict byte admission and canonical JSON output share a lossless value tree.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::str::{self, FromStr};
+
+pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JcsProfile {
+    Rfc8785V1,
+    CslCjV0,
+}
+
+impl FromStr for JcsProfile {
+    type Err = JcsError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "rfc8785/v1" => Ok(Self::Rfc8785V1),
+            "csl-cj/v0" => Ok(Self::CslCjV0),
+            _ => Err(JcsError::Profile),
+        }
+    }
+}
+
+impl JcsProfile {
+    pub const fn default_depth(self) -> usize {
+        match self {
+            Self::Rfc8785V1 => crate::DEFAULT_MAX_DEPTH,
+            Self::CslCjV0 => 32,
+        }
+    }
+
+    fn check_text(self, text: &str) -> Result<(), JcsError> {
+        if self == Self::CslCjV0 && !text.is_ascii() {
+            return Err(JcsError::NonAscii);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JcsError {
+    DupKey,
+    IntRange,
+    LoneSurrogate,
+    Nonfinite,
+    IdNotString,
+    Bom,
+    Depth,
+    Size,
+    Float,
+    NonAscii,
+    Noncanonical,
+    Syntax,
+    Profile,
+}
+
+impl JcsError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::DupKey => "E_JCS_DUP_KEY",
+            Self::IntRange => "E_JCS_INT_RANGE",
+            Self::LoneSurrogate => "E_JCS_LONE_SURROGATE",
+            Self::Nonfinite => "E_JCS_NONFINITE",
+            Self::IdNotString => "E_JCS_ID_NOT_STRING",
+            Self::Bom => "E_JCS_BOM",
+            Self::Depth => "E_JCS_DEPTH",
+            Self::Size => "E_JCS_SIZE",
+            Self::Float => "E_JCS_FLOAT",
+            Self::NonAscii => "E_JCS_NON_ASCII",
+            Self::Noncanonical => "E_JCS_NONCANONICAL",
+            Self::Syntax => "E_JCS_SYNTAX",
+            Self::Profile => "E_JCS_PROFILE",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JcsValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<JcsValue>),
+    Object(Vec<(String, JcsValue)>),
+}
+
+fn integer(n: i64) -> Result<i64, JcsError> {
+    if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&n) {
+        return Err(JcsError::IntRange);
+    }
+    Ok(n)
+}
+
+struct Scanner<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    profile: JcsProfile,
+    limit: usize,
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.raw.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Result<u8, JcsError> {
+        let byte = self.peek().ok_or(JcsError::Syntax)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) {
+            return false;
+        }
+        self.pos += 1;
+        true
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, JcsError> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let digit = char::from(self.next()?)
+                .to_digit(16)
+                .ok_or(JcsError::Syntax)?;
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
+    fn unicode(&mut self) -> Result<char, JcsError> {
+        let high = self.hex4()?;
+        let code = if (0xd800..=0xdbff).contains(&high) {
+            if !self.eat(b'\\') || !self.eat(b'u') {
+                return Err(JcsError::LoneSurrogate);
+            }
+            let low = self.hex4()?;
+            if !(0xdc00..=0xdfff).contains(&low) {
+                return Err(JcsError::LoneSurrogate);
+            }
+            0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+        } else {
+            high
+        };
+        char::from_u32(code).ok_or(JcsError::LoneSurrogate)
+    }
+
+    fn escape(&mut self) -> Result<char, JcsError> {
+        Ok(match self.next()? {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\x08',
+            b'f' => '\x0c',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => self.unicode()?,
+            _ => return Err(JcsError::Syntax),
+        })
+    }
+
+    fn string(&mut self) -> Result<String, JcsError> {
+        if !self.eat(b'"') {
+            return Err(JcsError::Syntax);
+        }
+        let mut result = String::new();
+        loop {
+            let start = self.pos;
+            while matches!(self.peek(), Some(b) if b >= 32 && b != b'"' && b != b'\\') {
+                self.pos += 1;
+            }
+            let run = str::from_utf8(&self.raw[start..self.pos]).map_err(|_| JcsError::Syntax)?;
+            result.push_str(run);
+            match self.next()? {
+                b'"' => break,
+                b'\\' => result.push(self.escape()?),
+                _ => return Err(JcsError::Syntax),
+            }
+        }
+        self.profile.check_text(&result)?;
+        Ok(result)
+    }
+
+    fn digits(&mut self) -> Result<(), JcsError> {
+        let first = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == first {
+            return Err(JcsError::Syntax);
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<JcsValue, JcsError> {
+        let start = self.pos;
+        self.eat(b'-');
+        if !self.eat(b'0') {
+            self.digits()?;
+        }
+        let fraction = self.eat(b'.');
+        if fraction {
+            self.digits()?;
+        }
+        let exponent = self.eat(b'e') || self.eat(b'E');
+        if exponent {
+            if !self.eat(b'+') {
+                self.eat(b'-');
+            }
+            self.digits()?;
+        }
+        let token = str::from_utf8(&self.raw[start..self.pos]).map_err(|_| JcsError::Syntax)?;
+        if !fraction && !exponent {
+            let n = token.parse().map_err(|_| JcsError::IntRange)?;
+            return integer(n).map(JcsValue::Int);
+        }
+        if self.profile == JcsProfile::CslCjV0 {
+            return Err(JcsError::Float);
+        }
+        let f: f64 = token.parse().map_err(|_| JcsError::Syntax)?;
+        if !f.is_finite() {
+            return Err(JcsError::Nonfinite);
+        }
+        if f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT as f64 {
+            return Ok(JcsValue::Int(f as i64));
+        }
+        Ok(JcsValue::Float(f))
+    }
+
+    fn object(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::<String>::new();
+        self.space();
+        if !self.eat(b'}') {
+            loop {
+                self.space();
+                let key = self.string()?;
+                if !seen.insert(key.clone()) {
+                    return Err(JcsError::DupKey);
+                }
+                self.space();
+                if !self.eat(b':') {
+                    return Err(JcsError::Syntax);
+                }
+                entries.push((key, self.value(depth + 1)?));
+                self.space();
+                if self.eat(b'}') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return Err(JcsError::Syntax);
+                }
+            }
+        }
+        Ok(JcsValue::Object(entries))
+    }
+
+    fn array(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
+        let mut values = Vec::new();
+        self.space();
+        if !self.eat(b']') {
+            loop {
+                values.push(self.value(depth + 1)?);
+                self.space();
+                if self.eat(b']') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return Err(JcsError::Syntax);
+                }
+            }
+        }
+        Ok(JcsValue::Array(values))
+    }
+
+    fn value(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
+        if depth > self.limit {
+            return Err(JcsError::Depth);
+        }
+        self.space();
+        let remaining = &self.raw[self.pos..];
+        if remaining.starts_with(b"NaN")
+            || remaining.starts_with(b"Infinity")
+            || remaining.starts_with(b"-Infinity")
+        {
+            return Err(JcsError::Nonfinite);
+        }
+        match self.peek() {
+            Some(b'"') => self.string().map(JcsValue::Str),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'{') => {
+                self.pos += 1;
+                self.object(depth)
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.array(depth)
+            }
+            _ => {
+                for (token, v) in [
+                    (&b"null"[..], JcsValue::Null),
+                    (b"true", JcsValue::Bool(true)),
+                    (b"false", JcsValue::Bool(false)),
+                ] {
+                    if remaining.starts_with(token) {
+                        self.pos += token.len();
+                        return Ok(v);
+                    }
+                }
+                Err(JcsError::Syntax)
+            }
+        }
+    }
+}
+
+pub fn parse_strict(
+    raw: &[u8],
+    profile: JcsProfile,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<JcsValue, JcsError> {
+    if raw.len() > max_bytes {
+        return Err(JcsError::Size);
+    }
+    if raw.starts_with(b"\xef\xbb\xbf") {
+        return Err(JcsError::Bom);
+    }
+    let mut scanner = Scanner {
+        raw,
+        profile,
+        pos: 0,
+        limit: max_depth.min(profile.default_depth()),
+    };
+    let value = scanner.value(0)?;
+    scanner.space();
+    if scanner.pos != raw.len() {
+        return Err(JcsError::Syntax);
+    }
+    if profile == JcsProfile::CslCjV0
+        && canonicalize_value(&value, profile, max_depth, max_bytes)? != raw
+    {
+        return Err(JcsError::Noncanonical);
+    }
+    Ok(value)
+}
+
+pub fn cmp_utf16_be(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+struct Writer {
+    out: Vec<u8>,
+    cap: usize,
+    limit: usize,
+    profile: JcsProfile,
+}
+
+impl Writer {
+    fn emit(&mut self, bytes: &[u8]) -> Result<(), JcsError> {
+        if bytes.len() > self.cap - self.out.len() {
+            return Err(JcsError::Size);
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn quoted(&mut self, s: &str) -> Result<(), JcsError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.profile.check_text(s)?;
+        self.emit(b"\"")?;
+        let mut start = 0;
+        for (pos, b) in s.bytes().enumerate() {
+            let escaped: &[u8] = match b {
+                8 => b"\\b",
+                9 => b"\\t",
+                10 => b"\\n",
+                12 => b"\\f",
+                13 => b"\\r",
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0..=7 | 11 | 14..=31 => &[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 15) as usize],
+                ],
+                _ => continue,
+            };
+            self.emit(&s.as_bytes()[start..pos])?;
+            self.emit(escaped)?;
+            start = pos + 1;
+        }
+        self.emit(&s.as_bytes()[start..])?;
+        self.emit(b"\"")
+    }
+
+    fn object(&mut self, entries: &[(String, JcsValue)], depth: usize) -> Result<(), JcsError> {
+        self.emit(b"{")?;
+        if entries.len() > (self.cap - self.out.len()) / 5 {
+            return Err(JcsError::Size);
+        }
+        let mut ordered: Vec<_> = entries.iter().collect();
+        ordered.sort_unstable_by(|a, b| cmp_utf16_be(&a.0, &b.0));
+        let mut last = None;
+        for (key, value) in ordered {
+            if last == Some(key) {
+                return Err(JcsError::DupKey);
+            }
+            if last.is_some() {
+                self.emit(b",")?;
+            }
+            last = Some(key);
+            self.quoted(key)?;
+            self.emit(b":")?;
+            self.value(value, depth + 1)?;
+        }
+        self.emit(b"}")
+    }
+
+    fn value(&mut self, v: &JcsValue, depth: usize) -> Result<(), JcsError> {
+        if depth > self.limit {
+            return Err(JcsError::Depth);
+        }
+        match v {
+            JcsValue::Null => self.emit(b"null"),
+            JcsValue::Bool(true) => self.emit(b"true"),
+            JcsValue::Bool(false) => self.emit(b"false"),
+            JcsValue::Int(i) => {
+                let n = integer(*i)?;
+                self.emit(ryu_js::Buffer::new().format(n as f64).as_bytes())
+            }
+            JcsValue::Float(f) => {
+                if self.profile == JcsProfile::CslCjV0 {
+                    return Err(JcsError::Float);
+                }
+                if !f.is_finite() {
+                    return Err(JcsError::Nonfinite);
+                }
+                if *f == 0.0 {
+                    return self.emit(b"0");
+                }
+                self.emit(ryu_js::Buffer::new().format(*f).as_bytes())
+            }
+            JcsValue::Str(s) => self.quoted(s),
+            JcsValue::Object(pairs) => self.object(pairs, depth),
+            JcsValue::Array(values) => {
+                self.emit(b"[")?;
+                for (i, item) in values.iter().enumerate() {
+                    if i != 0 {
+                        self.emit(b",")?;
+                    }
+                    self.value(item, depth + 1)?;
+                }
+                self.emit(b"]")
+            }
+        }
+    }
+}
+
+pub fn canonicalize_value(
+    value: &JcsValue,
+    profile: JcsProfile,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, JcsError> {
+    let mut writer = Writer {
+        out: Vec::new(),
+        cap: max_bytes,
+        limit: max_depth.min(profile.default_depth()),
+        profile,
+    };
+    writer.value(value, 0)?;
+    Ok(writer.out)
+}
+
+pub fn validate_decimal_u64_id_field(
+    obj: &[(String, JcsValue)],
+    field: &str,
+) -> Result<Option<u64>, JcsError> {
+    let mut result = None;
+    for (_, value) in obj.iter().filter(|(key, _)| key == field) {
+        if result.is_some() {
+            return Err(JcsError::DupKey);
+        }
+        let JcsValue::Str(s) = value else {
+            return Err(JcsError::IdNotString);
+        };
+        if s.is_empty()
+            || s.len() > 20
+            || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(JcsError::IdNotString);
+        }
+        result = Some(s.parse().map_err(|_| JcsError::IdNotString)?);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use JcsProfile::*;
+
+    #[test]
+    fn admission() {
+        let parse = |raw: &[u8]| parse_strict(raw, Rfc8785V1, 256, 2);
+        assert_eq!(parse(br#"{"a":1,"\u0061":}"#), Err(JcsError::DupKey));
+        assert_eq!(parse(br#""\uD800""#), Err(JcsError::LoneSurrogate));
+        assert_eq!(parse(br#""\udc00""#), Err(JcsError::LoneSurrogate));
+        assert_eq!(parse(b"[[[1]]]"), Err(JcsError::Depth));
+        assert_eq!(parse(b"\xef\xbb\xbf{}"), Err(JcsError::Bom));
+        assert_eq!(parse(b"9007199254740992"), Err(JcsError::IntRange));
+        for raw in ["NaN", "Infinity", "-Infinity", "1e999"] {
+            assert_eq!(parse(raw.as_bytes()), Err(JcsError::Nonfinite));
+        }
+        for raw in [
+            "01",
+            "-01",
+            "-.5",
+            "+1",
+            "1.",
+            "[1,]",
+            "1e-",
+            "true false",
+            "1e+-1",
+        ] {
+            assert_eq!(parse(raw.as_bytes()), Err(JcsError::Syntax));
+        }
+        assert_eq!(parse(b"\"\xff\""), Err(JcsError::Syntax));
+        assert_eq!(parse(b"-0.0"), Ok(JcsValue::Int(0)));
+    }
+
+    #[test]
+    fn ascii_profile() {
+        let parse = |raw: &[u8]| parse_strict(raw, CslCjV0, 256, 64);
+        assert!(parse(b"\"\x7f\"").is_ok());
+        assert_eq!(parse(br#""\u007f""#), Err(JcsError::Noncanonical));
+        assert_eq!(parse(b"1.0"), Err(JcsError::Float));
+        assert_eq!(parse(b"-0"), Err(JcsError::Noncanonical));
+        assert_eq!(parse(br#""\u0080""#), Err(JcsError::NonAscii));
+        assert_eq!(parse(b"1 "), Err(JcsError::Noncanonical));
+    }
+
+    #[test]
+    fn number_and_utf16_order() -> Result<(), JcsError> {
+        let raw = br#"{"\ue000":"\u0001","\ud83d\ude00":[1e21,5e-324,1.0,-0.0,1e-7,1e-6]}"#;
+        let value = parse_strict(raw, Rfc8785V1, 256, 64)?;
+        let encoded = canonicalize_value(&value, Rfc8785V1, 64, 256)?;
+        let expected = "{\"\u{1f600}\":[1e+21,5e-324,1,0,1e-7,0.000001],\"\u{e000}\":\"\\u0001\"}";
+        assert_eq!(encoded, expected.as_bytes());
+        assert_eq!(serde_jcs::to_vec(&value).ok(), Some(encoded));
+        assert_eq!(
+            canonicalize_value(&value, Rfc8785V1, 64, 10),
+            Err(JcsError::Size)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_ids() {
+        let check = |v| validate_decimal_u64_id_field(&[("id".to_owned(), v)], "id");
+        assert_eq!(
+            check(JcsValue::Str(u64::MAX.to_string())),
+            Ok(Some(u64::MAX))
+        );
+        assert_eq!(check(JcsValue::Int(3)), Err(JcsError::IdNotString));
+        for s in ["01", "+1", "", "18446744073709551616"] {
+            assert_eq!(
+                check(JcsValue::Str(s.to_owned())),
+                Err(JcsError::IdNotString)
+            );
+        }
+    }
+}

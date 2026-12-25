@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/csl-ring-verus",
+    "crates/csl-ffi-kani",
+    "crates/csl-crypto-jcs",
+    "crates/csl-recursion-native",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
+codegen-units = 1
+lto = "fat"
+debug = "line-tables-only"

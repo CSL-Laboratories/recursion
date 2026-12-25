@@ -394,6 +394,23 @@ class Differential(ContractCase):
             api.attach.side_effect = ContractError()
             self.check_ring_error("E_RING_CRC", attach, buf, "consumer")
 
+    def test_ring_release_preserves_error_after_unpin(self):
+        buf = initialized()
+        fake = SimpleNamespace(NativeSpscRing=Mock())
+        with switches("1"), patch.object(_native, "probe", return_value=fake):
+            ring = dispatch.impl("spsc_ring")(buf)
+        self.addCleanup(ring.close)
+        failure = wire.ShmRingError("E_RING_PIN_LEAK", "post-release accounting")
+        native = Mock()
+        native.release.side_effect = failure
+        lease = wire.RingLease(ring, memoryview(b"x"), 0, 1, 2, native)
+        with patch.object(dispatch, "memoryview", side_effect=BufferError, create=True) as restore:
+            with self.assertRaises(wire.ShmRingError) as caught:
+                lease.release()
+        self.assertIs(caught.exception, failure)
+        restore.assert_called_once_with(native)
+        self.assertIsNone(lease.data)
+
     def test_ring_dispatch_descriptor_and_seals(self):
         desc = wire.build_descriptor(0x0102030405060708)
         for mode, shadow in MODES:
@@ -601,6 +618,35 @@ class LiveNative(ContractCase):
             struct.pack_into("<I", buf, 200, 1)
             lease.release()
         self.assertEqual(struct.unpack_from("<QQ", buf, 128), (wire.MIN_DATA_LEN + 128, 11))
+
+    def test_ring_post_read_seal_drift(self):
+        for lease in (True, False):
+            with self.subTest(lease=lease):
+                check = Mock(side_effect=[True, True, False])
+                ring = dispatch.impl("spsc_ring")(initialized(), "both", seal_checker=check)
+                self.assertIs(ring.mode, wire.ExecutionMode.NATIVE)
+                self.assertEqual(ring.push(2, b"sealed"), 0)
+                pop = ring.pop_lease if lease else ring.pop
+                self.check_ring_error("E_RING_SEAL_DRIFT", pop, commit_tuple=(1, 1))
+                self.assertEqual(check.call_count, 3)
+                self.assertEqual(ring.run_state, wire.STATE_DEAD)
+                self.assertEqual(ring.tail, ring.head)
+                self.assertIsNone(ring._read_commit)
+                self.assertEqual((ring.pins_live, ring.pins_issued, ring.pins_released), (0, 0, 0))
+                ring.close()
+
+    def test_ring_post_read_checker_interrupted(self):
+        interrupted = KeyboardInterrupt()
+        check = Mock(side_effect=[True, True, interrupted])
+        ring = dispatch.impl("spsc_ring")(initialized(), "both", seal_checker=check)
+        self.assertEqual(ring.push(2, b"interrupted"), 0)
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            ring.pop_lease()
+        self.assertIs(caught.exception, interrupted)
+        self.assertEqual(ring.run_state, wire.STATE_RUN)
+        self.assertEqual(ring.tail, ring.head)
+        self.assertEqual((ring.pins_live, ring.pins_issued, ring.pins_released), (0, 0, 0))
+        ring.close()
 
     def test_ring_lease_slice_retry_release(self):
         buf = initialized()

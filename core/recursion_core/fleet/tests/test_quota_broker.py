@@ -1,8 +1,10 @@
 """Credential policy, capacity, idle accounting and single-flight cache writes."""
 
 import ast
+import base64
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -12,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from recursion_core.fleet import quota_broker as quota
-from recursion_core.fleet.tests.test_taint_airlock import verified_override
+from recursion_core.fleet.tests.test_taint_airlock import signed_override
 from recursion_core.fleet.tests.test_wire_admission import PACKAGE, sources
 from recursion_core.routes import prompt_cache_plan
 
@@ -53,32 +55,67 @@ class QuotaTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = root / "policy.json"
         broker = quota.QuotaBroker(state_path=path)
-        self.assertEqual(json.loads(path.read_bytes()), {"policy": PERSONAL.value})
+        initial = {"policy": PERSONAL.value, "pid": os.getpid()}
+        self.assertEqual(json.loads(path.read_bytes()), initial)
         self.assertEqual(broker.policy, PERSONAL)
-        card = verified_override(root / "ledger", "quota.policy", {"policy": ENTERPRISE.value})
-        for options in ({}, dict(override_card=card), dict(restart_confirmed=True),
-                        dict(restart_confirmed=True, override_card={"decision": "approve"}),
-                        dict(restart_confirmed=True, override_card=dict(card, decision="deny"))):
-            with self.subTest(keys=list(options)):
-                self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.set_policy, ENTERPRISE, **options)
-                self.refused(quota.E_QUOTA_POLICY_LOCKED, quota.QuotaBroker, ENTERPRISE,
-                             state_path=path, **options)
-                self.assertEqual(quota.QuotaBroker(state_path=path).policy, PERSONAL)
-        broker.set_policy(ENTERPRISE, restart_confirmed=True, override_card=card)
-        restored = quota.QuotaBroker(state_path=path)
-        self.assertEqual(restored.policy, ENTERPRISE)
-        self.assertEqual(json.loads(path.read_bytes()), {"policy": ENTERPRISE.value})
+        params = {"from_policy": PERSONAL.value, "to_policy": ENTERPRISE.value}
+        evidence = signed_override(root / "ledger", "quota.policy_change", params)
+        for options in ({}, dict(override_card={"verified": True}), evidence):
+            self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.set_policy, ENTERPRISE, **options)
+            self.refused(quota.E_QUOTA_POLICY_LOCKED, quota.QuotaBroker, ENTERPRISE, state_path=path, **options)
+        self.assertEqual(json.loads(path.read_bytes()), initial)
+        self.assertFalse((root / "ledger").exists())
+        next_pid = os.getpid() + 1
+        with mock.patch.object(quota.os, "getpid", return_value=next_pid):
+            for bad in ({}, dict(override_card={"verified": True}), dict(evidence, override_card={"verified": True}),
+                        dict(evidence, replay_ledger=path),
+                        signed_override(root / "ledger", "quota.policy_change", {"policy": ENTERPRISE.value}),
+                        signed_override(root / "ledger", "quota.policy_change", dict(params, from_policy=ENTERPRISE.value)),
+                        signed_override(root / "ledger", "quota.policy_change", params, "deny")):
+                self.refused(quota.E_QUOTA_POLICY_LOCKED, quota.QuotaBroker, ENTERPRISE, state_path=path, **bad)
+                self.assertEqual(json.loads(path.read_bytes()), initial)
+            restored = quota.QuotaBroker(ENTERPRISE, state_path=path, **evidence)
+            self.assertEqual(restored.policy, ENTERPRISE)
+            self.assertEqual(json.loads(path.read_bytes()), {"policy": ENTERPRISE.value, "pid": next_pid})
+            self.assertEqual(quota.QuotaBroker(state_path=path).policy, ENTERPRISE)
+        self.assertEqual(broker.policy, PERSONAL)
         self.refused(quota.E_QUOTA_POLICY_LOCKED, restored.register_credential, "user", CONSUMER)
         for kind in COMMERCIAL:
             restored.register_credential(kind.value, kind)
         self.assertEqual(restored.cwnd_sum(), 3)
+        self.assertEqual(quota.QuotaBroker(state_path=path).policy, ENTERPRISE)
+        self.assertEqual(json.loads(path.read_bytes())["pid"], os.getpid())
 
     def test_policy_change_cannot_retain_consumer_credential(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            card = verified_override(Path(tmp) / "ledger", "quota.policy", {"policy": ENTERPRISE.value})
-            self.refused(quota.E_QUOTA_POLICY_LOCKED, self.broker.set_policy, ENTERPRISE,
-                         restart_confirmed=True, override_card=card)
+        for policy in (PERSONAL, ENTERPRISE, None):
+            with self.assertRaisesRegex(quota.QuotaBrokerError, "policy lock is immutable on a running broker"):
+                self.broker.set_policy(policy)
         self.assertEqual(self.broker.policy, PERSONAL)
+        self.assertTrue(self.broker.can_admit("first"))
+
+    def test_replayed_change_cannot_be_applied_after_another_restart(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "policy.json"
+        params = {"from_policy": PERSONAL.value, "to_policy": ENTERPRISE.value}
+        evidence = signed_override(root / "ledger", "quota.policy_change", params)
+        quota.QuotaBroker(PERSONAL, state_path=path)
+        initial = path.read_bytes()
+        with mock.patch.object(quota.os, "getpid", return_value=os.getpid() + 1):
+            quota.QuotaBroker(ENTERPRISE, state_path=path, **evidence)
+            path.write_bytes(initial)
+            self.refused(quota.E_QUOTA_POLICY_LOCKED, quota.QuotaBroker, ENTERPRISE, state_path=path, **evidence)
+            self.assertEqual(path.read_bytes(), initial)
+
+    def test_legacy_state_needs_a_recorded_pid_before_change(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "policy.json"
+        path.write_text(json.dumps({"policy": PERSONAL.value}), encoding="ascii")
+        evidence = signed_override(root / "ledger", "quota.policy_change",
+                                   {"from_policy": PERSONAL.value, "to_policy": ENTERPRISE.value})
+        self.refused(quota.E_QUOTA_POLICY_LOCKED, quota.QuotaBroker, ENTERPRISE, state_path=path, **evidence)
+        self.assertFalse((root / "ledger").exists())
+        self.assertEqual(quota.QuotaBroker(state_path=path).policy, PERSONAL)
+        self.assertEqual(json.loads(path.read_bytes())["pid"], os.getpid())
 
     def test_invalid_persisted_policy_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +168,14 @@ class QuotaTests(unittest.TestCase):
                 self.now += 0.02
                 self.assertTrue(broker.can_admit("first"))
                 self.assertEqual(broker.cwnd_sum(), window + 1)
+
+    def test_invalid_retry_after_releases_slot_without_blocking_credential(self):
+        broker = self.broker
+        for delay in (True, False, float("inf"), float("-inf"), float("nan"), -1, "1", 10**400):
+            broker.acquire_slot("first")
+            self.refused(quota.E_QUOTA_BACKPRESSURE, broker.record_throttle, "first", 429, retry_after_s=delay)
+            self.assertTrue(broker.can_admit("first"))
+            self.assertEqual(broker.state("first").retry_after_until, 0)
 
     def test_slot_capacity_and_state_are_per_credential(self):
         broker = self.broker
@@ -185,7 +230,31 @@ class QuotaTests(unittest.TestCase):
         meter.record_tokens(0)
         for tokens in (1, 1000):
             self.refused(quota.E_FLEET_IDLE_SPEND, meter.record_tokens, tokens)
-        self.assertEqual((meter.idle_tokens, meter.active_tokens), (0, 0))
+        self.assertEqual((meter.idle_tokens, meter.active_tokens), (1001, 0))
+        self.refused(quota.E_FLEET_IDLE_SPEND, meter.assert_idle_zero)
+
+    def test_abandoned_leader_expires_and_wakes_followers(self):
+        gate = self.broker
+        for key in ("sticky", "election", "timeout"):
+            self.assertTrue(gate.begin_prefix_write(key))
+        event, started = gate._leaders["sticky"]
+        self.now = started + quota.T_STREAM_S - 0.01
+        self.assertTrue(gate.is_sticky("sticky"))
+        self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, "election")
+
+        def advance(predicate, timeout):
+            self.assertLessEqual(timeout, 0.011)
+            self.now = started + quota.T_STREAM_S
+            return False
+
+        with mock.patch.object(gate._condition, "wait_for", side_effect=advance):
+            self.assertIs(gate.begin_prefix_write("timeout", allow_wait=True), False)
+        self.assertNotIn("timeout", gate._leaders)
+        self.assertFalse(gate.is_sticky("sticky"))
+        self.assertTrue(event.is_set())
+        for key in ("sticky", "election", "timeout"):
+            self.assertTrue(gate.begin_prefix_write(key))
+            self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, key)
 
     def test_timeout_does_not_promote_a_follower(self):
         gate = quota.PrefixLeaderGate()
@@ -210,6 +279,10 @@ class QuotaTests(unittest.TestCase):
         self.now += 10
         self.assertEqual(meter.assert_idle_zero(15), 0)
         self.assertEqual((meter.active_seconds, meter.idle_seconds, meter.active_tokens), (9, 15, 42))
+
+    def test_prefix_key_frames_model_and_system_separately(self):
+        self.assertNotEqual(quota.compute_prefix_key("claude-x", "sys", []),
+                            quota.compute_prefix_key("claude-xs", "ys", []))
 
     def test_prefix_key_tracks_planner_head_and_history(self):
         tool = dict(name="read", input_schema={"type": "object", "required": ["b", "a"]})
@@ -242,6 +315,26 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(len(store), 2)
         expected = {"win32": "win32_lpac_broker", "darwin": "macos_data_protection_keychain"}
         self.assertEqual(quota.SecretBroker.backend_name(), expected.get(sys.platform, "linux_systemd_creds"))
+
+    def test_secret_material_in_values_keys_and_nested_containers(self):
+        secret = b"\xfb\xff\xfe\xabtoken"
+        broker = quota.SecretBroker({})
+        broker.store_secret("key", secret)
+        for form in (secret, secret.hex().encode(), secret.hex().upper().encode(),
+                     base64.b64encode(secret), base64.urlsafe_b64encode(secret)):
+            for value in (form, b"before:" + form, {"x": [("ok", {form})]}, {form: "safe"}):
+                self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda _: value)
+            if form.isascii():
+                value = form.decode()
+                for result in (value, {"k": ["prefix " + value + " suffix"]}):
+                    self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda _: result)
+        broker.store_secret("key", b"raw-material")
+        self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda data: data.decode())
+        cyclic = []
+        cyclic.append(cyclic)
+        self.assertIs(broker.with_secret("key", lambda _: cyclic), cyclic)
+        cyclic.append(b"raw-material")
+        self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda _: cyclic)
 
     def test_credential_stores_are_off_limits(self):
         for path in (".claude/settings.json", ".codex/auth.json", ".credentials.json",

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from functools import partial
@@ -13,7 +14,7 @@ from recursion_core.approvals import effect_card
 from recursion_core.fleet import arbitration, blackboard, quota_broker as quota
 from recursion_core.fleet import taint_airlock as air, wire_admission as wire
 from recursion_core.fleet.tests.test_taint_airlock import public_key
-from recursion_core.fleet.tests.test_wire_admission import EPOCH, SCHEMA, fake_cli
+from recursion_core.fleet.tests.test_wire_admission import EPOCH, IS_REAL_WINDOWS, SCHEMA, fake_cli
 from recursion_core.plugin_security import signing
 from recursion_core.routes import acp_adapter as acp
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
@@ -83,6 +84,14 @@ class ConstraintTests(unittest.TestCase):
                 self.assertEqual(error.code, acp.E_ACP_STATELESS_CAUSAL)
                 self.assertEqual(error.http_status, 400)
                 self.assertEqual(error.rpc_error, {"code": -32600, "data": {"reason": "stateless_refused"}})
+
+    def test_session_argument_cannot_replace_missing_session_header(self):
+        del self.headers["Mcp-Session-Id"]
+        with self.assertRaises(acp.AcpError) as caught:
+            acp.validate_mcp_causal_request(self.headers, self.body, session_id="s")
+        error = caught.exception
+        self.assertEqual((error.code, error.http_status), (acp.E_ACP_STATELESS_CAUSAL, 400))
+        self.assertEqual(error.rpc_error, {"code": -32600, "data": {"reason": "stateless_refused"}})
 
     def test_method_name_and_case_collision_refusals(self):
         for changes in ({"Mcp-Method": "tools/list"}, {"Mcp-Name": "bb.append"},
@@ -192,7 +201,75 @@ class SessionTests(ApprovalCase):
         with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_SCHEMA_EPOCH):
             adapter.start(SLOT)
         spec, slot = launcher.call_args.args
-        self.assertEqual((spec.target, slot), (str(binary), SLOT))
+        self.assertEqual(slot, SLOT)
+        self.assertEqual(spec.target, spec.argv[0])
+        if os.name == "posix" and Path("/proc/self/fd").is_dir():
+            self.assertEqual(spec.target, f"/proc/self/fd/{spec.keep_fds[-1]}")
+        else:
+            self.assertEqual(spec.target, str(binary))
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with()
+
+    def test_one_open_handle_spans_both_probes_and_launcher(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = fake_cli(root)
+        pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+        steps = []
+
+        def check(path, fds):
+            steps.append(path)
+            if IS_REAL_WINDOWS:
+                with self.assertRaises(PermissionError):
+                    binary.rename(root / "changed")
+            else:
+                self.assertTrue(os.path.samefile(path, binary))
+            if path.startswith("/proc/self/fd/"):
+                self.assertEqual(fds, (int(path.rsplit("/", 1)[1]),))
+                self.assertTrue(os.path.samestat(os.fstat(fds[0]), os.lstat(binary)))
+            else:
+                self.assertEqual(fds, ())
+
+        def run(args, **kwargs):
+            check(args[0], kwargs["pass_fds"])
+            return mock.Mock(stdout="1" if "--version" in args else json.dumps(handshake()[0]))
+
+        def launch(spec, slot):
+            check(spec.target, spec.keep_fds[3:])
+            return mock.Mock(stdout=iter(handshake()), stdin=io.StringIO())
+
+        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
+                                 launcher=launch)
+        with mock.patch("subprocess.run", side_effect=run), mock.patch.object(
+                wire, "open_binary_anchored", wraps=wire.open_binary_anchored) as opened:
+            session = adapter.start(SLOT)
+        opened.assert_called_once_with(binary)
+        self.assertEqual(steps, [steps[0]] * 3)
+        self.assertEqual(session.session_id, "s")
+        binary.rename(root / "released")
+
+    def test_post_launch_identity_change_kills_child(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = fake_cli(root)
+        pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+        child = mock.Mock()
+        other = root / "other"
+        other.write_bytes(b"other")
+        real_lstat = os.lstat
+        launched = False
+
+        def launch(spec, slot):
+            nonlocal launched
+            launched = True
+            return child
+
+        def inspect(path, *args, **kwargs):
+            return real_lstat(other if launched and Path(path) == binary else path, *args, **kwargs)
+
+        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
+                                 launcher=launch, runner=lambda _: "version", handshake_fn=lambda _: {"schema": SCHEMA})
+        with mock.patch.object(os, "lstat", side_effect=inspect):
+            with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_FINGERPRINT):
+                adapter.start(SLOT)
         child.kill.assert_called_once_with()
         child.wait.assert_called_once_with()
 
@@ -207,6 +284,18 @@ class SessionTests(ApprovalCase):
             adapter.send(session, TURN)
         with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
             list(adapter.events(session))
+
+    def test_stdio_frame_limit_excludes_only_one_line_ending(self):
+        frame = b'{"jsonrpc":"2.0"}'.ljust(1_048_576)
+        for ending in (b"\n", b"\r\n", b""):
+            for reader in (io.BytesIO, lambda raw: io.StringIO(raw.decode())):
+                session = acp.AcpSession(reader=reader(frame + ending))
+                self.assertEqual(session.read(), {"jsonrpc": "2.0"})
+                self.assertIsNone(session.read())
+                session = acp.AcpSession(reader=reader(frame + b" " + ending))
+                with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
+                    session.read()
+                self.assertEqual(session.incoming, [])
 
     def test_stdio_frame_boundaries_and_duplicate_fields(self):
         for bad in (b"[]", b"\xff", b'{"jsonrpc":"2.0","id":1,"id":2}',

@@ -95,7 +95,8 @@ class CascadeTests(unittest.TestCase):
                 with self.subTest(record=record):
                     reviewer = mock.Mock(side_effect=AssertionError("unnecessary review"))
                     with mock.patch.object(arb, "select_panel") as select, mock.patch.object(arb, "score_pairwise") as score:
-                        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[UNDECIDED, record], reviewer=reviewer)
+                        candidates = ARTIFACTS if passed else {"b": ARTIFACTS["b"]}
+                        result = arb.arbitrate(TASK, candidates, oracles=[UNDECIDED, record], reviewer=reviewer)
                     self.assertEqual(result.stage, 1)
                     self.assertTrue(result.decisive)
                     self.assertEqual(result.winner_id, "b" if passed else None)
@@ -103,6 +104,39 @@ class CascadeTests(unittest.TestCase):
                     reviewer.assert_not_called()
                     select.assert_not_called()
                     score.assert_not_called()
+
+    def test_decisive_failure_eliminates_only_its_candidate(self):
+        fail_a = arb.OracleResult("lint", "tests", False, True, "a")
+        pass_b = arb.OracleResult("build", "tests", True, True, "b")
+        self.assertFalse(arb.mechanical_oracles([fail_a], candidates=ARTIFACTS).decisive)
+        self.assertFalse(arb.mechanical_oracles([fail_a]).decisive)
+        for first in (fail_a, dict(schema="csl.savi-decision/v1", verdict="FAIL", candidate_id="a")):
+            result = arb.arbitrate(TASK, ARTIFACTS, oracles=[first, pass_b])
+            self.assertEqual((result.stage, result.winner_id, result.decisive), (1, "b", True))
+        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[fail_a, replace(pass_b, candidate_id="a"), pass_b])
+        self.assertEqual(result.winner_id, "b")
+        rejected = arb.arbitrate(TASK, ARTIFACTS, oracles=[fail_a, replace(fail_a, candidate_id="b")])
+        self.assertEqual(rejected.reason, "all candidates eliminated")
+        refused = arb.arbitrate(TASK, ARTIFACTS, oracles=[replace(fail_a, candidate_id=None), pass_b])
+        self.assertTrue(refused.decisive)
+        self.assertIsNone(refused.winner_id)
+
+    def test_reviewer_can_approve_second_candidate_after_rejecting_first(self):
+        reviewer = mock.Mock(side_effect=[arb.OracleResult("check", "tests", False, True), True])
+        result = arb.arbitrate(TASK, ARTIFACTS, reviewer=reviewer)
+        self.assertEqual((result.stage, result.winner_id, result.decisive), (2, "b", True))
+        self.assertEqual(reviewer.call_count, 2)
+
+    def test_rejected_candidates_stay_out_of_later_stages(self):
+        artifacts = dict(ARTIFACTS, c="third", d="fourth")
+        first = arb.OracleResult("check", "tests", False, True, "a")
+        reviewer = mock.Mock(side_effect=[first, UNDECIDED, UNDECIDED])
+        votes = [vote(), arb.PairwiseVote("j0", "c", "d", "c", "c", ("third",))]
+        result = arb.arbitrate(TASK, artifacts, oracles=[first], reviewer=reviewer, judges=PANEL, votes=votes)
+        self.assertEqual(reviewer.call_args_list, [mock.call(TASK, artifacts[k]) for k in "bcd"])
+        self.assertEqual((result.stage, result.winner_id, set(dict(result.scores))), (3, "c", {"c", "d"}))
+        with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_PANEL_INVALID):
+            arb.arbitrate(TASK, ARTIFACTS, oracles=[first], reviewer=lambda *_: dict(decisive=True, winner_id="a"))
 
     def test_task_first_review_never_sees_peer_answers(self):
         reviewer = mock.Mock(side_effect=[False, True])
@@ -116,7 +150,8 @@ class CascadeTests(unittest.TestCase):
         reviewer = mock.Mock(return_value=rejection)
         result = arb.arbitrate(TASK, ARTIFACTS, reviewer=reviewer)
         self.assertEqual((result.stage, result.decisive, result.winner_id), (2, True, None))
-        reviewer.assert_called_once_with(TASK, ARTIFACTS["a"])
+        self.assertEqual(reviewer.call_args_list, [mock.call(TASK, ARTIFACTS[k]) for k in "ab"])
+        self.assertEqual(result.reason, "all candidates rejected")
 
     def test_reviewer_cannot_introduce_candidate(self):
         with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_PANEL_INVALID):
@@ -250,6 +285,12 @@ class ScoringTests(unittest.TestCase):
         self.assertIsNone(result.winner_id)
         self.assertEqual(result.discarded_votes, 3)
         self.assertEqual(result.reason, arb.E_ARB_CARA_UNGROUNDED)
+
+    def test_vacuous_quotes_are_not_grounded(self):
+        for spans in ((), (" ",), ("return 0", "   "), ("\t",), (1,)):
+            result = arb.score_pairwise(ARTIFACTS, PANEL, [vote(spans=spans)])
+            self.assertEqual((result.winner_id, result.discarded_votes), (None, 1))
+            self.assertEqual(result.reason, arb.E_ARB_CARA_UNGROUNDED)
 
     def test_invalid_or_duplicate_unordered_pair_refused(self):
         for other in (replace(vote(), cand_a="b", cand_b="a"), replace(vote(), cand_b="a"),

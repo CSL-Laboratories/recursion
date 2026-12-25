@@ -136,7 +136,9 @@ class CodexAdapter(RouteAdapter):
     def __init__(self, *args, binary: str = "codex", daemon: dict | None = None, mode: str | None = None,
                  admission=None, require_admission: bool = False, serving_guard=None, blackboard=None,
                  arbitration=None, **kwargs) -> None:
-        if mode == "mcp-server" or isinstance(binary, str) and "mcp-server" in binary:
+        name = binary.replace("\\", "/").rsplit("/", 1)[-1].lower() if isinstance(binary, str) else ""
+        if (mode == "mcp-server" or isinstance(binary, str) and "mcp-server" in binary.split()
+                or name.removesuffix(".exe") == "codex-mcp-server"):
             from recursion_core.fleet.wire_admission import WireAdmissionError, E_WIRE_REMOVED_SURFACE
             raise WireAdmissionError(E_WIRE_REMOVED_SURFACE, "codex mcp-server is removed")
         super().__init__(*args, **kwargs)

@@ -1,10 +1,12 @@
 """Credential admission, single-flight prefix writes and broker-local secrets."""
 from __future__ import annotations
 
+import base64
 import enum
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -72,7 +74,11 @@ def compute_prefix_key(model: str, system: str, tools: Sequence[dict], cached_bl
     # Reuse the planner's normalized tool table and exact cached record boundaries.
     head, _, history, _ = partition(blocks).tiers
     tools_jcs = canonical(json.loads(head)["tools"])
-    return hashlib.sha256(model.encode() + system.encode() + tools_jcs + history).hexdigest()
+    h = hashlib.sha256(b"csl.prefix_key.v1\x00")
+    for part in (model.encode("utf-8"), system.encode("utf-8"), tools_jcs, history):
+        h.update(len(part).to_bytes(8, "big"))
+        h.update(part)
+    return h.hexdigest()
 
 
 class PrefixLeaderGate:
@@ -86,28 +92,41 @@ class PrefixLeaderGate:
         self._leaders = {}
         self.sticky_until = {}
 
+    def _prune_expired_leader(self, prefix_key):
+        leader = self._leaders.get(prefix_key)
+        if leader and self._clock() - leader[1] >= T_STREAM_S:
+            leader[0].set()
+            del self._leaders[prefix_key]
+            self._condition.notify_all()
+
     def begin_prefix_write(self, prefix_key: str, *, allow_wait: bool = False, timeout_s: float = T_STREAM_S,
                            requested_k: int = 1) -> bool:
         if requested_k != K_MAX:
             raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
         with self._condition:
+            self._prune_expired_leader(prefix_key)
             leader = self._leaders.get(prefix_key)
             if leader is None:
-                self._leaders[prefix_key] = threading.Event()
-                self.sticky_until[prefix_key] = self._clock() + GRACE_S
+                started = self._clock()
+                self._leaders[prefix_key] = threading.Event(), started
+                self.sticky_until[prefix_key] = started + GRACE_S
                 return True
             if not allow_wait:
                 raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
             # A subsequent writer has its own signal. It cannot strand this follower.
-            if not self._condition.wait_for(leader.is_set, timeout=max(0.0, timeout_s)):
-                raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "prefix leader timed out")
+            event, started = leader
+            remaining = T_STREAM_S - (self._clock() - started)
+            if not self._condition.wait_for(event.is_set, timeout=max(0.0, min(timeout_s, remaining))):
+                self._prune_expired_leader(prefix_key)
+                if not event.is_set():
+                    raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "prefix leader timed out")
             self.sticky_until[prefix_key] = self._clock() + GRACE_S
             return False
 
     def mark_cache_written(self, prefix_key):
         with self._condition:
             if prefix_key in self._leaders:
-                self._leaders[prefix_key].set()
+                self._leaders[prefix_key][0].set()
                 self.sticky_until[prefix_key] = self._clock() + GRACE_S
                 self._condition.notify_all()
 
@@ -118,6 +137,7 @@ class PrefixLeaderGate:
 
     def is_sticky(self, prefix_key):
         with self._condition:
+            self._prune_expired_leader(prefix_key)
             return prefix_key in self._leaders or self._clock() < self.sticky_until.get(prefix_key, 0)
 
 
@@ -145,6 +165,7 @@ class IdleSpendMeter:
             if type(tokens) is not int or tokens < 0:
                 raise ValueError("nonnegative whole tokens required")
             if self.idle and tokens:
+                self.idle_tokens += tokens
                 raise QuotaBrokerError(E_FLEET_IDLE_SPEND)
             self.active_tokens += tokens
 
@@ -160,47 +181,51 @@ class QuotaBroker(PrefixLeaderGate):
     forbid_oauth_store_access = staticmethod(forbid_oauth_store_access)
 
     def __init__(self, policy: PolicyLock | None = None, *, state_path: Path | None = None,
-                 restart_confirmed=False, override_card=None, clock=time.monotonic):
+                 override_card=None, override_approval=None, trusted_proposers=None, trusted_approvers=None,
+                 replay_ledger=None, clock=time.monotonic):
         super().__init__(clock=clock)
         self._lock = threading.RLock()
         self._kinds, self._states = {}, {}
-        self._policy = None
-        self._path = Path(state_path) if state_path is not None else None
         self.idle_meter = IdleSpendMeter(clock=clock)
-        self.set_policy(policy, restart_confirmed=restart_confirmed, override_card=override_card)
+        if state_path is None:
+            self._policy = PolicyLock(PolicyLock.PERSONAL_BYO if policy is None else policy)
+            return
+        from recursion_core.workspace import _durable_io as durable
+        from recursion_core.fleet.wire_admission import verify_override_approval
+
+        path, pid = Path(state_path), os.getpid()
+        forbid_oauth_store_access(path)
+        latch = durable.TaintLatch()
+        with durable.locked_ledger(path, latch) as state:
+            old = state.get("policy")
+            if state and old not in tuple(PolicyLock):
+                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "invalid persisted policy")
+            new = PolicyLock(policy if policy is not None else old or PolicyLock.PERSONAL_BYO)
+            if old is not None and old != new:
+                prior = state.get("pid")
+                if type(prior) is not int or prior <= 0 or prior == pid:
+                    raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "restart required to change policy")
+                try:
+                    ledger_path = getattr(replay_ledger, "_path", replay_ledger)
+                    if isinstance(ledger_path, Path) and ledger_path.resolve() == path.resolve():
+                        raise ValueError("separate replay ledger required")
+                    verify_override_approval(override_card, override_approval, expected_action="quota.policy_change",
+                                             expected_params={"from_policy": old, "to_policy": new.value},
+                                             trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
+                                             replay_ledger=replay_ledger)
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                    raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "unverified policy change") from exc
+            current = {"policy": new.value, "pid": pid}
+            if state != current:
+                durable.publish_ledger(path, current, latch, sync=durable.fsync_or_taint, replace=durable.replace_atomic)
+            self._policy = new
 
     @property
     def policy(self):
         return self._policy
 
-    def set_policy(self, policy, *, restart_confirmed=False, override_card=None):
-        from recursion_core.fleet.wire_admission import approved_override
-
-        def choose(old):
-            new = PolicyLock(policy if policy is not None else old or PolicyLock.PERSONAL_BYO)
-            changing = any(p is not None and p != new for p in (old, self._policy))
-            if changing and not (restart_confirmed is True and approved_override(override_card, require_verified=True)):
-                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED)
-            if new == PolicyLock.ENTERPRISE_COMMERCIAL and CredKind.CONSUMER_CLI in self._kinds.values():
-                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "restart without consumer credentials")
-            return new
-
-        with self._lock:
-            if self._path is None:
-                self._policy = choose(self._policy)
-                return
-            from recursion_core.workspace import _durable_io as durable
-            forbid_oauth_store_access(self._path)
-            latch = durable.TaintLatch()
-            with durable.locked_ledger(self._path, latch) as state:
-                old = state.get("policy")
-                if state and old not in tuple(PolicyLock):
-                    raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "invalid persisted policy")
-                new = choose(old)
-                if new != old:
-                    durable.publish_ledger(self._path, {"policy": new.value}, latch,
-                                           sync=durable.fsync_or_taint, replace=durable.replace_atomic)
-                self._policy = new
+    def set_policy(self, policy, **kwargs):
+        raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "policy lock is immutable on a running broker")
 
     def register_credential(self, cred_id: str, kind: CredKind):
         kind = CredKind(kind)
@@ -269,11 +294,33 @@ class QuotaBroker(PrefixLeaderGate):
     def record_throttle(self, cred_id, status_code, retry_after_s=0.0):
         with self._lock:
             state = self._state(cred_id)
+            self.release_slot(cred_id)
+            if (type(retry_after_s) not in (int, float) or retry_after_s < 0
+                    or retry_after_s > sys.float_info.max or not math.isfinite(retry_after_s)):
+                raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "invalid retry_after_s")
             if status_code in (429, 529, "overload", "overloaded"):
                 state.cwnd = max(state.floor, state.cwnd / 2.0)
-                delay = retry_after_s if type(retry_after_s) in (int, float) else 0.0
-                state.retry_after_until = max(state.retry_after_until, self._clock() + max(0.0, delay))
-            self.release_slot(cred_id)
+                state.retry_after_until = max(state.retry_after_until, self._clock() + retry_after_s)
+
+
+def _contains_secret(result, secret):
+    forms = (secret, base64.b64encode(secret), base64.urlsafe_b64encode(secret))
+    hex_bytes = secret.hex().encode("ascii")
+    pending, visited = [result], set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            item = item.encode("utf-8", "surrogatepass")
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            raw = bytes(item)
+            if hex_bytes in raw.lower() or any(form in raw for form in forms):
+                return True
+        elif isinstance(item, (dict, list, tuple, set, frozenset)) and id(item) not in visited:
+            visited.add(id(item))
+            pending.extend(item)
+            if isinstance(item, dict):
+                pending.extend(item.values())
+    return False
 
 
 T = TypeVar("T")
@@ -317,6 +364,6 @@ class SecretBroker:
             except KeyError:
                 raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL) from None
             result = fn(secret)
-            if result is secret or isinstance(result, (bytes, bytearray, memoryview)) and result == secret:
-                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "raw secret returned")
+            if _contains_secret(result, secret):
+                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "secret material returned")
             return result

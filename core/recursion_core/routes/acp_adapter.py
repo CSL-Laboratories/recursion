@@ -38,7 +38,7 @@ def validate_mcp_causal_request(headers, body, *, transport_kind: str = "loopbac
                                 stateless: bool = False) -> dict:
     fields = {k.lower(): v for k, v in headers.items() if isinstance(k, str)} if isinstance(headers, Mapping) else {}
     if (transport_kind not in ("loopback", "unix_socket") or not isinstance(session_id, str)
-            or not session_id.strip() or fields.get("mcp-session-id", session_id) != session_id
+            or not session_id.strip() or fields.get("mcp-session-id") != session_id
             or stateless or isinstance(body, dict) and body.get("stateless")):
         raise AcpError(E_ACP_STATELESS_CAUSAL, "Local session required", http_status=400,
                        rpc_error={"code": -32600, "data": {"reason": "stateless_refused"}})
@@ -57,12 +57,58 @@ def _initialize(version):
     return dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion=version, clientCapabilities={}))
 
 
+def probe_capabilities(anchored, adapter_name, pinned_schema_epoch, runner, handshake_fn, timeout_s):
+    import hashlib
+    stage = wire.E_WIRE_VERSION
+    try:
+        if runner:
+            anchored.verify_unchanged()
+            version = runner([anchored.exec_path, "--version"])
+            anchored.verify_unchanged()
+        else:
+            version = probe_stdio(anchored, adapter_name, timeout_s, version=True)
+        if getattr(version, "returncode", 0):
+            raise wire.WireAdmissionError(stage)
+        version = getattr(version, "stdout", version)
+        if isinstance(version, bytes):
+            version = version.decode()
+        if not isinstance(version, str) or not version.strip():
+            raise wire.WireAdmissionError(stage)
+        stage = wire.E_WIRE_HANDSHAKE
+        if handshake_fn:
+            anchored.verify_unchanged()
+            response = handshake_fn(anchored.exec_path)
+            anchored.verify_unchanged()
+        else:
+            response = probe_stdio(anchored, adapter_name, timeout_s)
+        if (not isinstance(response, dict) or not response or "error" in response
+                or response.get("ok", True) is not True or response.get("handshake_ok", True) is not True):
+            raise wire.WireAdmissionError(stage)
+        result = response.get("result", response)
+        schema = result.get("schema", result.get("agentCapabilities", result.get("capabilities", result)))
+        if not isinstance(schema, dict):
+            raise wire.WireAdmissionError(stage)
+        stage = wire.E_WIRE_SCHEMA_EPOCH
+        epoch = hashlib.sha256(wire._canonicalize_bytes(schema)).hexdigest()
+        if epoch != pinned_schema_epoch:
+            raise wire.WireAdmissionError(stage)
+    except wire.WireAdmissionError:
+        raise
+    except Exception as exc:
+        raise wire.WireAdmissionError(stage) from exc
+    return wire.ProbeReport(adapter_name, str(anchored.path), anchored.digest, version.strip(), True, epoch)
+
+
 def probe_stdio(path, adapter_name, timeout_s, *, version=False):
     """Use only identification and initialization commands, with no inherited credentials."""
     import subprocess
     import tempfile
     from pathlib import Path
 
+    if not isinstance(path, wire.AnchoredBinary):
+        with wire.open_binary_anchored(path) as anchored:
+            return probe_stdio(anchored, adapter_name, timeout_s, version=version)
+    anchored = path
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP") if k in os.environ}
     env.update(DISABLE_AUTOUPDATER="1", DISABLE_TELEMETRY="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
     with tempfile.TemporaryDirectory() as scratch:
@@ -70,8 +116,12 @@ def probe_stdio(path, adapter_name, timeout_s, *, version=False):
 
         def run(args, request=None):
             data = "" if request is None else json.dumps(request) + "\n"
-            return subprocess.run([path, *args], input=data, capture_output=True, encoding="utf-8", env=env,
-                                  cwd=scratch, timeout=timeout_s, check=True).stdout
+            anchored.verify_unchanged()
+            result = subprocess.run([anchored.exec_path, *args], pass_fds=anchored.pass_fds, input=data,
+                                    capture_output=True, encoding="utf-8", env=env, cwd=scratch,
+                                    timeout=timeout_s, check=True)
+            anchored.verify_unchanged()
+            return result.stdout
 
         if version:
             return run(["--version"])
@@ -153,14 +203,15 @@ class AcpSession:
         if self.reader is None:
             return None
         if hasattr(self.reader, "readline"):
-            line = self.reader.readline(wire.MAX_FRAME_BYTES + 1)
+            line = self.reader.readline(wire.MAX_FRAME_BYTES + 2)
         else:
             line = next(self.reader, None)
         if line is None or line in ("", b""):
             return None
         if isinstance(line, (str, bytes)):
             try:
-                line = _read_message(line)
+                raw = line.encode("utf-8") if isinstance(line, str) else line
+                line = _read_message(raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n"))
             except ValueError as exc:
                 raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION) from exc
         if not isinstance(line, dict) or line.get("jsonrpc") != "2.0":
@@ -209,14 +260,17 @@ class AcpAdapter:
 
     def start(self, slot: wire.SpawnSlot) -> AcpSession:
         session = AcpSession(writer=self.writer)
-        if self.launcher is not None:
-            report = self.probe()
-            spec = wire.prepare_wire_spawn([report.binary_path], slot=slot)
-            session.process = self.launcher(spec, slot)
-            session.reader, session.writer = session.process.stdout, session.process.stdin
-        elif self.reader is not None:
-            session.reader = self.reader if hasattr(self.reader, "readline") else iter(self.reader)
         try:
+            if self.launcher is not None:
+                with wire.open_binary_anchored(self.binary_path) as anchored:
+                    wire._probe_anchored(anchored, adapter_name=self.name, pinned_fingerprints=self.pinned_fingerprints,
+                                         pinned_schema_epoch=self.pinned_schema_epoch, **self.probe_options)
+                    spec = wire.prepare_wire_spawn([anchored.exec_path], slot=slot, pass_fds=anchored.pass_fds)
+                    anchored.verify_unchanged()
+                    session.process = self.launcher(spec, slot)
+                session.reader, session.writer = session.process.stdout, session.process.stdin
+            elif self.reader is not None:
+                session.reader = self.reader if hasattr(self.reader, "readline") else iter(self.reader)
             self.initialize(session)
             session.write(dict(jsonrpc="2.0", id=2, method="session/new", params=dict(cwd=slot.workdir, mcpServers=[])))
             session_id = self._result(session, 2).get("sessionId")

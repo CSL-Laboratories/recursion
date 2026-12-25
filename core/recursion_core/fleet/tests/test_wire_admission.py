@@ -20,7 +20,7 @@ from recursion_core.approvals import effect_card
 from recursion_core.events.plane_a_telemetry import NullTelemetry
 from recursion_core.events.split_plane import SplitPlane
 from recursion_core.fleet import wire_admission as wire
-from recursion_core.fleet.tests.test_taint_airlock import public_key, verified_override
+from recursion_core.fleet.tests.test_taint_airlock import public_key, signed_override
 from recursion_core.plugin_host import shm_ring
 from recursion_core.plugin_security import signing
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
@@ -50,7 +50,7 @@ from pathlib import Path
 failure = {failure!r}
 data = sys.stdin.read()
 args = sys.argv[1:]
-with Path(__file__).with_name("calls").open("a", encoding="utf-8") as log:
+with Path(__file__).resolve().with_name("calls").open("a", encoding="utf-8") as log:
     print(json.dumps([args, data]), file=log)
 if args == ["--version"] and not data:
     print(" " if failure == "version" else "  fixture 1.2.3  ")
@@ -143,16 +143,118 @@ class ProbeTests(WireCase):
         self.assertFalse((self.root / "calls").exists())
 
     def test_new_pin_requires_verified_matching_approval(self):
-        def override(pin, decision="approve"):
-            return verified_override(self.root / "ledger", "wire.pin", {"fingerprint": pin}, decision)
-
-        for card in (override("f" * 64), override(self.pin, "deny"),
-                     dict(decision="approve", fingerprint=self.pin),
-                     dict(verified=False, decision="approve", fingerprint=self.pin)):
-            self.refused(wire.E_WIRE_FINGERPRINT, self.probe, pinned_fingerprints=set(), override_card=card)
+        action = "wire.fingerprint_override"
+        params = dict(adapter_name="acp", fingerprint=self.pin)
+        ledger = self.root / "ledger"
+        valid = signed_override(ledger, action, params)
+        for evidence in (
+            dict(override_card={"verified": True, "effect": {"params": params}}),
+            dict(override_card={"decision": "approve", "fingerprint": self.pin}),
+            signed_override(ledger, action, dict(params, fingerprint="f" * 64)),
+            signed_override(ledger, action, dict(params, adapter_name="codex")),
+            signed_override(ledger, action, params, "deny"),
+            signed_override(ledger, "wire.pin", params),
+            signed_override(ledger, action, params, gate_kind="process"),
+            dict(valid, override_card=dict(valid["override_card"], signatures=[])),
+            dict(valid, override_card=dict(valid["override_card"], verified=True)),
+            dict(valid, override_approval={"decision": "approve"}),
+            dict(valid, override_approval=None), dict(valid, replay_ledger=None),
+            dict(valid, trusted_proposers={}), dict(valid, trusted_approvers={}),
+        ):
+            self.refused(wire.E_WIRE_FINGERPRINT, self.probe, pinned_fingerprints=set(), **evidence)
         self.assertFalse((self.root / "calls").exists())
-        result = self.probe(pinned_fingerprints=set(), override_card=override(self.pin))
+        result = self.probe(pinned_fingerprints=set(), **valid)
         self.assertEqual(result.binary_sha256, self.pin)
+        self.refused(wire.E_WIRE_FINGERPRINT, self.probe, pinned_fingerprints=set(), **valid)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_anchor_stays_open_during_version_and_handshake(self):
+        stages = []
+
+        def check(path):
+            stages.append(path)
+            if IS_REAL_WINDOWS:
+                self.assertEqual(path, str(self.binary))
+                with self.assertRaises(PermissionError):
+                    self.binary.open("r+b").close()
+                with self.assertRaises(PermissionError):
+                    self.binary.rename(self.root / "moved")
+            else:
+                self.assertTrue(os.path.samefile(path, self.binary))
+                if os.name == "posix" and Path("/proc/self/fd").is_dir():
+                    self.assertTrue(path.startswith("/proc/self/fd/"))
+                    os.fstat(int(path.rsplit("/", 1)[1]))
+
+        def version(argv):
+            check(argv[0])
+            self.assertEqual(argv[1], "--version")
+            return "1"
+
+        def handshake(path):
+            check(path)
+            return {"schema": SCHEMA}
+
+        self.probe(runner=version, handshake_fn=handshake)
+        self.assertEqual(stages, [stages[0]] * 2)
+        self.binary.rename(self.root / "released")
+
+    def test_live_path_replacement_is_locked_or_detected(self):
+        other = self.root / "replacement"
+        other.write_bytes(b"replacement")
+        if IS_REAL_WINDOWS:
+            with wire.open_binary_anchored(self.binary) as anchored:
+                self.assertIsNone(anchored.fd)
+                self.assertEqual(anchored.pass_fds, ())
+                with self.assertRaises(PermissionError):
+                    other.replace(self.binary)
+                anchored.verify_unchanged()
+            other.replace(self.binary)
+        else:
+            def replace_during_version(argv):
+                other.replace(self.binary)
+                if argv[0].startswith("/proc/self/fd/"):
+                    self.assertEqual(hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(), self.pin)
+                return "1"
+
+            handshake = mock.Mock()
+            self.refused(wire.E_WIRE_FINGERPRINT, self.probe, runner=replace_during_version, handshake_fn=handshake)
+            handshake.assert_not_called()
+        self.assertNotEqual(wire.hash_binary_anchored(self.binary), self.pin)
+
+    def test_anchor_detects_swapped_identity_during_probe(self):
+        other = self.root / "other"
+        other.write_bytes(self.binary.read_bytes())
+        different = os.lstat(other)
+        handshake = mock.Mock(return_value={"schema": SCHEMA})
+        real_lstat = os.lstat
+        swapped = False
+
+        def version(argv):
+            nonlocal swapped
+            swapped = True
+            return "1"
+
+        def inspect(path, *args, **kwargs):
+            if swapped and Path(path) == self.binary:
+                return different
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=inspect):
+            self.refused(wire.E_WIRE_FINGERPRINT, self.probe, runner=version, handshake_fn=handshake)
+        handshake.assert_not_called()
+
+    def test_fd_fallback_detects_rewrite_even_with_same_inode_and_size(self):
+        # Exercise the unlocked descriptor branch on every host.
+        with mock.patch.dict(sys.modules, ctypes=types.SimpleNamespace()):
+            with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_FINGERPRINT):
+                with wire.open_binary_anchored(self.binary) as anchored:
+                    self.assertTrue(os.path.samestat(os.fstat(anchored.fd), os.lstat(self.binary)))
+                    self.assertEqual(anchored.digest, self.pin)
+                    self.assertEqual(anchored.pass_fds, () if anchored.exec_path == str(self.binary) else (anchored.fd,))
+                    self.binary.write_bytes(b"x" * self.binary.stat().st_size)
+                    anchored.verify_unchanged()
+            with self.assertRaises(OSError):
+                os.fstat(anchored.fd)
 
     def test_version_handshake_and_epoch_fail_at_distinct_stages(self):
         for failure, code, count in (("version", wire.E_WIRE_VERSION, 1),
@@ -225,17 +327,60 @@ class AdmissionTests(WireCase):
 
     def test_crossover_evidence_at_threshold(self):
         self.assertTrue(wire.check_crossover(1))
-        record = dict(schema="csl.savi-decision/v1", e_value=20, alpha=0.05)
-        for evidence in (None, dict(record, e_value=19.999), dict(record, schema="unrelated"),
-                         dict(record, alpha=0), dict(record, e_value=float("inf"))):
-            self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 2, savi_record=evidence)
-        for value in (20, 21):
-            self.assertTrue(wire.check_crossover(3, savi_record=dict(record, e_value=value)))
-        with tempfile.TemporaryDirectory() as tmp:
-            card = verified_override(Path(tmp) / "ledger", "wire.crossover", {"agent_count": 3})
-            self.assertTrue(wire.check_crossover(3, override_card=card))
+        record = dict(schema="csl.savi-decision/v1", gate="g", verdict="PASS", e_value_str="20.0")
+        for evidence in (None, {}, dict(record, schema="unrelated"), dict(record, e_value_str="1.5", alpha="0.9"),
+                         dict(record, verdict="FAIL", e_value_str="25.0"), dict(record, verdict="CONTINUE"),
+                         dict(record, gate=" "), dict(record, e_plus=19), dict(record, e_value=True),
+                         dict(record, alpha=0.05), dict(record, extra=True), dict(record, candidate_id=0),
+                         *({k: v for k, v in record.items() if k != missing} for missing in record),
+                         *(dict(record, e_value_str=v) for v in ("19.999", "nan", "inf", "-1", True, 25, " 25.0"))):
+            with self.subTest(evidence=evidence):
+                self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 2, savi_record=evidence)
+        for alpha in (0, 1, True, "0.05", float("nan"), float("inf")):
+            self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 2, savi_record=record, alpha=alpha)
+        self.assertTrue(wire.check_crossover(2, savi_record=record, alpha=0.05))
+        self.assertTrue(wire.check_crossover(3, savi_record=dict(record, candidate_id="a", e_value=20, e_plus=20)))
+        self.assertTrue(wire.check_crossover(3, savi_record=dict(record, e_value_str="21.0")))
         for count in (True, 0, -2, 1.5):
             self.refused(wire.E_WIRE_ADMISSION, wire.check_crossover, count)
+
+    def test_crossover_override_pins_scope_signers_and_nonce(self):
+        controller = wire.FleetAdmissionController()
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ledger"
+        action = "wire.crossover_override"
+        valid = signed_override(effect_card.ApprovalReplayGate(ledger), action, {"agent_count": 3})
+        other = signed_override(ledger, action, {"agent_count": 3})
+        for bad in (dict(override_card={"decision": "approve"}), dict(override_card={"verified": True}),
+                    dict(valid, trusted_proposers=other["trusted_proposers"]),
+                    dict(valid, trusted_approvers=other["trusted_approvers"]),
+                    dict(valid, override_approval=other["override_approval"]),
+                    dict(valid, replay_ledger=object()), signed_override(ledger, action, {"agent_count": 4})):
+            self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 3, **bad)
+            self.refused(wire.E_WIRE_CROSSOVER, controller.admit_turn, "codex", agent_count=3, **bad)
+        self.assertFalse(ledger.exists())
+        self.assertTrue(controller.admit_turn("codex", agent_count=3, **valid).admitted)
+        self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 3, **valid)
+        self.assertTrue(wire.check_crossover(3, **other))
+        self.refused(wire.E_WIRE_CROSSOVER, controller.admit_turn, "codex", agent_count=3, **other)
+
+    def test_override_lifetime_and_exact_parameter_types(self):
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ledger"
+        action, params = "wire.crossover_override", {"agent_count": 3}
+        for issued, approved, ttl in ((1, 400_000, 100), (400_001, 400_001, 100),
+                                      (400_000, 399_999, 100), (399_995, 399_996, 2)):
+            bad = signed_override(ledger, action, params, issued_at_ms=issued, approval_ms=approved, ttl_ms=ttl)
+            with mock.patch.object(wire.time, "time_ns", return_value=400_000_000_000):
+                self.refused(wire.E_WIRE_CROSSOVER, wire.check_crossover, 3, **bad)
+        options = signed_override(ledger, "wire.test", {"n": 1}, issued_at_ms=1, approval_ms=2)
+        card = options.pop("override_card")
+        approval = json.loads(options.pop("override_approval"))
+        with self.assertRaises(ValueError):
+            wire.verify_override_approval(card, approval, expected_action="wire.test", expected_params={"n": True},
+                                          now_ms=3, **options)
+        result = wire.verify_override_approval(effect_card.jcs_bytes(card), approval, expected_action="wire.test",
+                                               expected_params={"n": 1}, now_ms=3, **options)
+        self.assertIsInstance(result, effect_card.EffectApproval)
+        self.assertEqual(result.decision, "approve")
 
     def test_aiflow_concurrency_and_queue_limits(self):
         self.assertEqual(wire.Q_MAX, 64)
@@ -247,11 +392,40 @@ class AdmissionTests(WireCase):
             self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", **opts)
             for decision in active:
                 controller.release_turn(decision)
-        controller.queued = 63
+        for i in range(63):
+            controller.enqueue_turn(str(i))
         decision = controller.admit_turn("acp")
         controller.release_turn(decision)
-        controller.queued = 64
+        controller.enqueue_turn("63")
+        self.assertEqual(controller.queued, 64)
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.enqueue_turn, "overflow")
         self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp")
+        self.assertEqual([controller.dequeue_turn() for _ in range(64)], list(map(str, range(64))))
+        self.assertEqual(controller.queued, 0)
+        self.assertIsNone(controller.dequeue_turn())
+
+    def test_authoritative_capacity_and_finite_window(self):
+        self.assertEqual(wire.T_MAX, 8)
+        for opts in (dict(t_max=9), dict(t_max=0), dict(t_max=True), dict(q_max=65), dict(q_max=0)):
+            self.refused(wire.E_WIRE_BACKPRESSURE, wire.FleetAdmissionController, **opts)
+        controller = wire.FleetAdmissionController()
+        for invalid in (float("inf"), float("-inf"), float("nan"), -1, True, "1", 10**400):
+            self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", cwnd_sum=invalid)
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", t_max=1000)
+        active = [controller.admit_turn("acp", cwnd_sum=100) for _ in range(8)]
+        self.assertEqual(controller.inflight, len(active))
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", cwnd_sum=100)
+        broker = mock.Mock()
+        broker.cwnd_sum.return_value = 1
+        controller = wire.FleetAdmissionController(t_max=2, q_max=1, quota_broker=broker)
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", t_max=3)
+        active = controller.admit_turn("acp", cwnd_sum=0)
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", cwnd_sum=100)
+        broker.cwnd_sum.return_value = 2
+        self.assertTrue(controller.admit_turn("acp").admitted)
+        controller.release_turn(active)
+        controller.enqueue_turn("first")
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.enqueue_turn, "second")
 
     def test_probe_report_cannot_spend_or_cross_adapters(self):
         controller = wire.FleetAdmissionController()

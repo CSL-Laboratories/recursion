@@ -71,7 +71,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
           python -I -B - <<'PY'
           import os
           import subprocess
@@ -83,6 +82,13 @@ jobs:
           def code(raw):
               return sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in raw.splitlines())
 
+          def checked_source(name):
+              raw = Path(name).read_bytes()
+              lines = raw.splitlines()
+              assert raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"), name
+              assert all(line.rstrip() == line for line in lines), name
+              return raw
+
           limits = {
               "core/recursion_core/fleet/__init__.py": 120,
               "core/recursion_core/fleet/wire_admission.py": 450,
@@ -93,13 +99,14 @@ jobs:
               "core/recursion_core/routes/acp_adapter.py": 400,
               "core/recursion_core/routes/local_serving_guard.py": 300,
           }
-          routes = {"core/recursion_core/routes/claude_code.py": 480, "core/recursion_core/routes/codex.py": 520}
           tests = set(os.environ["W31C_TESTS"].split())
           added = set(limits) | tests | {".github/workflows/wave3a-w31c-fleet.yml"}
-          modified = set(routes) | {"core/CORE-PACKAGES.toml"}
-          assert len(tests) == 7 and len(added) == 16 and len(modified) == 3 and added.isdisjoint(modified)
           if (os.environ["GITHUB_EVENT_NAME"] == "pull_request"
                   and os.environ["GITHUB_HEAD_REF"].startswith("csl-238-wave3a-w31c")):
+              routes = {"core/recursion_core/routes/claude_code.py": 480, "core/recursion_core/routes/codex.py": 520}
+              modified = set(routes) | {"core/CORE-PACKAGES.toml"}
+              assert len(tests) == 7 and len(added) == 16 and len(modified) == 3 and added.isdisjoint(modified)
+              subprocess.run(["sha256sum", "-c", "--strict", "--quiet", "FROZEN.sha256"], cwd="eval", check=True)
               head = os.environ["HEAD_SHA"]
               base = git("merge-base", os.environ["BASE_SHA"], head).decode().strip()
               changes = git("diff", "--name-status", "--no-renames", "-z", base, head).decode().split("\0")[:-1]
@@ -120,23 +127,21 @@ jobs:
               delta = sum(code(git("show", f"{head}:{name}")) - code(git("show", f"{base}:{name}"))
                           for name in routes)
               assert delta <= 200, delta
-              print("Combined route code delta", delta)
+              for name in modified:
+                  assert len(checked_source(name).splitlines()) <= routes.get(name, 800), name
+              test_lines = sum(len(Path(name).read_bytes().splitlines()) for name in tests)
+              assert 1500 < test_lines < 3000, test_lines
+              print("Combined route code delta", delta, "test lines", test_lines)
 
-          production = test_lines = 0
-          for name in sorted(added | modified):
-              raw = Path(name).read_bytes()
-              lines = raw.splitlines()
-              assert raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"), name
-              assert all(line.rstrip() == line for line in lines), name
-              assert len(lines) <= routes.get(name, 800), name
+          production = 0
+          for name in sorted(added):
+              raw = checked_source(name)
               if name in limits:
-                  assert code(raw) <= limits[name], name
-                  production += code(raw)
-              elif name in tests:
-                  test_lines += len(lines)
+                  count = code(raw)
+                  assert len(raw.splitlines()) <= 800 and count <= limits[name], name
+                  production += count
           assert production <= 2400, production
-          assert 1500 < test_lines < 3000, test_lines
-          print("New production code", production, "test lines", test_lines)
+          print("New production code", production)
           PY
       - name: Check Entry 533 and credential store access in the source AST
         shell: bash

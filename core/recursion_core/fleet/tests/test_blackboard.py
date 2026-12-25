@@ -84,6 +84,35 @@ class BoardTests(unittest.TestCase):
         with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
             lock.check_egress("agent:b", channel="route", target_ref="other")
 
+    def test_reader_taint_survives_parentless_append_and_lease_reissue(self):
+        board = self.board
+        x = self.fact(self.a, labels=air.UNTRUSTED_WEB)
+        self.fact(self.a, labels=air.TOOL_OUTPUT)
+        source, = board.read_since(limit=1, reader=self.b.author)
+        self.assertEqual(board.agent_taint(self.b.author), air.UNTRUSTED_WEB)
+        board.read_since(since_id=x, reader=self.b.author)
+        mask = air.TOOL_OUTPUT | air.UNTRUSTED_WEB
+        self.assertEqual(board.agent_taint(self.b.author), mask)
+        board.revoke_lease(self.b)
+        lease = board.issue_lease(self.b.author)
+        y = board.append("fact", lease.author, source["body"], lease=lease, parent_ids=(), taint_labels=0)
+        self.assertEqual(board.effective_taint(y), mask)
+        self.assertEqual(board.conn.execute("SELECT labels FROM bb_taint WHERE entry_id=?", (y,)).fetchall(), [(mask,)])
+        lock = air.TaintAirlock()
+        with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
+            lock.check_egress("agent:c", channel="tool", target_ref="sink", blackboard=board, lineage_ids=(y,))
+
+    def test_board_reader_fenced_on_late_quarantine(self):
+        x = self.fact(self.a)
+        self.board.read_since(reader=self.b.author)
+        system = self.board.issue_lease("host:security")
+        event = air.TaintAirlock().quarantine_tainted_entry(self.board, x, labels=1, system_lease=system)
+        self.assertEqual(event.fenced_agents, (self.b.author,))
+        self.refused(bb.E_BB_FENCED, self.fact, self.b)
+        self.refused(bb.E_BB_FENCED, self.board.claim, "x", self.b.author, 1, lease=self.b)
+        self.board.fence_agents([system.author])
+        self.refused(bb.E_BB_FENCED, self.board.append, "retraction", system.author, {}, lease=system)
+
     def test_multi_parent_join_with_shared_ancestor(self):
         root = self.fact(self.a)
         web = self.fact(self.a, root, labels=air.UNTRUSTED_WEB)
@@ -167,7 +196,9 @@ class BoardTests(unittest.TestCase):
         def compete(index):
             ready.wait()
             try:
-                return boards[index].claim("file", f"agent:{index}", 20)
+                board = boards[index]
+                agent = f"agent:{index}"
+                return board.claim("file", agent, 20, lease=board.issue_lease(agent))
             except bb.BlackboardError as exc:
                 return exc.code
 
@@ -181,9 +212,10 @@ class BoardTests(unittest.TestCase):
                                            holder=f"agent:{winner}", claim_epoch=1))
         self.now += 21
         successor = f"agent:{1-winner}"
-        self.assertEqual(boards[1].claim("file", successor, 20), 2)
-        self.refused(bb.E_BB_CLAIM_CONFLICT, boards[0].release_claim, "file", f"agent:{winner}")
-        self.assertEqual(boards[0].release_claim("file", successor), 3)
+        self.assertEqual(boards[1].claim("file", successor, 20, lease=boards[1].issue_lease(successor)), 2)
+        old = f"agent:{winner}"
+        self.refused(bb.E_BB_CLAIM_CONFLICT, boards[0].release_claim, "file", old, lease=boards[0].issue_lease(old))
+        self.assertEqual(boards[0].release_claim("file", successor, lease=boards[0].issue_lease(successor)), 3)
         audits = [entry["body"] for entry in boards[1].read_since()]
         self.assertEqual([audit["operation"] for audit in audits], ["claim", "claim", "release"])
         self.assertEqual([audit["claim_epoch"] for audit in audits], [1, 2, 3])
@@ -192,40 +224,104 @@ class BoardTests(unittest.TestCase):
         board = self.board
         with self.assertRaisesRegex(RuntimeError, "rollback"):
             with board.transaction():
-                board.claim("one", "agent:a", 100)
+                board.claim("one", "agent:a", 100, lease=self.a)
                 self.assertEqual(board.read_since()[0]["type"], "claim_audit")
                 raise RuntimeError("rollback")
         self.assertEqual(board.read_since(), [])
         self.assertEqual(board.conn.execute("SELECT * FROM bb_claim").fetchall(), [])
         with mock.patch.object(board, "_audit", side_effect=RuntimeError("audit unavailable")):
             with self.assertRaisesRegex(RuntimeError, "audit unavailable"):
-                board.claim("one", "agent:a", 100)
-        self.assertEqual(board.claim("one", "agent:b", 100), 1)
+                board.claim("one", "agent:a", 100, lease=self.a)
+        self.assertEqual(board.claim("one", "agent:b", 100, lease=self.b), 1)
 
     def test_claim_revocation_is_scoped_and_audited(self):
         board = self.board
-        for path, holder in (("one", "a"), ("two", "a"), ("three", "b")):
-            board.claim(path, holder, 50)
-        self.assertEqual(board.revoke_claims_for_holders(["a"]), 2)
-        self.assertEqual(board.revoke_claims_for_holders(["a"]), 0)
+        for path, lease in (("one", self.a), ("two", self.a), ("three", self.b)):
+            board.claim(path, lease.author, 50, lease=lease)
+        self.assertEqual(board.revoke_claims_for_holders([self.a.author]), 2)
+        self.assertEqual(board.revoke_claims_for_holders([self.a.author]), 0)
         self.assertEqual([e["body"]["operation"] for e in board.read_since(3)], ["revoke", "revoke"])
-        self.refused(bb.E_BB_CLAIM_CONFLICT, board.claim, "three", "a", 50)
-        self.assertEqual(board.claim("one", "b", 50), 3)
+        self.refused(bb.E_BB_CLAIM_CONFLICT, board.claim, "three", self.a.author, 50, lease=self.a)
+        self.assertEqual(board.claim("one", self.b.author, 50, lease=self.b), 3)
 
     def test_scalemas_allows_only_first_four_ranked_agents(self):
-        ranking = ["f", "e", "d", "c", "b", "a"]
-        opts = dict(active_agents=6, selected_agents=ranking)
-        for holder in ranking[:4]:
-            self.assertEqual(self.board.claim(holder, holder, 50, **opts), 1)
-        for holder in (*ranking[4:], "absent"):
-            self.refused(bb.E_BB_READONLY_AGENT, self.board.claim, holder, holder, 50, **opts)
-        self.assertEqual(len(self.board.read_since()), 4)
-        self.assertEqual(self.board.claim("small", "a", 50, active_agents=4), 1)
+        board = self.board
+        self.assertEqual(bb.SCALEMAS_TOP_K, 4)
+        leases = [self.a, self.b, *(board.issue_lease("agent:" + name) for name in "fedc")]
+        fifth = leases[4]
+        self.refused(bb.E_BB_READONLY_AGENT, board.claim, "fifth", fifth.author, 50, lease=fifth)
+        self.assertEqual(board.claim("first", self.a.author, 50, lease=self.a), 1)
+        ranking = [lease.author for lease in reversed(leases)]
+        self.refused(bb.E_BB_LEASE, board.set_scalemas_ranking, ranking, host_lease=self.a)
+        host = board.issue_lease("host:rank")
+        board.set_scalemas_ranking(ranking, host_lease=host)
+        ranking.clear()
+        for lease in leases[2:]:
+            self.assertEqual(board.claim(lease.author, lease.author, 50, lease=lease), 1)
+        for lease in leases[:2]:
+            self.refused(bb.E_BB_READONLY_AGENT, board.claim, "denied", lease.author, 50, lease=lease)
+        self.assertEqual(board.claim("admin", host.author, 50, lease=host), 1)
+        board.revoke_lease(host)
+        self.refused(bb.E_BB_LEASE, board.set_scalemas_ranking, [], host_lease=host)
+        board.set_scalemas_ranking([self.b.author], host_lease=board.issue_lease("human:owner"))
+        self.assertEqual(board.claim("human-ranked", self.b.author, 50, lease=self.b), 1)
 
-    def dispatch(self, name, args, *, session="s", headers=None, stateless=False):
-        fields = {"Mcp-Method": "tools/call", "Mcp-Name": name, "Mcp-Protocol-Version": "2026-07-28"}
+    def test_scalemas_counts_distinct_live_current_epoch_authors_only(self):
+        board = self.board
+        for _ in range(4):
+            board.issue_lease("agent:a")
+        short = board.issue_lease("agent:z", ttl_ms=10)
+        board.issue_lease("agent:y")
+        last = board.issue_lease("agent:x")
+        self.now = short.expires_at_ms
+        self.refused(bb.E_BB_READONLY_AGENT, board.claim, "last", last.author, 1, lease=last)
+        self.now += 1
+        self.assertEqual(board.claim("last", last.author, 1, lease=last), 1)
+        board.advance_epoch()
+        fresh = board.issue_lease("agent:new")
+        self.assertEqual(board.claim("other", fresh.author, 1, lease=fresh), 1)
+        self.refused(bb.E_BB_LEASE, board.release_claim, "last", last.author, lease=last)
+
+    def dispatch(self, name, args, *, session="s", headers=None, stateless=False, lease=...):
+        fields = {"Mcp-Method": "tools/call", "Mcp-Name": name, "Mcp-Protocol-Version": "2026-07-28",
+                  "Mcp-Session-Id": session}
         body = dict(method="tools/call", params=dict(name=name, arguments=args), stateless=stateless)
-        return self.board.handle_mcp_tool(fields | (headers or {}), body, session_id=session, lease=self.a)
+        return self.board.handle_mcp_tool(fields | (headers or {}), body, session_id=session,
+                                          lease=self.a if lease is ... else lease)
+
+    def test_claim_and_release_require_matching_leases_direct_and_mcp(self):
+        board = self.board
+        release = dict(path_key="work", holder=self.a.author)
+        claim = dict(release, lease_ms=120)
+        self.refused(bb.E_BB_LEASE, board.claim, **claim)
+        self.assertEqual(board.claim(lease=self.a, **claim), 1)
+        self.refused(bb.E_BB_LEASE, board.release_claim, **release)
+        revoked = board.issue_lease(self.a.author)
+        board.revoke_lease(revoked)
+        expired = board.issue_lease(self.a.author, ttl_ms=1)
+        self.now += 2
+        for lease in (None, self.b, expired, revoked, dataclasses.replace(self.a, lease_id="wrong")):
+            for name, fn, args in (("bb.claim", board.claim, claim), ("bb.release", board.release_claim, release)):
+                self.refused(bb.E_BB_LEASE, fn, lease=lease, **args)
+                self.refused(bb.E_BB_LEASE, self.dispatch, name, args, lease=lease)
+                self.assertFalse(board.conn.in_transaction)
+        self.assertEqual(len(board.read_since()), 1)
+        self.assertEqual(self.dispatch("bb.release", release), 2)
+
+    def test_mcp_cannot_inject_selection_or_reader_identity(self):
+        args = dict(path_key="work", holder=self.a.author, lease_ms=10)
+        for override in (dict(active_agents=1), dict(selected_agents=[self.a.author])):
+            self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.claim", args | override)
+            with self.assertRaises(TypeError):
+                self.board.claim(lease=self.a, **args, **override)
+        self.assertEqual(self.board.read_since(), [])
+        self.fact(self.b, labels=air.TOOL_OUTPUT)
+        self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.read_since", {"reader": self.b.author})
+        self.dispatch("bb.read_since", {})
+        copy = self.dispatch("bb.append", dict(entry_type="result", author=self.a.author, body={"item": 1}))
+        self.assertEqual(self.board.effective_taint(copy), air.TOOL_OUTPUT)
+        self.assertFalse(hasattr(bb, "E_BB_MCP_HEADER"))
+        self.assertFalse(hasattr(bb, "E_BB_MCP_STATELESS"))
 
     def test_mcp_bound_dispatch_all_five_tools(self):
         item = self.dispatch("bb.append", dict(entry_type="plan", author="agent:a", body={"n": 1}, taint_labels=2))

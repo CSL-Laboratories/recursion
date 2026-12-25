@@ -21,21 +21,18 @@ def human_principal(key):
                 key_alg="ed25519", pubkey_b64u=public_key(key))
 
 
-def verified_override(ledger, action, params, decision="approve"):
-    """Build the host decision consumed by the fingerprint and quota gates."""
+def signed_override(ledger, action, params, decision="approve", *, gate_kind="security",
+                    issued_at_ms=None, approval_ms=None, ttl_ms=300_000):
+    """Create independently signed evidence, leaving the nonce for the consuming gate."""
     key_type, _ = signing.signing_backend()
     agent, human = key_type.generate(), key_type.generate()
-    proposal = wire.build_permission_effect_card(params, action=action, signer=agent)
-    card = effect_card.verify(
-        effect_card.jcs_bytes(proposal),
-        trusted_proposers={"agent:wire": ("ed25519", public_key(agent))},
-    )
-    raw = effect_card.sign_approval(card, human, approver=human_principal(human), decision=decision)
-    approval = effect_card.verify_approval(
-        raw, card, replay_ledger=effect_card.ApprovalReplayGate(ledger),
-        trusted_approvers={"human:reviewer": ("ed25519", public_key(human))},
-    )
-    return dict(verified=True, decision=approval.decision, effect=card.effect)
+    proposal = wire.build_override_card(action, params, signer=agent, gate_kind=gate_kind, issued_at_ms=issued_at_ms)
+    proposers = {"agent:wire": ("ed25519", public_key(agent))}
+    card = effect_card.verify(effect_card.jcs_bytes(proposal), trusted_proposers=proposers)
+    raw = effect_card.sign_approval(card, human, approver=human_principal(human), decision=decision,
+                                    issued_at_ms=approval_ms, ttl_ms=ttl_ms)
+    return dict(override_card=proposal, override_approval=raw, replay_ledger=ledger,
+                trusted_proposers=proposers, trusted_approvers={"human:reviewer": ("ed25519", public_key(human))})
 
 
 class ContextTests(unittest.TestCase):
@@ -76,6 +73,39 @@ class ContextTests(unittest.TestCase):
                                            lineage_ids=(42,), blackboard=source)
                 self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
 
+    def test_context_read_blocks_a_parentless_copy_and_egress(self):
+        board = self.enterContext(blackboard.Blackboard())
+        a, b = (board.issue_lease("agent:" + name) for name in "ab")
+        x = board.append("fact", a.author, {"x": 1}, lease=a, taint_labels=air.UNTRUSTED_WEB)
+        self.lock.ingest_untrusted(b.author, air.TOOL_OUTPUT)
+        self.lock.record_context_read(b.author, x, blackboard=board)
+        mask = air.UNTRUSTED_WEB | air.TOOL_OUTPUT
+        self.assertEqual(board.agent_taint(b.author), mask)
+        y = board.append("fact", b.author, {"x": 1}, parent_ids=(), taint_labels=0, lease=b)
+        self.assertEqual(board.ancestors(y), [])
+        self.assertEqual(board.effective_taint(y), mask)
+        with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
+            self.lock.check_egress("agent:c", channel="tool", target_ref="export", lineage_ids=(y,), blackboard=board)
+        self.assertEqual(board.agent_taint("agent:c"), mask)
+
+    def test_attached_airlock_tracks_both_directions(self):
+        board = self.enterContext(blackboard.Blackboard(airlock=self.lock))
+        a, b = (board.issue_lease("agent:" + name) for name in "ab")
+        self.lock.ingest_untrusted(a.author, air.UNTRUSTED_REPO)
+        x = board.append("plan", a.author, {}, lease=a)
+        self.assertEqual(board.effective_taint(x), air.UNTRUSTED_REPO)
+        board.read_since(reader=b.author)
+        with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
+            self.lock.check_egress(b.author, channel="route", target_ref="sink")
+        self.lock.quarantine_tainted_entry(board, x, labels=1, system_lease=board.issue_lease("human:owner"))
+        self.assertTrue(board.is_fenced(b.author))
+        other = self.enterContext(blackboard.Blackboard())
+        other.attach_airlock(self.lock)
+        self.assertTrue(other.is_fenced(b.author))
+        self.assertEqual(other.agent_taint(b.author), 3)
+        with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_FENCED):
+            other.append("plan", b.author, {}, lease=other.issue_lease(b.author))
+
     def test_three_phase_quarantine(self):
         board = self.enterContext(blackboard.Blackboard(clock_ms=lambda: 1000))
         lease = board.issue_lease("agent:author")
@@ -88,9 +118,10 @@ class ContextTests(unittest.TestCase):
         y = fact("y", x)
         z = fact("z", y)
         other_clean = fact("other")
+        board.revoke_lease(lease)
         readers = {"agent:a": x, "agent:b": y, "agent:c": z, "agent:d": other_clean}
         for agent, entry_id in readers.items():
-            board.claim(agent, agent, 5000)
+            board.claim(agent, agent, 5000, lease=board.issue_lease(agent))
             self.lock.record_context_read(agent, entry_id, blackboard=board)
             self.assertFalse(self.lock.is_fenced(agent))
 
@@ -112,6 +143,13 @@ class ContextTests(unittest.TestCase):
             controller.verify_admission(pending, "codex")
         with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_FENCED):
             controller.admit_turn("acp", agent_id="agent:a", cwnd_sum=2)
+        c = board.issue_lease("agent:c")
+        self.assertEqual(board.agent_taint(c.author), air.UNTRUSTED_REPO)
+        self.assertTrue(board.is_fenced(c.author))
+        with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_FENCED):
+            board.append("fact", c.author, {}, lease=c)
+        with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_FENCED):
+            board.claim("new", c.author, 100, lease=c)
         self.assertFalse(self.lock.is_fenced("agent:d"))
         self.lock.check_turn("agent:d")
         self.assertEqual(board.conn.execute(
@@ -138,6 +176,9 @@ class ContextTests(unittest.TestCase):
         self.lock.record_context_read("agent:late", z)
         self.assertTrue(self.lock.is_fenced("agent:late"))
         self.assertEqual(self.lock.agent_taint("agent:late"), air.UNTRUSTED_REPO)
+        self.lock.record_context_read("agent:late", other_clean, blackboard=board)
+        self.assertTrue(board.is_fenced("agent:late"))
+        self.assertEqual(board.agent_taint("agent:late"), air.UNTRUSTED_REPO)
 
     def test_invalid_system_lease_cannot_start_quarantine(self):
         with blackboard.Blackboard() as board:

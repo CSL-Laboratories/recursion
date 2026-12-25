@@ -6,6 +6,7 @@ from dataclasses import replace
 from itertools import product
 from unittest import mock
 
+from recursion_core.fleet import wire_admission as wire
 from recursion_core.routes import local_serving_guard as guard
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
 from recursion_core.routes.codex import CodexAdapter
@@ -244,6 +245,17 @@ class RouteGuardTests(unittest.TestCase):
             for config in cases:
                 with self.subTest(adapter=adapter.engine, config=config):
                     self.assertEqual(adapter.check_serving_config(config), guard.check(config))
+
+    def test_codex_local_install_paths_are_distinct_from_removed_mode(self):
+        args = (None, lambda: 0, None, {})
+        for binary in ("/opt/mcp-server-suite/bin/codex", r"C:\tools\mcp-server\codex.exe"):
+            adapter = CodexAdapter(*args, binary=binary)
+            self.assertEqual(adapter.argv({})[0], binary)
+            self.assertEqual(adapter.check_serving_config(BASE), guard.GuardDecision(True))
+        for binary in ("codex-mcp-server", "/opt/bin/codex-mcp-server", "codex\tmcp-server --port 1",
+                       r"C:\tools\codex-mcp-server.exe"):
+            with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_REMOVED_SURFACE):
+                CodexAdapter(*args, binary=binary)
 
     def test_injected_guard_is_called_once_without_launching(self):
         for adapter_type in (ClaudeCodeAdapter, CodexAdapter):

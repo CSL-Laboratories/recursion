@@ -126,8 +126,9 @@ def score_pairwise(artifacts, panel, votes, *, tau_mi=0.25) -> ArbitrationResult
         key = vote.judge_id, frozenset((a, b))
         if vote.judge_id not in weights or a == b or a not in artifacts or b not in artifacts or key in seen:
             raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid or duplicate judge pair")
-        if any(not isinstance(span, str) or not span or span not in artifacts[a] and span not in artifacts[b]
-               for span in vote.quoted_spans):
+        if not vote.quoted_spans or any(
+                not isinstance(span, str) or not span.strip() or span not in artifacts[a] and span not in artifacts[b]
+                for span in vote.quoted_spans):
             discarded += 1
             continue
         seen.add(key)
@@ -149,7 +150,13 @@ def score_pairwise(artifacts, panel, votes, *, tau_mi=0.25) -> ArbitrationResult
     return ArbitrationResult(3, ranking[0], True, scores, discarded, "weighted Copeland")
 
 
-def mechanical_oracles(oracles):
+def mechanical_oracles(oracles, candidates=None):
+    return _scan_oracles(oracles, candidates)[0]
+
+
+def _scan_oracles(oracles, candidates):
+    eliminated = set()
+    known = set(candidates) if candidates is not None else None
     from recursion_core.fleet.wire_admission import SAVI_DECISION_SCHEMA
     for oracle in oracles:
         if isinstance(oracle, dict) and oracle.get("schema") == SAVI_DECISION_SCHEMA:
@@ -158,10 +165,22 @@ def mechanical_oracles(oracles):
                                   verdict in ("PASS", "FAIL"), oracle.get("candidate_id"))
         if not isinstance(oracle, OracleResult):
             raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid oracle")
-        if oracle.decisive:
-            return ArbitrationResult(1, oracle.candidate_id if oracle.passed else None, True, (),
-                                     reason=oracle.detail or oracle.oracle_id)
-    return ArbitrationResult(1, None, False, ())
+        if not oracle.decisive:
+            continue
+        candidate = oracle.candidate_id
+        reason = oracle.detail or oracle.oracle_id
+        if candidate is None:
+            if not oracle.passed:
+                return ArbitrationResult(1, None, True, (), reason=reason), eliminated
+        elif known is not None and candidate not in known:
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
+        elif not oracle.passed:
+            eliminated.add(candidate)
+        elif candidate not in eliminated:
+            return ArbitrationResult(1, candidate, True, (), reason=reason), eliminated
+    if known is not None and known <= eliminated:
+        return ArbitrationResult(1, None, True, (), reason="all candidates eliminated"), eliminated
+    return ArbitrationResult(1, None, False, (), reason="no decisive winner"), eliminated
 
 
 def independent_review(task, artifact, reviewer, *, candidate_id=None, peer_verdicts=None,
@@ -181,20 +200,29 @@ def independent_review(task, artifact, reviewer, *, candidate_id=None, peer_verd
 
 def arbitrate(task, artifacts, *, oracles=(), reviewer=None, judges=(), votes=(), tau_mi=0.25,
               peer_verdicts=None, max_rounds=1, rounds=1) -> ArbitrationResult:
-    result = mechanical_oracles(oracles)
+    result, eliminated = _scan_oracles(oracles, artifacts)
     if result.decisive:
         return result
     if peer_verdicts is not None or max_rounds != 1 or rounds != 1:
         request_debate_round()
+    remaining = {k: v for k, v in artifacts.items() if k not in eliminated}
     if reviewer is not None:
-        for candidate, artifact in artifacts.items():
+        for candidate, artifact in tuple(remaining.items()):
             result = independent_review(task, artifact, reviewer, candidate_id=candidate)
-            if result.decisive:
-                if result.winner_id is not None and result.winner_id not in artifacts:
-                    raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
-                return result
+            if not result.decisive:
+                continue
+            if result.winner_id is None:
+                del remaining[candidate]
+                eliminated.add(candidate)
+                continue
+            if result.winner_id not in remaining:
+                raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
+            return result
+        if not remaining:
+            return ArbitrationResult(2, None, True, (), reason="all candidates rejected")
     panel = select_panel(judges, tau_mi=tau_mi)
-    return score_pairwise(artifacts, panel, votes, tau_mi=tau_mi)
+    surviving_votes = (v for v in votes if v.cand_a not in eliminated and v.cand_b not in eliminated)
+    return score_pairwise(remaining, panel, surviving_votes, tau_mi=tau_mi)
 
 
 class FairArbitrationScheduler:

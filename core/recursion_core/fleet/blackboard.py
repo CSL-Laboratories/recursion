@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -17,8 +17,8 @@ E_BB_LEASE = "E_BB_LEASE"
 E_BB_CLAIM_CONFLICT = "E_BB_CLAIM_CONFLICT"
 E_BB_READONLY_AGENT = "E_BB_READONLY_AGENT"
 E_BB_SCHEMA = "E_BB_SCHEMA"
-E_BB_MCP_HEADER = "E_BB_MCP_HEADER"
-E_BB_MCP_STATELESS = "E_BB_MCP_STATELESS"
+E_BB_FENCED = "E_BB_FENCED"
+SCALEMAS_TOP_K = 4
 
 SCHEMA = """
 PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
@@ -81,10 +81,16 @@ def _path_digest(path_key):
 
 
 class Blackboard:
-    def __init__(self, path=":memory:", *, clock_ms=None):
+    def __init__(self, path=":memory:", *, clock_ms=None, airlock=None):
         self._lock = threading.RLock()
         self._clock = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._leases = {}
+        self._agent_order = {}
+        self._ranking = ()
+        self._airlock = airlock
+        self._agent_taint: dict[str, int] = {}
+        self._fenced: set[str] = set()
+        self._readers: dict[int, set[str]] = {}
         self.epoch = 1
         from recursion_core.events.db import sqlite_wal_affected
         if sqlite_wal_affected(sqlite3.sqlite_version):
@@ -124,6 +130,33 @@ class Blackboard:
                     raise BlackboardError(reason) from exc
                 raise
 
+    def attach_airlock(self, airlock):
+        with self._lock:
+            self._airlock = airlock
+
+    def record_agent_taint(self, agent_id, labels):
+        with self._lock:
+            if not isinstance(labels, int) or not 0 <= labels < 2**63:
+                raise BlackboardError(E_BB_SCHEMA, "invalid taint")
+            self._agent_taint[agent_id] = self._agent_taint.get(agent_id, 0) | int(labels)
+
+    def fence_agents(self, agents):
+        with self._lock:
+            self._fenced.update(agents)
+
+    def agent_taint(self, agent_id) -> int:
+        with self._lock:
+            attached = self._airlock.agent_taint(agent_id) if self._airlock is not None else 0
+            return self._agent_taint.get(agent_id, 0) | attached
+
+    def is_fenced(self, agent_id) -> bool:
+        with self._lock:
+            return agent_id in self._fenced or self._airlock is not None and self._airlock.is_fenced(agent_id)
+
+    def _require_not_fenced(self, author):
+        if self.is_fenced(author):
+            raise BlackboardError(E_BB_FENCED)
+
     def issue_lease(self, author, ttl_ms=60_000) -> BBLease:
         with self._lock:
             if (not isinstance(author, str) or not author.startswith(("agent:", "host:", "human:"))
@@ -131,12 +164,16 @@ class Blackboard:
                 raise BlackboardError(E_BB_LEASE)
             lease = BBLease(author, self.epoch, self._clock() + ttl_ms, os.urandom(16).hex())
             self._leases[lease.lease_id] = lease
+            if author.startswith("agent:"):
+                self._agent_order.setdefault(author, len(self._agent_order))
             return lease
 
     def advance_epoch(self):
         with self._lock:
             self.epoch += 1
             self._leases.clear()
+            self._agent_order.clear()
+            self._ranking = ()
             return self.epoch
 
     def revoke_lease(self, lease):
@@ -163,13 +200,15 @@ class Blackboard:
     def append(self, entry_type, author, body, *, lease=None, parent_ids=(), taint_labels=0) -> int:
         with self.transaction():
             self._require_lease(author, lease)
+            self._require_not_fenced(author)
             if not isinstance(taint_labels, int) or not 0 <= taint_labels < 2**63:
                 raise BlackboardError(E_BB_SCHEMA, "invalid taint")
             child = self._insert(entry_type, author, body)
             self.conn.executemany("INSERT INTO bb_edge(child_id,parent_id) VALUES (?,?)",
                                   ((child, parent) for parent in parent_ids))
             # Include retroactive taints on ancestors, even when a parent predates discovery.
-            combined = int(taint_labels) | self.effective_taint(child)
+            writer_taint = self.agent_taint(author)
+            combined = int(taint_labels) | self.effective_taint(child) | writer_taint
             if combined:
                 self.record_taint(child, combined, lease=lease)
             return child
@@ -182,12 +221,25 @@ class Blackboard:
             self.conn.execute("INSERT INTO bb_taint(entry_id,labels,at_ms) VALUES (?,?,?)",
                               (entry_id, int(labels), self._clock()))
 
-    def read_since(self, since_id=0, limit=100):
+    def readers_of(self, entry_id):
         with self._lock:
+            return tuple(self._readers.get(entry_id, ()))
+
+    def read_since(self, since_id=0, limit=100, *, reader=None):
+        # An attached airlock joins this transaction for the entire batch.
+        with self.transaction() if reader is not None else self._lock:
             rows = self.conn.execute("SELECT entry_id,type,author,body_jcs,created_ms FROM bb_entry "
                                      "WHERE entry_id > ? ORDER BY entry_id LIMIT ?", (since_id, max(0, min(limit, 1000))))
-            return [dict(entry_id=i, type=t, author=a, body=json.loads(b), created_ms=ms,
-                         taint_labels=self.effective_taint(i)) for i, t, a, b, ms in rows]
+            entries = [dict(entry_id=i, type=t, author=a, body=json.loads(b), created_ms=ms,
+                            taint_labels=self.effective_taint(i)) for i, t, a, b, ms in rows]
+            if reader is not None:
+                for entry in entries:
+                    item = entry["entry_id"]
+                    self._readers.setdefault(item, set()).add(reader)
+                    self.record_agent_taint(reader, entry["taint_labels"])
+                    if self._airlock is not None:
+                        self._airlock.record_context_read(reader, item, blackboard=self)
+            return entries
 
     def descendants(self, entry_id: int) -> list[int]:
         with self._lock:
@@ -222,21 +274,41 @@ class Blackboard:
         self._insert("claim_audit", "host:claims",
                      dict(operation=op, path_sha256=digest.hex(), holder=holder, claim_epoch=epoch))
 
-    def claim(self, path_key: str, holder: str, lease_ms: int, *, active_agents: int = 1,
-              selected_agents: Collection[str] | None = None):
-        if type(active_agents) is not int or active_agents < 1 or isinstance(selected_agents, str):
-            raise BlackboardError(E_BB_SCHEMA)
-        if active_agents > 4:
-            selected = selected_agents or ()
-            if isinstance(selected, (set, frozenset)):
-                selected = sorted(selected)
-            if holder not in tuple(selected)[:4]:
+    def set_scalemas_ranking(self, ranked_agents: Sequence[str], *, host_lease: BBLease):
+        with self._lock:
+            author = getattr(host_lease, "author", None)
+            self._require_lease(author, host_lease)
+            if not author.startswith(("host:", "human:")):
+                raise BlackboardError(E_BB_LEASE)
+            self._require_not_fenced(author)
+            if not isinstance(ranked_agents, Sequence) or isinstance(ranked_agents, (str, bytes)):
+                raise BlackboardError(E_BB_SCHEMA)
+            ranked = tuple(ranked_agents)
+            if (any(not isinstance(a, str) or not a.startswith("agent:") for a in ranked)
+                    or len(set(ranked)) != len(ranked)):
+                raise BlackboardError(E_BB_SCHEMA)
+            self._ranking = ranked
+
+    def _require_selected(self, holder, now):
+        if not holder.startswith("agent:"):
+            return
+        active = {lease.author for lease in self._leases.values() if lease.author.startswith("agent:")
+                  and lease.epoch == self.epoch and now <= lease.expires_at_ms}
+        if len(active) > SCALEMAS_TOP_K:
+            order = dict.fromkeys((*self._ranking, *self._agent_order))
+            selected = [a for a in order if a in active][:SCALEMAS_TOP_K]
+            if holder not in selected:
                 raise BlackboardError(E_BB_READONLY_AGENT)
+
+    def claim(self, path_key: str, holder: str, lease_ms: int, *, lease: BBLease | None = None):
         if not isinstance(holder, str) or not holder or type(lease_ms) is not int or lease_ms <= 0:
             raise BlackboardError(E_BB_SCHEMA)
         digest = _path_digest(path_key)
         with self.transaction():
+            self._require_lease(holder, lease)
+            self._require_not_fenced(holder)
             now = self._clock()
+            self._require_selected(holder, now)
             self.conn.execute("INSERT OR IGNORE INTO bb_claim(path_sha256) VALUES (?)", (digest,))
             epoch, = self.conn.execute("SELECT claim_epoch FROM bb_claim WHERE path_sha256=?", (digest,)).fetchone()
             changed = self.conn.execute(
@@ -257,8 +329,10 @@ class Blackboard:
         self._audit(operation, digest, holder, row[0])
         return row[0]
 
-    def release_claim(self, path_key, holder):
+    def release_claim(self, path_key: str, holder: str, *, lease: BBLease | None = None):
         with self.transaction():
+            self._require_lease(holder, lease)
+            self._require_not_fenced(holder)
             return self._release(_path_digest(path_key), holder, "release")
 
     def revoke_claims_for_holders(self, holders):
@@ -283,14 +357,15 @@ class Blackboard:
             if name == "bb.append":
                 return self.append(lease=lease, **args)
             if name == "bb.read_since":
-                return self.read_since(**args)
+                return self.read_since(reader=lease.author if isinstance(lease, BBLease) else None, **args)
             if name == "bb.taint_query":
                 return self.effective_taint(**args)
-            if name in ("bb.claim", "bb.release"):
-                with self.transaction():
-                    if lease is not None:
-                        self._require_lease(args["holder"], lease)
-                    return self.claim(**args) if name == "bb.claim" else self.release_claim(**args)
+            if name == "bb.claim":
+                if "active_agents" in args or "selected_agents" in args:
+                    raise BlackboardError(E_BB_SCHEMA)
+                return self.claim(lease=lease, **args)
+            if name == "bb.release":
+                return self.release_claim(lease=lease, **args)
         except (KeyError, TypeError, ValueError) as exc:
             raise BlackboardError(E_BB_SCHEMA) from exc
         raise BlackboardError(E_BB_SCHEMA, "unknown tool")

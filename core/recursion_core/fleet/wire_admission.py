@@ -8,13 +8,18 @@ import json
 import math
 import os
 import stat
+import sys
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from recursion_core.approvals.effect_card import EffectApproval
 
 E_WIRE_FINGERPRINT = "E_WIRE_FINGERPRINT"
 E_WIRE_VERSION = "E_WIRE_VERSION"
@@ -30,6 +35,7 @@ E_WIRE_REMOVED_SURFACE = "E_WIRE_REMOVED_SURFACE"
 E_WIRE_FENCE_PATH = "E_WIRE_FENCE_PATH"
 MAX_FRAME_BYTES = 1_048_576
 Q_MAX = 64
+T_MAX = 8
 EFFECT_CARD_SCHEMA = "csl.effect-card/v1"
 CAUSAL_RING_SCHEMA = "csl.causal-ring/v2"
 SAVI_DECISION_SCHEMA = "csl.savi-decision/v1"
@@ -159,12 +165,13 @@ def record_wire_telemetry(plane, table="pa_event", **fields):
     return plane.record_telemetry(table, **fields)
 
 
-def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None):
+def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
     from recursion_core.hostos import preexec_seam
     from recursion_core.win32 import lpac_pool
     if not slot.slot_id or not argv or (lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
         raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
-    return preexec_seam.TrampolineSpec(argv[0], tuple(argv), preexec_seam.scrub_env(slot.env or {}))
+    return preexec_seam.TrampolineSpec(argv[0], tuple(argv), preexec_seam.scrub_env(slot.env or {}),
+                                        keep_fds=(0, 1, 2, *pass_fds))
 
 
 def validate_ring_frame_crc(data: bytes) -> int:
@@ -177,7 +184,8 @@ def select_wire_workspace(src, n_files, isolation="non_adversarial", **kwargs):
     return cow_substrate.select(Path(src), n_files, cow_substrate.Isolation(isolation), **kwargs)
 
 
-def _hash_windows(path, ctypes, digest):
+def _windows_fd(path, ctypes):
+    import msvcrt
     from ctypes import wintypes as w
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
@@ -190,94 +198,146 @@ def _hash_windows(path, ctypes, digest):
         info = (w.DWORD * 13)()  # BY_HANDLE_FILE_INFORMATION begins with dwFileAttributes
         if not api.GetFileInformationByHandle(handle, info) or info[0] & 0x410 or api.GetFileType(handle) != 1:
             raise WireAdmissionError(E_WIRE_FINGERPRINT, "expected a regular file")
-        buf, count = ctypes.create_string_buffer(65536), w.DWORD()
-        while api.ReadFile(handle, buf, len(buf), ctypes.byref(count), None):
-            if not count.value:
-                return digest.hexdigest()
-            digest.update(buf.raw[:count.value])
-        raise ctypes.WinError(ctypes.get_last_error())
-    finally:
+        # Transfer ownership, preserving the sharing restrictions until the stream closes.
+        return msvcrt.open_osfhandle(handle.value, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except BaseException:
         api.CloseHandle(handle)
+        raise
+
+
+class AnchoredBinary:
+    """Keep one verified file open until the last use of its executable path."""
+
+    def __init__(self, binary_path):
+        self.path = binary_path
+
+    def __enter__(self):
+        import ctypes
+        try:
+            path = Path(self.path)
+            if not path.is_absolute():
+                raise WireAdmissionError(E_WIRE_FINGERPRINT, "absolute path required")
+            before = os.lstat(path)
+            if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
+                raise WireAdmissionError(E_WIRE_FINGERPRINT, "expected a regular file")
+            windows = os.name == "nt" and hasattr(ctypes, "WinDLL")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = _windows_fd(path, ctypes) if windows else os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+            try:
+                self._file = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            self.fd = None if windows else fd
+            self.exec_path, self.pass_fds = str(path), ()
+            if os.name == "posix" and os.path.exists(f"/proc/self/fd/{fd}"):
+                self.exec_path, self.pass_fds = f"/proc/self/fd/{fd}", (fd,)
+            self._identity = os.fstat(fd)
+            if not stat.S_ISREG(self._identity.st_mode) or not os.path.samestat(before, self._identity):
+                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
+            self.digest = self._hash()
+            return self
+        except (OSError, ValueError, TypeError, WireAdmissionError) as exc:
+            if hasattr(self, "_file"):
+                self._file.close()
+            raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
+
+    def _hash(self):
+        self._file.seek(0)
+        return hashlib.file_digest(self._file, "sha256").hexdigest()
+
+    def verify_unchanged(self):
+        try:
+            current = os.fstat(self._file.fileno())
+            if (not os.path.samestat(self._identity, current)
+                    or not os.path.samestat(os.lstat(self.path), current)):
+                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
+            # A read-only sharing mode excludes other writers for the lifetime
+            # of the Windows handle. Unlocked descriptors also need a content check.
+            if self.fd is None or self.digest == self._hash():
+                return
+        except (OSError, ValueError) as exc:
+            raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
+        raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
+
+    def __exit__(self, *args):
+        try:
+            self.verify_unchanged()
+        finally:
+            self._file.close()
+
+
+def open_binary_anchored(binary_path) -> AnchoredBinary:
+    return AnchoredBinary(binary_path)
 
 
 def hash_binary_anchored(binary_path: str | Path) -> str:
+    with open_binary_anchored(binary_path) as anchored:
+        return anchored.digest
+
+
+def build_override_card(action, params, *, signer, gate_kind="security", target_ref="", issued_at_ms=None):
+    return build_permission_effect_card(params, action=action, signer=signer, gate_kind=gate_kind,
+                                        target_ref=target_ref, issued_at_ms=issued_at_ms)
+
+
+def verify_override_approval(override_card, approval, *, expected_action: str, expected_params: Mapping,
+                             trusted_proposers: Mapping, trusted_approvers: Mapping, replay_ledger,
+                             gate_kind: str = "security", now_ms: int | None = None,
+                             card_ttl_ms: int = 300_000) -> EffectApproval:
+    from recursion_core.approvals import effect_card as cards
+
+    def raw(value):
+        if isinstance(value, (cards.EffectCard, cards.EffectApproval)):
+            return value.canonical
+        return cards.jcs_bytes(value) if isinstance(value, dict) else value
+
+    if (not trusted_proposers or not trusted_approvers
+            or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
+        raise ValueError("pinned authorities and replay ledger required")
+    now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    card = cards.verify(raw(override_card), trusted_proposers=trusted_proposers)
+    proposed = cards.parse_strict_jcs(card.canonical)
+    effect, issued = proposed["effect"], proposed["issued_at_ms"]
+    if (proposed["gate"]["kind"] != gate_kind or effect["action"] != expected_action
+            or cards.jcs_bytes(effect["params"]) != cards.jcs_bytes(dict(expected_params))
+            or type(card_ttl_ms) is not int or not issued <= now <= issued + card_ttl_ms):
+        raise ValueError("override scope or lifetime mismatch")
+    decision = cards.verify_approval(raw(approval), card, trusted_approvers=trusted_approvers,
+                                     replay_ledger=replay_ledger, now_ms=now)
+    if decision.decision != "approve" or decision.issued_at_ms < issued:
+        raise ValueError("override not approved")
+    return decision
+
+
+def _require_override(code, action, params, override_card=None, override_approval=None, *,
+                      trusted_proposers=None, trusted_approvers=None, replay_ledger=None):
     try:
-        path, digest = Path(binary_path), hashlib.sha256()
-        if not path.is_absolute():
-            raise WireAdmissionError(E_WIRE_FINGERPRINT, "absolute path required")
-        if os.name == "nt":
-            import ctypes
-            if hasattr(ctypes, "WinDLL"):
-                return _hash_windows(path, ctypes, digest)
-        before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
-            raise WireAdmissionError(E_WIRE_FINGERPRINT, "expected a regular file")
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        try:
-            after = os.fstat(fd)
-            if not stat.S_ISREG(after.st_mode) or not os.path.samestat(before, after):
-                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
-            while chunk := os.read(fd, 65536):
-                digest.update(chunk)
-            return digest.hexdigest()
-        finally:
-            os.close(fd)
-    except (OSError, ValueError, TypeError) as exc:
-        raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
-
-
-def _field(record, name, default=None):
-    return record.get(name, default) if isinstance(record, Mapping) else getattr(record, name, default)
-
-
-def approved_override(card, *, require_verified=False):
-    """Read a host-supplied approval result, never fields from the probed CLI."""
-    decision = _field(card, "decision")
-    verified = _field(card, "verified")
-    if verified is True:
-        return decision in (None, "approve")
-    return not require_verified and verified is None and decision == "approve"
+        verify_override_approval(override_card, override_approval, expected_action=action, expected_params=params,
+                                 trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
+                                 replay_ledger=replay_ledger)
+    except (RuntimeError, ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+        raise WireAdmissionError(code) from exc
 
 
 def probe_cli_binary(binary_path, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
-                     runner=None, handshake_fn=None, override_card=None, timeout_s=10) -> ProbeReport:
-    fingerprint = hash_binary_anchored(binary_path)
-    if fingerprint not in pinned_fingerprints:
-        effect = _field(override_card, "effect", override_card)
-        pin = _field(_field(effect, "params", effect), "fingerprint", _field(effect, "params_digest"))
-        if not approved_override(override_card, require_verified=True) or pin not in (fingerprint, "sha256:" + fingerprint):
-            raise WireAdmissionError(E_WIRE_FINGERPRINT)
-    path = str(binary_path)
-    stage = E_WIRE_VERSION
-    try:
-        from recursion_core.routes.acp_adapter import probe_stdio
-        version = runner([path, "--version"]) if runner else probe_stdio(path, adapter_name, timeout_s, version=True)
-        if getattr(version, "returncode", 0):
-            raise WireAdmissionError(stage)
-        version = getattr(version, "stdout", version)
-        if isinstance(version, bytes):
-            version = version.decode()
-        if not isinstance(version, str) or not version.strip():
-            raise WireAdmissionError(stage)
-        stage = E_WIRE_HANDSHAKE
-        response = handshake_fn(path) if handshake_fn else probe_stdio(path, adapter_name, timeout_s)
-        if (not isinstance(response, dict) or not response or "error" in response
-                or response.get("ok", True) is not True or response.get("handshake_ok", True) is not True):
-            raise WireAdmissionError(stage)
-        result = response.get("result", response)
-        schema = result.get("schema", result.get("agentCapabilities", result.get("capabilities", result)))
-        if not isinstance(schema, dict):
-            raise WireAdmissionError(stage)
-        stage = E_WIRE_SCHEMA_EPOCH
-        epoch = hashlib.sha256(_canonicalize_bytes(schema)).hexdigest()
-        if epoch != pinned_schema_epoch:
-            raise WireAdmissionError(stage)
-    except WireAdmissionError:
-        raise
-    except Exception as exc:
-        raise WireAdmissionError(stage) from exc
-    return ProbeReport(adapter_name, path, fingerprint, version.strip(), True, epoch)
+                     runner=None, handshake_fn=None, timeout_s=10, override_card=None, override_approval=None,
+                     trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> ProbeReport:
+    with open_binary_anchored(binary_path) as anchored:
+        return _probe_anchored(anchored, adapter_name=adapter_name, pinned_fingerprints=pinned_fingerprints,
+                               pinned_schema_epoch=pinned_schema_epoch, runner=runner, handshake_fn=handshake_fn,
+                               timeout_s=timeout_s, override_card=override_card, override_approval=override_approval,
+                               trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
+                               replay_ledger=replay_ledger)
+
+
+def _probe_anchored(anchored, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
+                    runner=None, handshake_fn=None, timeout_s=10, **override) -> ProbeReport:
+    from recursion_core.routes.acp_adapter import probe_capabilities
+    if anchored.digest not in pinned_fingerprints:
+        params = dict(adapter_name=adapter_name, fingerprint=anchored.digest)
+        _require_override(E_WIRE_FINGERPRINT, "wire.fingerprint_override", params, **override)
+    return probe_capabilities(anchored, adapter_name, pinned_schema_epoch, runner, handshake_fn, timeout_s)
 
 
 def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> TerminalResult:
@@ -321,20 +381,32 @@ def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> d
     raise WireAdmissionError(E_WIRE_ADMISSION, "unknown schema")
 
 
-def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alpha=0.05, override_card=None) -> bool:
+def _savi_pass(record, alpha):
+    fields = {"schema", "gate", "verdict", "e_value_str", "candidate_id", "e_value", "e_plus"}
+    if (not isinstance(record, Mapping) or not set(record) <= fields or record.get("schema") != SAVI_DECISION_SCHEMA
+            or record.get("verdict") != "PASS" or not isinstance(record.get("gate"), str) or not record["gate"].strip()
+            or "candidate_id" in record and not (isinstance(record["candidate_id"], str) and record["candidate_id"].strip())
+            or type(record.get("e_value_str")) is not str):
+        return False
+    try:
+        value = float(record["e_value_str"])
+    except (ValueError, OverflowError):
+        return False
+    return (math.isfinite(value) and repr(value) == record["e_value_str"] and value >= 1.0 / alpha
+            and all(type(record[k]) in (int, float) and record[k] == value for k in ("e_value", "e_plus") if k in record))
+
+
+def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alpha=0.05, override_card=None,
+                    override_approval=None, trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> bool:
     if type(agent_count) is not int or agent_count <= 0:
         raise WireAdmissionError(E_WIRE_ADMISSION)
-    if agent_count == 1 or approved_override(override_card):
-        return True
-    if isinstance(savi_record, Mapping) and savi_record.get("schema") == SAVI_DECISION_SCHEMA:
-        try:
-            value = float(savi_record.get("e_value_str", savi_record.get("e_value", savi_record.get("e_plus"))))
-            alpha = float(savi_record.get("alpha", alpha))
-            if 0 < alpha < 1 and math.isfinite(value) and value >= 1.0 / alpha:
-                return True
-        except (ValueError, TypeError, OverflowError):
-            pass
-    raise WireAdmissionError(E_WIRE_CROSSOVER)
+    if type(alpha) not in (int, float) or not 0 < alpha < 1 or not math.isfinite(alpha):
+        raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha")
+    if agent_count > 1 and not _savi_pass(savi_record, alpha):
+        _require_override(E_WIRE_CROSSOVER, "wire.crossover_override", {"agent_count": agent_count},
+                          override_card, override_approval, trusted_proposers=trusted_proposers,
+                          trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
+    return True
 
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
@@ -368,11 +440,29 @@ class FleetAdmissionController:
     check_crossover = staticmethod(check_crossover)
     blocking_idle_wait = staticmethod(blocking_idle_wait)
 
-    def __init__(self, *, airlock=None):
+    def __init__(self, *, t_max: int = T_MAX, q_max: int = Q_MAX, quota_broker=None, airlock=None):
+        if type(t_max) is not int or not 1 <= t_max <= T_MAX or type(q_max) is not int or not 1 <= q_max <= Q_MAX:
+            raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid capacity")
+        self._t_max, self._q_max, self._quota_broker = t_max, q_max, quota_broker
         self._airlock = airlock
         self._secret = os.urandom(32)
-        self.queued = 0
+        self._queue = deque()
         self._active = weakref.WeakSet()
+
+    @property
+    def queued(self):
+        with _lock:
+            return len(self._queue)
+
+    def enqueue_turn(self, request_id):
+        with _lock:
+            if self.queued >= self._q_max:
+                raise WireAdmissionError(E_WIRE_BACKPRESSURE)
+            self._queue.append(request_id)
+
+    def dequeue_turn(self):
+        with _lock:
+            return self._queue.popleft() if self._queue else None
 
     @property
     def inflight(self):
@@ -386,8 +476,11 @@ class FleetAdmissionController:
         return nonce + hmac.digest(self._secret, raw, "sha256").hex()
 
     def admit_turn(self, adapter_name, *, agent_count=1, probe_report=None, savi_record=None,
-                   override_card=None, cwnd_sum=1, t_max=8, alpha=0.05, agent_id=None) -> AdmissionDecision:
-        check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card)
+                   cwnd_sum=1, t_max=None, alpha=0.05, agent_id=None, override_card=None, override_approval=None,
+                   trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> AdmissionDecision:
+        check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card,
+                        override_approval=override_approval, trusted_proposers=trusted_proposers,
+                        trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
         if not isinstance(adapter_name, str) or not adapter_name or self._airlock is not None and not agent_id:
             raise WireAdmissionError(E_WIRE_ADMISSION)
         if self._airlock is not None:
@@ -396,7 +489,14 @@ class FleetAdmissionController:
                                          or probe_report.adapter_name != adapter_name or probe_report.tokens_spent):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         with _lock:
-            if self.queued >= Q_MAX or self.inflight >= min(t_max, max(0, int(cwnd_sum))):
+            if self._quota_broker is not None:
+                cwnd_sum = self._quota_broker.cwnd_sum()
+            if (type(cwnd_sum) not in (int, float) or cwnd_sum < 0
+                    or cwnd_sum > sys.float_info.max or not math.isfinite(cwnd_sum)):
+                raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
+            cap = self._t_max if t_max is None else t_max
+            if (type(cap) is not int or not 1 <= cap <= self._t_max or self.queued >= self._q_max
+                    or self.inflight >= min(cap, int(cwnd_sum))):
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             d = AdmissionDecision(True, adapter_name, agent_count, probe_report.schema_epoch if probe_report else "",
                                   os.urandom(16).hex(), None, time.time_ns() // 1_000_000)

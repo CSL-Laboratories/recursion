@@ -305,3 +305,11 @@ what = "Copy-on-write virtual filesystem view, deterministic escalation classifi
 placed_by = [
   { kind = "decision", ref = "the owner, 2026-12-13" },
 ]
+
+[[package]]
+name = "fleet"
+section = "core"
+what = "Multi-CLI wire admission, single-flight quota broker, typed WAL blackboard, provenance taint airlock, and oracle-first arbitration."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-24" },
+]

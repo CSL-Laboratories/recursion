@@ -1,0 +1,211 @@
+name: Wave 3A W3.0b isolation
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - core/recursion_core/vfs/cow_substrate.py
+      - core/recursion_core/vfs/cow_linux.py
+      - core/recursion_core/vfs/cow_darwin.py
+      - core/recursion_core/vfs/cow_win32.py
+      - core/recursion_core/win32/lpac_pool.py
+      - core/recursion_core/hostos/preexec_seam.py
+      - core/recursion_core/hostos/cua_escrow.py
+      - core/recursion_core/hostos/cua_plane.py
+      - core/recursion_core/vfs/tests/test_cow_substrate.py
+      - core/recursion_core/win32/tests/test_lpac_pool.py
+      - core/recursion_core/hostos/tests/test_cua_escrow.py
+      - core/recursion_core/hostos/tests/test_preexec_seam.py
+      - core/recursion_core/hostos/computer_use.py
+      - .github/workflows/wave3a-w30b-isolation.yml
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w30b-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ownership-and-lint:
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Check file ownership, frozen seams and budgets
+        shell: bash
+        env:
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          MERGE_BASE=
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [[ "${GITHUB_HEAD_REF:-}" == csl-238-wave3a-w30b* ]]; then
+            MERGE_BASE=$(git merge-base origin/master HEAD)
+            git diff --exit-code "$MERGE_BASE" HEAD -- \
+              core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py \
+              core/recursion_core/events/db.py eval/FROZEN.sha256 eval/scorecard/stats.py pyproject.toml
+          fi
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python -I -B - "$MERGE_BASE" <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          files = {
+              "core/recursion_core/vfs/cow_substrate.py": 400,
+              "core/recursion_core/vfs/cow_linux.py": 380,
+              "core/recursion_core/vfs/cow_darwin.py": 380,
+              "core/recursion_core/vfs/cow_win32.py": 340,
+              "core/recursion_core/win32/lpac_pool.py": 550,
+              "core/recursion_core/hostos/preexec_seam.py": 450,
+              "core/recursion_core/hostos/cua_escrow.py": 550,
+              "core/recursion_core/hostos/cua_plane.py": 450,
+              "core/recursion_core/vfs/tests/test_cow_substrate.py": 800,
+              "core/recursion_core/win32/tests/test_lpac_pool.py": 800,
+              "core/recursion_core/hostos/tests/test_cua_escrow.py": 800,
+              "core/recursion_core/hostos/tests/test_preexec_seam.py": 800,
+              "core/recursion_core/hostos/computer_use.py": 760,
+              ".github/workflows/wave3a-w30b-isolation.yml": 800,
+          }
+          if (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+                  and os.environ.get("GITHUB_HEAD_REF", "").startswith("csl-238-wave3a-w30b")):
+              diff = subprocess.check_output([
+                  "git", "diff", "--no-renames", "--name-only", "-z", sys.argv[1], "HEAD",
+              ])
+              changed = {p.decode() for p in diff.split(b"\0") if p}
+              if changed - files.keys():
+                  raise SystemExit(f"outside W3.0b ownership: {sorted(changed - files.keys())}")
+          production = cow = tests = 0
+          for name, limit in files.items():
+              path = Path(name)
+              raw = path.read_bytes()
+              assert raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"), name
+              lines = raw.splitlines()
+              assert all(line.rstrip() == line for line in lines), name
+              assert len(lines) <= 800, name
+              if "/tests/" in name:
+                  tests += len(lines)
+              elif name.endswith("computer_use.py"):
+                  assert len(lines) <= 760, name
+              elif name.endswith(".py"):
+                  code = sum(bool(l.strip()) and not l.lstrip().startswith(b"#") for l in lines)
+                  assert code <= limit, name
+                  production += code
+                  if "/vfs/" in name:
+                      cow += code
+          assert production <= 2900 and cow <= 1500 and 1600 <= tests <= 3200
+          PY
+      - name: Check scope, product, shipped modules and scheduling
+        shell: bash
+        run: |
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+          python -X utf8 -B -m unittest tools/test_ci_scheduling.py
+
+  test:
+    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python: ["3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install hashed binary dependencies
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: Confirm free-threaded imports
+        if: matrix.python == '3.14t'
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B - <<'PY'
+          import sys
+          assert sys._is_gil_enabled() is False
+          from recursion_core.hostos import computer_use, cua_escrow, cua_plane, preexec_seam
+          from recursion_core.vfs import cow_substrate, cow_darwin, cow_linux, cow_win32
+          from recursion_core.win32 import lpac_pool
+          assert sys._is_gil_enabled() is False
+          PY
+      - name: Test isolation and existing contracts
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B -m unittest \
+            core/recursion_core/vfs/tests/test_cow_substrate.py \
+            core/recursion_core/daemon_install/tests/test_store_filesystem.py \
+            core/recursion_core/daemon_install/tests/test_mountinfo.py \
+            core/recursion_core/win32/tests/test_lpac_pool.py \
+            core/recursion_core/hostos/tests/test_cua_escrow.py \
+            core/recursion_core/hostos/tests/test_preexec_seam.py \
+            core/recursion_core/shown_address/tests/test_shown_address.py \
+            core/recursion_core/plugin_security/tests/test_lazy_backend.py \
+            core/recursion_core/win32/tests/test_paths.py \
+            core/recursion_core/hostos/tests/test_persistence_crossos.py \
+            core/recursion_core/hostos/tests/test_gv8c_desktop_backends.py \
+            core/recursion_core/hostos/tests/test_computer_use_hardening.py \
+            core/tests/test_core_list.py
+
+  bench-lab:
+    timeout-minutes: 10
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Time policy operations with in-memory providers
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B - <<'PY'
+          from pathlib import Path
+          from timeit import repeat
+          from recursion_core.hostos.cua_escrow import EscrowLedger
+          from recursion_core.vfs import cow_substrate as cow
+          from recursion_core.vfs.tests.test_cow_substrate import Fake, OVERLAY
+          from recursion_core.win32.lpac_pool import LpacPool
+          from recursion_core.win32.tests.test_lpac_pool import RecordingBackend
+
+          pool = LpacPool(RecordingBackend(), pool_size=1).provision()
+
+          def select():
+              cow.select(Path.cwd(), 100, cow.Isolation.ADVERSARIAL, backends=[Fake(OVERLAY)], platform_override="linux").release()
+
+          def escrow():
+              ledger = EscrowLedger()
+              ledger.mint(1)
+              ledger.bind("bench")
+              ledger.dispatch("bench")
+              ledger.commit("bench")
+
+          for name, fn in (("CoW", select), ("Escrow", escrow), ("LPAC", lambda: pool.run_command(["bench"]))):
+              print(f"{name} best of 3: {min(repeat(fn, number=100, repeat=3)) * 10000:.2f} us/op")
+          pool.close()
+          PY

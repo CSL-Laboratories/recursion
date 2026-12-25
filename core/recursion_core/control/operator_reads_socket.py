@@ -387,7 +387,8 @@ class OperatorReadsServer:
             except OSError:
                 pass
         for worker in workers:
-            worker.join(timeout=5.0)
+            if worker is not threading.current_thread():
+                worker.join(timeout=5.0)
         try:
             st = os.lstat(self._path)
             if (st.st_dev, st.st_ino) == self._identity:
@@ -498,6 +499,8 @@ class OperatorReadsServer:
             if not chunk:
                 return None if self._stop.is_set() else self._refuse(REQUEST_INVALID, "incomplete_request")
             buf += chunk
+        if time.monotonic() >= deadline:
+            return self._refuse(REQUEST_TIMEOUT)
         line, _, rest = bytes(buf).partition(b"\n")
         if len(line) + 1 > MAX_REQUEST_BYTES:
             return self._refuse(REQUEST_TOO_LARGE)
@@ -560,7 +563,10 @@ class OperatorReadsClient:
         if not 0 < timeout < float("inf"):
             return _local(CONTROL_API_UNAVAILABLE, False, "timeout_invalid")
         deadline = time.monotonic() + timeout
-        conn = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            return _local(CONTROL_API_UNAVAILABLE, False, f"connect_failed: {type(exc).__name__}")
         try:
             try:
                 conn.settimeout(timeout)

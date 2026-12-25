@@ -72,7 +72,7 @@ def frame_result(process, rid, tr, events, adapter=None, model=""):
         if turn.get("status") == "completed":
             return c.result(rid, None, text=tr.text, events=events)
         error = turn.get("error")
-        return codex._classify_error(rid, error if isinstance(error, dict) else {}, None, events, model)
+        return codex._classify_error(rid, error if isinstance(error, dict) else {}, tr.limit, events, model)
     text = frame.get("result", tr.stop_reason)
     return c.result(rid, None if tr.ok else c.ENGINE_ERROR, text=text if isinstance(text, str) else "", events=events)
 
@@ -146,13 +146,16 @@ def codex_live_postflight(adapter, request, rid, res):
 def run_codex_fleet(adapter, frames, *, exit_code=0, admission=None, approval_handler=None, blackboard_lease=None,
                     blackboard=None, arbitration=None, candidate_id=None):
     decision = wire.verify_admission(admission or adapter._admission, adapter.engine)
-    terminal, turn, parts = None, None, []
+    terminal, turn, limit, parts = None, None, None, []
     for frame in wire.cli_frames(frames):
         method, params = frame.get("method"), frame.get("params", {})
         if method == wire.CODEX_TERMINAL and "id" not in frame:
             terminal, turn = frame, params.get("turn") if isinstance(params, dict) else None
             break
-        if "id" not in frame and method == "item/completed" and isinstance(params, dict):
+        if "id" not in frame and method == "account/rateLimits/updated" and isinstance(params, dict):
+            limit = codex._exhausted(params.get("rateLimits"), "codex.account/rateLimits/updated",
+                                     [], adapter.vendor_reset) or limit
+        elif "id" not in frame and method == "item/completed" and isinstance(params, dict):
             item = params.get("item")
             if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
                 parts.append(item["text"])
@@ -164,7 +167,8 @@ def run_codex_fleet(adapter, frames, *, exit_code=0, admission=None, approval_ha
     body = dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=succeeded)
     adapter._publish_result(blackboard or adapter._blackboard, blackboard_lease, body,
                             arbitration or adapter._arbitration, succeeded, candidate_id)
-    return replace(result, text="".join(parts)) if succeeded and parts else result
+    text = "".join(parts) if succeeded else ""
+    return replace(result, text=text, limit=limit) if text or limit else result
 
 
 def _initialize(version):

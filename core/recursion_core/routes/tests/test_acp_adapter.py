@@ -1,5 +1,4 @@
 """Session-bound MCP, ACP streams and the two admitted CLI bridges."""
-
 import hashlib
 import io
 import json
@@ -32,7 +31,6 @@ ROUTE_ARGS = (None, lambda: 0, None, {})
 
 def reply(number, **result):
     return dict(jsonrpc="2.0", id=number, result=result)
-
 def handshake(version=2):
     return [reply(1, protocolVersion=version, agentCapabilities=SCHEMA), reply(2, sessionId="s")]
 
@@ -40,7 +38,6 @@ class Frames(list):
     def __init__(self, *messages):
         super().__init__(messages)
         self.responses = []
-
     def respond(self, message):
         self.responses.append(message)
 
@@ -49,7 +46,6 @@ class ConstraintTests(unittest.TestCase):
         self.headers = {"Mcp-Method": "tools/call", "Mcp-Name": "bb.read_since",
                         "Mcp-Session-Id": "s", "Mcp-Protocol-Version": "2026-07-28"}
         self.body = {"method": "tools/call", "params": {"name": "bb.read_since", "arguments": {}}}
-
     def test_json_schema_plus_mcp_tools_refused(self):
         adapter = acp.AcpAdapter(handshake())
         session = adapter.start(SLOT)
@@ -67,11 +63,9 @@ class ConstraintTests(unittest.TestCase):
         acp.validate_turn_constraints(dict(response_format=schema, tools=[]))
         adapter.send(session, wire.TurnInput("t", "read", tools=tools))
         self.assertTrue(session.prompted)
-
     def test_stateless_mcp_causal_bus_refused(self):
-        for changes in ({}, dict(session_id=None), dict(session_id=""), dict(session_id=" "),
-                        dict(session_id="other"), dict(session_id="s", stateless=True),
-                        dict(session_id="s", body=dict(self.body, stateless=True)),
+        for changes in ({}, dict(session_id=None), dict(session_id=""), dict(session_id=" "), dict(session_id="other"),
+                        dict(session_id="s", stateless=True), dict(session_id="s", body=dict(self.body, stateless=True)),
                         dict(session_id="s", transport_kind="tcp_public")):
             with self.subTest(changes=changes):
                 options = dict(headers=self.headers, body=self.body) | changes
@@ -81,7 +75,6 @@ class ConstraintTests(unittest.TestCase):
                 self.assertEqual(error.code, acp.E_ACP_STATELESS_CAUSAL)
                 self.assertEqual(error.http_status, 400)
                 self.assertEqual(error.rpc_error, dict(code=-32600, data={"reason": "stateless_refused"}))
-
     def test_session_argument_cannot_replace_missing_session_header(self):
         del self.headers["Mcp-Session-Id"]
         with self.assertRaises(acp.AcpError) as caught:
@@ -89,7 +82,6 @@ class ConstraintTests(unittest.TestCase):
         error = caught.exception
         self.assertEqual((error.code, error.http_status), (acp.E_ACP_STATELESS_CAUSAL, 400))
         self.assertEqual(error.rpc_error, dict(code=-32600, data={"reason": "stateless_refused"}))
-
     def test_method_name_and_case_collision_refusals(self):
         for changes in ({"Mcp-Method": "tools/list"}, {"Mcp-Name": "bb.append"},
                         {"mcp-method": "tools/call"}, {"MCP-NAME": "other"}, {"Mcp-Name": ""}):
@@ -100,7 +92,6 @@ class ConstraintTests(unittest.TestCase):
                 self.assertEqual(error.code, acp.E_ACP_HEADER_MISMATCH)
                 self.assertEqual(error.http_status, 400)
                 self.assertEqual(error.rpc_error, dict(code=-32020, data={"reason": "header_mismatch"}))
-
     def test_local_transports_accept_matching_case_insensitive_headers(self):
         claude = ClaudeCodeAdapter(*ROUTE_ARGS)
         for kind in ("loopback", "unix_socket"):
@@ -114,7 +105,6 @@ class ApprovalCase(unittest.TestCase):
         build = partial(wire.build_permission_effect_card, signer=self.key)
         self.enterContext(mock.patch.object(wire, "build_permission_effect_card", side_effect=build))
         self.cards = []
-
     def approve(self, document):
         self.assertEqual(document["schema"], "csl.effect-card/v1")
         card = effect_card.verify(effect_card.jcs_bytes(document),
@@ -125,8 +115,7 @@ class ApprovalCase(unittest.TestCase):
 class SessionTests(ApprovalCase):
     def test_v1_v2_full_lifecycle_and_permission_response(self):
         params = dict(sessionId="s", toolCall={"title": "read"}, options=[
-            dict(kind="reject_once", optionId="no"), dict(kind="allow_once", optionId="yes"),
-        ])
+            dict(kind="reject_once", optionId="no"), dict(kind="allow_once", optionId="yes")])
         permission = dict(jsonrpc="2.0", id=17, method="session/request_permission", params=params)
         update = dict(jsonrpc="2.0", method="session/update", params=dict(sessionId="s", update={"text": "ok"}))
         terminal = reply(3, stopReason="end_turn")
@@ -141,10 +130,8 @@ class SessionTests(ApprovalCase):
                 self.assertEqual((session.protocol_version, session.session_id), (version, "s"))
                 adapter.send(session, TURN)
                 events = list(adapter.events(session))
-                self.assertEqual(events, [
-                    wire.WireEvent("session/update", update["params"], EPOCH),
-                    wire.WireEvent("session/prompt", terminal["result"], EPOCH, True),
-                ])
+                self.assertEqual(events, [wire.WireEvent("session/update", update["params"], EPOCH),
+                                          wire.WireEvent("session/prompt", terminal["result"], EPOCH, True)])
                 self.assertEqual(adapter.finish(session), wire.TerminalResult(True, 0, terminal, "end_turn"))
                 self.assertEqual(session.incoming, messages)
                 sent = [json.loads(line) for line in writer.getvalue().splitlines()]
@@ -157,7 +144,6 @@ class SessionTests(ApprovalCase):
                 self.assertEqual(card.effect["params"], params)
                 self.assertEqual(card.effect["target"]["ref"], "s")
         self.assertEqual(len(self.cards), 2)
-
     def test_denial_never_selects_an_allow_option(self):
         for options, expected in (([dict(kind="allow_once", optionId="yes")], dict(outcome="cancelled")),
                                   ([dict(kind="reject_once", optionId="no")], dict(outcome="selected", optionId="no"))):
@@ -167,7 +153,6 @@ class SessionTests(ApprovalCase):
             adapter.send(session, TURN)
             self.assertTrue(list(adapter.events(session))[-1].is_terminal)
             self.assertEqual(session.outgoing[-1], reply(7, outcome=expected))
-
     def test_version_and_handshake_refusals(self):
         for version in (3, True, "2"):
             with self.assertRaisesRegex(acp.AcpError, acp.E_ACP_PROTOCOL_VERSION):
@@ -185,8 +170,7 @@ class SessionTests(ApprovalCase):
         child = mock.Mock()
         child.stdout = io.StringIO(json.dumps(reply(1, protocolVersion=2, schema={"revision": 3})))
         launcher = mock.Mock(return_value=child)
-        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
-                                 launcher=launcher)
+        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH, launcher=launcher)
         report = adapter.probe()
         self.assertEqual((report.binary_sha256, report.schema_epoch, report.tokens_spent), (pin, EPOCH, 0))
         with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_SCHEMA_EPOCH):
@@ -206,7 +190,6 @@ class SessionTests(ApprovalCase):
         binary = fake_cli(root)
         pin = hashlib.sha256(binary.read_bytes()).hexdigest()
         steps = []
-
         def check(path, fds):
             steps.append(path)
             if IS_REAL_WINDOWS:
@@ -219,17 +202,13 @@ class SessionTests(ApprovalCase):
                 self.assertTrue(os.path.samestat(os.fstat(fds[0]), os.lstat(binary)))
             else:
                 self.assertEqual(fds, ())
-
         def run(args, **kwargs):
             check(args[0], kwargs["pass_fds"])
             return mock.Mock(stdout="1" if "--version" in args else json.dumps(handshake()[0]))
-
         def launch(spec, slot):
             check(spec.target, spec.keep_fds[3:])
             return mock.Mock(stdout=iter(handshake()), stdin=io.StringIO())
-
-        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
-                                 launcher=launch)
+        adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH, launcher=launch)
         with mock.patch("subprocess.run", side_effect=run), mock.patch.object(
                 wire, "open_binary_anchored", wraps=wire.open_binary_anchored) as opened:
             session = adapter.start(SLOT)
@@ -247,15 +226,12 @@ class SessionTests(ApprovalCase):
         other.write_bytes(b"other")
         real_lstat = os.lstat
         launched = False
-
         def launch(spec, slot):
             nonlocal launched
             launched = True
             return child
-
         def inspect(path, *args, **kwargs):
             return real_lstat(other if launched and Path(path) == binary else path, *args, **kwargs)
-
         adapter = acp.AcpAdapter(binary_path=binary, pinned_fingerprints={pin}, pinned_schema_epoch=EPOCH,
                                  launcher=launch, runner=lambda _: "version", handshake_fn=lambda _: {"schema": SCHEMA})
         with mock.patch.object(os, "lstat", side_effect=inspect):
@@ -275,7 +251,6 @@ class SessionTests(ApprovalCase):
             adapter.send(session, TURN)
         with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
             list(adapter.events(session))
-
     def test_stdio_frame_limit_excludes_only_one_line_ending(self):
         frame = b'{"jsonrpc":"2.0"}'.ljust(1_048_576)
         for ending in (b"\n", b"\r\n", b""):
@@ -287,7 +262,6 @@ class SessionTests(ApprovalCase):
                 with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
                     session.read()
                 self.assertEqual(session.incoming, [])
-
     def test_stdio_frame_boundaries_and_duplicate_fields(self):
         for bad in (b"[]", b"\xff", b'{"jsonrpc":"2.0","id":1,"id":2}',
                     b'{"jsonrpc":"1.0"}', b" " * wire.MAX_FRAME_BYTES + b"{}"):
@@ -303,7 +277,6 @@ class TerminalTests(unittest.TestCase):
         adapter.send(session, TURN)
         list(adapter.events(session))
         return adapter.finish(session)
-
     def test_terminal_and_exit_matrix(self):
         controller = wire.FleetAdmissionController()
         claude = ClaudeCodeAdapter(*ROUTE_ARGS, admission=controller.admit_turn("claude_code"))
@@ -327,7 +300,6 @@ class TerminalTests(unittest.TestCase):
                 failure = drive([], exit_code=9)
                 self.assertFalse(failure.ok)
                 self.assertEqual((failure.exit_code, failure.error_code), (9, wire.E_WIRE_NO_TERMINAL_FRAME))
-
     def test_removed_codex_surface(self):
         for kwargs in (dict(mode="mcp-server"), dict(binary="codex mcp-server")):
             with self.assertRaises(wire.WireAdmissionError) as caught:
@@ -410,7 +382,6 @@ class LiveRouteTests(unittest.TestCase):
         self.deadline = self.clock() + 60
         self.launcher = FakeLauncher(clock=self.clock)
         self.args = self.launcher, self.clock, None, {}
-
     def test_serving_guard_precedes_either_launch_and_direct_drive(self):
         for adapter in (ClaudeCodeAdapter(*self.args), CodexAdapter(*self.args)):
             for config, expected in ((guard.ServingConfig("vllm", bind_host="0.0.0.0"), guard.E_LOCAL_BIND_PUBLIC),
@@ -565,8 +536,7 @@ class LiveRouteTests(unittest.TestCase):
         error = dict(type="result", is_error=True)
         for frames, expected in ((claude_error("boom"), c.ENGINE_ERROR),
                                  ([dict(error, error="authentication_failed")], c.AUTH_FAILED),
-                                 ([dict(error, api_error_status=401)], c.AUTH_FAILED),
-                                 (claude_error("quota"), c.SHORT_FAULT),
+                                 ([dict(error, api_error_status=401)], c.AUTH_FAILED), (claude_error("quota"), c.SHORT_FAULT),
                                  ([dict(error, api_error_params=dict(rate_limit_info={}))], c.PLAN_LIMIT)):
             with self.subTest(frames=frames):
                 self.launcher.scripts.append([])
@@ -586,8 +556,7 @@ class LiveRouteTests(unittest.TestCase):
         _, rejected, failure = claude_limit(now + 12)
         for frames, code, window, until in (
             ([dict(error, api_error_params=params)], c.PLAN_LIMIT, 1, now + 40),
-            (claude_error("quota"), c.SHORT_FAULT, 1, now),
-            ([rejected, failure], c.PLAN_LIMIT, 1, now + 12),
+            (claude_error("quota"), c.SHORT_FAULT, 1, now), ([rejected, failure], c.PLAN_LIMIT, 1, now + 12),
             ([dict(type="result", is_error=False)], c.ENGINE_ERROR, 2, 0),
             ([rejected, dict(CLAUDE_DONE, is_error=False)], None, 2.5, 0),
             ([dict(error, error="rate_limit")], c.PLAN_LIMIT, 1, now),
@@ -598,8 +567,7 @@ class LiveRouteTests(unittest.TestCase):
                     broker.register_credential("key", quota.CredKind.CONSUMER_CLI)
                     broker.acquire_slot("key")
                     broker.record_success("key")  # Start at cwnd 2 so a throttle is observable.
-                    adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock,
-                                                quota_broker=broker)
+                    adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock, quota_broker=broker)
                     self.launcher.scripts.append(frames if live else [])
                     req = dict(request(), quota_key="key", duplex_frames=None if live else frames)
                     with mock.patch.object(broker, "record_throttle", wraps=broker.record_throttle) as throttle:
@@ -650,11 +618,43 @@ class LiveRouteTests(unittest.TestCase):
         self.assertEqual((res["code"], res["text"]), (c.ENGINE_ERROR, ""))
         with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_EXIT_AFTER_TERMINAL):
             adapter.drive(None, dict(fleet, fleet_frames=[CODEX_DONE], exit_code=9, blackboard_lease=None), self.deadline, [])
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_NO_TERMINAL_FRAME):
+            adapter.drive(None, dict(fleet, fleet_frames=[], exit_code=0, blackboard_lease=None), self.deadline, [])
         expected = [code is None for _, _, code in cases] + [False]
         for entry, oracle, passed in zip(board.read_since(), oracles, expected, strict=True):
             self.assertEqual(entry["type"], "result")
             self.assertIs(entry["body"]["ok"], passed)
             self.assertIs(oracle.passed, passed)
+
+    def test_codex_fleet_rate_limits_match_live_rpc(self):
+        def update(model, used=100):
+            rates = dict(limitId=model, primary=dict(usedPercent=used, resetsAt=1_800_000_042))
+            return dict(method="account/rateLimits/updated", params=dict(rateLimits=rates))
+        account = update("codex")
+        notes = [account, update("o3"), update("o3", 10), dict(account, id=0), dict(account, params=None)]
+        ticket = wire.FleetAdmissionController().admit_turn("codex")
+        req, other = request(engine="codex", model="o3"), request(engine="codex", model="gpt-5")
+        limit = dict(scope="model", model="o3", reset_at=142, source="codex.account/rateLimits/updated")
+        for error, code in ((dict(codexErrorInfo="usageLimitExceeded"), c.PLAN_LIMIT), ({}, c.PLAN_LIMIT),
+                            (dict(codexErrorInfo="unauthorized"), c.AUTH_FAILED)):
+            frames = codex_script(notes=notes, turn=dict(status="failed", error=error)) + [account]
+            for live in (True, False):
+                with self.subTest(error=error, live=live):
+                    clock = FakeClock(100)
+                    launcher = FakeLauncher([frames if live else [], codex_script(), codex_script()], clock)
+                    adapter = CodexAdapter(launcher, clock, None, {}, admission=ticket, wall_clock=lambda: 1_800_000_000)
+                    service = RouteService({"codex": adapter}, ConnectionBreaker(clock), clock)
+                    res = service.handle(req if live else dict(req, fleet_frames=frames))
+                    self.assertEqual((res["code"], res["limit"]), (code, limit if code == c.PLAN_LIMIT else None))
+                    if not live:
+                        self.assertEqual(adapter.drive_fleet(frames).limit, limit)
+                    self.assertIsNone(service.handle(other)["code"])
+                    if code == c.PLAN_LIMIT:
+                        clock.advance(41)
+                        denied = service.handle(req)
+                        self.assertEqual((denied["code"], denied["retry_at"]), (c.BREAKER_OPEN, 142))
+                        clock.advance(1)
+                    self.assertIsNone(service.handle(req)["code"])
 
     def test_codex_fleet_failures_agree_with_arbitration(self):
         ticket = wire.FleetAdmissionController().admit_turn("codex")

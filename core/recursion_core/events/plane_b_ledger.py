@@ -149,8 +149,7 @@ def _decode(text):
 def sign_dsse_envelope(payload_type: str, payload: bytes,
                        signers: Sequence[tuple[str, object]]) -> dict[str, object]:
     cls, _ = signing.signing_backend()
-    msg = dsse_pae(payload_type, payload)
-    sigs = []
+    msg, sigs = dsse_pae(payload_type, payload), []
     for principal, private in signers:
         if not isinstance(private, cls):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
@@ -164,9 +163,8 @@ def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[
         raise _EnvelopeShapeError("unexpected envelope keys")
     try:
         sigs = envelope["signatures"]
-        if envelope["payloadType"] != expected_payload_type or not isinstance(sigs, list) or len(sigs) != 2:
-            raise PlaneBError(E_PLANE_B_THRESHOLD)
-        if type(envelope["payload"]) is not str:
+        if (envelope["payloadType"] != expected_payload_type or type(envelope["payload"]) is not str
+                or not isinstance(sigs, list) or len(sigs) != 2):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
         for sig in sigs:
             if (not isinstance(sig, Mapping) or set(sig.keys()) != {"keyid", "sig"}
@@ -218,8 +216,7 @@ class LedgerVerificationReport:
 
 
 def _encode(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                      allow_nan=False).encode("ascii")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
 def _broken(detail):
@@ -344,8 +341,7 @@ class PlaneBLedger:
     def __init__(self, ledger_dir: Path, key_registry: Mapping[str, str], *, latch: TaintLatch | None = None):
         self._latch = latch if latch is not None else TaintLatch()
         self._latch.check_writable()
-        self._keys = dict(key_registry)
-        self._lock = threading.RLock()
+        self._keys, self._lock, self._size = dict(key_registry), threading.RLock(), 0
         if sqlite_wal_affected(sqlite3.sqlite_version):
             raise PlaneBError(E_PLANE_B_SQLITE_WAL_AFFECTED, sqlite3.sqlite_version)
         folder = Path(ledger_dir).absolute()
@@ -364,15 +360,23 @@ class PlaneBLedger:
                     for operation, suffix in (("UPDATE", "upd"), ("DELETE", "del")):
                         conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{suffix} BEFORE {operation} ON {table} "
                                      "BEGIN SELECT RAISE(ABORT, 'E_PLANE_B_IMMUTABLE'); END")
-                conn.execute("BEGIN IMMEDIATE")
-                self._audit()
-                self._size = self._length()
+                self._begin_write(force_audit=True)
         except BaseException:
             self._conn.close()
             raise
 
     def _length(self):
         return self.log_path.stat().st_size if self.log_path.exists() else 0
+
+    def _begin_write(self, *, force_audit=False):
+        self._conn.execute("BEGIN IMMEDIATE")
+        actual = self._length()
+        if actual < self._size:
+            raise _broken("log truncated")
+        if force_audit or actual > self._size:
+            state = self._audit(expected_size=actual)
+            self._size = actual
+            return state
 
     def _append(self, line):
         with self._latch:
@@ -385,8 +389,7 @@ class PlaneBLedger:
             try:
                 remaining = memoryview(line)
                 while remaining:
-                    written = os.write(fd, remaining)
-                    if not written:
+                    if not (written := os.write(fd, remaining)):
                         raise OSError(errno.EIO, "short log write")
                     remaining = remaining[written:]
                 fsync_or_taint(fd, latch=self._latch)
@@ -418,7 +421,7 @@ class PlaneBLedger:
             raise ValueError("invalid created_ms")
         with self._lock:
             with self._latch, self._conn as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                self._begin_write()
                 head = conn.execute("SELECT seq, entry_sha256 FROM pb_entry ORDER BY seq DESC LIMIT 1").fetchone()
                 seq, prev = (head[0] + 1, head[1]) if head else (1, _ZERO)
                 line = _encode(dict(kind="entry", seq=seq, prev_sha256=prev.hex(), created_ms=ts, dsse=envelope)) + b"\n"
@@ -430,18 +433,15 @@ class PlaneBLedger:
             return LedgerEntry(seq, prev, digest, ts)
 
     def close_batch_seal(self, signers: Sequence[tuple[str, object]]) -> LedgerSeal:
-        self._latch.check_writable()
         with self._lock:
             with self._latch, self._conn as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                last, count, first, digest = self._audit()
+                last, count, first, digest = self._begin_write(force_audit=True)
                 if last < first:
                     raise PlaneBError(E_PLANE_B_SEQ, "no unsealed entries")
                 target = _target(first, last, digest)
                 envelope = sign_dsse_envelope(IN_TOTO_PAYLOAD_TYPE, _statement(target), signers)
                 verify_dsse_threshold(envelope, self._keys)
-                bundle = _bundle(envelope, self._keys)
-                seq = count + 1
+                bundle, seq = _bundle(envelope, self._keys), count + 1
                 line = _encode(dict(kind="seal", seal_seq=seq, bundle_v03=bundle, **target)) + b"\n"
                 self._append(line)
                 conn.execute("INSERT INTO pb_seal VALUES (?,?,?,?,?,?,?)",
@@ -454,28 +454,29 @@ class PlaneBLedger:
             with self.log_path.open("rb") as stream:
                 yield from stream
 
-    def _audit(self, bundles=None):
-        entries = self._conn.execute("SELECT seq, entry_sha256 FROM pb_entry ORDER BY seq")
-        seals = self._conn.execute("SELECT seal_seq, bundle_v03 FROM pb_seal ORDER BY seal_seq")
-        last = count = 0
-        first, prev, batch = 1, _ZERO.hex(), hashlib.sha256()
+    def _audit(self, bundles=None, *, expected_size=None):
+        entries = self._conn.execute("SELECT * FROM pb_entry ORDER BY seq")
+        seals = self._conn.execute("SELECT * FROM pb_seal ORDER BY seal_seq")
+        last = count = size = 0
+        first, prev, batch = 1, _ZERO, hashlib.sha256()
         gap = damaged = invalid_signature = False
         try:
             for raw in self._lines():
+                size += len(raw)
                 row = json.loads(raw, object_pairs_hook=_unique_object)
                 if row["kind"] == "entry":
-                    if row.keys() != _ENTRY_KEYS:
-                        raise _broken("unexpected entry keys")
+                    if row.keys() != _ENTRY_KEYS or (indexed := next(entries, None)) is None:
+                        raise _broken("unexpected entry keys or missing index row")
                     seq = row["seq"]
                     if type(seq) is not int or seq <= last:
                         raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
                     gap |= seq != last + 1
                     digest = hashlib.sha256(raw).digest()
-                    indexed = next(entries, None)
-                    damaged |= (row["prev_sha256"] != prev or indexed != (seq, digest)
-                                or _encode(row) + b"\n" != raw)
+                    damaged |= row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw
                     try:
-                        verify_dsse_threshold(row.get("dsse"), self._keys)
+                        a, b, _ = verify_dsse_threshold(row["dsse"], self._keys)
+                        damaged |= indexed != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE,
+                                               a, b, row["created_ms"])
                     except _EnvelopeShapeError:
                         raise
                     except PlaneBError:
@@ -483,10 +484,10 @@ class PlaneBLedger:
                         # altered sealed line also breaks its signed range.
                         invalid_signature = True
                     batch.update(raw)
-                    last, prev = seq, digest.hex()
+                    last, prev = seq, digest
                 elif row["kind"] == "seal":
-                    if row.keys() != _SEAL_KEYS:
-                        raise _broken("unexpected seal keys")
+                    if row.keys() != _SEAL_KEYS or (indexed := next(seals, None)) is None:
+                        raise _broken("unexpected seal keys or missing index row")
                     count += 1
                     target = _target(first, last, batch.digest())
                     bundle = row["bundle_v03"]
@@ -495,9 +496,9 @@ class PlaneBLedger:
                     envelope = bundle["dsseEnvelope"]
                     _, _, body = verify_dsse_threshold(envelope, self._keys)
                     expected = dict(kind="seal", seal_seq=count, bundle_v03=_bundle(envelope, self._keys), **target)
-                    if (gap or damaged or first > last or body != _statement(target)
-                            or raw != _encode(expected) + b"\n"
-                            or next(seals, None) != (count, _encode(row["bundle_v03"]))):
+                    if (gap or damaged or first > last or body != _statement(target) or raw != _encode(expected) + b"\n"
+                            or indexed != (count, first, last, target["line_count"], batch.digest(),
+                                           _encode(envelope), _encode(bundle))):
                         raise _broken("sealed range or signed digest changed")
                     if invalid_signature:
                         raise PlaneBError(E_PLANE_B_THRESHOLD)
@@ -512,8 +513,8 @@ class PlaneBLedger:
             raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
         if invalid_signature:
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        if damaged or next(entries, None) or next(seals, None):
-            raise _broken("chain or index mismatch")
+        if damaged or next(entries, None) or next(seals, None) or (expected_size is not None and size != expected_size):
+            raise _broken("length, chain or index mismatch")
         return last, count, first, batch.digest()
 
     def verify_ledger(self, *, trusted_root_path: Path | None = None) -> LedgerVerificationReport:

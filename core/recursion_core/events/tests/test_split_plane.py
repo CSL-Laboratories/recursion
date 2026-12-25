@@ -701,6 +701,26 @@ class SplitPlaneTests(unittest.TestCase):
                 self.trust.write_bytes(data)
                 self.assertEqual(ledger.verify_ledger(trusted_root_path=self.trust).sigstore_verdict, "UNVERIFIED")
 
+    def test_plane_b_writers_reconcile_only_indexed_growth(self):
+        ledger_a = self.ledger()
+        ledger_b = self.enterContext(b.PlaneBLedger(ledger_a.log_path.parent, self.registry))
+        ledger_a.append_entry(self.envelope)
+        ledger_b.append_entry(self.envelope)
+        self.assertEqual(ledger_a.close_batch_seal(self.signers).line_count, 2)
+        third = ledger_b.append_entry(self.envelope)
+        self.assertEqual(ledger_b.close_batch_seal(self.signers).first_seq, 3)
+        expected = b.LedgerVerificationReport(3, 2, "UNVERIFIED")
+        self.assertEqual((ledger_a.verify_ledger(), ledger_b.verify_ledger()), (expected, expected))
+        raw, changes = ledger_b.log_path.read_bytes(), ledger_b._conn.total_changes
+        rogue = dict(json.loads(raw.splitlines()[-2]), seq=4, prev_sha256=third.entry_sha256.hex())
+        for tampered in (raw[:-1], raw + raw, raw + b._encode(rogue) + b"\n"):
+            ledger_b.log_path.write_bytes(tampered)
+            for write, arg in ((ledger_b.append_entry, self.envelope), (ledger_b.close_batch_seal, self.signers)):
+                with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_TRUNCATED):
+                    write(arg)
+                self.assertEqual((ledger_b._size, ledger_b._conn.total_changes), (len(raw), changes))
+                self.assertEqual(ledger_b.log_path.read_bytes(), tampered)
+
     def test_concurrent_append_and_reopen(self):
         ledger, lines = self.sealed()
         store = self.telemetry()

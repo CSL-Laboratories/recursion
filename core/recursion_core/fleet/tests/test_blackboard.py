@@ -14,7 +14,6 @@ from recursion_core.fleet import blackboard as bb
 from recursion_core.fleet import taint_airlock as air
 from recursion_core.routes import acp_adapter as acp
 
-
 class StorageTests(unittest.TestCase):
     def test_affected_wal_refused_before_connect(self):
         original = sqlite3.sqlite_version
@@ -43,11 +42,8 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(raw, b'{"a":1,"z":2}')
                 self.assertEqual(digest, hashlib.sha256(raw).digest())
             with bb.Blackboard(path) as board:
-                self.assertEqual(board.read_since(), [
-                    dict(entry_id=item, type="fact", author="agent:a", body={"a": 1, "z": 2},
-                         created_ms=12, taint_labels=0),
-                ])
-
+                self.assertEqual(board.read_since(), [dict(entry_id=item, type="fact", author="agent:a",
+                                                           body={"a": 1, "z": 2}, created_ms=12, taint_labels=0)])
 
 class BoardTests(unittest.TestCase):
     def setUp(self):
@@ -70,15 +66,13 @@ class BoardTests(unittest.TestCase):
         e1 = self.fact(self.a, labels=air.UNTRUSTED_WEB)
         source, = board.read_since()
         self.assertEqual((source["author"], source["entry_id"]), ("agent:a", e1))
-        e2 = board.append("result", "agent:b", source["body"], parent_ids=(e1,),
-                          taint_labels=0, lease=self.b)
+        e2 = board.append("result", "agent:b", source["body"], parent_ids=(e1,), taint_labels=0, lease=self.b)
         self.assertEqual(board.effective_taint(e2), air.UNTRUSTED_WEB)
         recorded = board.conn.execute("SELECT labels FROM bb_taint WHERE entry_id=?", (e2,)).fetchall()
         self.assertEqual(recorded, [(air.UNTRUSTED_WEB,)])
         lock = air.TaintAirlock()
         with self.assertRaises(air.TaintAirlockError) as caught:
-            lock.check_egress("agent:b", channel="tool", target_ref="export", lineage_ids=(e2,),
-                              blackboard=board)
+            lock.check_egress("agent:b", channel="tool", target_ref="export", lineage_ids=(e2,), blackboard=board)
         self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
         self.assertEqual(lock.agent_taint("agent:b"), air.UNTRUSTED_WEB)
         with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
@@ -169,9 +163,8 @@ class BoardTests(unittest.TestCase):
                 with self.subTest(stmt=stmt):
                     with self.assertRaisesRegex(sqlite3.IntegrityError, "E_BB_APPEND_ONLY"):
                         sql(stmt)
-                    with self.assertRaises(bb.BlackboardError) as caught:
-                        with self.board.transaction():
-                            sql(stmt)
+                    with self.assertRaises(bb.BlackboardError) as caught, self.board.transaction():
+                        sql(stmt)
                     self.assertEqual(caught.exception.code, bb.E_BB_APPEND_ONLY)
                     self.assertIsInstance(caught.exception.__cause__, sqlite3.IntegrityError)
                     self.assertEqual(sql(f"SELECT * FROM {table}").fetchall(), before)
@@ -189,8 +182,7 @@ class BoardTests(unittest.TestCase):
 
     def test_two_connections_race_for_one_claim(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        boards = [self.enterContext(bb.Blackboard(root / "shared.db", clock_ms=lambda: self.now))
-                  for _ in range(2)]
+        boards = [self.enterContext(bb.Blackboard(root / "shared.db", clock_ms=lambda: self.now)) for _ in range(2)]
         ready = threading.Barrier(2, timeout=10)
 
         def compete(index):
@@ -212,21 +204,22 @@ class BoardTests(unittest.TestCase):
                                            holder=f"agent:{winner}", claim_epoch=1))
         self.now += 21
         successor = f"agent:{1-winner}"
-        self.assertEqual(boards[1].claim("file", successor, 20, lease=boards[1].issue_lease(successor)), 2)
-        old = f"agent:{winner}"
-        self.refused(bb.E_BB_CLAIM_CONFLICT, boards[0].release_claim, "file", old, lease=boards[0].issue_lease(old))
-        self.assertEqual(boards[0].release_claim("file", successor, lease=boards[0].issue_lease(successor)), 3)
+        current = boards[1].claim("file", successor, 20, lease=boards[1].issue_lease(successor))
+        self.assertEqual(current, 2)
+        old = boards[0].issue_lease(f"agent:{winner}")
+        for epoch in (results[winner], current):
+            self.refused(bb.E_BB_CLAIM_CONFLICT, boards[0].release_claim, "file", old.author, epoch, lease=old)
+        self.assertEqual(boards[0].release_claim("file", successor, current, lease=boards[0].issue_lease(successor)), 3)
         audits = [entry["body"] for entry in boards[1].read_since()]
         self.assertEqual([audit["operation"] for audit in audits], ["claim", "claim", "release"])
         self.assertEqual([audit["claim_epoch"] for audit in audits], [1, 2, 3])
 
     def test_claim_and_audit_commit_atomically(self):
         board = self.board
-        with self.assertRaisesRegex(RuntimeError, "rollback"):
-            with board.transaction():
-                board.claim("one", "agent:a", 100, lease=self.a)
-                self.assertEqual(board.read_since()[0]["type"], "claim_audit")
-                raise RuntimeError("rollback")
+        with self.assertRaisesRegex(RuntimeError, "rollback"), board.transaction():
+            board.claim("one", "agent:a", 100, lease=self.a)
+            self.assertEqual(board.read_since()[0]["type"], "claim_audit")
+            raise RuntimeError("rollback")
         self.assertEqual(board.read_since(), [])
         self.assertEqual(board.conn.execute("SELECT * FROM bb_claim").fetchall(), [])
         with mock.patch.object(board, "_audit", side_effect=RuntimeError("audit unavailable")):
@@ -271,12 +264,12 @@ class BoardTests(unittest.TestCase):
         board.issue_lease("agent:c")
         board.issue_lease("agent:d")
         fifth = board.issue_lease("agent:e")
-        board.claim("held", self.a.author, 50, lease=self.a)
+        epoch = board.claim("held", self.a.author, 50, lease=self.a)
         self.refused(bb.E_BB_READONLY_AGENT, board.claim, "next", fifth.author, 50, lease=fifth)
         board.fence_agents([self.a.author])
         self.assertEqual(board.claim("next", fifth.author, 50, lease=fifth), 1)
         self.refused(bb.E_BB_FENCED, board.claim, "other", self.a.author, 50, lease=self.a)
-        self.refused(bb.E_BB_FENCED, board.release_claim, "held", self.a.author, lease=self.a)
+        self.refused(bb.E_BB_FENCED, board.release_claim, "held", self.a.author, epoch, lease=self.a)
         self.refused(bb.E_BB_FENCED, self.fact, self.a)
 
     def test_scalemas_counts_distinct_live_current_epoch_authors_only(self):
@@ -289,11 +282,12 @@ class BoardTests(unittest.TestCase):
         self.now = short.expires_at_ms
         self.refused(bb.E_BB_READONLY_AGENT, board.claim, "last", last.author, 1, lease=last)
         self.now += 1
-        self.assertEqual(board.claim("last", last.author, 1, lease=last), 1)
+        epoch = board.claim("last", last.author, 1, lease=last)
+        self.assertEqual(epoch, 1)
         board.advance_epoch()
         fresh = board.issue_lease("agent:new")
         self.assertEqual(board.claim("other", fresh.author, 1, lease=fresh), 1)
-        self.refused(bb.E_BB_LEASE, board.release_claim, "last", last.author, lease=last)
+        self.refused(bb.E_BB_LEASE, board.release_claim, "last", last.author, epoch, lease=last)
 
     def dispatch(self, name, args, *, session="s", headers=None, stateless=False, lease=...):
         fields = {"Mcp-Method": "tools/call", "Mcp-Name": name, "Mcp-Protocol-Version": "2026-07-28",
@@ -307,7 +301,8 @@ class BoardTests(unittest.TestCase):
         release = dict(path_key="work", holder=self.a.author)
         claim = dict(release, lease_ms=120)
         self.refused(bb.E_BB_LEASE, board.claim, **claim)
-        self.assertEqual(board.claim(lease=self.a, **claim), 1)
+        release["claim_epoch"] = board.claim(lease=self.a, **claim)
+        self.assertEqual(release["claim_epoch"], 1)
         self.refused(bb.E_BB_LEASE, board.release_claim, **release)
         revoked = board.issue_lease(self.a.author)
         board.revoke_lease(revoked)
@@ -320,6 +315,25 @@ class BoardTests(unittest.TestCase):
                 self.assertFalse(board.conn.in_transaction)
         self.assertEqual(len(board.read_since()), 1)
         self.assertEqual(self.dispatch("bb.release", release), 2)
+
+    def test_delayed_release_cannot_clear_same_lease_reacquisition(self):
+        board, holder = self.board, self.a.author
+        args = dict(path_key="work", holder=holder)
+        first = board.claim("work", holder, 20, lease=self.a)
+        self.now += 21
+        current = board.claim("work", holder, 20, lease=self.a)
+        self.assertEqual((first, current), (1, 2))
+        self.refused(bb.E_BB_CLAIM_CONFLICT, board.release_claim, "work", holder, first, lease=self.a)
+        self.refused(bb.E_BB_CLAIM_CONFLICT, self.dispatch, "bb.release", dict(args, claim_epoch=first))
+        self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.release", args)
+        for invalid in (0, -1, True, None, 2.0, "2"):
+            self.refused(bb.E_BB_SCHEMA, board.release_claim, "work", holder, invalid, lease=self.a)
+            self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.release", dict(args, claim_epoch=invalid))
+        self.refused(bb.E_BB_CLAIM_CONFLICT, board.claim, "work", self.b.author, 20, lease=self.b)
+        self.assertEqual(board.conn.execute("SELECT holder, claim_epoch FROM bb_claim").fetchone(), (holder, current))
+        self.assertEqual([e["body"]["operation"] for e in board.read_since()], ["claim", "claim"])
+        self.assertEqual(board.release_claim("work", holder, current, lease=self.a), 3)
+        self.assertEqual(board.claim("work", self.b.author, 20, lease=self.b), 4)
 
     def test_mcp_read_since_requires_a_live_current_lease(self):
         item = self.fact(self.a, labels=air.UNTRUSTED_WEB)
@@ -386,19 +400,18 @@ class BoardTests(unittest.TestCase):
         self.assertEqual((row["entry_id"], row["body"]), (item, {"n": 1}))
         self.assertEqual(self.dispatch("bb.taint_query", {"entry_id": item}), 2)
         claim = dict(path_key="work", holder="agent:a")
-        self.assertEqual(self.dispatch("bb.claim", dict(claim, lease_ms=120)), 1)
-        self.assertEqual(self.dispatch("bb.release", claim), 2)
+        epoch = self.dispatch("bb.claim", dict(claim, lease_ms=120))
+        self.assertEqual(epoch, 1)
+        self.assertEqual(self.dispatch("bb.release", dict(claim, claim_epoch=epoch)), 2)
         self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.unknown", {})
         self.refused(bb.E_BB_LEASE, self.dispatch, "bb.claim", dict(claim, holder="agent:b", lease_ms=20))
 
     def test_mcp_refusal_before_claim_mutation(self):
         mismatch = (acp.E_ACP_HEADER_MISMATCH, -32020, "header_mismatch")
         unbound = (acp.E_ACP_STATELESS_CAUSAL, -32600, "stateless_refused")
-        for options, (code, number, reason) in (
-            (dict(headers={"Mcp-Method": "tools/list"}), mismatch),
-            (dict(headers={"Mcp-Name": "bb.append"}), mismatch),
-            (dict(session=None), unbound), (dict(stateless=True), unbound),
-        ):
+        for options, (code, number, reason) in ((dict(headers={"Mcp-Method": "tools/list"}), mismatch),
+                                                (dict(headers={"Mcp-Name": "bb.append"}), mismatch),
+                                                (dict(session=None), unbound), (dict(stateless=True), unbound)):
             with self.subTest(options=options):
                 with self.assertRaises(acp.AcpError) as caught:
                     self.dispatch("bb.claim", dict(path_key="work", holder="agent:a", lease_ms=10), **options)
@@ -407,7 +420,6 @@ class BoardTests(unittest.TestCase):
                 self.assertEqual(err.rpc_error, {"code": number, "data": {"reason": reason}})
         self.assertEqual(self.board.read_since(), [])
         self.assertEqual(self.board.conn.execute("SELECT * FROM bb_claim").fetchall(), [])
-
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

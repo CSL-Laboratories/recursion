@@ -320,29 +320,33 @@ class Blackboard:
             self._audit("claim", digest, holder, epoch + 1)
             return epoch + 1
 
-    def _release(self, digest, holder, operation):
+    def _release(self, digest, holder, claim_epoch, operation):
         row = self.conn.execute(
             "UPDATE bb_claim SET holder=NULL, lease_until_ms=0, claim_epoch=claim_epoch+1 "
-            "WHERE path_sha256=? AND holder=? RETURNING claim_epoch", (digest, holder)).fetchone()
+            "WHERE path_sha256=? AND holder=? AND claim_epoch=? RETURNING claim_epoch",
+            (digest, holder, claim_epoch)).fetchone()
         if row is None:
             raise BlackboardError(E_BB_CLAIM_CONFLICT)
         self._audit(operation, digest, holder, row[0])
         return row[0]
 
-    def release_claim(self, path_key: str, holder: str, *, lease: BBLease | None = None):
+    def release_claim(self, path_key: str, holder: str, claim_epoch: int, *, lease: BBLease | None = None):
+        if not isinstance(holder, str) or not holder or type(claim_epoch) is not int or claim_epoch <= 0:
+            raise BlackboardError(E_BB_SCHEMA)
         with self.transaction():
             self._require_lease(holder, lease)
             self._require_not_fenced(holder)
-            return self._release(_path_digest(path_key), holder, "release")
+            return self._release(_path_digest(path_key), holder, claim_epoch, "release")
 
     def revoke_claims_for_holders(self, holders):
         with self.transaction():
             affected = set(holders)
-            rows = self.conn.execute("SELECT path_sha256,holder FROM bb_claim WHERE holder IS NOT NULL").fetchall()
+            rows = self.conn.execute(
+                "SELECT path_sha256, holder, claim_epoch FROM bb_claim WHERE holder IS NOT NULL").fetchall()
             count = 0
-            for digest, holder in rows:
+            for digest, holder, claim_epoch in rows:
                 if holder in affected:
-                    self._release(digest, holder, "revoke")
+                    self._release(digest, holder, claim_epoch, "revoke")
                     count += 1
             return count
 

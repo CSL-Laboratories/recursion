@@ -8,24 +8,19 @@ from unittest import mock
 
 from recursion_core.fleet import arbitration as arb
 
-
 TASK = "Choose the implementation that handles an empty input."
 ARTIFACTS = {"a": "if not items: return 0", "b": "return items[0]"}
 UNDECIDED = arb.OracleResult("build", "tests", True, False)
-
 
 def judge(index, accuracy=0.75):
     # Each column of the six-bit truth table is balanced and independent.
     history = tuple((row >> index) & 1 for row in range(64))
     return arb.JudgeProfile(f"j{index}", accuracy, history)
 
-
 PANEL = tuple(judge(i) for i in range(3))
-
 
 def vote(winner="a", *, voter="j0", spans=("return 0",)):
     return arb.PairwiseVote(voter, "a", "b", winner, winner, spans)
-
 
 class SchedulingTests(unittest.TestCase):
     def test_n50_starvation_and_alarm_ceiling(self):
@@ -35,8 +30,7 @@ class SchedulingTests(unittest.TestCase):
         for worker in workers:
             scheduler.enqueue(worker)
         served = {}
-        # Priority buys at most eight rounds. After that, each other agent
-        # can precede a given waiter at most once, even on immediate requeue.
+        # After eight rounds, each other agent can go first only once, even on immediate requeue.
         bound = 50 + 8
         for step in range(1, bound + 1):
             scheduler.enqueue("hog", priority=100)
@@ -84,14 +78,11 @@ class SchedulingTests(unittest.TestCase):
         with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_ALARM_CEILING):
             scheduler.record_alarm("a", float("nan"))
 
-
 class CascadeTests(unittest.TestCase):
     def test_decisive_oracle_never_calls_review_or_panel(self):
         for passed in (True, False):
-            for record in (
-                arb.OracleResult("verifier", "proof", passed, True, "b"),
-                dict(schema="csl.savi-decision/v1", verdict="PASS" if passed else "FAIL", candidate_id="b"),
-            ):
+            savi = dict(schema="csl.savi-decision/v1", verdict="PASS" if passed else "FAIL", candidate_id="b")
+            for record in (arb.OracleResult("verifier", "proof", passed, True, "b"), savi):
                 with self.subTest(record=record):
                     reviewer = mock.Mock(side_effect=AssertionError("unnecessary review"))
                     with mock.patch.object(arb, "select_panel") as select, mock.patch.object(arb, "score_pairwise") as score:
@@ -110,16 +101,36 @@ class CascadeTests(unittest.TestCase):
         pass_b = arb.OracleResult("build", "tests", True, True, "b")
         self.assertFalse(arb.mechanical_oracles([fail_a], candidates=ARTIFACTS).decisive)
         self.assertFalse(arb.mechanical_oracles([fail_a]).decisive)
-        for first in (fail_a, dict(schema="csl.savi-decision/v1", verdict="FAIL", candidate_id="a")):
-            result = arb.arbitrate(TASK, ARTIFACTS, oracles=[first, pass_b])
-            self.assertEqual((result.stage, result.winner_id, result.decisive), (1, "b", True))
-        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[fail_a, replace(pass_b, candidate_id="a"), pass_b])
+        pass_a = replace(pass_b, candidate_id="a")
+        savi = dict(schema="csl.savi-decision/v1", candidate_id="a")
+        for passed, failed in ((pass_a, fail_a), (dict(savi, verdict="PASS"), dict(savi, verdict="FAIL"))):
+            for records in ([failed, pass_b], [passed, failed, pass_b], [passed, pass_b, failed]):
+                result = arb.arbitrate(TASK, ARTIFACTS, oracles=records)
+                self.assertEqual((result.stage, result.winner_id, result.decisive), (1, "b", True))
+            for pair in ([passed, failed], [failed, passed]):
+                self.assertEqual(arb.mechanical_oracles(pair, ARTIFACTS),
+                                 arb.ArbitrationResult(1, None, False, (), reason="no decisive winner"))
+                reviewer = mock.Mock(return_value=True)
+                self.assertEqual(arb.arbitrate(TASK, ARTIFACTS, oracles=pair, reviewer=reviewer).winner_id, "b")
+                reviewer.assert_called_once_with(TASK, ARTIFACTS["b"])
+        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[fail_a, pass_a, pass_b])
         self.assertEqual(result.winner_id, "b")
+        only = arb.mechanical_oracles([pass_a, fail_a], {"a": ARTIFACTS["a"]})
+        self.assertEqual(only, arb.ArbitrationResult(1, None, True, (), reason="all candidates eliminated"))
         rejected = arb.arbitrate(TASK, ARTIFACTS, oracles=[fail_a, replace(fail_a, candidate_id="b")])
         self.assertEqual(rejected.reason, "all candidates eliminated")
-        refused = arb.arbitrate(TASK, ARTIFACTS, oracles=[replace(fail_a, candidate_id=None), pass_b])
-        self.assertTrue(refused.decisive)
-        self.assertIsNone(refused.winner_id)
+        global_fail = replace(fail_a, candidate_id=None)
+        for records in ([global_fail, pass_b], [pass_a, global_fail], [global_fail, pass_a],
+                        [pass_a, global_fail, replace(global_fail, detail="later failure")]):
+            refused = arb.arbitrate(TASK, ARTIFACTS, oracles=records)
+            self.assertTrue(refused.decisive)
+            self.assertIsNone(refused.winner_id)
+            self.assertEqual(refused.reason, "lint")
+        for bad in (None, savi, dict(savi, verdict="INVALID"), replace(pass_a, passed=1),
+                    replace(pass_a, candidate_id="c"), dict(savi, verdict="CONTINUE", candidate_id="c")):
+            for first in (pass_a, global_fail):
+                with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_PANEL_INVALID):
+                    arb.mechanical_oracles([first, bad], ARTIFACTS)
 
     def test_reviewer_can_approve_second_candidate_after_rejecting_first(self):
         reviewer = mock.Mock(side_effect=[arb.OracleResult("check", "tests", False, True), True])
@@ -159,8 +170,7 @@ class CascadeTests(unittest.TestCase):
 
     def test_inconclusive_review_reaches_panel_once(self):
         reviewer = mock.Mock(return_value={"decisive": False})
-        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[UNDECIDED], reviewer=reviewer,
-                               judges=PANEL, votes=[vote()])
+        result = arb.arbitrate(TASK, ARTIFACTS, oracles=[UNDECIDED], reviewer=reviewer, judges=PANEL, votes=[vote()])
         self.assertEqual(reviewer.call_count, 2)
         self.assertEqual((result.stage, result.winner_id), (3, "a"))
 
@@ -180,7 +190,6 @@ class CascadeTests(unittest.TestCase):
                 with self.assertRaises(arb.ArbitrationError) as caught:
                     attempt(*args)
                 self.assertEqual(caught.exception.code, arb.E_ARB_DEBATE)
-
 
 class PanelTests(unittest.TestCase):
     def test_mutual_information_bits(self):
@@ -211,8 +220,7 @@ class PanelTests(unittest.TestCase):
                 arb.select_panel(pool)
 
     def test_panel_search_can_drop_highest_accuracy_for_independence(self):
-        # The joint history encodes both j0 and j1, so the favorite
-        # cannot sit with either. The remaining three are compatible.
+        # Joint history excludes the favorite from panels with j0 or j1. The other three are compatible.
         x, y = (p.historical_verdicts for p in PANEL[:2])
         history = tuple(2 * a + b for a, b in zip(x, y))
         favorite = arb.JudgeProfile("best", 0.95, history)
@@ -227,7 +235,6 @@ class PanelTests(unittest.TestCase):
         with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_PANEL_INVALID):
             arb.judge_weight(float("nan"))
 
-
 class ScoringTests(unittest.TestCase):
     def test_swap_consistency_gives_signed_weight(self):
         for winner, loser in (("a", "b"), ("b", "a")):
@@ -237,14 +244,11 @@ class ScoringTests(unittest.TestCase):
             self.assertAlmostEqual(dict(result.scores)[loser], -math.log(3))
 
     def test_inconsistent_swaps_split_borda_points(self):
-        # Borda is observable only via ranking. c wins and loses once at
-        # weight ln(2). The tied pair must cross c at half ln(4).
+        # Borda ranking flips at half ln(4) since c wins and loses once at weight ln(2).
         artifacts = dict(ARTIFACTS, c="third", d="fourth", e="fifth")
-        votes = [
-            replace(vote(), winner_ba="b"),
-            arb.PairwiseVote("j1", "c", "d", "c", "c", ("third",)),
-            arb.PairwiseVote("j1", "c", "e", "e", "e", ("fifth",)),
-        ]
+        votes = [replace(vote(), winner_ba="b"),
+                 arb.PairwiseVote("j1", "c", "d", "c", "c", ("third",)),
+                 arb.PairwiseVote("j1", "c", "e", "e", "e", ("fifth",))]
         for p, order in ((0.7999, ["c", "a", "b"]), (0.8001, ["a", "b", "c"])):
             panel = [judge(0, p), judge(1, 2 / 3), judge(2)]
             result = arb.score_pairwise(artifacts, panel, votes)
@@ -297,7 +301,6 @@ class ScoringTests(unittest.TestCase):
                       replace(vote(), cand_b="missing"), vote(voter="outside")):
             with self.assertRaisesRegex(arb.ArbitrationError, arb.E_ARB_PANEL_INVALID):
                 arb.score_pairwise(ARTIFACTS, PANEL, [vote(), other])
-
 
 if __name__ == "__main__":
     unittest.main()

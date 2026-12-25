@@ -14,6 +14,10 @@ E_ARB_PANEL_INVALID = "E_ARB_PANEL_INVALID"
 E_ARB_CARA_UNGROUNDED = "E_ARB_CARA_UNGROUNDED"
 ALARM_RATE_CEILING_PER_AGENT_HR = 0.12
 
+# Verdicts emitted by eval/scorecard/sequential_savi.py. Only PASS and FAIL decide a candidate.
+_SAVI_VERDICTS = ("PASS", "FAIL", "CONTINUE", "ROLLBACK", "REGRESSION",
+                  "IMPROVEMENT", "NO_DECISION", "ADMIT", "QUARANTINE")
+
 
 class ArbitrationError(RuntimeError):
     def __init__(self, error_code: str, detail: str = ""):
@@ -154,29 +158,53 @@ def mechanical_oracles(oracles, candidates=None):
     return _scan_oracles(oracles, candidates)[0]
 
 
+def _validated_oracle(record, known) -> OracleResult:
+    if isinstance(record, dict):
+        from recursion_core.fleet.wire_admission import SAVI_DECISION_SCHEMA
+
+        verdict = record.get("verdict")
+        if record.get("schema") != SAVI_DECISION_SCHEMA or verdict not in _SAVI_VERDICTS:
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid SAVI decision")
+        record = OracleResult(record.get("gate", "savi"), "savi", verdict == "PASS",
+                              verdict in ("PASS", "FAIL"), record.get("candidate_id"))
+    if (not isinstance(record, OracleResult)
+            or type(record.passed) is not bool or type(record.decisive) is not bool
+            or not isinstance(record.oracle_id, str) or not record.oracle_id.strip()
+            or not isinstance(record.kind, str) or not record.kind.strip()
+            or not isinstance(record.detail, str)):
+        raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid oracle")
+    candidate = record.candidate_id
+    if candidate is not None:
+        if not isinstance(candidate, str) or not candidate.strip():
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid candidate")
+        if known is not None and candidate not in known:
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
+    return record
+
+
 def _scan_oracles(oracles, candidates):
-    eliminated = set()
     known = set(candidates) if candidates is not None else None
-    from recursion_core.fleet.wire_admission import SAVI_DECISION_SCHEMA
-    for oracle in oracles:
-        if isinstance(oracle, dict) and oracle.get("schema") == SAVI_DECISION_SCHEMA:
-            verdict = oracle.get("verdict")
-            oracle = OracleResult(oracle.get("gate", "savi"), "savi", verdict == "PASS",
-                                  verdict in ("PASS", "FAIL"), oracle.get("candidate_id"))
-        if not isinstance(oracle, OracleResult):
-            raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid oracle")
+    eliminated = set()
+    passing = []
+    global_fail = None
+    for record in oracles:
+        oracle = _validated_oracle(record, known)
         if not oracle.decisive:
             continue
         candidate = oracle.candidate_id
         reason = oracle.detail or oracle.oracle_id
         if candidate is None:
-            if not oracle.passed:
-                return ArbitrationResult(1, None, True, (), reason=reason), eliminated
-        elif known is not None and candidate not in known:
-            raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
+            if not oracle.passed and global_fail is None:
+                global_fail = reason
         elif not oracle.passed:
             eliminated.add(candidate)
-        elif candidate not in eliminated:
+        else:
+            passing.append((candidate, reason))
+
+    if global_fail is not None:
+        return ArbitrationResult(1, None, True, (), reason=global_fail), eliminated
+    for candidate, reason in passing:
+        if candidate not in eliminated:
             return ArbitrationResult(1, candidate, True, (), reason=reason), eliminated
     if known is not None and known <= eliminated:
         return ArbitrationResult(1, None, True, (), reason="all candidates eliminated"), eliminated

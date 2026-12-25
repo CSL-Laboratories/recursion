@@ -101,6 +101,7 @@ class TerminalResult:
     terminal_frame: dict | None
     stop_reason: str = ""
     error_code: str | None = None
+    limit: dict | None = None
 
 
 @dataclass(frozen=True)

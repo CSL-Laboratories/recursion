@@ -208,7 +208,7 @@ class QuotaTests(unittest.TestCase):
         broker = self.broker
         begin = broker.begin_prefix_write
         self.refused(quota.E_QUOTA_PREFIX_FANOUT, begin, "head", requested_k=2)
-        self.assertTrue(begin("head"))
+        self.assertTrue(head := begin("head"))
         self.refused(quota.E_QUOTA_PREFIX_FANOUT, begin, "head", allow_wait=False)
         waiting = threading.Event()
         real_wait = broker._condition.wait
@@ -224,13 +224,13 @@ class QuotaTests(unittest.TestCase):
             try:
                 self.assertTrue(waiting.wait(5))
                 self.assertFalse(follower.done())
-                self.assertTrue(begin("unrelated"))
+                self.assertTrue(other := begin("unrelated"))
                 self.now += 30
             finally:
-                broker.mark_cache_written("head")
+                self.assertTrue(broker.mark_cache_written(head))
             self.assertIs(follower.result(timeout=5), False)
-        broker.finish_prefix_write("unrelated")
-        broker.finish_prefix_write("head")
+        self.assertTrue(broker.finish_prefix_write(other))
+        self.assertTrue(broker.finish_prefix_write(head))
         self.now += 119.99
         self.assertTrue(broker.is_sticky("head"))
         self.now += 0.02
@@ -250,7 +250,7 @@ class QuotaTests(unittest.TestCase):
         gate = self.broker
         for key in ("sticky", "election", "timeout"):
             self.assertTrue(gate.begin_prefix_write(key))
-        event, started = gate._leaders["sticky"]
+        event, started, _ = gate._leaders["sticky"]
         self.now = started + quota.T_STREAM_S - 0.01
         self.assertTrue(gate.is_sticky("sticky"))
         self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, "election")
@@ -269,14 +269,60 @@ class QuotaTests(unittest.TestCase):
             self.assertTrue(gate.begin_prefix_write(key))
             self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, key)
 
+    def test_expired_writer_cannot_signal_or_release_its_replacement(self):
+        gate = self.broker
+        t1 = gate.begin_prefix_write("k")
+        self.assertEqual(t1, quota.PrefixLeaderTicket("k", 1))
+        self.now += quota.T_STREAM_S
+        t2 = gate.begin_prefix_write("k")
+        self.assertEqual(t2.generation, 2)
+        sticky = gate.sticky_until["k"]
+        self.now += 1
+        waiting = threading.Event()
+
+        def follow():
+            with gate._condition:  # Completion cannot take the lock until the follower waits.
+                waiting.set()
+                return gate.begin_prefix_write("k", allow_wait=True, timeout_s=5.0)
+
+        with ThreadPoolExecutor(1) as pool:
+            follower = pool.submit(follow)
+            self.assertTrue(waiting.wait(5))
+            with mock.patch.object(gate._condition, "notify_all", wraps=gate._condition.notify_all) as notify:
+                for complete in (gate.mark_cache_written, gate.finish_prefix_write):
+                    self.assertIs(complete(t1), False)
+                    self.assertIs(complete("k", generation=t1.generation), False)
+                    self.refused(quota.E_QUOTA_PREFIX_FANOUT, complete, "k")
+                    self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, "k")
+                    self.assertFalse(gate._leaders["k"][0].is_set())
+                    self.assertFalse(follower.done())
+                notify.assert_not_called()
+                self.assertEqual(gate.sticky_until["k"], sticky)
+            self.assertIs(gate.finish_prefix_write(t2), True)
+            self.assertIs(follower.result(timeout=5), False)
+        self.assertIs(gate.mark_cache_written(t2), False)
+        self.assertIs(gate.finish_prefix_write(t2), False)
+        self.assertEqual(gate.begin_prefix_write("k").generation, 3)
+
+    def test_completion_requires_a_positive_generation_matching_the_ticket(self):
+        gate = self.broker
+        ticket = gate.begin_prefix_write("p")
+        for complete in (gate.mark_cache_written, gate.finish_prefix_write):
+            for invalid in (True, 1.0, 0, -1, "1"):
+                self.refused(quota.E_QUOTA_PREFIX_FANOUT, complete, "p", generation=invalid)
+            with self.assertRaisesRegex(ValueError, "generation mismatch"):
+                complete(ticket, generation=ticket.generation + 1)
+        self.assertTrue(gate.mark_cache_written("p", generation=ticket.generation))
+        self.assertTrue(gate.finish_prefix_write("p", generation=ticket.generation))
+
     def test_timeout_does_not_promote_a_follower(self):
         gate = quota.PrefixLeaderGate()
-        self.assertTrue(gate.begin_prefix_write("p"))
+        self.assertTrue(ticket := gate.begin_prefix_write("p"))
         self.refused(quota.E_QUOTA_BACKPRESSURE, gate.begin_prefix_write, "p", allow_wait=True, timeout_s=0)
         self.refused(quota.E_QUOTA_PREFIX_FANOUT, gate.begin_prefix_write, "p")
-        gate.mark_cache_written("p")
+        gate.mark_cache_written(ticket)
         self.assertIs(gate.begin_prefix_write("p", allow_wait=True, timeout_s=0), False)
-        gate.finish_prefix_write("p")
+        gate.finish_prefix_write(ticket)
         self.assertTrue(gate.begin_prefix_write("p"))
 
     def test_only_active_time_can_be_charged(self):

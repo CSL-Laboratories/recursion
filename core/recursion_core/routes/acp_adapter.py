@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from recursion_core.fleet import wire_admission as wire
+from recursion_core.routes import claude_code, codex, contract as c
 from recursion_core.routes.local_serving_guard import (
     E_ROUTE_DUAL_CONSTRAINT, LocalServingGuardError, check_dual_constraint,
 )
@@ -41,7 +42,7 @@ def validate_mcp_causal_request(headers, body, *, transport_kind: str = "loopbac
             or not session_id.strip() or fields.get("mcp-session-id") != session_id
             or stateless or isinstance(body, dict) and body.get("stateless")):
         raise AcpError(E_ACP_STATELESS_CAUSAL, "Local session required", http_status=400,
-                       rpc_error={"code": -32600, "data": {"reason": "stateless_refused"}})
+                       rpc_error=dict(code=-32600, data={"reason": "stateless_refused"}))
     method = body.get("method") if isinstance(body, dict) else None
     params = body.get("params", {}) if isinstance(body, dict) else {}
     if (not isinstance(method, str) or not method or fields.get("mcp-method") != method
@@ -49,8 +50,119 @@ def validate_mcp_causal_request(headers, body, *, transport_kind: str = "loopbac
             or ("name" in params or "mcp-name" in fields) and (
                 not isinstance(params.get("name"), str) or not params["name"] or fields.get("mcp-name") != params["name"])):
         raise AcpError(E_ACP_HEADER_MISMATCH, "MCP headers disagree with request", http_status=400,
-                       rpc_error={"code": -32020, "data": {"reason": "header_mismatch"}})
+                       rpc_error=dict(code=-32020, data={"reason": "header_mismatch"}))
     return body
+
+
+def _check_serving(adapter, request):
+    if (config := request.get("serving_config")) is not None:
+        guard = adapter.check_serving_config(config)
+        if not guard.ok:
+            raise LocalServingGuardError(guard.code, guard.detail)
+
+
+def frame_result(process, rid, tr, events, adapter=None, model=""):
+    if process is not None:
+        process.close_stdin()
+    frame = tr.terminal_frame or {}
+    engine = getattr(adapter, "engine", None) if tr.ok else None
+    if engine == "claude_code":
+        return claude_code._classify_result(rid, frame, tr.limit, events, model, adapter.vendor_reset)
+    if engine == "codex":
+        turn = (frame.get("params") or {}).get("turn") or {}
+        if turn.get("status") == "completed":
+            return c.result(rid, None, text="", events=events)
+        error = turn.get("error")
+        return codex._classify_error(rid, error if isinstance(error, dict) else {}, None, events, model)
+    text = frame.get("result", tr.stop_reason)
+    return c.result(rid, None if tr.ok else c.ENGINE_ERROR, text=text if isinstance(text, str) else "", events=events)
+
+
+def claude_launch_checks(adapter, request):
+    _check_serving(adapter, request)
+    if (causal := request.get("acp_causal")) is not None:
+        adapter.check_acp_bridge(**causal)
+
+
+def claude_live_preflight(adapter, request, conn):
+    claude_launch_checks(adapter, request)
+    return adapter._acquire_slot(request.get("airlock") or adapter._airlock, request.get("agent_id"),
+                                 request.get("target_ref"), request.get("quota_broker") or adapter._quota_broker,
+                                 request.get("quota_key", conn))
+
+
+def claude_live_postflight(broker, quota_key, res=None, *, exc=False):
+    if broker is None:
+        return
+    if exc or res is None:
+        broker.release_slot(quota_key)
+    elif res.get("code") in (c.PLAN_LIMIT, c.SHORT_FAULT):
+        reset = (res.get("limit") or {}).get("reset_at") or res.get("retry_at")
+        retry = max(0, reset - broker._clock()) if reset is not None else res.get("retry_after_s", 0)
+        broker.record_throttle(quota_key, 429, retry)
+    elif res.get("code") is None:
+        broker.record_success(quota_key)
+    else:
+        broker.release_slot(quota_key)
+
+
+def run_claude_duplex(adapter, frames, *, exit_code=0, admission=None, quota_key=None, agent_id=None,
+                      target_ref="", permission_handler=None, airlock=None, quota_broker=None):
+    wire.verify_admission(admission or adapter._admission, adapter.engine)
+    broker, key = adapter._acquire_slot(airlock or adapter._airlock, agent_id, target_ref,
+                                        quota_broker or adapter._quota_broker, quota_key)
+    terminal = limit = classified = None
+    try:
+        for frame in wire.cli_frames(frames):
+            kind = frame.get("type")
+            if kind == "result":
+                terminal = frame
+                break
+            if kind == "rate_limit_event":
+                info = frame.get("rate_limit_info")
+                limit = claude_code._rejected(info, "claude.rate_limit_event", adapter.vendor_reset) or limit
+            if kind in ("permission_prompt", "permission_request", "control_request", "permission_prompt_tool"):
+                adapter._duplex_permission(frames, frame, target_ref, permission_handler)
+        result = wire.evaluate_terminal_invariant(terminal, terminal is not None, exit_code)
+        if result.ok:
+            classified = claude_code._classify_result("", terminal, limit, [], "", adapter.vendor_reset)
+        return replace(result, limit=limit) if limit else result
+    finally:
+        claude_live_postflight(broker, key, classified, exc=classified is None)
+
+
+def codex_live_preflight(adapter, request):
+    _check_serving(adapter, request)
+
+
+def codex_live_postflight(adapter, request, rid, res):
+    board = request.get("blackboard") or adapter._blackboard
+    judge = request.get("arbitration") or adapter._arbitration
+    if board is not None or judge is not None:
+        passed = res["code"] is None
+        body = dict(engine=adapter.engine, request_id=rid, ok=passed, status=res["status"])
+        adapter._publish_result(board, request.get("blackboard_lease"), body, judge, passed, request.get("candidate_id"))
+
+
+def run_codex_fleet(adapter, frames, *, exit_code=0, admission=None, approval_handler=None, blackboard_lease=None,
+                    blackboard=None, arbitration=None, candidate_id=None):
+    decision = wire.verify_admission(admission or adapter._admission, adapter.engine)
+    terminal, turn = None, None
+    for frame in wire.cli_frames(frames):
+        method, params = frame.get("method"), frame.get("params", {})
+        if method == wire.CODEX_TERMINAL and "id" not in frame:
+            terminal = frame
+            turn = params.get("turn") if isinstance(params, dict) else None
+            break
+        if isinstance(method, str) and method in wire.CODEX_APPROVALS and "id" in frame:
+            adapter._fleet_approval(frames, frame, approval_handler)
+    valid = isinstance(turn, dict) and turn.get("status") in ("completed", "failed", "interrupted")
+    result = wire.evaluate_terminal_invariant(terminal, valid, exit_code)
+    body = dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=result.ok)
+    adapter._publish_result(blackboard or adapter._blackboard, blackboard_lease, body,
+                            arbitration or adapter._arbitration, result.ok and turn["status"] == "completed",
+                            candidate_id)
+    return result
 
 
 def _initialize(version):
@@ -323,7 +435,7 @@ class AcpAdapter:
                 s.terminal_frame, s.stop_reason = msg, reason
                 yield wire.WireEvent("session/prompt", result, s.schema_epoch, True)
             elif "id" in msg:
-                s.write(dict(jsonrpc="2.0", id=msg["id"], error={"code": -32601, "message": "Unsupported"}))
+                s.write(dict(jsonrpc="2.0", id=msg["id"], error=dict(code=-32601, message="Unsupported")))
 
     def finish(self, s: AcpSession) -> wire.TerminalResult:
         if s.process is not None:

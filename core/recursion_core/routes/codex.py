@@ -163,44 +163,43 @@ class CodexAdapter(RouteAdapter):
             from recursion_core.fleet.wire_admission import verify_admission
             verify_admission(request.get("admission") or self._admission, self.engine)
 
-    def drive_fleet(self, frames, *, exit_code: int = 0, admission=None, approval_handler=None, blackboard_lease=None):
-        from recursion_core.fleet import wire_admission as wire, blackboard, arbitration
+    def _fleet_approval(self, frames, frame, handler):
+        from recursion_core.fleet import wire_admission as wire
+        params = frame.get("params", {})
+        if not isinstance(params, dict):
+            raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid approval request")
+        action, accept, decline = wire.CODEX_APPROVALS[frame["method"]]
+        card = wire.build_permission_effect_card(params, adapter_name=self.engine, action=action,
+                                                 target_ref=params.get("cwd", ""),
+                                                 gate_kind="filesystem" if action == "file.patch" else "process")
+        allowed = handler is not None and handler(card) == "approve"
+        if hasattr(frames, "respond"):
+            frames.respond(dict(id=frame["id"], result=dict(decision=accept if allowed else decline)))
+        if not allowed:
+            raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "approval denied")
 
-        decision = wire.verify_admission(admission or self._admission, self.engine)
-        terminal, turn = None, None
-        for frame in wire.cli_frames(frames):
-            method, params = frame.get("method"), frame.get("params", {})
-            if method == wire.CODEX_TERMINAL and "id" not in frame:
-                terminal = frame
-                turn = params.get("turn") if isinstance(params, dict) else None
-                break
-            if isinstance(method, str) and method in wire.CODEX_APPROVALS and "id" in frame:
-                if not isinstance(params, dict):
-                    raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid approval request")
-                action, accept, decline = wire.CODEX_APPROVALS[method]
-                card = wire.build_permission_effect_card(params, adapter_name=self.engine,
-                                                         action=action, target_ref=params.get("cwd", ""),
-                                                         gate_kind="filesystem" if action == "file.patch" else "process")
-                allowed = approval_handler is not None and approval_handler(card) == "approve"
-                if hasattr(frames, "respond"):
-                    frames.respond(dict(id=frame["id"], result=dict(decision=accept if allowed else decline)))
-                if not allowed:
-                    raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "approval denied")
-        valid = isinstance(turn, dict) and turn.get("status") in ("completed", "failed", "interrupted")
-        result = wire.evaluate_terminal_invariant(terminal, valid, exit_code)
-        if self._blackboard is not None:
-            if not isinstance(blackboard_lease, blackboard.BBLease):
+    def _publish_result(self, board, lease, body, judge, passed, candidate_id=None):
+        if board is not None:
+            from recursion_core.fleet import blackboard
+            if not isinstance(lease, blackboard.BBLease):
                 raise blackboard.BlackboardError(blackboard.E_BB_LEASE)
-            self._blackboard.append("result", blackboard_lease.author,
-                                    dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=result.ok),
-                                    lease=blackboard_lease)
-        if self._arbitration is not None:
-            passed = result.ok and turn["status"] == "completed"
-            self._arbitration(arbitration.OracleResult(self.engine, "wire", passed, False))
-        return result
+            board.append("result", lease.author, body, lease=lease)
+        if judge is not None:
+            from recursion_core.fleet import arbitration
+            judge(arbitration.OracleResult(self.engine, "wire", passed, False, candidate_id=candidate_id))
+
+    def drive_fleet(self, frames, *, exit_code: int = 0, admission=None, approval_handler=None, blackboard_lease=None,
+                    blackboard=None, arbitration=None, candidate_id=None):
+        from recursion_core.routes.acp_adapter import run_codex_fleet
+        return run_codex_fleet(self, frames, exit_code=exit_code, admission=admission,
+                               approval_handler=approval_handler, blackboard_lease=blackboard_lease,
+                               blackboard=blackboard, arbitration=arbitration, candidate_id=candidate_id)
 
     def argv(self, request: dict) -> list[str]:
         self._check_admission(request)
+        if request.get("serving_config") is not None:
+            from recursion_core.routes.acp_adapter import codex_live_preflight
+            codex_live_preflight(self, request)
         return [self._binary, *NO_UPDATE_OVERRIDE, "app-server"]
 
     def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
@@ -216,7 +215,22 @@ class CodexAdapter(RouteAdapter):
 
     def drive(self, process, request, deadline_at, events):
         self._check_admission(request)
-        rid, model = request["request_id"], request["route"]["model"]
+        from recursion_core.routes import acp_adapter as acp
+        acp.codex_live_preflight(self, request)
+        rid = request["request_id"]
+        if (frames := request.get("fleet_frames")) is not None:
+            tr = self.drive_fleet(frames, exit_code=request.get("exit_code", 0), admission=request.get("admission"),
+                                  approval_handler=request.get("approval_handler"),
+                                  blackboard_lease=request.get("blackboard_lease"),
+                                  blackboard=request.get("blackboard"), arbitration=request.get("arbitration"),
+                                  candidate_id=request.get("candidate_id"))
+            return acp.frame_result(process, rid, tr, events, adapter=self, model=request["route"]["model"])
+        res = self._drive_rpc(process, request, deadline_at, events, rid)
+        acp.codex_live_postflight(self, request, rid, res)
+        return res
+
+    def _drive_rpc(self, process, request, deadline_at, events, rid):
+        model = request["route"]["model"]
         rpc = _Rpc(self, process, deadline_at, events, model, c.connection_key(request["route"]))
         try:
             rpc.call("initialize", {"clientInfo": {"name": "recursion", "version": "0"}})
@@ -338,14 +352,14 @@ class _Rpc:
     def _next(self) -> dict:
         msg = self.adapter.read_message(self.process, self.deadline_at)
         if msg is None:
-            raise _RpcError({"code": "eof", "message": "app-server closed stdout", "_eof": True})
+            raise _RpcError(dict(code="eof", message="app-server closed stdout", _eof=True))
         return msg
 
     def _notification(self, msg: dict) -> None:
         method, params = msg.get("method"), msg.get("params")
         params = params if isinstance(params, dict) else {}
         if "id" in msg and isinstance(method, str):  # a server request (e.g. an approval): not supported here
-            self.process.send(json.dumps({"id": msg["id"], "error": {"code": -32601, "message": "unsupported"}}))
+            self.process.send(json.dumps(dict(id=msg["id"], error=dict(code=-32601, message="unsupported"))))
             self.events.append(c.event("server_request_refused", "codex.jsonrpc", {"method": method}))
         elif method == "account/rateLimits/updated":
             self.limit = _exhausted(params.get("rateLimits"), "codex.account/rateLimits/updated",

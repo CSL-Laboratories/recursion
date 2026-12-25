@@ -180,78 +180,61 @@ class ClaudeCodeAdapter(RouteAdapter):
         guard = self._serving_guard or check
         return getattr(guard, "check", guard)(config)
 
-    def check_acp_bridge(self, headers, body, *, session_id, transport_kind="loopback"):
+    def check_acp_bridge(self, headers=None, body=None, *, session_id=None, transport_kind="loopback", stateless=False):
         from recursion_core.routes.acp_adapter import validate_mcp_causal_request
-        return validate_mcp_causal_request(headers, body, session_id=session_id, transport_kind=transport_kind)
+        return validate_mcp_causal_request(headers, body, session_id=session_id, transport_kind=transport_kind,
+                                           stateless=stateless)
 
     def _check_admission(self, request):
         if self._require_admission or request.get("require_admission"):
+            from recursion_core import fleet
             from recursion_core.fleet.wire_admission import verify_admission
-            verify_admission(request.get("admission") or self._admission, self.engine)
+            admission: fleet.AdmissionDecision | None = request.get("admission") or self._admission
+            verify_admission(admission, self.engine)
 
-    def drive_duplex(self, frames, *, exit_code: int = 0, admission=None, quota_key=None, agent_id=None,
-                     target_ref="", permission_handler=None):
-        from recursion_core import fleet
-        from recursion_core.fleet import wire_admission as wire, quota_broker, taint_airlock
-
-        decision: fleet.AdmissionDecision = wire.verify_admission(admission or self._admission, self.engine)
-        if self._airlock is not None:
+    def _acquire_slot(self, airlock, agent_id, target_ref, broker, quota_key):
+        if airlock is not None:
+            from recursion_core.fleet import taint_airlock
             if not agent_id:
                 raise taint_airlock.TaintAirlockError(taint_airlock.E_AIRLOCK_FENCED, "missing agent")
-            self._airlock.check_turn(agent_id)
-            self._airlock.check_egress(agent_id, channel="route", target_ref=target_ref or self.engine)
-        broker = self._quota_broker
+            airlock.check_turn(agent_id)
+            airlock.check_egress(agent_id, channel="route", target_ref=target_ref or self.engine)
         if broker is not None:
+            from recursion_core.fleet import quota_broker
             if not quota_key:
                 raise quota_broker.QuotaBrokerError(quota_broker.E_QUOTA_NO_CREDENTIAL)
             broker.acquire_slot(quota_key)
-        terminal, throttle, retry = None, None, 0
-        try:
-            for frame in wire.cli_frames(frames):
-                kind = frame.get("type")
-                if kind == "result":
-                    terminal = frame
-                    if frame.get("error") == "rate_limit":
-                        throttle, retry = 429, frame.get("retry_after_s", retry)
-                    break
-                info = frame.get("rate_limit_info")
-                if kind == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
-                    throttle, retry = 429, frame.get("retry_after_s", 0)
-                if kind in ("permission_prompt", "permission_request", "control_request", "permission_prompt_tool"):
-                    params = frame.get("request", frame)
-                    if not isinstance(params, dict):
-                        raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid permission request")
-                    if kind == "control_request" and params.get("subtype") != "can_use_tool":
-                        continue
-                    card = wire.build_permission_effect_card(params, adapter_name=decision.adapter_name,
-                                                             target_ref=target_ref, action="tool.request")
-                    allowed = permission_handler is not None and permission_handler(card) == "approve"
-                    if hasattr(frames, "respond"):
-                        answer = {"behavior": "allow", "updatedInput": params.get("input", {})} if allowed else {
-                            "behavior": "deny", "message": "Permission denied"}
-                        frames.respond(dict(type="control_response", response=dict(
-                            subtype="success", request_id=frame.get("request_id"), response=answer)))
-                    if not allowed:
-                        raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "permission denied")
-            result = wire.evaluate_terminal_invariant(terminal, terminal is not None, exit_code)
-        except BaseException:
-            if broker is not None:
-                if throttle:
-                    broker.record_throttle(quota_key, throttle, retry)
-                else:
-                    broker.release_slot(quota_key)
-            raise
-        if broker is not None:
-            if throttle:
-                broker.record_throttle(quota_key, throttle, retry)
-            elif result.ok and not terminal.get("is_error"):
-                broker.record_success(quota_key)
-            else:
-                broker.release_slot(quota_key)
-        return result
+        return broker, quota_key
+
+    def _duplex_permission(self, frames, frame, target_ref, handler):
+        from recursion_core.fleet import wire_admission as wire
+        params = frame.get("request", frame)
+        if not isinstance(params, dict):
+            raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "invalid permission request")
+        if frame["type"] == "control_request" and params.get("subtype") != "can_use_tool":
+            return
+        card = wire.build_permission_effect_card(params, adapter_name=self.engine, target_ref=target_ref)
+        allowed = handler is not None and handler(card) == "approve"
+        if hasattr(frames, "respond"):
+            answer = {"behavior": "allow", "updatedInput": params.get("input", {})} if allowed else {
+                "behavior": "deny", "message": "Permission denied"}
+            frames.respond(dict(type="control_response", response=dict(
+                subtype="success", request_id=frame.get("request_id"), response=answer)))
+        if not allowed:
+            raise wire.WireAdmissionError(wire.E_WIRE_ADMISSION, "permission denied")
+
+    def drive_duplex(self, frames, *, exit_code: int = 0, admission=None, quota_key=None, agent_id=None,
+                     target_ref="", permission_handler=None, airlock=None, quota_broker=None):
+        from recursion_core.routes.acp_adapter import run_claude_duplex
+        return run_claude_duplex(self, frames, exit_code=exit_code, admission=admission, quota_key=quota_key,
+                                 agent_id=agent_id, target_ref=target_ref, permission_handler=permission_handler,
+                                 airlock=airlock, quota_broker=quota_broker)
 
     def argv(self, request: dict) -> list[str]:
         self._check_admission(request)
+        if request.get("serving_config") is not None or request.get("acp_causal") is not None:
+            from recursion_core.routes.acp_adapter import claude_launch_checks
+            claude_launch_checks(self, request)
         route = request["route"]
         kind = route["connection"]["kind"]
         bare = route.get("bare", False)
@@ -334,10 +317,29 @@ class ClaudeCodeAdapter(RouteAdapter):
 
     def drive(self, process, request, deadline_at, events):
         self._check_admission(request)
+        from recursion_core.routes import acp_adapter as acp
         rid, model = request["request_id"], request["route"]["model"]
+        conn = c.connection_key(request["route"])
+        if (frames := request.get("duplex_frames")) is not None:
+            acp.claude_launch_checks(self, request)
+            tr = self.drive_duplex(frames, exit_code=request.get("exit_code", 0), admission=request.get("admission"),
+                                   quota_key=request.get("quota_key", conn), agent_id=request.get("agent_id"),
+                                   airlock=request.get("airlock"), quota_broker=request.get("quota_broker"),
+                                   target_ref=request.get("target_ref", ""),
+                                   permission_handler=request.get("permission_handler"))
+            return acp.frame_result(process, rid, tr, events, adapter=self, model=model)
+        broker, qkey = acp.claude_live_preflight(self, request, conn)
+        try:
+            res = self._live_turn(process, request, deadline_at, events, rid, model, conn)
+        except BaseException:
+            acp.claude_live_postflight(broker, qkey, exc=True)
+            raise
+        acp.claude_live_postflight(broker, qkey, res)
+        return res
+
+    def _live_turn(self, process, request, deadline_at, events, rid, model, conn):
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
-        conn = c.connection_key(request["route"])
         unread = result_usage_event(None, conn, model)
         seen: dict = {"subscription": request["route"]["connection"]["kind"] == "subscription"}
         try:

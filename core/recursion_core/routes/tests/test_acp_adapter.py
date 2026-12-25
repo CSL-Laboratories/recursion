@@ -16,9 +16,13 @@ from recursion_core.fleet import taint_airlock as air, wire_admission as wire
 from recursion_core.fleet.tests.test_taint_airlock import public_key
 from recursion_core.fleet.tests.test_wire_admission import EPOCH, IS_REAL_WINDOWS, SCHEMA, fake_cli
 from recursion_core.plugin_security import signing
-from recursion_core.routes import acp_adapter as acp
+from recursion_core.routes import acp_adapter as acp, contract as c, local_serving_guard as guard
+from recursion_core.routes.breaker import ConnectionBreaker
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
 from recursion_core.routes.codex import CodexAdapter
+from recursion_core.routes.service import RouteService
+from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, FakeProcess, request
+from recursion_core.routes.tests.fakes import claude_error, claude_limit, claude_ok, codex_script
 
 
 SLOT = wire.SpawnSlot("one", workdir="work")
@@ -83,7 +87,7 @@ class ConstraintTests(unittest.TestCase):
                 error = caught.exception
                 self.assertEqual(error.code, acp.E_ACP_STATELESS_CAUSAL)
                 self.assertEqual(error.http_status, 400)
-                self.assertEqual(error.rpc_error, {"code": -32600, "data": {"reason": "stateless_refused"}})
+                self.assertEqual(error.rpc_error, dict(code=-32600, data={"reason": "stateless_refused"}))
 
     def test_session_argument_cannot_replace_missing_session_header(self):
         del self.headers["Mcp-Session-Id"]
@@ -91,7 +95,7 @@ class ConstraintTests(unittest.TestCase):
             acp.validate_mcp_causal_request(self.headers, self.body, session_id="s")
         error = caught.exception
         self.assertEqual((error.code, error.http_status), (acp.E_ACP_STATELESS_CAUSAL, 400))
-        self.assertEqual(error.rpc_error, {"code": -32600, "data": {"reason": "stateless_refused"}})
+        self.assertEqual(error.rpc_error, dict(code=-32600, data={"reason": "stateless_refused"}))
 
     def test_method_name_and_case_collision_refusals(self):
         for changes in ({"Mcp-Method": "tools/list"}, {"Mcp-Name": "bb.append"},
@@ -102,7 +106,7 @@ class ConstraintTests(unittest.TestCase):
                 error = caught.exception
                 self.assertEqual(error.code, acp.E_ACP_HEADER_MISMATCH)
                 self.assertEqual(error.http_status, 400)
-                self.assertEqual(error.rpc_error, {"code": -32020, "data": {"reason": "header_mismatch"}})
+                self.assertEqual(error.rpc_error, dict(code=-32020, data={"reason": "header_mismatch"}))
 
     def test_local_transports_accept_matching_case_insensitive_headers(self):
         claude = ClaudeCodeAdapter(*ROUTE_ARGS)
@@ -349,10 +353,12 @@ class TerminalTests(unittest.TestCase):
 class RouteIntegrationTests(ApprovalCase):
     def test_claude_permission_quota_and_airlock(self):
         lock = air.TaintAirlock()
-        broker = quota.QuotaBroker(clock=lambda: 10)
+        clock = FakeClock(10)
+        broker = quota.QuotaBroker(clock=clock)
         broker.register_credential("local", quota.CredKind.CONSUMER_CLI)
         ticket = wire.FleetAdmissionController().admit_turn("claude_code")
-        adapter = ClaudeCodeAdapter(*ROUTE_ARGS, admission=ticket, airlock=lock, quota_broker=broker)
+        adapter = ClaudeCodeAdapter(None, clock, None, {}, wall_clock=clock, admission=ticket,
+                                    airlock=lock, quota_broker=broker)
         params = dict(subtype="can_use_tool", tool_name="read", input={"path": "one"})
         request = dict(type="control_request", request_id="r", request=params)
         frames = Frames(request, CLAUDE_DONE)
@@ -367,9 +373,12 @@ class RouteIntegrationTests(ApprovalCase):
             adapter.drive_duplex(frames, **options)
         self.assertEqual(frames.responses[-1]["response"]["response"]["behavior"], "deny")
         self.assertEqual(broker.state("local").inflight, 0)
-        throttle = dict(type="rate_limit_event", rate_limit_info={"status": "rejected"}, retry_after_s=6)
+        _, throttle, error = claude_limit(clock() + 6)
         adapter.drive_duplex([throttle, CLAUDE_DONE], **options)
-        self.assertEqual(broker.state("local").retry_after_until, 16)
+        self.assertEqual(broker.state("local").cwnd, 2.5)
+        adapter.drive_duplex([throttle, error], **options)
+        state = broker.state("local")
+        self.assertEqual((state.cwnd, state.inflight, state.retry_after_until), (1.25, 0, 16))
         with self.assertRaisesRegex(quota.QuotaBrokerError, quota.E_QUOTA_BACKPRESSURE):
             adapter.drive_duplex(frames, **options)
         lock.ingest_untrusted("agent:a", air.TOOL_OUTPUT)
@@ -411,6 +420,253 @@ class RouteIntegrationTests(ApprovalCase):
             adapter.drive_fleet([CODEX_DONE])
         self.assertEqual(board.read_since(), entries)
         self.assertEqual(len(oracles), 2)
+
+
+class LiveRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.deadline = self.clock() + 60
+        self.launcher = FakeLauncher(clock=self.clock)
+        self.args = self.launcher, self.clock, None, {}
+
+    def test_serving_guard_precedes_either_launch_and_direct_drive(self):
+        for adapter in (ClaudeCodeAdapter(*self.args), CodexAdapter(*self.args)):
+            for config, expected in ((guard.ServingConfig("vllm", bind_host="0.0.0.0"), guard.E_LOCAL_BIND_PUBLIC),
+                                     (guard.ServingConfig("mlx_lm.server"), guard.E_LSG_MLX_SERVER)):
+                req = dict(request(engine=adapter.engine), serving_config=config)
+                with self.assertRaisesRegex(guard.LocalServingGuardError, expected):
+                    adapter.run(req, self.deadline)
+                with self.assertRaisesRegex(guard.LocalServingGuardError, expected):
+                    adapter.drive(None, req, self.deadline, [])
+        self.assertEqual(self.launcher.calls, [])
+
+    def test_stateless_causal_bus_precedes_claude_launch(self):
+        causal = dict(headers={"Mcp-Session-Id": "s", "Mcp-Method": "ping"}, session_id="s",
+                      body=dict(method="ping", stateless=True))
+        with self.assertRaisesRegex(acp.AcpError, acp.E_ACP_STATELESS_CAUSAL):
+            ClaudeCodeAdapter(*self.args).run(dict(request(), acp_causal=causal), self.deadline)
+        self.assertEqual(self.launcher.calls, [])
+
+    def test_airlock_stops_claude_before_prompt(self):
+        lock = air.TaintAirlock()
+        lock.ingest_untrusted("agent:a", air.TOOL_OUTPUT)
+        board = self.enterContext(blackboard.Blackboard())
+        lease = board.issue_lease("host:system")
+        entry = board.append("result", lease.author, {}, lease=lease)
+        lock.quarantine_tainted_entry(board, entry, labels=air.TOOL_OUTPUT, system_lease=lease,
+                                      agent_contexts={"agent:b": [entry]})
+        adapter = ClaudeCodeAdapter(*self.args, airlock=lock)
+        for agent, expected in (("agent:a", air.E_AIRLOCK_TAINTED_EGRESS), ("agent:b", air.E_AIRLOCK_FENCED)):
+            self.launcher.scripts.append(claude_ok())
+            with self.assertRaisesRegex(air.TaintAirlockError, expected):
+                adapter.run(dict(request(), agent_id=agent), self.deadline)
+            self.assertEqual(self.launcher.processes[-1].sent, [])
+
+    def test_service_books_claude_success_and_typed_throttle(self):
+        broker = quota.QuotaBroker(clock=self.clock)
+        req = request()
+        key = c.connection_key(req["route"])
+        broker.register_credential(key, quota.CredKind.CONSUMER_CLI)
+        adapter = ClaudeCodeAdapter(*self.args, wall_clock=self.clock, quota_broker=broker)
+        service = RouteService({adapter.engine: adapter}, ConnectionBreaker(self.clock), self.clock)
+        reset = self.clock() + 12
+        self.launcher.scripts.extend([claude_ok(), claude_limit(reset)])
+        with mock.patch.object(broker, "acquire_slot", wraps=broker.acquire_slot) as acquire:
+            self.assertIsNone(service.handle(req)["code"])
+            self.assertEqual((broker.state(key).cwnd, broker.state(key).inflight), (2, 0))
+            self.assertEqual(service.handle(req)["code"], c.PLAN_LIMIT)
+            self.assertEqual(acquire.call_args_list, [mock.call(key)] * 2)
+        state = broker.state(key)
+        self.assertEqual((state.cwnd, state.inflight, state.retry_after_until), (1, 0, reset))
+
+    def test_claude_releases_on_send_and_read_errors_and_throttles_short_fault(self):
+        broker = quota.QuotaBroker(clock=self.clock)
+        broker.register_credential("key", quota.CredKind.CONSUMER_CLI)
+        adapter = ClaudeCodeAdapter(*self.args)
+        req = dict(request(), quota_broker=broker, quota_key="key")
+        self.launcher.scripts.extend([claude_ok(), [], ["bad json"], claude_error(), claude_error("quota")])
+        self.assertIsNone(adapter.run(req, self.deadline)["code"])
+        with mock.patch.object(FakeProcess, "send", side_effect=BrokenPipeError):
+            res = adapter.run(req, self.deadline)
+            self.assertEqual((res["code"], res["events"]), (c.ENGINE_ERROR, []))
+        for expected, window in ((c.PROTOCOL_ERROR, 2), (c.ENGINE_ERROR, 2), (c.SHORT_FAULT, 1)):
+            self.assertEqual(adapter.run(req, self.deadline)["code"], expected)
+            self.assertEqual((broker.state("key").inflight, broker.state("key").cwnd), (0, window))
+
+    def test_codex_publishes_turn_and_rpc_outcomes(self):
+        board = self.enterContext(blackboard.Blackboard())
+        lease = board.issue_lease("agent:runner")
+        oracles = []
+        adapter = CodexAdapter(*self.args, blackboard=board, arbitration=oracles.append)
+        self.launcher.scripts.extend([codex_script(), codex_script(turn=dict(status="failed")),
+                                      [dict(id=1, error=dict(message="failed"))]])
+        for i, expected in enumerate((None, c.ENGINE_ERROR, c.ENGINE_ERROR)):
+            req = dict(request(rid=str(i), engine="codex"), blackboard_lease=lease, candidate_id="c1")
+            res = adapter.run(req, self.deadline)
+            self.assertEqual(res["code"], expected)
+            passed = expected is None
+            self.assertEqual(oracles[i], arbitration.OracleResult("codex", "wire", passed, False, candidate_id="c1"))
+            entry = board.read_since()[i]
+            self.assertEqual((entry["type"], entry["author"]), ("result", lease.author))
+            self.assertEqual(entry["body"], dict(engine="codex", request_id=str(i), ok=passed, status=res["status"]))
+        self.assertEqual((len(board.read_since()), len(oracles)), (3, 3))
+
+    def test_codex_refuses_missing_invalid_or_revoked_lease_before_arbitration(self):
+        board = self.enterContext(blackboard.Blackboard())
+        lease = board.issue_lease("agent:runner")
+        board.revoke_lease(lease)
+        oracles = []
+        req = dict(request(engine="codex"), blackboard=board, arbitration=oracles.append)
+        for options in ({}, dict(blackboard_lease="invalid"), dict(blackboard_lease=lease)):
+            self.launcher.scripts.append(codex_script())
+            with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_LEASE):
+                CodexAdapter(*self.args).run(req | options, self.deadline)
+        self.assertEqual((board.read_since(), oracles), ([], []))
+
+    def test_supplied_frames_drive_both_routes_without_sending_a_second_turn(self):
+        for adapter, field, terminal in ((ClaudeCodeAdapter(*self.args), "duplex_frames", claude_ok()[-1]),
+                                         (CodexAdapter(*self.args), "fleet_frames", CODEX_DONE)):
+            ticket = wire.FleetAdmissionController().admit_turn(adapter.engine)
+            req = dict(request(engine=adapter.engine), admission=ticket, require_admission=True)
+            self.launcher.scripts.append([])
+            res = adapter.run(req | {field: [terminal]}, self.deadline)
+            self.assertIsNone(res["code"])
+            self.assertEqual(res["text"], terminal.get("result", ""))
+            self.assertEqual(self.launcher.processes[-1].sent, [])
+            self.assertTrue(self.launcher.processes[-1].stdin_closed)
+            res = adapter.drive(None, dict(req, exit_code=9) | {field: []}, self.deadline, [])
+            self.assertEqual(res["code"], c.ENGINE_ERROR)
+
+    def test_claude_duplex_checks_request_airlock(self):
+        lock = air.TaintAirlock()
+        lock.ingest_untrusted("agent:a", air.TOOL_OUTPUT)
+        ticket = wire.FleetAdmissionController().admit_turn("claude_code")
+        req = dict(request(), admission=ticket, duplex_frames=claude_ok(), airlock=lock, agent_id="agent:a")
+        self.launcher.scripts.append([])
+        with self.assertRaisesRegex(air.TaintAirlockError, air.E_AIRLOCK_TAINTED_EGRESS):
+            ClaudeCodeAdapter(*self.args).run(req, self.deadline)
+
+    def test_claude_duplex_books_request_broker_with_default_and_explicit_keys(self):
+        adapter = ClaudeCodeAdapter(*self.args, admission=wire.FleetAdmissionController().admit_turn("claude_code"))
+        req = dict(request(), duplex_frames=claude_ok())
+        for key, options in ((c.connection_key(req["route"]), {}), ("key", dict(quota_key="key"))):
+            with self.subTest(key=key):
+                broker = quota.QuotaBroker(clock=self.clock)
+                broker.register_credential(key, quota.CredKind.CONSUMER_CLI)
+                self.assertEqual(broker.state(key).cwnd, 1)
+                self.launcher.scripts.append([])
+                with mock.patch.object(broker, "record_success", wraps=broker.record_success) as success:
+                    self.assertIsNone(adapter.run(dict(req, quota_broker=broker, **options), self.deadline)["code"])
+                success.assert_called_once_with(key)
+                self.assertEqual((broker.state(key).cwnd, broker.state(key).inflight), (2, 0))
+
+    def test_codex_fleet_checks_request_lease_before_arbitration(self):
+        board = self.enterContext(blackboard.Blackboard())
+        lease = board.issue_lease("agent:runner")
+        board.revoke_lease(lease)
+        oracles = []
+        adapter = CodexAdapter(*self.args)
+        req = dict(request(engine="codex"), admission=wire.FleetAdmissionController().admit_turn("codex"),
+                   fleet_frames=[CODEX_DONE], blackboard=board, arbitration=oracles.append, candidate_id="c1")
+        self.launcher.scripts.extend([[], []])
+        with self.assertRaisesRegex(blackboard.BlackboardError, blackboard.E_BB_LEASE):
+            adapter.run(dict(req, blackboard_lease=lease), self.deadline)
+        self.assertEqual((board.read_since(), oracles), ([], []))
+        valid = board.issue_lease("agent:runner")
+        self.assertIsNone(adapter.run(dict(req, blackboard_lease=valid), self.deadline)["code"])
+        self.assertEqual([entry["type"] for entry in board.read_since()], ["result"])
+        self.assertEqual(oracles, [arbitration.OracleResult("codex", "wire", True, False, candidate_id="c1")])
+
+    def test_claude_duplex_errors_use_result_classification(self):
+        ticket = wire.FleetAdmissionController().admit_turn("claude_code")
+        adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock)
+        error = dict(type="result", is_error=True)
+        for frames, expected in (
+            (claude_error("boom"), c.ENGINE_ERROR),
+            ([dict(error, error="authentication_failed")], c.AUTH_FAILED),
+            ([dict(error, api_error_status=401)], c.AUTH_FAILED),
+            (claude_error("quota"), c.SHORT_FAULT),
+            ([dict(error, api_error_params=dict(rate_limit_info={}))], c.PLAN_LIMIT),
+        ):
+            with self.subTest(frames=frames):
+                self.launcher.scripts.append([])
+                res = adapter.run(dict(request(), duplex_frames=frames), self.deadline)
+                self.assertEqual(res["code"], expected)
+        reset = self.clock() + 12
+        self.launcher.scripts.append([])
+        res = adapter.run(dict(request(), duplex_frames=iter(claude_limit(reset))), self.deadline)
+        self.assertEqual(res["code"], c.PLAN_LIMIT)
+        self.assertEqual(res["limit"], c.limit_signal("connection", "claude.rate_limit_event", reset_at=reset))
+
+    def test_claude_duplex_rate_limit_throttles_broker(self):
+        ticket = wire.FleetAdmissionController().admit_turn("claude_code")
+        now = self.clock()
+        error = dict(type="result", is_error=True)
+        params = dict(rate_limit_info={"resetsAt": now + 40})
+        _, rejected, failure = claude_limit(now + 12)
+        for frames, code, window, until in (
+            ([dict(error, api_error_params=params)], c.PLAN_LIMIT, 1, now + 40),
+            (claude_error("quota"), c.SHORT_FAULT, 1, now),
+            ([rejected, failure], c.PLAN_LIMIT, 1, now + 12),
+            ([dict(type="result", is_error=False)], c.ENGINE_ERROR, 2, 0),
+            ([rejected, dict(CLAUDE_DONE, is_error=False)], None, 2.5, 0),
+            ([dict(error, error="rate_limit")], c.PLAN_LIMIT, 1, now),
+            ([dict(error, error="rate_limit", retry_after_s=30)], c.PLAN_LIMIT, 1, now),
+        ):
+            for live in (True, False):
+                with self.subTest(frames=frames, live=live):
+                    broker = quota.QuotaBroker(clock=self.clock)
+                    broker.register_credential("key", quota.CredKind.CONSUMER_CLI)
+                    broker.acquire_slot("key")
+                    broker.record_success("key")  # Start at cwnd 2 so a throttle is observable.
+                    adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock,
+                                                quota_broker=broker)
+                    self.launcher.scripts.append(frames if live else [])
+                    req = dict(request(), quota_key="key", duplex_frames=None if live else frames)
+                    with mock.patch.object(broker, "record_throttle", wraps=broker.record_throttle) as throttle:
+                        res = adapter.run(req, self.deadline)
+                    self.assertEqual(res["code"], code)
+                    if code == c.PLAN_LIMIT:
+                        self.assertIsNotNone(res["limit"])
+                    if code in (c.PLAN_LIMIT, c.SHORT_FAULT):
+                        throttle.assert_called_once_with("key", 429, until - now)
+                    else:
+                        throttle.assert_not_called()
+                    state = broker.state("key")
+                    self.assertEqual((state.cwnd, state.inflight, state.retry_after_until), (window, 0, until))
+
+    def test_claude_duplex_releases_slot_on_terminal_failure(self):
+        broker = quota.QuotaBroker(clock=self.clock)
+        broker.register_credential("key", quota.CredKind.CONSUMER_CLI)
+        ticket = wire.FleetAdmissionController().admit_turn("claude_code")
+        adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock, quota_broker=broker)
+        _, rejected, error = claude_limit(self.clock() + 12)
+        initial = broker.state("key")
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_EXIT_AFTER_TERMINAL):
+            adapter.drive_duplex([rejected, error], exit_code=9, quota_key="key")
+        self.assertEqual(broker.state("key"), initial)
+        self.assertFalse(adapter.drive_duplex([rejected], exit_code=9, quota_key="key").ok)
+        self.assertEqual(broker.state("key"), initial)
+
+    def test_codex_fleet_failures_agree_with_arbitration(self):
+        ticket = wire.FleetAdmissionController().admit_turn("codex")
+        oracles = []
+        adapter = CodexAdapter(*self.args, admission=ticket, arbitration=oracles.append)
+        for turn, expected in (
+            (dict(status="failed"), c.ENGINE_ERROR),
+            (dict(status="failed", error=dict(codexErrorInfo="usageLimitExceeded")), c.PLAN_LIMIT),
+            (dict(status="failed", error=dict(codexErrorInfo="unauthorized")), c.AUTH_FAILED),
+            (dict(status="failed", error=dict(message="quota")), c.SHORT_FAULT),
+            (dict(status="failed", error="invalid"), c.ENGINE_ERROR),
+            (dict(status="interrupted"), c.ENGINE_ERROR),
+        ):
+            with self.subTest(turn=turn):
+                self.launcher.scripts.append([])
+                frame = dict(method="turn/completed", params=dict(turn=turn))
+                res = adapter.run(dict(request(engine="codex"), fleet_frames=[frame]), self.deadline)
+                self.assertEqual(res["code"], expected)
+                self.assertEqual(oracles, [arbitration.OracleResult("codex", "wire", False, False)])
+                oracles.clear()
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

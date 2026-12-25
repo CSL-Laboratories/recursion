@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 E_QUOTA_POLICY_LOCKED = "E_QUOTA_POLICY_LOCKED"
 E_QUOTA_MULTI_CONSUMER = "E_QUOTA_MULTI_CONSUMER"
@@ -81,14 +81,21 @@ def compute_prefix_key(model: str, system: str, tools: Sequence[dict], cached_bl
     return h.hexdigest()
 
 
+@dataclass(frozen=True)
+class PrefixLeaderTicket:
+    prefix_key: str
+    generation: int
+
+
 class PrefixLeaderGate:
-    """True elects a writer. A follower returning False may only use the cache."""
+    """A ticket elects a writer. A follower returning False may only use the cache."""
 
     compute_prefix_key = staticmethod(compute_prefix_key)
 
     def __init__(self, *, clock=time.monotonic):
         self._clock = clock
         self._condition = threading.Condition()
+        self._next_generation = 0
         self._leaders = {}
         self.sticky_until = {}
 
@@ -100,7 +107,7 @@ class PrefixLeaderGate:
             self._condition.notify_all()
 
     def begin_prefix_write(self, prefix_key: str, *, allow_wait: bool = False, timeout_s: float = T_STREAM_S,
-                           requested_k: int = 1) -> bool:
+                           requested_k: int = 1) -> PrefixLeaderTicket | Literal[False]:
         if requested_k != K_MAX:
             raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
         with self._condition:
@@ -108,13 +115,14 @@ class PrefixLeaderGate:
             leader = self._leaders.get(prefix_key)
             if leader is None:
                 started = self._clock()
-                self._leaders[prefix_key] = threading.Event(), started
+                self._next_generation += 1
+                self._leaders[prefix_key] = threading.Event(), started, self._next_generation
                 self.sticky_until[prefix_key] = started + GRACE_S
-                return True
+                return PrefixLeaderTicket(prefix_key, self._next_generation)
             if not allow_wait:
                 raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
             # A subsequent writer has its own signal. It cannot strand this follower.
-            event, started = leader
+            event, started, _ = leader
             remaining = T_STREAM_S - (self._clock() - started)
             if not self._condition.wait_for(event.is_set, timeout=max(0.0, min(timeout_s, remaining))):
                 self._prune_expired_leader(prefix_key)
@@ -123,17 +131,36 @@ class PrefixLeaderGate:
             self.sticky_until[prefix_key] = self._clock() + GRACE_S
             return False
 
-    def mark_cache_written(self, prefix_key):
-        with self._condition:
-            if prefix_key in self._leaders:
-                self._leaders[prefix_key][0].set()
-                self.sticky_until[prefix_key] = self._clock() + GRACE_S
-                self._condition.notify_all()
+    @staticmethod
+    def _resolve_ticket(prefix_key_or_ticket: str | PrefixLeaderTicket, generation: int | None) -> tuple[str, int]:
+        if isinstance(prefix_key_or_ticket, PrefixLeaderTicket):
+            if generation is not None and generation != prefix_key_or_ticket.generation:
+                raise ValueError("generation mismatch")
+            return prefix_key_or_ticket.prefix_key, prefix_key_or_ticket.generation
+        if type(generation) is not int or generation <= 0:
+            raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT, "leader generation required")
+        return prefix_key_or_ticket, generation
 
-    def finish_prefix_write(self, prefix_key):
+    def _signal_leader(self, prefix_key_or_ticket, generation, *, finish: bool) -> bool:
+        key, gen = self._resolve_ticket(prefix_key_or_ticket, generation)
         with self._condition:
-            self.mark_cache_written(prefix_key)
-            self._leaders.pop(prefix_key, None)
+            leader = self._leaders.get(key)
+            if leader is None or leader[2] != gen:
+                return False
+            leader[0].set()
+            self.sticky_until[key] = self._clock() + GRACE_S
+            if finish:
+                del self._leaders[key]
+            self._condition.notify_all()
+            return True
+
+    def mark_cache_written(self, prefix_key_or_ticket: str | PrefixLeaderTicket, *,
+                           generation: int | None = None) -> bool:
+        return self._signal_leader(prefix_key_or_ticket, generation, finish=False)
+
+    def finish_prefix_write(self, prefix_key_or_ticket: str | PrefixLeaderTicket, *,
+                            generation: int | None = None) -> bool:
+        return self._signal_leader(prefix_key_or_ticket, generation, finish=True)
 
     def is_sticky(self, prefix_key):
         with self._condition:

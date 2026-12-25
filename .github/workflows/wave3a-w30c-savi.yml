@@ -1,0 +1,169 @@
+name: Wave 3A W3.0c split planes and SAVI
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - core/recursion_core/events/plane_a_telemetry.py
+      - core/recursion_core/events/plane_b_ledger.py
+      - core/recursion_core/events/split_plane.py
+      - eval/scorecard/sequential_savi.py
+      - core/recursion_core/events/tests/test_split_plane.py
+      - eval/tests/tests_sequential_savi.py
+      - .github/workflows/wave3a-w30c-savi.yml
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: w30c-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  ownership-and-frozen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Verify the seven additions and unchanged dependencies
+        env:
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          python -X utf8 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          owned = {
+              "core/recursion_core/events/plane_a_telemetry.py": 400,
+              "core/recursion_core/events/plane_b_ledger.py": 450,
+              "core/recursion_core/events/split_plane.py": 250,
+              "eval/scorecard/sequential_savi.py": 450,
+              "core/recursion_core/events/tests/test_split_plane.py": None,
+              "eval/tests/tests_sequential_savi.py": None,
+              ".github/workflows/wave3a-w30c-savi.yml": None,
+          }
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and os.environ.get("GITHUB_HEAD_REF", "").startswith("csl-238-wave3a-w30c"):
+              base = git("merge-base", "origin/master", "HEAD")
+              changes = git("diff", "--name-status", "--no-renames", base, "HEAD").splitlines()
+              expected = sorted("A\t" + name for name in owned)
+              if sorted(changes) != expected:
+                  raise SystemExit(f"Expected 7A + 0M, found {changes}")
+              for name in ("core/recursion_core/events/db.py", "eval/scorecard/stats.py", "eval/FROZEN.sha256",
+                           "core/recursion_core/_native.py", "pyproject.toml"):
+                  if git("rev-parse", f"{base}:{name}") != git("rev-parse", f"HEAD:{name}"):
+                      raise SystemExit(f"Changed protected blob {name}")
+          production = tests = 0
+          for name, limit in owned.items():
+              data = Path(name).read_bytes()
+              lines = data.decode("ascii").splitlines()
+              if b"\r" in data or not data.endswith(b"\n") or any(line.rstrip() != line for line in lines):
+                  raise SystemExit(f"Invalid whitespace in {name}")
+              code = sum(bool(line.strip()) and not line.lstrip().startswith("#") for line in lines)
+              if len(lines) > 800 or (limit and code > limit):
+                  raise SystemExit(f"Line budget exceeded in {name}")
+              if limit:
+                  production += code
+              elif name.endswith(".py"):
+                  tests += len(lines)
+          if production > 1500 or not 900 <= tests <= 2000:
+              raise SystemExit(f"Unexpected line counts: {production} production, {tests} test")
+          PY
+
+      - name: Verify the frozen protocol and estimator guard
+        shell: bash
+        run: |
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python -X utf8 -B eval/scorecard/sequential_savi.py --check-banned
+
+      - name: Run repository gates
+        env:
+          PYTHONPATH: core:.
+        shell: bash
+        run: |
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+          python -X utf8 -B -m unittest -v core/tests/test_core_list.py tools/test_ci_scheduling.py
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python-version: ["3.14", "3.14t"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Configure Windows checkout
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned wheels
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        shell: bash
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+
+      - name: Check imports and run isolated suites
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        shell: bash
+        run: |
+          export PYTHONPATH="core:."
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PYTHONPATH="core;."
+          fi
+          if [[ "$PYTHON_VERSION" == 3.14t ]]; then
+            python -X utf8 -B - <<'PY'
+          import sys
+          assert sys._is_gil_enabled() is False
+          from recursion_core.events import plane_a_telemetry, plane_b_ledger, split_plane
+          from eval.scorecard import sequential_savi
+          assert sys._is_gil_enabled() is False
+          PY
+          fi
+          python -X utf8 -B core/recursion_core/events/tests/test_split_plane.py -v
+          python -X utf8 -B eval/tests/tests_sequential_savi.py -v
+          python -X utf8 -B eval/tests/tests_frozen.py -v
+          python -X utf8 -B core/recursion_core/shown_address/tests/test_shown_address.py -v
+          python -X utf8 -B core/recursion_core/daemon/tests/test_sqlite_wal_bug.py -v
+          python -X utf8 -B core/recursion_core/plugin_security/tests/test_lazy_backend.py -v
+
+      - name: Run the held-out suite in its own process
+        env:
+          PYTHONPATH: .
+          TMPDIR: ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -X utf8 -B -m unittest -v eval.tests.tests_heldout.OneCallerTests
+          else
+            python -X utf8 -B eval/tests/tests_heldout.py -v
+          fi

@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 import errno
+from functools import partial
 import hashlib
 import json
 import os
@@ -76,7 +77,7 @@ class SplitPlaneTests(unittest.TestCase):
     def telemetry(self, **options):
         return self.enterContext(a.open_plane_a(self.db, key_provider=Keys(), driver=self.driver, **options))
 
-    def ledger(self):
+    def ledger(self, folder="audit", *, latch=None):
         try:
             signing.signing_backend()
         except signing.Refused as err:
@@ -88,7 +89,7 @@ class SplitPlaneTests(unittest.TestCase):
             self.signers.append((name, key))
         self.envelope = b.sign_dsse_envelope(b.IN_TOTO_PAYLOAD_TYPE, b'{"subject":[]}', self.signers)
         self.trust.write_bytes(b._encode({"keys": self.registry}))
-        return self.enterContext(b.PlaneBLedger(self.root / "audit", self.registry))
+        return self.enterContext(b.PlaneBLedger(self.root / folder, self.registry, latch=latch))
 
     def test_affect_label_injection_refused(self):
         """AT-W30C-01. Both backends check field names before values or shape."""
@@ -452,6 +453,119 @@ class SplitPlaneTests(unittest.TestCase):
             with self.assertRaisesRegex(b.PlaneBError, b.E_DIO_TAINTED_EIO):
                 ledger.close_batch_seal(self.signers)
             self.assertEqual(sync.call_count, 1)
+
+    def ledger_pair(self, folder):
+        latch = b.TaintLatch()
+        ledger = self.ledger(folder, latch=latch)
+        peer = self.enterContext(b.PlaneBLedger(self.root / (folder + "-peer"), self.registry, latch=latch))
+        return ledger, peer, latch
+
+    def assert_peer_blocked(self, peer, latch):
+        self.assertIs(latch.state, b.DioState.TAINTED_EIO)
+        with mock.patch.object(os, "fsync") as sync:
+            with self.assertRaises(b.PlaneBError) as caught:
+                peer.append_entry(self.envelope)
+            self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+            sync.assert_not_called()
+        self.assertFalse(peer.log_path.exists())
+
+    def test_sqlite_full_taints_shared_latch(self):
+        for kind in ("entry", "seal"):
+            with self.subTest(kind=kind):
+                ledger, peer, latch = self.ledger_pair(kind)
+                ledger.append_entry(self.envelope)
+                if kind == "seal":
+                    # One seal fits on the 4096-byte root page, two require a split.
+                    ledger.close_batch_seal(self.signers)
+                    ledger.append_entry(self.envelope)
+                else:
+                    large = b.sign_dsse_envelope(b.IN_TOTO_PAYLOAD_TYPE, b"x" * 8192, self.signers)
+                conn = ledger._conn
+                pages, = conn.execute("PRAGMA page_count").fetchone()
+                self.assertEqual(conn.execute(f"PRAGMA max_page_count={pages}").fetchone(), (pages,))
+                size = ledger.log_path.stat().st_size
+                with self.assertRaises(b.PlaneBError) as caught:
+                    if kind == "seal":
+                        ledger.close_batch_seal(self.signers)
+                    else:
+                        ledger.append_entry(large)
+                self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+                self.assertEqual(caught.exception.__cause__.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                self.assertGreater(ledger.log_path.stat().st_size, size)
+                self.assertEqual(conn.execute(f"SELECT count(*) FROM pb_{kind}").fetchone(), (1,))
+                self.assert_peer_blocked(peer, latch)
+
+    def test_sqlite_storage_errors_during_initialization(self):
+        for phase, code, message in (
+            ("schema", 10, "io"), ("BEGIN IMMEDIATE", 1034, "sync"), ("CREATE TRIGGER", 13, "full"),
+            ("schema", 22, "nolfs"), ("schema", None, "database or disk is full"),
+            ("schema", None, "Disk I/O error"),
+        ):
+            with self.subTest(phase=phase, code=code, message=message):
+                latch = b.TaintLatch()
+                err = sqlite3.OperationalError(message)
+                if code is not None:
+                    err.sqlite_errorcode = code
+
+                def execute(sql):
+                    if sql.startswith(phase):
+                        raise err
+
+                with mock.patch.object(sqlite3, "connect") as connect:
+                    conn = connect.return_value
+                    conn.__enter__.return_value = conn
+                    conn.close.side_effect = lambda: self.assertIs(latch.state, b.DioState.TAINTED_EIO)
+                    if phase == "schema":
+                        conn.executescript.side_effect = err
+                    conn.execute.side_effect = execute
+                    with self.assertRaises(b.PlaneBError) as caught:
+                        b.PlaneBLedger(self.root / "init", {}, latch=latch)
+                    self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+                    self.assertIs(caught.exception.__cause__, err)
+                    self.assertIs(latch.state, b.DioState.TAINTED_EIO)
+                    conn.close.assert_called_once_with()
+
+    def test_sqlite_commit_failure_taints_shared_latch(self):
+        class CommitFailure(sqlite3.Connection):
+            fail_commit = False
+
+            def __exit__(self, *exc):
+                if self.fail_commit and exc[0] is None:
+                    self.rollback()
+                    err = sqlite3.OperationalError("sync")
+                    err.sqlite_errorcode = sqlite3.SQLITE_IOERR_FSYNC
+                    raise err
+                return super().__exit__(*exc)
+
+        connect = partial(sqlite3.connect, factory=CommitFailure)
+        for kind in ("entry", "seal"):
+            with self.subTest(kind=kind):
+                with mock.patch.object(sqlite3, "connect", connect):
+                    ledger, peer, latch = self.ledger_pair(kind)
+                if kind == "seal":
+                    ledger.append_entry(self.envelope)
+                conn = ledger._conn
+                before = conn.total_changes
+                conn.fail_commit = True
+                with self.assertRaises(b.PlaneBError) as caught:
+                    if kind == "seal":
+                        ledger.close_batch_seal(self.signers)
+                    else:
+                        ledger.append_entry(self.envelope)
+                self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+                self.assertEqual(caught.exception.__cause__.sqlite_errorcode, 1034)
+                self.assertEqual(conn.total_changes, before + 1)
+                self.assertEqual(conn.execute(f"SELECT count(*) FROM pb_{kind}").fetchone(), (0,))
+                self.assert_peer_blocked(peer, latch)
+
+    def test_sqlite_integrity_error_preserves_clean_latch(self):
+        latch = b.TaintLatch()
+        ledger = self.ledger(latch=latch)
+        ledger._conn.execute("CREATE TRIGGER reject BEFORE INSERT ON pb_entry "
+                             "BEGIN SELECT RAISE(ABORT, 'E_PLANE_B_IMMUTABLE'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, b.E_PLANE_B_IMMUTABLE):
+            ledger.append_entry(self.envelope)
+        self.assertIs(latch.state, b.DioState.CLEAN)
 
     def test_unsigned_fields_rejected_on_append_and_replay(self):
         ledger = self.ledger()

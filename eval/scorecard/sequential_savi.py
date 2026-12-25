@@ -98,7 +98,8 @@ def _scan(path):
 
 def assert_no_banned_estimators(registry: Mapping[str, object] | None = None,
                                 roots: Sequence[Path] | None = None) -> None:
-    for name in tuple(ESTIMATOR_REGISTRY if registry is None else registry):
+    src = ESTIMATOR_REGISTRY if registry is None else registry
+    for name in src.copy() if isinstance(src, dict) else tuple(src):
         if _contains_banned_token(name):
             raise BannedEstimatorError(name)
     if roots is None:
@@ -248,9 +249,9 @@ _gh = None
 
 def gauss_hermite_256() -> tuple[tuple[float, ...], tuple[float, ...]]:
     global _gh
-    if _gh is None:
-        _gh = _golub_welsch(256)
-    return _gh
+    if (value := _gh) is None:
+        _gh = value = _golub_welsch(256)
+    return value
 
 
 def _t_scale(t, n, g):

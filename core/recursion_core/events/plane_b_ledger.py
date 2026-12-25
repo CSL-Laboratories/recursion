@@ -30,6 +30,7 @@ E_DIO_TAINTED_EIO = "E_DIO_TAINTED_EIO"
 E_PLANE_B_OVERSIZE = "E_PLANE_B_OVERSIZE"
 TAINT_ERRNOS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT})
 TAINT_WINERRORS = frozenset({1117})
+_SQLITE_TAINT_CODES = frozenset({10, 13, 22})  # IOERR, FULL, NOLFS
 IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
 SCAI_PREDICATE_TYPE = "https://in-toto.io/attestation/scai/attribute-report/v0.3"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
@@ -81,8 +82,7 @@ class DioState(enum.Enum):
 
 class TaintLatch:
     def __init__(self):
-        self._lock = threading.Lock()
-        self._sync = threading.Lock()
+        self._lock, self._sync = threading.Lock(), threading.Lock()
         self._state = DioState.CLEAN
 
     @property
@@ -94,25 +94,33 @@ class TaintLatch:
         if self.state is DioState.TAINTED_EIO:
             raise PlaneBError(E_DIO_TAINTED_EIO)
 
-    def taint(self, err: OSError) -> None:
+    def taint(self, err: BaseException) -> None:
         with self._lock:
             self._state = DioState.TAINTED_EIO
 
+    def __enter__(self):
+        self.check_writable()
 
-def _check_io(err, latch):
-    if err.errno in TAINT_ERRNOS or getattr(err, "winerror", None) in TAINT_WINERRORS:
+    def __exit__(self, kind, err, tb):
+        if isinstance(err, (OSError, sqlite3.Error)):
+            _check_io(err, self)
+
+
+def _check_io(err: OSError | sqlite3.Error, latch: TaintLatch) -> None:
+    if isinstance(err, sqlite3.Error):
+        code = getattr(err, "sqlite_errorcode", None)
+        terminal = (type(code) is int and (code & 0xFF) in _SQLITE_TAINT_CODES
+                    or any(p in str(err).lower() for p in ("database or disk is full", "disk i/o error")))
+    else:
+        terminal = err.errno in TAINT_ERRNOS or getattr(err, "winerror", None) in TAINT_WINERRORS
+    if terminal:
         latch.taint(err)
         raise PlaneBError(E_DIO_TAINTED_EIO) from err
 
 
 def fsync_or_taint(fd: int, *, latch: TaintLatch) -> None:
-    with latch._sync:
-        latch.check_writable()
-        try:
-            os.fsync(fd)
-        except OSError as err:
-            _check_io(err, latch)
-            raise
+    with latch._sync, latch:
+        os.fsync(fd)
 
 
 def dsse_pae(payload_type: str | bytes, body: bytes) -> bytes:
@@ -342,21 +350,21 @@ class PlaneBLedger:
             raise PlaneBError(E_PLANE_B_SQLITE_WAL_AFFECTED, sqlite3.sqlite_version)
         folder = Path(ledger_dir).absolute()
         folder.mkdir(parents=True, exist_ok=True)
-        self.log_path = folder / "ledger.intoto.jsonl"
-        self.index_path = folder / "ledger.sqlite3"
+        self.log_path, self.index_path = folder / "ledger.intoto.jsonl", folder / "ledger.sqlite3"
         if os.name != "nt":
             os.close(os.open(self.index_path, os.O_CREAT | os.O_RDWR, 0o600))
             os.chmod(self.index_path, 0o600)
-        self._conn = sqlite3.connect(self.index_path, check_same_thread=False)
+        with self._latch:
+            self._conn = sqlite3.connect(self.index_path, check_same_thread=False)
         try:
-            self._conn.executescript(_SCHEMA)
-            for table in ("pb_entry", "pb_seal"):
-                for operation, suffix in (("UPDATE", "upd"), ("DELETE", "del")):
-                    self._conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{suffix} "
-                                       f"BEFORE {operation} ON {table} BEGIN "
-                                       "SELECT RAISE(ABORT, 'E_PLANE_B_IMMUTABLE'); END")
-            with self._conn:
-                self._conn.execute("BEGIN IMMEDIATE")
+            # The latch exits last so it also sees errors from SQLite's commit.
+            with self._latch, self._conn as conn:
+                conn.executescript(_SCHEMA)
+                for table in ("pb_entry", "pb_seal"):
+                    for operation, suffix in (("UPDATE", "upd"), ("DELETE", "del")):
+                        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{suffix} BEFORE {operation} ON {table} "
+                                     "BEGIN SELECT RAISE(ABORT, 'E_PLANE_B_IMMUTABLE'); END")
+                conn.execute("BEGIN IMMEDIATE")
                 self._audit()
                 self._size = self._length()
         except BaseException:
@@ -367,13 +375,11 @@ class PlaneBLedger:
         return self.log_path.stat().st_size if self.log_path.exists() else 0
 
     def _append(self, line):
-        self._latch.check_writable()
-        if self._length() != self._size:
-            raise _broken("log length changed, reopen and verify")
-        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
-        try:
-            fresh = not self.log_path.exists()
-            if fresh:
+        with self._latch:
+            if self._length() != self._size:
+                raise _broken("log length changed, reopen and verify")
+            flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+            if fresh := not self.log_path.exists():
                 flags |= os.O_CREAT | os.O_EXCL
             fd = os.open(self.log_path, flags, 0o600)
             try:
@@ -392,9 +398,6 @@ class PlaneBLedger:
                     fsync_or_taint(dirfd, latch=self._latch)
                 finally:
                     os.close(dirfd)
-        except OSError as err:
-            _check_io(err, self._latch)
-            raise
 
     def append_entry(self, dsse_envelope: Mapping[str, object], *, created_ms: int | None = None) -> LedgerEntry:
         self._latch.check_writable()
@@ -414,7 +417,7 @@ class PlaneBLedger:
         if type(ts) is not int or not -(1 << 63) <= ts < 1 << 63:
             raise ValueError("invalid created_ms")
         with self._lock:
-            with self._conn as conn:
+            with self._latch, self._conn as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 head = conn.execute("SELECT seq, entry_sha256 FROM pb_entry ORDER BY seq DESC LIMIT 1").fetchone()
                 seq, prev = (head[0] + 1, head[1]) if head else (1, _ZERO)
@@ -429,7 +432,7 @@ class PlaneBLedger:
     def close_batch_seal(self, signers: Sequence[tuple[str, object]]) -> LedgerSeal:
         self._latch.check_writable()
         with self._lock:
-            with self._conn as conn:
+            with self._latch, self._conn as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 last, count, first, digest = self._audit()
                 if last < first:

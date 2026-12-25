@@ -123,8 +123,8 @@ class SequentialTests(unittest.TestCase):
             return name, s.gauss_hermite_256()
 
         with mock.patch.object(s, "ESTIMATOR_REGISTRY", {}), mock.patch.object(s, "_gh", None):
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                outputs = list(pool.map(register_one, range(24)))
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outputs = list(pool.map(register_one, range(96)))
             self.assertEqual(set(s.ESTIMATOR_REGISTRY), {name for name, _ in outputs})
             for name, pair in outputs:
                 self.assertIs(s.ESTIMATOR_REGISTRY[name], s.combine_e_processes)

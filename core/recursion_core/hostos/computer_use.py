@@ -27,9 +27,10 @@ import time
 import unicodedata
 import zlib
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
+from recursion_core.hostos import cua_escrow, cua_plane
 from recursion_core.hostos._computer_use_host import (
     TRUSTED_POSIX_BIN_DIRS,
     XDOTOOL_KEYSYMS,
@@ -114,6 +115,18 @@ class ActionBudget:
         self._lock, self._clock = threading.Lock(), clock
         self._max_steps, self._max_per_min, self._steps_used = max_steps, max_actions_per_minute, 0
         self._window: deque[float] = deque()
+        self._minted = 0
+
+    def mint_escrow(self, ledger: cua_escrow.EscrowLedger, units: int | None = None) -> int:
+        with self._lock:
+            rem = self._max_steps - self._steps_used
+            if units is None:
+                units = rem
+            if type(units) is not int or not 1 <= units <= rem or self._minted + units > self._max_steps:
+                raise ComputerUseError("scope_refused", "step_budget_exceeded", "invalid escrow allocation")
+            ledger.mint(units)
+            self._minted += units
+            return units
 
     def _prune_locked(self, now: float) -> None:
         cutoff = now - 60.0
@@ -584,9 +597,38 @@ class HeadlessDesktopBackend:
 class ComputerUseDriver:
     """Enforces observe opt-in, normalization, preflight, budgets, output bounds, and secret redaction."""
 
-    def __init__(self, backend: ComputerUseBackend, *, allow_observe: bool = False, budget: ActionBudget | None = None) -> None:
+    def __init__(
+        self, backend: ComputerUseBackend, *, allow_observe: bool = False, budget: ActionBudget | None = None,
+        escrow_ledger: cua_escrow.EscrowLedger | None = None,
+        perception_plane: cua_plane.PerceptionProcess | None = None,
+        actuator_plane: cua_plane.ActuatorProcess | None = None, require_escrow: bool = False,
+        trusted_issuer_pubkeys: Iterable[str] | None = None, token_verifier: Callable[..., bool] | None = None,
+    ) -> None:
+        if actuator_plane is not None and escrow_ledger is not None and actuator_plane.ledger is not escrow_ledger:
+            raise ValueError("actuator and driver must share the same escrow ledger")
+        self._escrow_ledger, self._require_escrow = escrow_ledger, require_escrow
+        self._perception_plane, self._actuator_plane = perception_plane, actuator_plane
+        self._token_verifier = token_verifier
+        self._trusted_issuer_pubkeys = (cua_escrow._normalize_trusted_issuers(trusted_issuer_pubkeys)
+                                        if trusted_issuer_pubkeys is not None else None)
         self._backend, self._allow_observe = backend, bool(allow_observe)
         self._budget = ActionBudget() if budget is None else budget
+
+    @property
+    def escrow_ledger(self) -> cua_escrow.EscrowLedger | None:
+        return self._escrow_ledger
+
+    @property
+    def perception_plane(self) -> cua_plane.PerceptionProcess | None:
+        return self._perception_plane
+
+    @property
+    def actuator_plane(self) -> cua_plane.ActuatorProcess | None:
+        return self._actuator_plane
+
+    @property
+    def require_escrow(self) -> bool:
+        return self._require_escrow
 
     @property
     def backend(self) -> ComputerUseBackend: return self._backend
@@ -622,7 +664,8 @@ class ComputerUseDriver:
     def run_observe_unlocked(self, action: str, normalized_args: dict[str, Any]) -> dict[str, Any]:
         if action not in OBSERVE_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not an observe action")
-        raw = self._backend.observe(action, copy.deepcopy(normalized_args))
+        observer = self._perception_plane if self._perception_plane is not None else self._backend
+        raw = observer.observe(action, copy.deepcopy(normalized_args))
         if action == "screenshot":
             b64, bytes_len = raw.get("data_base64"), raw.get("bytes_len")
             if type(b64) is not str:
@@ -637,14 +680,45 @@ class ComputerUseDriver:
         budget_state = self.reserve_observe_budget(action)
         return self.run_observe_unlocked(action, normalized_args), budget_state
 
-    def run_mutating_unlocked(self, action: str, normalized_args: dict[str, Any]) -> dict[str, Any]:
+    def run_mutating_unlocked(
+        self, action: str, normalized_args: dict[str, Any], *,
+        escrow_token: cua_escrow.CapabilityToken | None = None,
+        live_snapshot: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if action not in MUTATING_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not a mutating action")
+        escrow_active = (self._require_escrow or self._escrow_ledger is not None
+                         or self._token_verifier is not None or self._trusted_issuer_pubkeys is not None
+                         or self._actuator_plane is not None or escrow_token is not None)
+        if escrow_active:
+            if escrow_token is None or live_snapshot is None:
+                raise ComputerUseError("scope_refused", "E_CUA_NO_ESCROW_TOKEN",
+                                       "mutating action requires signed escrow capability token and live snapshot")
+            if escrow_token.action != action:
+                raise ComputerUseError("scope_refused", "E_CUA_TOKEN_ACTION_MISMATCH", "action differs from token")
+            actuator = self._actuator_plane
+            if actuator is None:
+                if self._token_verifier is None and not self._trusted_issuer_pubkeys:
+                    raise ComputerUseError("scope_refused", "E_CUA_UNTRUSTED_ISSUER",
+                                           "escrow actuation requires a pinned trust anchor or verifier")
+                if self._escrow_ledger is None:
+                    raise ComputerUseError("scope_refused", "E_CUA_NO_ESCROW_TOKEN", "no escrow ledger configured")
+                actuator = cua_plane.ActuatorProcess(
+                    self._escrow_ledger, self._backend.execute, verifier=self._token_verifier,
+                    trusted_issuer_pubkeys=self._trusted_issuer_pubkeys,
+                )
+            return dict(actuator.actuate(escrow_token, live_snapshot, normalized_args))
         return dict(self._backend.execute(action, copy.deepcopy(normalized_args)))
 
-    def execute_mutating(self, action: str, normalized_args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+    def execute_mutating(
+        self, action: str, normalized_args: dict[str, Any], *,
+        escrow_token: cua_escrow.CapabilityToken | None = None,
+        live_snapshot: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, int]]:
         if action not in MUTATING_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not a mutating action")
         self.preflight(action)
         budget_state = self._budget.consume()
-        return self.run_mutating_unlocked(action, normalized_args), budget_state
+        return self.run_mutating_unlocked(
+            action, normalized_args, escrow_token=escrow_token, live_snapshot=live_snapshot,
+        ), budget_state

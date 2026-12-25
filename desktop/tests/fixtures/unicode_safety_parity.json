@@ -1,0 +1,188 @@
+{
+  "schema": "csl-unicode-safety-parity/v1",
+  "sanitizer_vectors": [
+    {
+      "name": "line separator U+2028",
+      "text": "a\u2028b",
+      "sanitize": "a\u27e6U+2028\u27e7b"
+    },
+    {
+      "name": "paragraph separator U+2029",
+      "text": "a\u2029b",
+      "sanitize": "a\u27e6U+2029\u27e7b"
+    },
+    {
+      "name": "Hangul jungseong filler U+1160",
+      "text": "a\u1160b",
+      "sanitize": "a\u27e6U+1160\u27e7b"
+    },
+    {
+      "name": "halfwidth Hangul filler U+FFA0",
+      "text": "a\uffa0b",
+      "sanitize": "a\u27e6U+FFA0\u27e7b"
+    },
+    {
+      "name": "lone high surrogate U+D800",
+      "text": "a\ud800b",
+      "sanitize": "a\u27e6U+D800\u27e7b"
+    },
+    {
+      "name": "lone low surrogate U+DC00",
+      "text": "a\udc00b",
+      "sanitize": "a\u27e6U+DC00\u27e7b"
+    },
+    {
+      "name": "Khmer vowel inherent aq U+17B4",
+      "text": "a\u17b4b",
+      "sanitize": "a\u27e6U+17B4\u27e7b"
+    },
+    {
+      "name": "Khmer vowel inherent aa U+17B5",
+      "text": "a\u17b5b",
+      "sanitize": "a\u27e6U+17B5\u27e7b"
+    },
+    {
+      "name": "Mongolian FVS1 U+180B",
+      "text": "a\u180bb",
+      "sanitize": "a\u27e6U+180B\u27e7b"
+    },
+    {
+      "name": "Mongolian FVS2 U+180C",
+      "text": "a\u180cb",
+      "sanitize": "a\u27e6U+180C\u27e7b"
+    },
+    {
+      "name": "Mongolian FVS3 U+180D",
+      "text": "a\u180db",
+      "sanitize": "a\u27e6U+180D\u27e7b"
+    },
+    {
+      "name": "Mongolian FVS4 U+180F",
+      "text": "a\u180fb",
+      "sanitize": "a\u27e6U+180F\u27e7b"
+    },
+    {
+      "name": "unassigned Unicode Tag U+E0000",
+      "text": "a\udb40\udc00b",
+      "sanitize": "a\u27e6U+E0000\u27e7b"
+    },
+    {
+      "name": "Unicode Language Tag U+E0001",
+      "text": "a\udb40\udc01b",
+      "sanitize": "a\u27e6U+E0001\u27e7b"
+    },
+    {
+      "name": "Unicode Cancel Tag U+E007F",
+      "text": "a\udb40\udc7fb",
+      "sanitize": "a\u27e6U+E007F\u27e7b"
+    },
+    {
+      "name": "BiDi RLO U+202E",
+      "text": "a\u202eb",
+      "sanitize": "a\u27e6U+202E\u27e7b"
+    },
+    {
+      "name": "BiDi LRI U+2066",
+      "text": "a\u2066b",
+      "sanitize": "a\u27e6U+2066\u27e7b"
+    }
+  ],
+  "authority_vectors": [
+    {
+      "name": "ordinary ASCII path",
+      "text": "docs/report.txt",
+      "canonical_line": "docs/report.txt",
+      "flags": [],
+      "scripts": [
+        "Latin"
+      ],
+      "skeleton": "docs/report.txt"
+    },
+    {
+      "name": "Cyrillic small a spoof in filename",
+      "text": "p\u0430yment.txt",
+      "canonical_line": "p<U+0430>yment.txt",
+      "flags": [
+        "confusable_latin",
+        "mixed_script",
+        "non_ascii"
+      ],
+      "scripts": [
+        "Cyrillic",
+        "Latin"
+      ],
+      "skeleton": "payment.txt"
+    },
+    {
+      "name": "unassigned Tag U+E0000 hidden payload",
+      "text": "run\udb40\udc00cmd",
+      "canonical_line": "run<U+E0000>cmd",
+      "flags": [
+        "invisible_ignorable",
+        "non_ascii",
+        "unicode_tag"
+      ],
+      "scripts": [
+        "Latin"
+      ],
+      "skeleton": "runcmd"
+    },
+    {
+      "name": "BiDi override U+202E",
+      "text": "safe\u202etxt.exe",
+      "canonical_line": "safe<U+202E>txt.exe",
+      "flags": [
+        "bidi_control",
+        "invisible_ignorable",
+        "non_ascii"
+      ],
+      "scripts": [
+        "Latin"
+      ],
+      "skeleton": "safetxt.exe"
+    },
+    {
+      "name": "literal badge delimiter collision guard",
+      "text": "<U+202E>",
+      "canonical_line": "<U+003C>U+202E<U+003E>",
+      "flags": [],
+      "scripts": [
+        "Latin"
+      ],
+      "skeleton": "<U+202E>"
+    },
+    {
+      "name": "legitimate Japanese path not flagged mixed_script",
+      "text": "docs/\u8cc7\u6599.txt",
+      "canonical_line": "docs/<U+8CC7><U+6599>.txt",
+      "flags": [
+        "non_ascii"
+      ],
+      "scripts": [
+        "Han",
+        "Latin"
+      ],
+      "skeleton": "docs/\u8cc7\u6599.txt"
+    }
+  ],
+  "host_vectors": [
+    {
+      "name": "Cyrillic spoofed example.test",
+      "host": "ex\u0430mple.test",
+      "ascii_host": "xn--exmple-4nf.test",
+      "canonical_host": "ex<U+0430>mple.test",
+      "flags": [
+        "confusable_latin",
+        "mixed_script",
+        "non_ascii"
+      ]
+    },
+    {
+      "name": "plain ASCII host",
+      "host": "api.example.test",
+      "ascii_host": "api.example.test",
+      "canonical_host": "api.example.test",
+      "flags": []
+    }
+  ]
+}

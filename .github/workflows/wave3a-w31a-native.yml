@@ -74,8 +74,7 @@ jobs:
         with:
           python-version: "3.14"
       # The runner context becomes available at step scope.
-      - &cargo-directory
-        name: Place all Cargo outputs outside the checkout
+      - name: Place all Cargo outputs outside the checkout
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
         run: echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
@@ -271,7 +270,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - *cargo-directory
+      - name: Place all Cargo outputs outside the checkout
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
       - name: Select interpreter and ABI
         env:
           PY_VERSION: ${{ matrix.python }}
@@ -284,8 +286,7 @@ jobs:
             *) exit 1 ;;
           esac
           echo "CSL_BUILD_TAG=$tag" >> "$GITHUB_ENV"
-      - &build-wheel
-        name: Build and install a single interpreter wheel
+      - name: Build and install a single interpreter wheel
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then RUNNER_TEMP=$(cygpath -u "$RUNNER_TEMP"); fi
@@ -375,10 +376,31 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - *cargo-directory
-      - *build-wheel
-      - &test-dependencies
-        name: Install pinned reference dependencies into the isolated environment
+      - name: Place all Cargo outputs outside the checkout
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+      - name: Build and install a single interpreter wheel
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then RUNNER_TEMP=$(cygpath -u "$RUNNER_TEMP"); fi
+          python -P -m pip install "maturin>=1.9,<2.0"
+          PYO3_PYTHON=$(python -P -c 'import sys; sys.stdout.write(sys.executable)')
+          export PYO3_PYTHON
+          maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --out "$RUNNER_TEMP/wheels" \
+            --interpreter "$PYO3_PYTHON" --features extension-module
+          python -P -m venv "$RUNNER_TEMP/isolated"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            bin="$RUNNER_TEMP/isolated/Scripts"
+          else
+            bin="$RUNNER_TEMP/isolated/bin"
+          fi
+          export PATH="$bin:$PATH"
+          python -P -c 'import sys; assert sys.prefix != sys.base_prefix'
+          python -P -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=$(cygpath -w "$bin"); fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Install pinned reference dependencies into the isolated environment
         working-directory: ${{ runner.temp }}
         env:
           REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
@@ -457,9 +479,35 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14t"
-      - *cargo-directory
-      - *build-wheel
-      - *test-dependencies
+      - name: Place all Cargo outputs outside the checkout
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+      - name: Build and install a single interpreter wheel
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then RUNNER_TEMP=$(cygpath -u "$RUNNER_TEMP"); fi
+          python -P -m pip install "maturin>=1.9,<2.0"
+          PYO3_PYTHON=$(python -P -c 'import sys; sys.stdout.write(sys.executable)')
+          export PYO3_PYTHON
+          maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --out "$RUNNER_TEMP/wheels" \
+            --interpreter "$PYO3_PYTHON" --features extension-module
+          python -P -m venv "$RUNNER_TEMP/isolated"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            bin="$RUNNER_TEMP/isolated/Scripts"
+          else
+            bin="$RUNNER_TEMP/isolated/bin"
+          fi
+          export PATH="$bin:$PATH"
+          python -P -c 'import sys; assert sys.prefix != sys.base_prefix'
+          python -P -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=$(cygpath -w "$bin"); fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Install pinned reference dependencies into the isolated environment
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
       - name: Run free-threaded ABI, thread storm and reference convergence checks
         run: |
           set -euo pipefail
@@ -488,7 +536,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *cargo-directory
+      - name: Place all Cargo outputs outside the checkout
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
       - name: Run the leaf crates under ThreadSanitizer
         run: |
           set -euo pipefail

@@ -58,13 +58,11 @@ def milliseconds(timestamp: object) -> int:
     if not timestamp.isascii():
         raise TimestampRefused(timestamp)
     try:
-        days = (datetime.date(int(timestamp[0:4]), int(timestamp[5:7]), int(timestamp[8:10])).toordinal()
-                - _EPOCH_ORDINAL)
+        stamp = datetime.datetime.fromisoformat(timestamp)
     except ValueError:
         raise TimestampRefused(timestamp) from None
-    hour, minute, second, milli = (int(timestamp[11:13]), int(timestamp[14:16]), int(timestamp[17:19]),
-                                   int(timestamp[20:23]))
-    return ((days * 24 + hour) * 60 + minute) * 60000 + second * 1000 + milli
+    days = stamp.toordinal() - _EPOCH_ORDINAL
+    return ((days * 24 + stamp.hour) * 60 + stamp.minute) * 60000 + stamp.second * 1000 + stamp.microsecond // 1000
 
 
 def _no_line_break(value) -> bool:

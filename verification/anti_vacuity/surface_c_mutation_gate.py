@@ -1,12 +1,5 @@
 """Score the locked mutant inventory and exercise portable negative controls."""
-
-import ast
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
+import ast, os, re, shutil, subprocess, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -21,8 +14,7 @@ else:
 from verification.tla import specular_trace_driver as driver
 
 SurfaceViolation = a.SurfaceViolation
-_TARGETS = [f"P{kind}-{i:02d}" for kind, count in (("V", 8), ("K", 5), ("T", 2))
-            for i in range(1, count + 1)]
+_TARGETS = [f"P{kind}-{i:02d}" for kind, count in (("V", 8), ("K", 5), ("T", 2)) for i in range(1, count + 1)]
 _SEEDS = {f"M-{i:02d}": name for i, name in enumerate(_TARGETS + ["all"], 1)}
 _GENERATED = {f"G-{i + 1:02d}": (t, i // len(_TARGETS)) for i, t in enumerate(_TARGETS * 2)}
 _P1 = {"PK-02", "PK-05", "PT-02"}
@@ -41,8 +33,7 @@ def _priority(target):
 
 def apply_mutant_patch(source: str, patch: dict) -> str:
     old, new = (patch.get(k) if isinstance(patch, dict) else None for k in ("old", "new"))
-    if (not all(isinstance(s, str) and s.strip() for s in (old, new))
-            or old == new or source.count(old) != 1):
+    if not all(isinstance(s, str) and s.strip() for s in (old, new)) or old == new or source.count(old) != 1:
         raise ValueError("E_AV_MUTANT_COMPILE_ERROR: expected a unique, nonempty replacement")
     return source.replace(old, new, 1)
 
@@ -116,31 +107,40 @@ def _equivalents(config, errors):
         if isinstance(item, dict):
             reason = item.get("audit_rationale") or item.get("rationale") or item.get("reason")
             mid = _id(item)
-            if isinstance(reason, str) and reason.strip() and isinstance(mid, str) and mid and mid not in allowed:
+            if (isinstance(reason, str) and reason.strip()
+                    and isinstance(mid, str) and mid in _GENERATED and mid not in allowed):
                 allowed.add(mid)
                 continue
-        errors.append(_floor("equivalent_allowlist", "each exemption needs a unique ID and audit rationale"))
+        errors.append(_floor("equivalent_allowlist", "each exemption needs a unique generated ID and audit rationale"))
     return allowed
 
 def evaluate_generated_results(catalog: dict, results: list[dict]) -> SurfaceCResult:
     config = catalog["generated"]
     errors, seen, totals = [], set(), {}
     allowed = _equivalents(config, errors)
-    for row in results or []:
+    expected = {mid: target for mid, (target, _) in _GENERATED.items()}
+    if not isinstance(results, list):
+        errors.append(_floor("generated", "expected a list of generated results"))
+        results = []
+    for row in results:
         if not isinstance(row, dict):
             errors.append(_floor("generated", "invalid result row"))
             continue
-        mid, target = _id(row), row.get("target_id")
-        if mid in allowed:
-            continue
-        if not isinstance(mid, str) or not mid or mid in seen:
-            errors.append(_floor(str(mid), "missing or duplicate generated ID"))
+        mid = _id(row)
+        if not isinstance(mid, str) or mid not in expected or mid in seen:
+            errors.append(_floor(str(mid), "unknown or duplicate generated ID"))
             continue
         seen.add(mid)
-        if target not in _TARGETS or row.get("priority", _priority(target)) != _priority(target):
-            errors.append(_floor(str(mid), "missing target or wrong priority"))
-            continue
-        totals.setdefault(target, []).append(_killed(row))
+        target = row.get("target_id")
+        if (not isinstance(target, str) or target != expected[mid]
+                or row.get("priority", _priority(target)) != _priority(target)
+                or not isinstance(row.get("compile_error", False), bool)
+                or row.get("status") not in ("killed", "survived", "compile_error")):
+            errors.append(_floor(mid, "invalid generated target, priority, compile_error or status"))
+        elif mid not in allowed:
+            totals.setdefault(target, []).append(bool(_killed(row)))
+    if missing := sorted(expected.keys() - seen):
+        errors.append(_floor("generated", f"missing generated IDs: {', '.join(missing)}"))
     for target in sorted(set(_TARGETS) - set(totals)):
         errors.append(_floor(target, "missing generated mutant for target"))
     rates = {key: sum(group) / len(group) for key, group in totals.items()}
@@ -152,10 +152,10 @@ def evaluate_generated_results(catalog: dict, results: list[dict]) -> SurfaceCRe
     count = sum(map(len, totals.values()))
     killed = sum(sum(group) for group in totals.values())
     aggregate = killed / count if count else 0.0
-    if results and aggregate < max(0.75, config["aggregate_floor"]):
+    if count and aggregate < max(0.75, config["aggregate_floor"]):
         errors.append(_floor("aggregate", f"generated kill rate {aggregate:.3f}"))
     return SurfaceCResult(not errors, errors, dict(total=count, killed=killed, aggregate_rate=aggregate,
-                          per_target=rates, excluded=len(results or []) - count))
+                          per_target=rates, excluded=len(results) - count))
 
 def _portable(mid, source, catalog):
     if mid == "M-16":

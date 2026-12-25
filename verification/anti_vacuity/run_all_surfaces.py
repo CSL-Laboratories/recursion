@@ -1,15 +1,7 @@
 """Run static or live verification. Git roles query ROOT, while --repo-root
 scopes files and verifiers. Supply W31B_MUTATION_RESULTS or --run-mutations for live evidence.
 """
-import argparse
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -26,8 +18,9 @@ SurfaceViolation = a.SurfaceViolation
 SPEC = ("verification/", "tests/verification/", ".github/workflows/wave3a-w31b-formal.yml")
 SURFACES = ("surface_a_anticheat.py", "surface_b_ast_binder.py", "surface_c_mutation_gate.py")
 
-def _digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _digest(path, *, text=False):
+    data = path.read_bytes()
+    return hashlib.sha256(data.replace(b"\r\n", b"\n") if text else data).hexdigest()
 
 def check_commit_role_separation(commits, *, spec_freeze_sha=None, require_signed=False):
     errors, principals, frozen = [], {}, False
@@ -118,8 +111,7 @@ def _preflight(jar, repo_root):
     cbmc = shutil.which("cbmc") or str(Path.home() / ".kani" / f"kani-{kani}" / "bin/cbmc")
     nightly = version("rustc", "+nightly-2026-12-22", "--print", "sysroot", pattern=r"\bnightly-\d{4}-\d\d-\d\d\b")
     version("cargo", "+nightly-2026-12-22", "miri", "--version", pattern=r"(?im)^miri\s+\d+\.\d+\.\d+")
-    observed = dict(rust_nightly=nightly, verus_version=version("verus", "--version"),
-                    verus_binary_sha256=_digest(verus),
+    observed = dict(rust_nightly=nightly, verus_version=version("verus", "--version"), verus_binary_sha256=_digest(verus),
                     z3_version=version(str(z3), "--version"), z3_sha256=_digest(z3), kani_version=kani,
                     cbmc_version=version(cbmc, "--version"), tla2tools_sha256=_digest(jar),
                     java_major=version("java", "-version", pattern=r'(?<=version ")\d+'))
@@ -133,7 +125,6 @@ def _live(catalog, jar, scratch, metrics, repo_root, *, run_mutations=False, wri
     inv, timeouts = catalog["inventory"], budgets["timeout_s"]
     for folder in ("verification/verus", "verification/kani", "verification/tla", "native"):
         shutil.copytree(repo_root / folder, scratch / folder, ignore=shutil.ignore_patterns("target", "__pycache__"))
-
     c.stage_lock(scratch)
 
     def invoke(tool, argv, timeout, solver="", probe=False):
@@ -204,7 +195,7 @@ def _report(args, report):
     suite = repo_root / "verification/anti_vacuity"
     catalog = json.loads((suite / "mutants_catalog.json").read_text("ascii"))
     paths = [suite / name for name in SURFACES] + [repo_root / "verification/tla/specular_trace_driver.py"]
-    digests = {p.relative_to(repo_root).as_posix(): _digest(p) for p in paths}
+    digests = {p.relative_to(repo_root).as_posix(): _digest(p, text=True) for p in paths}
     report["digests"] = digests
     errors = [SurfaceViolation("E_AV_TOOLCHAIN_DRIFT", "runner", name, "surface digest changed")
               for name in digests if digests[name] != catalog.get("surface_digests", {}).get(name)]

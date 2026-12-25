@@ -1,14 +1,6 @@
 """Portable regression tests for the W3.1b proof and evidence gates."""
 
-import inspect
-import io
-import json
-import re
-import subprocess
-import sys
-import tempfile
-import time
-import unittest
+import inspect, io, json, re, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -17,19 +9,15 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO), str(REPO / "core")]
 
 from recursion_core.plugin_host.shm_ring import ShmRing
-from verification.anti_vacuity import run_all_surfaces
-from verification.anti_vacuity import surface_a_anticheat as a
-from verification.anti_vacuity import surface_b_ast_binder as b
-from verification.anti_vacuity import surface_c_mutation_gate as c
+from verification.anti_vacuity import run_all_surfaces, surface_a_anticheat as a
+from verification.anti_vacuity import surface_b_ast_binder as b, surface_c_mutation_gate as c
 from verification.tla import specular_trace_driver as traces
-
 
 VERIFY = REPO / "verification"
 VERUS = VERIFY / "verus/src"
 KANI = VERIFY / "kani/src"
 LOCK = VERIFY / "toolchains.lock.json"
 CATALOG = VERIFY / "anti_vacuity/mutants_catalog.json"
-
 
 class AntiVacuityGateTests(unittest.TestCase):
     def setUp(self):
@@ -63,7 +51,6 @@ class AntiVacuityGateTests(unittest.TestCase):
         harness = KANI / "shm_aliasing_harnesses.rs"
         self.assertIn("kani::assume(", harness.read_text("ascii"))
         self.assertEqual(a.check_a1_forbidden_tokens([harness]), [])
-
         start = clean.index("pub proof fn lemma_push")
         body = clean.index("{", start) + 1
         for token in ("assume(false);", "admit();", "let x = n; assume(x > 0);", "#[verifier::truncate]"):
@@ -84,14 +71,11 @@ class AntiVacuityGateTests(unittest.TestCase):
         name = "capability_lattice.rs"
         path = self.write(name, "pub " + function)
         self.assertEqual(a.check_a2_tcb_manifest([path], manifest), [])
-
-        for marker in (
-            "#[verifier::external_body]", "#[verifier::external]", 'extern "C"',
-            "#[verifier(external_body)]", "#[cfg_attr(verus_keep_ghost, verifier::external_body)]",
-            "#[verifier::external_fn_specification]", "#![verifier::external_body]",
-            "#[verifier::assume_specification]", "#[verifier::external_type_specification]",
-            "#[verifier::external_trait_specification]", "#[verifier::external_derive]",
-        ):
+        for marker in ("#[verifier::external_body]", "#[verifier::external]", 'extern "C"',
+                       "#[verifier(external_body)]", "#[cfg_attr(verus_keep_ghost, verifier::external_body)]",
+                       "#[verifier::external_fn_specification]", "#![verifier::external_body]",
+                       "#[verifier::assume_specification]", "#[verifier::external_type_specification]",
+                       "#[verifier::external_trait_specification]", "#[verifier::external_derive]"):
             with self.subTest(marker=marker):
                 prefix = marker + "\npub " if marker.startswith("#") else "pub " + marker + " "
                 path = self.write(name, prefix + function)
@@ -100,7 +84,6 @@ class AntiVacuityGateTests(unittest.TestCase):
                 self.assertTrue(drift[0].detail.startswith("meet "))
                 if marker.startswith("#"):
                     self.assertCodes(a.check_a1_forbidden_tokens([path]), "E_AV_FORBIDDEN_TOKEN")
-
         path = self.write(name, "pub assume_specification [ f ](x: u64) ensures x == x;")
         self.assertCodes(a.check_a1_forbidden_tokens([path]), "E_AV_FORBIDDEN_TOKEN")
         self.assertCodes(a.check_a2_tcb_manifest([path], manifest), "E_AV_TCB_DRIFT")
@@ -113,7 +96,6 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertEqual(path.name, "escrow_proofs.rs")
         original = path.read_text("ascii")
         self.assertEqual(b.check_spec(binding, original), [])
-
         start = original.index("proof fn lemma_step_conserves")
         post = original.index("ensures", start)
         body = original.index("{", post)
@@ -141,11 +123,9 @@ class AntiVacuityGateTests(unittest.TestCase):
         witness = "proof fn witness_positive() { lemma_positive(1, true, 0); }\n"
         path = self.write("positive.rs", lemma + witness)
         self.assertEqual(a.check_a6_requires_witness([path]), [])
-        for clause in (
-            "requires false", "requires x != x", "requires a && !a", "requires n < 0",
-            "requires 0 > 1", "requires !true", "requires x > 1, x < 1",
-            "requires x == 1, x != 1", "requires x != 1, x >= 1, x <= 1",
-        ):
+        for clause in ("requires false", "requires x != x", "requires a && !a", "requires n < 0",
+                       "requires 0 > 1", "requires !true", "requires x > 1, x < 1",
+                       "requires x == 1, x != 1", "requires x != 1, x >= 1, x <= 1"):
             with self.subTest(clause=clause):
                 changed = lemma.replace("requires x > 0, a", clause)
                 self.write(path.name, changed + witness)
@@ -159,7 +139,6 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertCodes(errors, "E_AV_VACUOUS_PRE")
         self.assertEqual(errors[0].detail, "missing concrete witness")
         self.assertTrue(errors[0].path.endswith(missing.name))
-
         indirect = "proof fn relay() { lemma_positive(1, true, 0); }\n"
         for call, expected in (("relay();", []), ("", ["E_AV_VACUOUS_PRE"])):
             with self.subTest(call=call):
@@ -175,17 +154,14 @@ class AntiVacuityGateTests(unittest.TestCase):
                   "    pub fn push(&mut self, n: u64) -> u64 { self.head += n; self.head }\n}\n")
         self.assertEqual(rust["prod_symbol"], "RingState::push")
         rust["prod_body_hash"] = b.extract_rust_fn_body_hash(source, rust["prod_symbol"])
-
         python = self.bindings["PT-01"]
         self.copy_proof(python)
         self.assertEqual(python["prod_symbol"], "ShmRing.push")
         method = "class ShmRing:\n" + inspect.getsource(ShmRing.push)
         self.assertEqual(b.extract_python_symbol_hash(method, python["prod_symbol"]), python["prod_body_hash"])
 
-        cases = (
-            (rust, source, "self.head += n;", "self.head += 1;"),
-            (python, method, "self._words[8] = head + pad + total", "self._words[8] = head + total"),
-        )
+        cases = ((rust, source, "self.head += n;", "self.head += 1;"),
+                 (python, method, "self._words[8] = head + pad + total", "self._words[8] = head + total"))
         for binding, clean, before, after in cases:
             with self.subTest(symbol=binding["prod_symbol"]):
                 self.assertEqual(clean.count(before), 1)
@@ -194,7 +170,6 @@ class AntiVacuityGateTests(unittest.TestCase):
                 self.write(path, clean)
                 baseline = b.bind_all(catalog, self.root, require_native=True)
                 self.assertTrue(baseline.ok, baseline.violations)
-
                 changed = clean.replace(before, after)
                 # Verify the mutation on disk before timing the binding itself.
                 mutated = self.write(path, changed)
@@ -223,20 +198,16 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertEqual(a.check_a4_kani_reachability([path]), [])
         self.write(path.name, harness.replace("kani::cover!(true);", "assert!(true);"))
         self.assertCodes(a.check_a4_kani_reachability([path]), "E_AV_UNREACHABLE")
-
         status = "Check 6: h.cover.1\n\t - Status: UNREACHABLE"
         incomplete = "** 1 of 2 cover properties satisfied"
-        for output in (
-            status, incomplete, "Status: UNREACHABLE", "Status: UNSATISFIABLE",
-            "    Check  6 : h.COVER.1\n  - Status: unsatisfiable",
-            "** 0 of 2 cover properties satisfied", "** 0 of 0 cover properties satisfied",
-            "cover property was UNREACHABLE", "cover: UNSATISFIABLE",
-            "Check 3: h.panic.1\n - Status: SUCCESS\n" + status,
-        ):
+        for output in (status, incomplete, "Status: UNREACHABLE", "Status: UNSATISFIABLE",
+                       "    Check  6 : h.COVER.1\n  - Status: unsatisfiable",
+                       "** 0 of 2 cover properties satisfied", "** 0 of 0 cover properties satisfied",
+                       "cover property was UNREACHABLE", "cover: UNSATISFIABLE",
+                       "Check 3: h.panic.1\n - Status: SUCCESS\n" + status):
             with self.subTest(output=output):
                 errors = a.check_a4_kani_reachability([], output)
                 self.assertCodes(errors, "E_AV_UNREACHABLE")
-
         combined = a.check_a4_kani_reachability([], status + "\n" + incomplete)
         self.assertCodes(combined, "E_AV_UNREACHABLE", "E_AV_UNREACHABLE")
         self.assertEqual([v.detail for v in combined], ["- Status: UNREACHABLE", incomplete])
@@ -274,12 +245,10 @@ class AntiVacuityGateTests(unittest.TestCase):
                     errors = check(self.inventory, **{tool + "_output": completed.stdout})
                     self.assertCodes(errors, "E_AV_COUNT_MISMATCH")
                     self.assertEqual(errors[0].path, tool)
-
         for summary in ("verification results:: 77 verified, 0 errors", "verification results:: 78 verified, 1 error",
                         verus + "\n" + verus, ""):
             with self.subTest(summary=summary):
                 self.assertCodes(check(self.inventory, verus_output=summary), "E_AV_COUNT_MISMATCH")
-
         short = "Complete - 10 successfully verified harnesses, 0 failures, 10 total"
         self.assertCodes(check(self.inventory, kani_output=short), "E_AV_COUNT_MISMATCH")
         names = self.inventory["kani_harnesses"]
@@ -288,7 +257,6 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertEqual(check(self.inventory, kani_output="".join(reports)), [])
         reports[-1] = reports[0]
         self.assertCodes(check(self.inventory, kani_output="".join(reports)), "E_AV_COUNT_MISMATCH")
-
         files = sorted(KANI.glob("*.rs"))
         self.assertEqual(check(self.inventory, kani_files=files), [])
         partial = [p for p in files if p.name != "lz4_bounds.rs"]
@@ -312,7 +280,6 @@ class AntiVacuityGateTests(unittest.TestCase):
                 errors = a.check_a7_toolchain_lock(LOCK, {**observed, key: value})
                 self.assertCodes(errors, "E_AV_TOOLCHAIN_DRIFT")
                 self.assertIn(key, errors[0].detail)
-
         for section, key, value in (("soteria_rust", "status", "unknown"), ("soteria_rust", "waiver", "  "),
                                     ("soteria_rust", "status", None), ("soteria_rust", "status", ...),
                                     ("rust", "nightly", "beta-2026-12-22"),
@@ -340,7 +307,6 @@ class AntiVacuityGateTests(unittest.TestCase):
             with self.subTest(trace=index):
                 self.assertTrue(any(e["action"] == "Commit" and "seq" in e for e in trace))
                 self.assertEqual(traces.validate_trace_python(trace), dict(ok=True, engine="python", steps=len(trace)))
-
         live = traces.record_live_shm_ring_trace()
         self.assertIn("Commit", [event["action"] for event in live])
         self.assertIs(traces.validate_trace_python(live)["ok"], True)
@@ -401,34 +367,51 @@ class AntiVacuityGateTests(unittest.TestCase):
                 self.assertCodes(errors, "E_AV_ARGV")
 
     def test_generated_kill_floors_by_target_and_aggregate(self):
-        def check(rows, *failed):
+        def check(rows, *failed, allow=()):
+            self.catalog["generated"]["equivalent_allowlist"] = [dict(id=mid, rationale="audit") for mid in allow]
             result = c.evaluate_generated_results(self.catalog, rows)
             self.assertEqual(result.ok, not failed, result.violations)
             self.assertCountEqual([(v.path, v.code) for v in result.violations], [(t, "E_AV_KILL_FLOOR") for t in failed])
-            return result.metrics["aggregate_rate"]
+            return result.metrics
 
-        rows = [dict(id=f"G-{i:02d}", target_id=t, status="killed", exit_code=1, evidence="test failed")
-                for i, t in enumerate(c._TARGETS, 1)]
-        check([], *c._TARGETS)
-        check(rows[:1], *c._TARGETS[1:])
-        self.catalog["generated"]["equivalent_allowlist"] = [dict(id="G-01", rationale="audit")]
-        check(rows, "PV-01")
-        self.catalog["generated"]["equivalent_allowlist"] = []
+        rows = [dict(id=mid, target_id=t, status="killed", exit_code=1, evidence="test failed")
+                for mid, (t, _) in c._GENERATED.items()]
+        self.assertEqual([r["id"] for r in rows], [f"G-{i:02d}" for i in range(1, 31)])
+        self.assertEqual([r["target_id"] for r in rows], c._TARGETS * 2)
+        metrics = check(rows)
+        self.assertEqual((metrics["killed"], metrics["total"], metrics["aggregate_rate"]), (30, 30, 1.0))
+        self.assertEqual(check(rows, allow=("G-01",))["excluded"], 1)
+        check(rows, "PV-01", allow=("G-01", "G-16"))
+        check(rows, "equivalent_allowlist", allow=("G-31",))
+        check(rows[1:], "generated", allow=("G-01",))
+        check(rows[:15], "generated")
+        check(rows[:1], "generated", *c._TARGETS[1:])
+        check([], "generated", *c._TARGETS)
+        check(tuple(rows), "generated", "generated", *c._TARGETS)
+        check([*rows, None], "generated")
+        check([*rows, dict(rows[0], id=[])], "[]")
+        check([*rows, dict(rows[0], id="G-31")], "G-31")
+        check([*rows, rows[0]], "G-01")
+        check([*rows, rows[0]], "G-01", allow=("G-01",))
+        for change in (dict(target_id="PK-02"), dict(target_id=[]), dict(priority="P1"),
+                       dict(compile_error=0), dict(status="unknown")):
+            changed = [rows[0] | change, *rows[1:]]
+            check(changed, "G-01")
+            check(changed, "G-01", allow=("G-01",))
         base = {k: v for k, v in rows[0].items() if k != "exit_code"}
         for bad in (base, dict(base, exit_code=True), dict(base, exit_code=0), dict(rows[0], evidence=""),
-                    dict(rows[0], evidence=" \n"), dict(rows[0], compile_error=True)):
+                    dict(rows[0], evidence=" \n"), dict(rows[0], compile_error=True), dict(rows[0], status="compile_error")):
             check([bad, *rows[1:]], "PV-01")
-        # With 26 PK-02 rows, the eleventh survivor crosses both floors.
-        rows.extend(dict(rows[0], id=f"G-{i}", target_id="PK-02") for i in range(16, 41))
-        self.assertEqual(check(rows), 1)
-        for row in rows[-10:]:
+        for index, target in ((0, "PV-01"), (9, "PK-02")):
+            rows[index]["status"] = "survived"
+            self.assertEqual(check(rows, target)["per_target"][target], 0.5)
+            rows[index]["status"] = "killed"
+        for row in rows[:7]:
             row["status"] = "survived"
-        self.assertEqual(check(rows), 0.75)
-        rows[-11]["status"] = "survived"
-        check(rows, "PK-02", "aggregate")
-        rows[-11]["status"] = rows[-10]["status"] = "killed"
-        rows[0]["status"] = "survived"
-        self.assertEqual(check(rows, "PV-01"), 0.75)
+        self.assertEqual(check(rows, *c._TARGETS[:7])["aggregate_rate"], 23 / 30)
+        self.assertEqual(check(rows, *c._TARGETS[:7], allow=("G-09", "G-10"))["aggregate_rate"], 0.75)
+        rows[7]["status"] = "survived"
+        self.assertEqual(check(rows, *c._TARGETS[:8], "aggregate")["aggregate_rate"], 22 / 30)
 
     def test_role_trailers_signatures_and_freeze(self):
         ring = self.bindings["PV-01"]
@@ -458,12 +441,10 @@ class AntiVacuityGateTests(unittest.TestCase):
     def test_reject_conditional_proofs_and_qualified_assumptions(self):
         for marker in ("#[cfg(kani)]", "#[cfg(test)]", "#[cfg(any(kani, test))]"):
             self.assertEqual(a.forbidden_in_source("h.rs", marker + "\nfn h() {}"), [])
-        for marker in (
-            "#[cfg(any())]", '#[cfg(feature = "off")]', "#[cfg(not(kani))]",
-            "#[cfg_attr(all(), inline)]", "#[cfg_attr(kani, kani::proof)]",
-            "#[should_panic]", '#[should_panic(expected = "panic")]',
-            "#[kani::stub(a, b)]", "#[kani::should_panic]", "#[ignore]", '#[ignore = "slow"]', "#![cfg(test)]",
-        ):
+        for marker in ("#[cfg(any())]", '#[cfg(feature = "off")]', "#[cfg(not(kani))]",
+                       "#[cfg_attr(all(), inline)]", "#[cfg_attr(kani, kani::proof)]",
+                       "#[should_panic]", '#[should_panic(expected = "panic")]',
+                       "#[kani::stub(a, b)]", "#[kani::should_panic]", "#[ignore]", '#[ignore = "slow"]', "#![cfg(test)]"):
             with self.subTest(marker=marker):
                 source = marker + "\n#[kani::proof]\nfn h() { kani::cover!(true); }"
                 self.assertCodes(a.forbidden_in_source("h.rs", source), "E_AV_FORBIDDEN_TOKEN")
@@ -565,10 +546,8 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertTrue(all(c._killed(r) for r in rows))
 
     def test_unique_nonempty_mutations_and_timeout_refund(self):
-        for source, change in (
-            ("x x", {"old": "x", "new": "y"}), ("z", {"old": "x", "new": "y"}),
-            ("x", {"old": "x", "new": "x"}), ("x", {"old": "x", "new": ""}), ("x", {}),
-        ):
+        for source, change in (("x x", {"old": "x", "new": "y"}), ("z", {"old": "x", "new": "y"}),
+                               ("x", {"old": "x", "new": "x"}), ("x", {"old": "x", "new": ""}), ("x", {})):
             with self.subTest(source=source, change=change):
                 with self.assertRaisesRegex(ValueError, "E_AV_MUTANT_COMPILE_ERROR"):
                     c.apply_mutant_patch(source, change)
@@ -617,10 +596,8 @@ class AntiVacuityGateTests(unittest.TestCase):
         end = source.index("\n}", start)
         concrete = source[start:end].replace("kani::any()", "0")
         self.assertNotIn("kani::any", concrete)
-        for changed in (
-            source[:start] + concrete + source[end:],
-            source[:start] + "#[kani::stub(bounds_check, fake)]\n" + source[start:],
-        ):
+        for changed in (source[:start] + concrete + source[end:],
+                        source[:start] + "#[kani::stub(bounds_check, fake)]\n" + source[start:]):
             self.assertCodes(b.check_spec(row, changed), "E_AV_SPEC_DRIFT")
 
     def make_overlay(self, *extra):
@@ -704,6 +681,27 @@ class AntiVacuityGateTests(unittest.TestCase):
         for path in [LOCK.relative_to(REPO), *self.catalog["surface_digests"]]:
             self.write(path, (REPO / path).read_text("ascii"))
         self.write(CATALOG.relative_to(REPO), json.dumps(self.catalog))
+
+    def test_crlf_surface_digests_preserve_binary_hashes(self):
+        self.runner_overlay()
+        for relative in self.catalog["surface_digests"]:
+            path = self.root / relative
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        # The overlay's trace driver needs the complete runtime from the checkout.
+        with patch.dict("os.environ", PYTHONPATH=str(REPO / "core")), redirect_stdout(io.StringIO()) as output:
+            code = run_all_surfaces.main(["--repo-root", str(self.root), "--skip-role-check", "--json"])
+        report = json.loads(output.getvalue())
+        self.assertEqual(code, 0, report["violations"])
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["violations"], [])
+        self.assertEqual(report["digests"], self.catalog["surface_digests"])
+        crlf, lf = self.root / "crlf", self.root / "lf"
+        crlf.write_bytes(b"a\r\nb")
+        lf.write_bytes(b"a\nb")
+        digest = run_all_surfaces._digest
+        self.assertNotEqual(digest(crlf, text=False), digest(lf, text=False))
+        self.assertEqual(digest(crlf), digest(crlf, text=False))
+        self.assertEqual(digest(crlf, text=True), digest(lf, text=True))
 
     def test_digest_drift_in_overlay_and_role_check_in_checkout(self):
         key = "verification/anti_vacuity/surface_a_anticheat.py"
@@ -837,17 +835,12 @@ class AntiVacuityGateTests(unittest.TestCase):
             self.assertEqual(len(matches), 1, (job, marker))
             return matches[0]
 
-        for job, marker in (
-            ("tlc-and-specular", ".tla.tla2tools_sha256"),
-            ("verus", ".verus.archive_sha256"),
-            ("kani-soteria-miri", ".kani.archive_sha256"),
-            ("kani-soteria-miri", "--component miri,rust-src"),
-            ("verus", "Require the checked-out native"),
-            ("kani-soteria-miri", "cargo +1.100.1 fetch --manifest-path native/Cargo.toml --locked"),
-        ):
+        for job, marker in (("tlc-and-specular", ".tla.tla2tools_sha256"), ("verus", ".verus.archive_sha256"),
+                            ("kani-soteria-miri", ".kani.archive_sha256"), ("kani-soteria-miri", "--component miri,rust-src"),
+                            ("verus", "Require the checked-out native"),
+                            ("kani-soteria-miri", "cargo +1.100.1 fetch --manifest-path native/Cargo.toml --locked")):
             with self.subTest(job=job, marker=marker):
                 self.assertEqual(setup_step(job, marker), setup_step("anti-vacuity", marker))
-
         self.assertNotIn("-depth 40", jobs)
         for token in ("check_rlimit_drift(", "for solver in cadical kissat", "check_a4_kani_reachability(",
                       'MIRIFLAGS="-Zmiri-tree-borrows"', "miri test --offline", "cargo +nightly-2026-12-22 miri --version",
@@ -878,11 +871,8 @@ class AntiVacuityGateTests(unittest.TestCase):
         for key, expected in dict(clean_traces=200, real_ring_traces=200, clean_rejected=0, injected=8, rejected=8).items():
             self.assertEqual(report["traces"][key], expected)
         self.assertEqual(b.check_transpec_bridge(REPO / b.BRIDGE, REPO), [])
-
-        for tree, forbidden in (
-            (VERIFY / "verus", ("kani", "pyo3")),
-            (VERIFY / "kani", ("verus!", "vstd", "#[verifier", "pyo3")),
-        ):
+        for tree, forbidden in ((VERIFY / "verus", ("kani", "pyo3")),
+                                (VERIFY / "kani", ("verus!", "vstd", "#[verifier", "pyo3"))):
             self.assertTrue((tree / "Cargo.toml").is_file())
             self.assertTrue(list(tree.rglob("*.rs")))
             for path in tree.rglob("*"):
@@ -891,10 +881,8 @@ class AntiVacuityGateTests(unittest.TestCase):
                         text = path.read_text("utf-8").casefold()
                         for token in forbidden:
                             self.assertNotIn(token, text, str(path))
-
         for pattern in ("test_*.py", "*_test.py"):
             self.assertEqual(list(VERIFY.rglob(pattern)), [])
-
 
 if __name__ == "__main__":
     unittest.main()

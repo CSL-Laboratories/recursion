@@ -431,6 +431,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_spsc_frames() {
+        use crate::{encode_ring_record_header, RingRecordHeader, DATA_OFF, RECORD_LEN};
+        use std::sync::atomic::AtomicPtr;
+        use std::time::{Duration, Instant};
+
+        const CAPACITY: usize = 65536;
+        const SIZE: usize = DATA_OFF + CAPACITY;
+        const FRAME: usize = 1024;
+        const HEAD: usize = 64;
+        const TAIL: usize = 128;
+
+        let mut words = vec![0u64; SIZE / 8];
+        let base = AtomicPtr::new(words.as_mut_ptr().cast::<u8>());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let transfer = |producer: bool| -> Result<(), ShmError> {
+            let ptr = base.load(Ordering::Relaxed);
+            // SAFETY: The aligned, initialized vector outlives both scoped
+            // threads. Only the two u64 cursors are shared concurrently.
+            // Head publishes a complete frame and tail permits slot reuse.
+            let view = unsafe { ShmView::from_raw_parts(ptr, SIZE)? };
+            for seq in 0u64..256 {
+                let cursor = seq * FRAME as u64;
+                let next = cursor + FRAME as u64;
+                let offset = DATA_OFF + cursor as usize % CAPACITY;
+                let (peer, required) = if producer {
+                    (TAIL, next.saturating_sub(CAPACITY as u64))
+                } else {
+                    (HEAD, next)
+                };
+                while view.load_u64_acquire(peer)? < required {
+                    assert!(Instant::now() < deadline, "stalled at frame {seq}");
+                    std::thread::yield_now();
+                }
+                if producer {
+                    let mut frame = [seq as u8; FRAME];
+                    let header = RingRecordHeader {
+                        payload_len: (FRAME - RECORD_LEN) as u32,
+                        kind: 2, rflags: 0, seq, epoch: 1, crc: 0, reserved: 0,
+                    };
+                    frame[..RECORD_LEN].copy_from_slice(&encode_ring_record_header(&header));
+                    let covered = [&frame[..24], &frame[RECORD_LEN..]].concat();
+                    frame[24..28].copy_from_slice(&crate::crc32c_masked_pure(&covered).to_le_bytes());
+                    view.copy_in(offset, &frame)?;
+                    view.store_u64_release(HEAD, next)?;
+                } else {
+                    let frame = view.copy_out(offset, FRAME)?;
+                    assert_eq!(crate::validate(&frame).map(|h| h.seq), Ok(seq));
+                    assert_eq!(frame[RECORD_LEN..], [seq as u8; FRAME - RECORD_LEN]);
+                    view.store_u64_release(TAIL, next)?;
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(transfer(true), Ok(())));
+            scope.spawn(|| assert_eq!(transfer(false), Ok(())));
+        });
+        assert_eq!(u64::from_le(words[HEAD / 8]), 256 * FRAME as u64);
+        assert_eq!(words[TAIL / 8], words[HEAD / 8]);
+    }
+
+    #[test]
     fn lease_sidecar() -> Result<(), ShmError> {
         let mut sidecar = [0; 256];
         sidecar[..8].copy_from_slice(crate::LEASE_MAGIC);

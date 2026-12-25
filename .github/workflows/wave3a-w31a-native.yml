@@ -383,16 +383,59 @@ jobs:
         env:
           REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
         run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
-      - name: Check shadow parity and fuzz binaries
+      - name: Check shadow parity and both ring backends
         run: |
           set -euo pipefail
           python -X utf8 -B tests/native_parity/test_native_differential.py
-          cp -R native "$RUNNER_TEMP/fuzz-ws"
-          cd "$RUNNER_TEMP/fuzz-ws"
+          export PYTHONPATH=core
+          RECURSION_NATIVE=0 python -X utf8 -B -m unittest recursion_core.plugin_host.tests.test_shm_ring
+          RECURSION_NATIVE=1 python -X utf8 -B - <<'PY'
+          import unittest
+          from recursion_core.plugin_host.tests.test_shm_ring import WireTests, r
+
+          assert r._native.probe().NativeSpscRing
+          pure_only = {
+              "test_torn_and_invalid_headers_retry_once",
+              "test_validated_recovers_from_transient_torn_header",
+              "test_validated_copy_retries_once_and_dies",
+              "test_leases_zero_copy_and_ordered_release",
+              # Only the Python path checks seals before publishing the tail.
+              # test_ring_dispatch_descriptor_and_seals covers the native post-check.
+              "test_seal_drift_after_map",
+          }
+          names = unittest.defaultTestLoader.getTestCaseNames(WireTests)
+          assert pure_only < set(names)
+          suite = unittest.TestSuite(WireTests(name) for name in names if name not in pure_only)
+          if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+              raise SystemExit(1)
+          PY
+      - name: Verify shared dependency versions and smoke test the fuzz targets
+        run: |
+          set -euo pipefail
           rustup toolchain install nightly --profile minimal
-          cargo +nightly install --locked cargo-fuzz
-          # The excluded fuzz workspace resolves its own lock only in the copy.
-          cargo +nightly generate-lockfile --manifest-path fuzz/Cargo.toml
+          (cd "$RUNNER_TEMP" && cargo install --locked cargo-fuzz --version 0.13.2)
+          cp -a native "$RUNNER_TEMP/fuzz-ws"
+          cp "$RUNNER_TEMP/fuzz-ws/Cargo.lock" "$RUNNER_TEMP/fuzz-ws/fuzz/Cargo.lock"
+          cargo +nightly check --manifest-path "$RUNNER_TEMP/fuzz-ws/fuzz/Cargo.toml" --bins
+          python -I -B - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          def versions(path):
+              packages = {}
+              for pkg in tomllib.loads(path.read_text("utf-8"))["package"]:
+                  packages.setdefault(pkg["name"], set()).add(pkg["version"])
+              return packages
+
+          native = versions(Path("native/Cargo.lock"))
+          fuzz = versions(Path(os.environ["RUNNER_TEMP"]) / "fuzz-ws/fuzz/Cargo.lock")
+          shared = native.keys() & fuzz.keys()
+          assert {"csl-crypto-jcs", "csl-ffi-kani", "csl-ring-verus"} <= shared
+          drift = {name: (native[name], fuzz[name]) for name in shared if native[name] != fuzz[name]}
+          assert not drift, f"fuzz dependency version drift {drift}"
+          PY
+          cd "$RUNNER_TEMP/fuzz-ws"
           cargo +nightly check --locked --manifest-path fuzz/Cargo.toml --bins
           for target in fuzz_jcs_parity fuzz_ring_frames fuzz_ed25519_strict fuzz_lz4_bounded; do
             cargo +nightly fuzz run "$target" -- -max_total_time=10
@@ -440,6 +483,7 @@ jobs:
     env:
       TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
       RUSTFLAGS: "-Zsanitizer=thread"
+      RUSTDOCFLAGS: "-Zsanitizer=thread"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -450,5 +494,5 @@ jobs:
           set -euo pipefail
           rustup toolchain install nightly --profile minimal --component rust-src
           sudo sysctl -w vm.mmap_rnd_bits=28 || test "$(sysctl -n vm.mmap_rnd_bits)" -le 28
-          cargo +nightly test --locked --manifest-path native/Cargo.toml --workspace --exclude csl-recursion-native \
+          cargo +nightly test --locked --manifest-path native/Cargo.toml --workspace --exclude csl-recursion-native --lib --tests \
             -Zbuild-std=std,panic_unwind --target x86_64-unknown-linux-gnu

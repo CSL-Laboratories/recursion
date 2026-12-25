@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import threading
+from functools import wraps
 from types import FunctionType, SimpleNamespace
 from typing import Any, Callable
 
@@ -23,9 +24,17 @@ _FRAME = 1 << 20
 
 class NativeDispatchError(RuntimeError):
     def __init__(self, err_code: str, detail: str = ""):
-        self.code = err_code
-        self.detail = detail
+        self.code, self.detail = err_code, detail
         super().__init__(f"{err_code}: {detail}" if detail else err_code)
+
+
+class _OracleDepthError(NativeDispatchError):
+    """The interpreter ran out of stack before completing the JSON scan."""
+
+
+def _require(ok, code, detail=""):
+    if not ok:
+        raise NativeDispatchError(code, detail)
 
 
 def dispatch_mode() -> str:
@@ -36,9 +45,7 @@ def dispatch_mode() -> str:
 def _probe_checked():
     global _GIL_REENABLED
     mode = dispatch_mode()
-    if mode == "0":
-        return None
-    module = None if _GIL_REENABLED else _native.probe()
+    module = None if mode == "0" or _GIL_REENABLED else _native.probe()
     if module is not None and _native.free_threaded_build() and sys._is_gil_enabled() is not False:
         with _GIL_LOCK:
             first = not _GIL_REENABLED
@@ -64,46 +71,38 @@ def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
     with memoryview(value) as buf:
         if not buf.c_contiguous:
             raise BufferError("contiguous input required")
-        if buf.nbytes > cap:
-            raise NativeDispatchError(err)
+        _require(buf.nbytes <= cap, err)
         return bytes(buf)
 
 
 def _depth(profile, limit=64):
-    if not isinstance(profile, str) or profile not in (RFC, V0):
-        raise NativeDispatchError("E_JCS_PROFILE")
+    _require(isinstance(profile, str) and profile in (RFC, V0), "E_JCS_PROFILE")
     return min(limit, 32 if profile == V0 else 64)
 
 
 def _text(value, profile):
-    if type(value) is not str:
-        raise NativeDispatchError("E_JCS_ID_NOT_STRING")
+    _require(type(value) is str, "E_JCS_ID_NOT_STRING")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
         raise NativeDispatchError("E_JCS_LONE_SURROGATE") from None
-    if profile == V0 and not value.isascii():
-        raise NativeDispatchError("E_JCS_NON_ASCII")
+    _require(profile != V0 or value.isascii(), "E_JCS_NON_ASCII")
     return value
 
 
 def _checked(value, profile, left):
-    if left < 0:
-        raise NativeDispatchError("E_JCS_DEPTH")
+    _require(left >= 0, "E_JCS_DEPTH")
     kind = type(value)
     if value is None or kind is bool:
         return value
     if kind is str:
         return _text(value, profile)
     if kind is int:
-        if abs(value) > MAX_INT:
-            raise NativeDispatchError("E_JCS_INT_RANGE")
+        _require(abs(value) <= MAX_INT, "E_JCS_INT_RANGE")
         return value
     if kind is float:
-        if profile == V0:
-            raise NativeDispatchError("E_JCS_FLOAT")
-        if not math.isfinite(value):
-            raise NativeDispatchError("E_JCS_NONFINITE")
+        _require(profile != V0, "E_JCS_FLOAT")
+        _require(math.isfinite(value), "E_JCS_NONFINITE")
         return int(value) if value.is_integer() and abs(value) <= MAX_INT else value
     if kind in (list, tuple):
         return [_checked(item, profile, left - 1) for item in value]
@@ -117,21 +116,18 @@ def _canonicalize(obj, *, profile=RFC):
 
     checked = _checked(obj, profile, _depth(profile))
     result = canonical(checked) if profile == V0 else text_of(checked).encode("utf-8")
-    if len(result) > 262144:
-        raise NativeDispatchError("E_JCS_SIZE")
+    _require(len(result) <= 262144, "E_JCS_SIZE")
     return result
 
 
 def _decode(raw, profile, depth):
     def pairs(items):
         result = dict(items)
-        if len(items) != len(result):
-            raise NativeDispatchError("E_JCS_DUP_KEY")
+        _require(len(items) == len(result), "E_JCS_DUP_KEY")
         return result
 
     def integer(token):
-        if len(token) > 17:
-            raise NativeDispatchError("E_JCS_INT_RANGE")
+        _require(len(token) <= 17, "E_JCS_INT_RANGE")
         return _checked(int(token), profile, 0)
 
     def nonfinite(token):
@@ -141,7 +137,7 @@ def _decode(raw, profile, depth):
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=nonfinite,
                          parse_int=integer, parse_float=lambda token: _checked(float(token), profile, 0))
     except RecursionError:
-        raise NativeDispatchError("E_JCS_DEPTH") from None
+        raise _OracleDepthError("E_JCS_DEPTH") from None
     except ValueError:
         raise NativeDispatchError("E_JCS_SYNTAX") from None
     return _checked(obj, profile, depth)
@@ -150,32 +146,25 @@ def _decode(raw, profile, depth):
 def _parse(data, *, profile=RFC, max_bytes=262144, max_depth=64):
     depth = _depth(profile, max_depth)
     raw = _bytes(data, max_bytes, "E_JCS_SIZE")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raise NativeDispatchError("E_JCS_BOM")
+    _require(not raw.startswith(b"\xef\xbb\xbf"), "E_JCS_BOM")
     obj = _decode(raw, profile, depth)
-    if profile == V0 and canonical(obj) != raw:
-        raise NativeDispatchError("E_JCS_NONCANONICAL")
+    _require(profile != V0 or canonical(obj) == raw, "E_JCS_NONCANONICAL")
     return obj
 
 
 def _ed25519(pubkey, msg, sig):
     pubkey, msg, sig = _bytes(pubkey, 32, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 64, "E_SIG_LEN")
-    if len(pubkey) != 32 or len(sig) != 64:
-        raise NativeDispatchError("E_SIG_LEN")
-    if int.from_bytes(sig[32:], "little") >= signing._L:
-        raise NativeDispatchError("E_SIG_S_NONCANONICAL")
-    if not signing._strict_ok(pubkey, sig):
-        raise NativeDispatchError("E_SIG_SMALL_ORDER")
+    _require(len(pubkey) == 32 and len(sig) == 64, "E_SIG_LEN")
+    _require(int.from_bytes(sig[32:], "little") < signing._L, "E_SIG_S_NONCANONICAL")
+    _require(signing._strict_ok(pubkey, sig), "E_SIG_SMALL_ORDER")
     return signing.verify(pubkey.hex(), sig.hex(), msg)
 
 
 def _mldsa(pubkey, msg, sig, ctx=None):
     context = ctx is not None and _bytes(ctx, 255, "E_SIG_CTX_LEN")
     key, msg, sig = _bytes(pubkey, 1952, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 3309, "E_SIG_LEN")
-    if len(key) != 1952 or len(sig) != 3309:
-        raise NativeDispatchError("E_SIG_LEN")
-    if context:
-        raise NativeDispatchError("E_NATIVE_REQUIRED", "ML-DSA context")
+    _require(len(key) == 1952 and len(sig) == 3309, "E_SIG_LEN")
+    _require(not context, "E_NATIVE_REQUIRED", "ML-DSA context")
     return signing.mldsa65_verifier()(key, sig, msg)
 
 
@@ -186,27 +175,21 @@ def _crc(data):
 
 
 def _hash(data, *, key=None, derive_context=None, out_len=32):
-    if key is not None and derive_context is not None:
-        raise NativeDispatchError("E_HASH_ARGS")
-    if not 1 <= out_len <= _FRAME:
-        raise NativeDispatchError("E_HASH_OUT_LEN")
-    if key is not None and len(key := _bytes(key, 32, "E_HASH_KEY_LEN")) != 32:
-        raise NativeDispatchError("E_HASH_KEY_LEN")
+    _require(key is None or derive_context is None, "E_HASH_ARGS")
+    _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
+    _require(key is None or len(key := _bytes(key, 32, "E_HASH_KEY_LEN")) == 32, "E_HASH_KEY_LEN")
     try:
         from blake3 import blake3
     except ImportError as exc:
         raise NativeDispatchError("E_NATIVE_REQUIRED", "BLAKE3 unavailable") from exc
-    options = {"key": key} if key is not None else {}
-    if derive_context is not None:
-        options["derive_key_context"] = derive_context
+    options = {k: v for k, v in (("key", key), ("derive_key_context", derive_context)) if v is not None}
     return blake3(_bytes(data), **options).digest(length=out_len)
 
 
 def _compress(data, *, max_out):
     from recursion_core.events.turn_codec import lz4_block_compress
 
-    if not 0 < max_out <= _FRAME:
-        raise NativeDispatchError("E_LZ4_BOUND")
+    _require(0 < max_out <= _FRAME, "E_LZ4_BOUND")
     return _bytes(lz4_block_compress(_bytes(data, _FRAME, "E_LZ4_BOUND")), max_out, "E_LZ4_BOUND")
 
 
@@ -214,10 +197,8 @@ def _decompress(data, *, expected_len, max_out=_FRAME):
     from recursion_core.events.turn_codec import TurnFrameError, lz4_block_decompress
 
     data = _bytes(data, _FRAME, "E_LZ4_BOUND")
-    if not 0 <= expected_len <= max_out <= _FRAME:
-        raise NativeDispatchError("E_LZ4_BOUND")
-    if expected_len > len(data) * 255 + 16:
-        raise NativeDispatchError("E_LZ4_RATIO")
+    _require(0 <= expected_len <= max_out <= _FRAME, "E_LZ4_BOUND")
+    _require(expected_len <= len(data) * 255 + 16, "E_LZ4_RATIO")
     try:
         return lz4_block_decompress(data, expected_len)
     except TurnFrameError as exc:
@@ -225,13 +206,30 @@ def _decompress(data, *, expected_len, max_out=_FRAME):
         raise NativeDispatchError(err) from exc
 
 
-def _ring(buf, role, mac_key=None):
+def _ring(buf, role="consumer", mac_key=None, **kwargs):
     from recursion_core.plugin_host import shm_ring as wire
 
-    # The frozen adapter probes again, including when computing tags. Only
-    # isolate a rejected backend. Never patch the module or process environment.
-    if not _GIL_REENABLED and (_native.probe() is None or _probe_checked() is not None):
-        return wire.ShmRing.attach(buf, role=role, mac_key=mac_key)
+    if (module := _probe_checked()) is not None:
+        def translate(method):
+            @wraps(method)
+            def call(*args, **kw):
+                try:
+                    return method(*args, **kw)
+                except getattr(module, "NativeContractError", ()) as exc:
+                    if isinstance(exc, wire.ShmRingError) or not getattr(exc, "code", None):
+                        raise
+                    raise wire.ShmRingError(exc.code, getattr(exc, "detail", str(exc))) from exc
+            return call
+
+        class ShmRing(wire.ShmRing):
+            attach = classmethod(translate(wire.ShmRing.attach.__func__))
+
+        for name in ("push", "_take", "_release", "advance_prod_epoch", "advance_cons_epoch", "retire"):
+            setattr(ShmRing, name, translate(getattr(wire.ShmRing, name)))
+        return ShmRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
+
+    # The frozen adapter probes again, including when computing tags.
+    # Keep this handle pure without patching the module or process environment.
     scope = vars(wire) | {"_native": SimpleNamespace(probe=lambda: None)}
 
     def local(fn):
@@ -246,7 +244,7 @@ def _ring(buf, role, mac_key=None):
         attach = classmethod(local(wire.ShmRing.attach.__func__))
         _read, _write = local(wire.ShmRing._read), local(wire.ShmRing._write)
 
-    return PureRing.attach(buf, role=role, mac_key=mac_key)
+    return PureRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
 
 
 _PURE = {
@@ -275,11 +273,10 @@ def _same(a, b):
 
 
 def impl(name: str) -> Callable[..., Any]:
-    if (pure := _PURE.get(name)) is None:
-        raise NativeDispatchError("E_NATIVE_UNKNOWN_OP", name)
+    _require(name in _PURE, "E_NATIVE_UNKNOWN_OP", name)
+    pure = _PURE[name]
     module = _probe_checked()
-    if module is None and dispatch_mode() == "1":
-        raise NativeDispatchError("E_NATIVE_REQUIRED", name)
+    _require(module is not None or dispatch_mode() != "1", "E_NATIVE_REQUIRED", name)
     if module is None or pure is _ring:
         return pure
     native = getattr(module, name)
@@ -297,14 +294,20 @@ def impl(name: str) -> Callable[..., Any]:
             except Refused:
                 return native(*args, **kwargs)
         result, err = _outcome(native, args, kwargs)
-        if pure is _compress and err is None:
-            data = _bytes(args[0] if args else kwargs["data"])
-            decoded, fault = _outcome(_decompress, (result,), {"expected_len": len(data)})
-            if fault or decoded != data:
-                raise NativeDispatchError("E_NATIVE_DIVERGENCE", name) from fault
-            return result
+        if (pure is _compress and (err is None or getattr(err, "code", None) == "E_LZ4_BOUND")
+                and 0 < kwargs.get("max_out", 0) <= _FRAME):
+            with memoryview(args[0] if args else kwargs["data"]) as data:
+                if data.nbytes <= _FRAME:
+                    # Greedy encoders need not fit the same output capacity.
+                    if err is not None:
+                        raise err
+                    decoded, fault = _outcome(_decompress, (result,), {"expected_len": data.nbytes})
+                    if fault or decoded != bytes(data) or len(result) > kwargs["max_out"]:
+                        raise NativeDispatchError("E_NATIVE_DIVERGENCE", name) from fault
+                    return result
         expected, other = _outcome(pure, args, kwargs)
-        if getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected):
+        if not isinstance(other, _OracleDepthError) and (
+                getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected)):
             raise NativeDispatchError("E_NATIVE_DIVERGENCE", name) from err
         if err is not None:
             raise err

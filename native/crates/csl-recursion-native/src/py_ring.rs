@@ -2,15 +2,14 @@
 //! Peers must respect ownership of published slots and use matching control
 //! word widths. No Rust reference ever borrows the shared payload.
 
-use crate::alloc_guard::{copy_py_bytes_like, ensure_not_forked, private_bytes, try_alloc_bounded, Input, PinnedPyBuffer};
+use crate::alloc_guard::{ensure_not_forked, private_bytes, try_alloc_bounded, Input, PinnedPyBuffer};
 use crate::boundary::{RingControl, RingRecordHeader, ShmView, DATA_OFF};
-use crate::{contract_err, py_crypto, Status, StatusExt, MAX_FRAME_BYTES};
+use crate::{py_crypto, ring_err, Status, StatusExt, MAX_FRAME_BYTES};
 use csl_ring_verus::{Counters, RingState, KIND_PAD};
 use pyo3::exceptions::{PyBufferError, PyRuntimeError};
 use pyo3::sync::MutexExt;
 use pyo3::{ffi, prelude::*, types::PyBytes};
-use std::collections::VecDeque;
-use std::{ffi::c_int, time::Instant};
+use std::{collections::VecDeque, ffi::c_int, time::Instant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -54,10 +53,9 @@ impl RingCore {
         let mut inner = self.guard(py)?;
         let result = inner.pin.as_deref().ok_or(BAD).and_then(PinnedPyBuffer::mapping).and_then(|v| f(&mut inner, &v));
         drop(inner);
-        result.map_err(|code| if code == BUSY {
-            PyBufferError::new_err(BUSY)
-        } else {
-            contract_err(py, code, "shared ring")
+        result.map_err(|code| match code {
+            BUSY => PyBufferError::new_err(BUSY),
+            _ => ring_err(py, code, "shared ring"),
         })
     }
 }
@@ -81,6 +79,7 @@ impl RingInner {
     }
 
     fn take(&mut self, py: Python<'_>, v: &ShmView, lease: bool) -> Status<Option<Frame>> {
+        if !self.consumer || self.pin.is_none() { return Err(BAD); }
         let result = self.read(py, v, lease);
         if matches!(result, Err("E_RING_CRC" | BAD | "E_RING_OVERSIZE" | "E_RING_ROLLBACK")) {
             v.store_u64_release(208, 2).status()?;
@@ -89,15 +88,15 @@ impl RingInner {
     }
 
     fn read(&mut self, py: Python<'_>, v: &ShmView, lease: bool) -> Status<Option<Frame>> {
-        if !self.consumer { return Err(BAD); }
         if v.load_u64_acquire(208).status()? > 1 { return Err("E_RING_DEAD"); }
         self.conserved(v)?;
+        let tail = v.load_u64_acquire(128).status()?;
+        if self.pending.is_empty() {
+            (self.cursor, self.seq) = (tail, v.load_u64_acquire(136).status()?);
+        } else if self.pending.front().is_some_and(|t| t.start != tail) { return Err(BAD); }
         loop {
             let head = v.load_u64_acquire(64).status()?;
-            let tail = v.load_u64_acquire(128).status()?;
-            if tail != self.pending.front().map_or(self.cursor, |t| t.start) || (head | self.cursor) & 63 != 0 {
-                return Err(BAD);
-            }
+            if (head | self.cursor) & 63 != 0 { return Err(BAD); }
             if head == self.cursor { return Ok(None); }
             let pos = self.cursor & (self.capacity - 1);
             let start = DATA_OFF + pos as usize;
@@ -138,9 +137,7 @@ impl RingInner {
             self.cursor += total;
             self.seq += 1;
             self.publish(v)?;
-            if h.kind != KIND_PAD {
-                return Ok(Some((h, start + 32, body)));
-            }
+            if h.kind != KIND_PAD { return Ok(Some((h, start + 32, body))); }
         }
     }
 }
@@ -151,7 +148,7 @@ impl NativeSpscRing {
     #[pyo3(signature = (buf, role, mac_key=None))]
     fn attach(py: Python<'_>, buf: &Bound<'_, PyAny>, role: &str, mac_key: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         ensure_not_forked(py)?;
-        let key = mac_key.map(|k| py_crypto::bounded_input(k, 32, "E_RING_MAC_UNAVAILABLE")).transpose()?;
+        let key = mac_key.map(|k| py_crypto::bounded_input_with(k, 32, "E_RING_MAC_UNAVAILABLE", ring_err)).transpose()?;
         let pin = PinnedPyBuffer::acquire(buf)?;
         let admit = || -> Status<RingInner> {
             let v = pin.mapping()?;
@@ -169,14 +166,14 @@ impl NativeSpscRing {
                 active_leases: u64::from(ctrl.pins_live) + u64::from(ctrl.pins_prev),
             })
         };
-        let inner = admit().map_err(|code| contract_err(py, code, "attach"))?;
+        let inner = admit().map_err(|code| ring_err(py, code, "attach"))?;
         Ok(Self(Arc::new(RingCore(Mutex::new(inner)))))
     }
 
     fn try_push(&self, py: Python<'_>, kind: u16, payload: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
-        if !self.0.guard(py)?.producer { return Err(contract_err(py, BAD, "wrong role")); }
-        if !matches!(kind, 1 | 2) { return Err(contract_err(py, "E_RING_BAD_KIND", "kind")); }
-        let body = copy_py_bytes_like(payload, MAX_FRAME_BYTES)?;
+        if !self.0.guard(py)?.producer { return Err(ring_err(py, BAD, "wrong role")); }
+        if !matches!(kind, 1 | 2) { return Err(ring_err(py, "E_RING_BAD_KIND", "kind")); }
+        let body = py_crypto::bounded_input_with(payload, MAX_FRAME_BYTES, "E_ALLOC_BOUND", ring_err)?;
         self.0.access(py, |r, v| {
             if v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
             let epoch = v.load_u64_acquire(80).status()?;
@@ -263,7 +260,7 @@ impl NativeSpscRing {
         let Some(pin) = &r.pin else { return Ok(()); };
         if r.consumer && (r.active_leases != 0 || pin.mapping().and_then(|v| r.conserved(&v)).is_err()) {
             drop(r);
-            return Err(contract_err(py, PINS, "outstanding leases"));
+            return Err(ring_err(py, PINS, "outstanding leases"));
         }
         let pin = r.pin.take();
         drop(r);

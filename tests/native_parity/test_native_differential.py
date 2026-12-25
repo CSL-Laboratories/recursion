@@ -18,7 +18,7 @@ import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from recursion_core import _native
 from recursion_core.plugin_host import shm_ring as wire
@@ -53,11 +53,28 @@ def initialized(key=None):
 
 
 class ContractCase(unittest.TestCase):
+    def setUp(self):
+        if HAS_NATIVE:
+            import csl_recursion_native as native
+            self.native = native
+
     def check_error(self, expected, fn, *args, **kwargs):
-        with self.assertRaises((dispatch.NativeDispatchError, wire.ShmRingError, ValueError)) as caught:
+        errors = (dispatch.NativeDispatchError,)
+        if HAS_NATIVE:
+            errors += (self.native.NativeContractError,)
+        with self.assertRaises(errors) as caught:
             fn(*args, **kwargs)
         self.assertEqual(getattr(caught.exception, "code", None), expected, repr(caught.exception))
         self.assertTrue(str(caught.exception).startswith(expected))
+
+    def check_ring_error(self, expected, fn, *args, **kwargs):
+        with self.assertRaises(wire.ShmRingError) as caught:
+            fn(*args, **kwargs)
+        exc = caught.exception
+        self.assertEqual(exc.code, expected)
+        self.assertTrue(exc.detail)
+        self.assertTrue(str(exc).startswith(expected))
+        return exc
 
 
 class Differential(ContractCase):
@@ -108,7 +125,7 @@ class Differential(ContractCase):
                 buf[16] |= 1
                 struct.pack_into("<I", buf, 56, wire.mask_crc32c(wire.crc32c(buf[:56])))
                 with patch.dict(sys.modules, {"blake3": None}):
-                    self.check_error("E_RING_MAC_UNAVAILABLE", dispatch.impl("spsc_ring"), buf, "both", bytes(32))
+                    self.check_ring_error("E_RING_MAC_UNAVAILABLE", dispatch.impl("spsc_ring"), buf, "both", bytes(32))
             with switches("1", "1"):
                 self.assertIs(dispatch.native_available(), False)
                 for name in ("crc32c_masked", "spsc_ring"):
@@ -128,10 +145,17 @@ class Differential(ContractCase):
                              b"\x10x", expected_len=1)
             self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_compress_bounded"), b"x", max_out=8)
             fake.lz4_compress_bounded = refuse
-            self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_compress_bounded"), b"x", max_out=8)
-            self.check_error("E_LZ4_BOUND", dispatch.impl("lz4_compress_bounded"), b"x", max_out=1)
+            compress = dispatch.impl("lz4_compress_bounded")
+            self.assertEqual(dispatch._compress(b"x", max_out=2), b"\x10x")
+            self.check_error("E_LZ4_BOUND", compress, b"x", max_out=2)
+            self.check_error("E_LZ4_BOUND", compress, data=b"x", max_out=1)
+            for data, cap in ((b"x", 0), (b"x", -1), (b"x", FRAME + 1), (bytes(FRAME + 1), FRAME)):
+                with patch.object(dispatch, "_outcome", wraps=dispatch._outcome) as outcomes:
+                    self.check_error("E_LZ4_BOUND", compress, data, max_out=cap)
+                    self.assertIs(outcomes.call_args.args[0], dispatch._compress)
             fake.lz4_compress_bounded = lambda data, **kwargs: b"\x10x"
             self.assertEqual(dispatch.impl("lz4_compress_bounded")(data=b"x", max_out=8), b"\x10x")
+            self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_compress_bounded"), b"x", max_out=0)
 
     def test_shadow_divergence(self):
         def reject(data):
@@ -146,6 +170,14 @@ class Differential(ContractCase):
             self.check_error("E_NATIVE_DIVERGENCE", parse, b"true")
             self.check_error("E_NATIVE_DIVERGENCE", parse, b"-")
             self.check_error("E_JCS_DUP_KEY", parse, b'{"a":1,"a":2}')
+            self.check_error("E_NATIVE_DIVERGENCE", parse, b"[" * 65 + b"0" + b"]" * 65)
+            with patch.object(dispatch.json, "loads", side_effect=RecursionError):
+                with self.assertRaises(dispatch._OracleDepthError) as caught:
+                    dispatch._parse(b"[" * 20000)
+                self.assertEqual(caught.exception.code, "E_JCS_DEPTH")
+                self.check_error("E_JCS_DUP_KEY", parse, b"[" * 20000)
+                fake.jcs_parse_strict = lambda data: 7
+                self.assertEqual(dispatch.impl("jcs_parse_strict")(b"7"), 7)
             fake.jcs_parse_strict = lambda data: [1]
             self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("jcs_parse_strict"), b"[true]")
 
@@ -221,6 +253,12 @@ class Differential(ContractCase):
                 parse = dispatch.impl("jcs_parse_strict")
                 encode = dispatch.impl("jcs_canonicalize")
                 for raw, error in (
+                    (b"[99999999999999999999.]", "INT_RANGE"),
+                    (b"[99999999999999999999e]", "INT_RANGE"),
+                    (b"9007199254740992e", "INT_RANGE"),
+                    (b"-99999999999999999999.", "INT_RANGE"),
+                    (b"9007199254740992E-", "INT_RANGE"),
+                    (b"[1.]", "SYNTAX"), (b"[1e]", "SYNTAX"),
                     (b'[99999999999999999999,"\xff"]', "SYNTAX"),
                     (br'{"a":0,"\u0061":1e999}', "NONFINITE"),
                     (br'{"a":0,"\u0061":}', "SYNTAX"),
@@ -238,10 +276,28 @@ class Differential(ContractCase):
                 ):
                     with self.subTest(error=error, size=len(raw)):
                         self.check_error("E_JCS_" + error, parse, raw)
+                for raw in (b"[1.5e]", b"[1.5e+]"):
+                    self.check_error("E_JCS_FLOAT", parse, raw, profile=V0)
+                for raw, error in ((b"[" * 20000, "E_JCS_SYNTAX"), (b"[" * 20000 + b"1e999", "E_JCS_NONFINITE")):
+                    if mode == "0":
+                        # CPython may finish the scan on a sufficiently large stack.
+                        with self.assertRaises(dispatch.NativeDispatchError) as caught:
+                            parse(raw)
+                        if isinstance(caught.exception, dispatch._OracleDepthError):
+                            error = "E_JCS_DEPTH"
+                        self.assertEqual(caught.exception.code, error)
+                    else:
+                        self.check_error(error, parse, raw)
+                self.assertEqual(parse(b"1.5E+1"), 15)
                 self.check_error("E_JCS_FLOAT", parse, br'["\u0080",1e999]', profile=V0)
                 self.check_error("E_JCS_NON_ASCII", parse, br'["\u0080","\ud800"]', profile=V0)
                 self.check_error("E_JCS_LONE_SURROGATE", parse, br'"\u0080\ud800"', profile=V0)
                 self.check_error("E_JCS_DEPTH", parse, b"0", max_depth=-1)
+                self.check_error("E_JCS_SYNTAX", parse, b"[", max_depth=-1)
+                self.check_error("E_JCS_DEPTH", parse, b" 0", max_depth=-1, profile=V0)
+                self.check_error("E_JCS_NONFINITE", parse, b"1e999", max_depth=-1)
+                self.check_error("E_JCS_BOM", parse, b"\xef\xbb\xbf0", max_depth=-1)
+                self.check_error("E_JCS_SIZE", parse, b"[", max_depth=-1, max_bytes=0)
                 self.check_error("E_JCS_SIZE", parse, b"0", max_bytes=-1)
                 self.check_error("E_JCS_PROFILE", parse, b"0", profile=None)
                 self.check_error("E_JCS_PROFILE", encode, 0, profile=42)
@@ -322,6 +378,49 @@ class Differential(ContractCase):
                 if mode == "1":
                     self.assertIs(ml(*args, ctx=b"domain"), False)
 
+    def test_ring_dispatch_legacy_contract_error(self):
+        class ContractError(ValueError):
+            code, detail = "E_RING_CRC", "checksum"
+
+        api = Mock()
+        api.attach.return_value.try_pop.side_effect = ContractError()
+        fake = SimpleNamespace(NativeContractError=ContractError, NativeSpscRing=api)
+        buf = initialized()
+        with switches("1"), patch.object(_native, "probe", return_value=fake):
+            attach = dispatch.impl("spsc_ring")
+            ring = attach(buf, role="consumer")
+            self.assertEqual(self.check_ring_error("E_RING_CRC", ring.pop).detail, "checksum")
+            ring.close()
+            api.attach.side_effect = ContractError()
+            self.check_ring_error("E_RING_CRC", attach, buf, "consumer")
+
+    def test_ring_dispatch_descriptor_and_seals(self):
+        desc = wire.build_descriptor(0x0102030405060708)
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                buf = initialized()
+                attach = dispatch.impl("spsc_ring")
+                self.check_ring_error("E_RING_DESCRIPTOR", attach, buf, descriptor=dict(desc, ring_id="1"))
+                check = Mock(return_value=True)
+                ring = attach(buf, role="both", mac_key=None, descriptor=desc, seal_checker=check)
+                self.assertIs(ring.descriptor, desc)
+                self.assertIs(ring.seal_checker, check)
+                self.assertEqual(ring.mode == wire.ExecutionMode.NATIVE, mode == "1")
+                check.assert_called_once_with()
+                ring.push(2, b"hold")
+                check.return_value = False
+                self.check_ring_error("E_RING_SEAL_DRIFT", ring.pop)
+                self.assertEqual((ring.run_state, ring.tail), (wire.STATE_RUN, 0))
+                check.side_effect = [True, False, False]
+                self.check_ring_error("E_RING_SEAL_DRIFT", ring.pop)
+                self.check_ring_error("E_RING_SEAL_DRIFT", ring.pop)
+                # The host checks seals after native copy-out has published tail.
+                if mode == "1":
+                    self.assertEqual((ring.run_state, ring.tail), (wire.STATE_DEAD, ring.head))
+                else:
+                    self.assertEqual(ring.tail, 0)
+                ring.close()
+
     def test_ring_dispatch_api_and_epoch(self):
         for mode, shadow in MODES:
             with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
@@ -329,7 +428,7 @@ class Differential(ContractCase):
                 ring = dispatch.impl("spsc_ring")(buf, "both", None)
                 self.assertIsInstance(ring, wire.ShmRing)
                 self.assertEqual(ring.mode == wire.ExecutionMode.NATIVE, mode == "1")
-                self.check_error("E_RING_OVERSIZE", ring.push, 2, bytes(FRAME + 1))
+                self.check_ring_error("E_RING_OVERSIZE", ring.push, 2, bytes(FRAME + 1))
                 self.assertEqual(ring.advance_prod_epoch(), 2)
                 self.assertEqual(ring.push(2, b"x"), 0)
                 self.assertEqual(ring.pop(), wire.RingRecord(b"x", 0, 2, 2))
@@ -353,7 +452,7 @@ class Differential(ContractCase):
                 self.assertEqual((reader.retire_epoch, reader.cons_epoch), (1, 1))
                 self.assertEqual((reader.pins_live, reader.pins_prev), (4, 2))
                 self.assertIsNone(reader.pop())
-                self.check_error("E_RING_PIN_LEAK", reader.close)
+                self.check_ring_error("E_RING_PIN_LEAK", reader.close)
                 del reader
 
     def test_ring_exhaustion_order(self):
@@ -366,10 +465,10 @@ class Differential(ContractCase):
                 ring = dispatch.impl("spsc_ring")(buf, "producer")
                 self.assertIsNone(ring.push(1, bytes(33)))
                 struct.pack_into("<Q", buf, 128, edge)
-                self.check_error("E_RING_EXHAUSTED", ring.push, 1, bytes(33))
+                self.check_ring_error("E_RING_EXHAUSTED", ring.push, 1, bytes(33))
                 self.assertEqual(ring.push(1, b"x"), 0)
                 self.assertEqual(ring.head, wire.MAX_CURSOR)
-                self.check_error("E_RING_EXHAUSTED", ring.push, 1, b"x")
+                self.check_ring_error("E_RING_EXHAUSTED", ring.push, 1, b"x")
                 ring.close()
                 reader = dispatch.impl("spsc_ring")(buf, "consumer")
                 self.assertEqual(reader.pop(), wire.RingRecord(b"x", 0, 1, 1))
@@ -405,12 +504,12 @@ class Differential(ContractCase):
                         if reseal:
                             covered = buf[pos:pos + 24] + buf[pos + 32:pos + 33]
                             struct.pack_into("<I", buf, pos + 24, wire.mask_crc32c(wire.crc32c(covered)))
-                        self.check_error("E_RING_" + code, ring.pop_lease if lease else ring.pop)
+                        self.check_ring_error("E_RING_" + code, ring.pop_lease if lease else ring.pop)
                         self.assertEqual(ring.run_state, wire.STATE_DEAD if dead else wire.STATE_RUN)
                         self.assertEqual((ring.tail, ring.cons_seq, ring.pins_live), (0, 0, 0))
                         if dead:
-                            self.check_error("E_RING_DEAD", ring.pop)
-                            self.check_error("E_RING_FRAME_CORRUPT", ring.push, 2, b"x")
+                            self.check_ring_error("E_RING_DEAD", ring.pop)
+                            self.check_ring_error("E_RING_FRAME_CORRUPT", ring.push, 2, b"x")
                         ring.close()
 
     def test_blake3_argument_order(self):
@@ -418,7 +517,8 @@ class Differential(ContractCase):
             with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
                 hash_bytes = dispatch.impl("blake3_hash")
                 self.check_error("E_HASH_ARGS", hash_bytes, None, key=bytes(33), derive_context="ctx", out_len=-1)
-                self.check_error("E_HASH_OUT_LEN", hash_bytes, None, key=bytes(33), out_len=-1)
+                for size in (-1, 0, FRAME + 1, 2**63, 2**100, True, False, None, 1.0, type("N", (int,), {})(1)):
+                    self.check_error("E_HASH_OUT_LEN", hash_bytes, None, key=bytes(33), out_len=size)
                 self.check_error("E_HASH_KEY_LEN", hash_bytes, None, key=bytes(31))
                 self.check_error("E_HASH_KEY_LEN", hash_bytes, None, key=bytes(33))
 
@@ -454,6 +554,54 @@ class LiveNative(ContractCase):
         self.assertTrue(dispatch.native_available())
         self.attach = self.native.NativeSpscRing.attach
 
+    def check_native_ring_error(self, expected, fn, *args):
+        exc = self.check_ring_error(expected, fn, *args)
+        self.assertIsInstance(exc, self.native.NativeContractError)
+        self.assertIs(type(exc), wire.ShmRingError._csl_native_ring_error)
+
+    def test_wrong_role_and_closed_pop_keep_peer_live(self):
+        buf = initialized()
+        writer = self.attach(buf, "producer")
+        reader = self.attach(buf, "consumer")
+        self.addCleanup(reader.close)
+        self.addCleanup(writer.close)
+        for seq, pop in enumerate((writer.try_pop, writer.pop_lease)):
+            self.assertEqual(writer.try_push(2, b"live"), seq)
+            self.check_native_ring_error("E_RING_FRAME_CORRUPT", pop)
+            self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_RUN)
+            self.assertEqual(reader.try_pop(), (seq, 1, 2, b"live"))
+        reader.close()
+        for pop in (reader.try_pop, reader.pop_lease):
+            self.check_native_ring_error("E_RING_FRAME_CORRUPT", pop)
+            self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_RUN)
+
+    def test_standalone_ring_refusal(self):
+        name = wire.__name__
+        with patch.dict(sys.modules):
+            del sys.modules[name]
+            with self.assertRaises(self.native.NativeContractError) as caught:
+                self.attach(bytearray(4096), "both")
+            self.assertEqual(caught.exception.code, "E_SHM_BAD_HEADER")
+            self.assertEqual(caught.exception.detail, "attach")
+            self.assertNotIn(name, sys.modules)
+
+    def test_idle_cursor_and_lease_error(self):
+        buf = initialized()
+        ring = self.attach(buf, "both")
+        self.addCleanup(ring.close)
+        for offset in (64, 128):
+            struct.pack_into("<QQ", buf, offset, wire.MIN_DATA_LEN - 64, 9)
+        self.assertEqual(ring.try_push(2, bytes(33)), 10)
+        lease = ring.pop_lease()
+        self.assertEqual(lease.seq, 10)
+        struct.pack_into("<I", buf, 200, 0)
+        try:
+            self.check_native_ring_error("E_RING_PIN_LEAK", lease.release)
+        finally:
+            struct.pack_into("<I", buf, 200, 1)
+            lease.release()
+        self.assertEqual(struct.unpack_from("<QQ", buf, 128), (wire.MIN_DATA_LEN + 128, 11))
+
     def test_resize_during_native_read(self):
         """AT-W31A-03. Both the open handle and a surviving lease pin the mapping."""
         buf = initialized()
@@ -464,7 +612,7 @@ class LiveNative(ContractCase):
         lease = ring.pop_lease()
         with self.assertRaises(BufferError):
             buf.clear()
-        self.check_error("E_RING_PIN_LEAK", ring.close)
+        self.check_native_ring_error("E_RING_PIN_LEAK", ring.close)
         with memoryview(lease) as exported:
             self.assertTrue(exported.readonly)
             self.assertEqual((exported.format, exported.ndim, exported.itemsize), ("B", 1, 1))
@@ -520,11 +668,10 @@ class LiveNative(ContractCase):
         self.assertEqual(sink.pins(), (2, 0))
         self.assertEqual(sink.advance_epoch(), 2)
         self.assertEqual(sink.pins(), (0, 2))
-        self.check_error("E_RING_STALE_EPOCH", sink.advance_epoch)
+        self.check_native_ring_error("E_RING_STALE_EPOCH", sink.advance_epoch)
         self.assertEqual(source.advance_prod_epoch(), 2)
         self.assertEqual(sink.epoch(), 2)
-        with self.assertRaises(wire.ShmRingError):
-            source.retire(1)
+        self.check_ring_error("E_RING_STALE_EPOCH", source.retire, 1)
         last.release()
         self.assertEqual((source.cons_seq, source.tail), (1, 64))
         first.release()
@@ -602,7 +749,7 @@ class LiveNative(ContractCase):
         reader = self.attach(buf, "consumer")
         self.assertEqual(reader.pins(), (0xffffffff, 3))
         self.assertIsNone(reader.try_pop())
-        self.check_error("E_RING_PIN_LEAK", reader.close)
+        self.check_native_ring_error("E_RING_PIN_LEAK", reader.close)
         del reader
         buf = initialized()
         edge = wire.MAX_CURSOR - 64
@@ -611,31 +758,33 @@ class LiveNative(ContractCase):
         writer = self.attach(buf, "producer")
         self.assertIsNone(writer.try_push(1, bytes(33)))
         struct.pack_into("<Q", buf, 128, edge)
-        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, bytes(33))
-        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
+        self.check_native_ring_error("E_RING_EXHAUSTED", writer.try_push, 1, bytes(33))
+        self.check_native_ring_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
         struct.pack_into("<Q", buf, 64, wire.MAX_CURSOR)
-        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
+        self.check_native_ring_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
         writer.close()
 
     def test_ring_admission_and_integrity(self):
         for pos in (0, 8, 12, 16, 20, 24, 32, 56, 60, 96, 160, 216, 255):
             buf = initialized()
             buf[pos] ^= 1
-            with self.subTest(offset=pos), self.assertRaises(self.native.NativeContractError):
-                self.attach(buf, "both")
+            with self.subTest(offset=pos):
+                code = "E_RING_CRC" if pos in (16, 56) else "E_SHM_BAD_HEADER"
+                self.check_native_ring_error(code, self.attach, buf, "both")
             buf.append(0)
         buf = initialized()
-        self.check_error("E_RING_MAC_UNAVAILABLE", self.attach, buf, "both", bytes(32))
+        self.check_native_ring_error("E_RING_MAC_UNAVAILABLE", self.attach, buf, "both", bytes(32))
+        self.check_native_ring_error("E_RING_MAC_UNAVAILABLE", self.attach, buf, "both", bytes(33))
         ring = self.attach(buf, "both")
-        self.check_error("E_RING_BAD_KIND", ring.try_push, 0, b"")
-        self.check_error("E_ALLOC_BOUND", ring.try_push, 1, bytes(FRAME + 1))
+        self.check_native_ring_error("E_RING_BAD_KIND", ring.try_push, 0, b"")
+        self.check_native_ring_error("E_ALLOC_BOUND", ring.try_push, 1, bytes(FRAME + 1))
         for i in range(3):
             self.assertEqual(ring.try_push(1, bytes(FRAME)), i)
         self.assertIsNone(ring.try_push(2, bytes(FRAME)))
         buf[wire.DATA_OFF + 32] ^= 1
-        self.check_error("E_RING_CRC", ring.try_pop)
+        self.check_native_ring_error("E_RING_CRC", ring.try_pop)
         self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_DEAD)
-        self.check_error("E_RING_DEAD", ring.pop_lease)
+        self.check_native_ring_error("E_RING_DEAD", ring.pop_lease)
         self.assertEqual(struct.unpack_from("<Q", buf, 128)[0], 0)
         ring.close()
 
@@ -645,7 +794,7 @@ class LiveNative(ContractCase):
         reader = self.attach(buf, "consumer", key)
         writer.advance_epoch()
         writer.try_push(1, b"tagged")
-        self.check_error("E_LEASE_STALE_EPOCH", reader.pop_lease)
+        self.check_native_ring_error("E_LEASE_STALE_EPOCH", reader.pop_lease)
         reader.advance_epoch()
         with reader.pop_lease() as item:
             self.assertEqual(bytes(item), b"tagged")
@@ -657,7 +806,7 @@ class LiveNative(ContractCase):
         # Recompute CRC so only the keyed authenticator can refuse the change.
         seal = buf[start:start + 24] + buf[start + 32:start + 65]
         struct.pack_into("<I", buf, start + 24, wire.mask_crc32c(wire.crc32c(seal)))
-        self.check_error("E_RING_FRAME_CORRUPT", reader.try_pop)
+        self.check_native_ring_error("E_RING_FRAME_CORRUPT", reader.try_pop)
         self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_DEAD)
         reader.close()
         writer.close()

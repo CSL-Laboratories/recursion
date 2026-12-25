@@ -30,11 +30,35 @@ pub fn contract_err(py: Python<'_>, code: &'static str, detail: &str) -> PyErr {
     let instance = py.get_type::<NativeContractError>().call1((format!("{code}: {detail}"),));
     match instance.and_then(|exc| {
         exc.setattr("code", code)?;
+        exc.setattr("detail", detail)?;
         Ok(exc)
     }) {
         Ok(exc) => PyErr::from_value(exc),
         Err(err) => err,
     }
+}
+
+fn ring_err(py: Python<'_>, code: &'static str, detail: &str) -> PyErr {
+    const CACHE: &str = "_csl_native_ring_error";
+    // Keep the exception type on the interpreter's own adapter class. The
+    // standalone wheel must neither import the host nor retain Python handles.
+    let build = || -> PyResult<PyErr> {
+        let base = py.import("sys")?.getattr("modules")?
+            .get_item("recursion_core.plugin_host.shm_ring")?.getattr("ShmRingError")?;
+        let dual = match base.getattr(CACHE) {
+            Ok(cached) => cached,
+            Err(_) => {
+                let bases = (&base, py.get_type::<NativeContractError>());
+                let ty = py.get_type::<pyo3::types::PyType>().call1((
+                    "_NativeRingError", bases, pyo3::types::PyDict::new(py),
+                ))?;
+                base.setattr(CACHE, &ty)?;
+                ty
+            }
+        };
+        Ok(PyErr::from_value(dual.call1((code, detail))?))
+    };
+    build().unwrap_or_else(|_| contract_err(py, code, detail))
 }
 
 // Carry only a static status out of detached work and critical sections.

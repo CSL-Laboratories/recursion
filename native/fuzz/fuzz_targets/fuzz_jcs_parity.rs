@@ -92,9 +92,18 @@ fuzz_target!(|data: &[u8]| {
         (br#"{"a":0,"\u0061":}"#, JcsError::Syntax),
         (br#"["\ud800",1e999]"#, JcsError::Nonfinite),
         (b"[99999999999999999999,\"\xff\"]", JcsError::Syntax),
+        (b"[99999999999999999999.]", JcsError::IntRange),
+        (b"[99999999999999999999e]", JcsError::IntRange),
+        (b"9007199254740992e", JcsError::IntRange),
+        (b"-99999999999999999999.", JcsError::IntRange),
+        (b"[1.]", JcsError::Syntax),
+        (b"[1e]", JcsError::Syntax),
         (&[b'['; 65], JcsError::Syntax),
     ] {
         assert_eq!(parse_strict(input, Rfc8785V1, LIMIT, 64), Err(error));
+    }
+    for input in [&b"[1.5e]"[..], b"[1.5e+]"] {
+        assert_eq!(parse_strict(input, CslCjV0, LIMIT, 32), Err(JcsError::Float));
     }
     // The duplicate is only observable after its value is complete.
     let mut raw = br#"{"a":0,"\u0061":"#.to_vec();

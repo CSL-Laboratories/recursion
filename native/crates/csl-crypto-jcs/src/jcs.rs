@@ -112,7 +112,11 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     fn peek(&self) -> Option<u8> {
-        self.raw.get(self.pos).copied()
+        self.peek_at(0)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.raw.get(self.pos + offset).copied()
     }
 
     fn next(&mut self) -> Result<u8, JcsError> {
@@ -182,33 +186,31 @@ impl Scanner<'_> {
         Ok((text, units))
     }
 
-    fn digits(&mut self) -> Result<(), JcsError> {
-        let first = self.pos;
+    fn digits(&mut self) {
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
-        if self.pos == first {
-            return Err(JcsError::Syntax);
-        }
-        Ok(())
     }
 
     fn number(&mut self) -> Result<JcsValue, JcsError> {
         let start = self.pos;
         self.eat(b'-');
         if !self.eat(b'0') {
-            self.digits()?;
+            if !matches!(self.peek(), Some(b'1'..=b'9')) { return Err(JcsError::Syntax); }
+            self.digits();
         }
-        let fraction = self.eat(b'.');
+        // CPython validates the longest complete numeric prefix first.
+        let fraction = self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|b| b.is_ascii_digit());
         if fraction {
-            self.digits()?;
+            self.pos += 1;
+            self.digits();
         }
-        let exponent = self.eat(b'e') || self.eat(b'E');
+        let skip = 1 + usize::from(matches!(self.peek_at(1), Some(b'+' | b'-')));
+        let exponent = matches!(self.peek(), Some(b'e' | b'E'))
+            && self.peek_at(skip).is_some_and(|b| b.is_ascii_digit());
         if exponent {
-            if !self.eat(b'+') {
-                self.eat(b'-');
-            }
-            self.digits()?;
+            self.pos += skip;
+            self.digits();
         }
         let token = str::from_utf8(&self.raw[start..self.pos]).map_err(|_| JcsError::Syntax)?;
         if !fraction && !exponent {
@@ -318,7 +320,7 @@ pub fn parse_strict(
     raw: &[u8],
     profile: JcsProfile,
     max_bytes: usize,
-    max_depth: usize,
+    max_depth: impl TryInto<usize>,
 ) -> Result<JcsValue, JcsError> {
     if raw.len() > max_bytes {
         return Err(JcsError::Size);
@@ -327,12 +329,14 @@ pub fn parse_strict(
         return Err(JcsError::Bom);
     }
     str::from_utf8(raw).map_err(|_| JcsError::Syntax)?;
+    // A negative limit rejects even the root, but only after JSON decoding.
+    let max_depth = max_depth.try_into().ok();
     let mut scanner = Scanner {
-        deferred: None,
+        deferred: max_depth.is_none().then_some(JcsError::Depth),
         raw,
         profile,
         pos: 0,
-        limit: max_depth.min(profile.default_depth()),
+        limit: max_depth.unwrap_or_default().min(profile.default_depth()),
     };
     let value = scanner.value()?;
     scanner.space();
@@ -343,7 +347,7 @@ pub fn parse_strict(
         return Err(err);
     }
     if profile == JcsProfile::CslCjV0
-        && canonicalize_value(&value, profile, max_depth, max_bytes)? != raw
+        && canonicalize_value(&value, profile, scanner.limit, max_bytes)? != raw
     {
         return Err(JcsError::Noncanonical);
     }
@@ -527,6 +531,13 @@ mod tests {
         assert_eq!(parse(b"[[[1]]]"), Err(JcsError::Depth));
         assert_eq!(parse(b"\xef\xbb\xbf{}"), Err(JcsError::Bom));
         assert_eq!(parse(b"9007199254740992"), Err(JcsError::IntRange));
+        for raw in ["[99999999999999999999.]", "[99999999999999999999e]", "9007199254740992e",
+                    "-99999999999999999999.", "9007199254740992E-"] {
+            assert_eq!(parse(raw.as_bytes()), Err(JcsError::IntRange));
+        }
+        assert_eq!(parse(b"1.5E+1"), Ok(JcsValue::Int(15)));
+        assert_eq!(parse_strict(b"[", Rfc8785V1, 256, -1), Err(JcsError::Syntax));
+        assert_eq!(parse_strict(b"0", Rfc8785V1, 256, -1), Err(JcsError::Depth));
         for raw in ["NaN", "Infinity", "-Infinity", "1e999"] {
             assert_eq!(parse(raw.as_bytes()), Err(JcsError::Nonfinite));
         }
@@ -552,6 +563,10 @@ mod tests {
         let raw = format!("{}0{}", "[".repeat(10000), "]".repeat(10000));
         assert_eq!(parse_strict(raw.as_bytes(), Rfc8785V1, raw.len(), 64), Err(JcsError::Depth));
         assert_eq!(parse_strict(&raw.as_bytes()[..65], Rfc8785V1, 65, 64), Err(JcsError::Syntax));
+        let mut deep = vec![b'['; 20000];
+        assert_eq!(parse_strict(&deep, Rfc8785V1, deep.len(), 64), Err(JcsError::Syntax));
+        deep.extend_from_slice(b"1e999");
+        assert_eq!(parse_strict(&deep, Rfc8785V1, deep.len(), 64), Err(JcsError::Nonfinite));
     }
 
     #[test]
@@ -560,6 +575,8 @@ mod tests {
         assert!(parse(b"\"\x7f\"").is_ok());
         assert_eq!(parse(br#""\u007f""#), Err(JcsError::Noncanonical));
         assert_eq!(parse(b"1.0"), Err(JcsError::Float));
+        assert_eq!(parse(b"[1.5e]"), Err(JcsError::Float));
+        assert_eq!(parse(b"[1.5e+]"), Err(JcsError::Float));
         assert_eq!(parse(b"-0"), Err(JcsError::Noncanonical));
         assert_eq!(parse(br#""\u0080""#), Err(JcsError::NonAscii));
         assert_eq!(parse(b"1 "), Err(JcsError::Noncanonical));

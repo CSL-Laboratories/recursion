@@ -193,7 +193,6 @@ pub fn jcs_parse_strict(
     ensure_not_forked(py)?;
     let (prof, max_bytes, max_depth) = jcs_options(kwargs, true)?;
     let max_bytes = usize::try_from(max_bytes).map_err(|_| contract_err(py, "E_JCS_SIZE", "limit"))?;
-    let max_depth = usize::try_from(max_depth).map_err(|_| contract_err(py, "E_JCS_DEPTH", "limit"))?;
     let owned = bounded_input(data, max_bytes, "E_JCS_SIZE")?;
     let parse = || jcs::parse_strict(&owned, prof, max_bytes, max_depth);
     let result = if owned.len() > 4096 { py.detach(parse) } else { parse() };

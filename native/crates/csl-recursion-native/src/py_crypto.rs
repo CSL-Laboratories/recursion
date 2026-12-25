@@ -5,15 +5,22 @@ use crate::boundary::{self, GuardedBuf, RingRecordHeader};
 use crate::{contract_err, NativeContractError, Status, StatusExt, MAX_FRAME_BYTES};
 use csl_crypto_jcs as crypto;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyInt};
 
 // A checksum or MAC may include the frame prefix and authentication tag.
 const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
 
 pub fn bounded_input(obj: &Bound<'_, PyAny>, cap: usize, code: &'static str) -> PyResult<Input> {
+    bounded_input_with(obj, cap, code, contract_err)
+}
+
+pub fn bounded_input_with(
+    obj: &Bound<'_, PyAny>, cap: usize, code: &'static str,
+    error: fn(Python<'_>, &'static str, &str) -> PyErr,
+) -> PyResult<Input> {
     copy_py_bytes_like(obj, cap).map_err(|err| {
         if err.is_instance_of::<NativeContractError>(obj.py()) {
-            contract_err(obj.py(), code, "input length")
+            error(obj.py(), code, "input length")
         } else {
             err
         }
@@ -61,6 +68,12 @@ pub fn mldsa65_verify(
         .map_err(|code| contract_err(py, code, "ML-DSA-65"))
 }
 
+// Defer invalid lengths until after the key/context check, including values
+// too large for usize. Zero is outside the permitted output range.
+fn hash_out_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    Ok(value.cast_exact::<PyInt>().ok().and_then(|n| n.extract().ok()).unwrap_or_default())
+}
+
 #[pyfunction]
 #[pyo3(signature = (data, *, key=None, derive_context=None, out_len=32))]
 pub fn blake3_hash(
@@ -68,16 +81,15 @@ pub fn blake3_hash(
     data: &Bound<'_, PyAny>,
     key: Option<&Bound<'_, PyAny>>,
     derive_context: Option<String>,
-    out_len: i64,
+    #[pyo3(from_py_with = hash_out_len)] out_len: usize,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
     if key.is_some() && derive_context.is_some() {
         return Err(contract_err(py, "E_HASH_ARGS", "key and derive_context"));
     }
-    if !(1..=MAX_FRAME_BYTES as i64).contains(&out_len) {
+    if !(1..=MAX_FRAME_BYTES).contains(&out_len) {
         return Err(contract_err(py, "E_HASH_OUT_LEN", "output length"));
     }
-    let out_len = out_len as usize;
     let secret = key.map(|v| bounded_input(v, 32, "E_HASH_KEY_LEN")).transpose()?;
     if secret.as_ref().is_some_and(|k| k.len() != 32) {
         return Err(contract_err(py, "E_HASH_KEY_LEN", "key length"));

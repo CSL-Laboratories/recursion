@@ -1,0 +1,24 @@
+[package]
+name = "csl-verus-proofs"
+version = "0.1.0-beta.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata.verus]
+entry = "src/ring_proofs.rs"
+flags = ["--compile", "--test", "--no-cheating", "--time-expanded"]
+refinement_crate = "csl_ring_verus"
+role = "model-proofs-and-executable-refinement"
+
+[lib]
+path = "src/ring_proofs.rs"
+
+[dependencies]
+csl-ring-verus = { path = "../../native/crates/csl-ring-verus" }
+vstd = { git = "https://github.com/verus-lang/verus", rev = "7c69201dc9760da87be2306d74fc2f281a4fbf50" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }

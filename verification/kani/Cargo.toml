@@ -1,0 +1,17 @@
+[package]
+name = "csl-kani-harnesses"
+version = "0.1.0-beta.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/shm_aliasing_harnesses.rs"
+
+[dependencies]
+csl-ffi-kani = { path = "../../native/crates/csl-ffi-kani" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }

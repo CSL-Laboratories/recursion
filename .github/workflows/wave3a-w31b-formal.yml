@@ -1,0 +1,750 @@
+name: Wave 3A W3.1b formal verification
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - verification/**
+      - tests/verification/**
+      - .github/workflows/wave3a-w31b-formal.yml
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - core/recursion_core/plugin_host/shm_ring.py
+      - core/recursion_core/plugin_host/ring_lease.py
+      - core/recursion_core/workspace/replay.py
+      - native/crates/csl-ring-verus/**
+      - native/crates/csl-ffi-kani/**
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wave3a-w31b-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.scope.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect relevant merge group paths
+        id: scope
+        env:
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          should_run=true
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            : "${MERGE_GROUP_BASE:?missing merge group base}"
+            should_run=false
+            git diff --name-only "$MERGE_GROUP_BASE" HEAD --no-renames -z -- > "$RUNNER_TEMP/group-paths"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                verification/*|tests/verification/*|.github/workflows/wave3a-w31b-formal.yml|\
+                native/Cargo.toml|native/Cargo.lock|native/crates/csl-ring-verus/*|native/crates/csl-ffi-kani/*|\
+                core/recursion_core/plugin_host/shm_ring.py|core/recursion_core/plugin_host/ring_lease.py|\
+                core/recursion_core/workspace/replay.py) should_run=true ;;
+              esac
+            done < "$RUNNER_TEMP/group-paths"
+          fi
+          echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
+
+  ownership-and-static:
+    needs: [changes]
+    if: needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Verify W3.1b ownership, frozen seams, hygiene, and LOC budgets
+        env:
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          suite = "tests/verification/test_anti_vacuity_gate.py"
+          workflow = ".github/workflows/wave3a-w31b-formal.yml"
+          spec = {
+              "verification/README.md",
+              "verification/toolchains.lock.json",
+              "verification/anti_vacuity/mutants_catalog.json",
+              "verification/anti_vacuity/run_all_surfaces.py",
+              "verification/anti_vacuity/surface_a_anticheat.py",
+              "verification/anti_vacuity/surface_b_ast_binder.py",
+              "verification/anti_vacuity/surface_c_mutation_gate.py",
+              "verification/kani/Cargo.toml",
+              "verification/kani/src/frame_panic_free.rs",
+              "verification/kani/src/lz4_bounds.rs",
+              "verification/kani/src/shm_aliasing_harnesses.rs",
+              "verification/kani/src/tree_borrows_soteria.rs",
+              "verification/tla/LeaseCommitPoint.cfg",
+              "verification/tla/LeaseCommitPoint.tla",
+              "verification/tla/specular_trace_driver.py",
+              "verification/tla/transpec_bridge.md",
+              "verification/verus/Cargo.toml",
+              "verification/verus/src/capability_proofs.rs",
+              "verification/verus/src/escrow_proofs.rs",
+              "verification/verus/src/ring_proofs.rs",
+              "verification/verus/src/wire_proofs.rs",
+          }
+          owned = spec | {suite, workflow}
+          if len(owned) != 23:
+              raise SystemExit("Incomplete W3.1b manifest")
+
+          if (os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+                  and os.environ["GITHUB_HEAD_REF"].startswith("csl-238-wave3a-w31b")):
+              base = subprocess.check_output(["git", "merge-base", "origin/master", "HEAD"], text=True).strip()
+              frozen = (
+                  "core/recursion_core/_native.py",
+                  "core/recursion_core/plugin_host/polyglot_abi.py",
+                  "core/recursion_core/events/db.py",
+                  "eval/FROZEN.sha256",
+                  "eval/scorecard/stats.py",
+                  "pyproject.toml",
+                  "AGENTS.md",
+                  ":(top,glob)*.md",
+              )
+              subprocess.run(["git", "diff", "--exit-code", base, "HEAD", "--"] + list(frozen), check=True)
+              diff = subprocess.check_output(
+                  ["git", "diff", "--name-status", "--no-renames", base, "HEAD"], text=True
+              )
+              expected = {"A\t" + path for path in owned}
+              changes = set(diff.splitlines())
+              if changes != expected:
+                  raise SystemExit(f"Expected 23A + 0M, unexpected or missing paths: {sorted(changes ^ expected)}")
+
+          spec.update(p.as_posix() for p in Path("verification").rglob("*") if p.is_file())
+          sizes = {}
+          for name in sorted(spec | {suite, workflow}):
+              raw = Path(name).read_bytes()
+              lines = raw.splitlines()
+              if not raw.isascii() or b"\r" in raw or not raw.endswith(b"\n"):
+                  raise SystemExit(f"Expected ASCII with final LF in {name}")
+              if any(line.rstrip() != line for line in lines):
+                  raise SystemExit(f"Trailing whitespace in {name}")
+              sizes[name] = len(lines)
+          caps = {"verus": 2600, "kani": 1400, "tla": 900, "anti_vacuity": 1600}
+          for subsystem, limit in caps.items():
+              count = sum(sizes[p] for p in spec if p.startswith(f"verification/{subsystem}/"))
+              if count > limit:
+                  raise SystemExit(f"E_AV_BUDGET_INFLATED: {subsystem} has {count} lines, limit {limit}")
+          spec_loc = sum(sizes[path] for path in spec)
+          test_loc = sizes[suite]
+          if spec_loc > 6500 or not 300 <= test_loc <= 900:
+              raise SystemExit(f"Unexpected line counts: {spec_loc} spec, {test_loc} test")
+          for path in Path(".").rglob("target"):
+              if path.is_dir():
+                  raise SystemExit(f"Build directory inside repository: {path}")
+          for pattern in ("test_*.py", "*_test.py"):
+              for path in Path("verification").rglob(pattern):
+                  raise SystemExit(f"Move verification tests to tests/verification: {path}")
+          PY
+
+      - name: Run repository gates and static anti-vacuity suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+          python -X utf8 -B tools/check_beta_packaging.py --json
+          python -X utf8 -B tools/test_ci_scheduling.py
+          python -X utf8 -B -W error tests/verification/test_anti_vacuity_gate.py -v
+          python -X utf8 -B -W error verification/anti_vacuity/run_all_surfaces.py --mode static --skip-role-check --json
+
+  tlc-and-specular:
+    needs: [changes]
+    if: needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Exercise the portable gate on free-threaded Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B -c 'import sys; assert sys._is_gil_enabled() is False'
+          python -X utf8 -B -X gil=0 -W error tests/verification/test_anti_vacuity_gate.py -v
+
+      - name: Verify the TLC v1.8.0 jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          jar="$RUNNER_TEMP/tla/tla2tools.jar"
+          mkdir -p "$RUNNER_TEMP/tla"
+          version=$(jq -er '.tla.tla2tools_version' "$lock")
+          digest=$(jq -er '.tla.tla2tools_sha256' "$lock")
+          [[ "$version" == v1.8.0 ]]
+          [[ "$digest" == 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1 ]]
+          wget -q -O "$jar" "https://github.com/tlaplus/tlaplus/releases/download/$version/tla2tools.jar"
+          printf '%s  %s\n' "$digest" "$jar" | sha256sum --check --strict
+          echo "TLA_JAR=$jar" >> "$GITHUB_ENV"
+
+      - name: Model check LeaseCommitPoint and require complete TLC evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd verification/tla
+            java -XX:+UseParallelGC -Djava.io.tmpdir="$RUNNER_TEMP" -cp "$TLA_JAR" tlc2.TLC \
+              -workers auto -metadir "$RUNNER_TEMP/tlc-states" -cleanup LeaseCommitPoint
+          ) 2>&1 | tee "$RUNNER_TEMP/tlc.log"
+          python -X utf8 -B - "$RUNNER_TEMP/tlc.log" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          catalog = json.loads(Path("verification/anti_vacuity/mutants_catalog.json").read_text("ascii"))
+          output = Path(sys.argv[1]).read_text("utf-8")
+          errors = a.check_a8_verifier_output_and_argv(catalog["inventory"], tlc_output=output)
+          if errors:
+              raise SystemExit(errors)
+          PY
+
+      - name: Replay 200 clean real-ring traces and eight faults through Python and TLC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 -B -W error verification/tla/specular_trace_driver.py --self-test --count 200 \
+            --tla-jar "$TLA_JAR" --json | tee "$RUNNER_TEMP/traces.json"
+          jq -e '.ok and .clean_traces == 200 and .real_ring_traces == 200 and .clean_rejected == 0
+                 and .injected == 8 and .rejected == 8 and .engines.python.ok and .engines.tlc.ok' \
+            "$RUNNER_TEMP/traces.json"
+
+  verus:
+    needs: [changes, ownership-and-static]
+    if: needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Rust 1.100.1 and verify Verus and bundled Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.verus.version' "$lock")
+          [[ "$version" == 0.2026.12.20.7c69201 ]]
+          [[ "$(jq -er '.rust.stable' "$lock")" == 1.100.1 ]]
+          [[ "$(jq -er '.verus.z3.version' "$lock")" == 4.16.0 ]]
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version | grep -F 'rustc 1.100.1 '
+
+          root="$RUNNER_TEMP/verus"
+          mkdir -p "$root"
+          archive="verus-$version-x86-linux.zip"
+          url="https://github.com/verus-lang/verus/releases/download/release%2F$version/$archive"
+          wget -q -O "$root/$archive" "$url"
+          verify_digest() {
+            local digest
+            digest=$(jq -er "$1" "$lock")
+            printf '%s  %s\n' "$digest" "$2" | sha256sum --check --strict
+          }
+          verify_digest '.verus.archive_sha256' "$root/$archive"
+          unzip -q "$root/$archive" -d "$root"
+          bin="$root/verus-x86-linux"
+          verify_digest '.verus.binary_sha256' "$bin/verus"
+          verify_digest '.verus.z3.sha256' "$bin/z3"
+          chmod +x "$bin/verus" "$bin/rust_verify" "$bin/z3"
+          "$bin/z3" --version | grep -F 'Z3 version 4.16.0 '
+          "$bin/verus" --version | grep -F "$version"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "VERUS_Z3_PATH=$bin/z3" >> "$GITHUB_ENV"
+
+      - name: Require the checked-out native manifests and lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ring-verus/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ffi-kani/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/Cargo.lock"
+
+      - name: Verify 78 obligations, enforce the SMT budget and run eight refinements
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.100.1 --edition=2021 --crate-type=lib --crate-name csl_ring_verus \
+            "$GITHUB_WORKSPACE/native/crates/csl-ring-verus/src/lib.rs" -o "$RUNNER_TEMP/libcsl_ring_verus.rlib"
+          verus --compile --test --no-cheating --time-expanded --extern csl_ring_verus="$RUNNER_TEMP/libcsl_ring_verus.rlib" \
+            "$GITHUB_WORKSPACE/verification/verus/src/ring_proofs.rs" -o "$RUNNER_TEMP/refinements" 2>&1 | tee "$RUNNER_TEMP/verus.log"
+          python -X utf8 -B - "$RUNNER_TEMP/verus.log" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          catalog = json.loads(Path("verification/anti_vacuity/mutants_catalog.json").read_text("ascii"))
+          inventory, budgets = catalog["inventory"], catalog["budgets"]
+          if inventory["expected_verus_verified_count"] != 78:
+              raise SystemExit("Expected 78 verified, 0 errors")
+          if (budgets["verus_rlimit_baseline"], budgets["max_rlimit_drift"]) != (47877176, 0.10):
+              raise SystemExit("E_AV_BUDGET_INFLATED: expected the locked 10% rlimit ceiling")
+          output = Path(sys.argv[1]).read_text("utf-8")
+          errors = a.check_a8_verifier_output_and_argv(inventory, verus_output=output)
+          errors += a.check_rlimit_drift(output, budgets["verus_rlimit_baseline"], budgets["max_rlimit_drift"])
+          if errors:
+              raise SystemExit(errors)
+          PY
+          "$RUNNER_TEMP/refinements" 2>&1 | tee "$RUNNER_TEMP/refinements.log"
+          grep -F 'test result: ok. 8 passed; 0 failed' "$RUNNER_TEMP/refinements.log"
+
+  kani-soteria-miri:
+    needs: [changes, ownership-and-static]
+    if: needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install the pinned host Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Verify Kani 0.69.0 and CBMC 6.11.0
+        # runner.temp is available in step env. Carry it into subsequent steps.
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.kani.version' "$lock")
+          [[ "$version" == 0.69.0 ]]
+          jq -e '.kani.cbmc == "6.11.0" and .kani.solvers == ["cadical", "kissat"]' "$lock"
+          cargo +1.100.1 install kani-verifier --version 0.69.0 --locked
+          archive="kani-$version-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/model-checking/kani/releases/download/kani-$version/$archive"
+          wget -q -O "$RUNNER_TEMP/$archive" "$url"
+          digest=$(jq -er '.kani.archive_sha256' "$lock")
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/$archive" | sha256sum --check --strict
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/$archive"
+          cbmc="$HOME/.kani/kani-$version/bin/cbmc"
+          python -X utf8 -B - "$cbmc" <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          def version(*args):
+              text = subprocess.check_output(list(args) + ["--version"], text=True)
+              print(text)
+              match = re.search(r"\b\d+\.\d+\.\d+\b", text)
+              if not match:
+                  raise SystemExit(f"Missing version for {args}")
+              return match[0]
+
+          observed = dict(kani_version=version("cargo", "kani"), cbmc_version=version(sys.argv[1]))
+          errors = a.check_a7_toolchain_lock(Path("verification/toolchains.lock.json"), observed)
+          if errors:
+              raise SystemExit(errors)
+          PY
+
+      - name: Install and check the pinned Miri nightly
+        shell: bash
+        run: |
+          set -euo pipefail
+          nightly=$(jq -er '.rust.nightly' verification/toolchains.lock.json)
+          [[ "$nightly" == nightly-2026-12-22 ]]
+          rustup toolchain install "$nightly" --profile minimal --component miri,rust-src
+          active=$(RUSTUP_TOOLCHAIN="$nightly" rustup show active-toolchain)
+          python -X utf8 -B - "$active" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          match = re.match(r"nightly-\d{4}-\d\d-\d\d\b", sys.argv[1])
+          observed = dict(rust_nightly=match[0] if match else "")
+          errors = a.check_a7_toolchain_lock(Path("verification/toolchains.lock.json"), observed)
+          if errors:
+              raise SystemExit(errors)
+          PY
+          cargo +nightly-2026-12-22 miri --version | grep -F 'miri '
+          cargo +nightly-2026-12-22 miri setup
+
+      - name: Require the checked-out native manifests and lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ring-verus/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ffi-kani/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/Cargo.lock"
+
+      - name: Test the locked Kani crate offline with Rust and Miri Tree Borrows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 fetch --manifest-path native/Cargo.toml --locked
+          work="$RUNNER_TEMP/kani-work"
+          mkdir -p "$work/verification"
+          cp -a native "$work/"
+          cp -a verification/kani "$work/verification/"
+          cp native/Cargo.lock "$work/verification/kani/Cargo.lock"
+          manifest="$work/verification/kani/Cargo.toml"
+          export CARGO_NET_OFFLINE=true
+          cargo +1.100.1 test --offline --lib --manifest-path "$manifest" 2>&1 | tee "$RUNNER_TEMP/kani-tests.log"
+          grep -F 'test result: ok. 17 passed; 0 failed' "$RUNNER_TEMP/kani-tests.log"
+          MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly-2026-12-22 miri test --offline --lib \
+            --manifest-path "$manifest" 2>&1 | tee "$RUNNER_TEMP/miri.log"
+          grep -F 'test result: ok. 17 passed; 0 failed' "$RUNNER_TEMP/miri.log"
+          python -X utf8 -B - "$work/verification/kani/Cargo.lock" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity.surface_b_ast_binder import check_cargo_pins
+
+          catalog = json.loads(Path("verification/anti_vacuity/mutants_catalog.json").read_text("ascii"))
+          try:
+              check_cargo_pins(Path(sys.argv[1]).read_text("utf-8"), catalog["cargo_lock_pins"])
+          except (KeyError, TypeError, ValueError) as exc:
+              raise SystemExit(f"E_AV_TOOLCHAIN_DRIFT: staged Kani dependencies differ from catalog: {exc}")
+          PY
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+
+      - name: Require 11 harnesses and 29 satisfied covers per solver
+        shell: bash
+        run: |
+          set -euo pipefail
+          for solver in cadical kissat; do
+            cargo kani --manifest-path "$RUNNER_TEMP/kani-work/verification/kani/Cargo.toml" --target-dir "$CARGO_TARGET_DIR" --solver "$solver" \
+              2>&1 | tee "$RUNNER_TEMP/kani-$solver.log"
+          done
+          python -X utf8 -B - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/kani-cadical.log" "$RUNNER_TEMP/kani-kissat.log" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          suite = Path(sys.argv[1]) / "verification"
+          catalog = json.loads((suite / "anti_vacuity/mutants_catalog.json").read_text("ascii"))
+          files = sorted((suite / "kani/src").rglob("*.rs"))
+          if len(catalog["inventory"]["kani_harnesses"]) != 11:
+              raise SystemExit("E_AV_COUNT_MISMATCH: expected 11 harnesses")
+          for log in sys.argv[2:]:
+              output = Path(log).read_text("utf-8")
+              errors = a.check_a4_kani_reachability(files, output)
+              errors += a.check_a8_verifier_output_and_argv(catalog["inventory"], kani_output=output, kani_files=files)
+              if errors:
+                  raise SystemExit(f"{log}: {errors}")
+              counts = re.findall(r"(\d+)\s+of\s+(\d+)\s+cover properties satisfied", output, re.I)
+              if counts:
+                  satisfied, total = (sum(map(int, column)) for column in zip(*counts))
+              else:
+                  satisfied = total = len(re.findall(r"Status:\s*SATISFIED\b", output))
+              if (satisfied, total) != (29, 29):
+                  raise SystemExit(f"E_AV_UNREACHABLE: {log} expected 29/29 covers, got {satisfied}/{total}")
+          PY
+
+  anti-vacuity:
+    needs: [changes, ownership-and-static, tlc-and-specular, verus, kani-soteria-miri]
+    if: needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Check author trailers on the PR commits, before GitHub synthesizes a merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Keep setup identical to the individual verifier jobs above.
+      - name: Verify the TLC v1.8.0 jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          jar="$RUNNER_TEMP/tla/tla2tools.jar"
+          mkdir -p "$RUNNER_TEMP/tla"
+          version=$(jq -er '.tla.tla2tools_version' "$lock")
+          digest=$(jq -er '.tla.tla2tools_sha256' "$lock")
+          [[ "$version" == v1.8.0 ]]
+          [[ "$digest" == 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1 ]]
+          wget -q -O "$jar" "https://github.com/tlaplus/tlaplus/releases/download/$version/tla2tools.jar"
+          printf '%s  %s\n' "$digest" "$jar" | sha256sum --check --strict
+          echo "TLA_JAR=$jar" >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.100.1 and verify Verus and bundled Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.verus.version' "$lock")
+          [[ "$version" == 0.2026.12.20.7c69201 ]]
+          [[ "$(jq -er '.rust.stable' "$lock")" == 1.100.1 ]]
+          [[ "$(jq -er '.verus.z3.version' "$lock")" == 4.16.0 ]]
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version | grep -F 'rustc 1.100.1 '
+
+          root="$RUNNER_TEMP/verus"
+          mkdir -p "$root"
+          archive="verus-$version-x86-linux.zip"
+          url="https://github.com/verus-lang/verus/releases/download/release%2F$version/$archive"
+          wget -q -O "$root/$archive" "$url"
+          verify_digest() {
+            local digest
+            digest=$(jq -er "$1" "$lock")
+            printf '%s  %s\n' "$digest" "$2" | sha256sum --check --strict
+          }
+          verify_digest '.verus.archive_sha256' "$root/$archive"
+          unzip -q "$root/$archive" -d "$root"
+          bin="$root/verus-x86-linux"
+          verify_digest '.verus.binary_sha256' "$bin/verus"
+          verify_digest '.verus.z3.sha256' "$bin/z3"
+          chmod +x "$bin/verus" "$bin/rust_verify" "$bin/z3"
+          "$bin/z3" --version | grep -F 'Z3 version 4.16.0 '
+          "$bin/verus" --version | grep -F "$version"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "VERUS_Z3_PATH=$bin/z3" >> "$GITHUB_ENV"
+
+      - name: Verify Kani 0.69.0 and CBMC 6.11.0
+        # runner.temp is available in step env. Carry it into subsequent steps.
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.kani.version' "$lock")
+          [[ "$version" == 0.69.0 ]]
+          jq -e '.kani.cbmc == "6.11.0" and .kani.solvers == ["cadical", "kissat"]' "$lock"
+          cargo +1.100.1 install kani-verifier --version 0.69.0 --locked
+          archive="kani-$version-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/model-checking/kani/releases/download/kani-$version/$archive"
+          wget -q -O "$RUNNER_TEMP/$archive" "$url"
+          digest=$(jq -er '.kani.archive_sha256' "$lock")
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/$archive" | sha256sum --check --strict
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/$archive"
+          cbmc="$HOME/.kani/kani-$version/bin/cbmc"
+          python -X utf8 -B - "$cbmc" <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          def version(*args):
+              text = subprocess.check_output(list(args) + ["--version"], text=True)
+              print(text)
+              match = re.search(r"\b\d+\.\d+\.\d+\b", text)
+              if not match:
+                  raise SystemExit(f"Missing version for {args}")
+              return match[0]
+
+          observed = dict(kani_version=version("cargo", "kani"), cbmc_version=version(sys.argv[1]))
+          errors = a.check_a7_toolchain_lock(Path("verification/toolchains.lock.json"), observed)
+          if errors:
+              raise SystemExit(errors)
+          PY
+
+      - name: Install and check the pinned Miri nightly
+        shell: bash
+        run: |
+          set -euo pipefail
+          nightly=$(jq -er '.rust.nightly' verification/toolchains.lock.json)
+          [[ "$nightly" == nightly-2026-12-22 ]]
+          rustup toolchain install "$nightly" --profile minimal --component miri,rust-src
+          active=$(RUSTUP_TOOLCHAIN="$nightly" rustup show active-toolchain)
+          python -X utf8 -B - "$active" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity import surface_a_anticheat as a
+
+          match = re.match(r"nightly-\d{4}-\d\d-\d\d\b", sys.argv[1])
+          observed = dict(rust_nightly=match[0] if match else "")
+          errors = a.check_a7_toolchain_lock(Path("verification/toolchains.lock.json"), observed)
+          if errors:
+              raise SystemExit(errors)
+          PY
+          cargo +nightly-2026-12-22 miri --version | grep -F 'miri '
+          cargo +nightly-2026-12-22 miri setup
+
+      - name: Require the checked-out native manifests and lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ring-verus/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/crates/csl-ffi-kani/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/native/Cargo.lock"
+
+      - name: Test the locked Kani crate offline with Rust and Miri Tree Borrows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 fetch --manifest-path native/Cargo.toml --locked
+          work="$RUNNER_TEMP/kani-work"
+          mkdir -p "$work/verification"
+          cp -a native "$work/"
+          cp -a verification/kani "$work/verification/"
+          cp native/Cargo.lock "$work/verification/kani/Cargo.lock"
+          manifest="$work/verification/kani/Cargo.toml"
+          export CARGO_NET_OFFLINE=true
+          cargo +1.100.1 test --offline --lib --manifest-path "$manifest" 2>&1 | tee "$RUNNER_TEMP/kani-tests.log"
+          grep -F 'test result: ok. 17 passed; 0 failed' "$RUNNER_TEMP/kani-tests.log"
+          MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly-2026-12-22 miri test --offline --lib \
+            --manifest-path "$manifest" 2>&1 | tee "$RUNNER_TEMP/miri.log"
+          grep -F 'test result: ok. 17 passed; 0 failed' "$RUNNER_TEMP/miri.log"
+          python -X utf8 -B - "$work/verification/kani/Cargo.lock" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from verification.anti_vacuity.surface_b_ast_binder import check_cargo_pins
+
+          catalog = json.loads(Path("verification/anti_vacuity/mutants_catalog.json").read_text("ascii"))
+          try:
+              check_cargo_pins(Path(sys.argv[1]).read_text("utf-8"), catalog["cargo_lock_pins"])
+          except (KeyError, TypeError, ValueError) as exc:
+              raise SystemExit(f"E_AV_TOOLCHAIN_DRIFT: staged Kani dependencies differ from catalog: {exc}")
+          PY
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+
+      - name: Run all live surfaces with native mutation evidence
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          W31B_SPEC_FREEZE_SHA: ${{ vars.W31B_SPEC_FREEZE_SHA }}
+          W31B_REQUIRE_SIGNED: ${{ vars.W31B_REQUIRE_SIGNED }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              : "${PR_BASE_SHA:?missing PR base}"
+              ROLE_ARGS=(--base "$PR_BASE_SHA")
+              ;;
+            merge_group)
+              : "${MERGE_GROUP_BASE:?missing merge group base}"
+              git rev-list --no-merges "$MERGE_GROUP_BASE..HEAD" -- > "$RUNNER_TEMP/group-commits"
+              mapfile -t commits < "$RUNNER_TEMP/group-commits"
+              (( ${#commits[@]} > 0 )) || exit 1
+              ROLE_ARGS=(--base "$MERGE_GROUP_BASE")
+              classify_paths() {
+                spec=false
+                impl=false
+                while IFS= read -r -d '' path; do
+                  case "$path" in
+                    verification/*|tests/verification/*|.github/workflows/wave3a-w31b-formal.yml) spec=true ;;
+                    native/crates/*|native/Cargo.toml|native/Cargo.lock|core/recursion_core/plugin_host/shm_ring.py|\
+                    core/recursion_core/plugin_host/ring_lease.py|core/recursion_core/workspace/replay.py) impl=true ;;
+                  esac
+                done
+              }
+              for sha in "${commits[@]}"; do
+                git show --format= --no-renames --diff-merges=first-parent --name-only -z "$sha" -- > "$RUNNER_TEMP/commit-paths"
+                classify_paths < "$RUNNER_TEMP/commit-paths"
+                if [[ "$spec" == false && "$impl" == false ]]; then
+                  continue
+                fi
+                trailers=$(git show -s --format=%B "$sha" | git interpret-trailers --parse)
+                if grep -q '^CSL-Role:' <<< "$trailers"; then
+                  continue
+                fi
+                if (( ${#commits[@]} != 1 )); then
+                  echo "E_AV_ROLE: missing role in a multi-commit queue" >&2
+                  exit 1
+                fi
+                # Only a single synthetic squash can lack the original author trailers.
+                git diff --name-only "$MERGE_GROUP_BASE" HEAD --no-renames -z -- > "$RUNNER_TEMP/group-paths"
+                classify_paths < "$RUNNER_TEMP/group-paths"
+                if [[ "$spec" == true && "$impl" == true ]]; then
+                  echo "E_AV_ROLE: squash mixes specification and implementation" >&2
+                  exit 1
+                fi
+                ROLE_ARGS=(--skip-role-check)
+              done
+              ;;
+            workflow_dispatch) ROLE_ARGS=(--skip-role-check) ;;
+            *) exit 1 ;;
+          esac
+          if [[ -n "$W31B_SPEC_FREEZE_SHA" ]]; then
+            ROLE_ARGS+=(--spec-freeze-sha "$W31B_SPEC_FREEZE_SHA")
+          fi
+          if [[ "$W31B_REQUIRE_SIGNED" == true ]]; then
+            ROLE_ARGS+=(--require-signed)
+          fi
+          python -X utf8 -B -W error verification/anti_vacuity/run_all_surfaces.py --mode live --run-mutations \
+            --repo-root "$GITHUB_WORKSPACE" --tla-jar "$TLA_JAR" \
+            --write-mutations "$RUNNER_TEMP/w31b-mutation-results.json" --json "${ROLE_ARGS[@]}" \
+            | tee "$RUNNER_TEMP/w31b-anti-vacuity-report.json"
+          jq -e '(.seeded | length == 16) and (all(.seeded[]; .status == "killed"))
+                 and (.generated | type == "array" and length == 30)
+                 and (all(.generated[]; .status == "killed" and .compile_error == false))
+                 and ([.generated[].id] | unique | length == 30)
+                 and (.generated | group_by(.target_id) | all(length == 2))
+                 and ([.generated[].target_id] | unique | length == 15)' "$RUNNER_TEMP/w31b-mutation-results.json"
+
+      - name: Upload mutation evidence and the anti-vacuity report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: w31b-anti-vacuity
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/w31b-mutation-results.json
+            ${{ runner.temp }}/w31b-anti-vacuity-report.json

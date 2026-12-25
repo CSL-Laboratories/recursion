@@ -30,7 +30,7 @@ class DioState(enum.Enum):
 
 
 class DurableIOError(OSError):
-    def __init__(self, msg, *, code: str, errno=None, winerror=None, filename=None):
+    def __init__(self, msg, code: str, *, errno=None, winerror=None, filename=None):
         if errno is None and filename is None:
             super().__init__(msg)
         else:

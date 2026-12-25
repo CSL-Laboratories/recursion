@@ -359,7 +359,7 @@ class ApprovalReplayGate:
             consumed = ledger.setdefault("consumed", {})
             if (len(ledger) != 1 or type(consumed) is not dict
                     or any(v is not True or not re.fullmatch(_SHA, k) for k, v in consumed.items())):
-                raise DurableIOError("corrupt approval ledger", code="E_DIO_CHAIN_BREAK")
+                raise DurableIOError("corrupt approval ledger", "E_DIO_CHAIN_BREAK")
             _check(key not in consumed, _REPLAY)
             result = before_commit() if before_commit is not None else None
             consumed[key] = True
@@ -426,7 +426,7 @@ def _state(row, now):
     if (type(row) is not dict or type(row.get("fast", [])) is not list
             or any(type(t) is not int for t in row.get("fast", []))
             or row.get("until") is not None and type(row["until"]) is not int):
-        raise DurableIOError("corrupt fatigue ledger", code="E_DIO_CHAIN_BREAK")
+        raise DurableIOError("corrupt fatigue ledger", "E_DIO_CHAIN_BREAK")
     if row.get("until") is None:
         return "READY"
     return "COOLDOWN" if now < row["until"] else "REREAD"

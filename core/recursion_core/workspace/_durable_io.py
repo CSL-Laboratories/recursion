@@ -8,6 +8,7 @@ import errno
 import functools
 import json
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ BACKOFF_CAP_S = 1.0
 BACKOFF_FLOOR_S = 0.001
 TAINT_ERRNOS = frozenset(getattr(errno, n) for n in ("EIO", "ENOSPC", "EDQUOT") if hasattr(errno, n))
 TAINT_WINERRORS = frozenset({1117})
-_OS_REPLACE = os.replace
+_OS_REPLACE = next((m.replace for m in (sys.modules.get("nt"), sys.modules.get("posix")) if m is not None), os.replace)
 _PRIVATE_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                   | getattr(os, "O_NOINHERIT", 0))
 

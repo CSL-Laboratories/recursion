@@ -250,6 +250,46 @@ print(sorted((sys.modules.keys() - before) & blocked))
         self.assertIs(self.latch.taint_error, exc)
         self.assertEqual(target.read_bytes(), b"new")
 
+    def test_first_import_under_os_replace_patch_restores_native(self):
+        script = """
+import errno
+import os
+import sys
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+source = Path(sys.argv[2]) / "staged"
+target = source.with_name("committed")
+source.write_bytes(b"new")
+target.write_bytes(b"old")
+assert "recursion_core.workspace._durable_io" not in sys.modules
+with mock.patch.object(os, "replace", side_effect=OSError(errno.EIO, "early patch")) as rename:
+    import recursion_core.workspace._durable_io as dio
+
+    assert os.replace is not dio._OS_REPLACE
+    latch = dio.TaintLatch()
+    with mock.patch.object(os, "name", "nt"), mock.patch.object(dio, "_move_file") as move_file:
+        try:
+            dio.replace_atomic(source, target, latch=latch)
+        except dio.DurableIOError as err:
+            assert err.code == "E_DIO_TAINTED_EIO", err.code
+        else:
+            raise AssertionError("expected the early os.replace patch to raise")
+        rename.assert_called_once_with(str(source), str(target))
+        move_file.assert_not_called()
+    assert latch.state is dio.DioState.TAINTED_EIO
+
+assert os.replace is dio._OS_REPLACE
+dio.replace_atomic(source, target, latch=dio.TaintLatch())
+assert not source.exists()
+assert target.read_bytes() == b"new"
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", script,
+                                 str(Path(dio.__file__).resolve().parents[2]), str(self.root)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_native_replace(self):
         source = self.root / "staged"
         target = self.root / "committed"

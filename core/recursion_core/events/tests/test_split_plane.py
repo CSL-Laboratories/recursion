@@ -322,8 +322,7 @@ class SplitPlaneTests(unittest.TestCase):
 
     def test_dwpd_storm_sheds_plane_a(self):
         """AT-W30C-08. Reject the exact ceiling. Expire writes at the rolling boundary."""
-        ledger = self.ledger()
-        now = 0
+        ledger, now = self.ledger(), 0
         config = dict(drive_capacity_bytes=40000, estimated_page_bytes=100,
                       write_amplification=2, clock=lambda: now)
         for store in (a.NullTelemetry(**config), self.telemetry(**config)):
@@ -386,6 +385,13 @@ class SplitPlaneTests(unittest.TestCase):
         self.assertEqual(ledger.verify_ledger().seal_count, 1)
         return ledger, ledger.log_path.read_bytes().splitlines(keepends=True)
 
+    def assert_replay_rejected(self, ledger, data, reason):
+        ledger.log_path.write_bytes(data)
+        with self.assertRaisesRegex(b.PlaneBError, reason) as caught:
+            ledger.verify_ledger()
+        self.assertFalse(ledger._conn.in_transaction)
+        return caught.exception.code
+
     def test_intoto_line_deletion_caught(self):
         """AT-W30C-03. Verify the signed range against the bytes including LF."""
         ledger, lines = self.sealed()
@@ -393,10 +399,8 @@ class SplitPlaneTests(unittest.TestCase):
         for tampered in (lines[1:], lines[:1] + lines[2:], lines[:2] + lines[3:],
                          [parent.replace(b'"created_ms":1', b'"created_ms":9')],
                          [parent.replace(b'"first_seq":1', b'"first_seq":2')]):
-            ledger.log_path.write_bytes(b"".join(tampered))
-            with self.assertRaisesRegex(b.PlaneBError, b.E_LEDGER_SEAL_BROKEN) as ctx:
-                ledger.verify_ledger()
-            self.assertEqual(ctx.exception.code, b.E_PLANE_B_TRUNCATED)
+            code = self.assert_replay_rejected(ledger, b"".join(tampered), b.E_LEDGER_SEAL_BROKEN)
+            self.assertEqual(code, b.E_PLANE_B_TRUNCATED)
         with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_TRUNCATED):
             b.verify_prefix_continuity(parent, b"".join(lines[:-1]))
         b.verify_prefix_continuity(parent, parent + b"extra\n")
@@ -404,33 +408,22 @@ class SplitPlaneTests(unittest.TestCase):
     def test_ledger_replay_verifies_signatures_and_unsigned_chain(self):
         ledger = self.ledger()
         ledger.append_entry(self.envelope)
-        raw = ledger.log_path.read_bytes()
+        raw, corrupt = ledger.log_path.read_bytes(), base64.b64encode(bytes(64))
         sig = self.envelope["signatures"][0]["sig"].encode("ascii")
-        corrupt = base64.b64encode(bytes(64))
-        ledger.log_path.write_bytes(raw.replace(sig, corrupt))
-        with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_THRESHOLD):
-            ledger.verify_ledger()
-        ledger.log_path.write_bytes(raw.replace(b"0" * 64, b"1" * 64))
-        with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_TRUNCATED):
-            ledger.verify_ledger()
+        self.assert_replay_rejected(ledger, raw.replace(sig, corrupt), b.E_PLANE_B_THRESHOLD)
+        self.assert_replay_rejected(ledger, raw.replace(b"0" * 64, b"1" * 64), b.E_PLANE_B_TRUNCATED)
         ledger.log_path.write_bytes(raw)
         seal = ledger.close_batch_seal(self.signers)
         signed = ledger.log_path.read_bytes()
-        ledger.log_path.write_bytes(signed.replace(sig, corrupt))
-        with self.assertRaisesRegex(b.PlaneBError, b.E_LEDGER_SEAL_BROKEN):
-            ledger.verify_ledger()
+        self.assert_replay_rejected(ledger, signed.replace(sig, corrupt), b.E_LEDGER_SEAL_BROKEN)
         seal_sig = seal.bundle_v03["dsseEnvelope"]["signatures"][0]["sig"].encode("ascii")
-        ledger.log_path.write_bytes(signed.replace(seal_sig, corrupt))
-        with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_THRESHOLD):
-            ledger.verify_ledger()
+        self.assert_replay_rejected(ledger, signed.replace(seal_sig, corrupt), b.E_PLANE_B_THRESHOLD)
 
     def test_intoto_reorder_duplicate(self):
         """AT-W30C-04."""
         ledger, lines = self.sealed()
         for tampered in ([lines[1], lines[0], *lines[2:]], [lines[0], *lines]):
-            ledger.log_path.write_bytes(b"".join(tampered))
-            with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_SEQ):
-                ledger.verify_ledger()
+            self.assert_replay_rejected(ledger, b"".join(tampered), b.E_PLANE_B_SEQ)
 
     def test_plane_b_taint_conformance_vectors(self):
         win = OSError(errno.EINVAL, "device")
@@ -462,35 +455,37 @@ class SplitPlaneTests(unittest.TestCase):
 
     def assert_peer_blocked(self, peer, latch):
         self.assertIs(latch.state, b.DioState.TAINTED_EIO)
-        with mock.patch.object(os, "fsync") as sync:
-            with self.assertRaises(b.PlaneBError) as caught:
-                peer.append_entry(self.envelope)
-            self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
-            sync.assert_not_called()
+        with mock.patch.object(os, "fsync") as sync, self.assertRaises(b.PlaneBError) as caught:
+            peer.append_entry(self.envelope)
+        self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+        sync.assert_not_called()
         self.assertFalse(peer.log_path.exists())
+
+    def assert_write_taints(self, ledger, kind, code, envelope=None):
+        with self.assertRaises(b.PlaneBError) as caught:
+            if kind == "seal":
+                ledger.close_batch_seal(self.signers)
+            else:
+                ledger.append_entry(self.envelope if envelope is None else envelope)
+        self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
+        self.assertEqual(caught.exception.__cause__.sqlite_errorcode, code)
 
     def test_sqlite_full_taints_shared_latch(self):
         for kind in ("entry", "seal"):
             with self.subTest(kind=kind):
                 ledger, peer, latch = self.ledger_pair(kind)
                 ledger.append_entry(self.envelope)
+                conn, large = ledger._conn, None
                 if kind == "seal":
                     # One seal fits on the 4096-byte root page, two require a split.
                     ledger.close_batch_seal(self.signers)
                     ledger.append_entry(self.envelope)
                 else:
                     large = b.sign_dsse_envelope(b.IN_TOTO_PAYLOAD_TYPE, b"x" * 8192, self.signers)
-                conn = ledger._conn
                 pages, = conn.execute("PRAGMA page_count").fetchone()
                 self.assertEqual(conn.execute(f"PRAGMA max_page_count={pages}").fetchone(), (pages,))
                 size = ledger.log_path.stat().st_size
-                with self.assertRaises(b.PlaneBError) as caught:
-                    if kind == "seal":
-                        ledger.close_batch_seal(self.signers)
-                    else:
-                        ledger.append_entry(large)
-                self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
-                self.assertEqual(caught.exception.__cause__.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                self.assert_write_taints(ledger, kind, sqlite3.SQLITE_FULL, large)
                 self.assertGreater(ledger.log_path.stat().st_size, size)
                 self.assertEqual(conn.execute(f"SELECT count(*) FROM pb_{kind}").fetchone(), (1,))
                 self.assert_peer_blocked(peer, latch)
@@ -502,8 +497,7 @@ class SplitPlaneTests(unittest.TestCase):
             ("schema", None, "Disk I/O error"),
         ):
             with self.subTest(phase=phase, code=code, message=message):
-                latch = b.TaintLatch()
-                err = sqlite3.OperationalError(message)
+                latch, err = b.TaintLatch(), sqlite3.OperationalError(message)
                 if code is not None:
                     err.sqlite_errorcode = code
 
@@ -544,16 +538,9 @@ class SplitPlaneTests(unittest.TestCase):
                     ledger, peer, latch = self.ledger_pair(kind)
                 if kind == "seal":
                     ledger.append_entry(self.envelope)
-                conn = ledger._conn
-                before = conn.total_changes
+                conn, before = ledger._conn, ledger._conn.total_changes
                 conn.fail_commit = True
-                with self.assertRaises(b.PlaneBError) as caught:
-                    if kind == "seal":
-                        ledger.close_batch_seal(self.signers)
-                    else:
-                        ledger.append_entry(self.envelope)
-                self.assertEqual(caught.exception.code, b.E_DIO_TAINTED_EIO)
-                self.assertEqual(caught.exception.__cause__.sqlite_errorcode, 1034)
+                self.assert_write_taints(ledger, kind, 1034)
                 self.assertEqual(conn.total_changes, before + 1)
                 self.assertEqual(conn.execute(f"SELECT count(*) FROM pb_{kind}").fetchone(), (0,))
                 self.assert_peer_blocked(peer, latch)
@@ -568,8 +555,7 @@ class SplitPlaneTests(unittest.TestCase):
         self.assertIs(latch.state, b.DioState.CLEAN)
 
     def test_unsigned_fields_rejected_on_append_and_replay(self):
-        ledger = self.ledger()
-        unsigned = "UNSIGNED free text: user is frustrated"
+        ledger, unsigned = self.ledger(), "UNSIGNED free text: user is frustrated"
         first, second = self.envelope["signatures"]
         changes = [(dict(self.envelope, note=unsigned), "unexpected envelope keys")]
         for sig in (dict(first, note=unsigned), {"sig": first["sig"]}, dict(first, keyid=1), dict(first, sig=[])):
@@ -584,9 +570,7 @@ class SplitPlaneTests(unittest.TestCase):
         entry, seal = ledger.log_path.read_bytes().splitlines(keepends=True)
         for bad, reason in changes:
             row = dict(json.loads(entry), dsse=bad)
-            ledger.log_path.write_bytes(b._encode(row) + b"\n" + seal)
-            with self.assertRaisesRegex(b.PlaneBError, reason):
-                ledger.verify_ledger()
+            self.assert_replay_rejected(ledger, b._encode(row) + b"\n" + seal, reason)
 
     def test_closed_rows_and_key_hint_checked_on_replay(self):
         ledger, lines = self.sealed()
@@ -599,10 +583,9 @@ class SplitPlaneTests(unittest.TestCase):
                 target["note"] = "unexpected"
             changed = lines.copy()
             changed[index] = b._encode(row) + b"\n"
-            ledger.log_path.write_bytes(b"".join(changed))
             reason = b.E_LEDGER_SEAL_BROKEN if key == "hint" else f"unexpected {key} keys"
-            with self.subTest(key=key), self.assertRaisesRegex(b.PlaneBError, reason):
-                ledger.verify_ledger()
+            with self.subTest(key=key):
+                self.assert_replay_rejected(ledger, b"".join(changed), reason)
 
     def test_log_creation_sync_and_permissions(self):
         ledger = self.ledger()
@@ -618,12 +601,10 @@ class SplitPlaneTests(unittest.TestCase):
         with mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[4]), *sys.path]):
             from eval.scorecard.sequential_savi import evaluate_p1
 
-        ledger = self.ledger()
+        ledger, verify = self.ledger(), mock.Mock(return_value=True)
 
         def verdict():
             return ledger.verify_ledger(trusted_root_path=self.trust).sigstore_verdict
-
-        verify = mock.Mock(return_value=True)
 
         class Verifier:
             def __init__(self, *, trusted_root):
@@ -720,6 +701,25 @@ class SplitPlaneTests(unittest.TestCase):
                     write(arg)
                 self.assertEqual((ledger_b._size, ledger_b._conn.total_changes), (len(raw), changes))
                 self.assertEqual(ledger_b.log_path.read_bytes(), tampered)
+
+    def test_plane_b_verify_during_append_and_seal(self):
+        writer, rounds = self.ledger(), 16
+        reader = self.enterContext(b.PlaneBLedger(writer.log_path.parent, self.registry))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for i in range(rounds):
+                pending = pool.submit(reader.verify_ledger)
+                writer.append_entry(self.envelope)
+                writer.close_batch_seal(self.signers)
+                report = pending.result()
+                # Each round can see the previous seal, the new entry, or the new seal.
+                self.assertTrue(i <= report.seal_count <= report.entry_count <= i + 1, report)
+        expected = b.LedgerVerificationReport(rounds, rounds, "UNVERIFIED")
+        writer._latch.taint(OSError(errno.EIO, "io"))
+        self.assertEqual((writer.verify_ledger(), reader.verify_ledger()), (expected, expected))
+        self.assert_replay_rejected(reader, reader.log_path.read_bytes() * 2, b.E_PLANE_B_TRUNCATED)
+        self.assert_replay_rejected(reader, b"", b.E_PLANE_B_TRUNCATED)
+        with self.assertRaisesRegex(b.PlaneBError, b.E_PLANE_B_TRUNCATED):
+            reader.append_entry(self.envelope)
 
     def test_concurrent_append_and_reopen(self):
         ledger, lines = self.sealed()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import enum
 import errno
@@ -40,10 +41,8 @@ _ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
 _SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
 _BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
 _SCHEMA = """
-PRAGMA page_size = 4096;
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL;
-PRAGMA foreign_keys = ON;
+PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS pb_entry(
     seq INTEGER PRIMARY KEY CHECK (seq >= 1),
     prev_sha256 BLOB NOT NULL CHECK (length(prev_sha256) = 32),
@@ -348,14 +347,25 @@ class PlaneBLedger:
         folder.mkdir(parents=True, exist_ok=True)
         self.log_path, self.index_path = folder / "ledger.intoto.jsonl", folder / "ledger.sqlite3"
         if os.name != "nt":
-            os.close(os.open(self.index_path, os.O_CREAT | os.O_RDWR, 0o600))
+            # Closing a second descriptor for an open SQLite file drops POSIX process locks.
+            with suppress(FileExistsError):
+                os.close(os.open(self.index_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
             os.chmod(self.index_path, 0o600)
         with self._latch:
-            self._conn = sqlite3.connect(self.index_path, check_same_thread=False)
+            self._conn = sqlite3.connect(self.index_path, timeout=30.0, check_same_thread=False)
         try:
             # The latch exits last so it also sees errors from SQLite's commit.
             with self._latch, self._conn as conn:
-                conn.executescript(_SCHEMA)
+                # Concurrent first opens can hit SQLITE_BUSY switching to WAL without a busy wait.
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        conn.executescript(_SCHEMA)
+                        break
+                    except sqlite3.OperationalError as err:
+                        if getattr(err, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
                 for table in ("pb_entry", "pb_seal"):
                     for operation, suffix in (("UPDATE", "upd"), ("DELETE", "del")):
                         conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{suffix} BEFORE {operation} ON {table} "
@@ -368,39 +378,32 @@ class PlaneBLedger:
     def _length(self):
         return self.log_path.stat().st_size if self.log_path.exists() else 0
 
-    def _begin_write(self, *, force_audit=False):
+    def _begin_write(self, *, force_audit=False, bundles=None):
+        # Reserve the writer slot before sampling either the index or the JSONL length.
         self._conn.execute("BEGIN IMMEDIATE")
         actual = self._length()
-        if actual < self._size:
-            raise _broken("log truncated")
-        if force_audit or actual > self._size:
-            state = self._audit(expected_size=actual)
-            self._size = actual
-            return state
+        if force_audit or actual != self._size:
+            return self._audit(bundles, expected_size=actual)
 
     def _append(self, line):
-        with self._latch:
+        with self._latch, ExitStack() as files:
             if self._length() != self._size:
                 raise _broken("log length changed, reopen and verify")
             flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
             if fresh := not self.log_path.exists():
                 flags |= os.O_CREAT | os.O_EXCL
             fd = os.open(self.log_path, flags, 0o600)
-            try:
-                remaining = memoryview(line)
-                while remaining:
-                    if not (written := os.write(fd, remaining)):
-                        raise OSError(errno.EIO, "short log write")
-                    remaining = remaining[written:]
-                fsync_or_taint(fd, latch=self._latch)
-            finally:
-                os.close(fd)
+            files.callback(os.close, fd)
+            remaining = memoryview(line)
+            while remaining:
+                if not (written := os.write(fd, remaining)):
+                    raise OSError(errno.EIO, "short log write")
+                remaining = remaining[written:]
+            fsync_or_taint(fd, latch=self._latch)
             if fresh and os.name != "nt" and hasattr(os, "O_DIRECTORY"):
                 dirfd = os.open(str(self.log_path.parent), os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    fsync_or_taint(dirfd, latch=self._latch)
-                finally:
-                    os.close(dirfd)
+                files.callback(os.close, dirfd)
+                fsync_or_taint(dirfd, latch=self._latch)
 
     def append_entry(self, dsse_envelope: Mapping[str, object], *, created_ms: int | None = None) -> LedgerEntry:
         self._latch.check_writable()
@@ -450,11 +453,10 @@ class PlaneBLedger:
             return LedgerSeal(seq, first, last, target["line_count"], digest, bundle)
 
     def _lines(self):
-        if self.log_path.exists():
-            with self.log_path.open("rb") as stream:
-                yield from stream
+        with suppress(FileNotFoundError), self.log_path.open("rb") as stream:
+            yield from stream
 
-    def _audit(self, bundles=None, *, expected_size=None):
+    def _audit(self, bundles=None, *, expected_size):
         entries = self._conn.execute("SELECT * FROM pb_entry ORDER BY seq")
         seals = self._conn.execute("SELECT * FROM pb_seal ORDER BY seal_seq")
         last = count = size = 0
@@ -513,15 +515,19 @@ class PlaneBLedger:
             raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
         if invalid_signature:
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        if damaged or next(entries, None) or next(seals, None) or (expected_size is not None and size != expected_size):
+        # Check for out-of-band growth even after EOF. A verifier that later appends
+        # must also remember the last good length, never a failed audit's length.
+        if (damaged or next(entries, None) or next(seals, None) or size < self._size
+                or size != expected_size or size != self._length()):
             raise _broken("length, chain or index mismatch")
+        self._size = size
         return last, count, first, batch.digest()
 
     def verify_ledger(self, *, trusted_root_path: Path | None = None) -> LedgerVerificationReport:
         bundles = []
+        # Reserve the writer slot without consulting the write latch during recovery.
         with self._lock, self._conn:
-            self._conn.execute("BEGIN")
-            entries, seals, first, _ = self._audit(bundles)
+            entries, seals, first, _ = self._begin_write(force_audit=True, bundles=bundles)
         verdict = _offline_verdict(bundles, trusted_root_path, self._keys) if first > entries else "UNVERIFIED"
         return LedgerVerificationReport(entries, seals, verdict)
 

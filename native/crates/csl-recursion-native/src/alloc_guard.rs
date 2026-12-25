@@ -1,6 +1,7 @@
 //! Allocation, export lifetime and process boundaries.
 
-use crate::{boundary::shm_view::GuardedBuf, contract_err};
+use crate::boundary::{GuardedBuf, ShmView};
+use crate::{contract_err, Status, StatusExt, MAX_FRAME_BYTES};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::{ffi, prelude::*};
@@ -15,7 +16,7 @@ pub const LARGE_BUFFER_THRESHOLD: usize = 1_048_576;
 const BOUND: &str = "E_ALLOC_BOUND";
 
 pub fn try_alloc_bounded(n: usize, cap: usize) -> Result<Vec<u8>, &'static str> {
-    if n > cap {
+    if n > cap.min(LARGE_BUFFER_THRESHOLD) {
         return Err(BOUND);
     }
     let mut out = Vec::new();
@@ -37,7 +38,34 @@ pub fn private_bytes(buf: &GuardedBuf) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) }
 }
 
-pub fn copy_py_bytes_like(obj: &Bound<'_, PyAny>, max_len: usize) -> PyResult<Vec<u8>> {
+pub enum Input {
+    Heap(Vec<u8>),
+    Mapped(GuardedBuf),
+}
+
+impl Input {
+    // A maximum payload with a tag exceeds the Vec limit.
+    pub fn large_body(v: &ShmView, off: usize, len: usize) -> Status<Self> {
+        let src = v.raw_ptr_at(off, len).status()?;
+        let mut out = alloc_large_guarded(len, MAX_FRAME_BYTES + 32)?;
+        // SAFETY: The consumer holds the published slot until it advances the
+        // tail. The checked source and fresh private mapping are disjoint.
+        unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len) };
+        Ok(Self::Mapped(out))
+    }
+}
+
+impl std::ops::Deref for Input {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(b) => b,
+            Self::Mapped(b) => private_bytes(b),
+        }
+    }
+}
+
+pub fn copy_py_bytes_like(obj: &Bound<'_, PyAny>, max_len: usize) -> PyResult<Input> {
     let py = obj.py();
     let mut view = ffi::Py_buffer::new();
     // SAFETY: Attached, with a live object and stable output until release.
@@ -49,15 +77,23 @@ pub fn copy_py_bytes_like(obj: &Bound<'_, PyAny>, max_len: usize) -> PyResult<Ve
         return Err(err);
     }
     let result = usize::try_from(view.len).map_err(|_| BOUND).and_then(|n| {
-        let mut out = try_alloc_bounded(n, max_len)?;
+        let mut out = if n <= LARGE_BUFFER_THRESHOLD {
+            Input::Heap(try_alloc_bounded(n, max_len)?)
+        } else {
+            Input::Mapped(alloc_large_guarded(n, max_len)?)
+        };
         if n != 0 {
             if view.buf.is_null() {
                 return Err(BOUND);
             }
+            let dest = match &mut out {
+                Input::Heap(b) => b.as_mut_ptr(),
+                Input::Mapped(b) => b.as_mut_ptr(),
+            };
             with_critical_section(obj, || {
                 // SAFETY: Simple contiguous export held for n bytes, fresh disjoint
                 // destination. Mutable peers must exclude writes during this copy.
-                unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), out.as_mut_ptr(), n) };
+                unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) };
             });
         }
         Ok(out)
@@ -86,12 +122,10 @@ impl PinnedPyBuffer {
         Ok(pin)
     }
 
-    pub fn base(&self) -> *mut u8 {
-        self.0.buf.cast()
-    }
-
-    pub fn map_len(&self) -> usize {
-        self.0.len.max(0) as usize
+    pub fn mapping(&self) -> Status<ShmView> {
+        // SAFETY: Live writable export. Used only under the owning ring lock
+        // or at quiescent admission. Publishing a cursor transfers slot ownership.
+        unsafe { ShmView::from_raw_parts(self.0.buf.cast(), self.0.len.max(0) as usize) }.status()
     }
 
     pub fn release(&mut self, _py: Python<'_>) {
@@ -127,11 +161,17 @@ pub fn register_fork_guard() {
     });
 }
 
-pub fn ensure_not_forked() -> PyResult<()> {
-    if FORK_POISONED.load(Ordering::SeqCst) {
-        return Err(PyRuntimeError::new_err(
-            "E_NATIVE_FORK_POISONED: native extension invoked after fork()",
-        ));
+#[pyfunction]
+pub fn is_fork_poisoned() -> bool {
+    FORK_POISONED.load(Ordering::SeqCst)
+}
+
+pub fn ensure_not_forked(py: Python<'_>) -> PyResult<()> {
+    if is_fork_poisoned() {
+        let code = "E_NATIVE_FORK_POISONED";
+        let err = PyRuntimeError::new_err(format!("{code}: native extension invoked after fork()"));
+        err.value(py).setattr("code", code)?;
+        return Err(err);
     }
     Ok(())
 }

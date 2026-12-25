@@ -10,6 +10,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
     Short,
+    Corrupt,
     Header,
     Flags,
     Kind,
@@ -21,6 +22,7 @@ pub enum CodecError {
 impl CodecError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::Corrupt => "E_RING_FRAME_CORRUPT",
             Self::Short => "E_SHM_SIZE",
             Self::Header => "E_SHM_BAD_HEADER",
             Self::Flags => "E_RING_BAD_FLAGS",
@@ -83,8 +85,7 @@ impl RingControl {
             || prod < self.epoch_base
             || cons < self.epoch_base
             || self.run_state > 2
-            || self.retire_epoch >= cons
-            || head >= 1 << 63
+            || head > 1 << 63
             || tail > head
             || head - tail > self.data_len
             || (head | tail) & 63 != 0
@@ -167,16 +168,26 @@ pub struct RingRecordHeader {
 }
 
 impl RingRecordHeader {
+    /// Only admit a bounded snapshot here. CRC precedes field semantics on the ring.
+    pub fn unpack_raw(buf: &[u8]) -> Result<Self, CodecError> {
+        let b = buf.get(..RECORD_LEN).ok_or(CodecError::Corrupt)?;
+        let payload_len = u32_at(b, 0);
+        if payload_len as usize > MAX_FRAME_BYTES { return Err(CodecError::Bounds); }
+        Ok(Self {
+            payload_len,
+            kind: u16::from_le_bytes(word(b, 4)),
+            rflags: u16::from_le_bytes(word(b, 6)),
+            seq: u64_at(b, 8),
+            epoch: u64_at(b, 16),
+            crc: u32_at(b, 24),
+            reserved: u32_at(b, 28),
+        })
+    }
+
     pub fn length(&self) -> Result<usize, CodecError> {
-        if self.payload_len as usize > MAX_FRAME_BYTES {
-            return Err(CodecError::Bounds);
-        }
-        if !matches!(self.kind, 1 | 2 | 0xffff) {
-            return Err(CodecError::Kind);
-        }
-        if self.rflags > 1 {
-            return Err(CodecError::Flags);
-        }
+        if self.payload_len as usize > MAX_FRAME_BYTES { return Err(CodecError::Bounds); }
+        if !matches!(self.kind, 1 | 2 | 0xffff) { return Err(CodecError::Kind); }
+        if self.rflags > 1 { return Err(CodecError::Flags); }
         if self.reserved != 0 || self.seq == u64::MAX || self.epoch == 0 {
             return Err(CodecError::Header);
         }
@@ -185,16 +196,7 @@ impl RingRecordHeader {
 }
 
 pub fn parse_ring_record_header(buf: &[u8]) -> Result<RingRecordHeader, CodecError> {
-    let b = buf.get(..RECORD_LEN).ok_or(CodecError::Short)?;
-    let h = RingRecordHeader {
-        payload_len: u32_at(b, 0),
-        kind: u16::from_le_bytes(word(b, 4)),
-        rflags: u16::from_le_bytes(word(b, 6)),
-        seq: u64_at(b, 8),
-        epoch: u64_at(b, 16),
-        crc: u32_at(b, 24),
-        reserved: u32_at(b, 28),
-    };
+    let h = RingRecordHeader::unpack_raw(buf)?;
     h.length()?;
     Ok(h)
 }
@@ -398,7 +400,7 @@ mod tests {
         pad[0] = 32;
         pad[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
         pad[16] = 1;
-        let crc = crc32c_masked_pure(&pad[..56]);
+        let crc = mask_crc32c(!update(&pad[32..64], !crc32c_pure(&pad[..24]), &CASTAGNOLI));
         pad[24..28].copy_from_slice(&crc.to_le_bytes());
         assert!(crc_ok(&pad));
         assert!(crate::validate_ring_snapshot(&ctrl, &pad, 0, 0).is_err());
@@ -410,6 +412,17 @@ mod tests {
         rec[32] ^= 1;
         assert!(!crc_ok(&rec));
         assert_eq!(crc32c_pure(b"123456789"), 0xe306_9283);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_header_defers_semantics() -> Result<(), CodecError> {
+        let mut raw = [0; RECORD_LEN];
+        assert_eq!(RingRecordHeader::unpack_raw(&raw[..31]), Err(CodecError::Corrupt));
+        assert_eq!(RingRecordHeader::unpack_raw(&raw)?.epoch, 0);
+        assert_eq!(parse_ring_record_header(&raw), Err(CodecError::Kind));
+        raw[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(RingRecordHeader::unpack_raw(&raw), Err(CodecError::Bounds));
         Ok(())
     }
 

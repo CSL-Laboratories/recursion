@@ -33,6 +33,9 @@ deny = [
     { crate = "snmalloc-rs" },
     { crate = "kani" },
     { crate = "pyo3", wrappers = ["csl-recursion-native"], reason = "PyO3 confined to shell" },
+    { crate = "pyo3-ffi", wrappers = ["pyo3"] },
+    { crate = "pyo3-macros", wrappers = ["pyo3"] },
+    { crate = "pyo3-macros-backend", wrappers = ["pyo3-macros"] },
 ]
 
 [sources]

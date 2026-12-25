@@ -28,7 +28,41 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: >-
+        ${{ steps.paths.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            git diff --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/w31a-paths"
+            run=false
+            while IFS= read -r path; do
+              case "$path" in
+                native/*|core/recursion_core/plugin_security/_native_dispatch.py|tests/native_parity/*|.github/workflows/wave3a-w31a-native.yml)
+                  run=true
+                  break
+                  ;;
+              esac
+            done < "$RUNNER_TEMP/w31a-paths"
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   ownership-and-isolation:
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -131,7 +165,7 @@ jobs:
               },
           }
           subtotals = dict.fromkeys(crate_limits, 0)
-          tests = 0
+          tests = fuzz = 0
           for name in sorted(expected):
               path = Path(name)
               raw = path.read_bytes()
@@ -146,7 +180,7 @@ jobs:
                       assert code <= limits[crate][path.name], (name, code)
                       subtotals[crate] += code
                   else:
-                      tests += code
+                      fuzz += code
               if name.startswith("tests/"):
                   tests += len(lines)
               if name.endswith("_native_dispatch.py"):
@@ -156,7 +190,8 @@ jobs:
               assert subtotal <= crate_limits[crate], (crate, subtotal)
           production = sum(subtotals.values())
           assert 3200 <= production <= 4800, production
-          assert 900 <= tests <= 2200, tests
+          assert fuzz <= 480, fuzz
+          assert 900 <= tests + fuzz <= 2200, tests + fuzz
           PY
       - name: Check verifier and allocator isolation
         run: |
@@ -165,8 +200,8 @@ jobs:
               native/crates/{csl-crypto-jcs,csl-ffi-kani,csl-recursion-native}; then exit 1; fi
           if grep -REn --include='*.rs' '\bkani[[:space:]]*::|cfg\([[:space:]]*kani\b' \
               native/crates/{csl-ring-verus,csl-crypto-jcs,csl-recursion-native}; then exit 1; fi
-          cargo tree --manifest-path native/Cargo.toml -e normal --target all > "$RUNNER_TEMP/tree"
-          if cargo tree --manifest-path native/Cargo.toml -e normal --target all -i mimalloc; then exit 1; fi
+          cargo tree --locked --manifest-path native/Cargo.toml -e normal --target all > "$RUNNER_TEMP/tree"
+          if cargo tree --locked --manifest-path native/Cargo.toml -e normal --target all -i mimalloc; then exit 1; fi
           if grep -Ei 'mimalloc|jemalloc|snmalloc' "$RUNNER_TEMP/tree"; then exit 1; fi
       - name: Lint the workspace using temporary restrictions
         run: |
@@ -190,13 +225,13 @@ jobs:
           TOML
           PYO3_PYTHON=$(python -P -c 'import sys; sys.stdout.write(sys.executable)')
           export PYO3_PYTHON
-          CSL_BUILD_TAG=cp314 cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets --features csl-recursion-native/extension-module -- -D warnings
+          CSL_BUILD_TAG=cp314 cargo clippy --locked --manifest-path native/Cargo.toml --workspace --all-targets --features csl-recursion-native/extension-module -- -D warnings
       - name: Check dependency policy and leaf tests
         run: |
           set -euo pipefail
           (cd "$RUNNER_TEMP" && cargo install --locked cargo-deny --version 0.22.3)
-          cargo deny --manifest-path native/Cargo.toml check bans licenses sources advisories
-          CSL_BUILD_TAG=cp314 cargo test --manifest-path native/Cargo.toml --workspace --exclude csl-recursion-native
+          cargo deny --locked --manifest-path native/Cargo.toml check bans licenses sources advisories
+          CSL_BUILD_TAG=cp314 cargo test --locked --manifest-path native/Cargo.toml --workspace --exclude csl-recursion-native
           test -z "$(find . -type d -name target -print -quit)"
       - name: Install pinned test dependencies
         working-directory: ${{ runner.temp }}
@@ -220,6 +255,8 @@ jobs:
             recursion_core.setup.tests.test_packaging
 
   build-wheels-and-abi:
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -255,7 +292,7 @@ jobs:
           python -P -m pip install "maturin>=1.9,<2.0"
           PYO3_PYTHON=$(python -P -c 'import sys; sys.stdout.write(sys.executable)')
           export PYO3_PYTHON
-          maturin build --release -m native/crates/csl-recursion-native/Cargo.toml --out "$RUNNER_TEMP/wheels" \
+          maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --out "$RUNNER_TEMP/wheels" \
             --interpreter "$PYO3_PYTHON" --features extension-module
           python -P -m venv "$RUNNER_TEMP/isolated"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -275,7 +312,8 @@ jobs:
           set -euo pipefail
           if [[ "$CSL_BUILD_TAG" == cp314t ]]; then
             unset PYTHON_GIL
-            python -X utf8 -B -X gil=0 -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
+            python -X utf8 -B -W error::RuntimeWarning -c 'import sys, csl_recursion_native; assert sys._is_gil_enabled() is False'
+            python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
           else
             python -X utf8 -B tests/native_parity/test_allocator_and_abi_guards.py
           fi
@@ -297,7 +335,8 @@ jobs:
           if-no-files-found: error
 
   metadata-parity:
-    needs: [build-wheels-and-abi]
+    needs: [changes, build-wheels-and-abi]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -321,6 +360,8 @@ jobs:
           PY
 
   stage-a-parity-and-fuzz:
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -346,9 +387,20 @@ jobs:
         run: |
           set -euo pipefail
           python -X utf8 -B tests/native_parity/test_native_differential.py
-          cargo check --manifest-path native/fuzz/Cargo.toml --bins
+          cp -R native "$RUNNER_TEMP/fuzz-ws"
+          cd "$RUNNER_TEMP/fuzz-ws"
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install --locked cargo-fuzz
+          # The excluded fuzz workspace resolves its own lock only in the copy.
+          cargo +nightly generate-lockfile --manifest-path fuzz/Cargo.toml
+          cargo +nightly check --locked --manifest-path fuzz/Cargo.toml --bins
+          for target in fuzz_jcs_parity fuzz_ring_frames fuzz_ed25519_strict fuzz_lz4_bounded; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=10
+          done
 
   stage-b-ft-refpool:
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -369,7 +421,7 @@ jobs:
         run: |
           set -euo pipefail
           unset PYTHON_GIL
-          python -X utf8 -B -X gil=0 -W error::RuntimeWarning - <<'PY'
+          python -X utf8 -B -W error::RuntimeWarning - <<'PY'
           import importlib.util
           import sys
           assert importlib.util.find_spec("xdist") is None
@@ -377,5 +429,26 @@ jobs:
           import csl_recursion_native
           assert sys._is_gil_enabled() is False
           PY
-          python -X utf8 -B -X gil=0 -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
-          python -X utf8 -B -X gil=0 -W error::RuntimeWarning tests/native_parity/test_native_differential.py
+          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
+          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_differential.py
+
+  stage-b-tsan:
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+      RUSTFLAGS: "-Zsanitizer=thread"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *cargo-directory
+      - name: Run the leaf crates under ThreadSanitizer
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src
+          sudo sysctl -w vm.mmap_rnd_bits=28 || test "$(sysctl -n vm.mmap_rnd_bits)" -le 28
+          cargo +nightly test --locked --manifest-path native/Cargo.toml --workspace --exclude csl-recursion-native \
+            -Zbuild-std=std,panic_unwind --target x86_64-unknown-linux-gnu

@@ -95,11 +95,19 @@ fn integer(n: i64) -> Result<i64, JcsError> {
     Ok(n)
 }
 
+// Keep the original UTF-16 keys until the closing brace. Distinct lone
+// surrogates must not alias each other or a real replacement character.
+enum Frame {
+    Array(Vec<JcsValue>),
+    Object(Vec<(String, JcsValue)>, Vec<Vec<u16>>),
+}
+
 struct Scanner<'a> {
     raw: &'a [u8],
     pos: usize,
     profile: JcsProfile,
     limit: usize,
+    deferred: Option<JcsError>,
 }
 
 impl Scanner<'_> {
@@ -127,69 +135,51 @@ impl Scanner<'_> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32, JcsError> {
-        let mut code = 0;
-        for _ in 0..4 {
-            let digit = char::from(self.next()?)
-                .to_digit(16)
-                .ok_or(JcsError::Syntax)?;
-            code = code * 16 + digit;
-        }
-        Ok(code)
-    }
-
-    fn unicode(&mut self) -> Result<char, JcsError> {
-        let high = self.hex4()?;
-        let code = if (0xd800..=0xdbff).contains(&high) {
-            if !self.eat(b'\\') || !self.eat(b'u') {
-                return Err(JcsError::LoneSurrogate);
+    fn escape(&mut self) -> Result<u16, JcsError> {
+        let b = self.next()?;
+        Ok(match b {
+            b'"' | b'\\' | b'/' => u16::from(b),
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => 10,
+            b'r' => 13,
+            b't' => 9,
+            b'u' => {
+                let mut code = 0;
+                for _ in 0..4 {
+                    let digit = char::from(self.next()?).to_digit(16).ok_or(JcsError::Syntax)?;
+                    code = code * 16 + digit as u16;
+                }
+                code
             }
-            let low = self.hex4()?;
-            if !(0xdc00..=0xdfff).contains(&low) {
-                return Err(JcsError::LoneSurrogate);
-            }
-            0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
-        } else {
-            high
-        };
-        char::from_u32(code).ok_or(JcsError::LoneSurrogate)
-    }
-
-    fn escape(&mut self) -> Result<char, JcsError> {
-        Ok(match self.next()? {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\x08',
-            b'f' => '\x0c',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => self.unicode()?,
             _ => return Err(JcsError::Syntax),
         })
     }
 
-    fn string(&mut self) -> Result<String, JcsError> {
-        if !self.eat(b'"') {
-            return Err(JcsError::Syntax);
-        }
-        let mut result = String::new();
+    fn string(&mut self) -> Result<(String, Vec<u16>), JcsError> {
+        if !self.eat(b'"') { return Err(JcsError::Syntax); }
+        let mut units = Vec::new();
         loop {
             let start = self.pos;
             while matches!(self.peek(), Some(b) if b >= 32 && b != b'"' && b != b'\\') {
                 self.pos += 1;
             }
             let run = str::from_utf8(&self.raw[start..self.pos]).map_err(|_| JcsError::Syntax)?;
-            result.push_str(run);
+            units.extend(run.encode_utf16());
             match self.next()? {
                 b'"' => break,
-                b'\\' => result.push(self.escape()?),
+                b'\\' => units.push(self.escape()?),
                 _ => return Err(JcsError::Syntax),
             }
         }
-        self.profile.check_text(&result)?;
-        Ok(result)
+        let text = String::from_utf16(&units).unwrap_or_else(|_| {
+            self.deferred.get_or_insert(JcsError::LoneSurrogate);
+            String::new()
+        });
+        if let Err(err) = self.profile.check_text(&text) {
+            self.deferred.get_or_insert(err);
+        }
+        Ok((text, units))
     }
 
     fn digits(&mut self) -> Result<(), JcsError> {
@@ -238,88 +228,88 @@ impl Scanner<'_> {
         Ok(JcsValue::Float(f))
     }
 
-    fn object(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        let mut entries = Vec::new();
-        let mut seen = BTreeSet::<String>::new();
-        self.space();
-        if !self.eat(b'}') {
-            loop {
-                self.space();
-                let key = self.string()?;
-                if !seen.insert(key.clone()) {
-                    return Err(JcsError::DupKey);
-                }
-                self.space();
-                if !self.eat(b':') {
-                    return Err(JcsError::Syntax);
-                }
-                entries.push((key, self.value(depth + 1)?));
-                self.space();
-                if self.eat(b'}') {
-                    break;
-                }
-                if !self.eat(b',') {
-                    return Err(JcsError::Syntax);
-                }
-            }
-        }
-        Ok(JcsValue::Object(entries))
-    }
-
-    fn array(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        let mut values = Vec::new();
-        self.space();
-        if !self.eat(b']') {
-            loop {
-                values.push(self.value(depth + 1)?);
-                self.space();
-                if self.eat(b']') {
-                    break;
-                }
-                if !self.eat(b',') {
-                    return Err(JcsError::Syntax);
-                }
-            }
-        }
-        Ok(JcsValue::Array(values))
-    }
-
-    fn value(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        if depth > self.limit {
-            return Err(JcsError::Depth);
-        }
-        self.space();
+    fn scalar(&mut self) -> Result<JcsValue, JcsError> {
         let remaining = &self.raw[self.pos..];
-        if remaining.starts_with(b"NaN")
-            || remaining.starts_with(b"Infinity")
-            || remaining.starts_with(b"-Infinity")
-        {
+        if remaining.starts_with(b"NaN") || remaining.starts_with(b"Infinity")
+            || remaining.starts_with(b"-Infinity") {
             return Err(JcsError::Nonfinite);
         }
         match self.peek() {
-            Some(b'"') => self.string().map(JcsValue::Str),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(b'{') => {
-                self.pos += 1;
-                self.object(depth)
+            Some(b'"') => return Ok(JcsValue::Str(self.string()?.0)),
+            Some(b'-' | b'0'..=b'9') => return self.number(),
+            _ => {}
+        }
+        for (token, value) in [
+            (&b"null"[..], JcsValue::Null),
+            (b"true", JcsValue::Bool(true)),
+            (b"false", JcsValue::Bool(false)),
+        ] {
+            if remaining.starts_with(token) {
+                self.pos += token.len();
+                return Ok(value);
             }
-            Some(b'[') => {
-                self.pos += 1;
-                self.array(depth)
+        }
+        Err(JcsError::Syntax)
+    }
+
+    // After the first deferred fault, scan only grammar, numbers and object
+    // keys. No recursive descent or deeply nested value to drop on failure.
+    fn value(&mut self) -> Result<JcsValue, JcsError> {
+        let mut stack = Vec::new();
+        'read: loop {
+            self.space();
+            if let Some(Frame::Object(entries, keys)) = stack.last_mut() {
+                let (key, units) = self.string()?;
+                keys.push(units);
+                if self.deferred.is_none() { entries.push((key, JcsValue::Null)); }
+                self.space();
+                if !self.eat(b':') { return Err(JcsError::Syntax); }
+                self.space();
             }
-            _ => {
-                for (token, v) in [
-                    (&b"null"[..], JcsValue::Null),
-                    (b"true", JcsValue::Bool(true)),
-                    (b"false", JcsValue::Bool(false)),
-                ] {
-                    if remaining.starts_with(token) {
-                        self.pos += token.len();
-                        return Ok(v);
+            if stack.len() > self.limit {
+                self.deferred.get_or_insert(JcsError::Depth);
+            }
+            let mut value = if self.eat(b'[') {
+                self.space();
+                if !self.eat(b']') {
+                    stack.push(Frame::Array(Vec::new()));
+                    continue;
+                }
+                JcsValue::Array(Vec::new())
+            } else if self.eat(b'{') {
+                self.space();
+                if !self.eat(b'}') {
+                    stack.push(Frame::Object(Vec::new(), Vec::new()));
+                    continue;
+                }
+                JcsValue::Object(Vec::new())
+            } else {
+                self.scalar()?
+            };
+            while let Some(frame) = stack.last_mut() {
+                if self.deferred.is_none() {
+                    match frame {
+                        Frame::Array(items) => items.push(value),
+                        Frame::Object(entries, _) => {
+                            entries.last_mut().ok_or(JcsError::Syntax)?.1 = value;
+                        }
                     }
                 }
-                Err(JcsError::Syntax)
+                self.space();
+                if self.eat(b',') { continue 'read; }
+                value = match (self.next()?, stack.pop()) {
+                    (b']', Some(Frame::Array(items))) => JcsValue::Array(items),
+                    (b'}', Some(Frame::Object(entries, keys))) => {
+                        let mut seen = BTreeSet::new();
+                        if keys.into_iter().any(|key| !seen.insert(key)) {
+                            return Err(JcsError::DupKey);
+                        }
+                        JcsValue::Object(entries)
+                    }
+                    _ => return Err(JcsError::Syntax),
+                };
             }
+            return Ok(value);
         }
     }
 }
@@ -336,16 +326,21 @@ pub fn parse_strict(
     if raw.starts_with(b"\xef\xbb\xbf") {
         return Err(JcsError::Bom);
     }
+    str::from_utf8(raw).map_err(|_| JcsError::Syntax)?;
     let mut scanner = Scanner {
+        deferred: None,
         raw,
         profile,
         pos: 0,
         limit: max_depth.min(profile.default_depth()),
     };
-    let value = scanner.value(0)?;
+    let value = scanner.value()?;
     scanner.space();
     if scanner.pos != raw.len() {
         return Err(JcsError::Syntax);
+    }
+    if let Some(err) = scanner.deferred {
+        return Err(err);
     }
     if profile == JcsProfile::CslCjV0
         && canonicalize_value(&value, profile, max_depth, max_bytes)? != raw
@@ -518,7 +513,15 @@ mod tests {
     #[test]
     fn admission() {
         let parse = |raw: &[u8]| parse_strict(raw, Rfc8785V1, 256, 2);
-        assert_eq!(parse(br#"{"a":1,"\u0061":}"#), Err(JcsError::DupKey));
+        assert_eq!(parse(br#"{"a":1,"\u0061":}"#), Err(JcsError::Syntax));
+        assert_eq!(parse(br#"{"a":1,"\u0061":0}"#), Err(JcsError::DupKey));
+        assert_eq!(parse(br#"{"a":1,"\u0061":1e999}"#), Err(JcsError::Nonfinite));
+        assert_eq!(parse(br#"{"\ud800":1,"\ud800":0}"#), Err(JcsError::DupKey));
+        assert_eq!(parse(br#"{"\ud800":1,"\ud801":0}"#), Err(JcsError::LoneSurrogate));
+        assert_eq!(parse(br#"["\ud800",1e999]"#), Err(JcsError::Nonfinite));
+        assert_eq!(parse(b"[99999999999999999999,\"\xff\"]"), Err(JcsError::Syntax));
+        assert_eq!(parse(b"[[[[["), Err(JcsError::Syntax));
+        assert_eq!(parse(br#"[[[{"x":1,"x":2}]]]"#), Err(JcsError::DupKey));
         assert_eq!(parse(br#""\uD800""#), Err(JcsError::LoneSurrogate));
         assert_eq!(parse(br#""\udc00""#), Err(JcsError::LoneSurrogate));
         assert_eq!(parse(b"[[[1]]]"), Err(JcsError::Depth));
@@ -542,6 +545,13 @@ mod tests {
         }
         assert_eq!(parse(b"\"\xff\""), Err(JcsError::Syntax));
         assert_eq!(parse(b"-0.0"), Ok(JcsValue::Int(0)));
+    }
+
+    #[test]
+    fn depth_scan_is_iterative() {
+        let raw = format!("{}0{}", "[".repeat(10000), "]".repeat(10000));
+        assert_eq!(parse_strict(raw.as_bytes(), Rfc8785V1, raw.len(), 64), Err(JcsError::Depth));
+        assert_eq!(parse_strict(&raw.as_bytes()[..65], Rfc8785V1, 65, 64), Err(JcsError::Syntax));
     }
 
     #[test]

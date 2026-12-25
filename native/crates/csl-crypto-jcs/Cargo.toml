@@ -11,6 +11,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_jcs = "1.0.0"
 serde_json = "1.0.157"
 ryu-js = "1.0.4"
+# RUSTSEC-2026-0620 affects AVX-512 scalar multiplication in curve25519-dalek
+# 1.1.0 through 5.0.0. Use the 5.1.0 fix with ed25519-dalek 3.0.0 (both MSRV 1.85).
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "precomputed-tables"] }
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }

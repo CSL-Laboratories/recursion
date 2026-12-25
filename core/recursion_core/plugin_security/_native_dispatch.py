@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sys
+import threading
+from types import FunctionType, SimpleNamespace
 from typing import Any, Callable
 
 from recursion_core import _native
-from .canonical import CANONICAL_PROFILE_JCS as RFC, CANONICAL_PROFILE_V0 as V0, MAX_INT, canonical, parse
+from . import signing
+from .canonical import CANONICAL_PROFILE_JCS as RFC, CANONICAL_PROFILE_V0 as V0, MAX_INT, canonical
 from .errors import Refused
 
 _GIL_REENABLED = False
+_GIL_LOCK = threading.Lock()
 _FRAME = 1 << 20
 
 
@@ -30,18 +35,29 @@ def dispatch_mode() -> str:
 
 def _probe_checked():
     global _GIL_REENABLED
-    if dispatch_mode() == "0":
+    mode = dispatch_mode()
+    if mode == "0":
         return None
-    if not _GIL_REENABLED:
-        module = _native.probe()
-        if module is None or not _native.free_threaded_build() or sys._is_gil_enabled() is False:
-            return module
-        _GIL_REENABLED = True
-    raise NativeDispatchError("E_FT_GIL_REENABLED", "native extension re-enabled the GIL")
+    module = None if _GIL_REENABLED else _native.probe()
+    if module is not None and _native.free_threaded_build() and sys._is_gil_enabled() is not False:
+        with _GIL_LOCK:
+            first = not _GIL_REENABLED
+            _GIL_REENABLED = True
+        if first:
+            logging.getLogger(__name__).error("E_FT_GIL_REENABLED: GIL enabled on a free-threaded build")
+    if not _GIL_REENABLED and not getattr(module, "is_fork_poisoned", lambda: False)():
+        return module
+    if mode == "1":
+        reason = "E_FT_GIL_REENABLED" if _GIL_REENABLED else "E_NATIVE_FORK_POISONED"
+        raise NativeDispatchError(reason, "native backend disabled for this process")
+    return None
 
 
 def native_available() -> bool:
-    return not _GIL_REENABLED and _probe_checked() is not None
+    try:
+        return _probe_checked() is not None
+    except Exception:
+        return False
 
 
 def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
@@ -54,7 +70,7 @@ def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
 
 
 def _depth(profile, limit=64):
-    if profile not in (RFC, V0):
+    if not isinstance(profile, str) or profile not in (RFC, V0):
         raise NativeDispatchError("E_JCS_PROFILE")
     return min(limit, 32 if profile == V0 else 64)
 
@@ -99,15 +115,8 @@ def _checked(value, profile, left):
 def _canonicalize(obj, *, profile=RFC):
     from recursion_core.approvals.effects import text_of
 
-    depth = _depth(profile)
-    if profile == V0:
-        try:
-            result = canonical(obj)
-        except Refused as exc:
-            _checked(obj, profile, depth)
-            raise NativeDispatchError("E_JCS_NONCANONICAL") from exc
-    else:
-        result = text_of(_checked(obj, profile, depth)).encode("utf-8")
+    checked = _checked(obj, profile, _depth(profile))
+    result = canonical(checked) if profile == V0 else text_of(checked).encode("utf-8")
     if len(result) > 262144:
         raise NativeDispatchError("E_JCS_SIZE")
     return result
@@ -115,11 +124,9 @@ def _canonicalize(obj, *, profile=RFC):
 
 def _decode(raw, profile, depth):
     def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise NativeDispatchError("E_JCS_DUP_KEY")
-            result[key] = value
+        result = dict(items)
+        if len(items) != len(result):
+            raise NativeDispatchError("E_JCS_DUP_KEY")
         return result
 
     def integer(token):
@@ -145,19 +152,13 @@ def _parse(data, *, profile=RFC, max_bytes=262144, max_depth=64):
     raw = _bytes(data, max_bytes, "E_JCS_SIZE")
     if raw.startswith(b"\xef\xbb\xbf"):
         raise NativeDispatchError("E_JCS_BOM")
-    if profile == V0:
-        try:
-            return _checked(parse(raw), profile, depth)
-        except Refused as exc:
-            # Resolve ambiguous v0 refusals, e.g. lone surrogate vs non-ASCII.
-            _decode(raw, profile, depth)
-            raise NativeDispatchError("E_JCS_NONCANONICAL") from exc
-    return _decode(raw, profile, depth)
+    obj = _decode(raw, profile, depth)
+    if profile == V0 and canonical(obj) != raw:
+        raise NativeDispatchError("E_JCS_NONCANONICAL")
+    return obj
 
 
 def _ed25519(pubkey, msg, sig):
-    from recursion_core.plugin_security import signing
-
     pubkey, msg, sig = _bytes(pubkey, 32, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 64, "E_SIG_LEN")
     if len(pubkey) != 32 or len(sig) != 64:
         raise NativeDispatchError("E_SIG_LEN")
@@ -169,13 +170,12 @@ def _ed25519(pubkey, msg, sig):
 
 
 def _mldsa(pubkey, msg, sig, ctx=None):
-    from recursion_core.plugin_security import signing
-
-    if ctx is not None and _bytes(ctx, 255, "E_SIG_CTX_LEN"):
-        raise NativeDispatchError("E_NATIVE_REQUIRED", "ML-DSA context")
+    context = ctx is not None and _bytes(ctx, 255, "E_SIG_CTX_LEN")
     key, msg, sig = _bytes(pubkey, 1952, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 3309, "E_SIG_LEN")
     if len(key) != 1952 or len(sig) != 3309:
         raise NativeDispatchError("E_SIG_LEN")
+    if context:
+        raise NativeDispatchError("E_NATIVE_REQUIRED", "ML-DSA context")
     return signing.mldsa65_verifier()(key, sig, msg)
 
 
@@ -226,9 +226,27 @@ def _decompress(data, *, expected_len, max_out=_FRAME):
 
 
 def _ring(buf, role, mac_key=None):
-    from recursion_core.plugin_host.shm_ring import ShmRing
+    from recursion_core.plugin_host import shm_ring as wire
 
-    return ShmRing.attach(buf, role=role, mac_key=mac_key)
+    # The frozen adapter probes again, including when computing tags. Only
+    # isolate a rejected backend. Never patch the module or process environment.
+    if not _GIL_REENABLED and (_native.probe() is None or _probe_checked() is not None):
+        return wire.ShmRing.attach(buf, role=role, mac_key=mac_key)
+    scope = vars(wire) | {"_native": SimpleNamespace(probe=lambda: None)}
+
+    def local(fn):
+        copy = FunctionType(fn.__code__, scope, fn.__name__, fn.__defaults__, fn.__closure__)
+        copy.__kwdefaults__ = fn.__kwdefaults__
+        return copy
+
+    for name in ("crc32c_masked", "_blake", "compute_record_tag"):
+        scope[name] = local(scope[name])
+
+    class PureRing(wire.ShmRing):
+        attach = classmethod(local(wire.ShmRing.attach.__func__))
+        _read, _write = local(wire.ShmRing._read), local(wire.ShmRing._write)
+
+    return PureRing.attach(buf, role=role, mac_key=mac_key)
 
 
 _PURE = {
@@ -257,21 +275,21 @@ def _same(a, b):
 
 
 def impl(name: str) -> Callable[..., Any]:
-    if name not in _PURE:
+    if (pure := _PURE.get(name)) is None:
         raise NativeDispatchError("E_NATIVE_UNKNOWN_OP", name)
-    pure = _PURE[name]
     module = _probe_checked()
-    if module is None:
-        if dispatch_mode() == "1":
-            raise NativeDispatchError("E_NATIVE_REQUIRED", name)
+    if module is None and dispatch_mode() == "1":
+        raise NativeDispatchError("E_NATIVE_REQUIRED", name)
+    if module is None or pure is _ring:
         return pure
-    native = module.NativeSpscRing.attach if name == "spsc_ring" else getattr(module, name)
-    if os.environ.get("RECURSION_NATIVE_SHADOW") != "1" or pure in (_ring, _hash, _compress, _decompress):
+    native = getattr(module, name)
+    if os.environ.get("RECURSION_NATIVE_SHADOW") != "1" or pure is _hash:
         return native
 
     def compare(*args, **kwargs):
+        if pure is _ed25519 and not signing.backend_available():
+            return native(*args, **kwargs)
         if pure is _mldsa:
-            from recursion_core.plugin_security import signing
             if (args[3] if len(args) > 3 else kwargs.get("ctx")) not in (None, b""):
                 return native(*args, **kwargs)
             try:
@@ -279,6 +297,12 @@ def impl(name: str) -> Callable[..., Any]:
             except Refused:
                 return native(*args, **kwargs)
         result, err = _outcome(native, args, kwargs)
+        if pure is _compress and err is None:
+            data = _bytes(args[0] if args else kwargs["data"])
+            decoded, fault = _outcome(_decompress, (result,), {"expected_len": len(data)})
+            if fault or decoded != data:
+                raise NativeDispatchError("E_NATIVE_DIVERGENCE", name) from fault
+            return result
         expected, other = _outcome(pure, args, kwargs)
         if getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected):
             raise NativeDispatchError("E_NATIVE_DIVERGENCE", name) from err

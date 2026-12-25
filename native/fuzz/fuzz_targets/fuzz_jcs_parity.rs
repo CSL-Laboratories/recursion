@@ -86,12 +86,23 @@ fuzz_target!(|data: &[u8]| {
         canonicalize_value(&dup, Rfc8785V1, 64, LIMIT),
         Err(JcsError::DupKey)
     );
+    // Refusals from the Python decoder, including faults before object close.
+    for (input, error) in [
+        (&br#"{"a":0,"\u0061":1e999}"#[..], JcsError::Nonfinite),
+        (br#"{"a":0,"\u0061":}"#, JcsError::Syntax),
+        (br#"["\ud800",1e999]"#, JcsError::Nonfinite),
+        (b"[99999999999999999999,\"\xff\"]", JcsError::Syntax),
+        (&[b'['; 65], JcsError::Syntax),
+    ] {
+        assert_eq!(parse_strict(input, Rfc8785V1, LIMIT, 64), Err(error));
+    }
+    // The duplicate is only observable after its value is complete.
     let mut raw = br#"{"a":0,"\u0061":"#.to_vec();
     raw.extend_from_slice(data);
+    raw.push(b'}');
     for profile in [Rfc8785V1, CslCjV0] {
-        assert_eq!(
-            parse_strict(&raw, profile, LIMIT, 64),
-            Err(JcsError::DupKey)
-        );
+        if parse_strict(data, profile, LIMIT, profile.default_depth() - 1).is_ok() {
+            assert_eq!(parse_strict(&raw, profile, LIMIT, 64), Err(JcsError::DupKey));
+        }
     }
 });

@@ -54,7 +54,7 @@ def initialized(key=None):
 
 class ContractCase(unittest.TestCase):
     def check_error(self, expected, fn, *args, **kwargs):
-        with self.assertRaises((dispatch.NativeDispatchError, ValueError)) as caught:
+        with self.assertRaises((dispatch.NativeDispatchError, wire.ShmRingError, ValueError)) as caught:
             fn(*args, **kwargs)
         self.assertEqual(getattr(caught.exception, "code", None), expected, repr(caught.exception))
         self.assertTrue(str(caught.exception).startswith(expected))
@@ -81,7 +81,57 @@ class Differential(ContractCase):
                     self.assertTrue(callable(dispatch.impl(name)))
         with switches("1"), patch.object(_native, "probe", return_value=None):
             self.check_error("E_NATIVE_REQUIRED", dispatch.impl, "jcs_parse_strict")
+            self.check_error("E_NATIVE_REQUIRED", dispatch.impl, "spsc_ring")
             self.check_error("E_NATIVE_UNKNOWN_OP", dispatch.impl, "other")
+
+    def test_fork_dispatch(self):
+        def poisoned(*args, **kwargs):
+            raise AssertionError("ring reselected a disabled backend")
+
+        buf = initialized()
+        fake = SimpleNamespace(is_fork_poisoned=lambda: True, crc32c_masked=poisoned,
+                               blake3_hash=poisoned, NativeSpscRing=SimpleNamespace(attach=poisoned))
+        with patch.object(_native, "probe", return_value=fake):
+            with switches("auto", "1"):
+                self.assertIs(dispatch.native_available(), False)
+                self.assertEqual(dispatch.impl("crc32c_masked")(b""), 0xA282EAD8)
+                for latched in (False, True):
+                    with patch.object(dispatch, "_GIL_REENABLED", latched):
+                        ring = dispatch.impl("spsc_ring")(buf, "both")
+                        self.assertIsInstance(ring, wire.ShmRing)
+                        self.assertIsNone(ring._native)
+                        self.assertIsNone(ring._native_crc)
+                        ring.push(2, b"pure")
+                        self.assertEqual(ring.pop().data, b"pure")
+                        ring.close()
+                self.assertIs(wire._native.probe(), fake)
+                buf[16] |= 1
+                struct.pack_into("<I", buf, 56, wire.mask_crc32c(wire.crc32c(buf[:56])))
+                with patch.dict(sys.modules, {"blake3": None}):
+                    self.check_error("E_RING_MAC_UNAVAILABLE", dispatch.impl("spsc_ring"), buf, "both", bytes(32))
+            with switches("1", "1"):
+                self.assertIs(dispatch.native_available(), False)
+                for name in ("crc32c_masked", "spsc_ring"):
+                    self.check_error("E_NATIVE_FORK_POISONED", dispatch.impl, name)
+
+    def test_shadow_oracles(self):
+        def refuse(data, **kwargs):
+            raise dispatch.NativeDispatchError("E_LZ4_BOUND")
+
+        fake = SimpleNamespace(ed25519_verify_strict=lambda *args: True,
+                               lz4_compress_bounded=lambda data, **kwargs: b"\x10y",
+                               lz4_decompress_bounded=lambda data, **kwargs: b"y")
+        with switches("1", "1"), patch.object(_native, "probe", return_value=fake):
+            with patch.object(signing, "backend_available", return_value=False):
+                self.assertIs(dispatch.impl("ed25519_verify_strict")(KEY, b"", SIG), True)
+            self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_decompress_bounded"),
+                             b"\x10x", expected_len=1)
+            self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_compress_bounded"), b"x", max_out=8)
+            fake.lz4_compress_bounded = refuse
+            self.check_error("E_NATIVE_DIVERGENCE", dispatch.impl("lz4_compress_bounded"), b"x", max_out=8)
+            self.check_error("E_LZ4_BOUND", dispatch.impl("lz4_compress_bounded"), b"x", max_out=1)
+            fake.lz4_compress_bounded = lambda data, **kwargs: b"\x10x"
+            self.assertEqual(dispatch.impl("lz4_compress_bounded")(data=b"x", max_out=8), b"\x10x")
 
     def test_shadow_divergence(self):
         def reject(data):
@@ -165,6 +215,45 @@ class Differential(ContractCase):
                 data = b'["' + b"x" * 8192 + b'"]'
                 self.assertEqual(encode(parse(data)), data)
 
+    def test_jcs_fault_order(self):
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                parse = dispatch.impl("jcs_parse_strict")
+                encode = dispatch.impl("jcs_canonicalize")
+                for raw, error in (
+                    (b'[99999999999999999999,"\xff"]', "SYNTAX"),
+                    (br'{"a":0,"\u0061":1e999}', "NONFINITE"),
+                    (br'{"a":0,"\u0061":}', "SYNTAX"),
+                    (br'{"a":0,"a":1,"b":1e999}', "NONFINITE"),
+                    (br'["\ud800",1e999]', "NONFINITE"),
+                    (br'["\ud800",{"x":1,"x":2}]', "DUP_KEY"),
+                    (br'{"\ud800":0,"\ud800":1}', "DUP_KEY"),
+                    (br'{"\ud800":0,"\ud801":1}', "LONE_SURROGATE"),
+                    (br'["\ud800\q"]', "SYNTAX"),
+                    (b"[" * 65, "SYNTAX"),
+                    (b"[" * 65 + b"0" + b"]" * 65 + b"!", "SYNTAX"),
+                    (b"[" * 65 + b"1e999" + b"]" * 65, "NONFINITE"),
+                    (b"[" * 65 + b'{"k":0,"k":1}' + b"]" * 65, "DUP_KEY"),
+                    (b"[" * 10000 + b"0" + b"]" * 10000, "DEPTH"),
+                ):
+                    with self.subTest(error=error, size=len(raw)):
+                        self.check_error("E_JCS_" + error, parse, raw)
+                self.check_error("E_JCS_FLOAT", parse, br'["\u0080",1e999]', profile=V0)
+                self.check_error("E_JCS_NON_ASCII", parse, br'["\u0080","\ud800"]', profile=V0)
+                self.check_error("E_JCS_LONE_SURROGATE", parse, br'"\u0080\ud800"', profile=V0)
+                self.check_error("E_JCS_DEPTH", parse, b"0", max_depth=-1)
+                self.check_error("E_JCS_SIZE", parse, b"0", max_bytes=-1)
+                self.check_error("E_JCS_PROFILE", parse, b"0", profile=None)
+                self.check_error("E_JCS_PROFILE", encode, 0, profile=42)
+                huge = "a" * 262144
+                self.check_error("E_JCS_SIZE", encode, huge)
+                self.assertEqual(len(encode(huge[:-2])), 262144)
+                self.check_error("E_JCS_INT_RANGE", encode, [huge, 2**60])
+                self.check_error("E_JCS_SYNTAX", encode, [huge * 8, object()])
+                self.check_error("E_JCS_LONE_SURROGATE", encode, huge + "\ud800")
+                self.check_error("E_JCS_ID_NOT_STRING", encode, [huge, {1: False}])
+                self.check_error("E_JCS_DEPTH", encode, [huge, self.nested(64)])
+
     @staticmethod
     def nested(count):
         value = 0
@@ -180,7 +269,7 @@ class Differential(ContractCase):
         for mode, shadow in MODES:
             with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
                 verify = dispatch.impl("ed25519_verify_strict")
-                if available or (mode == "1" and shadow == "0"):
+                if available or mode == "1":
                     for key, msg, sig in ((KEY, b"", SIG), (SECOND_KEY, b"\x72", SECOND_SIG)):
                         self.assertIs(verify(key, msg, sig), True)
                         self.assertIs(verify(key, msg + b"x", sig), False)
@@ -215,6 +304,10 @@ class Differential(ContractCase):
                 args = bytes(1952), b"", bytes(3309)
                 self.check_error("E_SIG_CTX_LEN", ml, *args, ctx=bytes(256))
                 self.check_error("E_SIG_LEN", ml, KEY, b"", SIG)
+                self.check_error("E_SIG_LEN", ml, KEY, b"", SIG, ctx=b"context")
+                self.check_error("E_SIG_CTX_LEN", ml, KEY, b"", SIG, ctx=bytes(256))
+                if mode == "0":
+                    self.check_error("E_NATIVE_REQUIRED", ml, *args, ctx=b"context")
                 try:
                     oracle = signing.mldsa65_verifier()
                 except Refused:
@@ -228,6 +321,106 @@ class Differential(ContractCase):
                     self.assertIs(ml(*args), False)
                 if mode == "1":
                     self.assertIs(ml(*args, ctx=b"domain"), False)
+
+    def test_ring_dispatch_api_and_epoch(self):
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                buf = initialized()
+                ring = dispatch.impl("spsc_ring")(buf, "both", None)
+                self.assertIsInstance(ring, wire.ShmRing)
+                self.assertEqual(ring.mode == wire.ExecutionMode.NATIVE, mode == "1")
+                self.check_error("E_RING_OVERSIZE", ring.push, 2, bytes(FRAME + 1))
+                self.assertEqual(ring.advance_prod_epoch(), 2)
+                self.assertEqual(ring.push(2, b"x"), 0)
+                self.assertEqual(ring.pop(), wire.RingRecord(b"x", 0, 2, 2))
+                self.assertEqual(ring.advance_cons_epoch(), 2)
+                self.assertEqual(ring.retire(1), 1)
+                if ring.mode != wire.ExecutionMode.PY_VALIDATED:
+                    self.assertEqual(ring.push(1, b"lease"), 1)
+                    with ring.pop_lease() as record:
+                        self.assertEqual((record.epoch, record.kind, bytes(record.data)), (2, 1, b"lease"))
+                    del record  # A native lease owns the mapping until its last reference goes away.
+                self.assertIsNone(ring.pop())
+                ring.close()
+                buf.clear()
+
+    def test_ring_snapshot_admission(self):
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                buf = initialized()
+                struct.pack_into("<QII", buf, 192, 1, 4, 2)
+                reader = dispatch.impl("spsc_ring")(buf, "consumer")
+                self.assertEqual((reader.retire_epoch, reader.cons_epoch), (1, 1))
+                self.assertEqual((reader.pins_live, reader.pins_prev), (4, 2))
+                self.assertIsNone(reader.pop())
+                self.check_error("E_RING_PIN_LEAK", reader.close)
+                del reader
+
+    def test_ring_exhaustion_order(self):
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                buf = initialized()
+                edge = wire.MAX_CURSOR - 64
+                struct.pack_into("<Q", buf, 64, edge)
+                struct.pack_into("<Q", buf, 128, edge - wire.MIN_DATA_LEN)
+                ring = dispatch.impl("spsc_ring")(buf, "producer")
+                self.assertIsNone(ring.push(1, bytes(33)))
+                struct.pack_into("<Q", buf, 128, edge)
+                self.check_error("E_RING_EXHAUSTED", ring.push, 1, bytes(33))
+                self.assertEqual(ring.push(1, b"x"), 0)
+                self.assertEqual(ring.head, wire.MAX_CURSOR)
+                self.check_error("E_RING_EXHAUSTED", ring.push, 1, b"x")
+                ring.close()
+                reader = dispatch.impl("spsc_ring")(buf, "consumer")
+                self.assertEqual(reader.pop(), wire.RingRecord(b"x", 0, 1, 1))
+                reader.close()
+
+    def test_ring_crc_and_dead_latch(self):
+        pos = wire.DATA_OFF
+        for mode, shadow in MODES:
+            for lease in (False, True):
+                for offset, value, reseal, code, dead in (
+                    (0, FRAME + 1, False, "OVERSIZE", True),
+                    (0, 40, False, "FRAME_CORRUPT", True),
+                    (4, 3, False, "CRC", True),
+                    (6, 2, False, "CRC", True),
+                    (8, 1, False, "CRC", True),
+                    (16, 0, False, "CRC", True),
+                    (28, 1, False, "FRAME_CORRUPT", True),
+                    (8, 1, True, "FRAME_CORRUPT", True),
+                    (4, 3, True, "BAD_KIND", False),
+                    (6, 2, True, "BAD_FLAGS", False),
+                    (16, 0, True, "STALE_EPOCH", False),
+                    (4, wire.KIND_PAD, True, "FRAME_CORRUPT", True),
+                ):
+                    with self.subTest(mode=mode, lease=lease, offset=offset, code=code), switches(mode, shadow):
+                        buf = initialized()
+                        ring = dispatch.impl("spsc_ring")(buf, "both")
+                        if ring.mode == wire.ExecutionMode.PY_VALIDATED:
+                            ring.close()
+                            continue
+                        self.assertEqual(ring.push(2, b"x"), 0)
+                        fmt = "<I" if offset in (0, 28) else "<Q" if offset in (8, 16) else "<H"
+                        struct.pack_into(fmt, buf, pos + offset, value)
+                        if reseal:
+                            covered = buf[pos:pos + 24] + buf[pos + 32:pos + 33]
+                            struct.pack_into("<I", buf, pos + 24, wire.mask_crc32c(wire.crc32c(covered)))
+                        self.check_error("E_RING_" + code, ring.pop_lease if lease else ring.pop)
+                        self.assertEqual(ring.run_state, wire.STATE_DEAD if dead else wire.STATE_RUN)
+                        self.assertEqual((ring.tail, ring.cons_seq, ring.pins_live), (0, 0, 0))
+                        if dead:
+                            self.check_error("E_RING_DEAD", ring.pop)
+                            self.check_error("E_RING_FRAME_CORRUPT", ring.push, 2, b"x")
+                        ring.close()
+
+    def test_blake3_argument_order(self):
+        for mode, shadow in MODES:
+            with self.subTest(mode=mode, shadow=shadow), switches(mode, shadow):
+                hash_bytes = dispatch.impl("blake3_hash")
+                self.check_error("E_HASH_ARGS", hash_bytes, None, key=bytes(33), derive_context="ctx", out_len=-1)
+                self.check_error("E_HASH_OUT_LEN", hash_bytes, None, key=bytes(33), out_len=-1)
+                self.check_error("E_HASH_KEY_LEN", hash_bytes, None, key=bytes(31))
+                self.check_error("E_HASH_KEY_LEN", hash_bytes, None, key=bytes(33))
 
     def test_lz4_bomb_bounded(self):
         """AT-W31A-08."""
@@ -244,6 +437,8 @@ class Differential(ContractCase):
                 self.check_error("E_LZ4_LEN", decompress, b"\0", expected_len=271)
                 self.check_error("E_LZ4_LEN", decompress, b"\x10x", expected_len=2)
                 self.check_error("E_LZ4_BOUND", compress, b"abcd", max_out=4)
+                self.check_error("E_LZ4_BOUND", compress, b"abcd", max_out=-1)
+                self.check_error("E_LZ4_BOUND", decompress, b"", expected_len=-1)
                 self.check_error("E_LZ4_BOUND", compress, b"abc", max_out=FRAME + 1)
 
 
@@ -257,7 +452,7 @@ class LiveNative(ContractCase):
         self.native = _native.probe()
         self.assertIsNotNone(self.native)
         self.assertTrue(dispatch.native_available())
-        self.attach = dispatch.impl("spsc_ring")
+        self.attach = self.native.NativeSpscRing.attach
 
     def test_resize_during_native_read(self):
         """AT-W31A-03. Both the open handle and a surviving lease pin the mapping."""
@@ -315,10 +510,10 @@ class LiveNative(ContractCase):
         self.assertIsNone(sink.try_pop())
         for i in range(4):
             self.assertEqual(source.push(1, bytes([i])), i)
-        self.assertEqual(sink.try_pop(), (0, 1, b"\0"))
+        self.assertEqual(sink.try_pop(), (0, 1, 1, b"\0"))
         first = sink.pop_lease()
         self.assertEqual((first.seq, first.epoch, first.kind), (1, 1, 1))
-        self.assertEqual(sink.try_pop(), (2, 1, b"\2"))
+        self.assertEqual(sink.try_pop(), (2, 1, 1, b"\2"))
         last = sink.pop_lease()
         with memoryview(last) as data:
             self.assertEqual(data.tobytes(), b"\3")
@@ -353,6 +548,8 @@ class LiveNative(ContractCase):
         buf = initialized()
         writer = self.attach(buf, "producer")
         self.assertEqual(writer.try_push(2, b"csl"), 0)
+        self.assertGreater(struct.unpack_from("<Q", buf, 88)[0], 0)
+        buf[88:96] = bytes(8)
         self.assertEqual(buf[:len(golden)], golden)
         writer.close()
 
@@ -380,6 +577,46 @@ class LiveNative(ContractCase):
                     reader.close()
                     writer.close()
 
+    def test_native_epoch_and_heartbeat(self):
+        buf = initialized()
+        ring = self.attach(buf, "both")
+        self.assertEqual(ring.advance_prod_epoch(), 2)
+        self.assertEqual(ring.try_push(2, b"x"), 0)
+        self.assertEqual(ring.try_pop(), (0, 2, 2, b"x"))
+        first = struct.unpack_from("<Q", buf, 152)[0]
+        self.assertGreater(first, 0)
+        self.assertEqual(ring.advance_epoch(), 3)
+        self.assertEqual(ring.advance_cons_epoch(), 2)
+        self.assertEqual(ring.advance_cons_epoch(), 3)
+        self.assertEqual(ring.try_push(1, b"y"), 1)
+        with ring.pop_lease() as lease:
+            self.assertEqual(lease.epoch, 3)
+            self.assertEqual(struct.unpack_from("<Q", buf, 152)[0], first)
+        self.assertGreaterEqual(struct.unpack_from("<Q", buf, 152)[0], first)
+        self.assertTrue(ring.retire(2))
+        ring.close()
+
+    def test_native_snapshot_admission(self):
+        buf = initialized()
+        struct.pack_into("<QII", buf, 192, 2, 0xffffffff, 3)
+        reader = self.attach(buf, "consumer")
+        self.assertEqual(reader.pins(), (0xffffffff, 3))
+        self.assertIsNone(reader.try_pop())
+        self.check_error("E_RING_PIN_LEAK", reader.close)
+        del reader
+        buf = initialized()
+        edge = wire.MAX_CURSOR - 64
+        struct.pack_into("<QQ", buf, 64, edge, 2**64 - 1)
+        struct.pack_into("<Q", buf, 128, edge - wire.MIN_DATA_LEN)
+        writer = self.attach(buf, "producer")
+        self.assertIsNone(writer.try_push(1, bytes(33)))
+        struct.pack_into("<Q", buf, 128, edge)
+        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, bytes(33))
+        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
+        struct.pack_into("<Q", buf, 64, wire.MAX_CURSOR)
+        self.check_error("E_RING_EXHAUSTED", writer.try_push, 1, b"")
+        writer.close()
+
     def test_ring_admission_and_integrity(self):
         for pos in (0, 8, 12, 16, 20, 24, 32, 56, 60, 96, 160, 216, 255):
             buf = initialized()
@@ -397,6 +634,8 @@ class LiveNative(ContractCase):
         self.assertIsNone(ring.try_push(2, bytes(FRAME)))
         buf[wire.DATA_OFF + 32] ^= 1
         self.check_error("E_RING_CRC", ring.try_pop)
+        self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_DEAD)
+        self.check_error("E_RING_DEAD", ring.pop_lease)
         self.assertEqual(struct.unpack_from("<Q", buf, 128)[0], 0)
         ring.close()
 
@@ -419,6 +658,7 @@ class LiveNative(ContractCase):
         seal = buf[start:start + 24] + buf[start + 32:start + 65]
         struct.pack_into("<I", buf, start + 24, wire.mask_crc32c(wire.crc32c(seal)))
         self.check_error("E_RING_FRAME_CORRUPT", reader.try_pop)
+        self.assertEqual(struct.unpack_from("<Q", buf, 208)[0], wire.STATE_DEAD)
         reader.close()
         writer.close()
 
@@ -448,7 +688,8 @@ class LiveNative(ContractCase):
                 if (worker + step) % 2:
                     item = consumer.try_pop()
                     self.assertIsNotNone(item)
-                    seq, kind, payload = item
+                    seq, epoch, kind, payload = item
+                    self.assertEqual(epoch, 1)
                 else:
                     with consumer.pop_lease() as item, memoryview(item) as view:
                         seq, kind, payload = item.seq, item.kind, view.tobytes()
@@ -507,6 +748,28 @@ class LiveNative(ContractCase):
         self.assertEqual(ring.pins(), (0, 0))
         ring.close()
 
+    def test_cbor_refusals(self):
+        for obj, error in (
+            ({1: 1}, "KEY"), ({"\ud800": False}, "KEY"), ("\ud800", "SYNTAX"),
+            (object(), "SYNTAX"), (Differential.nested(65), "DEPTH"), (2**60, "INT_RANGE"),
+            (0.5, "FLOAT"), ("x" * 262144, "SIZE"),
+        ):
+            self.check_error("E_CBOR_" + error, self.native.cbor_canonicalize, obj)
+
+    def test_guarded_inputs(self):
+        for n in (FRAME, FRAME + 1, FRAME + 64):
+            data = bytearray(n)
+            self.assertEqual(self.native.crc32c_masked(data), wire.mask_crc32c(wire.crc32c(data)))
+            self.assertEqual(len(self.native.blake3_hash(data)), 32)
+            data.clear()
+        self.check_error("E_ALLOC_BOUND", self.native.crc32c_masked, bytes(FRAME + 65))
+        key = bytes(32)
+        ring = self.attach(initialized(key), "both", key)
+        payload = b"z" * FRAME
+        self.assertEqual(ring.try_push(1, payload), 0)
+        self.assertEqual(ring.try_pop(), (0, 1, 1, payload))
+        ring.close()
+
     def test_blake3_known_answer(self):
         hash_bytes = self.native.blake3_hash
         self.assertEqual(hash_bytes(b"").hex(), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
@@ -520,17 +783,39 @@ class LiveNative(ContractCase):
         script = """
 import os, sys
 import csl_recursion_native as ext
+sys.path.insert(0, sys.argv[1])
+from recursion_core.plugin_security import _native_dispatch as dispatch
+from recursion_core.plugin_host import shm_ring as wire
+buf = bytearray(wire.DATA_OFF + wire.MIN_DATA_LEN)
+wire.ShmRing.create(buf).close()
+assert ext.is_fork_poisoned() is False
 child = os.fork()
 if child == 0:
+    assert ext.is_fork_poisoned() is True
+    os.environ.update(RECURSION_NATIVE="auto", RECURSION_NATIVE_SHADOW="1")
+    assert dispatch.native_available() is False
+    assert dispatch.impl("crc32c_masked")(b"") == 0xA282EAD8
+    ring = dispatch.impl("spsc_ring")(buf, "both")
+    assert ring._native is None
+    ring.push(2, b"child")
+    assert ring.pop().data == b"child"
+    ring.close()
+    os.environ["RECURSION_NATIVE"] = "1"
+    try:
+        dispatch.impl("crc32c_masked")
+    except dispatch.NativeDispatchError as exc:
+        assert exc.code == "E_NATIVE_FORK_POISONED"
+    else:
+        os._exit(3)
     try:
         ext.crc32c_masked(b"child")
     except RuntimeError as exc:
-        os._exit(0 if "E_NATIVE_FORK_POISONED" in str(exc) else 2)
+        os._exit(0 if exc.code == "E_NATIVE_FORK_POISONED" and exc.code in str(exc) else 2)
     os._exit(1)
 assert os.waitpid(child, 0)[1] == 0
 assert ext.crc32c_masked(b"") == 0xA282EAD8
 """
-        subprocess.run([sys.executable, "-X", "utf8", "-B", "-c", script], timeout=30, check=True)
+        subprocess.run([sys.executable, "-X", "utf8", "-B", "-c", script, str(CORE)], timeout=30, check=True)
 
 
 if __name__ == "__main__":

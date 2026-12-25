@@ -230,7 +230,7 @@ impl RingState {
         if !Self::is_pow2(self.capacity)
             || !(MIN_CAPACITY..=MAX_CAPACITY).contains(&self.capacity)
             || c.tail > c.head
-            || c.head >= MAX_CURSOR
+            || c.head > MAX_CURSOR
             || c.head - c.tail > self.capacity
             || c.tail & (REC_ALIGN - 1) != 0
             || c.cons_seq > c.prod_seq
@@ -288,8 +288,25 @@ impl RingState {
         if c.prod_epoch <= c.retire_epoch {
             return Err(RingError::StaleEpoch);
         }
+        Self::plan(self.capacity, c, payload_bytes, has_tag)
+    }
+
+    /// Planning from a live writer snapshot uses only the published tail.
+    /// The consumer can update its sequence before releasing that cursor.
+    pub fn plan(
+        capacity: u64, c: Counters, payload_bytes: usize, has_tag: bool,
+    ) -> Result<Option<Reservation>, RingError> {
+        if c.head >= MAX_CURSOR {
+            return Err(RingError::Exhausted);
+        }
+        if !capacity.is_power_of_two() || !(MIN_CAPACITY..=MAX_CAPACITY).contains(&capacity) {
+            return Err(RingError::Geometry);
+        }
+        if c.tail > c.head || c.head - c.tail > capacity || (c.head | c.tail) & (REC_ALIGN - 1) != 0 {
+            return Err(RingError::Corrupt);
+        }
         let total_bytes = record_size(payload_bytes, has_tag)? as u64;
-        let remaining = self.capacity - (c.head & (self.capacity - 1));
+        let remaining = capacity - (c.head & (capacity - 1));
         let pad_bytes = if remaining < total_bytes {
             remaining
         } else {
@@ -297,18 +314,18 @@ impl RingState {
         };
         let start = c.head + pad_bytes;
         let end = start + total_bytes;
-        if end - c.tail > self.capacity {
+        if end - c.tail > capacity {
             return Ok(None);
         }
         let seq = c
             .prod_seq
             .checked_add(u64::from(pad_bytes != 0))
             .ok_or(RingError::Exhausted)?;
-        if end >= MAX_CURSOR || seq == u64::MAX {
+        if start >= MAX_CURSOR || seq == u64::MAX {
             return Err(RingError::Exhausted);
         }
         Ok(Some(Reservation {
-            offset: start & (self.capacity - 1),
+            offset: start & (capacity - 1),
             total_bytes,
             pad_bytes,
             seq,
@@ -608,7 +625,19 @@ mod tests {
         let mut ring = RingState::new(MIN_CAPACITY, 1)?;
         let edge = MAX_CURSOR - REC_ALIGN;
         ring.recover(edge, edge / REC_ALIGN, 2)?;
+        let mut full = ring.counters();
+        full.tail = edge - MIN_CAPACITY;
+        full.prod_seq = u64::MAX;
+        assert_eq!(RingState::plan(MIN_CAPACITY, full, 33, false), Ok(None));
+        assert_eq!(ring.push(33, false), Err(RingError::Exhausted));
+        assert!(ring.push(0, false)?.is_some());
+        assert_eq!(ring.counters().head(), MAX_CURSOR);
+        assert!(ring.ring_inv());
         assert_eq!(ring.push(0, false), Err(RingError::Exhausted));
+        ring.pop(64, edge / REC_ALIGN, 2)?;
+        assert!(ring.ring_inv());
+        let mut ring = RingState::new(MIN_CAPACITY, 1)?;
+        ring.recover(edge, edge / REC_ALIGN, 2)?;
         ring.mark_dead();
         ring.drain();
         assert_eq!(ring.reserve(1, false), Err(RingError::Dead));

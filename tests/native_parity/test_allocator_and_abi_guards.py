@@ -84,6 +84,13 @@ class SourceGuards(unittest.TestCase):
         bans = tomllib.loads((NATIVE / "deny.toml").read_text("ascii"))["bans"]
         names = {row["crate"] for row in bans["deny"]}
         self.assertLessEqual({"mimalloc", "libmimalloc-sys", "jemallocator", "tikv-jemallocator"}, names)
+        wrappers = {row["crate"]: set(row["wrappers"]) for row in bans["deny"] if "wrappers" in row}
+        self.assertEqual(wrappers, {
+            "pyo3": {"csl-recursion-native"},
+            "pyo3-ffi": {"pyo3"},
+            "pyo3-macros": {"pyo3"},
+            "pyo3-macros-backend": {"pyo3-macros"},
+        })
         for path in [*NATIVE.rglob("Cargo.toml"), *NATIVE.rglob("Cargo.lock")]:
             with self.subTest(path=path.name):
                 self.assertNotRegex(path.read_text("ascii"), r"(?i)mimalloc|jemalloc|snmalloc")
@@ -176,12 +183,18 @@ class SourceGuards(unittest.TestCase):
               patch.object(_native, "probe", return_value=object()),
               patch.object(_native, "free_threaded_build", return_value=True),
               patch.object(sys, "_is_gil_enabled", return_value=True, create=True)):
-            with self.assertRaisesRegex(dispatch.NativeDispatchError, "E_FT_GIL_REENABLED"):
-                dispatch.native_available()
-            self.assertTrue(dispatch._GIL_REENABLED)
-            self.assertFalse(dispatch.native_available())
-            with self.assertRaisesRegex(dispatch.NativeDispatchError, "E_FT_GIL_REENABLED"):
-                dispatch.impl("crc32c_masked")
+            with self.assertLogs(dispatch.__name__, level="ERROR") as logs:
+                self.assertIs(dispatch.native_available(), False)
+                self.assertTrue(dispatch._GIL_REENABLED)
+                self.assertIs(dispatch.native_available(), False)
+                self.assertEqual(dispatch.impl("crc32c_masked")(b""), 0xA282EAD8)
+                with patch.dict(os.environ, RECURSION_NATIVE="1"):
+                    self.assertIs(dispatch.native_available(), False)
+                    for name in ("crc32c_masked", "spsc_ring"):
+                        with self.assertRaisesRegex(dispatch.NativeDispatchError, "E_FT_GIL_REENABLED"):
+                            dispatch.impl(name)
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("E_FT_GIL_REENABLED", logs.output[0])
 
 
 @unittest.skipUnless(HAS_NATIVE or REQUIRE_NATIVE, "compiled extension absent")
@@ -209,7 +222,7 @@ class BinaryGuards(unittest.TestCase):
             if _native.free_threaded_build():
                 env = os.environ.copy()
                 env.pop("PYTHON_GIL", None)
-                command = [sys.executable, "-X", "utf8", "-B", "-X", "gil=0", "-W", "error::RuntimeWarning",
+                command = [sys.executable, "-X", "utf8", "-B", "-W", "error::RuntimeWarning",
                            "-c", "import sys, csl_recursion_native; assert sys._is_gil_enabled() is False"]
                 subprocess.run(command, env=env, check=True, timeout=60)
                 with (patch.object(sys, "_is_gil_enabled", return_value=True),

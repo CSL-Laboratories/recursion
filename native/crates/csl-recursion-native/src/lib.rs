@@ -61,7 +61,8 @@ statuses!(
 #[pymodule(gil_used = false)]
 fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     alloc_guard::register_fork_guard();
-    alloc_guard::ensure_not_forked()?;
+    alloc_guard::ensure_not_forked(m.py())?;
+    m.add_function(wrap_pyfunction!(alloc_guard::is_fork_poisoned, m)?)?;
     m.add("BUILD_TAG", BUILD_TAG)?;
     m.add("NATIVE_VERSION", NATIVE_VERSION)?;
     m.add("MAX_FRAME_BYTES", MAX_FRAME_BYTES)?;

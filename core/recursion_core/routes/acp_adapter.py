@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Iterator, Mapping
@@ -9,9 +10,7 @@ from dataclasses import dataclass, field, replace
 
 from recursion_core.fleet import wire_admission as wire
 from recursion_core.routes import claude_code, codex, contract as c
-from recursion_core.routes.local_serving_guard import (
-    E_ROUTE_DUAL_CONSTRAINT, LocalServingGuardError, check_dual_constraint,
-)
+from recursion_core.routes.local_serving_guard import E_ROUTE_DUAL_CONSTRAINT, LocalServingGuardError, check_dual_constraint
 
 ADMITTED_PROTOCOL_VERSIONS = frozenset({1, 2})
 E_ACP_STATELESS_CAUSAL = "E_ACP_STATELESS_CAUSAL"
@@ -71,7 +70,7 @@ def frame_result(process, rid, tr, events, adapter=None, model=""):
     if engine == "codex":
         turn = (frame.get("params") or {}).get("turn") or {}
         if turn.get("status") == "completed":
-            return c.result(rid, None, text="", events=events)
+            return c.result(rid, None, text=tr.text, events=events)
         error = turn.get("error")
         return codex._classify_error(rid, error if isinstance(error, dict) else {}, None, events, model)
     text = frame.get("result", tr.stop_reason)
@@ -147,22 +146,25 @@ def codex_live_postflight(adapter, request, rid, res):
 def run_codex_fleet(adapter, frames, *, exit_code=0, admission=None, approval_handler=None, blackboard_lease=None,
                     blackboard=None, arbitration=None, candidate_id=None):
     decision = wire.verify_admission(admission or adapter._admission, adapter.engine)
-    terminal, turn = None, None
+    terminal, turn, parts = None, None, []
     for frame in wire.cli_frames(frames):
         method, params = frame.get("method"), frame.get("params", {})
         if method == wire.CODEX_TERMINAL and "id" not in frame:
-            terminal = frame
-            turn = params.get("turn") if isinstance(params, dict) else None
+            terminal, turn = frame, params.get("turn") if isinstance(params, dict) else None
             break
-        if isinstance(method, str) and method in wire.CODEX_APPROVALS and "id" in frame:
+        if "id" not in frame and method == "item/completed" and isinstance(params, dict):
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        elif isinstance(method, str) and method in wire.CODEX_APPROVALS and "id" in frame:
             adapter._fleet_approval(frames, frame, approval_handler)
     valid = isinstance(turn, dict) and turn.get("status") in ("completed", "failed", "interrupted")
     result = wire.evaluate_terminal_invariant(terminal, valid, exit_code)
-    body = dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=result.ok)
+    succeeded = result.ok and turn["status"] == "completed"
+    body = dict(schema_epoch=decision.schema_epoch, exit_code=exit_code, ok=succeeded)
     adapter._publish_result(blackboard or adapter._blackboard, blackboard_lease, body,
-                            arbitration or adapter._arbitration, result.ok and turn["status"] == "completed",
-                            candidate_id)
-    return result
+                            arbitration or adapter._arbitration, succeeded, candidate_id)
+    return replace(result, text="".join(parts)) if succeeded and parts else result
 
 
 def _initialize(version):
@@ -170,7 +172,6 @@ def _initialize(version):
 
 
 def probe_capabilities(anchored, adapter_name, pinned_schema_epoch, runner, handshake_fn, timeout_s):
-    import hashlib
     stage = wire.E_WIRE_VERSION
     try:
         if runner:
@@ -229,9 +230,8 @@ def probe_stdio(path, adapter_name, timeout_s, *, version=False):
         def run(args, request=None):
             data = "" if request is None else json.dumps(request) + "\n"
             anchored.verify_unchanged()
-            result = subprocess.run([anchored.exec_path, *args], pass_fds=anchored.pass_fds, input=data,
-                                    capture_output=True, encoding="utf-8", env=env, cwd=scratch,
-                                    timeout=timeout_s, check=True)
+            result = subprocess.run([anchored.exec_path, *args], pass_fds=anchored.pass_fds, input=data, check=True,
+                                    capture_output=True, encoding="utf-8", env=env, cwd=scratch, timeout=timeout_s)
             anchored.verify_unchanged()
             return result.stdout
 
@@ -363,7 +363,6 @@ class AcpAdapter:
         result = self._result(session, 1)
         session.protocol_version = _check_version(result.get("protocolVersion"))
         if self.pinned_schema_epoch:
-            import hashlib
             caps = result.get("schema", result.get("agentCapabilities", result.get("capabilities", result)))
             session.schema_epoch = hashlib.sha256(wire._canonicalize_bytes(caps)).hexdigest()
             if session.schema_epoch != self.pinned_schema_epoch:
@@ -449,5 +448,4 @@ class AcpAdapter:
                  and "error" not in frame and "method" not in frame and isinstance(frame.get("result"), dict)
                  and bool(s.stop_reason) and frame["result"].get("stopReason") == s.stop_reason)
         result = wire.evaluate_terminal_invariant(frame, valid, s.exit_code)
-        return wire.TerminalResult(result.ok, result.exit_code, result.terminal_frame,
-                                   s.stop_reason if valid else "", result.error_code)
+        return replace(result, stop_reason=s.stop_reason if valid else "")

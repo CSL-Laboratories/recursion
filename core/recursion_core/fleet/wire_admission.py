@@ -102,6 +102,7 @@ class TerminalResult:
     stop_reason: str = ""
     error_code: str | None = None
     limit: dict | None = None
+    text: str = ""
 
 
 @dataclass(frozen=True)

@@ -24,21 +24,17 @@ from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, FakeProcess, request
 from recursion_core.routes.tests.fakes import claude_error, claude_limit, claude_ok, codex_script
 
-
 SLOT = wire.SpawnSlot("one", workdir="work")
 TURN = wire.TurnInput("t", "summarize")
 CLAUDE_DONE = {"type": "result", "subtype": "success"}
 CODEX_DONE = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
 ROUTE_ARGS = (None, lambda: 0, None, {})
 
-
 def reply(number, **result):
     return dict(jsonrpc="2.0", id=number, result=result)
 
-
 def handshake(version=2):
     return [reply(1, protocolVersion=version, agentCapabilities=SCHEMA), reply(2, sessionId="s")]
-
 
 class Frames(list):
     def __init__(self, *messages):
@@ -47,7 +43,6 @@ class Frames(list):
 
     def respond(self, message):
         self.responses.append(message)
-
 
 class ConstraintTests(unittest.TestCase):
     def setUp(self):
@@ -74,12 +69,10 @@ class ConstraintTests(unittest.TestCase):
         self.assertTrue(session.prompted)
 
     def test_stateless_mcp_causal_bus_refused(self):
-        for changes in (
-            {}, dict(session_id=None), dict(session_id=""), dict(session_id=" "),
-            dict(session_id="other"), dict(session_id="s", stateless=True),
-            dict(session_id="s", body=dict(self.body, stateless=True)),
-            dict(session_id="s", transport_kind="tcp_public"),
-        ):
+        for changes in ({}, dict(session_id=None), dict(session_id=""), dict(session_id=" "),
+                        dict(session_id="other"), dict(session_id="s", stateless=True),
+                        dict(session_id="s", body=dict(self.body, stateless=True)),
+                        dict(session_id="s", transport_kind="tcp_public")):
             with self.subTest(changes=changes):
                 options = dict(headers=self.headers, body=self.body) | changes
                 with self.assertRaises(acp.AcpError) as caught:
@@ -115,7 +108,6 @@ class ConstraintTests(unittest.TestCase):
                 headers = {key.lower(): value for key, value in self.headers.items()}
                 self.assertEqual(validate(headers, self.body, session_id="s", transport_kind=kind), self.body)
 
-
 class ApprovalCase(unittest.TestCase):
     def setUp(self):
         self.key = signing.signing_backend()[0].generate()
@@ -125,13 +117,10 @@ class ApprovalCase(unittest.TestCase):
 
     def approve(self, document):
         self.assertEqual(document["schema"], "csl.effect-card/v1")
-        card = effect_card.verify(
-            effect_card.jcs_bytes(document),
-            trusted_proposers={"agent:wire": ("ed25519", public_key(self.key))},
-        )
+        card = effect_card.verify(effect_card.jcs_bytes(document),
+                                  trusted_proposers={"agent:wire": ("ed25519", public_key(self.key))})
         self.cards.append(card)
         return "approve"
-
 
 class SessionTests(ApprovalCase):
     def test_v1_v2_full_lifecycle_and_permission_response(self):
@@ -170,10 +159,8 @@ class SessionTests(ApprovalCase):
         self.assertEqual(len(self.cards), 2)
 
     def test_denial_never_selects_an_allow_option(self):
-        for options, expected in (
-            ([dict(kind="allow_once", optionId="yes")], dict(outcome="cancelled")),
-            ([dict(kind="reject_once", optionId="no")], dict(outcome="selected", optionId="no")),
-        ):
+        for options, expected in (([dict(kind="allow_once", optionId="yes")], dict(outcome="cancelled")),
+                                  ([dict(kind="reject_once", optionId="no")], dict(outcome="selected", optionId="no"))):
             request = dict(jsonrpc="2.0", id=7, method="session/request_permission", params=dict(options=options))
             adapter = acp.AcpAdapter([*handshake(), request, reply(3, stopReason="cancelled")])
             session = adapter.start(SLOT)
@@ -307,7 +294,6 @@ class SessionTests(ApprovalCase):
             with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_ADMISSION):
                 acp.AcpAdapter([bad]).start(SLOT)
 
-
 class TerminalTests(unittest.TestCase):
     @staticmethod
     def drive_acp(frames, *, exit_code):
@@ -325,8 +311,7 @@ class TerminalTests(unittest.TestCase):
         for drive, terminal, nonterminal in (
             (self.drive_acp, reply(3, stopReason="end_turn"), reply(3, stopReason="")),
             (claude.drive_duplex, CLAUDE_DONE, {"type": "assistant"}),
-            (codex.drive_fleet, CODEX_DONE, dict(method="turn/completed", params={"turn": {"status": "inProgress"}})),
-        ):
+            (codex.drive_fleet, CODEX_DONE, dict(method="turn/completed", params={"turn": {"status": "inProgress"}}))):
             with self.subTest(drive=drive.__name__):
                 result = drive([terminal], exit_code=0)
                 self.assertTrue(result.ok)
@@ -348,7 +333,6 @@ class TerminalTests(unittest.TestCase):
             with self.assertRaises(wire.WireAdmissionError) as caught:
                 CodexAdapter(**kwargs)
             self.assertEqual(caught.exception.code, wire.E_WIRE_REMOVED_SURFACE)
-
 
 class RouteIntegrationTests(ApprovalCase):
     def test_claude_permission_quota_and_airlock(self):
@@ -395,8 +379,7 @@ class RouteIntegrationTests(ApprovalCase):
         adapter = CodexAdapter(*ROUTE_ARGS, admission=ticket, blackboard=board, arbitration=oracles.append)
         for command, patch, answer in (
             ("execCommandApproval", "applyPatchApproval", "approved"),
-            ("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "accept"),
-        ):
+            ("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "accept")):
             frames = Frames(dict(id=1, method=command, params=dict(cwd="work", command="test")),
                             dict(id=2, method=patch, params=dict(cwd="work", file="a")), CODEX_DONE)
             result = adapter.drive_fleet(frames, approval_handler=self.approve, blackboard_lease=lease)
@@ -420,7 +403,6 @@ class RouteIntegrationTests(ApprovalCase):
             adapter.drive_fleet([CODEX_DONE])
         self.assertEqual(board.read_since(), entries)
         self.assertEqual(len(oracles), 2)
-
 
 class LiveRouteTests(unittest.TestCase):
     def setUp(self):
@@ -581,13 +563,11 @@ class LiveRouteTests(unittest.TestCase):
         ticket = wire.FleetAdmissionController().admit_turn("claude_code")
         adapter = ClaudeCodeAdapter(*self.args, admission=ticket, wall_clock=self.clock)
         error = dict(type="result", is_error=True)
-        for frames, expected in (
-            (claude_error("boom"), c.ENGINE_ERROR),
-            ([dict(error, error="authentication_failed")], c.AUTH_FAILED),
-            ([dict(error, api_error_status=401)], c.AUTH_FAILED),
-            (claude_error("quota"), c.SHORT_FAULT),
-            ([dict(error, api_error_params=dict(rate_limit_info={}))], c.PLAN_LIMIT),
-        ):
+        for frames, expected in ((claude_error("boom"), c.ENGINE_ERROR),
+                                 ([dict(error, error="authentication_failed")], c.AUTH_FAILED),
+                                 ([dict(error, api_error_status=401)], c.AUTH_FAILED),
+                                 (claude_error("quota"), c.SHORT_FAULT),
+                                 ([dict(error, api_error_params=dict(rate_limit_info={}))], c.PLAN_LIMIT)):
             with self.subTest(frames=frames):
                 self.launcher.scripts.append([])
                 res = adapter.run(dict(request(), duplex_frames=frames), self.deadline)
@@ -611,8 +591,7 @@ class LiveRouteTests(unittest.TestCase):
             ([dict(type="result", is_error=False)], c.ENGINE_ERROR, 2, 0),
             ([rejected, dict(CLAUDE_DONE, is_error=False)], None, 2.5, 0),
             ([dict(error, error="rate_limit")], c.PLAN_LIMIT, 1, now),
-            ([dict(error, error="rate_limit", retry_after_s=30)], c.PLAN_LIMIT, 1, now),
-        ):
+            ([dict(error, error="rate_limit", retry_after_s=30)], c.PLAN_LIMIT, 1, now)):
             for live in (True, False):
                 with self.subTest(frames=frames, live=live):
                     broker = quota.QuotaBroker(clock=self.clock)
@@ -648,18 +627,45 @@ class LiveRouteTests(unittest.TestCase):
         self.assertFalse(adapter.drive_duplex([rejected], exit_code=9, quota_key="key").ok)
         self.assertEqual(broker.state("key"), initial)
 
+    def test_codex_fleet_answer_and_outcome_match_live_rpc(self):
+        def item(text, kind="agentMessage"):
+            return dict(method="item/completed", params=dict(item=dict(type=kind, text=text)))
+        notes = [item("first "), item("ignore", "commandExecution"), dict(item("request"), id=0), item(42)]
+        adapter = CodexAdapter(*self.args, admission=wire.FleetAdmissionController().admit_turn("codex"))
+        board, oracles, req = self.enterContext(blackboard.Blackboard()), [], request(engine="codex")
+        fleet = dict(req, blackboard=board, blackboard_lease=board.issue_lease("agent:a"), arbitration=oracles.append)
+        cases = (("completed", {}, None), ("failed", {}, c.ENGINE_ERROR), ("interrupted", {}, c.ENGINE_ERROR),
+                 ("failed", dict(codexErrorInfo="usageLimitExceeded"), c.PLAN_LIMIT),
+                 ("failed", dict(codexErrorInfo="unauthorized"), c.AUTH_FAILED),
+                 ("failed", dict(message="quota"), c.SHORT_FAULT))
+        for status, error, code in cases:
+            with self.subTest(status=status, error=error):
+                frames = codex_script(text="last", notes=notes, turn=dict(status=status, error=error)) + [item("late")]
+                self.launcher.scripts.extend([frames, []])
+                live, tr = adapter.run(req, self.deadline), adapter.drive_fleet(frames)
+                res = adapter.run(dict(fleet, fleet_frames=frames), self.deadline)
+                self.assertEqual((live["code"], res["code"]), (code, code))
+                self.assertEqual((live["text"], tr.text, res["text"]), ("first last" if code is None else "",) * 3)
+        res = adapter.drive(None, dict(fleet, fleet_frames=[item("partial")], exit_code=9), self.deadline, [])
+        self.assertEqual((res["code"], res["text"]), (c.ENGINE_ERROR, ""))
+        with self.assertRaisesRegex(wire.WireAdmissionError, wire.E_WIRE_EXIT_AFTER_TERMINAL):
+            adapter.drive(None, dict(fleet, fleet_frames=[CODEX_DONE], exit_code=9, blackboard_lease=None), self.deadline, [])
+        expected = [code is None for _, _, code in cases] + [False]
+        for entry, oracle, passed in zip(board.read_since(), oracles, expected, strict=True):
+            self.assertEqual(entry["type"], "result")
+            self.assertIs(entry["body"]["ok"], passed)
+            self.assertIs(oracle.passed, passed)
+
     def test_codex_fleet_failures_agree_with_arbitration(self):
         ticket = wire.FleetAdmissionController().admit_turn("codex")
         oracles = []
         adapter = CodexAdapter(*self.args, admission=ticket, arbitration=oracles.append)
-        for turn, expected in (
-            (dict(status="failed"), c.ENGINE_ERROR),
-            (dict(status="failed", error=dict(codexErrorInfo="usageLimitExceeded")), c.PLAN_LIMIT),
-            (dict(status="failed", error=dict(codexErrorInfo="unauthorized")), c.AUTH_FAILED),
-            (dict(status="failed", error=dict(message="quota")), c.SHORT_FAULT),
-            (dict(status="failed", error="invalid"), c.ENGINE_ERROR),
-            (dict(status="interrupted"), c.ENGINE_ERROR),
-        ):
+        for turn, expected in ((dict(status="failed"), c.ENGINE_ERROR),
+                               (dict(status="failed", error=dict(codexErrorInfo="usageLimitExceeded")), c.PLAN_LIMIT),
+                               (dict(status="failed", error=dict(codexErrorInfo="unauthorized")), c.AUTH_FAILED),
+                               (dict(status="failed", error=dict(message="quota")), c.SHORT_FAULT),
+                               (dict(status="failed", error="invalid"), c.ENGINE_ERROR),
+                               (dict(status="interrupted"), c.ENGINE_ERROR)):
             with self.subTest(turn=turn):
                 self.launcher.scripts.append([])
                 frame = dict(method="turn/completed", params=dict(turn=turn))
@@ -667,7 +673,6 @@ class LiveRouteTests(unittest.TestCase):
                 self.assertEqual(res["code"], expected)
                 self.assertEqual(oracles, [arbitration.OracleResult("codex", "wire", False, False)])
                 oracles.clear()
-
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

@@ -602,6 +602,27 @@ class LiveNative(ContractCase):
             lease.release()
         self.assertEqual(struct.unpack_from("<QQ", buf, 128), (wire.MIN_DATA_LEN + 128, 11))
 
+    def test_ring_lease_slice_retry_release(self):
+        buf = initialized()
+        ring = dispatch.impl("spsc_ring")(buf, "both")
+        ring.push(2, b"retryable")
+        lease = ring.pop_lease()
+        s = lease.data[:4]
+        self.assertEqual(bytes(s), b"retr")
+        with self.assertRaises(BufferError):
+            lease.release()
+        self.assertIsNotNone(lease.data)
+        self.assertTrue(lease.data.readonly)
+        self.assertEqual(bytes(lease.data), b"retryable")
+        self.assertEqual(ring.pins_released, 0)
+        self.assertEqual(ring.pins_live, 1)
+        self.assertEqual(ring.tail, 0)
+        s.release()
+        lease.release()
+        lease.release()
+        self.assertEqual((ring.pins_released, ring.pins_live, ring.tail), (1, 0, ring.head))
+        ring.close()
+
     def test_resize_during_native_read(self):
         """AT-W31A-03. Both the open handle and a surviving lease pin the mapping."""
         buf = initialized()

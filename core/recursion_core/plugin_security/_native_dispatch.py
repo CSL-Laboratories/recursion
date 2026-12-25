@@ -2,12 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import logging
-import math
-import os
-import sys
-import threading
+import json, logging, math, os, sys, threading
 from functools import wraps
 from types import FunctionType, SimpleNamespace
 from typing import Any, Callable
@@ -17,8 +12,7 @@ from . import signing
 from .canonical import CANONICAL_PROFILE_JCS as RFC, CANONICAL_PROFILE_V0 as V0, MAX_INT, canonical
 from .errors import Refused
 
-_GIL_REENABLED = False
-_GIL_LOCK = threading.Lock()
+_GIL_REENABLED, _GIL_LOCK = False, threading.Lock()
 _FRAME = 1 << 20
 
 
@@ -48,8 +42,7 @@ def _probe_checked():
     module = None if mode == "0" or _GIL_REENABLED else _native.probe()
     if module is not None and _native.free_threaded_build() and sys._is_gil_enabled() is not False:
         with _GIL_LOCK:
-            first = not _GIL_REENABLED
-            _GIL_REENABLED = True
+            first, _GIL_REENABLED = not _GIL_REENABLED, True
         if first:
             logging.getLogger(__name__).error("E_FT_GIL_REENABLED: GIL enabled on a free-threaded build")
     if not _GIL_REENABLED and not getattr(module, "is_fork_poisoned", lambda: False)():
@@ -224,7 +217,24 @@ def _ring(buf, role="consumer", mac_key=None, **kwargs):
         class ShmRing(wire.ShmRing):
             attach = classmethod(translate(wire.ShmRing.attach.__func__))
 
-        for name in ("push", "_take", "_release", "advance_prod_epoch", "advance_cons_epoch", "retire"):
+            @translate
+            def _release(self, lease):
+                if lease._native is None:
+                    return super()._release(lease)
+                with self._lock:
+                    if lease.data is None:
+                        return
+                    lease.data.release()
+                    lease.data = None
+                    try:
+                        lease._native.release()
+                    except BaseException:
+                        lease.data = memoryview(lease._native).toreadonly()
+                        raise
+                    self.pins_released += 1
+                    self.check_pin_conservation()
+
+        for name in ("push", "_take", "advance_prod_epoch", "advance_cons_epoch", "retire"):
             setattr(ShmRing, name, translate(getattr(wire.ShmRing, name)))
         return ShmRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
 
@@ -247,12 +257,9 @@ def _ring(buf, role="consumer", mac_key=None, **kwargs):
     return PureRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
 
 
-_PURE = {
-    "jcs_canonicalize": _canonicalize, "jcs_parse_strict": _parse,
-    "ed25519_verify_strict": _ed25519, "mldsa65_verify": _mldsa,
-    "crc32c_masked": _crc, "blake3_hash": _hash, "spsc_ring": _ring,
-    "lz4_compress_bounded": _compress, "lz4_decompress_bounded": _decompress,
-}
+_PURE = {"jcs_canonicalize": _canonicalize, "jcs_parse_strict": _parse, "ed25519_verify_strict": _ed25519,
+         "mldsa65_verify": _mldsa, "crc32c_masked": _crc, "blake3_hash": _hash, "spsc_ring": _ring,
+         "lz4_compress_bounded": _compress, "lz4_decompress_bounded": _decompress}
 
 
 def _outcome(fn, args, kwargs):
@@ -274,8 +281,7 @@ def _same(a, b):
 
 def impl(name: str) -> Callable[..., Any]:
     _require(name in _PURE, "E_NATIVE_UNKNOWN_OP", name)
-    pure = _PURE[name]
-    module = _probe_checked()
+    pure, module = _PURE[name], _probe_checked()
     _require(module is not None or dispatch_mode() != "1", "E_NATIVE_REQUIRED", name)
     if module is None or pure is _ring:
         return pure

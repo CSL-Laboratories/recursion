@@ -107,17 +107,4 @@ wheel-exclude = [
     "recursion_core/remote/hand_frames.py",
     "recursion_core/remote/ssh_transport.py",
     "recursion_core/routing/privacy_cost_router.py",
-    # Wave 3A staged subsystems (tested in-repo; promoted once wired into live runtime)
-    "recursion_core/approvals/effect_card.py",
-    "recursion_core/events/plane_a_telemetry.py",
-    "recursion_core/events/plane_b_ledger.py",
-    "recursion_core/events/split_plane.py",
-    "recursion_core/hostos/preexec_seam.py",
-    "recursion_core/plugin_host/shm_ring.py",
-    "recursion_core/plugin_security/_native_dispatch.py",
-    "recursion_core/vfs/cow_darwin.py",
-    "recursion_core/vfs/cow_linux.py",
-    "recursion_core/vfs/cow_substrate.py",
-    "recursion_core/vfs/cow_win32.py",
-    "recursion_core/win32/lpac_pool.py",
 ]

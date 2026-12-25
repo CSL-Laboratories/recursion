@@ -121,6 +121,7 @@ _OUTSIDE_PRINTABLE_ASCII = re.compile(r"[^\x20-\x7e]")
 # overlong still goes through _step.
 _CSI_WHOLE = re.compile(r"\x1b\[[^\x40-\x7e\x18\x1a\x1b]{0,%d}[\x40-\x7e]" % MAX_SEQ)
 _CSI_MARKER = _marker("CSI")
+_LINE_CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
 
 
 def _next_marked(text: str, start: int) -> int:
@@ -164,6 +165,9 @@ class OutputSanitizer:
 
     def _feed_locked(self, chunk: str | bytes) -> str:
         text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
+        if (type(chunk) is bytes and self._state == _GROUND and not self._cr and text.isascii()
+                and text.find("\n", 0, -1) >= 0 and _LINE_CONTROL.search(text) is None):
+            return text
         out: list[str] = []
         i, n = 0, len(text)
         while i < n:

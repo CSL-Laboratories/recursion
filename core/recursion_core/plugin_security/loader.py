@@ -38,6 +38,7 @@ from pathlib import Path
 
 from ._signature_policy import CLASSIFY_ONLY, enforce_signature_policy, validate_signature_policy
 from .errors import Refused
+from .limits import MAX_PQSIG_BYTES
 from .manifest import (
     ENTRY_FILE, RUNTIME_INPROCESS_RETIRING, Grant, Manifest, ReservedEffects, TrustStore,
     _bound_developer_key, effective_permissions, parse_manifest,
@@ -88,6 +89,11 @@ PACKAGE_COMPILED_FILE_PREFIX_TEXT = ("the interpreter keeps its compiled files o
 # The entry (plugin.py) is listed in every version 1 manifest, so needs no exemption. Nothing else is exempt: not
 # a dot-file (no listed path starts with a dot), not __pycache__ (Python imports it in place of checked source).
 PACKAGE_ENVELOPE = ("manifest.json", "manifest.sig")
+# Forward-compatibility reservation (D37A PQ-1): accepted at the package root only, checked for regular
+# file, operator ownership, and <= MAX_PQSIG_BYTES (16 KiB), never read for 1.0 trust decisions.
+RESERVED_PACKAGE_FILES = ("manifest.pqsig",)
+PACKAGE_PQSIG_TOO_LARGE_TEXT = ("%s exceeds the %d-byte limit for a reserved detached signature file, "
+                                "so the plugin was not loaded and none of its code ran.")
 GRANT_UNBOUND_TEXT = ("The grant for this plugin in install.json names no developer key ID (developer_key_id), so the "
                       "plugin was not loaded and none of its code ran. Make the grant again with developer_key_id set "
                       "to this plugin's developer key ID, then load the plugin again.")
@@ -213,6 +219,23 @@ def _compiled_file_prefix() -> str | None:
 
 def _named(rel: str) -> str:
     return rel + "/" if rel else "the plugin's folder"
+
+
+def _verify_reserved_file(tree, path: str, max_bytes: int) -> None:
+    """Verify a reserved top-level envelope file (such as ``manifest.pqsig``) without reading its bytes."""
+    try:
+        fd = tree.open_file(path)
+    except OSError as exc:
+        _refuse_out_of_files(exc)
+        raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not _owned_by_operator(info):
+            raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
+        if info.st_size > max_bytes:
+            raise Refused("package_pqsig_too_large", PACKAGE_PQSIG_TOO_LARGE_TEXT % (path, max_bytes))
+    finally:
+        os.close(fd)
 
 
 class _FolderTree:
@@ -518,6 +541,9 @@ def _verify_package(directory: Path | int | _Win32PackageSnapshot, files: tuple,
                 child = rel + "/" + name if rel else name
                 if child in listed or (not rel and name in PACKAGE_ENVELOPE):
                     out.append((name, False))
+                    continue
+                if not rel and name in RESERVED_PACKAGE_FILES:
+                    _verify_reserved_file(tree, child, MAX_PQSIG_BYTES)
                     continue
                 try:
                     out.append((name, tree.is_folder(child)))

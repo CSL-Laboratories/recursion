@@ -1,0 +1,43 @@
+{
+  "schema": "csl.toolchains/v1",
+  "provenance": "Sentry, Linux x86-64, December 2026. Rust stable for Verus, beta for Kani, nightly for Miri.",
+  "attestation": "Match the archive digests, extracted Verus and Z3 binaries, TLC jar and source revisions to these pins before live checks.",
+  "verus": {
+    "version": "0.2026.12.20.7c69201",
+    "git_rev": "7c69201dc9760da87be2306d74fc2f281a4fbf50",
+    "archive_sha256": "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365",
+    "binary_sha256": "e3ae645e2621ca57ad29425dbd440fde8ea6e9616b051daf8d08951849530cb8",
+    "z3": {
+      "version": "4.16.0",
+      "sha256": "e583c4186a45e72411fa2cb2048401eed03f0f8e5f24694676a8f6271a50b765"
+    }
+  },
+  "kani": {
+    "version": "0.69.0",
+    "archive_sha256": "1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35",
+    "cbmc": "6.11.0",
+    "solvers": ["cadical", "kissat"]
+  },
+  "soteria_rust": {
+    "version": "0.2.3",
+    "git_rev": "14d5a1166b763538ca758571b9c0623845b730d1",
+    "aliasing_model": "tree-borrows",
+    "status": "deferred_to_miri_tree_borrows",
+    "waiver": "Miri -Zmiri-tree-borrows on pinned nightly-2026-12-22 is the live executed aliasing verifier; soteria-rust has no prebuilt Linux CI binary and emits no synthetic A7 observations."
+  },
+  "rust": {
+    "stable": "1.100.1",
+    "beta": "beta-2026-12-22",
+    "nightly": "nightly-2026-12-22"
+  },
+  "tla": {
+    "tla2tools_version": "v1.8.0",
+    "tla2tools_sha256": "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1",
+    "java": "21"
+  },
+  "waivers": {
+    "z3": "Verus 0.2026.12.20 bundles Z3 4.16.0 (latest upstream release as of Dec 2026; supersedes draft >=5.0 placeholder).",
+    "rust": "Rust 1.100.1 stable (Verus), beta-2026-12-22 (Kani 0.69.0), and nightly-2026-12-22 (Miri Tree Borrows) match live Sentry and CI pins.",
+    "soteria_rust": "Deferred to Miri -Zmiri-tree-borrows on nightly-2026-12-22 until prebuilt soteria-rust binaries ship; never faked in A7."
+  }
+}

@@ -51,7 +51,10 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.hostos.persistence import (

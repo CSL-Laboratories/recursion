@@ -19,6 +19,9 @@ from typing import Any
 import weakref
 
 from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_options import (
+    MAX_SOCKET_PATH_LEN, McpInjectionError, _has_bad_chars, validate_socket_path,
+)
 
 _FS_NAMES = frozenset((
     "check_gemini_system_settings_absent", "check_grok_home_absent", "cleanup_ephemeral_paths",
@@ -68,7 +71,6 @@ MCP_ENV_KEYS = (ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXT
 
 MCP_SERVER_NAME = "recursion"
 MCP_MODULE = "recursion_core.control.mcp"
-MAX_SOCKET_PATH_LEN = 4096
 MAX_ENV_VALUE_LEN = 4096
 
 SUPPORTED_ENGINES = frozenset({
@@ -84,11 +86,9 @@ _ENGINE_INJECTION_MODES = MappingProxyType({
     "hermes": "structured_env", "devin": "structured_env",
 })
 
-_CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f" + chr(0xD800) + "-" + chr(0xDFFF) + r"]")
 _SAFE_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SAFE_ENGINE_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _EPHEMERAL_DIR_NAME = re.compile(r"^recursion-mcp-[0-9a-f]{24}$")
-_WIN_PIPE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SECRET_KEY_RE = re.compile(
     r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL|COOKIE|"
     r"BEARER|PRIVATE|SIGNING|CERT|SESSION|PAT|APIKEY|OAUTH)(?:$|_)",
@@ -110,13 +110,6 @@ _ALLOWED_STATIC_ENV_KEYS = frozenset({
 def injection_mode_for(engine: str) -> str:
     """Return the active MCP carrier mode for ``engine``."""
     return _ENGINE_INJECTION_MODES.get(engine, "structured_env")
-
-
-class McpInjectionError(c.RouteError):
-    """Typed fail-closed refusal raised during MCP config preparation or validation."""
-
-    def __init__(self, detail: str, *, code: str = c.LAUNCH_REFUSED) -> None:
-        super().__init__(code, detail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,41 +159,6 @@ class McpServerSpec:
     def command_json(self) -> str:
         return json.dumps({"command": self.command, "args": list(self.args)},
                           separators=(",", ":"), sort_keys=True, ensure_ascii=True)
-
-
-def _has_bad_chars(value: str) -> bool:
-    return _CONTROL_OR_SURROGATE.search(value) is not None
-
-
-def validate_socket_path(socket_path: object) -> str:
-    """Validate a control socket path; refuse control bytes, surrogates, relative paths, and traversal."""
-    if type(socket_path) is not str or not socket_path:
-        raise McpInjectionError("mcp_socket_invalid")
-    if len(socket_path) > MAX_SOCKET_PATH_LEN:
-        raise McpInjectionError("mcp_socket_too_long")
-    if _has_bad_chars(socket_path) or socket_path.startswith("-"):
-        raise McpInjectionError("mcp_socket_invalid")
-    if socket_path.startswith("/"):
-        if socket_path.endswith("/") or "\\" in socket_path:
-            raise McpInjectionError("mcp_socket_invalid")
-        parts = [part for part in socket_path.split("/") if part]
-        if not parts or any(part == ".." for part in parts):
-            raise McpInjectionError("mcp_socket_traversal")
-        return socket_path
-    if socket_path.startswith("\\\\.\\pipe\\"):
-        pipe = socket_path[len("\\\\.\\pipe\\"):]
-        if not _WIN_PIPE_NAME.fullmatch(pipe):
-            raise McpInjectionError("mcp_socket_invalid")
-        return socket_path
-    body = socket_path[4:] if socket_path.startswith("\\\\?\\") else socket_path
-    if len(body) >= 3 and body[0].isascii() and body[0].isalpha() and body[1] == ":" and body[2] in ("\\", "/"):
-        if body.endswith(("\\", "/")):
-            raise McpInjectionError("mcp_socket_invalid")
-        parts = [part for part in body[3:].replace("/", "\\").split("\\") if part]
-        if not parts or any(part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*') for part in parts):
-            raise McpInjectionError("mcp_socket_invalid")
-        return socket_path
-    raise McpInjectionError("mcp_socket_not_absolute")
 
 
 def validate_python_executable(executable: object) -> str:

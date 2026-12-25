@@ -9,11 +9,14 @@ import stat
 import threading
 import time
 import uuid
-from dataclasses import replace
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
+from recursion_core.control._lazy_record import replace_record
 from recursion_core.control.registry import EMPTY
 from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
@@ -191,7 +194,7 @@ class CrossOSDaemonRegistry:
         with self._lock:
             cur_row = self.get(run_id)
             eff_code = cur_row.exit_code if exit_code is None else exit_code
-            row = replace(cur_row, state=new_state, detail=detail, exit_code=eff_code)
+            row = replace_record(cur_row, state=new_state, detail=detail, exit_code=eff_code)
             if in_process_run_id(row.unit) is not None:
                 if new_state == "terminated" and detail == "in_process_ended" and eff_code is None:
                     if callable(getattr(type(self._registry), "has_meta_field", None)):
@@ -332,7 +335,7 @@ class CrossOSDaemonRegistry:
 
     def request_stop(self, run_id: str) -> None:
         with self._lock:
-            row = replace(self.get(run_id), stop_requested=True)
+            row = replace_record(self.get(run_id), stop_requested=True)
             self._shutdown_rows.pop(run_id, None)
             if in_process_run_id(row.unit) is not None:
                 self._pending_persist.discard(run_id)

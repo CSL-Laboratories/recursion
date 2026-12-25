@@ -18,7 +18,11 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+else:
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
 WIN32_LOCK_NAME = "recursion-daemon.lock"
 WIN32_STATE_NAME = "Recursion"
@@ -40,7 +44,6 @@ _VALID_ACTIONS = frozenset({"install", "upgrade", "uninstall"})
 _WIN32_UNAVAILABLE = frozenset({"platform_unsupported", "localappdata_missing"})
 _WIN32_INVALID = frozenset({"path_refused", "sid_refused"})
 
-
 class PersistenceRefused(RuntimeError):
     """Typed fail-closed refusal raised by cross-OS host persistence checks."""
 
@@ -50,7 +53,6 @@ class PersistenceRefused(RuntimeError):
 
     def as_dict(self) -> dict[str, str]:
         return {"code": self.code, "reason": self.reason, "detail": self.detail}
-
 
 class _FrozenRecord:
     __slots__ = ()
@@ -67,7 +69,6 @@ class _FrozenRecord:
         return f"{type(self).__qualname__}({fields})"
     def to_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
-
 
 class ServicePlan(_FrozenRecord):
     """Non-executing cross-OS service persistence plan."""
@@ -88,7 +89,6 @@ class ServicePlan(_FrozenRecord):
         out = super().to_dict()
         out["commands"] = [list(cmd) for cmd in self.commands]
         return out
-
 
 class StateRootCheck(_FrozenRecord):
     """Result of verifying a platform-native owner-only state directory."""

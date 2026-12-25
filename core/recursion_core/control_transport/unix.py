@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import errno
 import math
-import numbers
 import os
 import re
 import selectors
@@ -36,7 +35,11 @@ import stat
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Protocol
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Protocol
+else:
+    Protocol = object
 
 try:
     import fcntl
@@ -92,7 +95,6 @@ _MAX_SUN_PATH = 107
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\]*\]?:\d+$")
 
-
 class TransportServer(Protocol):
     """What a control API (for example #327's) needs from a server transport."""
 
@@ -103,14 +105,12 @@ class TransportServer(Protocol):
 
     def close(self) -> None: ...
 
-
 class TransportClient(Protocol):
     """What a control CLI needs from a client transport: one request, one response."""
 
     def request(self, message: Message) -> Message: ...
 
     def close(self) -> None: ...
-
 
 def refuse_remote_bind(address: object) -> str:
     """Return ``address`` as an absolute socket path, or raise a typed refusal.
@@ -148,7 +148,6 @@ def refuse_remote_bind(address: object) -> str:
     if len(os.fsencode(address)) > _MAX_SUN_PATH:
         raise InsecureSocketPath("socket path is longer than sun_path allows")
     return address
-
 
 def __getattr__(name: str) -> Any:
     # Only refusals need shown_address and urllib.parse. Cache the function on the module
@@ -370,12 +369,13 @@ def _seconds(name: str, value: object) -> float:
     a worker in ``settimeout`` (the reads of #407 by DeepSeek: round 2 F3, round 3 N3 and N4)."""
 
     message = f"{name} must be a finite, positive real number of seconds (an int or a float, not a bool)"
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if isinstance(value, bool):
         raise ValueError(message)
-    # Converted to a plain float ONCE, and that float is what is checked and kept: a subclass's own __float__ could
-    # answer NaN after its value passed, and a tiny or huge real converts to 0.0 or overflows (round 1 of #407,
-    # Codex GPT-6.1 Sol R1). Whatever that conversion raises is a ValueError (round 4: DeepSeek F2, Sol 1); an
-    # interrupt is not an Exception and still propagates.
+    if not isinstance(value, (int, float)):
+        import numbers
+        if not isinstance(value, numbers.Real):
+            raise ValueError(message)
+    # Check the converted value once. A subclass may override __float__ or overflow.
     try:
         seconds = float(value)
     except Exception:  # noqa: BLE001 - a real number that cannot be converted is not a number of seconds

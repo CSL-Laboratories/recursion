@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+
+from recursion_core.control._lazy_record import lazy_dataclass
 
 STATE_NAME = "Recursion"
 _SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
@@ -44,7 +45,7 @@ class SharingViolation(OSError):
     """The lock file is already held: its byte lock is taken through another handle."""
 
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class Probe:
     """What an opened object is, read through its handle, never following a reparse point.
 

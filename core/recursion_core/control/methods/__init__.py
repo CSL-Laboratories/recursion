@@ -185,13 +185,13 @@ table, so nothing changes it while calls are served. A second handler for one na
 """
 from __future__ import annotations
 
+import collections
 import copy
 import hashlib
 import json
 import re
 import threading
 from collections.abc import Callable, Mapping
-from typing import NamedTuple
 
 from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
@@ -204,12 +204,8 @@ MAX_INT = 2**53 - 1   # the largest whole number every reader of JSON numbers ke
 MAX_DEPTH = 64        # of params, for the payload digest
 
 
-class Row(NamedTuple):
-    scope: str          # read | run | approve | manage
-    mutating: bool
-    idempotency: str    # none | client_key | command_id
-    beta: bool = True   # every method is beta except the six the daemon answers today
-    service: str | None = None   # the service the published row says the method waits for, or None
+Row = collections.namedtuple('Row', ('scope', 'mutating', 'idempotency', 'beta', 'service'),
+                             defaults=(True, None))
 
 
 def _rows() -> dict:

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import stat
-import threading
-import weakref
+import json, os, stat, sys, threading, weakref
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+else:
+    Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
@@ -703,7 +703,6 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     env = dict(os.environ if environ is None else environ)
     path = resolve_routes_config_path(Path(state_dir), routes_config)
     parsed = load_crossos_routes(path) if path is not None else {}
-    # Preserve callable and display-only entries; only complete route records reach RouteStarter.
     parsed.update(dict(routes or {}))
     ensure_default_recursion_loop_route(parsed, environ=env)
     configured = {k: v for k, v in parsed.items()
@@ -713,8 +712,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     scoped_api = _ScopedMcpAPI(control, grants=grants)
     mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
     socket_path = os.path.join(os.path.abspath(os.fspath(runtime_dir)), mcp_name)
-    # Always serve engine MCP behind scoped_api on every OS: CrossOSProcessLauncher runs
-    # engines outside systemd cgroup slices, so peer cgroup lineage is unavailable on Linux.
+    # Scoped grants replace cgroup lineage for cross-OS processes.
     server = _LazyEngineMcpServer(
         lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
         socket_path, grants=grants,
@@ -723,7 +721,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
         if credentials is None:
             def credentials(_connection, _name):
                 raise KeyError("credential_not_supplied")
-        factories = dict(hooks.engines.items())
+        engines = hooks.engines
+        factories = dict(getattr(engines, "iter_raw_items", engines.items)())
         factories["grok_build"] = _lazy_grok_build_factory
         for engine, entry in configured.items():
             if engine not in factories:
@@ -760,10 +759,11 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                     from ._crossos_launcher import CrossOSProcessLauncher
                     launcher = CrossOSProcessLauncher(engine, daemon, state_dir, kill_tree=kill_tree,
                                                       reconciler=reconciler, starter=starter)
+                if factory is None:
+                    factory = engines.factory_for(engine)
                 return factory(launcher, clock, credentials, env, **options)
 
-            # Operator-supplied options are validated at boot (fail closed); option-free adapters
-            # are built on first use so unused engines import and construct nothing.
+            # Validate operator options eagerly. Only the daemon MCP defaults are free.
             if eager:
                 adapters[engine] = _make_adapter()
             else:
@@ -779,7 +779,7 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
 
         server._on_close = _close_route_resources
         route_starter.configure_mcp(engine_mcp_socket=socket_path, control_socket=control_socket,
-                                    lineage_provider=lambda: scoped_api._lineage)
+                                    lineage_provider=lambda: scoped_api._lineage, grants=grants)
         route_starter.add_result_observer(grants.revoke_result)
         route_starter.add_result_observer(starter.record_result_and_notify)
         starter._routes, starter._route_starter = parsed, route_starter

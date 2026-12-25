@@ -39,7 +39,10 @@ import os
 import re
 import threading
 from ctypes import wintypes
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused
 

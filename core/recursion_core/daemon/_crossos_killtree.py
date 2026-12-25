@@ -17,7 +17,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from ._in_process_launcher import in_process_confirm, in_process_request_stop, in_process_run_id
@@ -42,7 +44,6 @@ def __getattr__(name):
     from . import _crossos_proc
     key = name[1:] if name in ("_posix_leader_exited_nowait", "_win32_job_active_processes") else name
     return globals().setdefault(name, getattr(_crossos_proc, key))
-
 
 _MAX_TRACKED_RUNS = 4096
 _ASYNC_STOP_ESCALATE_S = 0.25
@@ -192,7 +193,6 @@ def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
                 entry.exit_code = int(os.waitstatus_to_exitcode(status))
         return True
     return False
-
 
 def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
     """True when leader exited (gone) yet verified descendants still pin ``entry.pgid``."""

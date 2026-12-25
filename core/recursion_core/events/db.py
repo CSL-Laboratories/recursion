@@ -115,7 +115,9 @@ import stat
 import threading
 import time
 import weakref
-from typing import Callable, NamedTuple
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Callable, NamedTuple
 
 try:
     import fcntl
@@ -362,9 +364,7 @@ class ReceiptExists(sqlite3.IntegrityError):
     """A receipt with this (tenant, method, command_id) is kept already; a receipt is never replaced."""
 
 
-class Receipt(NamedTuple):
-    payload_digest: str
-    answer: object
+Receipt = collections.namedtuple('Receipt', ('payload_digest', 'answer'))
 
 
 # ------------------------------------------------------------------------- which thread holds what

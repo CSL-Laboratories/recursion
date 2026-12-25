@@ -21,9 +21,10 @@ import threading
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from typing import Any
     from recursion_core.vfs import overlay as vfs_overlay
     from recursion_core.vfs import publish as vfs_publish
     from recursion_core.workspace import flight_recorder, replay, split_rubric
@@ -151,6 +152,7 @@ class WorkspaceFlightService:
             self._flight_ctrl = value
             if self._defer_cancel is not None:
                 self._defer_cancel.set()
+                self._defer_cancel = None
 
     def _build_flight(self) -> Any:
         from recursion_core.workspace import _flight_control as flight_control
@@ -188,6 +190,7 @@ class WorkspaceFlightService:
                         self._flight_ctrl = ctrl
                         if self._defer_cancel is not None:
                             self._defer_cancel.set()
+                            self._defer_cancel = None
                         return ctrl
                     # Keep this prefix charged against both caps while new starts append.
                     self._replaying_flight_events = True
@@ -400,24 +403,40 @@ class WorkspaceFlightService:
             except RuntimeError:
                 with self._lock:
                     self._defer_thread = None
-        self._deferred_flight_flush(cancel_ev, 0)  # no worker available, flush synchronously
+        self._deferred_flight_flush(cancel_ev, 0, allow_retry=False)  # no worker available, flush synchronously
 
-    def _deferred_flight_flush(self, cancel_ev: threading.Event, delay: float) -> None:
-        if cancel_ev.wait(delay) or not self.enter_flight_op():
-            return
+    def _deferred_flight_flush(self, cancel_ev: threading.Event, delay: float, *, allow_retry=True) -> None:
+        admitted = failed = False
+        retry = None
         try:
+            if cancel_ev.wait(delay):
+                return
+            admitted = self.enter_flight_op()
+            if not admitted:
+                return
             with self._lock:
                 if cancel_ev.is_set() or self._flight_ctrl is not None or not self._pending_flight_events:
                     return
             ctrl = self._ensure_flight()
             ctrl._prelim.drain()
         except Exception:  # noqa: BLE001 - background observer
+            failed = True
             log.debug("deferred flight flush failed", exc_info=True)
         finally:
             with self._lock:
+                if self._defer_thread is threading.current_thread():
+                    self._defer_thread = None
                 if self._defer_cancel is cancel_ev:
-                    self._defer_cancel = self._defer_thread = None
-            self.leave_flight_op()
+                    self._defer_cancel = None
+                # Thread.start failure falls back to a synchronous flush. Never recurse from it.
+                if (failed and allow_retry and not cancel_ev.is_set() and self._defer_cancel is None
+                        and self._flight_ctrl is None and self._pending_flight_events
+                        and self._ready and not self._stopping):
+                    self._defer_cancel = retry = threading.Event()
+            if admitted:
+                self.leave_flight_op()
+        if retry is not None:
+            self._start_defer_thread(retry, max(0.05, _FLIGHT_DEFER_FLUSH_S))
 
     # -- Run lifecycle observers: build the flight controller only when there is work for it ------
 

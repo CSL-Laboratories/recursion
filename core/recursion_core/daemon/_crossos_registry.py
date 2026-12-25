@@ -12,10 +12,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
+from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested, _copy_record
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
@@ -46,7 +48,7 @@ def __getattr__(name):
 
 log = lazy_logger(__name__)
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class CrossOSObservedRow:
     """Observation row matching ``DaemonControl._observe`` attributes."""
 
@@ -78,7 +80,6 @@ def _read_field(registry, run_id: str, field: str) -> Any:
         return registry.get_meta_field(run_id, field)
     meta = registry.get_meta(run_id)
     return meta.get(field) if isinstance(meta, dict) else None
-
 
 def adopt_persisted_process(
     *, run_id: str, cgroup: str, pid: int, create_time: str,
@@ -315,7 +316,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                         else {"state": "terminated", "detail": "stopped", "unit": cg, "stop_requested": True}
                     )
                     self._persist_meta_locked(rid, cur, commit=False)
-            self._commit_with_sync_locked(relax=ephemeral, err_prefix="runs_db_write", write_fn=_write_run)
+            self._commit_with_sync_locked(relax=ephemeral or (self._defer_ephemeral_runs and active and state == "starting"),
+                                          err_prefix="runs_db_write", write_fn=_write_run)
             with self._state_lock:
                 self._deferred_runs.pop(rid, None)
                 if active and not ephemeral: self._durable_inproc_runs.add(rid)
@@ -519,7 +521,6 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                         with contextlib.suppress(sqlite3.Error): conn.close()
         finally:
             self._ephem_flusher.join(worker, timeout=2.0)
-
 
 class CrossOSExitReconciler:
     """Re-adopts surviving processes across restart and propagates natural exits to observations & flight."""
@@ -794,7 +795,6 @@ class CrossOSObservationRegistry:
         if row is None:
             raise KeyError(run_id)
         return row
-
 
 __all__ = ["CrossOSExitReconciler", "CrossOSObservationRegistry", "CrossOSObservedRow",
            "DurableLocalRunRegistry", "RUNS_DB_FILE", "adopt_persisted_process"]

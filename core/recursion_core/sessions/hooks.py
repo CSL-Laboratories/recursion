@@ -25,7 +25,10 @@ from __future__ import annotations
 import threading
 import weakref
 from collections.abc import Callable, Mapping
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge

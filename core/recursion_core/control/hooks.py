@@ -164,10 +164,10 @@ import importlib.util
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 from recursion_core.control._lazy_log import lazy_logger
+from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.commands import CommandTable
 from recursion_core.control.methods import MethodTable, Signal, canonical_text
 
@@ -218,7 +218,7 @@ class HookRefused(Exception):
         self.code, self.detail = code, detail
 
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class Refusal:
     """What a start registrant returns to refuse a start before any record exists: the method's own code."""
     code: str
@@ -228,7 +228,7 @@ class Refusal:
         return {'code': self.code, 'detail': self.detail} if self.detail else {'code': self.code}
 
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class Principal:
     """Who is calling, made by the server from the way the request came in and never read from params.
 
@@ -255,7 +255,7 @@ OWNER = Principal('owner', 'local')      # the owner-only socket, and an in-proc
 DEVICE = Principal('device', 'page')     # the page; a principal per paired device is a later lane's
 
 
-@dataclass(frozen=True)
+@lazy_dataclass(frozen=True)
 class LaunchContext:
     """The launch snapshot of one run at run time (S4): the fields of the stored record's ``launch``
     object, their values unchanged, and the principal, copied from the record's own ``principal``.
@@ -411,7 +411,7 @@ class ChangeMarker:
 
 
 # ------------------------------------------------------------------------- S13, services and admission
-@dataclass
+@lazy_dataclass()
 class ServiceContext:
     """What a service is started and stopped with (S13). A service uses these declared fields, not
     attributes it discovers on them.

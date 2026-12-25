@@ -10,7 +10,10 @@ from __future__ import annotations
 import os
 import socket
 import threading
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 __all__ = [
     "acquire_server_lock",

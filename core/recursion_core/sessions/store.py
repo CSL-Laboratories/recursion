@@ -15,7 +15,10 @@ import time
 import uuid
 from collections.abc import Callable
 from types import MappingProxyType
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 MAX_SUBAGENT_DEPTH = 4
 MAX_THREAD_SUBAGENTS = 16

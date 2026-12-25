@@ -193,18 +193,21 @@ def append_flight_turn(
     )
 
 
+_UNSET = object()
+
+
 def encode_flight_frame(
     record: dict,
-    prev_digest: bytes = None,
+    prev_digest: bytes = _UNSET,
     *,
-    codec: int = None,
+    codec: int = _UNSET,
 ) -> tuple[bytes, bytes]:
     """Encode a validated TBW1 turn record and return ``(frame_bytes, sha256_digest)``."""
     from recursion_core.events import turn_codec
 
-    if prev_digest is None:
+    if prev_digest is _UNSET:
         prev_digest = turn_codec.GENESIS
-    if codec is None:
+    if codec is _UNSET:
         codec = turn_codec.CODEC_ZLIB
     turn_codec.validate_record(record)
     frame = turn_codec.encode_frame(record, prev_digest, codec=codec)
@@ -213,12 +216,12 @@ def encode_flight_frame(
 
 def decode_flight_frame(
     frame: bytes,
-    expected_prev: bytes = None,
+    expected_prev: bytes = _UNSET,
 ) -> dict:
     """Decode and validate one chained TBW1 turn frame."""
     from recursion_core.events import turn_codec
 
-    return turn_codec.decode_frame(frame, turn_codec.GENESIS if expected_prev is None else expected_prev)
+    return turn_codec.decode_frame(frame, turn_codec.GENESIS if expected_prev is _UNSET else expected_prev)
 
 
 def register(hooks) -> None:

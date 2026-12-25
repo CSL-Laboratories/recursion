@@ -26,9 +26,7 @@ the persistent drivers for those two engines). A name that is not in the catalog
 A factory alone does not make an engine launchable. The launcher refuses an engine that has no entry in
 its own profile table (``daemon.launcher.ENGINE_PROFILES``); that entry is asked of that table's keeper.
 
-Nothing here imports an adapter until a table is made, so this module can be imported from anywhere in
-``routes`` without a cycle. This module delays its own adapter lookup until table construction; importing
-the existing routes package may load its eager adapter exports.
+Only a reader asking for actual seeded factories needs to import the adapter modules.
 
 ``MATURITY`` is R7's capability tag of each routed engine (``supported`` or ``beta``). It changes no answer of the
 table: registration still needs a catalogue name, and launch still needs a profile.
@@ -41,6 +39,7 @@ from types import MappingProxyType
 CATALOGUE = ('claude_code', 'codex', 'opencode', 'grok', 'antigravity', 'cursor', 'gemini_cli', 'pi', 'hermes',
              'recursion_loop')
 FLEET_EXTENSIONS = ('devin',)
+_UNLOADED_SEED = object()
 SEEDED = ('claude_code', 'codex')   # the engines a daemon builds an adapter for today, in today's order
 # R7 (decisions 2026-12-09): 1.0 routes every engine above except recursion_loop, each with a capability
 # maturity tag. 'supported': the six conformance + live-run routes; 'beta': the three conformance routes. This is
@@ -74,8 +73,8 @@ class EngineTable:
     """The active factories of one composition. Not shared between compositions."""
 
     def __init__(self) -> None:
-        self._factories: dict[str, Callable] = dict(_seed())
-        assert tuple(self._factories) == SEEDED
+        self._factories = dict.fromkeys(SEEDED, _UNLOADED_SEED)
+        self._names = SEEDED
         self._replaced: set[str] = set()
         self._frozen = False
 
@@ -94,17 +93,29 @@ class EngineTable:
         elif name in self._factories:
             raise EngineTableError(f'engine {name!r} already has a factory')
         self._factories[name] = factory   # a replaced name keeps its place in the order
+        self._names = tuple(self._factories)
 
     def freeze(self) -> None:
         self._frozen = True
 
     def names(self) -> tuple:
         """The engines with a factory, in order: today's two first, then each registered one."""
-        return tuple(self._factories)
+        return self._names
+
+    def factory_for(self, name: str) -> Callable:
+        if self._factories[name] is _UNLOADED_SEED:
+            for key, factory in _seed():
+                if self._factories[key] is _UNLOADED_SEED:
+                    self._factories[key] = factory
+        return self._factories[name]
+
+    def iter_raw_items(self) -> Iterator[tuple]:
+        """Leave unmaterialized seeds as None for lazy composition."""
+        return ((name, None if fn is _UNLOADED_SEED else fn) for name, fn in tuple(self._factories.items()))
 
     def items(self) -> Iterator[tuple]:
         """``(name, factory)`` in the same order."""
-        return iter(tuple(self._factories.items()))
+        return iter(tuple((name, self.factory_for(name)) for name in self._names))
 
     def __contains__(self, name) -> bool:
         return name in self._factories

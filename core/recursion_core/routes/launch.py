@@ -11,7 +11,12 @@ from __future__ import annotations
 import errno
 import sys
 from collections.abc import Callable, Mapping
-from typing import Protocol
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Protocol
+else:
+    Protocol = object
 
 
 class ReadTimeout(Exception):

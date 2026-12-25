@@ -158,7 +158,8 @@ class BetaPackagingTests(unittest.TestCase):
         self.assertEqual(project["license-files"], ["LICENSE", "NOTICE"])
         self.assertEqual(project["requires-python"], ">=3.12")
         self.assertEqual(project["dependencies"], [])
-        self.assertEqual(project["optional-dependencies"], {"plugins": ["cryptography>=43"]})
+        self.assertEqual(project["optional-dependencies"],
+                         {"plugins": ["cryptography>=43"], "native": ["csl-recursion-native==0.1.0b1"]})
         self.assertIn("Development Status :: 4 - Beta", project["classifiers"])
         self.assertFalse(any(item.startswith("License ::") for item in project["classifiers"]))
         self.assertEqual(project["urls"], {"Homepage": URL, "Repository": URL, "Issues": URL + "/issues"})

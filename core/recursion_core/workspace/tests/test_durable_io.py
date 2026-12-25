@@ -32,6 +32,14 @@ def win_error(code):
     return exc
 
 
+def writeback_faults():
+    yield OSError(errno.EIO, "fault")
+    yield OSError(errno.ENOSPC, "fault")
+    if hasattr(errno, "EDQUOT"):
+        yield OSError(errno.EDQUOT, "fault")
+    yield win_error(1117)
+
+
 class Clock:
     def __init__(self):
         self.seconds = 0.0
@@ -192,6 +200,56 @@ print(sorted((sys.modules.keys() - before) & blocked))
                 rename.assert_called_once_with("a", "b")
                 self.assertEqual(close.call_count, 2)
 
+    def test_replace_writeback_fault_taints_latch(self):
+        for name in ("nt", "posix"):
+            # A writeback errno must take precedence over a retryable sharing violation.
+            conflict = OSError(errno.EIO, "writeback")
+            conflict.winerror = 32
+            for exc in (*writeback_faults(), conflict):
+                with self.subTest(platform=name, errno=exc.errno, winerror=getattr(exc, "winerror", None)), \
+                        mock.patch.object(os, "name", name), mock.patch.object(os, "open") as opened, \
+                        mock.patch.object(os, "fsync") as sync:
+                    latch = dio.TaintLatch()
+                    do_replace, sleep = mock.Mock(side_effect=[exc]), mock.Mock()
+                    err = self.refuses("E_DIO_TAINTED_EIO", dio.replace_atomic, "a", "b",
+                                       latch=latch, replace_fn=do_replace, sleep=sleep)
+                    do_replace.assert_called_once_with("a", "b")
+                    sleep.assert_not_called()
+                    self.assertIs(err.__cause__, exc)
+                    self.assertEqual(latch.state, dio.DioState.TAINTED_EIO)
+                    self.assertIs(latch.taint_error, exc)
+
+                    blocked = mock.Mock()
+                    self.refuses("E_DIO_TAINTED_EIO", dio.replace_atomic, "a", "b", latch=latch, replace_fn=blocked)
+                    self.refuses("E_DIO_TAINTED_EIO", dio.fsync_or_taint, 7, latch=latch)
+                    self.refuses("E_DIO_TAINTED_EIO", latch.check_writable)
+                    blocked.assert_not_called()
+                    opened.assert_not_called()
+                    sync.assert_not_called()
+
+    def test_replace_honors_os_replace_patch(self):
+        source = self.root / "staged"
+        target = self.root / "committed"
+        source.write_bytes(b"new")
+        exc = OSError(errno.EIO, "writeback")
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(dio, "_move_file") as move_file, \
+                mock.patch.object(os, "replace", wraps=os.replace) as rename:
+            report = dio.replace_atomic(source, target, latch=self.latch)
+            self.assertEqual(report, dio.ReplaceReport(1, 0.0, None))
+            rename.assert_called_once_with(str(source), str(target))
+            self.assertEqual(target.read_bytes(), b"new")
+
+            source.write_bytes(b"pending")
+            rename.reset_mock()
+            rename.side_effect = exc
+            err = self.refuses("E_DIO_TAINTED_EIO", dio.replace_atomic, source, target, latch=self.latch)
+            rename.assert_called_once_with(str(source), str(target))
+            move_file.assert_not_called()
+        self.assertIs(err.__cause__, exc)
+        self.assertEqual(self.latch.state, dio.DioState.TAINTED_EIO)
+        self.assertIs(self.latch.taint_error, exc)
+        self.assertEqual(target.read_bytes(), b"new")
+
     def test_native_replace(self):
         source = self.root / "staged"
         target = self.root / "committed"
@@ -214,8 +272,7 @@ print(sorted((sys.modules.keys() - before) & blocked))
         busy.assert_called_once_with("a", "b")
 
     def test_fsync_eio_taints_store(self):
-        failures = [OSError(n, "fault") for n in (errno.EIO, errno.ENOSPC, errno.EDQUOT)]
-        for exc in failures + [win_error(1117)]:
+        for exc in writeback_faults():
             latch = dio.TaintLatch()
             self.assertEqual(latch.state, dio.DioState.CLEAN)
             self.assertIsNone(latch.taint_error)

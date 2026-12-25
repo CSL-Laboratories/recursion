@@ -18,8 +18,9 @@ REPLACE_BUDGET_S = 15.0
 BACKOFF_BASE_S = 0.010
 BACKOFF_CAP_S = 1.0
 BACKOFF_FLOOR_S = 0.001
-TAINT_ERRNOS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT})
+TAINT_ERRNOS = frozenset(getattr(errno, n) for n in ("EIO", "ENOSPC", "EDQUOT") if hasattr(errno, n))
 TAINT_WINERRORS = frozenset({1117})
+_OS_REPLACE = os.replace
 _PRIVATE_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                   | getattr(os, "O_NOINHERIT", 0))
 
@@ -112,7 +113,7 @@ def _move_file():
 
 
 def _replace_once(src_s: str, dst_s: str) -> None:
-    move = _move_file() if os.name == "nt" else None
+    move = _move_file() if os.name == "nt" and os.replace is _OS_REPLACE else None
     if move is None:
         os.replace(src_s, dst_s)
     elif not move(src_s, dst_s, 0x1 | 0x8):
@@ -136,6 +137,11 @@ def replace_atomic(src, dst, *, latch: TaintLatch, budget_s: float = REPLACE_BUD
             break
         except OSError as err:
             winerr = getattr(err, "winerror", None)
+            if err.errno in TAINT_ERRNOS or winerr in TAINT_WINERRORS:
+                latch.taint(err)
+                raise DurableIOError.from_error(
+                    f"atomic replace failure tainted store: {err}", "E_DIO_TAINTED_EIO", err
+                ) from err
             if os.name != "nt" or winerr not in RETRYABLE_WINERRORS:
                 raise DurableIOError.from_error(
                     f"non-retryable atomic replace error: {err}", "E_DIO_REPLACE_NONRETRYABLE", err

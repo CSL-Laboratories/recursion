@@ -1,0 +1,160 @@
+name: Wave 3A causal wire
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - schemas/control/v2/effect-card.v1.json
+      - schemas/control/v2/causal-ring.v2.json
+      - core/recursion_core/plugin_host/shm_ring.py
+      - core/recursion_core/approvals/effect_card.py
+      - core/recursion_core/workspace/_durable_io.py
+      - desktop/ui/js/effect_card.js
+      - core/recursion_core/plugin_host/tests/test_shm_ring.py
+      - core/recursion_core/approvals/tests/test_effect_card.py
+      - core/recursion_core/workspace/tests/test_durable_io.py
+      - .github/workflows/wave3a-w30a-wire.yml
+      - core/recursion_core/workspace/_flight_store.py
+      - core/recursion_core/workspace/replay.py
+      - core/recursion_core/plugin_host/ring_lease.py
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wave3a-w30a-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ownership-and-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      W30A_MANIFEST: |
+        A schemas/control/v2/effect-card.v1.json
+        A schemas/control/v2/causal-ring.v2.json
+        A core/recursion_core/plugin_host/shm_ring.py
+        A core/recursion_core/approvals/effect_card.py
+        A core/recursion_core/workspace/_durable_io.py
+        A desktop/ui/js/effect_card.js
+        A core/recursion_core/plugin_host/tests/test_shm_ring.py
+        A core/recursion_core/approvals/tests/test_effect_card.py
+        A core/recursion_core/workspace/tests/test_durable_io.py
+        A .github/workflows/wave3a-w30a-wire.yml
+        M core/recursion_core/workspace/_flight_store.py
+        M core/recursion_core/workspace/replay.py
+        M core/recursion_core/plugin_host/ring_lease.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      # Only W3.0a PRs own this exact diff; promoted once wired into live runtime.
+      - name: Check W3.0a ownership and frozen seams
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'csl-238-wave3a-w30a')
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          MERGE_BASE=$(git merge-base "$BASE_SHA" HEAD)
+          export MERGE_BASE
+          git diff --exit-code "$MERGE_BASE" HEAD -- \
+            core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py \
+            core/recursion_core/events/db.py core/recursion_core/events/turn_codec.py \
+            core/recursion_core/approvals/effects.py core/recursion_core/plugin_security/canonical.py \
+            core/recursion_core/plugin_security/signing.py eval/FROZEN.sha256 eval/scorecard/stats.py pyproject.toml
+          python -X utf8 -B - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          base = os.environ["MERGE_BASE"]
+          changes = subprocess.check_output(["git", "diff", "--name-status", "--no-renames", base, "HEAD"], text=True)
+          expected = {tuple(row.split()) for row in os.environ["W30A_MANIFEST"].splitlines()}
+          actual = {tuple(row.split("\t")) for row in changes.splitlines()}
+          if actual != expected:
+              raise SystemExit(f"Unexpected or missing changes: {sorted(actual ^ expected)}")
+          store = "core/recursion_core/workspace/_flight_store.py"
+          old = subprocess.check_output(["git", "show", base + ":" + store])
+          assert len(Path(store).read_bytes().splitlines()) <= min(741, len(old.splitlines())), store
+          PY
+      - name: Check frozen eval and source hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python -X utf8 -B - <<'PY'
+          import os
+          from pathlib import Path
+
+          for row in os.environ["W30A_MANIFEST"].splitlines():
+              _, name = row.split()
+              raw = Path(name).read_bytes()
+              lines = raw.splitlines()
+              assert raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"), name
+              assert all(line.rstrip() == line for line in lines), name
+              if name.startswith("desktop/ui/js/"):
+                  assert b"\t" not in raw, name
+              if name.endswith((".py", ".js")) and "/tests/" not in name:
+                  assert len(lines) <= 800, name
+          PY
+      - name: Check product and desktop contracts
+        run: |
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_product_pin.py
+          python -X utf8 -B tools/check_wheel_reachability.py
+          python -X utf8 -B desktop/tests/check_ui_static.py
+
+  test:
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python-version: ["3.14", "3.14t"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned test dependencies
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: Check imports and run wire and regression suites
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          if [[ "$PYTHON_VERSION" == "3.14t" ]]; then
+            python -X utf8 -B - <<'PY'
+          import sys
+          assert sys._is_gil_enabled() is False
+          from recursion_core.plugin_host import shm_ring, ring_lease
+          from recursion_core.approvals import effect_card
+          from recursion_core.workspace import _durable_io, _flight_store, replay
+          assert sys._is_gil_enabled() is False
+          PY
+          fi
+          python -X utf8 -B -m unittest \
+            core/recursion_core/plugin_host/tests/test_shm_ring.py \
+            core/recursion_core/approvals/tests/test_effect_card.py \
+            core/recursion_core/workspace/tests/test_durable_io.py \
+            core/recursion_core/plugin_host/tests/test_ring_lease.py \
+            core/recursion_core/workspace/tests/test_flight_recorder_replay.py \
+            core/recursion_core/workspace/tests/test_gv13a_flight_and_launcher_rex.py \
+            core/recursion_core/shown_address/tests/test_shown_address.py \
+            core/recursion_core/plugin_security/tests/test_lazy_backend.py

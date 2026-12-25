@@ -72,7 +72,14 @@ def verify_tbw1_chain(frames: Sequence[bytes]) -> list[dict]:
         try:
             if type(frame) is not bytes:
                 raise TypeError("expected bytes")
-            records.append(turn_codec.decode_frame(frame, prev))
+            record = turn_codec.decode_frame(frame, prev)
+            expected_seq = idx + 1
+            if type(record["seq"]) is not int or record["seq"] != expected_seq:
+                raise DurableIOError(
+                    f"tbw1 chain break at index {idx}: expected seq {expected_seq}, got {record['seq']}",
+                    code="E_DIO_CHAIN_BREAK",
+                )
+            records.append(record)
             prev = turn_codec.frame_digest(frame)
         except (turn_codec.TurnFrameError, TypeError) as exc:
             raise DurableIOError(f"tbw1 chain break at index {idx}: {exc}", code="E_DIO_CHAIN_BREAK") from exc

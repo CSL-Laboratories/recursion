@@ -345,13 +345,28 @@ print(sorted((sys.modules.keys() - before) & blocked))
             frame = turn_codec.encode_frame(record, previous)
             frames.append(frame)
             records.append(record)
-            previous = hashlib.sha256(frame).digest()
+            previous = turn_codec.frame_digest(frame)
         self.assertEqual(replay.verify_tbw1_chain(frames), records)
+        self.assertEqual(replay.verify_tbw1_chain(frames[:3]), records[:3])
         self.assertEqual(replay.verify_tbw1_chain([]), [])
+
+        # Keep the predecessor link valid and change only the last record's sequence.
+        for idx, seq in ((1, 3), (2, 2), (3, 2)):
+            with self.subTest(idx=idx, seq=seq):
+                prev = turn_codec.frame_digest(frames[idx - 1])
+                last = turn_codec.encode_frame(dict(records[idx], seq=seq), prev)
+                err = self.refuses("E_DIO_CHAIN_BREAK", replay.verify_tbw1_chain, frames[:idx] + [last])
+                self.assertEqual(str(err), f"tbw1 chain break at index {idx}: expected seq {idx + 1}, got {seq}")
+
         for bad in (frames[0], frames[2], frames[1][:-1], bytearray(frames[1]), None):
             err = self.refuses("E_DIO_CHAIN_BREAK", replay.verify_tbw1_chain, [frames[0], bad])
             self.assertIn("index 1", str(err))
-        self.refuses("E_DIO_CHAIN_BREAK", replay.verify_tbw1_chain, frames[1:])
+        err = self.refuses("E_DIO_CHAIN_BREAK", replay.verify_tbw1_chain, [frames[1]])
+        self.assertIn("index 0: predecessor_mismatch", str(err))
+        # The encoder refuses seq 2 at genesis, so replace the predecessor in the header.
+        at_genesis = frames[1].replace(turn_codec.frame_digest(frames[0]), turn_codec.GENESIS, 1)
+        err = self.refuses("E_DIO_CHAIN_BREAK", replay.verify_tbw1_chain, [at_genesis])
+        self.assertIn("index 0: genesis_mismatch", str(err))
 
     def test_binding_vector_width_and_epoch(self):
         for fmt, width in (("sha1", 20), ("sha256", 32)):

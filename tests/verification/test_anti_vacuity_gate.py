@@ -208,6 +208,14 @@ class AntiVacuityGateTests(unittest.TestCase):
                 self.assertIn("production body hash changed", stale.violations[0].detail)
                 self.assertLess(elapsed_ms, 10.0, stale.metrics)
 
+    def test_python_binding_ignores_docs_but_tracks_blocks(self):
+        code = "def f(x):\n    if x:\n        x += 1\n        return x\n"
+        docs = '"""module"""\n' + code.replace("    if", '    "doc"\n    if').replace("if x:", "if x:  # guard")
+        self.assertEqual(b._prod_module_hash("m.py", code), b._prod_module_hash("m.py", docs))
+        self.assertEqual(original := b.extract_python_symbol_hash(code, "f"), b.extract_python_symbol_hash(docs, "f"))
+        self.assertNotEqual(original, b.extract_python_symbol_hash(code.replace("        return", "    return"), "f"))
+        self.assertNotIn(original, [b.extract_python_symbol_hash(code.replace("    if", body + "    if"), "f") for body in ('    "doc"; evil()\n', '    "doc"\n    "second"\n', '    f"{evil()}"\n')])
+
     def test_kani_unreachable_cover(self):
         """AT-W31B-06. Distinguish vacuous covers from dead panic checks."""
         harness = "#[kani::proof]\nfn h() { kani::cover!(true); }\n"
@@ -626,10 +634,10 @@ class AntiVacuityGateTests(unittest.TestCase):
         self.assertTrue(deferred.ok, deferred.violations)
         self.assertEqual(deferred.metrics["deferred_files"], [lock])
         self.assertCodes(b.bind_all(self.catalog, self.root, require_native=True).violations, "E_AV_STALE_BINDING")
-        original = (REPO / lock).read_text("ascii")
-        duplicate = '\n[[package]]\nname = "libc"\nversion = "0.0.1"\nchecksum = "changed"\n'
-        self.write(lock, original + duplicate)
-        self.assertCodes(b.bind_all(self.catalog, self.root, require_native=True).violations, "E_AV_STALE_BINDING")
+        end, first = len(original := (REPO / lock).read_text("ascii")), original.index("version = 4\n") + len("version = 4\n")
+        for pos, key, name in ((end, "package", '"libc"'), (end, "package", '"""li\\\nbc"""'), (first, " package ", '"libc"'), (first, '"package"', '"lz4_flex"')):
+            self.write(lock, original[:pos] + f'[[{key}]]\nname = {name}\nversion = "0.0.1"\nchecksum = "changed"\n' + original[pos:])
+            self.assertCodes(b.bind_all(self.catalog, self.root, require_native=True).violations, "E_AV_STALE_BINDING")
         self.write(lock, original)
         baseline = b.bind_all(self.catalog, self.root, require_native=True)
         self.assertTrue(baseline.ok, baseline.violations)

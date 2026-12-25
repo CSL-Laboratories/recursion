@@ -39,7 +39,7 @@
   },
   "surface_digests": {
     "verification/anti_vacuity/surface_a_anticheat.py": "18e8670002ecd692eb0bc37f7e2421d93a8abb4e4b3f8ed328e8423e8b785a0b",
-    "verification/anti_vacuity/surface_b_ast_binder.py": "ad0776fee72f79db5248b1c12618aa85691bada954e3b35176a9ab3e4a33a3a1",
+    "verification/anti_vacuity/surface_b_ast_binder.py": "7edc51ebfd2ad21fd475a42cc777cd7df43e68b4d9ca30d1f5f311a4413b3e32",
     "verification/anti_vacuity/surface_c_mutation_gate.py": "25ddf67ae940e3e2990a08aeb7ff9ed92c9a066b6083041a72c46384e9f2e6de",
     "verification/tla/specular_trace_driver.py": "12aaf91419d6e23d6cbcc63720404fe3fcbc1be2a1216252506f6264ac7bb106"
   },
@@ -56,8 +56,8 @@
     "lz4_flex": {"version": "0.14.2", "checksum": "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"}
   },
   "prod_module_hashes": {
-    "core/recursion_core/plugin_host/ring_lease.py": "3482a6e682660ebf9d80e75ed86abd47d063c6082c9cfeed2cf6713209750a52", "core/recursion_core/plugin_host/shm_ring.py": "d177521e23a4ea493f1da4e2f1e1c9d5b58c58ddb8df0a9fe5a5d26ae28802b7",
-    "core/recursion_core/workspace/replay.py": "da5ddfad038da75722efa8e4641d25fbf8a7e3edbe18b4f9dc23ff55e9b677c0", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
+    "core/recursion_core/plugin_host/ring_lease.py": "39320aa2c1a3c4ea2c887167705d97df99b389f02756c6f4d4443a8610c5db56", "core/recursion_core/plugin_host/shm_ring.py": "9d97c569d224bd653e3f3963605030f501758b84a11301bad5124d9a4f5cc321",
+    "core/recursion_core/workspace/replay.py": "b5acd46c00843722fbad5c6e6d49349edebfece54ad9eebe7415e3cb69007fc9", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
     "native/crates/csl-ffi-kani/src/frame_codec.rs": "74ce132687a91e136e79a930a32309a8839a79dd3049c3a4bc51b5b090e7e177", "native/crates/csl-ffi-kani/src/lib.rs": "a52c260783ca88ea9fbc65574646e99e556d9cb56a01c96e5bdb76b358e8898a",
     "native/crates/csl-ffi-kani/src/lz4_bounded.rs": "3849bab2fc672d65b28ffb32281906745844a046d4f794d16cef0468355f4818", "native/crates/csl-ffi-kani/src/shm_view.rs": "3dd75fa1f72bd0683192762b464b0d58ff312c7d98e28cab116a17f3895b73ef",
     "native/crates/csl-ring-verus/Cargo.toml": "857cc70ea903ed1fa07531b88a8e0717bcde24dbf55c04c2b082a792ed4ee034", "native/crates/csl-ring-verus/src/capability_lattice.rs": "17075a3290b3b295d1578b719f2a31ae1ede59dd0be2347c847c43d5e57eef72",
@@ -66,13 +66,13 @@
   },
   "bridge_rows_hash": "93620d890c533d38f8b31f24e96bf20a6479312044a28df5f25950ada0cd4fa5",
   "bridge_python_hashes": {
-    "SlabPool.alloc": "05200354addfc434dae3aee7f4ce9f4e9b9df728f816a01caa396501909108e0", "SlabPool.view": "d42ac6f0718a6df3682dfaf4ea996b88c4ee2c50d60b3ae16aec2b5ca661c013",
-    "ShmRing.push": "d1e695d987472dadb64c737a23c357a7cfd92991c33c53ad71d507df4e9ce33d", "ShmRing.pop": "ac03d7089dbf8b8e51bf855a567defceb0db1a8105504a266c512f9cc5e51a89",
-    "SlabPool.free": "f066c86df19f81b5c34526706d9ff045022e3e7c689d529effc53f0dfdefc42d", "SlabPool.pin": "92f532e1ddae09f210bcbe3edb1cb57e0f38150b4c483e8f93fe05f4f32f29b3",
-    "ShmRing.pop_lease": "aa41efcaaf9f8c3752cf2b074693e6b9e9c367f6cce67076504de75ccd4d2fd3", "SlabPool.unpin": "d1f64aea858dcf32b4bd84d56e7363bb6c8df516f1643c87bc31fcf434badb09",
-    "SlabPool.advance_epoch": "36fcee8327ff4bc640e4c98588b740474d31d13081bc8f1c1c43bdccbc749c77", "SlabPool.retire": "179ebcdc773314aeb4f737b3c83134d095153cd92797b5485e564c89efc9698f",
-    "ShmRing.retire": "242289511b302bf7848114c67881082cea85ee4189506826eca6d53ea81e868c", "SlabPool.reclaim": "6881698d54945e4249fb8ea0825b51f02542a19be175e996e5ebb84074e9f266",
-    "classify_terminal_status": "9285041f9eaf46477065bea31e771906634c25bdd2a4008c920dcb4f3d2d2dfa", "ConsumeOnceResumeGate.consume": "5e0729a955a8317e3e1a8b51f87249e0a866838d5b48a5f373dea8cf004b0976"
+    "SlabPool.alloc": "e9527d92deceefb0010453c9cced8421abd3fb9e7ff6c73f4ccb41d640f53f5f", "SlabPool.view": "84c33c97c32e8a6ef86d639ff55d79b0fd62f0b21f75c16f6b9f1fa387b96148",
+    "ShmRing.push": "9007cc26d71775dd000e861c989d67c1766f1ed6d0f83d26b4299954dfe22a92", "ShmRing.pop": "924495e5f2964725113b8a98432ae0e811b6d99d8705fbd6014f5350baee2466",
+    "SlabPool.free": "67e14b8d589fe386f318c4cbff76c6cf24bf65e71204433a75c0be061a67fd6c", "SlabPool.pin": "0998016aded0d3faca80edb6caeddb01ab177b2e815a9c0e083288fc1eb35f55",
+    "ShmRing.pop_lease": "c6f03934c39bbfa311607f59dec112fcb72d78ad37bbdc02d22670b47b8faf44", "SlabPool.unpin": "4948c9715c41d968208bffc7d2493d097ca78fbfaeb61e460afe16a741dab22f",
+    "SlabPool.advance_epoch": "e196da9c5112fd2c60a4ad0e2cbe62412d2c363395a065547673db6017a99994", "SlabPool.retire": "5739b2d4ec945c5456b9166c6e9ffe82fd01a576a9becd86ab8c15d09500d565",
+    "ShmRing.retire": "f54ed97df842ab8b40d1fa6089b9a8229bd265df14e70f2a89cc736b303f1b6d", "SlabPool.reclaim": "f0d7f846072cae7d9379ed968717ef9a58e146face35bd0826596368e5887ede",
+    "classify_terminal_status": "80f937a803aae17e0dcbe27e341e36ea8c9ab8cb79d68445f6e299806e45afc2", "ConsumeOnceResumeGate.consume": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c"
   },
   "bridge_rust_hashes": {
     "RingState::reserve": "b17fbd3808b4247775fe9456b320ce1623dbc487ac89564eaae01f9511a8e19a", "RingState::plan": "c0d7e183167ae95b9fa4b3abb4635497db28ff6e82769ed6a11f2fcdbec491c1",
@@ -145,7 +145,7 @@
      "spec_hash": "d6239867e9bd92c7606499ae610e78b6efc64580b7003ae03f398f9678213dab", "prod_file": "native/crates/csl-ffi-kani/src/shm_view.rs", "prod_symbol": "GuardedBuf::new",
      "prod_body_hash": "c140f8125a8c9951bf3eb4e5c58bc12fbf6507d8bd00ff49b7fae6b2a5a8df82", "spec_body_hash": "38563cd316c81f96e51c65e450022afabf4e507bf7cd44e3edc9d8ebd206c4ae", "related_specs": {}},
     {"target_id": "PT-01", "kind": "tla", "priority": "P0", "proof_file": "verification/tla/LeaseCommitPoint.tla", "proof_fn": "CommitPoint", "spec_hash": "7deb25e37aa540a7331e5fcf06920a87bee1ae7461edccdb476b90a14f4800ed",
-     "prod_file": "core/recursion_core/plugin_host/shm_ring.py", "prod_symbol": "ShmRing.push", "prod_body_hash": "d1e695d987472dadb64c737a23c357a7cfd92991c33c53ad71d507df4e9ce33d",
+     "prod_file": "core/recursion_core/plugin_host/shm_ring.py", "prod_symbol": "ShmRing.push", "prod_body_hash": "9007cc26d71775dd000e861c989d67c1766f1ed6d0f83d26b4299954dfe22a92",
      "spec_body_hash": "7263d49c5dd46f506b373cdff7323169b1e651d2f167de9de3c924e4ff8f4f62",
      "related_specs": {"TypeOK": "190d2d22b91cbf836aa0cf8e17bbf4ddd09a47f2f45e9f20a215139c56d29dbd", "CommitOnce": "3393c43d6c33a631d5e5871e53545c754f42a29de80f403e9c671dd9efdc9f8f",
          "NoSeqReissue": "cd732df9b92fea60936d97d8aeb4f9ee557f5d59a4ec80bad1e646e803374980", "Acquire": "0275642977c9e1588c47dfdd897eda02c19010c7fdc4d05129d6b4f9c30c0e55",
@@ -154,7 +154,7 @@
          "vars": "3a63a59d80939f026508e3522518acb4777e5c39252c99373688d348c8ea30d9", "Init": "d43b0065a206b92102231429388ba06f91fdf660d0b02a5862223abd574ac820",
          "Next": "05bc9cf40c2ff5c62db88020ff77d877e63560c36d30cafc67628199dfd600c2", "Spec": "67b831f3865653b804cbbf5ce7c60c7d58b44af1dfb4c789b54957f37ddb250a"}},
     {"target_id": "PT-02", "kind": "tla", "priority": "P1", "proof_file": "verification/tla/LeaseCommitPoint.tla", "proof_fn": "RetireMonotone", "spec_hash": "625329ba08948ba941388715bfb921877986371e6d252f4e22eea39c3aeaac7f",
-     "prod_file": "core/recursion_core/workspace/replay.py", "prod_symbol": "ConsumeOnceResumeGate.consume", "prod_body_hash": "5e0729a955a8317e3e1a8b51f87249e0a866838d5b48a5f373dea8cf004b0976",
+     "prod_file": "core/recursion_core/workspace/replay.py", "prod_symbol": "ConsumeOnceResumeGate.consume", "prod_body_hash": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c",
      "spec_body_hash": "7263d49c5dd46f506b373cdff7323169b1e651d2f167de9de3c924e4ff8f4f62",
      "related_specs": {"NoReclaimPinned": "5bb529ce85830c0921f794126f2d4c52808cf6dfd8f324ccaba78ffc30fad6b6", "RetireBelowCur": "c51d99987a03f3417e6441c41ec0a96ada603b29c1a1affa575921b85447502a",
          "CommittedDurable": "41bc2bf1eaef8513e1defba88c7dca934aef0c1a815a0a4bc541364930e0233d", "CrashRecoveryLiveness": "149d2f56af94629f2facfca044629e8a437b25cfd6dc465318ea032f3aff28a5",

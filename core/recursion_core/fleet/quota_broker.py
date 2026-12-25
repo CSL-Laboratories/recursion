@@ -295,16 +295,19 @@ class QuotaBroker(PrefixLeaderGate):
         with self._lock:
             state = self._state(cred_id)
             self.release_slot(cred_id)
+            overloaded = status_code in (429, 529, "overload", "overloaded")
+            if overloaded:
+                state.cwnd = max(state.floor, state.cwnd / 2.0)
             if (type(retry_after_s) not in (int, float) or retry_after_s < 0
                     or retry_after_s > sys.float_info.max or not math.isfinite(retry_after_s)):
                 raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "invalid retry_after_s")
-            if status_code in (429, 529, "overload", "overloaded"):
-                state.cwnd = max(state.floor, state.cwnd / 2.0)
+            if overloaded:
                 state.retry_after_until = max(state.retry_after_until, self._clock() + retry_after_s)
 
 
 def _contains_secret(result, secret):
-    forms = (secret, base64.b64encode(secret), base64.urlsafe_b64encode(secret))
+    b64, ub64 = base64.b64encode(secret), base64.urlsafe_b64encode(secret)
+    forms = (secret, b64, ub64, b64.rstrip(b"="), ub64.rstrip(b"="))
     hex_bytes = secret.hex().encode("ascii")
     pending, visited = [result], set()
     while pending:

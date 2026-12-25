@@ -169,6 +169,19 @@ class QuotaTests(unittest.TestCase):
                 self.assertTrue(broker.can_admit("first"))
                 self.assertEqual(broker.cwnd_sum(), window + 1)
 
+    def test_invalid_retry_after_still_halves_overloaded_window(self):
+        broker = self.broker
+        for _ in range(40):
+            broker.acquire_slot("first")
+            broker.record_success("first")
+        for delay in (None, float("inf")):
+            with self.subTest(delay=delay):
+                before = broker.acquire_slot("first")
+                self.assertGreater(before.cwnd / 2, before.floor)
+                self.refused(quota.E_QUOTA_BACKPRESSURE, broker.record_throttle, "first", 429, retry_after_s=delay)
+                after = broker.state("first")
+                self.assertEqual((after.cwnd, after.inflight, after.retry_after_until), (before.cwnd / 2, 0, 0))
+
     def test_invalid_retry_after_releases_slot_without_blocking_credential(self):
         broker = self.broker
         for delay in (True, False, float("inf"), float("-inf"), float("nan"), -1, "1", 10**400):
@@ -328,6 +341,11 @@ class QuotaTests(unittest.TestCase):
                 value = form.decode()
                 for result in (value, {"k": ["prefix " + value + " suffix"]}):
                     self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda _: result)
+        broker.store_secret("key", secret + b"!")
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            with self.subTest(encoding=encode.__name__):
+                self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key",
+                             lambda data: encode(data).rstrip(b"="))
         broker.store_secret("key", b"raw-material")
         self.refused(quota.E_QUOTA_POLICY_LOCKED, broker.with_secret, "key", lambda data: data.decode())
         cyclic = []

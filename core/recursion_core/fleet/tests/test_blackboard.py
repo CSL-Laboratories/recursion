@@ -266,6 +266,19 @@ class BoardTests(unittest.TestCase):
         board.set_scalemas_ranking([self.b.author], host_lease=board.issue_lease("human:owner"))
         self.assertEqual(board.claim("human-ranked", self.b.author, 50, lease=self.b), 1)
 
+    def test_scalemas_fencing_frees_a_top_four_slot_immediately(self):
+        board = self.board
+        board.issue_lease("agent:c")
+        board.issue_lease("agent:d")
+        fifth = board.issue_lease("agent:e")
+        board.claim("held", self.a.author, 50, lease=self.a)
+        self.refused(bb.E_BB_READONLY_AGENT, board.claim, "next", fifth.author, 50, lease=fifth)
+        board.fence_agents([self.a.author])
+        self.assertEqual(board.claim("next", fifth.author, 50, lease=fifth), 1)
+        self.refused(bb.E_BB_FENCED, board.claim, "other", self.a.author, 50, lease=self.a)
+        self.refused(bb.E_BB_FENCED, board.release_claim, "held", self.a.author, lease=self.a)
+        self.refused(bb.E_BB_FENCED, self.fact, self.a)
+
     def test_scalemas_counts_distinct_live_current_epoch_authors_only(self):
         board = self.board
         for _ in range(4):
@@ -308,6 +321,50 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(len(board.read_since()), 1)
         self.assertEqual(self.dispatch("bb.release", release), 2)
 
+    def test_mcp_read_since_requires_a_live_current_lease(self):
+        item = self.fact(self.a, labels=air.UNTRUSTED_WEB)
+        self.board.revoke_lease(self.b)
+        expired = self.board.issue_lease("agent:g", ttl_ms=1)
+        self.now += 2
+        for lease in (None, self.b, expired):
+            with self.subTest(lease=lease):
+                self.refused(bb.E_BB_LEASE, self.dispatch, "bb.read_since", {}, lease=lease)
+        self.board.advance_epoch()
+        self.refused(bb.E_BB_LEASE, self.dispatch, "bb.read_since", {}, lease=self.a)
+        self.assertEqual(self.board.readers_of(item), ())
+
+    def test_mcp_read_since_refuses_fenced_reader(self):
+        item = self.fact(self.a, labels=air.UNTRUSTED_WEB)
+        self.board.fence_agents([self.b.author])
+        self.refused(bb.E_BB_FENCED, self.dispatch, "bb.read_since", {}, lease=self.b)
+        self.assertEqual(self.board.readers_of(item), ())
+
+    def test_mcp_read_since_propagates_taint_through_parentless_copy(self):
+        board = self.board
+        item = self.fact(self.a, labels=air.UNTRUSTED_WEB)
+        g = board.issue_lease("agent:g")
+        h = board.issue_lease("agent:h")
+        source, = self.dispatch("bb.read_since", {}, lease=g)
+        self.assertEqual((source["entry_id"], source["taint_labels"]), (item, air.UNTRUSTED_WEB))
+        self.assertEqual(board.readers_of(item), (g.author,))
+        self.assertEqual(board.agent_taint(g.author), air.UNTRUSTED_WEB)
+        args = dict(entry_type="result", author=g.author, body=source["body"])
+        copy = self.dispatch("bb.append", args, lease=g)
+        self.assertEqual(board.ancestors(copy), [])
+        self.assertEqual(board.effective_taint(copy), air.UNTRUSTED_WEB)
+        received, = self.dispatch("bb.read_since", {"since_id": item}, lease=h)
+        self.assertEqual(received["entry_id"], copy)
+        with self.assertRaises(air.TaintAirlockError) as caught:
+            air.TaintAirlock().check_egress(h.author, channel="tool", target_ref="sink", blackboard=board)
+        self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
+
+    def test_mcp_read_since_rejects_injected_reader(self):
+        item = self.fact(self.b, labels=air.TOOL_OUTPUT)
+        for reader in (None, self.a.author, self.b.author):
+            self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.read_since", {"reader": reader}, lease=self.a)
+        self.assertEqual(self.board.readers_of(item), ())
+        self.assertEqual(self.board.agent_taint(self.a.author), 0)
+
     def test_mcp_cannot_inject_selection_or_reader_identity(self):
         args = dict(path_key="work", holder=self.a.author, lease_ms=10)
         for override in (dict(active_agents=1), dict(selected_agents=[self.a.author])):
@@ -316,8 +373,8 @@ class BoardTests(unittest.TestCase):
                 self.board.claim(lease=self.a, **args, **override)
         self.assertEqual(self.board.read_since(), [])
         self.fact(self.b, labels=air.TOOL_OUTPUT)
-        self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.read_since", {"reader": self.b.author})
-        self.dispatch("bb.read_since", {})
+        self.refused(bb.E_BB_SCHEMA, self.dispatch, "bb.read_since", {"reader": self.b.author}, lease=self.a)
+        self.dispatch("bb.read_since", {}, lease=self.a)
         copy = self.dispatch("bb.append", dict(entry_type="result", author=self.a.author, body={"item": 1}))
         self.assertEqual(self.board.effective_taint(copy), air.TOOL_OUTPUT)
         self.assertFalse(hasattr(bb, "E_BB_MCP_HEADER"))
@@ -325,7 +382,7 @@ class BoardTests(unittest.TestCase):
 
     def test_mcp_bound_dispatch_all_five_tools(self):
         item = self.dispatch("bb.append", dict(entry_type="plan", author="agent:a", body={"n": 1}, taint_labels=2))
-        row, = self.dispatch("bb.read_since", {"since_id": 0})
+        row, = self.dispatch("bb.read_since", {"since_id": 0}, lease=self.a)
         self.assertEqual((row["entry_id"], row["body"]), (item, {"n": 1}))
         self.assertEqual(self.dispatch("bb.taint_query", {"entry_id": item}), 2)
         claim = dict(path_key="work", holder="agent:a")

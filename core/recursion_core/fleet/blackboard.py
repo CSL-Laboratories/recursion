@@ -293,7 +293,7 @@ class Blackboard:
         if not holder.startswith("agent:"):
             return
         active = {lease.author for lease in self._leases.values() if lease.author.startswith("agent:")
-                  and lease.epoch == self.epoch and now <= lease.expires_at_ms}
+                  and lease.epoch == self.epoch and now <= lease.expires_at_ms and not self.is_fenced(lease.author)}
         if len(active) > SCALEMAS_TOP_K:
             order = dict.fromkeys((*self._ranking, *self._agent_order))
             selected = [a for a in order if a in active][:SCALEMAS_TOP_K]
@@ -357,7 +357,12 @@ class Blackboard:
             if name == "bb.append":
                 return self.append(lease=lease, **args)
             if name == "bb.read_since":
-                return self.read_since(reader=lease.author if isinstance(lease, BBLease) else None, **args)
+                with self._lock:
+                    self._require_lease(getattr(lease, "author", None), lease)
+                    self._require_not_fenced(lease.author)
+                    if "reader" in args:
+                        raise BlackboardError(E_BB_SCHEMA)
+                    return self.read_since(reader=lease.author, **args)
             if name == "bb.taint_query":
                 return self.effective_taint(**args)
             if name == "bb.claim":

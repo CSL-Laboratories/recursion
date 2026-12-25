@@ -363,6 +363,27 @@ class AdmissionTests(WireCase):
         self.assertTrue(wire.check_crossover(3, **other))
         self.refused(wire.E_WIRE_CROSSOVER, controller.admit_turn, "codex", agent_count=3, **other)
 
+    def test_backpressure_preserves_crossover_approval_until_admission(self):
+        controller = wire.FleetAdmissionController(t_max=1, q_max=1)
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ledger"
+        evidence = signed_override(ledger, "wire.crossover_override", {"agent_count": 3})
+        request = dict(agent_count=3, **evidence)
+        active = controller.admit_turn("acp")
+        self.refused(wire.E_WIRE_ADMISSION, controller.admit_turn, "acp", agent_count=0, **evidence)
+        self.refused(wire.E_WIRE_CROSSOVER, controller.admit_turn, "acp", alpha=float("nan"), **request)
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", **request)
+        controller.release_turn(active)
+        controller.enqueue_turn("queued")
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", **request)
+        self.assertEqual(controller.dequeue_turn(), "queued")
+        self.refused(wire.E_WIRE_BACKPRESSURE, controller.admit_turn, "acp", cwnd_sum=float("inf"), **request)
+        self.refused(wire.E_WIRE_ADMISSION, controller.admit_turn, "acp", probe_report=object(), **request)
+        self.assertFalse(ledger.exists())
+        admitted = controller.admit_turn("acp", **request)
+        self.assertTrue(admitted.admitted)
+        controller.release_turn(admitted)
+        self.refused(wire.E_WIRE_CROSSOVER, controller.admit_turn, "acp", **request)
+
     def test_override_lifetime_and_exact_parameter_types(self):
         ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ledger"
         action, params = "wire.crossover_override", {"agent_count": 3}

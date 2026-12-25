@@ -396,12 +396,16 @@ def _savi_pass(record, alpha):
             and all(type(record[k]) in (int, float) and record[k] == value for k in ("e_value", "e_plus") if k in record))
 
 
-def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alpha=0.05, override_card=None,
-                    override_approval=None, trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> bool:
+def _validate_crossover_inputs(agent_count, alpha):
     if type(agent_count) is not int or agent_count <= 0:
         raise WireAdmissionError(E_WIRE_ADMISSION)
     if type(alpha) not in (int, float) or not 0 < alpha < 1 or not math.isfinite(alpha):
         raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha")
+
+
+def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alpha=0.05, override_card=None,
+                    override_approval=None, trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> bool:
+    _validate_crossover_inputs(agent_count, alpha)
     if agent_count > 1 and not _savi_pass(savi_record, alpha):
         _require_override(E_WIRE_CROSSOVER, "wire.crossover_override", {"agent_count": agent_count},
                           override_card, override_approval, trusted_proposers=trusted_proposers,
@@ -478,9 +482,7 @@ class FleetAdmissionController:
     def admit_turn(self, adapter_name, *, agent_count=1, probe_report=None, savi_record=None,
                    cwnd_sum=1, t_max=None, alpha=0.05, agent_id=None, override_card=None, override_approval=None,
                    trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> AdmissionDecision:
-        check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card,
-                        override_approval=override_approval, trusted_proposers=trusted_proposers,
-                        trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
+        _validate_crossover_inputs(agent_count, alpha)
         if not isinstance(adapter_name, str) or not adapter_name or self._airlock is not None and not agent_id:
             raise WireAdmissionError(E_WIRE_ADMISSION)
         if self._airlock is not None:
@@ -498,6 +500,10 @@ class FleetAdmissionController:
             if (type(cap) is not int or not 1 <= cap <= self._t_max or self.queued >= self._q_max
                     or self.inflight >= min(cap, int(cwnd_sum))):
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
+            # A crossover override consumes its nonce. Hold capacity through issuance.
+            check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card,
+                            override_approval=override_approval, trusted_proposers=trusted_proposers,
+                            trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
             d = AdmissionDecision(True, adapter_name, agent_count, probe_report.schema_epoch if probe_report else "",
                                   os.urandom(16).hex(), None, time.time_ns() // 1_000_000)
             decision = replace(d, token_hex=self._tag(d))

@@ -130,7 +130,7 @@ jobs:
               for name in modified:
                   assert len(checked_source(name).splitlines()) <= routes.get(name, 800), name
               test_lines = sum(len(Path(name).read_bytes().splitlines()) for name in tests)
-              assert 1500 < test_lines < 3000, test_lines
+              assert 1500 <= test_lines <= 3000, test_lines
               print("Combined route code delta", delta, "test lines", test_lines)
 
           production = 0

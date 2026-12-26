@@ -1,17 +1,15 @@
 """Windows workspace providers. Importing this module loads no platform DLL."""
 from __future__ import annotations
 
+import functools
 import os
 import re
-import shutil
-import tempfile
-import threading
-from collections import defaultdict, deque
+import stat
 from pathlib import Path, PureWindowsPath
 
 from .cow_substrate import (
     CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD,
-    is_drvfs_path, resolve_confined, verify_sentinel,
+    _WarmPool, _pool_source, _visit_source, is_drvfs_path, verify_sentinel,
 )
 
 FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344
@@ -33,7 +31,57 @@ def _volume(path):
     return kind.value, serial.value
 
 
-def _duplicate(src, dest):
+def _open_source(path):
+    """Open the entry itself. Keep it pinned until the CRT descriptor closes."""
+    c, dll = _kernel()
+    import msvcrt
+
+    if "\0" in str(path) or (hasattr(os.path, "isreserved") and os.path.isreserved(path)):
+        raise CowRefused("E_COW_ESCAPE")
+    create = dll.CreateFileW
+    create.argtypes = [c.c_wchar_p, c.c_uint32, c.c_uint32, c.c_void_p, c.c_uint32, c.c_uint32, c.c_void_p]
+    create.restype = c.c_void_p
+    # GENERIC_READ, share read/write, OPEN_EXISTING, OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+    handle = create(str(path), 0x80000000, 3, None, 3, 0x00200000 | 0x02000000, None)
+    if handle == c.c_void_p(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        dll.CloseHandle(c.c_void_p(handle))
+        raise
+
+
+@functools.cache
+def _basic_info_api():
+    c, dll = _kernel()
+
+    class FileBasicInfo(c.Structure):
+        _fields_ = [("CreationTime", c.c_int64), ("LastAccessTime", c.c_int64),
+                    ("LastWriteTime", c.c_int64), ("ChangeTime", c.c_int64),
+                    ("FileAttributes", c.c_uint32)]
+
+    query = dll.GetFileInformationByHandleEx
+    query.argtypes = [c.c_void_p, c.c_int, c.POINTER(FileBasicInfo), c.c_uint32]
+    query.restype = c.c_int
+    return query, FileBasicInfo, c.sizeof(FileBasicInfo)
+
+
+def _change_time_ns(fd, fallback):
+    """Windows st_ctime can be creation time. Query the pinned handle instead."""
+    import msvcrt
+
+    try:
+        query, basic, size = _basic_info_api()
+        info = basic()
+        if query(msvcrt.get_osfhandle(fd), 0, info, size):
+            return info.ChangeTime * 100
+    except (AttributeError, OSError):
+        pass
+    return fallback
+
+
+def _duplicate(src, dest, fd):
     c, dll = _kernel()
     import msvcrt
 
@@ -41,8 +89,8 @@ def _duplicate(src, dest):
         _fields_ = [("source", c.c_void_p), ("start", c.c_int64),
                     ("target", c.c_int64), ("length", c.c_int64)]
 
-    with src.open("rb") as inp, dest.open("xb+") as out:
-        size = os.fstat(inp.fileno()).st_size
+    with dest.open("xb+") as out:
+        size = os.fstat(fd).st_size
         if not size:
             return
         # ReFS supports 4 KiB and 64 KiB clusters. A range may end at the final cluster.
@@ -54,7 +102,7 @@ def _duplicate(src, dest):
         out.truncate(end)
         written = c.c_uint()
         for start in range(0, end, 1 << 30):
-            info = Extents(msvcrt.get_osfhandle(inp.fileno()), start, start, min(1 << 30, end - start))
+            info = Extents(msvcrt.get_osfhandle(fd), start, start, min(1 << 30, end - start))
             if not dll.DeviceIoControl(c.c_void_p(msvcrt.get_osfhandle(out.fileno())),
                                        FSCTL_DUPLICATE_EXTENTS_TO_FILE, c.byref(info), c.sizeof(info),
                                        None, 0, c.byref(written), None):
@@ -136,20 +184,23 @@ class WinWsl2VhdxOverlayBackend:
                          meta={"distro": distro, "merged": merged}, _backend=self)
 
     def release(self, h):
+        import shutil
         self._run(h.meta["distro"], "/bin/umount", h.meta["merged"])
         shutil.rmtree(h.workspace.parent)
 
 
-class WinDevDriveRefsPoolBackend:
+class WinDevDriveRefsPoolBackend(_WarmPool):
     tier = CowTier.WIN_DEVDRIVE_REFS_POOL
     verify = staticmethod(verify_sentinel)
 
-    def __init__(self, pool_root=None, *, volume_inspector=_volume, duplicate_fn=_duplicate):
+    def __init__(self, pool_root=None, *, volume_inspector=_volume, duplicate_fn=None,
+                 verify_clone: bool | None = None):
+        super().__init__()
+        self._verify_clone = (duplicate_fn is None) if verify_clone is None else verify_clone
         self._root = Path(pool_root) if pool_root is not None else None
         self._volume, self._duplicate = volume_inspector, duplicate_fn
-        self._slots, self._lock = defaultdict(deque), threading.Lock()
 
-    def probe(self, src=None):
+    def _check_volume(self, src):
         try:
             if not src or is_drvfs_path(src):
                 raise CowRefused("E_COW_DRVFS" if src else "E_COW_TIER_UNAVAILABLE")
@@ -160,30 +211,44 @@ class WinDevDriveRefsPoolBackend:
                 raise CowRefused("E_COW_TIER_UNAVAILABLE")
             if self._volume(self._root or src.parent)[1] != dev:
                 raise CowRefused("E_COW_CROSS_VOLUME")
-            with self._lock:
-                count = sum(len(q) for (path, _), q in self._slots.items() if path == src)
+            return kind
+        except OSError as exc:
+            raise CowRefused("E_COW_TIER_UNAVAILABLE") from exc
+
+    def probe(self, src=None):
+        try:
+            src = _pool_source(src)
+            kind = self._check_volume(src)
+            count = self._warm_count(src)
             return ProbeResult(self.tier, True, "win32", kind, True, count)
         except (CowRefused, OSError) as exc:
             return ProbeResult(self.tier, False, "win32", "", True,
                                reason_code=getattr(exc, "code", "E_COW_TIER_UNAVAILABLE"))
 
     def _make(self, src, n_files):
+        import shutil
+        import tempfile
+
         if src.is_symlink() or not src.is_dir():
             raise CowRefused("E_COW_ESCAPE")
         root = Path(tempfile.mkdtemp(dir=self._root or src.parent))
         try:
             if root.resolve().is_relative_to(src.resolve()):
                 raise CowRefused("E_COW_ESCAPE")
-            def fail(exc):
-                raise exc
-            for parent, dirs, files in os.walk(src, onerror=fail):
-                rel = Path(parent).relative_to(src)
-                for name in dirs:
-                    resolve_confined(src, rel / name)
-                    (root / rel / name).mkdir()
-                for name in files:
-                    path = resolve_confined(src, rel / name)
-                    self._duplicate(path, root / rel / name)
+
+            def copy_entry(rel, info, fd):
+                try:
+                    if stat.S_ISDIR(info.st_mode):
+                        if rel.parts:
+                            (root / rel).mkdir()
+                    elif self._duplicate is None:
+                        _duplicate(src / rel, root / rel, fd)
+                    else:
+                        self._duplicate(src / rel, root / rel)
+                except OSError as exc:
+                    raise CowRefused("E_COW_TIER_UNAVAILABLE", "extent duplication failed") from exc
+
+            _visit_source(src, copy_entry, allow_in_tree_symlinks=False)
         except BaseException as exc:
             shutil.rmtree(root)
             if isinstance(exc, OSError):
@@ -192,31 +257,20 @@ class WinDevDriveRefsPoolBackend:
         return CowHandle(self.tier, src, root, Isolation.ADVERSARIAL, n_files, _backend=self)
 
     def warm(self, src, n_files):
-        result = self.probe(src)
-        if not result.available:
-            raise CowRefused(result.reason_code)
-        slot = self._make(src, n_files)
-        with self._lock:
-            self._slots[src, n_files].append(slot)
+        src = _pool_source(src)
+        self._check_volume(src)
+        self._warm(src, n_files)
 
     def provision(self, src, n_files):
-        result = self.probe(src)
-        if not result.available:
-            raise CowRefused(result.reason_code)
-        with self._lock:
-            queue = self._slots.get((src, n_files))
-            if queue:
-                return queue.popleft()
+        src = _pool_source(src)
+        self._check_volume(src)
+        slot, snapshot = self._take_warm(src, n_files)
+        if slot is not None:
+            return slot
         if n_files > TIER_FILE_THRESHOLD:
             raise CowRefused("E_COW_COLD_REFS")
-        return self._make(src, n_files)
+        return self._clone_checked(src, n_files, snapshot, enqueue=False)
 
     def release(self, h):
+        import shutil
         shutil.rmtree(h.workspace)
-
-    def close(self):
-        with self._lock:
-            queues, self._slots = self._slots, defaultdict(deque)
-        for queue in queues.values():
-            for slot in queue:
-                slot.release()

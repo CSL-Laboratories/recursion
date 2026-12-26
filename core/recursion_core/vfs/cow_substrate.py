@@ -7,7 +7,6 @@ import hmac
 import ntpath
 import os
 import re
-import secrets
 import stat
 import sys
 import threading
@@ -17,8 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from ._cow_pool import _WarmPool, _pool_source, _visit_source, source_tree_fingerprint
+
 TIER_FILE_THRESHOLD: int = 5000
-_AUDIT_KEY = secrets.token_bytes(32)
+_AUDIT_KEY = os.urandom(32)
 
 
 class CowTier(str, enum.Enum):
@@ -160,6 +161,11 @@ def _openat2(fd, rel, flags, mode):
     return result
 
 
+def _has_openat2_number():
+    return (sys.platform.startswith("linux") and hasattr(os, "uname")
+            and os.uname().machine in ("aarch64", "x86_64"))
+
+
 def open_confined_fd(root: Path, rel: str | Path, flags=os.O_RDONLY, mode=0o600) -> int:
     parts = _parts(rel)
     resolve_confined(root, rel)
@@ -172,8 +178,7 @@ def open_confined_fd(root: Path, rel: str | Path, flags=os.O_RDONLY, mode=0o600)
     try:
         fd = os.open(root, dirs)
         try:
-            if (sys.platform.startswith("linux") and hasattr(os, "uname")
-                    and os.uname().machine in ("aarch64", "x86_64")):
+            if _has_openat2_number():
                 try:
                     return _openat2(fd, "/".join(parts), flags, mode)
                 except OSError as exc:
@@ -199,7 +204,7 @@ def open_confined_fd(root: Path, rel: str | Path, flags=os.O_RDONLY, mode=0o600)
 
 
 def verify_sentinel(h: CowHandle):
-    name = ".cow-check-" + secrets.token_hex(16)
+    name = ".cow-check-" + os.urandom(16).hex()
     leaf = resolve_confined(h.workspace, name)
     try:
         if h.workspace.samefile(h.src) or h.workspace.resolve().is_relative_to(h.src.resolve()):
@@ -291,11 +296,11 @@ def select(src: Path, n_files: int, isolation: Isolation, *, backends: Sequence[
                 continue
             tier = candidate
             backend, report = probes[tier]
+            if report.reason_code in ("E_COW_CROSS_VOLUME", "E_COW_ESCAPE"):
+                raise CowRefused(report.reason_code)
             if (tier == CowTier.WIN_DEVDRIVE_REFS_POOL and n_files > TIER_FILE_THRESHOLD
                     and (fs_type_override or report.fs_type).lower() == "refs" and report.warm_slots <= 0):
                 raise CowRefused("E_COW_COLD_REFS")
-            if report.reason_code in ("E_COW_CROSS_VOLUME", "E_COW_ESCAPE"):
-                raise CowRefused(report.reason_code)
             if not report.available:
                 continue
             if isolation is Isolation.ADVERSARIAL and not report.supports_adversarial:
@@ -308,9 +313,10 @@ def select(src: Path, n_files: int, isolation: Isolation, *, backends: Sequence[
                 raise CowRefused("E_COW_TIER_UNAVAILABLE")
             raise CowRefused("E_COW_NO_FALLBACK")
         phases.append(CowState.PROVISION)
-        handle = backend.provision(src, n_files)
+        requested = _pool_source(src) if isinstance(backend, _WarmPool) else src
+        handle = backend.provision(requested, n_files)
         handle._backend = backend
-        if handle.tier != tier or handle.src != src or handle.n_files != n_files or handle.released:
+        if handle.tier != tier or handle.src != requested or handle.n_files != n_files or handle.released:
             raise CowRefused("E_COW_BACKEND_UNAVAILABLE", "inconsistent handle")
         if isolation is Isolation.ADVERSARIAL and handle.isolation != isolation:
             raise CowRefused("E_COW_ISOLATION_MISMATCH")

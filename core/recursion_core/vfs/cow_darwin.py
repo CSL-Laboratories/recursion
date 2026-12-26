@@ -4,15 +4,12 @@ from __future__ import annotations
 import errno
 import os
 import platform
-import shutil
 import sys
-import tempfile
-import threading
-from collections import defaultdict, deque
 from pathlib import Path
 
 from .cow_substrate import (
-    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD, verify_sentinel,
+    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD,
+    _WarmPool, _pool_source, verify_sentinel,
 )
 
 MACOS_GUEST_SLA_MAX = 2
@@ -56,6 +53,9 @@ class DarwinClonefileBackend:
                            reason_code=None if ok else "E_COW_TIER_UNAVAILABLE")
 
     def _make(self, src, n_files):
+        import shutil
+        import tempfile
+
         if not self._probe_volume(src):
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
         root = Path(tempfile.mkdtemp(dir=self._root))
@@ -81,37 +81,51 @@ class DarwinClonefileBackend:
         return self._make(src, n_files)
 
     def release(self, h):
+        import shutil
         shutil.rmtree(h.workspace.parent)
 
 
-class DarwinTemplatePoolBackend(DarwinClonefileBackend):
+class DarwinTemplatePoolBackend(_WarmPool, DarwinClonefileBackend):
     """The caller's refill hook schedules work outside the checkout lock."""
     tier = CowTier.DARWIN_TEMPLATE_POOL
 
-    def __init__(self, *, refill_hook=None, **kwargs):
-        super().__init__(**kwargs)
-        self._slots, self._lock = defaultdict(deque), threading.Lock()
+    _include_mode = True
+
+    def __init__(self, *, refill_hook=None, clone_fn=None, verify_clone: bool | None = None, **kwargs):
+        if clone_fn is None:
+            clone_fn = _clone
+        super().__init__(clone_fn=clone_fn, **kwargs)
+        self._verify_clone = (clone_fn is _clone) if verify_clone is None else verify_clone
         self._refill = refill_hook
 
     def warm(self, src, n_files):
         if n_files < TIER_FILE_THRESHOLD:
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
-        slot = self._make(src, n_files)
-        with self._lock:
-            self._slots[src, n_files].append(slot)
+        self._warm(_pool_source(src), n_files)
 
     def probe(self, src=None):
-        base = super().probe(src)
-        with self._lock:
-            count = sum(len(q) for (path, _), q in self._slots.items() if src in (None, path))
-        return ProbeResult(self.tier, base.available and count > 0, "darwin", base.fs_type, False, count)
+        fs = ""
+        try:
+            if src is not None:
+                src = _pool_source(src)
+            base = super().probe(src)
+            fs = base.fs_type
+            if not base.available:
+                return ProbeResult(self.tier, False, "darwin", fs, False, 0,
+                                   reason_code=base.reason_code or "E_COW_TIER_UNAVAILABLE")
+            count = self._warm_count(src)
+        except (CowRefused, OSError) as exc:
+            return ProbeResult(self.tier, False, "darwin", fs, False,
+                               reason_code=getattr(exc, "code", "E_COW_TIER_UNAVAILABLE"))
+        return ProbeResult(self.tier, count > 0, "darwin", fs, False, count)
 
     def provision(self, src, n_files):
-        with self._lock:
-            queue = self._slots.get((src, n_files))
-            if n_files < TIER_FILE_THRESHOLD or not queue:
-                raise CowRefused("E_COW_TIER_UNAVAILABLE")
-            slot = queue.popleft()
+        if n_files < TIER_FILE_THRESHOLD:
+            raise CowRefused("E_COW_TIER_UNAVAILABLE")
+        src = _pool_source(src)
+        slot, _ = self._take_warm(src, n_files)
+        if slot is None:
+            raise CowRefused("E_COW_TIER_UNAVAILABLE")
         if self._refill:
             try:
                 self._refill(src, n_files)
@@ -119,13 +133,6 @@ class DarwinTemplatePoolBackend(DarwinClonefileBackend):
                 slot.release()
                 raise
         return slot
-
-    def close(self):
-        with self._lock:
-            queues, self._slots = self._slots, defaultdict(deque)
-        for queue in queues.values():
-            for slot in queue:
-                slot.release()
 
 
 def _helper(argv):

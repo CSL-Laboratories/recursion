@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Contracts for the standalone gates, including real discovery and child exits."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("gates", ROOT / "tools/check_eval_and_desktop_gates.py")
+assert SPEC and SPEC.loader
+gates = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gates)
+
+ENTRIES = {
+    "FROZEN.sha256": ("PROTOCOL.md", "analyze.py", "passk.py"),
+    "competition/FROZEN.sha256": (
+        "competition/COMPETITION-PROTOCOL.md", "competition/attribution.py",
+        "competition/receipt.py", "competition/supervisor.py", "scorecard/stats.py",
+    ),
+}
+
+
+def invoke(root, *args):
+    stdout = io.StringIO()
+    code = gates.main([*args, "--json"], root=root, stdout=stdout)
+    return code, json.loads(stdout.getvalue())
+
+
+class ScratchCase(unittest.TestCase):
+    @cached_property
+    def root(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Path(folder.name)
+
+    def write(self, path, data):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+
+class IntegrationTests(ScratchCase):
+    @classmethod
+    def setUpClass(cls):
+        # Overlap independent desktop processes with temporary checkout tests.
+        # Their streams and roots are separate. No global mocks in this class.
+        pool = ThreadPoolExecutor(max_workers=1)
+        cls.addClassCleanup(pool.shutdown)
+        cls.desktop = pool.submit(invoke, ROOT, "--desktop", "--timeout", "30")
+
+    def checkout(self, newline):
+        originals = {}
+        for manifest, names in ENTRIES.items():
+            lines = [b"# relative to eval/", b""]
+            for name in names:
+                lf = b"first\n" + name.encode() + b"\n"
+                lines.append(hashlib.sha256(lf).hexdigest().encode() + b"  " + name.encode())
+                data = lf.replace(b"\n", newline)
+                originals[self.write("eval/" + name, data)] = data
+            data = newline.join(lines) + newline
+            originals[self.write("eval/" + manifest, data)] = data
+        return originals
+
+    def test_lf_and_crlf_both_manifests_and_strict_mode(self):
+        paths = sorted("eval/" + name for names in ENTRIES.values() for name in names)
+        for newline in (b"\n", b"\r\n"):
+            originals = self.checkout(newline)
+            drift = paths if newline == b"\r\n" else []
+            for strict in (False, True):
+                with self.subTest(newline=newline, strict=strict):
+                    flags = ["--strict-raw-lf"] if strict else []
+                    code, doc = invoke(self.root, "--frozen", *flags)
+                    self.assertEqual(code, int(strict and bool(drift)))
+                    self.assertEqual(doc["passed"], code == 0)
+                    self.assertEqual(doc["crlf_drift"], drift)
+                    report = doc["gates"]["frozen"]
+                    self.assertEqual(report["failed"], len(drift) if strict else 0)
+                    self.assertEqual(sorted(r["path"] for r in report["files"]), paths)
+                    for row in report["files"]:
+                        raw = originals[self.root / row["path"]]
+                        self.assertEqual(row["raw_sha256"], hashlib.sha256(raw).hexdigest())
+                        self.assertEqual(row["lf_sha256"], row["expected_sha256"])
+                    self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_tampering_and_missing_file_fail_even_with_crlf(self):
+        self.checkout(b"\r\n")
+        for name in ("analyze.py", "competition/supervisor.py"):
+            path = self.root / "eval" / name
+            path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+        (self.root / "eval/passk.py").unlink()
+        code, doc = invoke(self.root, "--frozen")
+        self.assertEqual(code, 1)
+        self.assertFalse(doc["passed"])
+        failures = {r["path"]: r["reason"] for r in doc["gates"]["frozen"]["files"]
+                    if r["status"] == "failed"}
+        self.assertEqual(set(failures), {"eval/analyze.py", "eval/competition/supervisor.py", "eval/passk.py"})
+        self.assertEqual(sum("mismatch" in s for s in failures.values()), 2)
+
+    def test_missing_manifest_or_deleted_entry_fails(self):
+        self.checkout(b"\n")
+        (self.root / "eval/FROZEN.sha256").unlink()
+        second = self.root / "eval/competition/FROZEN.sha256"
+        second.write_bytes(b"\n".join(second.read_bytes().splitlines()[:-1]))
+        code, doc = invoke(self.root, "--frozen")
+        self.assertEqual(code, 1)
+        rows = doc["gates"]["frozen"]["files"]
+        self.assertEqual([r["path"] for r in rows if r["status"] == "failed"],
+                         ["eval/FROZEN.sha256", "eval/scorecard/stats.py"])
+
+    def test_bad_lines_and_duplicate_entries_fail(self):
+        self.checkout(b"\n")
+        first = self.root / "eval/FROZEN.sha256"
+        data = first.read_bytes()
+        first.write_bytes(data + data.splitlines()[-1] + b"\ninvalid\n" + b"0" * 64 + b"  ../file\n")
+        code, doc = invoke(self.root, "--frozen")
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["gates"]["frozen"]["failed"], 3)
+
+    def test_manifest_rejects_valid_but_unexpected_member(self):
+        self.checkout(b"\n")
+        self.write("eval/extra.py", b"extra\n")
+        digest = hashlib.sha256(b"extra\n").hexdigest().encode()
+        for name in ENTRIES:
+            with self.subTest(manifest=name):
+                manifest = self.root / "eval" / name
+                original = manifest.read_bytes()
+                manifest.write_bytes(original + digest + b"  extra.py\n")
+                code, doc = invoke(self.root, "--frozen")
+                self.assertEqual(code, 1)
+                rows = doc["gates"]["frozen"]["files"]
+                self.assertEqual([r["reason"] for r in rows if r["status"] == "failed"],
+                                 ["unexpected entry: extra.py"])
+                manifest.write_bytes(original)
+
+    def test_manifest_requires_ascii_and_exact_separator(self):
+        self.checkout(b"\n")
+        manifest = self.root / "eval/FROZEN.sha256"
+        original = manifest.read_bytes()
+        for sep in (b" ", b"   ", b"\t", b"\xc2\xa0"):
+            with self.subTest(separator=sep):
+                manifest.write_bytes(original.replace(b"  analyze.py", sep + b"analyze.py"))
+                code, doc = invoke(self.root, "--frozen")
+                self.assertEqual(code, 1)
+                self.assertTrue(any(r["path"] == "eval/FROZEN.sha256" and r["status"] == "failed"
+                                    for r in doc["gates"]["frozen"]["files"]))
+        manifest.write_bytes(original + b"# non-ASCII comment \xc3\xa9\n")
+        self.assertEqual(invoke(self.root, "--frozen")[0], 1)
+
+    def test_inventory(self):
+        for gate, count in (("desktop", 6), ("eval", 24), ("check-c", 12), ("compile", 68)):
+            paths = gates.discover(ROOT, gate)
+            self.assertEqual(len(paths), count, gate)
+            self.assertEqual(paths, sorted(set(paths)))
+        expected = set((ROOT / "eval").rglob("*.py")) | set((ROOT / "desktop/tests").glob("*.py"))
+        self.assertEqual({ROOT / p for p in gates.discover(ROOT, "compile")}, expected)
+
+    def test_live_frozen(self):
+        code, doc = invoke(ROOT, "--frozen")
+        self.assertEqual(code, 0, doc)
+        self.assertTrue(doc["passed"])
+        self.assertEqual(doc["gates"]["frozen"]["passed"], 8)
+        self.assertEqual(doc["crlf_drift"], sorted(
+            "eval/" + name for names in ENTRIES.values() for name in names
+            if b"\r\n" in (ROOT / "eval" / name).read_bytes()
+        ))
+
+    def test_wrapper_reports_every_live_desktop_outcome(self):
+        # These checks are unwired. In particular the codec fixture accepts
+        # duplicate keys and the real socket tests require POSIX. The wrapper
+        # must report these failures, including a nonzero gate exit.
+        code, doc = self.desktop.result()
+        gate = doc["gates"]["desktop"]
+        self.assertEqual([r["path"] for r in gate["files"]], gates.discover(ROOT, "desktop"))
+        self.assertEqual(gate["total"], 6)
+        self.assertEqual(gate["skipped"], 0)
+        failed = set()
+        for row in gate["files"]:
+            self.assertIn("returncode", row, row)
+            self.assertRegex(row["output"], r"Ran [1-9]\d* tests? in ")
+            self.assertGreater(row["duration_s"], 0)
+            if row["returncode"]:
+                self.assertEqual(row["status"], "failed")
+                self.assertIn("FAILED (", row["output"])
+                failed.add(Path(row["path"]).name)
+            else:
+                self.assertEqual(row["status"], "passed")
+                self.assertIn("OK", row["output"])
+        self.assertEqual(gate["failed"], len(failed))
+        self.assertEqual(gate["passed"], 6 - len(failed))
+        self.assertEqual(doc["passed"], not failed)
+        self.assertEqual(code, int(bool(failed)))
+        self.assertTrue({"check_ui_static.py", "check_sync_spine.py", "check_vectors.py"}.isdisjoint(failed))
+
+    def test_json_child_failure_utf8_and_filter(self):
+        self.write("eval/tests/tests_other.py", b"raise AssertionError('filtered')\n")
+        self.write("eval/tests/tests_bad.py", br"""
+import os, sys
+if __name__ == "__main__":
+    assert os.environ["PYTHONPATH"] == "."
+    assert sys.flags.utf8_mode and sys.dont_write_bytecode
+    sys.stdout.buffer.write(b"out \xe2\x98\x81\n")
+    sys.stdout.flush()
+    sys.stderr.buffer.write(b"err \xf0\x9f\x98\x81 \xff\n")
+    sys.exit(19)
+""")
+        code, doc = invoke(self.root, "--eval", "--eval-filter", "*bad.py", "--platform-safe")
+        self.assertEqual(code, 1)
+        self.assertIs(doc["passed"], False)
+        self.assertEqual(doc["python"], ".".join(map(str, sys.version_info[:3])))
+        self.assertEqual(doc["platform"], sys.platform)
+        self.assertIs(doc["gil_enabled"], getattr(sys, "_is_gil_enabled", lambda: True)())
+        gate = doc["gates"]["eval"]
+        self.assertEqual((gate["total"], gate["passed"], gate["failed"], gate["skipped"]), (2, 0, 1, 1))
+        bad, other = gate["files"]
+        self.assertEqual(bad["returncode"], 19)
+        self.assertEqual(bad["status"], "failed")
+        self.assertGreater(bad["duration_s"], 0)
+        self.assertIn("out \u2601", bad["output"])
+        self.assertIn("err \U0001f601 \ufffd", bad["output"])
+        self.assertIn("--eval-filter", other["reason"])
+
+    def test_eval_without_main_collects_unittest_and_empty_filter_fails(self):
+        self.write("eval/tests/tests_cases.py", b"""
+import unittest
+class Cases(unittest.TestCase):
+    def test_body(self):
+        self.fail("executed the test body")
+""")
+        code, doc = invoke(self.root, "--eval", "--eval-filter", "cases")
+        self.assertEqual(code, 1)
+        self.assertIn("executed the test body", doc["gates"]["eval"]["files"][0]["output"])
+        code, doc = invoke(self.root, "--eval", "--eval-filter", "absent")
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["gates"]["eval"]["error"], "no files selected")
+
+    def test_docstring_main_guard_still_uses_discovery(self):
+        path = "eval/tests/tests_docstring.py"
+        self.write(path, b'''
+"""
+if __name__ == "__main__":
+    unittest.main()
+"""
+# if __name__ == "__main__":
+import unittest
+class Cases(unittest.TestCase):
+    def test_ok(self):
+        pass
+''')
+        self.assertEqual(gates.child_args(self.root, "eval", path),
+                         ["-m", "unittest", "discover", "-s", "eval/tests", "-p", "tests_docstring.py"])
+        code, doc = invoke(self.root, "--eval")
+        self.assertEqual(code, 0, doc)
+        self.assertIn("Ran 1 test in ", doc["gates"]["eval"]["files"][0]["output"])
+
+    def test_silent_and_zero_test_successes_fail_both_gates(self):
+        cases = {
+            "silent": "pass",
+            "empty": "print('Ran 0 tests in 0.001s')",
+            "mixed": "print('Ran 2 tests in 0.001s\\nRan 0 tests in 0.001s')",
+        }
+        for gate, prefix in (("eval", "eval/tests/tests_"), ("desktop", "desktop/tests/check_")):
+            for suffix, body in cases.items():
+                path = prefix + suffix + ".py"
+                self.write(path, f'if (__name__ == "__main__"):\n    {body}\n'.encode())
+                self.assertEqual(gates.child_args(self.root, gate, path), [path])
+            code, doc = invoke(self.root, "--" + gate)
+            self.assertEqual(code, 1)
+            self.assertEqual(doc["gates"][gate]["failed"], len(cases))
+            for row in doc["gates"][gate]["files"]:
+                self.assertEqual(row["returncode"], 0)
+                self.assertEqual(row["reason"], "no tests collected")
+
+    def test_capture_truncates_only_beyond_the_byte_limit(self):
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                size = gates.MAX_OUTPUT_BYTES + extra
+                self.write("tools/check_c_verbose.py",
+                           f"import sys\nsys.stdout.buffer.write(b'x' * {size})\n".encode())
+                code, doc = invoke(self.root, "--check-c")
+                self.assertEqual(code, 0)
+                row, = doc["gates"]["check-c"]["files"]
+                self.assertIs(row["truncated"], bool(extra))
+                self.assertEqual(len(row["output"].encode()), gates.MAX_OUTPUT_BYTES)
+
+    def test_compile_catches_syntax_error_and_leaves_no_bytecode(self):
+        self.write("eval/sub/module.py", b"def invalid(:\n")
+        self.write("desktop/tests/helper.py", b"valid = 42\n")
+        code, doc = invoke(self.root, "--compile")
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["gates"]["compile"]["failed"], 1)
+        self.assertEqual(doc["gates"]["compile"]["passed"], 1)
+        self.assertEqual(list(self.root.rglob("*.pyc")), [])
+
+
+class RunnerTests(ScratchCase):
+    def test_actual_gil_probe_and_child_flags(self):
+        for enabled in (False, True):
+            with mock.patch.object(sys, "_is_gil_enabled", return_value=enabled, create=True):
+                expected = [] if enabled else ["-X", "gil=0"]
+                self.assertEqual(gates.python_command(), [sys.executable, *expected, "-X", "utf8", "-B"])
+                self.assertIs(gates.gil_enabled(), enabled)
+
+    def test_platform_exclusions_are_opt_in(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertFalse(gates.eval_skip("tests_runner.py", [], False))
+            self.assertIn("/proc", gates.eval_skip("tests_runner.py", [], True))
+            self.assertFalse(gates.eval_skip("tests_other.py", [], True))
+
+    def test_posix_tree_escalates_only_after_grace_period(self):
+        for hung in (False, True):
+            child = mock.Mock(pid=98765)
+            if hung:
+                child.wait.side_effect = [subprocess.TimeoutExpired("child", 0.5), 1]
+            with self.subTest(hung=hung), mock.patch.object(gates, "os") as posix, \
+                    mock.patch.object(gates, "signal", SIGTERM=15, SIGKILL=9):
+                posix.name = "posix"
+                gates.stop_tree(child)
+                self.assertEqual(posix.killpg.call_args_list, [mock.call(child.pid, 15)] +
+                                 ([mock.call(child.pid, 9)] if hung else []))
+                self.assertEqual(child.wait.call_args_list, [mock.call(timeout=0.5)] +
+                                 ([mock.call(timeout=5)] if hung else []))
+                child.kill.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows job structure")
+    def test_windows_job_sets_kill_on_close_before_assignment(self):
+        child = mock.Mock(_handle=42)
+        with mock.patch.object(gates, "kernel32") as kernel:
+            kernel.CreateJobObjectW.return_value = 7
+            kernel.SetInformationJobObject.return_value = 1
+            kernel.AssignProcessToJobObject.return_value = 1
+            self.assertEqual(gates.windows_job(child), 7)
+            job, info, data, size = kernel.SetInformationJobObject.call_args.args
+            self.assertEqual((job, info, size), (7, 9, gates.ctypes.sizeof(gates.ExtendedLimits)))
+            limits = gates.ctypes.cast(data, gates.ctypes.POINTER(gates.ExtendedLimits)).contents
+            self.assertEqual(limits.BasicLimitInformation.LimitFlags, 0x2000)
+            kernel.AssignProcessToJobObject.assert_called_once_with(7, 42)
+            kernel.CloseHandle.assert_not_called()
+            kernel.AssignProcessToJobObject.return_value = 0
+            self.assertIsNone(gates.windows_job(child))
+            kernel.CloseHandle.assert_called_once_with(7)
+            kernel.SetInformationJobObject.return_value = 0
+            kernel.AssignProcessToJobObject.reset_mock()
+            self.assertIsNone(gates.windows_job(child))
+            kernel.AssignProcessToJobObject.assert_not_called()
+            self.assertEqual(kernel.CloseHandle.call_count, 2)
+
+    def test_windows_tree_uses_taskkill_when_job_unavailable_or_termination_fails(self):
+        for job, terminated in ((7, True), (7, False), (None, False)):
+            child = mock.Mock(pid=98765)
+            with self.subTest(job=job, terminated=terminated), mock.patch.object(gates, "os") as nt, \
+                    mock.patch.object(gates, "kernel32", create=True) as kernel, \
+                    mock.patch.object(subprocess, "run") as kill:
+                nt.name = "nt"
+                kernel.TerminateJobObject.return_value = terminated
+                gates.stop_tree(child, job)
+                if job:
+                    kernel.TerminateJobObject.assert_called_once_with(job, 1)
+                else:
+                    kernel.TerminateJobObject.assert_not_called()
+                if terminated:
+                    kill.assert_not_called()
+                else:
+                    self.assertEqual(kill.call_args.args[0], ["taskkill", "/F", "/T", "/PID", "98765"])
+                child.wait.assert_called_once_with(timeout=5)
+
+    def test_failed_taskkill_still_kills_and_reaps_child(self):
+        child = mock.Mock(pid=98765)
+        with mock.patch.object(gates, "os") as nt, \
+                mock.patch.object(subprocess, "run", side_effect=OSError("no taskkill")):
+            nt.name = "nt"
+            with self.assertRaisesRegex(OSError, "no taskkill"):
+                gates.stop_tree(child)
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=5)
+
+    def test_all_requires_explicit_check_c_opt_in(self):
+        for flags in ([], ["--include-check-c"]):
+            with mock.patch.object(gates, "run_gate", return_value=[gates.result("test", "passed")]):
+                code, doc = invoke(self.root, "--all", *flags)
+            expected = {"frozen", "compile", "desktop", "eval"}
+            if flags:
+                expected.add("check-c")
+            self.assertEqual(set(doc["gates"]), expected)
+            self.assertEqual(code, 0)
+
+    def test_timeout_stops_tree_and_does_not_pass(self):
+        child = mock.Mock(returncode=None)
+        child.wait.side_effect = subprocess.TimeoutExpired("child", 1)
+        with mock.patch.object(subprocess, "Popen", return_value=child) as spawn, \
+                mock.patch.object(gates, "windows_job", return_value=None), \
+                mock.patch.object(gates, "stop_tree") as stop:
+            row = gates.run_file(self.root, "check-c", "tools/check_c_example.py", 1)
+        self.assertEqual(spawn.call_args.args[0], gates.python_command() + ["tools/check_c_example.py"])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("timeout", row["reason"])
+        stop.assert_called_once_with(child, None)
+
+    def test_cleanup_error_preserves_timeout_output_and_returncode(self):
+        child = mock.Mock(returncode=None)
+        child.wait.side_effect = subprocess.TimeoutExpired("child", 1)
+
+        def spawn(*args, stdout, **kwargs):
+            stdout.write(b"last message\r\n")
+            return child
+
+        def stop(proc, job):
+            proc.returncode = 9
+            raise OSError("cleanup failed")
+
+        with mock.patch.object(subprocess, "Popen", side_effect=spawn), \
+                mock.patch.object(gates, "windows_job", return_value=None), \
+                mock.patch.object(gates, "stop_tree", side_effect=stop):
+            row = gates.run_file(self.root, "check-c", "tools/check_c_example.py", 1)
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["reason"], "timeout after 1s")
+        self.assertEqual(row["cleanup_error"], "cleanup failed")
+        self.assertEqual(row["output"], "last message\n")
+        self.assertEqual(row["returncode"], 9)
+        self.assertFalse(row["truncated"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -192,24 +192,60 @@ def windows_job(proc):
     return None
 
 
+def _wait_for_group_exit(pgid, deadline):
+    """Return whether the POSIX process group disappeared by the deadline."""
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _stop_posix_group(proc):
+    deadline = time.monotonic() + 0.5
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.wait(timeout=5)
+        return
+
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        # Descendants can outlive the group leader and ignore SIGTERM.
+        if _wait_for_group_exit(proc.pid, deadline):
+            return
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if proc.returncode is None:
+        proc.wait(timeout=5)
+    if not _wait_for_group_exit(proc.pid, time.monotonic() + 5):
+        raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
+
+
 def stop_tree(proc, job=None):
     """Stop the group, allowing POSIX tests a short grace period to exit."""
     try:
         if os.name != "nt":
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=0.5)
-                return
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-        elif not job or not kernel32.TerminateJobObject(job, 1):
+            return _stop_posix_group(proc)
+        if not job or not kernel32.TerminateJobObject(job, 1):
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=5, check=True)
         proc.wait(timeout=5)
     except (OSError, subprocess.SubprocessError):
-        proc.kill()
-        proc.wait(timeout=5)
+        if os.name == "nt" or proc.returncode is None:
+            proc.kill()
+            proc.wait(timeout=5)
         raise
 
 

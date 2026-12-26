@@ -8,7 +8,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -317,20 +319,159 @@ class RunnerTests(ScratchCase):
             self.assertIn("/proc", gates.eval_skip("tests_runner.py", [], True))
             self.assertFalse(gates.eval_skip("tests_other.py", [], True))
 
+    def mock_posix_tree(self, *, hung=False):
+        child = mock.Mock(pid=98765, returncode=None)
+        posix = self.enterContext(mock.patch.object(gates, "os"))
+        posix.name = "posix"
+        self.enterContext(mock.patch.object(gates, "signal", SIGTERM=15, SIGKILL=9))
+        clock = self.enterContext(mock.patch.object(gates, "time"))
+        clock.monotonic.return_value = 0.0
+
+        def sleep(seconds):
+            self.assertTrue(0 < seconds <= 0.02)
+            clock.monotonic.return_value += seconds
+            self.assertLessEqual(clock.monotonic.return_value, 5.5)
+
+        def wait(timeout):
+            if hung and child.wait.call_count == 1:
+                clock.monotonic.return_value += timeout
+                raise subprocess.TimeoutExpired("child", timeout)
+            child.returncode = -9 if hung else -15
+            return child.returncode
+
+        clock.sleep.side_effect = sleep
+        child.wait.side_effect = wait
+        return child, posix.killpg, clock
+
+    def test_posix_tree_empty_after_parent_exits(self):
+        child, killpg, clock = self.mock_posix_tree()
+        killpg.side_effect = [None, ProcessLookupError]
+        gates.stop_tree(child)
+        self.assertEqual(killpg.call_args_list, [mock.call(child.pid, 15), mock.call(child.pid, 0)])
+        child.wait.assert_called_once_with(timeout=0.5)
+        clock.sleep.assert_not_called()
+        child.kill.assert_not_called()
+
+    def test_posix_tree_descendant_exits_within_grace(self):
+        child, killpg, clock = self.mock_posix_tree()
+        killpg.side_effect = [None, None, ProcessLookupError]
+        gates.stop_tree(child)
+        self.assertEqual(killpg.call_args_list, [mock.call(child.pid, 15), mock.call(child.pid, 0),
+                                                mock.call(child.pid, 0)])
+        clock.sleep.assert_called_once_with(0.02)
+        child.wait.assert_called_once_with(timeout=0.5)
+        child.kill.assert_not_called()
+
     def test_posix_tree_escalates_only_after_grace_period(self):
-        for hung in (False, True):
-            child = mock.Mock(pid=98765)
-            if hung:
-                child.wait.side_effect = [subprocess.TimeoutExpired("child", 0.5), 1]
-            with self.subTest(hung=hung), mock.patch.object(gates, "os") as posix, \
-                    mock.patch.object(gates, "signal", SIGTERM=15, SIGKILL=9):
-                posix.name = "posix"
-                gates.stop_tree(child)
-                self.assertEqual(posix.killpg.call_args_list, [mock.call(child.pid, 15)] +
-                                 ([mock.call(child.pid, 9)] if hung else []))
-                self.assertEqual(child.wait.call_args_list, [mock.call(timeout=0.5)] +
-                                 ([mock.call(timeout=5)] if hung else []))
-                child.kill.assert_not_called()
+        child, killpg, clock = self.mock_posix_tree()
+
+        def signal_group(pid, sig):
+            self.assertEqual(pid, child.pid)
+            if sig == 15:
+                # Time spent delivering SIGTERM counts against the same deadline.
+                clock.monotonic.return_value = 0.125
+            elif sig == 9:
+                self.assertEqual(clock.monotonic.return_value, 0.5)
+                killpg.side_effect = [None, ProcessLookupError]
+
+        killpg.side_effect = signal_group
+        gates.stop_tree(child)
+        child.wait.assert_called_once_with(timeout=0.375)
+        self.assertEqual(killpg.call_args_list[-4:], [mock.call(child.pid, 0), mock.call(child.pid, 9),
+                                                     mock.call(child.pid, 0), mock.call(child.pid, 0)])
+        child.kill.assert_not_called()
+
+    def test_posix_tree_reaps_hung_parent_and_waits_for_group(self):
+        child, killpg, clock = self.mock_posix_tree(hung=True)
+        killpg.side_effect = [None, None, None, ProcessLookupError]
+        gates.stop_tree(child)
+        self.assertEqual(killpg.call_args_list, [mock.call(child.pid, 15), mock.call(child.pid, 9),
+                                                mock.call(child.pid, 0), mock.call(child.pid, 0)])
+        self.assertEqual(child.wait.call_args_list, [mock.call(timeout=0.5), mock.call(timeout=5)])
+        clock.sleep.assert_called_once_with(0.02)
+        child.kill.assert_not_called()
+
+    def test_posix_tree_gone_before_sigterm(self):
+        child, killpg, clock = self.mock_posix_tree()
+        killpg.side_effect = ProcessLookupError
+        gates.stop_tree(child)
+        killpg.assert_called_once_with(child.pid, 15)
+        child.wait.assert_called_once_with(timeout=5)
+        clock.sleep.assert_not_called()
+        child.kill.assert_not_called()
+
+    def test_posix_tree_gone_during_sigkill(self):
+        child, killpg, _ = self.mock_posix_tree(hung=True)
+        killpg.side_effect = [None, ProcessLookupError, ProcessLookupError]
+        gates.stop_tree(child)
+        self.assertEqual(killpg.call_args_list, [mock.call(child.pid, 15), mock.call(child.pid, 9),
+                                                mock.call(child.pid, 0)])
+        self.assertEqual(child.wait.call_args_list, [mock.call(timeout=0.5), mock.call(timeout=5)])
+        child.kill.assert_not_called()
+
+    def test_posix_tree_signal_failure_still_kills_and_reaps_parent(self):
+        child, killpg, _ = self.mock_posix_tree()
+        killpg.side_effect = PermissionError("cannot signal group")
+        with self.assertRaisesRegex(PermissionError, "cannot signal group"):
+            gates.stop_tree(child)
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=5)
+
+    def test_posix_tree_still_present_five_seconds_after_sigkill(self):
+        child, killpg, clock = self.mock_posix_tree()
+        with self.assertRaisesRegex(TimeoutError, str(child.pid)):
+            gates.stop_tree(child)
+        self.assertIn(mock.call(child.pid, 9), killpg.call_args_list)
+        self.assertEqual(clock.monotonic.return_value, 5.5)
+        child.wait.assert_called_once_with(timeout=0.5)
+        child.kill.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_timeout_kills_grandchild_ignoring_sigterm(self):
+        path = "tools/check_c_timeout.py"
+        ready_file = self.root / "grandchild.pid"
+        self.write(path, b"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+ready = Path("grandchild.pid")
+if len(sys.argv) == 1:
+    subprocess.Popen([sys.executable, __file__, "grandchild"], start_new_session=False)
+    while not ready.exists():
+        time.sleep(0.01)
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pending = ready.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()), encoding="ascii")
+    pending.replace(ready)
+time.sleep(60)
+""")
+
+        def kill_grandchild():
+            if ready_file.exists():
+                try:
+                    os.kill(int(ready_file.read_text(encoding="ascii")), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(kill_grandchild)
+        row = gates.run_file(self.root, "check-c", path, timeout=2.0)
+        self.assertTrue(ready_file.exists(), row)
+        grandchild_pid = int(ready_file.read_text(encoding="ascii"))
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("timeout", row["reason"])
+        self.assertEqual(row["cleanup_error"], "")
+        self.assertEqual(row["returncode"], -signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+        ready_file.unlink()  # Do not signal a potentially reused PID during cleanup.
+
+    def test_normal_exit_does_not_stop_tree(self):
+        self.write("tools/check_c_done.py", b"pass\n")
+        with mock.patch.object(gates, "stop_tree") as stop:
+            row = gates.run_file(self.root, "check-c", "tools/check_c_done.py", timeout=5)
+        self.assertEqual(row["status"], "passed", row)
+        stop.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows job structure")
     def test_windows_job_sets_kill_on_close_before_assignment(self):

@@ -362,13 +362,13 @@ class Win32LpacBackend:
         class SECURITY_ATTRIBUTES(c.Structure):
             _fields_ = [("length", c.c_uint), ("sd", c.c_void_p), ("inherit", c.c_int)]
 
-        sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;GA;;;{slot.appcontainer_sid})")
-        attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        ws_sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;0x20123;;;{slot.appcontainer_sid})")
         station = desk = None
         try:
+            ws_attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), ws_sd, False)
             with _NATIVE_LOCK:
                 old = self._ok(u.GetProcessWindowStation())
-                station = u.CreateWindowStationW(ws_name, CWF_CREATE_ONLY, 0xF037F, c.byref(attr))
+                station = u.CreateWindowStationW(ws_name, CWF_CREATE_ONLY, 0xF037F, c.byref(ws_attr))
                 if not station:
                     err = c.get_last_error()
                     cause = c.WinError(err) if hasattr(c, "WinError") else OSError(err, f"winerror={err}")
@@ -381,11 +381,16 @@ class Win32LpacBackend:
                         ) from cause
                     raise LpacRefused("E_LPAC_PLATFORM",
                                       f"CreateWindowStationW({ws_name!r}) failed (winerror={err})") from cause
-                self._ok(u.SetProcessWindowStation(c.c_void_p(station)))
+                desk_sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;0x200C7;;;{slot.appcontainer_sid})")
                 try:
-                    desk = self._ok(u.CreateDesktopW("csl-desk", None, None, 0, 0xF01FF, c.byref(attr)))
+                    desk_attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), desk_sd, False)
+                    self._ok(u.SetProcessWindowStation(c.c_void_p(station)))
+                    try:
+                        desk = self._ok(u.CreateDesktopW("csl-desk", None, None, 0, 0xF01FF, c.byref(desk_attr)))
+                    finally:
+                        self._ok(u.SetProcessWindowStation(c.c_void_p(old)))
                 finally:
-                    self._ok(u.SetProcessWindowStation(c.c_void_p(old)))
+                    self.k.LocalFree(desk_sd)
             return station, desk
         except BaseException:
             if desk:
@@ -394,7 +399,7 @@ class Win32LpacBackend:
                 u.CloseWindowStation(c.c_void_p(station))
             raise
         finally:
-            self.k.LocalFree(sd)
+            self.k.LocalFree(ws_sd)
 
     def _attributes(self, attrs, handles, stack):
         c, k, a = self.c, self.k, self.a

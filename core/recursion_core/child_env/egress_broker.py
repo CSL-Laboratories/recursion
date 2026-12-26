@@ -82,6 +82,9 @@ _METHOD_RE = re.compile(r"\A[A-Z]{1,16}\Z", re.ASCII)
 _REQ_PATH_RE = re.compile(r"\A/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{0,4096}\Z", re.ASCII)
 _SAFE_TAG_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
 _CRED_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-key"})
+_FORBIDDEN_REQ_HEADERS = frozenset({
+    "transfer-encoding", "te", "upgrade", "expect", "content-length", "host",
+    "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "trailer"})
 _SUBSCRIPTION_MARKS = ("sk-ant-oat",)
 _SHOWN_SCHEMES = ("http", "https", "unix")
 _MAX_TARGET_LEN = 2048
@@ -450,9 +453,6 @@ def verify_uds_peer(sock: socket.socket, *, expected_uid: int | None = None) -> 
     return cred
 
 
-_FORBIDDEN_REQ_HEADERS = frozenset({"transfer-encoding", "te", "upgrade", "expect"})
-
-
 def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credential: bool) -> tuple[str, str]:
     if type(raw_name) is not str or not _HEADER_NAME_RE.fullmatch(raw_name):
         raise EgressRefused("header_name_invalid")
@@ -461,7 +461,8 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
         raise EgressRefused("credential_header_must_use_provider", name)
     if name in _FORBIDDEN_REQ_HEADERS:
         raise EgressRefused("header_not_allowed", name)
-    if type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value):
+    if (type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value)
+            or (name == "connection" and raw_value.lower() not in ("close", "keep-alive"))):
         raise EgressRefused("header_value_invalid", name)
     if any(mark in raw_value.lower() for mark in _SUBSCRIPTION_MARKS):
         raise EgressRefused("subscription_token_refused", name)

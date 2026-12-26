@@ -586,7 +586,20 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
                     raise OSError(errno.EEXIST, "concurrent replacement")
             elif kind == "displaced":
                 entry, mode = extra
-                os.chmod(entry, mode, dir_fd=stage_fd)
+                info = os.stat(entry, dir_fd=stage_fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    if os.chmod in getattr(os, "supports_follow_symlinks", ()):
+                        os.chmod(entry, mode, dir_fd=stage_fd, follow_symlinks=False)
+                    elif hasattr(os, "fchmod"):
+                        fd = os.open(entry, read_flags, dir_fd=stage_fd)
+                        try:
+                            finfo = os.fstat(fd)
+                            if (not stat.S_ISREG(finfo.st_mode)
+                                    or (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino)):
+                                raise OSError(errno.ESTALE, "displaced entry changed")
+                            os.fchmod(fd, mode)
+                        finally:
+                            os.close(fd)
                 os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
                 os.unlink(entry, dir_fd=stage_fd)
             elif kind == "added":

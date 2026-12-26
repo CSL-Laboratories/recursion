@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import sqlite3
 import sys
 import threading
 import time
-from collections import deque
-from collections.abc import Callable
+from collections import OrderedDict, deque
+from collections.abc import Callable, MutableMapping
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ class _FrozenMetaRow:
     """An already-validated meta row prefix: every ``_META_UPSERT`` column but ``updated_at``."""
 
     prefix: tuple[Any, ...]
+    result: _Record | None = None  # Registry-owned snapshot, also identifies the exact queued version.
 
 
 _Entry = tuple[str, _Record | _FrozenMetaRow, _Record | _FrozenRunJson | None]
@@ -55,9 +57,315 @@ _META_UPSERT = (
     "observed_json, result_json, exit_code, member_pids_json, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(run_id) DO UPDATE SET pid=excluded.pid, process_create_time=excluded.process_create_time, "
     "pgid=excluded.pgid, cgroup=excluded.cgroup, observed_json=excluded.observed_json, "
-    "result_json=excluded.result_json, exit_code=excluded.exit_code, "
+    "result_json=COALESCE(excluded.result_json, crossos_run_meta.result_json), exit_code=excluded.exit_code, "
     "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
 )
+
+
+_SUMMARY_KEYS = ("status", "code", "detail")
+
+
+def _extract_result_summary(result: _Record) -> _Record | None:
+    summary = {k: result[k] for k in _SUMMARY_KEYS if k in result}
+    for value in summary.values():
+        if value is not None and type(value) not in (int, float, bool):
+            if type(value) is not str or len(value) > 4096:
+                return None
+    return summary
+
+
+def _summary_columns(key: str) -> str:
+    # Keep missing fields distinct from JSON null. Return text as bytes so even
+    # escaped lone surrogates cannot break sqlite3's UTF-8 decoder at startup.
+    kind, value = f"json_type(doc, '$.{key}')", f"json_extract(doc, '$.{key}')"
+    return (f"{kind}, CASE WHEN {kind} IN ('integer','real') THEN {value} "
+            f"WHEN {kind} = 'text' AND length({value}) <= 4096 THEN CAST({value} AS BLOB) END")
+
+
+_META_SELECT = (
+    "SELECT run_id, pid, process_create_time, pgid, cgroup, observed_json, result_json IS NOT NULL, "
+    "exit_code, member_pids_json, json_type(doc), " + ", ".join(map(_summary_columns, _SUMMARY_KEYS)) +
+    " FROM (SELECT *, CASE WHEN json_valid(result_json) THEN result_json END AS doc FROM crossos_run_meta)"
+)
+
+
+def _decode_result_summary(columns: tuple) -> _Record | None:
+    if columns[0] != "object":
+        return None
+    summary = {}
+    for key, kind, value in zip(_SUMMARY_KEYS, columns[1::2], columns[2::2]):
+        if kind is None:
+            continue
+        if (value is None and kind != "null") or (kind == "integer" and type(value) is not int):
+            return None
+        summary[key] = value.decode("utf-8", "surrogatepass") if kind == "text" else value
+    return _extract_result_summary(summary)
+
+
+def _summary_list_control(control_cls):
+    class SummaryListControl(control_cls):
+        def _observe(self, run, *, full):
+            with contextlib.nullcontext() if full else self.starter.results.list_scan_mode():
+                return super()._observe(run, full=full)
+    return SummaryListControl
+
+
+class _ResultLRU(MutableMapping[str, _Record]):
+    """Bound completed results by entry count and serialized bytes under the owner's RLock."""
+
+    def __init__(self, lock: threading.RLock, *, registry=None, max_entries: int = 256,
+                 max_bytes: int = 16 * 1024 * 1024) -> None:
+        self._lock, self.registry = lock, registry
+        self.max_entries, self.max_bytes = max_entries, max_bytes
+        self._items: OrderedDict[str, tuple[_Record, int]] = OrderedDict()
+        self._pinned: dict[str, tuple[_Record, int]] = {}
+        self._list_scan_tls = threading.local()
+        self._bytes = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def __iter__(self):
+        with self._lock:
+            return iter(tuple(self._items))
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            return key in self._items or key in self._pinned
+
+    def has_persisted_result(self, key: str) -> bool:
+        with self._lock:
+            check = getattr(self.registry, "has_persisted_result", None)
+            return callable(check) and check(key) is True
+
+    @contextlib.contextmanager
+    def list_scan_mode(self):
+        depth = getattr(self._list_scan_tls, "depth", 0)
+        self._list_scan_tls.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._list_scan_tls.depth = depth
+
+    def _in_list_observe(self) -> bool:
+        if getattr(self._list_scan_tls, "depth", 0) > 0:
+            return True
+        # Raw DaemonControl has no explicit scan context. Only inspect misses.
+        try:
+            caller = sys._getframe(2)
+        except (AttributeError, ValueError):
+            return False
+        parent = caller.f_back
+        return (caller.f_code.co_name == "_result" and parent is not None
+                and parent.f_code.co_name == "_observe" and parent.f_locals.get("full") is False)
+
+    def _cached_locked(self, key, *, touch=True):
+        if touch and key in self._items:
+            self._items.move_to_end(key)
+        return self._items.get(key) or self._pinned.get(key)
+
+    def __getitem__(self, key: str) -> _Record:
+        result = self.get(key)
+        if result is None:
+            raise KeyError(key)
+        return result
+
+    def get(self, key, default=None):
+        with self._lock:
+            cached = self._cached_locked(key, touch=not getattr(self._list_scan_tls, "depth", 0))
+            if cached is not None:
+                return cached[0]
+            registry = self.registry
+            if registry is None or not self.has_persisted_result(key):
+                return default
+        # Never wait on SQLite or serialize with the starter's publication lock held.
+        if self._in_list_observe():
+            summary = getattr(registry, "get_result_summary", None)
+            if callable(summary) and (result := summary(key)) is not None:
+                return result
+            try:
+                result = registry.load_persisted_result(key, cache=False)
+            except TypeError as exc:
+                if "unexpected keyword argument 'cache'" not in str(exc):
+                    raise
+                result = registry.load_persisted_result(key)
+            return default if result is None else result
+        load = getattr(registry, "_load_persisted_result_sized", None)
+        result, size = load(key) if callable(load) else (registry.load_persisted_result(key), None)
+        if result is not None and size is None:
+            size = self.measure(result)
+        with self._lock:
+            if key in self:  # A concurrent claim wins over the read.
+                return self[key]
+            if result is None or registry is not self.registry:
+                return default
+            self.put(key, result, size)
+            return result
+
+    def measure(self, result: _Record) -> int:
+        try:
+            return len(json.dumps(result))  # ensure_ascii=True, as in the SQLite writer
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            return self.max_bytes + 1  # Still deliver a non-serializable fallback to observers.
+
+    def __setitem__(self, key: str, result: _Record) -> None:
+        self.put(key, result, self.measure(result))
+
+    def put(self, key: str, result: _Record, size: int) -> None:
+        with self._lock:
+            if key in self._pinned:
+                self._pinned[key] = result, size
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= old[1]
+            if size <= self.max_bytes:
+                self._bytes += size
+                self._items[key] = result, size
+            self._trim()
+
+    def __delitem__(self, key: str) -> None:
+        with self._lock:
+            if key not in self:
+                raise KeyError(key)
+            self._pinned.pop(key, None)
+            if key in self._items:
+                self._bytes -= self._items.pop(key)[1]
+
+    def pin(self, key: str, result: _Record, size: int | None = None) -> _Record:
+        while True:
+            with self._lock:
+                cached = self._cached_locked(key)
+                if cached is not None:
+                    self._pinned[key] = cached
+                    return cached[0]
+                if size is not None:
+                    self._pinned[key] = result, size
+                    self.put(key, result, size)
+                    return result
+            size = self.measure(result)
+
+    def unpin(self, key: str) -> None:
+        with self._lock:
+            entry = self._pinned.pop(key, None)
+            if entry is not None and key not in self._items:
+                self.put(key, *entry)
+
+    def _trim(self) -> None:
+        while len(self._items) > self.max_entries or self._bytes > self.max_bytes:
+            oldest = next((key for key in self._items if key not in self._pinned), None)
+            if oldest is None:
+                # Even when all slots are in flight, keep only bounded cache entries.
+                # The publication still owns the payload until unpin().
+                oldest = next(reversed(self._items))
+            self._bytes -= self._items.pop(oldest)[1]
+
+
+class _RegistryResults:
+    """Result-aware metadata reads for the durable registry. Published rows are copy-on-write."""
+
+    def has_persisted_result(self, run_id: str) -> bool:
+        with self._state_lock:
+            return (run_id in self._unflushed_results or run_id in self._result_cache
+                    or run_id in self._persisted_result_ids)
+
+    def _update_result_summary(self, run_id: str, result: _Record) -> None:
+        summary = _extract_result_summary(result)
+        if summary is None:
+            self._result_summaries.pop(run_id, None)
+        else:
+            self._result_summaries[run_id] = summary
+
+    def get_result_summary(self, run_id: str) -> dict[str, Any] | None:
+        with self._state_lock:
+            if run_id in self._result_summaries:
+                return self._result_summaries[run_id].copy()
+            entry = self._memory_result(run_id, cache=False)
+            return _extract_result_summary(entry[0]) if entry is not None else None
+
+    def _cache_committed_result(self, run_id: str, result: _Record, size: int) -> None:
+        # A newer enqueue may have overtaken the commit. Keep its summary visible.
+        self._persisted_result_ids.add(run_id)
+        self._result_cache.put(run_id, result, size)
+        if self._unflushed_results.get(run_id) is result:
+            del self._unflushed_results[run_id]
+        if run_id not in self._unflushed_results:
+            self._update_result_summary(run_id, result)
+
+    def _memory_result(self, run_id: str, *, cache: bool) -> tuple[_Record, int | None] | None:
+        queued = self._unflushed_results.get(run_id)
+        if queued is not None:
+            return queued, None
+        return self._result_cache._cached_locked(run_id, touch=cache)
+
+    def load_persisted_result(self, run_id: str, *, cache: bool = True) -> dict[str, Any] | None:
+        return self._load_persisted_result_sized(run_id, cache=cache)[0]
+
+    def _load_persisted_result_sized(self, run_id: str, *, cache: bool = True) -> tuple[_Record | None, int | None]:
+        with self._state_lock:
+            entry = self._memory_result(run_id, cache=cache)
+            if entry is not None:
+                return _copy_record(entry[0]), entry[1]
+            if run_id not in self._persisted_result_ids:
+                return None, None
+        with self._db_lock:
+            with self._state_lock:
+                entry = self._memory_result(run_id, cache=cache)
+                if entry is not None:
+                    return _copy_record(entry[0]), entry[1]
+            if self._conn is None:
+                return None, None
+            row = self._conn.execute("SELECT result_json FROM crossos_run_meta WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None or row[0] is None:
+                return None, None
+            try:
+                result = json.loads(row[0])
+            except ValueError:
+                raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{run_id}") from None
+            if not isinstance(result, dict):
+                raise events_db.StoreError("store_corrupt", f"invalid_meta_result:{run_id}")
+            size = len(row[0])
+            if cache:
+                with self._state_lock:
+                    self._result_cache.put(run_id, result, size)
+            return _copy_record(result), size
+
+    def _meta_snapshot(self, run_id: str, include_result: bool) -> _Record | None:
+        with self._state_lock:
+            item = self._meta.get(run_id)
+            if item is None or not include_result:
+                return item
+            entry = self._memory_result(run_id, cache=True)
+            if entry is not None:
+                return dict(item, result=entry[0])
+            if run_id not in self._persisted_result_ids:
+                return item
+        # Re-read metadata in database -> state lock order to keep multi-field reads atomic.
+        with self._db_lock:
+            result = self.load_persisted_result(run_id)
+            with self._state_lock:
+                return dict(self._meta[run_id], result=self._unflushed_results.get(run_id, result))
+
+    def get_meta(self, run_id: str) -> dict[str, Any] | None:
+        item = self._meta_snapshot(run_id, True)
+        return _copy_record(item) if item is not None else None
+
+    def get_meta_field(self, run_id: str, field: str, default: Any = None) -> Any:
+        return self.get_meta_fields(run_id, (field,), default)[0]
+
+    def get_meta_fields(self, run_id: str, fields: tuple[str, ...] | list[str], default: Any = None) -> tuple[Any, ...]:
+        def safe_copy(value: Any) -> Any:
+            if value is None or type(value) in (str, int, float, bool): return value
+            return _copy_record(value) if type(value) is dict else copy.deepcopy(value)
+        item = self._meta_snapshot(run_id, "result" in fields) or {}
+        return tuple(safe_copy(item[field]) if field in item else default for field in fields)
+
+    def has_meta_field(self, run_id: str, field: str) -> bool:
+        with self._state_lock:
+            if field == "result":
+                return self.has_persisted_result(run_id)
+            item = self._meta.get(run_id)
+            return item is not None and item.get(field) is not None
 
 
 def _is_data_error(exc: BaseException) -> bool:
@@ -191,7 +499,7 @@ def _decode_meta_row(row: tuple) -> _Record:
     rid, pid, ct, pgid, cg, obs_s, res_s, ec, mem_s = row
     try:
         obs = json.loads(obs_s) if obs_s else None
-        res = json.loads(res_s) if res_s else None
+        res = json.loads(res_s) if res_s and not isinstance(res_s, int) else None
         raw_mem = json.loads(mem_s) if mem_s else None
     except ValueError:
         raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
@@ -212,7 +520,8 @@ def _decode_meta_row(row: tuple) -> _Record:
     ]
     return {
         "run_id": rid, "pid": pid, "process_create_time": ct, "pgid": pgid,
-        "cgroup": cg, "observed": obs, "result": res, "exit_code": ec,
+        "cgroup": cg, "observed": obs, "exit_code": ec,
+        **({} if isinstance(res_s, int) else {"result": res}),
         "member_pids": members, "clean_shutdown": clean_sd, "job_name": job_name,
     }
 
@@ -255,7 +564,7 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
 def _freeze_meta_row(run_id: str, cur: dict[str, Any], obs_s: str | None = None,
                      res_s: str | None = None) -> _FrozenMetaRow:
     """Validate and serialize ``cur`` once; the flusher appends only the write timestamp."""
-    return _FrozenMetaRow(_meta_row_args(run_id, cur, obs_s, res_s)[:-1])
+    return _FrozenMetaRow(_meta_row_args(run_id, cur, obs_s, res_s)[:-1], cur.get("result"))
 
 
 def _meta_args(rid: str, cur: _Record | _FrozenMetaRow, now: float) -> tuple:

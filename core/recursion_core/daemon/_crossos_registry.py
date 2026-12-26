@@ -22,7 +22,8 @@ from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
-    EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
+    EphemeralSqliteFlusher, _Entry, _FrozenMetaRow, _META_UPSERT, _RUN_UPSERT, _RegistryResults, _ResultLRU,
+    _META_SELECT, _decode_meta_row, _decode_result_summary, _flush_deferred_close,
     _freeze_meta_row, _freeze_run_record, _meta_row_args, _nonblocking_sqlite, _prepare_observation,
     _retry_close, _run_record_json, _shutdown_locks, _valid_exit_code, _validate_exit_codes, _write_rows,
 )
@@ -183,7 +184,7 @@ def adopt_persisted_process(
         return None, False
     return None, False
 
-class DurableLocalRunRegistry(InMemoryRunRegistry):
+class DurableLocalRunRegistry(_RegistryResults, InMemoryRunRegistry):
     """SQLite-backed durable ``RunRegistry`` preserving runs, client keys, and process metadata."""
 
     def __init__(self, state_dir: str | os.PathLike[str], *, processes: Callable[[int], bool] | None = None,
@@ -200,6 +201,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         self._conn: sqlite3.Connection | None = None
         self._initialized = False
         self._meta: dict[str, dict[str, Any]] = {}
+        self._persisted_result_ids: set[str] = set()
+        self._unflushed_results: dict[str, dict[str, Any]] = {}
+        self._result_summaries: dict[str, dict[str, Any]] = {}
+        self._result_cache = _ResultLRU(self._state_lock)
         self._deferred_runs: dict[str, Any] = {}  # run_id -> frozen, already-validated run JSON
         self._committing_meta: set[str] = set()
         self._durable_inproc_runs: set[str] = set()
@@ -216,14 +221,15 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 if not isinstance(rec, dict) or rec.get("run_id") != run_id:
                     raise events_db.StoreError("store_corrupt", f"invalid_run_record:{run_id}")
                 records.append(rec)
-            for row in conn.execute(
-                "SELECT run_id, pid, process_create_time, pgid, cgroup, observed_json, result_json, exit_code, member_pids_json "
-                "FROM crossos_run_meta"
-            ):
-                self._meta[row[0]] = _decode_meta_row(row)
+            with self._state_lock:
+                for row in conn.execute(_META_SELECT):
+                    self._meta[row[0]] = _decode_meta_row(row[:9])
+                    if row[6]:
+                        self._persisted_result_ids.add(row[0])
+                        if (summary := _decode_result_summary(row[9:])) is not None:
+                            self._result_summaries[row[0]] = summary
             super().__init__(records, processes=processes)
-            self._conn = conn
-            self._initialized = True
+            self._conn, self._initialized = conn, True
         except BaseException:
             conn.close()
             raise
@@ -391,12 +397,19 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._state_lock:
             if deferred_run is not None and self._deferred_runs.get(run_id) is deferred_run:
                 self._deferred_runs.pop(run_id, None)
+            result = cur.pop("result", None)
+            if result is not None:
+                self._cache_committed_result(run_id, result, len(args[6]))
             self._meta[run_id] = cur
 
     def _flush_ephemeral_batch_locked(self, batch: list[_Entry], relax: bool) -> None:
         background = threading.current_thread() is self._ephem_flusher._worker
         self._commit_with_sync_locked(relax=relax, err_prefix="runs_ephem_flush",
                                       write_fn=lambda: _write_rows(self._conn, batch, background=background))
+        with self._state_lock:
+            for rid, row, _ in batch:
+                if isinstance(row, _FrozenMetaRow) and row.result is not None:
+                    self._cache_committed_result(rid, row.result, len(row.prefix[6]))
 
     def _drain_ephemeral_locked(self, *, relax: bool = False) -> None:
         self._ephem_flusher.flush_locked(relax=relax)
@@ -430,6 +443,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             obs_pf = obs.get("detail") == "result_publish_failed"
             if obs_pf or (not cur_pf and (not shutdown or not _terminal_observation(cur_obs))):
                 cur["observed"] = obs
+            if res is None:  # Coalescing a metadata-only update must retain a queued result.
+                res = self._unflushed_results.get(run_id)
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
             def_run = self._deferred_runs.get(run_id)
@@ -438,6 +453,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 run_id, frozen_meta, def_run, durable=durable or must_sync)
             if not enqueued:
                 raise events_db.StoreError("store_closed")
+            if res is not None:
+                self._unflushed_results[run_id] = cur.pop("result")
+                self._update_result_summary(run_id, res)
             self._meta[run_id] = cur
             self._deferred_runs.pop(run_id, None)
         if need_start: self._ephem_flusher.ensure_worker_started()
@@ -445,19 +463,6 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def get_meta_observed(self, run_id: str) -> CrossOSObservedRow | None:
         with self._state_lock: return _observed_row(self._meta.get(run_id))
-    def get_meta_field(self, run_id: str, field: str, default: Any = None) -> Any:
-        return self.get_meta_fields(run_id, (field,), default)[0]
-    def get_meta_fields(self, run_id: str, fields: tuple[str, ...] | list[str], default: Any = None) -> tuple[Any, ...]:
-        def safe_copy(value: Any) -> Any:
-            if value is None or type(value) in (str, int, float, bool): return value
-            return _copy_record(value) if type(value) is dict else copy.deepcopy(value)
-        with self._state_lock:
-            item = self._meta.get(run_id, {})
-            return tuple(safe_copy(item[field]) if field in item else default for field in fields)
-    def has_meta_field(self, run_id: str, field: str) -> bool:
-        with self._state_lock:
-            item = self._meta.get(run_id)
-            return item is not None and item.get(field) is not None
     def meta_run_ids(self) -> tuple[str, ...]:
         with self._state_lock: return tuple(self._meta)
     def is_durable_inproc(self, run_id: str) -> bool:
@@ -473,10 +478,6 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             obs = meta.get("observed")
             return (isinstance(obs, dict) and obs.get("state") == "terminated" and not obs.get("stop_requested")
                     and in_process_run_id(meta.get("cgroup")) == run_id)
-    def get_meta(self, run_id: str) -> dict[str, Any] | None:
-        with self._state_lock:
-            item = self._meta.get(run_id)
-            return _copy_record(item) if item is not None else None
     def all_meta(self) -> dict[str, dict[str, Any]]:
         with self._state_lock:
             return {k: _copy_record(v) for k, v in self._meta.items()}
@@ -515,6 +516,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                                                           write_fn=lambda: self._conn.executemany(_RUN_UPSERT, rows))
                         _flush_deferred_close(pending, commit_pending, self._ephem_flusher._quarantine, deadline)
                 finally:
+                    with self._state_lock:
+                        self._unflushed_results.clear()
                     conn, self._conn = self._conn, None
                     if conn is not None:
                         with contextlib.suppress(sqlite3.Error): conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -561,9 +564,6 @@ class CrossOSExitReconciler:
     def adopt_on_startup(self) -> int:
         """Re-adopt surviving verified processes (including crash-during-start), mark vanished runs."""
         adopted_count, all_meta, all_recs = 0, self._registry.all_meta(), self._registry.list()
-        for run_id, meta in all_meta.items():
-            if isinstance(meta.get("result"), dict):
-                self._starter.restore_persisted_result(run_id, meta["result"])
         # Reserve live non-terminated runs first so a legacy duplicate row never blocks live adoption.
         for active_pass in (True, False):
             for rec in all_recs:
@@ -582,7 +582,7 @@ class CrossOSExitReconciler:
             run_id, state = rec["run_id"], rec.get("state")
             if state not in ("starting", "running", "stop_pending"):
                 continue
-            meta = self._registry.get_meta(run_id)
+            meta = all_meta[run_id] if run_id in all_meta else self._registry.get_meta(run_id)
             if state == "starting" and meta is None:
                 with contextlib.suppress(StaleGeneration, events_db.StoreError):
                     self._registry.put({**rec, "state": "start_failed"})

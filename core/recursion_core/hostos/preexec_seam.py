@@ -24,6 +24,19 @@ FORBIDDEN_ENV_KEYS = frozenset({
     "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
     "PYTHONSTARTUP", "PYTHONPATH", "PYTHONINSPECT",
 })
+_FORBIDDEN_ENV_PREFIXES = (
+    "LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "PERL", "RUBY", "GIT_CONFIG_",
+    "LUA_INIT", "LUA_PATH", "LUA_CPATH", "DOTNET_", "CORECLR_", "COR_",
+)
+_SAFE_PYTHON_ENV_KEYS = frozenset({
+    "PYTHONSAFEPATH", "PYTHONNOUSERSITE", "PYTHONIOENCODING", "PYTHONUTF8", "PYTHON_GIL", "PYTHONUNBUFFERED",
+})
+_EXTRA_FORBIDDEN_ENV_KEYS = frozenset({
+    "GCONV_PATH", "GLIBC_TUNABLES", "BASH_ENV", "ENV", "IFS", "SHELLOPTS", "BASHOPTS", "PS4",
+    "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "NODE_OPTIONS", "NODE_PATH", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "IBM_JAVA_OPTIONS",
+    "PHPRC", "PHP_INI_SCAN_DIR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "LESSOPEN", "LESSCLOSE",
+})
 FORCED_ENV = {"PYTHON_DISABLE_REMOTE_DEBUG": "1"}
 DENIED_SECCOMP_SYSCALLS = ("ptrace", "process_vm_readv", "process_vm_writev", "pidfd_getfd")
 DENIED_SECCOMP_NUMBERS = {"x86_64": (101, 310, 311, 438), "aarch64": (117, 270, 271, 438)}
@@ -107,15 +120,33 @@ def read_spec_from_fd(fd: int = 3, *, max_bytes: int = SPEC_MAX_BYTES) -> Trampo
     raise PreExecError("E_PREEXEC_SPEC_INVALID")
 
 
+def _is_forbidden_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in FORCED_ENV or upper in _SAFE_PYTHON_ENV_KEYS:
+        return False
+    return (upper in FORBIDDEN_ENV_KEYS or upper in _EXTRA_FORBIDDEN_ENV_KEYS
+            or upper.startswith(_FORBIDDEN_ENV_PREFIXES))
+
+
 def scrub_env(raw_env: Mapping[str, str], *, inject_forbidden_check=None) -> dict[str, str]:
-    env = {k: v for k, v in raw_env.items()
-           if k.upper() not in FORBIDDEN_ENV_KEYS and k.upper() not in FORCED_ENV}
+    if not isinstance(raw_env, Mapping) or (
+            inject_forbidden_check is not None and not isinstance(inject_forbidden_check, Mapping)):
+        raise PreExecError("E_PREEXEC_ENV_TAINT")
+    env = {}
+    for k, v in raw_env.items():
+        if not _string(k):
+            raise PreExecError("E_PREEXEC_ENV_TAINT")
+        if not _is_forbidden_env_key(k) and k.upper() not in FORCED_ENV:
+            env[k] = v
     env.update(FORCED_ENV)
     if inject_forbidden_check is not None:
-        env.update(inject_forbidden_check)
+        for k, v in inject_forbidden_check.items():
+            if not _string(k):
+                raise PreExecError("E_PREEXEC_ENV_TAINT")
+            env[k] = v
     if (env.get("PYTHON_DISABLE_REMOTE_DEBUG") != "1"
-            or any(not k or "=" in k or not _string(k) or not _string(v)
-                   or k.upper() in FORBIDDEN_ENV_KEYS or (k.upper() in FORCED_ENV and k not in FORCED_ENV)
+            or any(not k or "=" in k or not _string(v)
+                   or _is_forbidden_env_key(k) or (k.upper() in FORCED_ENV and k not in FORCED_ENV)
                    for k, v in env.items())):
         raise PreExecError("E_PREEXEC_ENV_TAINT")
     return env

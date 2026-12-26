@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import binascii
-import contextlib
-import os
-import signal
-import sys
-import threading
-import time
+import binascii, contextlib, os, signal, sys, threading, time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 TYPE_CHECKING = False
@@ -96,35 +90,39 @@ class _CrossOSStarter:
 
     def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: _runtime.CrossOSKillTree | None = None,
                  reconciler: _runtime.CrossOSExitReconciler | None = None) -> None:
+        from ._ephem_sqlite_flusher import _ResultLRU
         self._routes = dict(routes or {})
         self._kill_tree, self._reconciler = kill_tree, reconciler
         self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = self._daemon_registry = None
-        self.results: dict[str, dict[str, Any]] = {}
+        self._result_lock, self._result_observers = threading.RLock(), _runtime.ResultObserverRegistry()
+        self.results = _ResultLRU(self._result_lock, registry=getattr(reconciler, "_registry", None))
         self.failures: dict[str, dict[str, Any]] = {}
-        self._result_observers = _runtime.ResultObserverRegistry()
-        self._result_lock = threading.Lock()
         self._notified_results: set[str] = set()
         self._notifying_results: set[str] = set()
         self._pid_lock = threading.Lock()
         self._active_pids: set[int] = set()
 
-    def set_reconciler(self, reconciler: _runtime.CrossOSExitReconciler | None) -> None: self._reconciler = reconciler
+    def set_reconciler(self, reconciler: _runtime.CrossOSExitReconciler | None) -> None:
+        with self._result_lock:
+            self._reconciler, self.results.registry = reconciler, getattr(reconciler, "_registry", None)
 
     def add_result_observer(self, observer: Callable[..., Any]) -> None: self._result_observers.add(observer)
 
     def remove_result_observer(self, observer: Callable[..., Any]) -> None: self._result_observers.remove(observer)
 
     def restore_persisted_result(self, run_id: str, result: Mapping[str, Any]) -> None:
+        payload = dict(result)
+        size = self.results.measure(payload)
         with self._result_lock:
-            self.results[run_id] = dict(result)
+            self.results.put(run_id, payload, size)
             self._notified_results.add(run_id)
 
     def _has_recorded_result_locked(self, run_id: str) -> bool:
-        if run_id in self._notified_results or run_id in self._notifying_results or run_id in self.results:
+        if (run_id in self._notified_results or run_id in self._notifying_results or run_id in self.results
+                or self.results.has_persisted_result(run_id)):
             return True
         rs = self._route_starter
-        if rs is None:
-            return False
+        if rs is None: return False
         with getattr(rs, "_lock", contextlib.nullcontext()):
             return run_id in getattr(rs, "results", ())
 
@@ -133,25 +131,26 @@ class _CrossOSStarter:
             return self._has_recorded_result_locked(run_id)
 
     def claim_result(self, run_id: str, result: Mapping[str, Any]) -> bool:
+        payload = dict(result)
+        size = self.results.measure(payload)
         with self._result_lock:
             if self.has_active_route_worker(run_id) or self._has_recorded_result_locked(run_id):
                 return False
-            self.results[run_id] = dict(result)
+            self.results.pin(run_id, payload, size)
             return True
 
     def unclaim_result(self, run_id: str, result: Mapping[str, Any]) -> None:
         with self._result_lock:
             if (run_id not in self._notified_results and run_id not in self._notifying_results
-                    and self.results.get(run_id) == result):
-                self.results.pop(run_id, None)
+                    and run_id in self.results and self.results[run_id] == result):
+                del self.results[run_id]
 
     def record_result_and_notify(self, run_id: str, result: Mapping[str, Any]) -> None:
         payload, notified = dict(result), False
+        size = self.results.measure(payload)
         with self._result_lock:
-            if run_id in self._notified_results or run_id in self._notifying_results:
-                return
-            self.results.setdefault(run_id, payload)
-            payload = self.results[run_id]
+            if run_id in self._notified_results or run_id in self._notifying_results: return
+            payload = self.results.pin(run_id, payload, size)
             self._notifying_results.add(run_id)
         try:
             try:
@@ -171,8 +170,8 @@ class _CrossOSStarter:
         finally:
             with self._result_lock:
                 self._notifying_results.discard(run_id)
-                if notified:
-                    self._notified_results.add(run_id)
+                self.results.unpin(run_id)
+                if notified: self._notified_results.add(run_id)
 
     def is_inproc_publishing(self, run_id: str) -> bool:
         fn = getattr(self._route_starter, "is_inproc_publishing", None)
@@ -671,7 +670,8 @@ def compose_local_runtime(
         plugin_host = _runtime.build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
         )
-        control = control_cls(
+        from ._ephem_sqlite_flusher import _summary_list_control
+        control = _summary_list_control(control_cls)(
             api, registry, daemon, starter, effective_state,
             routes=dict(routes or {}), plugins=plugin_host, hooks=hooks, wired_engines=_runtime.CROSSOS_WIRED_ENGINES,
         )

@@ -406,8 +406,10 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
 
     def check_fatigue():
         if governor is None:
-            if d["decision"] == "approve" and d["hem05_state"] == "REREAD":
-                _check(d["reread_passed"] is True, "E_HEM05_REREAD_REQUIRED")
+            if d["decision"] == "approve":
+                _check(d["hem05_state"] != "COOLDOWN", "E_HEM05_COOLDOWN")
+                if d["hem05_state"] == "REREAD":
+                    _check(d["reread_passed"] is True, "E_HEM05_REREAD_REQUIRED")
             return d["hem05_state"]
         return governor.submit_decision(who["principal_id"], card, d["decision"], now_ms=now,
                                         reread_passed=d["reread_passed"], typed_digest_suffix=typed_digest_suffix,

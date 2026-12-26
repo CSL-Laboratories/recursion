@@ -100,7 +100,7 @@ class FrameScheduler:
         self._lanes: dict[str, collections.deque[Work]] = {name: collections.deque() for name in LANES}
         self._epochs = 1  # the last epoch opened
         self.active: int | None = 1  # the epoch offers join; None while stopped
-        self._retired: set[int] = set()
+        self._retired_up_to = 0  # epochs start at 1 and retire in order
         self._force_full = True  # the first presentation paints everything
         self._patch_pending = False
         self._frame_patch_count = 0  # viewport patches run in the frame under way
@@ -126,7 +126,7 @@ class FrameScheduler:
         """The epoch an offer joins, or None when the fence refuses it. Called under the lock."""
 
         chosen = self.active if epoch is None else epoch
-        if chosen is None or chosen in self._retired or chosen != self.active:
+        if chosen is None or chosen != self.active or chosen <= self._retired_up_to:
             self.refused += 1
             return None
         return chosen
@@ -177,7 +177,7 @@ class FrameScheduler:
             if stopped is None:
                 self._wait_idle()
                 return None
-            self._retired.add(stopped)
+            self._retired_up_to = stopped
             for lane in self._lanes.values():
                 kept = [w for w in lane if w.epoch != stopped]
                 self.dropped += len(lane) - len(kept)
@@ -192,7 +192,7 @@ class FrameScheduler:
     def _wait_idle(self) -> None:
         # A callback may stop itself; it is already executing and cannot wait for itself.
         # External callers wait even when another caller already retired the epoch.
-        while (self._running is not None and self._running[0] in self._retired
+        while (self._running is not None and self._running[0] <= self._retired_up_to
                and self._running[1] != threading.get_ident()):
             self._idle.wait()
 
@@ -207,7 +207,7 @@ class FrameScheduler:
 
     def retired(self, epoch: int) -> bool:
         with self._lock:
-            return epoch in self._retired
+            return 1 <= epoch <= self._retired_up_to
 
     def take_full_repaint(self) -> bool:
         """True once for the first presentation and once for the first presentation after each stop."""
@@ -230,7 +230,7 @@ class FrameScheduler:
                 if lane[0].run == self._patch and self._frame_patch_count:
                     break  # tokens received during painting belong to the next frame
                 work = lane.popleft()
-                if work.epoch in self._retired:  # stopped while queued
+                if work.epoch <= self._retired_up_to:  # stopped while queued
                     self.dropped += 1
                     continue
                 return work
@@ -252,49 +252,51 @@ class FrameScheduler:
         deadline = (slot + 1) * self.period_ns
         spent = 0
         self._frame_patch_count = 0
-        while True:
-            with self._lock:
-                work = self._next()
-            if work is None:
-                break
-            remaining = work.total - work.offset
-            unspent_ops = max(0, self.budget_ops - self._slot_spent - spent)
-            if self.cost_ns_per_op:
-                time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
-            else:
-                time_left_ops = remaining
-            share = min(remaining, self.quantum, unspent_ops, time_left_ops)
-            if share <= 0:  # nothing more fits this frame: the work waits at its lane's head
+        try:
+            while True:
                 with self._lock:
-                    if work.epoch not in self._retired:
-                        self._lanes[work.lane].appendleft(work)
-                break
-            start_at = work.offset
-            with self._idle:
-                if work.epoch in self._retired:
-                    self.dropped += 1
-                    continue
-                self._running = (work.epoch, threading.get_ident())
-            try:
-                work.run(start_at, share)
-            finally:
+                    work = self._next()
+                if work is None:
+                    break
+                remaining = work.total - work.offset
+                unspent_ops = max(0, self.budget_ops - self._slot_spent - spent)
+                if self.cost_ns_per_op:
+                    time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
+                else:
+                    time_left_ops = remaining
+                share = min(remaining, self.quantum, unspent_ops, time_left_ops)
+                if share <= 0:  # nothing more fits this frame: the work waits at its lane's head
+                    with self._lock:
+                        if work.epoch > self._retired_up_to:
+                            self._lanes[work.lane].appendleft(work)
+                    break
+                start_at = work.offset
                 with self._idle:
-                    self._running = None
-                    self._idle.notify_all()
-            work.offset = start_at + share
-            spent += share
-            self.slices.append((work.lane, work.key, start_at, share))
-            if work.offset < work.total:
-                with self._lock:
-                    if work.epoch not in self._retired:
-                        self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
-        self._slot_spent += spent
-        end = self._clock()
-        self.attempts += 1
-        if end > deadline:
-            self.late += 1
-        self.frame_ops.append(spent)
-        self.frame_patches.append(self._frame_patch_count)
+                    if work.epoch <= self._retired_up_to:
+                        self.dropped += 1
+                        continue
+                    self._running = (work.epoch, threading.get_ident())
+                try:
+                    work.run(start_at, share)
+                finally:
+                    with self._idle:
+                        self._running = None
+                        self._idle.notify_all()
+                work.offset = start_at + share
+                spent += share
+                self.slices.append((work.lane, work.key, start_at, share))
+                if work.offset < work.total:
+                    with self._lock:
+                        if work.epoch > self._retired_up_to:
+                            self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
+        finally:
+            self._slot_spent += spent
+            end = self._clock()
+            self.attempts += 1
+            if end > deadline:
+                self.late += 1
+            self.frame_ops.append(spent)
+            self.frame_patches.append(self._frame_patch_count)
         return spent
 
     def stats(self) -> dict:

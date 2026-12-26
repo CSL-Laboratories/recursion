@@ -157,8 +157,14 @@ def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_
         pp = plain_path is True
         if (type(value) is str and len(value) <= 256 and value.isascii()
                 and "@" not in value and "?" not in value and "#" not in value and "%" not in value
+                and "\\" not in value and ";" not in value and not _odd(value)
                 and (schemes_t is None or all(type(s) is str for s in schemes_t))):
-            return _shown_plain_cached(value, schemes_t, pp)
+            # Cache keys keep the original text, even when the shown form hides the path.
+            front = _AUTHORITY_START.match(value)
+            if front:
+                authority = value[front.end():].removesuffix("/")
+                if authority and "/" not in authority:
+                    return _shown_plain_cached(value, schemes_t, pp)
         return _shown(value, schemes_t, pp)
     except Exception:  # never raises: an odd value is described, never shown
         return _UNREADABLE

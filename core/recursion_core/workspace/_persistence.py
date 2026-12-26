@@ -598,6 +598,9 @@ def reconstruct_bundle_from_turns(
 def export_zdr_bundle(bundle: FlightBundle, *, redact_env_secrets: bool = True) -> dict:
     """Build a self-contained local-only ZDR JSON bundle (zero network calls)."""
     b = bundle.boundary
+    exported_ambient = bundle.ambient_boundary.to_dict(redact_env_secrets=redact_env_secrets)
+    # Hash exactly the exported env and constraints, including any redactions.
+    exported_digest = hashlib.sha256(canonical_json(exported_ambient).encode("ascii")).hexdigest()
     return {
         "schema": bundle.schema,
         "zdr_local_only": True,
@@ -605,8 +608,8 @@ def export_zdr_bundle(bundle: FlightBundle, *, redact_env_secrets: bool = True) 
         "run_id": bundle.run_id,
         "outcome": bundle.outcome,
         "hard_task": bundle.hard_task,
-        "ambient_boundary": bundle.ambient_boundary.to_dict(redact_env_secrets=redact_env_secrets),
-        "ambient_digest": bundle.ambient_boundary.digest(),
+        "ambient_boundary": exported_ambient,
+        "ambient_digest": exported_digest,
         "boundary": {
             "pre_state_hash": b.pre_state_hash,
             "post_state_hash": b.post_state_hash,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -34,7 +35,43 @@ DEFAULT_SSD_CAPACITY_BYTES = 512 * 1024 * 1024 * 1024
 MAX_ALLOWED_DWPD = 0.01
 DEFAULT_MAX_DWPD = 0.005
 DEFAULT_MAX_SSD_BYTES_PER_DAY = 256 * 1024 * 1024  # 0.000488 DWPD on 512 GiB SSD
-_SECRET_KEY_TOKENS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+_SECRET_KEY_TOKENS = (
+    "TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "PRIVATE",
+    "SIGNING", "DATABASE_URL", "DB_URL", "PGPASS", "BEARER", "CONNECTION_STRING",
+    "CONN_STR", "SESSION_ID", "COOKIE", "JWT",
+)
+_SECRET_KEY_WORDS = frozenset({
+    "KEY", "AUTH", "DSN", "COOKIE", "PAT", "JWT", "CERT", "APIKEY", "PASS",
+})
+# Split at the first colon only. Further colons belong to the password.
+_URL_CRED_RE = re.compile(r"://[^/\s:@]*:[^/\s@]+@")
+_SECRET_HEADER_RE = re.compile(
+    r"(?im)^[ \t]*(?:(?:(?:proxy-)?authorization[ \t]*:[ \t]*)?(?:bearer|basic)[ \t]+\S+"
+    r"|(?:set-)?cookie[ \t]*:[ \t]*\S+)"
+)
+_BEARER_START_RE = re.compile(r"(?i)(?:bearer|basic)\s+\S")
+_INLINE_BEARER_RE = re.compile(r"(?i)bearer(?=[ \t]++[A-Za-z0-9._~+/=-]{6})")
+_INLINE_TOKEN_RE = re.compile(r"(?i)token=(?=[^\s&;]{3})")
+_API_TOKEN_RE = re.compile(r"(?:sk_(?:live|test)_|npm_)[A-Za-z0-9]{8,}")
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+# Share the literal prefixes between the quick substring check and the full pattern.
+_TOKEN_FORMS = (
+    ("sk-", r"(?:(?:ant|proj)-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})"),
+    ("gh", r"[pousr]_[A-Za-z0-9]{16,}"),
+    ("github_", r"pat_[A-Za-z0-9_]{16,}"),
+    ("AKIA", r"[0-9A-Z]{16}"), ("ASIA", r"[0-9A-Z]{16}"),
+    ("AI" + "za", r"[0-9A-Za-z_-]{20,}"),
+    ("xox", r"[baprs]-[A-Za-z0-9-]{10,}"),
+    ("glpat", r"-[A-Za-z0-9_-]{12,}"),
+    ("hf_", r"[A-Za-z0-9]{16,}"),
+    ("eyJ", r"[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(p) + suffix for p, suffix in _TOKEN_FORMS) + ")"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)[?&#](?:api_?key|access_?token|refresh_?token|id_?token|auth_?token|token|secret|password|passwd|client_secret)=[^&#\s]+"
+)
 
 
 class RamBudgetExceeded(RuntimeError):
@@ -87,7 +124,49 @@ def clone_json_value(obj, _depth: int = 0):
 
 def _is_secret_env_key(key: str) -> bool:
     upper = key.upper()
-    return any(tok in upper for tok in _SECRET_KEY_TOKENS)
+    if any(tok in upper for tok in _SECRET_KEY_TOKENS):
+        return True
+    words = {w for w in re.split(r"[^A-Z0-9]+", upper) if w}
+    return bool(words & _SECRET_KEY_WORDS)
+
+
+def _inline_secret(value: str, pattern: re.Pattern[str], delimiters: str) -> bool:
+    # Search by literal prefix. Lookahead leaves later candidates visible.
+    for match in pattern.finditer(value):
+        pos = match.start()
+        if not pos or value[pos - 1].isspace() or value[pos - 1] in delimiters:
+            return True
+    return False
+
+
+def is_sensitive_env_entry(key: str, value: str) -> bool:
+    """Return True when an ambient env/constraint key or value carries credential material."""
+    if _is_secret_env_key(key):
+        return True
+    value = value.strip()
+    if not value:
+        return False
+    if _BEARER_START_RE.match(value) or ("@" in value and _URL_CRED_RE.search(value)):
+        return True
+    lower = value.lower()
+    if "hooks.slack.com/services/" in lower:
+        return True
+    if "bearer" in lower and _inline_secret(value, _INLINE_BEARER_RE, ",;:"):
+        return True
+    # Skip lines before the first possible header. Unicode case folding can change offsets.
+    first = 0
+    if value.isascii():
+        positions = (lower.find(word) for word in ("bearer", "basic", "cookie"))
+        first = min((pos for pos in positions if pos >= 0), default=-1)
+    if first >= 0 and _SECRET_HEADER_RE.search(value, value.rfind("\n", 0, first) + 1):
+        return True
+    if "=" in value and (_QUERY_SECRET_RE.search(value) or _inline_secret(value, _INLINE_TOKEN_RE, ",&;?")):
+        return True
+    if "PRIVATE KEY" in value and _PRIVATE_KEY_RE.search(value):
+        return True
+    if "_" in value and _API_TOKEN_RE.search(value):
+        return True
+    return any(prefix in value for prefix, _ in _TOKEN_FORMS) and _SECRET_VALUE_RE.search(value) is not None
 
 
 @dataclass(frozen=True)
@@ -129,15 +208,16 @@ class AmbientBoundary:
         )
 
     def to_dict(self, *, redact_env_secrets: bool = False) -> dict:
-        env_map = {
-            k: ("<redacted>" if (redact_env_secrets and _is_secret_env_key(k)) else v)
-            for k, v in self.env_boundary
-        }
+        def entries(pairs):
+            if not redact_env_secrets:
+                return dict(pairs)
+            return {k: "<redacted>" if is_sensitive_env_entry(k, v) else v for k, v in pairs}
+
         return {
             "permissions": list(self.permissions),
             "feature_flags": dict(self.feature_flags),
-            "env_boundary": env_map,
-            "target_constraints": dict(self.target_constraints),
+            "env_boundary": entries(self.env_boundary),
+            "target_constraints": entries(self.target_constraints),
         }
 
     def digest(self) -> str:

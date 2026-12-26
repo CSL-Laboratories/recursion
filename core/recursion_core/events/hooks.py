@@ -68,6 +68,7 @@ __all__ = [
 STORE_FILE = 'events.sqlite3'
 TURNLOG_FILE = 'flight_turns.tbw1.sqlite3'
 _SAFE_TURNLOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+_TURNLOG_OP_LOCK = threading.Lock()
 _TURNLOG_LOCK = threading.Lock()
 _TURNLOGS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
 
@@ -131,23 +132,26 @@ def open_turnlog(
 
 
 def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks.TurnLog:
-    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` under a synchronization lock."""
+    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` without holding the lookup lock across I/O."""
     if hooks is None:
         raise TypeError('hooks')
     # Verify hooks supports weak references before opening any TurnLog handle.
     weakref.ref(hooks)
     filename = kwargs.get('filename', TURNLOG_FILE)
     _target_turnlog_path(state_dir, filename)
-    with _TURNLOG_LOCK:
-        existing = _TURNLOGS.get(hooks)
-        if existing is not None and not replace:
-            return existing
-        if existing is not None and replace:
-            _TURNLOGS.pop(hooks, None)
+    with _TURNLOG_OP_LOCK:
+        with _TURNLOG_LOCK:
+            existing = _TURNLOGS.get(hooks)
+            if existing is not None and not replace:
+                return existing
+            if existing is not None and replace:
+                _TURNLOGS.pop(hooks, None)
+        if existing is not None:
             existing.close()
         log_handle = open_turnlog(state_dir, **kwargs)
         try:
-            _TURNLOGS[hooks] = log_handle
+            with _TURNLOG_LOCK:
+                _TURNLOGS[hooks] = log_handle
         except BaseException:
             log_handle.close()
             raise
@@ -169,11 +173,12 @@ def unbind_turnlog(hooks) -> None:
     """Detach and shut down any TBW1 ``TurnLog`` bound to ``hooks`` without leaking handles."""
     if hooks is None:
         return
-    with _TURNLOG_LOCK:
-        try:
-            log_handle = _TURNLOGS.pop(hooks, None)
-        except TypeError:
-            return
+    with _TURNLOG_OP_LOCK:
+        with _TURNLOG_LOCK:
+            try:
+                log_handle = _TURNLOGS.pop(hooks, None)
+            except TypeError:
+                return
         if log_handle is not None:
             log_handle.close()
 

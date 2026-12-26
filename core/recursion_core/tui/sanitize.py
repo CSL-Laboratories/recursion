@@ -163,7 +163,15 @@ class OutputSanitizer:
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def _feed_locked(self, chunk: str | bytes) -> str:
-        text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
+        if isinstance(chunk, (bytes, bytearray)):
+            text = self._decoder.decode(chunk)
+        else:
+            if self._decoder.getstate()[0]:
+                prefix = self._decoder.decode(b"", final=True)
+                self._decoder.reset()
+                text = prefix + chunk
+            else:
+                text = chunk
         out: list[str] = []
         i, n = 0, len(text)
         while i < n:

@@ -445,13 +445,20 @@ def redact_accessibility_tree(
                 elif item is None:
                     items.append(None)
                 else:
-                    items.append(_REDACTED if secret else str(item)[:64])
+                    items.append(_REDACTED if secret else _safe_preview(item))
             return items
         if type(val) in (str, int, float, bool):
             return _REDACTED if (secret and sens_key) else val
         if val is None:
             return None
-        return _REDACTED if secret else str(val)[:64]
+        return _REDACTED if secret else _safe_preview(val)
+
+    def _safe_preview(obj: Any) -> str:
+        try:
+            s = str(obj)
+            return str.__getitem__(s, slice(64)) if isinstance(s, str) else "<unprintable>"
+        except Exception:
+            return "<unprintable>"
 
     def _walk_map(node: Mapping[str, Any], depth: int, parent_secret: bool) -> dict[str, Any]:
         budget[0] -= 1

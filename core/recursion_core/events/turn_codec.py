@@ -102,10 +102,20 @@ def _check_at(text) -> None:
         raise TurnFrameError('at_not_a_time')
 
 
+def _check_str(value: str) -> None:
+    try:
+        str.encode(value, 'utf-8')
+    except UnicodeEncodeError:
+        raise TurnFrameError('string_surrogate') from None
+
+
 def _check_value(value, depth: int) -> None:
     if depth > MAX_DEPTH:
         raise TurnFrameError('value_too_deep')
-    if value is None or isinstance(value, (bool, str)):
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        _check_str(value)
         return
     if isinstance(value, int):
         if not -MAX_SEQ - 1 <= value <= MAX_SEQ:
@@ -119,6 +129,7 @@ def _check_value(value, depth: int) -> None:
         for key, inner in value.items():
             if not isinstance(key, str):
                 raise TurnFrameError('key_not_text')
+            _check_str(key)
             _check_value(inner, depth + 1)
         return
     if isinstance(value, list):
@@ -370,6 +381,7 @@ def lz4_block_decompress(src: bytes, size: int) -> bytes:
         out += src[pos:pos + literal]
         pos += literal
         if pos == end:
+            # Like lz4_flex, ignore the match nibble when no offset follows.
             break
         if pos + 2 > end:
             raise TurnFrameError('lz4_truncated')

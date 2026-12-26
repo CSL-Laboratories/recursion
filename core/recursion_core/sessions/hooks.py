@@ -61,7 +61,9 @@ class SessionsService:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._ready = False
+        self._gen = 0
         self.store = None
         self.control = None
         self.control_registry = None
@@ -73,35 +75,56 @@ class SessionsService:
             return self._ready
 
     def start(self, context) -> None:
-        prev_bridge = None
-        new_bridge = None
-        with self._lock:
-            prev_bridge, self._bridge = self._bridge, None
-            self.store = getattr(context, "store", None)
-            self.control = getattr(context, "control", None)
-            self.control_registry = getattr(context, "control_registry", None)
-            if self.control is not None or self.control_registry is not None:
-                new_bridge = DaemonSessionsBridge(
-                    self.orchestrator,
-                    control=self.control,
-                    control_registry=self.control_registry,
-                )
-                self._bridge = new_bridge
-            self._ready = True
-        if prev_bridge is not None:
-            prev_bridge.detach()
-        if new_bridge is not None:
-            new_bridge.attach()
+        self._transition(context, starting=True)
 
     def stop(self, context=None) -> None:
+        self._transition(None, starting=False)
+
+    def _transition(self, context, *, starting: bool) -> None:
+        # Reserve the generation before waiting. Lock acquisition need not be FIFO.
         with self._lock:
-            bridge, self._bridge = self._bridge, None
+            self._gen += 1
+            gen = self._gen
             self._ready = False
-            self.store = None
-            self.control = None
-            self.control_registry = None
-        if bridge is not None:
-            bridge.detach()
+
+        store = getattr(context, "store", None)
+        control = getattr(context, "control", None)
+        registry = getattr(context, "control_registry", None)
+        # detach() clears shared orchestrator hooks unconditionally. Keep ownership
+        # through cleanup and publication, without holding _lock across callbacks.
+        with self._lifecycle_lock:
+            with self._lock:
+                if gen != self._gen:
+                    return
+                prev_bridge, self._bridge = self._bridge, None
+                self.store = store
+                self.control = control
+                self.control_registry = registry
+            if prev_bridge is not None:
+                prev_bridge.detach()
+            if not starting:
+                return
+
+            new_bridge = None
+            if control is not None or registry is not None:
+                new_bridge = DaemonSessionsBridge(
+                    self.orchestrator, control=control, control_registry=registry,
+                )
+                with self._lock:
+                    if gen != self._gen:
+                        return
+                try:
+                    new_bridge.attach()
+                except BaseException:
+                    new_bridge.detach()
+                    raise
+            with self._lock:
+                if self._gen == gen:
+                    self._bridge = new_bridge
+                    self._ready = True
+                    return
+            if new_bridge is not None:
+                new_bridge.detach()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)

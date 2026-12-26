@@ -20,6 +20,7 @@ from recursion_core.workspace._types import (
     DEFAULT_MAX_RAM_BYTES,
     AmbientBoundary,
     FlightBundle,
+    is_sensitive_env_entry,
 )
 
 # Resolve postponed annotations through the same lazy exports as external callers.
@@ -81,35 +82,6 @@ _VALID_OUTCOMES = frozenset({"fail", "fail_to_recover", "pass"})
 _TERMINAL_STATES = frozenset({"ended", "stopped", "start_failed", "failed", "lost_reboot"})
 _FAILED_STATES = frozenset({"start_failed", "failed", "lost_reboot"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_SECRET_KEY_SUBSTRINGS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "PRIVATE",
-    "SIGNING",
-    "DATABASE_URL",
-    "DB_URL",
-    "PGPASS",
-    "BEARER",
-    "CONNECTION_STRING",
-    "CONN_STR",
-    "SESSION_ID",
-)
-_SECRET_KEY_WORDS = frozenset({
-    "KEY",
-    "AUTH",
-    "DSN",
-    "COOKIE",
-    "PAT",
-    "JWT",
-    "CERT",
-    "APIKEY",
-    "PASS",
-})
-_URL_CRED_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
-_BEARER_VALUE_RE = re.compile(r"(?i)^\s*(?:bearer|basic)\s+\S+")
 
 _RECORD_KEYS = frozenset({
     "bundle_id",
@@ -574,36 +546,12 @@ def _parse_ambient(raw: Any) -> tuple[AmbientBoundary | None, dict[str, Any] | N
 
 
 def _is_sensitive_key_or_value(key: str, value: str) -> bool:
-    upper = key.upper()
-    if any(tok in upper for tok in _SECRET_KEY_SUBSTRINGS):
-        return True
-    words = {w for w in re.split(r"[^A-Z0-9]+", upper) if w}
-    if words & _SECRET_KEY_WORDS:
-        return True
-    if _URL_CRED_RE.search(value) is not None:
-        return True
-    if _BEARER_VALUE_RE.match(value) is not None:
-        return True
-    return False
+    return is_sensitive_env_entry(key, value)
 
 
 def _redact_ambient(ambient: AmbientBoundary) -> AmbientBoundary:
     """Return a copy of ``ambient`` with sensitive env/constraint values replaced by ``<redacted>``."""
-    base = ambient.to_dict(redact_env_secrets=True)
-    redacted_env = {
-        k: ("<redacted>" if _is_sensitive_key_or_value(k, v) else v)
-        for k, v in base["env_boundary"].items()
-    }
-    redacted_cons = {
-        k: ("<redacted>" if _is_sensitive_key_or_value(k, v) else v)
-        for k, v in base["target_constraints"].items()
-    }
-    return AmbientBoundary.create(
-        permissions=base["permissions"],
-        feature_flags=base["feature_flags"],
-        env_boundary=redacted_env,
-        target_constraints=redacted_cons,
-    )
+    return AmbientBoundary.create(**ambient.to_dict(redact_env_secrets=True))
 
 
 def _bundle_cache_ram_bytes(bundle: FlightBundle) -> int:

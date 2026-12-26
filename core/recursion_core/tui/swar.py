@@ -167,6 +167,10 @@ class SwarSanitizer:
     def feed(self, chunk: str | bytes | bytearray | memoryview) -> str:
         with self._lock:
             if isinstance(chunk, str):
+                if self._pending:
+                    flushed = self._pending.decode("utf-8", "replace")
+                    self._pending = b""
+                    return self._inner.feed(flushed + chunk)
                 return self._inner.feed(chunk)
             return self._feed_bytes(chunk)
 
@@ -195,16 +199,16 @@ class SwarSanitizer:
             out.append(self._inner.feed(text))
 
     def _feed_bytes(self, chunk) -> str:
+        # The scan and the subsequent plain-span copies must see the same bytes.
+        if type(chunk) is not bytes:
+            chunk = memoryview(chunk).tobytes()
         if self._pending:
-            with _flat(chunk) as tail:
-                data = self._pending + tail.tobytes()
+            chunk = self._pending + chunk
             self._pending = b""
-        else:
-            data = chunk
         out: list[str] = []
         batch: list[str] = []
         inner = self._inner
-        with _flat(data) as mv:
+        with _flat(chunk) as mv:
             n = mv.nbytes
             pos = 0
             for start, end, kind in find_controls(mv):

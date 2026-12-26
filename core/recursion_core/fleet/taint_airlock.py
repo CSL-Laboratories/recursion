@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import IntFlag
 
@@ -60,6 +60,140 @@ def build_security_card(agent_id, *, channel, target_ref, lineage_ids=(), signer
                                         signer=signer, **kwargs)
 
 
+def _snapshot_frame(frame):
+    snap = {}
+    for op, _, *args in frame:
+        if op in ("state", "quarantine"):
+            store, agent, _, _ = args
+            snap[id(store), agent] = store, store.get(agent) if isinstance(store, dict) else agent in store
+    return snap
+
+
+def _note_deferred(deferred, store, key, added=None):
+    # Reasserting a provisional bit or fence leaves no snapshot delta.
+    slot = id(store), key
+    for post in deferred:
+        post[slot] = 1 if added is None or isinstance(store, set) else post.get(slot, 0) | int(added)
+
+
+def _propagate_deferred(air, events):
+    if air is None or not air._deferred:
+        return
+    shared = (air._sticky, air._discovered, air._fenced, air._quarantined)
+    for op, _, *args in events:
+        if op in ("state", "quarantine"):
+            store, agent, _, added = args
+            if any(store is candidate for candidate in shared):
+                _note_deferred(air._deferred, store, agent, added)
+
+
+def _deferred_keep(air, snap, post):
+    keep = dict(post)
+    for slot, (store, before) in snap.items():
+        _, agent = slot
+        if isinstance(store, set):
+            if agent in store and not before:
+                keep[slot] = 1
+        elif air is not None and (store is air._discovered or store is air._quarantined):
+            if store.get(agent) != before:
+                keep[slot] = 1
+        elif added := store.get(agent, 0) & ~(before or 0):
+            keep[slot] = keep.get(slot, 0) | added
+            if air is not None and store is air._sticky:
+                keep[id(air._discovered), agent] = 1
+    return keep
+
+
+def _restore_value(store, agent, old, added, kept):
+    # Only masks merge bits. A retained timestamp or quarantine keeps its latest value.
+    if isinstance(store, set):
+        if not old and kept is None:
+            store.discard(agent)
+    elif old is None and kept is None:
+        store.pop(agent, None)
+    elif added is not None:
+        dict.__setitem__(store, agent, (old or 0) | (kept or 0))
+    elif kept is None:
+        dict.__setitem__(store, agent, old)
+
+
+def _track_airlock(air):
+    # Install once under the airlock lock. The innermost board owns joint
+    # mutations, even when two boards share an airlock on the same thread.
+    if air is None or hasattr(air, "_bb_stack"):
+        return
+    stack = air._bb_stack = []
+    deferred = air._deferred = []
+
+    class ContextIds(set):
+        def __init__(self, ids, agent=None):
+            super().__init__(ids)
+            self.agent = agent
+
+        def add(self, item):
+            if stack and item not in self:
+                stack[-1]._undo[-1].append(("context", self.agent, item))
+            super().add(item)
+
+        def update(self, items):
+            for item in items:
+                self.add(item)
+
+    class Contexts(dict):
+        def setdefault(self, agent, default):
+            if stack and agent not in self:
+                stack[-1]._undo[-1].append(("context", agent, None))
+            return super().setdefault(agent, ContextIds(default, agent))
+
+    class Quarantine(dict):
+        def __setitem__(self, item, labels):
+            if stack and self is air._quarantined:
+                stack[-1]._undo[-1].append(("quarantine", item, self, item, self.get(item), None))
+            elif not stack and self is air._quarantined and deferred:
+                _note_deferred(deferred, self, item)
+            super().__setitem__(item, labels)
+
+    class Fences(set):
+        def update(self, agents):
+            # Quarantine fences its exact closure readers immediately after
+            # record_taint, before writing the closure into _quarantined.
+            if stack and (frame := stack[-1]._undo[-1]) and frame[0][0] == "db_taint":
+                stack[-1]._source = frame[0][1], None
+            for agent in agents:
+                self.add(agent)
+
+        def add(self, agent):
+            if stack:
+                stack[-1]._note(self, agent, True, agent in self)
+            elif deferred:
+                _note_deferred(deferred, self, agent)
+            super().add(agent)
+
+    air._contexts = Contexts((agent, ContextIds(ids, agent)) for agent, ids in air._contexts.items())
+    air._quarantined, air._fenced = Quarantine(air._quarantined), Fences(air._fenced)
+
+
+_JOINT_GATE = threading.RLock()
+
+
+@contextmanager
+def _joint_gate():
+    # A nested transaction may need a lower-id airlock while holding a board.
+    with _JOINT_GATE:
+        yield
+
+
+@contextmanager
+def _ordered_airlocks(first, second):
+    # Acquire each airlock once in ascending id order, before the board lock.
+    pair = (first,) if first is second else (first, second)
+    with ExitStack() as locks:
+        for air in sorted(pair, key=id):
+            if air is not None:
+                locks.enter_context(air._lock)
+        yield
+
+
 class TaintAirlock:
     untainted_ancestors = staticmethod(untainted_ancestors)
 
@@ -77,10 +211,20 @@ class TaintAirlock:
         self._ledger = replay_ledger
         self._ttl = card_ttl_ms
 
+    @contextmanager
+    def _joint(self, blackboard):
+        if blackboard is None:
+            with self._lock:
+                yield
+            return
+        with _joint_gate():
+            attached = getattr(blackboard, "_airlock", None)
+            other = attached if isinstance(attached, TaintAirlock) else None
+            with _ordered_airlocks(self, other), blackboard.transaction():
+                yield
+
     def record_context_read(self, agent_id, entry_id, *, blackboard=None):
-        # All joint operations acquire the board before the airlock, including
-        # reads initiated by the board while holding its writer lock.
-        with blackboard.transaction() if blackboard is not None else nullcontext(), self._lock:
+        with self._joint(blackboard):
             labels = self._quarantined.get(entry_id, 0)
             if blackboard is not None:
                 labels |= blackboard.effective_taint(entry_id)
@@ -112,6 +256,12 @@ class TaintAirlock:
         if not isinstance(labels, int) or not 0 < labels < 2**63:
             raise ValueError("positive taint mask required")
         with self._lock:
+            if stack := getattr(self, "_bb_stack", None):
+                stack[-1]._note(self._sticky, agent_id, int(labels), self._sticky.get(agent_id))
+                stack[-1]._note(self._discovered, agent_id, None, self._discovered.get(agent_id))
+            elif deferred := getattr(self, "_deferred", None):
+                _note_deferred(deferred, self._sticky, agent_id, int(labels))
+                _note_deferred(deferred, self._discovered, agent_id)
             if entry_id is not None:
                 self._contexts.setdefault(agent_id, set()).add(entry_id)
             self._sticky[agent_id] = self.agent_taint(agent_id) | int(labels)
@@ -121,7 +271,7 @@ class TaintAirlock:
                                  agent_contexts: Mapping[str, Collection[int]] | None = None) -> TaintEvent:
         # Hold the admission fence while closing the DAG. BEGIN IMMEDIATE keeps
         # other writers from adding a descendant between closure and pruning.
-        with blackboard.transaction(), self._lock:
+        with self._joint(blackboard):
             blackboard.record_taint(entry_id, labels, lease=system_lease)
             closure = (entry_id, *blackboard.descendants(entry_id))
             for item in closure:
@@ -176,7 +326,7 @@ class TaintAirlock:
     def check_egress(self, agent_id: str, *, channel: str, target_ref: str, lineage_ids: Sequence[int] = (),
                      blackboard=None, security_card=None, approval=None) -> bool:
         from recursion_core.fleet.blackboard import BlackboardError
-        with blackboard.transaction() if blackboard is not None else nullcontext(), self._lock:
+        with self._joint(blackboard):
             ids = tuple(lineage_ids)
             if ids and blackboard is None:
                 raise TaintAirlockError(E_AIRLOCK_TAINTED_EGRESS, "lineage requires a blackboard")

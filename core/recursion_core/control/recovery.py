@@ -79,6 +79,17 @@ _K = {
 _C, _O = CONSUMER, OPERATOR
 # code -> (audience, summary, steps); a step is a _K key or "say:<sentence>".
 CATALOGUE = {
+    "plugin_verification_unavailable": (
+        _O,
+        "Plugin verification is unavailable. No unverified plugin was loaded.",
+        (
+            "say:If cryptography is missing, install it into the Python that runs Recursion: "
+            '<the Python that runs Recursion> -m pip install "cryptography>=43".',
+            "say:Check the signing backend with that same Python: <the Python that runs Recursion> "
+            '-c "from recursion_core.plugin_security import signing; print(signing.backend_report())", '
+            "then restart Recursion before retrying the plugin.",
+        ),
+    ),
     "platform_unsupported": (
         _C,
         "Recursion's daemon runs only on Linux with a systemd user session; nothing was done here.",
@@ -2377,11 +2388,10 @@ CATALOGUE = {
     ),
     "store_sqlite_wal_bug": (
         _O,
-        "This Python's SQLite has a known write-ahead log reset bug, so no store was opened; detail names the "
-        "version.",
+        "This Python's SQLite has a WAL reset bug. No store was opened.",
         (
-            "K6",
-            "say:Install Recursion with a Python built on an SQLite that detail does not name.",
+            "say:Use a Python linked to a repaired SQLite version listed in the detail.",
+            "K1",
         ),
     ),
     "generation_exists": (
@@ -3003,6 +3013,7 @@ CATALOGUE = {
 
 # Codes the scan cannot see as a constructor's first argument, and the file that spells each.
 INDIRECT = {
+    "plugin_verification_unavailable": "daemon/_crossos_plugins.py",
     "manifest_credential_refs": "plugin_security/manifest.py",
     "manifest_install_scripts": "plugin_security/manifest.py",
     "manifest_network_destinations": "plugin_security/manifest.py",

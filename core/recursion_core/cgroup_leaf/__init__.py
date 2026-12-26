@@ -197,8 +197,10 @@ class DelegatedRoot:
         procs = os.lstat(real / 'cgroup.procs')
         if info.st_uid != os.getuid() or procs.st_uid != os.getuid():
             raise PermissionError('Delegated root is not owned by this uid (same uid only)')
-        if not (real / 'cgroup.kill').exists():
-            raise PermissionError('cgroup.kill missing: no kill path, refusing to launch')
+        try:
+            os.stat(real / 'cgroup.kill')
+        except FileNotFoundError:
+            raise PermissionError('cgroup.kill missing: no kill path, refusing to launch') from None
         self.path = real
 
     def leaf(self, name: str) -> Path:
@@ -298,10 +300,13 @@ class DelegatedRoot:
             if leaf.is_dir() and not leaf.is_symlink() and LEAF_NAME.fullmatch(leaf.name):
                 run = LeafRun(self.fs, leaf, kill_timeout)
                 try:
-                    run._pin_leaf()
-                except PermissionError:
-                    pass  # gone or not ours since the listing: closed by name, as before
-                outcomes[leaf.name] = run.close()
+                    try:
+                        run._pin_leaf()
+                    except PermissionError:
+                        pass  # gone or not ours since the listing: closed by name, as before
+                    outcomes[leaf.name] = run.close()
+                finally:
+                    run._unpin()  # Only caller-owned runs retain a pin for retries.
         return outcomes
 
 
@@ -328,10 +333,14 @@ class LeafRun:
             fd = os.open(self.leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as exc:
             raise PermissionError('Leaf is not an operator-owned directory') from exc
-        if os.fstat(fd).st_uid != os.getuid():
-            os.close(fd)
-            raise PermissionError('Leaf is not an operator-owned directory')
-        self._pin = fd
+        try:
+            if os.fstat(fd).st_uid != os.getuid():
+                raise PermissionError('Leaf is not an operator-owned directory')
+            self._pin = fd
+        except BaseException:
+            if self._pin is not fd:
+                os.close(fd)
+            raise
 
     def _kill_own_child(self, errors):
         """SIGKILL this handle's own unreaped child: through its pidfd, opened now if the spawn did not get

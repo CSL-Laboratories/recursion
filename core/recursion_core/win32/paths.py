@@ -26,7 +26,8 @@ from recursion_core.control._lazy_record import lazy_dataclass
 
 STATE_NAME = "Recursion"
 _SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
-_ACE = re.compile(r"\(([^)]*)\)")
+_ACE = re.compile(r"^\([^()]+\)\Z")
+_DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
 _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
 # FILE_ALL_ACCESS, the rights of the one ACE: its SDDL code, and the number an SDDL string may spell instead.
 FULL_ACCESS_CODE = "FA"
@@ -73,6 +74,11 @@ def protected_sddl(sid: str) -> str:
     return f"O:{sid}G:{sid}D:P(A;;FA;;;{sid})"
 
 
+def is_device_name(name: str) -> bool:
+    """Windows reserves a device stem even with spaces before an extension."""
+    return _DEVICE.fullmatch(name.partition(".")[0].rstrip(" ").upper()) is not None
+
+
 def normalize_windows_path(path: str) -> str:
     """Lexical absolute Windows path. Does not touch the filesystem and does not follow a link.
 
@@ -81,7 +87,7 @@ def normalize_windows_path(path: str) -> str:
     uppercased. A drive root stays ``C:\\``.
     """
 
-    if not isinstance(path, str) or path == "" or "\0" in path:
+    if not isinstance(path, str) or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
         raise Win32Refused("path_refused")
     extended = False
     body = path.replace("/", "\\")
@@ -113,6 +119,8 @@ def normalize_windows_path(path: str) -> str:
         if part.endswith(" ") or part.endswith("."):
             raise Win32Refused("path_refused")
         if any(ch in part for ch in '<>:"|?*'):
+            raise Win32Refused("path_refused")
+        if is_device_name(part):
             raise Win32Refused("path_refused")
         parts.append(part)
     built = drive.upper() + ":\\" + "\\".join(parts) if parts else drive.upper() + ":\\"
@@ -210,10 +218,9 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     section = _dacl_section(sddl)
     if section is None or not _protected(section[0]):
         return False
-    aces = _ACE.findall(section[1])
-    if len(aces) != 1:
+    if not _ACE.fullmatch(section[1]):
         return False
-    parts = aces[0].split(";")
+    parts = section[1][1:-1].split(";")
     if len(parts) != 6:
         return False
     ace_type, ace_flags, rights, _object, _inherit, account = parts

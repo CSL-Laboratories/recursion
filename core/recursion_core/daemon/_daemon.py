@@ -114,9 +114,9 @@ class Daemon:
             return self.registry.get(run_id)
 
     def cgroup_clear(self, run_id, cgroup):
-        """Walk ``cgroup`` now, for a run with a recorded Stop. Raises KeyError for an unknown id.
+        """Walk ``cgroup`` and any distinct recorded path now. Raises KeyError for an unknown id.
 
-        True: the path is absent or empty. False: a process is still alive in it. None: that
+        True: every path is absent or empty. False: a process is still alive in one. None: that
         cannot be told (no Stop is recorded for the run, the path does not name the run's unit,
         the manager cannot walk, or the walk could not be finished).
 
@@ -130,9 +130,9 @@ class Daemon:
         with self.lock:
             self._open()
             run = self.registry.get(run_id)
-            if not run.stop_requested:
+            if not run.stop_requested or cgroup is None:
                 return None  # the walk kills what it finds: never without a recorded Stop
-            return self._walk_cgroups(run, [cgroup])
+            return self._recorded_cgroup_clear(run, cgroup)[0]
 
     def remove_cleared_cgroup(self, run_id, cgroup):
         """Remove the cgroup directory a Stop has already walked empty.
@@ -221,7 +221,14 @@ class Daemon:
             # walked, and what is still alive there is killed through the cgroup (ADV1-1).
             # A run the control API knows but has no cgroup for cannot be walked at all: its
             # row is not ended on systemd's word either (see ``_recorded_cgroup_clear``).
-            if observation == 'gone' and (stopped or not_loaded):
+            if observation == 'empty' and run.stop_requested:
+                # The unit's current cgroup need not be the one recorded at launch.
+                clear, unread = self._recorded_cgroup_clear(run, cgroup)
+                if clear is not True:
+                    observation = 'running'
+                    detail = ('the recorded cgroup still holds a process' if clear is False
+                              else unread.removeprefix('unit gone; '))
+            elif observation == 'gone' and (stopped or not_loaded):
                 clear, unread = self._recorded_cgroup_clear(run, cgroup)
                 if clear is True:
                     observation = 'empty'
@@ -324,7 +331,7 @@ class Daemon:
         """
         try:
             recorded, group = self.registry.control_identity(run.run_id)
-        except ValueError:
+        except Exception:
             _override("log", log).exception('control record of %s is unreadable; its cgroup was not walked', run.run_id)
             return None, daemon.CGROUP_UNREAD
         paths = [path for path in dict.fromkeys((group, cgroup)) if path is not None]
@@ -338,11 +345,13 @@ class Daemon:
         check = getattr(self.manager, 'recorded_cgroup_clear', None)
         if not callable(check):
             return None
-        try:
-            outcomes = [check(run.unit, path) for path in paths]
-        except Exception:
-            _override("log", log).exception('walk of the recorded cgroup of %s failed', run.run_id)
-            return None
+        outcomes = []
+        for path in paths:
+            try:
+                outcomes.append(check(run.unit, path))
+            except Exception:
+                _override("log", log).exception('walk of the recorded cgroup of %s failed', run.run_id)
+                outcomes.append(None)
         if False in outcomes:
             return False
         return None if None in outcomes else True

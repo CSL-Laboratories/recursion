@@ -133,7 +133,10 @@ def _freeze(root, identity, found: dict, exclude) -> BaseSnapshot:
         raise CaptureRefused("case_conflict", exc.detail, exc.code) from None
     case_index = {}
     for name in ordered:
-        for spelled in names.ancestors(name) + (name,):
+        ancestors = names.ancestors(name)
+        if name == names.ROOT or any(parent in found for parent in ancestors):
+            raise CaptureRefused("not_directory", "%s conflicts with a directory" % name)
+        for spelled in ancestors + (name,):
             case_index.setdefault(spelled.lower(), spelled)
     files = MappingProxyType(found)
     return BaseSnapshot(root, identity, files, ordered, MappingProxyType(case_index),

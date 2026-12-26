@@ -53,7 +53,10 @@ def with_ping_health(delegate: Handler = unknown_op) -> Handler:
         if op == "ping":
             return {"ok": True, "op": "pong"}
         if op == "health":
-            return {"ok": True, "op": "health", "transport": "unix", "version": TRANSPORT_VERSION}
+            transport = conn.state.get("transport")
+            if not isinstance(transport, str):
+                transport = "unix"
+            return {"ok": True, "op": "health", "transport": transport, "version": TRANSPORT_VERSION}
         return delegate(message, conn)
 
     return handle

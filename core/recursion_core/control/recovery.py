@@ -82,20 +82,16 @@ CATALOGUE = {
     "plugin_verification_unavailable": (
         _O,
         "Plugin verification is unavailable. No unverified plugin was loaded.",
-        (
-            "say:If cryptography is missing, install it into the Python that runs Recursion: "
-            '<the Python that runs Recursion> -m pip install "cryptography>=43".',
-            "say:Check the signing backend with that same Python: <the Python that runs Recursion> "
-            '-c "from recursion_core.plugin_security import signing; print(signing.backend_report())", '
-            "then restart Recursion before retrying the plugin.",
-        ),
+        ("say:If cryptography is missing, install it into the Python that runs Recursion: "
+         '<the Python that runs Recursion> -m pip install "cryptography>=43".',
+         "say:Check the signing backend with that same Python: <the Python that runs Recursion> "
+         '-c "from recursion_core.plugin_security import signing; print(signing.backend_report())", '
+         "then restart Recursion before retrying the plugin."),
     ),
     "platform_unsupported": (
         _C,
         "Recursion's daemon runs only on Linux with a systemd user session; nothing was done here.",
-        (
-            "say:Run Recursion on a Linux machine or VM that has systemd.",
-        ),
+        ("say:Run Recursion on a Linux machine or VM that has systemd.",),
     ),
     "build_not_free_threaded": (
         _C,
@@ -2381,40 +2377,29 @@ CATALOGUE = {
         _O,
         "The SQLite build would not turn on recursive triggers, which the event store needs, so the store was not "
         "opened.",
-        (
-            "K6",
-            "K1",
-        ),
+        ("K6", "K1"),
     ),
     "store_sqlite_wal_bug": (
         _O,
         "This Python's SQLite has a WAL reset bug. No store was opened.",
-        (
-            "say:Use a Python linked to a repaired SQLite version listed in the detail.",
-            "K1",
-        ),
+        ("say:Use a Python linked to a repaired SQLite version listed in the detail.",
+         "K1"),
     ),
     "generation_exists": (
         _O,
         "A plugin generation with the next number already exists, so nothing was installed or changed.",
-        (
-            "say:Run the command again; if it repeats, look at the plugin-generations folder in the config folder.",
-        ),
+        ("say:Run the command again; if it repeats, look at the plugin-generations folder in the config folder.",),
     ),
     "generation_missing": (
         _O,
         "The plugin generation to go back to is missing, so nothing was changed.",
-        (
-            "say:Install the release you want instead of going back a generation.",
-        ),
+        ("say:Install the release you want instead of going back a generation.",),
     ),
     "generation_unreadable": (
         _O,
         "A plugin generation could not be read (damaged or changed outside Recursion), so nothing was changed.",
-        (
-            "K1",
-            "say:Restore the config folder from backup, or install the plugin again.",
-        ),
+        ("K1",
+         "say:Restore the config folder from backup, or install the plugin again."),
     ),
     "grant_flag": (
         _O,

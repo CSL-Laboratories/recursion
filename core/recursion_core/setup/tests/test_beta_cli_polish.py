@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -94,14 +95,19 @@ class WalGuidanceTests(unittest.TestCase):
     def test_refusal_identifies_the_right_interpreter(self):
         prefix = (" Recursion does not open its stores with it. " + db.sqlite_wal_will_do()
                   + " Check the daemon's interpreter")
-        for platform in ("win32", "darwin", "linux"):
-            with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
+        for platform, name, sysname in (
+            ("win32", "nt", "Windows"),
+            ("darwin", "posix", "Darwin"),
+            ("linux", "posix", "Linux"),
+        ):
+            with (self.subTest(platform=platform), mock.patch.object(db.os, "name", name),
+                  mock.patch.object(db.os, "uname", create=True, return_value=SimpleNamespace(sysname=sysname)),
                   mock.patch.object(db.sqlite3, "sqlite_version", "3.50.4")):
                 message = db.sqlite_wal_refusal()
                 self.assertIn("SQLite 3.50.4", message)
-                self.assertIn(prefix, message)
                 if platform == "linux":
-                    self.assertIn('ExecStart in "systemctl --user cat recursion-daemon.service"', message)
+                    source = ', the first word of ExecStart in "systemctl --user cat recursion-daemon.service"'
+                    self.assertIn(prefix + source, message)
                 else:
                     self.assertIn(prefix + " (the Python used to start Recursion)", message)
                     self.assertNotIn("systemctl", message)
@@ -189,14 +195,32 @@ from recursion_core.plugin_security import Refused
 try:
     load_crossos_signed_plugins("unused", require_free_threaded=False)
 except Refused as exc:
-    print(json.dumps([exc.code, exc.detail]))
+    print(json.dumps([exc.code, exc.detail, sys.executable]))
 """)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        code, detail = json.loads(result.stdout)
+        code, detail, executable = json.loads(result.stdout)
         self.assertEqual(code, "plugin_verification_unavailable")
         self.assertIsInstance(detail, str)
-        self.assertIn(f'{sys.executable} -m pip install "cryptography>=43"', detail)
+        expected = f'"{executable}"' if any(c.isspace() for c in executable) else executable
+        self.assertIn(f'Run {expected} -m pip install "cryptography>=43"', detail)
         self.assertNotIn("0.1.0b1", detail)
+
+        for executable, expected in (
+            (r"C:\Program Files\Python313\python.exe", r'"C:\Program Files\Python313\python.exe"'),
+            ("/opt/python\tbin/python", '"/opt/python\tbin/python"'),
+            ("/usr/bin/python3", "/usr/bin/python3"),
+            ("", "<the Python that runs Recursion>"),
+        ):
+            with (self.subTest(executable=executable), mock.patch.object(sys, "executable", executable),
+                  mock.patch.object(signing, "backend_available", return_value=False),
+                  mock.patch.object(signing, "unavailable_reason", return_value=None)):
+                with self.assertRaises(Refused) as caught:
+                    _crossos_plugins.load_crossos_signed_plugins("unused", require_free_threaded=False)
+                self.assertEqual(caught.exception.code, "plugin_verification_unavailable")
+                self.assertEqual(
+                    caught.exception.detail,
+                    f'cryptography missing. Run {expected} -m pip install "cryptography>=43"',
+                )
 
     def test_typed_failure_survives_verification_refusal(self):
         reason = "verifier_self_test_failed"

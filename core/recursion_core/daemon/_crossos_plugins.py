@@ -765,10 +765,11 @@ def load_crossos_signed_plugins(
             "cross-OS signed plugin loading requires free-threaded Python (-X gil=0)",
         )
     if not signing.backend_available():
-        fallback = f'cryptography missing. Run {sys.executable or "<the Python that runs Recursion>"} -m pip install "cryptography>=43"'
+        exe = sys.executable or ""
+        python = f'"{exe}"' if any(c.isspace() for c in exe) else exe or "<the Python that runs Recursion>"
+        fallback = f'cryptography missing. Run {python} -m pip install "cryptography>=43"'
         raise SecurityRefused("plugin_verification_unavailable", signing.unavailable_reason() or fallback)
     rev_path = _mod.open_crossos_revocation_store(state_dir, config_dir) if state_dir is not None else None
-
     plugins_root = os.path.join(os.fspath(config_dir), PLUGINS_DIR)
     if is_native_win32():
         loader, loaded_by_id, trust = _load_plugins_win32(plugins_root, health, probe, revocation_store=rev_path)

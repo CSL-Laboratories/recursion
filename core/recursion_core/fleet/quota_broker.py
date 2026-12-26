@@ -144,6 +144,7 @@ class PrefixLeaderGate:
     def _signal_leader(self, prefix_key_or_ticket, generation, *, finish: bool) -> bool:
         key, gen = self._resolve_ticket(prefix_key_or_ticket, generation)
         with self._condition:
+            self._prune_expired_leader(key)
             leader = self._leaders.get(key)
             if leader is None or leader[2] != gen:
                 return False
@@ -332,6 +333,16 @@ class QuotaBroker(PrefixLeaderGate):
                 state.retry_after_until = max(state.retry_after_until, self._clock() + retry_after_s)
 
 
+def _secret_bytes(raw) -> bytes:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        try:
+            if material := bytes(raw):
+                return material
+        except ValueError:
+            pass
+    raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL, "invalid secret material")
+
+
 def _contains_secret(result, secret):
     b64, ub64 = base64.b64encode(secret), base64.urlsafe_b64encode(secret)
     forms = (secret, b64, ub64, b64.rstrip(b"="), ub64.rstrip(b"="))
@@ -365,6 +376,28 @@ class SecretBroker:
         self._namespace = namespace
         self._backend = backend
         self._lock = threading.RLock()
+        self._idle = threading.Condition(self._lock)
+        self._active_calls = 0
+        self._thread_calls: dict[int, int] = {}
+
+    @property
+    def active_calls(self) -> int:
+        with self._lock:
+            return self._active_calls
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not 0 <= timeout <= threading.TIMEOUT_MAX
+        ):
+            raise ValueError("invalid timeout")
+        tid = threading.get_ident()
+        with self._idle:
+            if self._thread_calls.get(tid, 0):
+                if timeout == 0:
+                    return False
+                raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "wait_idle called inside active callback")
+            return self._idle.wait_for(lambda: self._active_calls == 0, timeout=timeout)
 
     @staticmethod
     def backend_name() -> str:
@@ -382,18 +415,38 @@ class SecretBroker:
         return namespace, name
 
     def store_secret(self, name: str, secret: bytes, *, namespace="agent"):
+        material = _secret_bytes(secret)
         with self._lock:
             key = self._key(name, namespace)
-            self._backend[key] = bytes(secret)
+            self._backend[key] = material
 
     def with_secret(self, name: str, fn: Callable[[bytes], T], *, namespace: str = "agent") -> T:
-        with self._lock:
-            key = self._key(name, namespace)
-            try:
-                secret = self._backend[key]
-            except KeyError:
-                raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL) from None
+        tid = threading.get_ident()
+        counted = False
+        try:
+            with self._lock:
+                key = self._key(name, namespace)
+                try:
+                    raw = self._backend[key]
+                except KeyError:
+                    raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL) from None
+                secret = _secret_bytes(raw)
+                self._active_calls += 1
+                self._thread_calls[tid] = self._thread_calls.get(tid, 0) + 1
+                counted = True
+            # Both the callback and result traversal can enter another broker.
             result = fn(secret)
             if _contains_secret(result, secret):
                 raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "secret material returned")
             return result
+        finally:
+            if counted:
+                with self._lock:
+                    self._active_calls -= 1
+                    remaining = self._thread_calls[tid] - 1
+                    if remaining:
+                        self._thread_calls[tid] = remaining
+                    else:
+                        del self._thread_calls[tid]
+                    if self._active_calls == 0:
+                        self._idle.notify_all()

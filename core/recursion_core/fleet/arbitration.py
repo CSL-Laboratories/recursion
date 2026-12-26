@@ -6,6 +6,7 @@ import threading
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import combinations
 
 E_ARB_DEBATE = "E_ARB_DEBATE"
@@ -13,6 +14,7 @@ E_ARB_ALARM_CEILING = "E_ARB_ALARM_CEILING"
 E_ARB_PANEL_INVALID = "E_ARB_PANEL_INVALID"
 E_ARB_CARA_UNGROUNDED = "E_ARB_CARA_UNGROUNDED"
 ALARM_RATE_CEILING_PER_AGENT_HR = 0.12
+_ALARM_CEILING_EXACT = Fraction(3, 25)
 
 # Verdicts emitted by eval/scorecard/sequential_savi.py. Only PASS and FAIL decide a candidate.
 _SAVI_VERDICTS = ("PASS", "FAIL", "CONTINUE", "ROLLBACK", "REGRESSION",
@@ -124,20 +126,25 @@ def score_pairwise(artifacts, panel, votes, *, tau_mi=0.25) -> ArbitrationResult
     panel = select_panel(panel, tau_mi=tau_mi, min_judges=len(panel))
     weights = {j.judge_id: judge_weight(j.accuracy) for j in panel}
     wins, points = {a: [] for a in artifacts}, {a: [] for a in artifacts}
-    seen, discarded = set(), 0
+    seen, accepted, discarded = set(), 0, 0
     for vote in votes:
         a, b = vote.cand_a, vote.cand_b
         key = vote.judge_id, frozenset((a, b))
         if vote.judge_id not in weights or a == b or a not in artifacts or b not in artifacts or key in seen:
             raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid or duplicate judge pair")
-        if not vote.quoted_spans or any(
+        if (type(vote.winner_ab) is not str or type(vote.winner_ba) is not str
+                or vote.winner_ab not in (a, b) or vote.winner_ba not in (a, b)):
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid pair winner")
+        seen.add(key)
+        spans = vote.quoted_spans
+        if (isinstance(spans, (str, bytes)) or not isinstance(spans, Sequence) or not spans or any(
                 not isinstance(span, str) or not span.strip() or span not in artifacts[a] and span not in artifacts[b]
-                for span in vote.quoted_spans):
+                for span in spans)):
             discarded += 1
             continue
-        seen.add(key)
+        accepted += 1
         weight = weights[vote.judge_id]
-        if vote.winner_ab == vote.winner_ba and vote.winner_ab in (a, b):
+        if vote.winner_ab == vote.winner_ba:
             winner = vote.winner_ab
             loser = b if winner == a else a
             wins[winner].append(weight)
@@ -149,7 +156,7 @@ def score_pairwise(artifacts, panel, votes, *, tau_mi=0.25) -> ArbitrationResult
     copeland = {a: math.fsum(values) for a, values in wins.items()}
     ranking = sorted(artifacts, key=lambda a: (-copeland[a], -math.fsum(points[a]), a))
     scores = tuple((a, copeland[a]) for a in ranking)
-    if not seen:
+    if not accepted:
         return ArbitrationResult(3, None, False, scores, discarded, E_ARB_CARA_UNGROUNDED if discarded else "no votes")
     return ArbitrationResult(3, ranking[0], True, scores, discarded, "weighted Copeland")
 
@@ -253,6 +260,10 @@ def arbitrate(task, artifacts, *, oracles=(), reviewer=None, judges=(), votes=()
     return score_pairwise(remaining, panel, surviving_votes, tau_mi=tau_mi)
 
 
+def _finite_number(value) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
 class FairArbitrationScheduler:
     """One pending item per agent. Priority buys at most eight rounds of age.
 
@@ -268,6 +279,8 @@ class FairArbitrationScheduler:
         self._clock = clock
 
     def enqueue(self, agent_id, priority=0):
+        if type(priority) is not int:
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid priority")
         with self._lock:
             start, old_bonus = self._waiting.get(agent_id, (self._round, 0))
             bonus = max(old_bonus, min(8, priority))
@@ -289,18 +302,27 @@ class FairArbitrationScheduler:
             return chosen
 
     def record_alarm(self, agent_id, at_s):
-        if not math.isfinite(at_s):
+        if not _finite_number(at_s):
             raise ArbitrationError(E_ARB_ALARM_CEILING)
         with self._lock:
             self._alarms.append((agent_id, at_s))
 
     def check_alarm_rate(self, n_agents, window_s=3600.0) -> float:
-        if n_agents <= 0 or window_s <= 0 or not math.isfinite(window_s):
+        if type(n_agents) is not int or n_agents <= 0 or not _finite_number(window_s) or window_s <= 0:
             raise ArbitrationError(E_ARB_ALARM_CEILING, "invalid alarm window")
+        clock = self._clock
+        if clock is not None:
+            now = clock()  # The callback may reenter the scheduler.
+            if not _finite_number(now):
+                raise ArbitrationError(E_ARB_ALARM_CEILING, "invalid alarm clock")
         with self._lock:
-            now = self._clock() if self._clock else max((t for _, t in self._alarms), default=0)
-            count = sum(now - window_s < t <= now for _, t in self._alarms)
-            rate = count * 3600.0 / (n_agents * window_s)
-            if rate > ALARM_RATE_CEILING_PER_AGENT_HR:
+            if clock is None:
+                now = max((t for _, t in self._alarms), default=0)
+            hi = Fraction(now)
+            win = Fraction(window_s)
+            lo = hi - win
+            count = sum(lo < Fraction(t) <= hi for _, t in self._alarms)
+            exact_rate = Fraction(count * 3600) / (Fraction(n_agents) * win)
+            if exact_rate > _ALARM_CEILING_EXACT:
                 raise ArbitrationError(E_ARB_ALARM_CEILING)
-            return rate
+            return float(exact_rate)

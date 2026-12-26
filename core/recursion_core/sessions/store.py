@@ -513,11 +513,13 @@ class SessionStore:
                 self._agent_aliases[(rec.root_thread_id, child_run_id)] = subagent_id
             return updated
 
-    def mark_subagent_stopping(self, subagent_id: str) -> SubagentRecord:
+    def mark_subagent_stopping(self, subagent_id: str, *, allow_from_stopped: bool = False) -> SubagentRecord:
         with self._lock:
             rec = self._subagents.get(subagent_id)
             if rec is None:
                 raise SessionError("subagent_unknown", subagent_id)
+            if rec.status in TERMINAL_SUBAGENT_STATUSES and not (allow_from_stopped and rec.status == "stopped"):
+                return rec
             updated = rec._replace(status="stopping", completed_at=None)
             self._subagents[subagent_id] = updated
             self._thread_stopped.add(rec.child_thread_id)
@@ -529,6 +531,7 @@ class SessionStore:
 
     def complete_subagent(
         self, subagent_id: str, *, status: str = "completed", result: Any = None, error: str | None = None,
+        allow_from_stopping: bool = True,
     ) -> SubagentRecord:
         if status not in TERMINAL_SUBAGENT_STATUSES:
             raise SessionError("request_invalid", "status")
@@ -538,6 +541,8 @@ class SessionStore:
             if rec is None:
                 raise SessionError("subagent_unknown", subagent_id)
             if rec.status in TERMINAL_SUBAGENT_STATUSES:
+                return rec
+            if not allow_from_stopping and rec.status == "stopping":
                 return rec
             updated = rec._replace(status=status, result=copy.deepcopy(result), error=error, completed_at=now)
             self._subagents[subagent_id] = updated

@@ -421,9 +421,6 @@ jobs:
               "test_validated_recovers_from_transient_torn_header",
               "test_validated_copy_retries_once_and_dies",
               "test_leases_zero_copy_and_ordered_release",
-              # Only the Python path checks seals before publishing the tail.
-              # test_ring_dispatch_descriptor_and_seals covers the native post-check.
-              "test_seal_drift_after_map",
           }
           names = unittest.defaultTestLoader.getTestCaseNames(WireTests)
           assert pure_only < set(names)

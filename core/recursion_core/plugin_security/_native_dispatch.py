@@ -203,34 +203,6 @@ def _ring(buf, role="consumer", mac_key=None, **kwargs):
         class ShmRing(wire.ShmRing):
             attach = classmethod(translate(wire.ShmRing.attach.__func__))
 
-            # Only _take needs translation. Propagate checker exceptions unchanged.
-            def _pop(self, lease, commit):
-                with self._lock:
-                    wire._require(not self._closed, wire._CORRUPT, "closed")
-                    wire._check_seals(self.seal_checker)
-                    self._usable("consumer")
-                    wire._require(not lease or self.mode != wire.ExecutionMode.PY_VALIDATED,
-                                  "E_LEASE_STALE_EPOCH", "copy only")
-                    if (item := self._take(lease, commit)) is None: return None
-                    if self._native:
-                        try:
-                            wire._check_seals(self.seal_checker)
-                        except BaseException as exc:
-                            if isinstance(exc, wire.ShmRingError):
-                                self._words[26] = wire.STATE_DEAD
-                            if lease:
-                                # This pin was never issued. Drop its export before unpinning.
-                                try:
-                                    item.data.release()
-                                    item.data = None
-                                    item._native.release()
-                                except BaseException as cleanup:
-                                    exc.add_note(f"Native lease cleanup failed: {type(cleanup).__name__}")
-                            raise
-                    if lease: self.pins_issued += 1
-                    if commit is not None: self._read_commit = commit
-                    return item
-
             @translate
             def _release(self, lease):
                 if lease._native is None: return super()._release(lease)

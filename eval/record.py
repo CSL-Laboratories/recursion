@@ -61,7 +61,8 @@ TOKEN_FIELDS = ("uncached_input", "cache_write", "cache_read", "output")
 
 def canonical_json(value) -> bytes:
     """Sorted keys, no spaces, UTF-8: the bytes every *_sha256 of a JSON value is taken over."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
 
 
 def sha256_json(value) -> str:
@@ -82,7 +83,10 @@ def _is_int(value) -> bool:
 
 def _is_number(value) -> bool:
     """A finite int or float; NaN and infinity are not measurements."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _object(errors: _Errors, where: str, value, required: tuple, optional: tuple = ()) -> bool:
@@ -106,7 +110,7 @@ def _str(errors, where, value, *, nullable=False, choices=None, pattern=None) ->
         return
     if choices is not None and value not in choices:
         errors.add(where, f"must be one of {list(choices)}, got {value!r}")
-    if pattern is not None and not pattern.match(value):
+    if pattern is not None and not pattern.fullmatch(value):
         errors.add(where, f"does not match {pattern.pattern}")
 
 
@@ -159,6 +163,10 @@ def _trial(errors: _Errors, where: str, trial) -> None:
         _str(errors, f"{where}.grade.details_sha256", grade["details_sha256"], nullable=True, pattern=SHA256)
         if grade["exit"] is not None and not _is_int(grade["exit"]):
             errors.add(f"{where}.grade.exit", "must be an integer or null")
+        elif (grade["verdict"] == "resolved") != (grade["exit"] == 0):
+            errors.add(f"{where}.grade", "resolved requires exit 0 and only exit 0 is a pass")
+        elif grade["exit"] == 5 and grade["verdict"] != "not_graded":
+            errors.add(f"{where}.grade", "exit 5 means no tests ran")
 
     error = trial["error"]
     if _object(errors, f"{where}.error", error, ("class", "tier", "detail")):
@@ -170,7 +178,7 @@ def _trial(errors: _Errors, where: str, trial) -> None:
             errors.add(f"{where}.error", "tier none carries no class")
         if tier != "none" and cls is None:
             errors.add(f"{where}.error", f"tier {tier} needs a class")
-        if cls is not None and cls in CLASS_TIER and CLASS_TIER[cls] != tier:
+        if isinstance(cls, str) and cls in CLASS_TIER and CLASS_TIER[cls] != tier:
             errors.add(f"{where}.error", f"class {cls} belongs to tier {CLASS_TIER[cls]}, not {tier}")
 
     if isinstance(grade, dict) and isinstance(error, dict) and isinstance(grade.get("verdict"), str):
@@ -295,6 +303,8 @@ def validate(record) -> list:
                     _str(errors, f"{where}.cluster", task["cluster"], nullable=True)
                     _str(errors, f"{where}.task_sha256", task["task_sha256"], pattern=SHA256)
                     _str(errors, f"{where}.created_at", task["created_at"], nullable=True)
+                    if not isinstance(task["id"], str):
+                        continue
                     if task["id"] in planned_tasks:
                         errors.add(where, f"duplicate task id {task['id']!r}")
                     planned_tasks[task["id"]] = task
@@ -327,11 +337,13 @@ def validate(record) -> list:
         if not isinstance(trial, dict):
             continue
         tid = trial.get("trial_id")
+        task_id = trial.get("task_id")
+        if not isinstance(tid, str) or not isinstance(task_id, str):
+            continue
         if tid in by_id:
             errors.add(where, f"duplicate trial_id {tid!r}")
         else:
             by_id[tid] = trial
-        task_id = trial.get("task_id")
         if planned_tasks and task_id not in planned_tasks:
             errors.add(where, f"task {task_id!r} is not in the plan")
         attempt = trial.get("attempt")
@@ -339,11 +351,11 @@ def validate(record) -> list:
             planned_index.setdefault(task_id, []).append(attempt.get("index"))
     _replacements(errors, trials, by_id, plan)
     if isinstance(plan, dict) and _is_int(plan.get("attempts_per_task")):
-        expected = list(range(1, plan["attempts_per_task"] + 1))
+        attempts = plan["attempts_per_task"]
         for task_id in planned_tasks:
             got = sorted(i for i in planned_index.get(task_id, []) if _is_int(i))
-            if got != expected:
-                errors.add("record.trials", f"task {task_id!r} has planned attempts {got}, the plan says {expected}")
+            if len(got) != attempts or any(i != n for n, i in enumerate(got, 1)):
+                errors.add("record.trials", f"task {task_id!r} has planned attempts {got}, the plan says 1..{attempts}")
     return errors.items
 
 
@@ -358,7 +370,7 @@ def _replacements(errors: _Errors, trials: list, by_id: dict, plan) -> None:
         if not isinstance(trial, dict) or not isinstance(trial.get("attempt"), dict):
             continue
         ref = trial["attempt"].get("replacement_for")
-        if ref is None:
+        if not isinstance(ref, str) or not isinstance(trial.get("task_id"), str):
             continue
         tid, task_id, index = trial.get("trial_id"), trial.get("task_id"), trial["attempt"].get("index")
         where = f"record.trials[{tid!r}]"
@@ -417,8 +429,24 @@ def _refuse_constant(name):
     raise ValueError(f"non-standard JSON constant {name} (NaN and Infinity are not measurements)")
 
 
-def loads(text: str):
-    return json.loads(text, parse_constant=_refuse_constant)
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def loads(text: str | bytes):
+    """Decode evaluation data without ambiguous fields or non-finite measurements."""
+    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_refuse_constant,
+                      parse_float=_finite_float)
 
 
 def dumps(record: dict) -> str:

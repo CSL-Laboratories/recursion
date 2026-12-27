@@ -180,6 +180,7 @@ def doctor_persistence(state_dir: str | os.PathLike[str] | None, *, native_win32
         data.update(state_root_verified=False, reason=exc.reason)
         if exc.reason in ("state_dir_missing", "localappdata_missing"):
             return check_row("host.persistence", "warn", f"state root not initialized ({exc.reason})", data)
+        data["ready"] = False
         return check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
 
 
@@ -203,9 +204,11 @@ def doctor_event_store(state_dir: str | os.PathLike[str] | None, *, native_win32
         data["exists"] = False
         return check_row("storage.event_store", "ok", "EventStore ready (will initialize on boot)", data)
     except OSError as exc:
+        data["ready"] = False
         return check_row("storage.event_store", "fail", f"EventStore path unreadable ({type(exc).__name__})", data)
     data["exists"] = True
     if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
+        data["ready"] = False
         return check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
     return check_row("storage.event_store", "ok", "EventStore file present and ready", data)
 
@@ -392,75 +395,77 @@ def run_local_serve_cli(
             raise TransportRefused("linux_requires_unix_peercred_transport")
         _ensure_parent_exists(state_dir)
         _ensure_parent_exists(runtime_dir)
-        with compose_local_runtime(
-            state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, config_dir=args.config_dir,
-            transport=args.transport, with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
-        ) as rt:
-            status_doc: dict[str, Any] = {
-                "code": "ok",
-                "gil_enabled": bool(getattr(sys, "_is_gil_enabled", lambda: True)()),
-                "endpoint_path": rt.server.path,
-                "transport": rt.transport_kind,
-                "state_dir": str(rt.state_dir),
-                "runtime_dir": str(rt.runtime_dir),
-            }
-            if rt.gui is not None and rt.gui.server is not None:
-                from recursion_core.shown_address import shown_address
+        stop_event = threading.Event()
+        prev_handlers: list[tuple[int, Any]] = []
+        main_thread = threading.current_thread() is threading.main_thread()
+        if not args.once and main_thread:
+            def _on_signal(_signum: int, _frame: Any) -> None:
+                stop_event.set()
 
-                status_doc["gui_url"] = shown_address(
-                    f"http://127.0.0.1:{int(rt.gui.server.server_port)}", schemes=("http",),
-                )
-                if rt.gui_token_path is not None:
-                    status_doc["gui_token_path"] = rt.gui_token_path
-            out.write(json.dumps(status_doc, sort_keys=True) + "\n")
-            out.flush()
-            if args.once:
-                return EXIT_OK
-            froze_gc = False
-            stop_event = threading.Event()
-            prev_handlers: list[tuple[int, Any]] = []
-            try:
-                main_thread = threading.current_thread() is threading.main_thread()
-                if main_thread:
-                    def _on_signal(_signum: int, _frame: Any) -> None:
-                        stop_event.set()
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig_val = getattr(signal, sig_name, None)
+                if sig_val is not None:
+                    try:
+                        prev = signal.signal(sig_val, _on_signal)
+                        prev_handlers.append((sig_val, prev))
+                    except (OSError, ValueError):
+                        pass
+        try:
+            with compose_local_runtime(
+                state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, config_dir=args.config_dir,
+                transport=args.transport, with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
+            ) as rt:
+                status_doc: dict[str, Any] = {
+                    "code": "ok",
+                    "gil_enabled": bool(getattr(sys, "_is_gil_enabled", lambda: True)()),
+                    "endpoint_path": rt.server.path,
+                    "transport": rt.transport_kind,
+                    "state_dir": str(rt.state_dir),
+                    "runtime_dir": str(rt.runtime_dir),
+                }
+                if rt.gui is not None and rt.gui.server is not None:
+                    from recursion_core.shown_address import shown_address
 
-                    for sig_name in ("SIGINT", "SIGTERM"):
-                        sig_val = getattr(signal, sig_name, None)
-                        if sig_val is not None:
+                    status_doc["gui_url"] = shown_address(
+                        f"http://127.0.0.1:{int(rt.gui.server.server_port)}", schemes=("http",),
+                    )
+                    if rt.gui_token_path is not None:
+                        status_doc["gui_token_path"] = rt.gui_token_path
+                out.write(json.dumps(status_doc, sort_keys=True) + "\n")
+                out.flush()
+                if args.once:
+                    return EXIT_OK
+                froze_gc = False
+                try:
+                    if _stdin_is_pipe(inp):
+                        def _watch_stdin() -> None:
                             try:
-                                prev = signal.signal(sig_val, _on_signal)
-                                prev_handlers.append((sig_val, prev))
-                            except (OSError, ValueError):
+                                while not stop_event.is_set():
+                                    chunk = inp.read(64)
+                                    if not chunk:
+                                        break
+                            except OSError:
                                 pass
-                if _stdin_is_pipe(inp):
-                    def _watch_stdin() -> None:
-                        try:
-                            while not stop_event.is_set():
-                                chunk = inp.read(64)
-                                if not chunk:
-                                    break
-                        except OSError:
-                            pass
-                        stop_event.set()
+                            stop_event.set()
 
-                    threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
-                # Leave the first requests free of a process-wide collection pause.
-                freeze_at = time.monotonic() + 0.5 if main_thread and stdout is None and stdin is None else None
-                while not stop_event.wait(0.2):
-                    if freeze_at is not None and time.monotonic() >= freeze_at:
-                        freeze_at = None
-                        gc.collect()
-                        if hasattr(gc, "freeze"):
-                            gc.freeze()
-                            froze_gc = True
-            finally:
-                if froze_gc and hasattr(gc, "unfreeze"):
-                    gc.unfreeze()
-                for sig_val, prev in prev_handlers:
-                    with contextlib.suppress(OSError, ValueError):
-                        signal.signal(sig_val, prev)
-            return EXIT_OK
+                        threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
+                    # Leave the first requests free of a process-wide collection pause.
+                    freeze_at = time.monotonic() + 0.5 if main_thread and stdout is None and stdin is None else None
+                    while not stop_event.wait(0.2):
+                        if freeze_at is not None and time.monotonic() >= freeze_at:
+                            freeze_at = None
+                            gc.collect()
+                            if hasattr(gc, "freeze"):
+                                gc.freeze()
+                                froze_gc = True
+                finally:
+                    if froze_gc and hasattr(gc, "unfreeze"):
+                        gc.unfreeze()
+                return EXIT_OK
+        finally:
+            for sig_val, prev in prev_handlers:
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig_val, prev)
     except (RoutesUnreadable, PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
         code = _refusal_code_for(exc)
         detail = getattr(exc, "reason", None) or getattr(exc, "detail", None)

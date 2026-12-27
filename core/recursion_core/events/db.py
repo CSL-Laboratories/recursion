@@ -302,13 +302,13 @@ def sqlite_wal_will_do(table: dict | None = None) -> str:
 
 
 def _sqlite_wal_rest() -> str:
-    return ('Recursion does not open its stores with it. ' + sqlite_wal_will_do() + ' '
-            "Check the daemon's interpreter, the first word of ExecStart in "
-            '"systemctl --user cat recursion-daemon.service", with: <that interpreter> -c '
-            '"import sqlite3; print(sqlite3.sqlite_version)" (a program that calls a store itself checks the '
-            'interpreter it runs). Accepting this risk is not available in this build: no setting turns this '
-            'refusal off.')
-
+    source = ' (the Python used to start Recursion)'
+    if os.name == 'posix' and hasattr(os, 'uname') and os.uname().sysname == 'Linux':
+        source = ', the first word of ExecStart in "systemctl --user cat recursion-daemon.service"'
+    return (f'Recursion does not open its stores with it. {sqlite_wal_will_do()} '
+            f"Check the daemon's interpreter{source}, with: <that interpreter> -c "
+            '"import sqlite3; print(sqlite3.sqlite_version)" (a program that calls a store itself checks the interpreter '
+            'it runs). Accepting this risk is not available in this build: no setting turns this refusal off.')
 
 _SQLITE_WAL_HAS_THE_BUG = 'This Python uses SQLite {found}, which has a known bug that can damage a database in WAL mode. '
 

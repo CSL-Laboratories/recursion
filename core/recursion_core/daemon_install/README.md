@@ -2,8 +2,9 @@
 
 The per-user daemon's systemd user unit and its stores: `recursiond install`, `upgrade` and
 `uninstall` (`control/commands/setup.py` is the command family; `recursion_core._entrypoints` is
-the `recursiond` command). Linux only; `recursiond` refuses every command elsewhere with
-`platform_unsupported`.
+the `recursiond` command). These three systemd commands require Linux and return
+`platform_unsupported` elsewhere. The foreground runtime, `recursiond local-serve`,
+runs on Linux, macOS and Windows.
 
 ## What it writes
 

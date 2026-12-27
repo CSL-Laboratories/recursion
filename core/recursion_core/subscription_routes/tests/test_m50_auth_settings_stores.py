@@ -53,15 +53,17 @@ class WrapperTests(unittest.TestCase):
             self.assertFalse(wrapper_pin._within("/PKG/file", "/pkg"))
 
     def test_reparse_refusals_keep_the_missing_file_codes(self):
-        with tempfile.NamedTemporaryFile() as handle, mock.patch.object(wrapper_pin, "_is_reparse_point",
-                                                                       return_value=True):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wrapper_pin, "_is_reparse_point",
+                                                                        return_value=True):
+            target = os.path.join(folder, "target")
+            Path(target).write_bytes(b"")
             with mock.patch.object(wrapper_pin, "_hash_regular") as regular:
                 with self.assertRaises(wrapper_pin.WrapperPinRefused) as caught:
-                    wrapper_pin._hash_target(handle.name, "binary")
+                    wrapper_pin._hash_target(target, "binary")
                 self.assertEqual(caught.exception.cause, "wrapper_file_missing")
                 regular.assert_not_called()
             with self.assertRaises(wrapper_pin.WrapperPinRefused) as caught:
-                wrapper_pin._hash_regular(handle.name, "launcher")
+                wrapper_pin._hash_regular(target, "launcher")
             self.assertEqual(caught.exception.cause, "wrapper_launcher_missing")
 
 

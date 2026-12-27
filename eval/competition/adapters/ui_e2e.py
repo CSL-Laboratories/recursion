@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 
 from eval.competition import OFFLINE_FIXTURE_MARKER
-from eval.competition.adapters import FixtureAdapter, Observation
+from eval.competition.adapters import FixtureAdapter, Observation, safe_relative, tool_write
 from eval.competition.task_protocol import Snapshot
 
 RECEIPT_FILE = "ui_e2e_receipt.v1.json"
@@ -53,15 +53,21 @@ def project_ui_e2e_receipt(receipt) -> dict:
     if not isinstance(receipt, dict) or receipt.get("schema") != RECEIPT_SCHEMA:
         return {"ok": False, "rows": (), "verdict": "invalid"}
     rows = receipt.get("checks")
-    if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) or tuple(sorted(r)) !=
-                                                     tuple(sorted(CHECK_FIELDS)) for r in rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 256:
         return {"ok": False, "rows": (), "verdict": "invalid"}
+    for row in rows:
+        if (not isinstance(row, dict) or row.keys() != set(CHECK_FIELDS)
+                or any(not isinstance(row[k], str) for k in CHECK_FIELDS if k != "ms")
+                or row["verdict"] not in VERDICTS or type(row["ms"]) is not int
+                or not 0 <= row["ms"] <= 9007199254740991):
+            return {"ok": False, "rows": (), "verdict": "invalid"}
     counters = receipt.get("runtime_counters")
-    if (any(row["verdict"] not in VERDICTS for row in rows) or not isinstance(counters, dict)
-            or any(not isinstance(counters.get(name), int) for name in COUNTERS)):
+    if (not isinstance(counters, dict) or counters.keys() != set(COUNTERS)
+            or any(type(v) is not int or not 0 <= v <= 1000000 for v in counters.values())):
         return {"ok": False, "rows": (), "verdict": "invalid"}
     totals, verdict = recompute(receipt)
-    ok = totals == receipt.get("totals") and verdict == receipt.get("verdict")
+    ok = (totals == receipt.get("totals") and all(type(n) is int for n in receipt["totals"].values())
+          and verdict == receipt.get("verdict"))
     return {"ok": ok, "rows": tuple(tuple(row[f] for f in CHECK_FIELDS) for row in rows), "verdict": verdict,
             "marker": OFFLINE_FIXTURE_MARKER}
 
@@ -72,6 +78,14 @@ def _load(env) -> dict:
 
 def _store(env, receipt: dict) -> None:
     env.write_text(RECEIPT_FILE, json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+
+
+def tool_write_other(env, name: str, text: str) -> Observation:
+    # Only run_check and finalize may change the synthetic check record.
+    target = env.workdir / safe_relative(name)
+    if target.exists() and target.samefile(env.workdir / RECEIPT_FILE):
+        return Observation(False, "read_only_receipt")
+    return tool_write(env, name, text)
 
 
 def tool_run_check(env, ident: str) -> Observation:
@@ -111,7 +125,7 @@ class UiE2eFixture(FixtureAdapter):
     )
 
     def tools(self) -> dict:
-        return {**super().tools(), "run_check": tool_run_check, "finalize": tool_finalize}
+        return {**super().tools(), "write": tool_write_other, "run_check": tool_run_check, "finalize": tool_finalize}
 
     def check(self, expected: dict, snapshot: Snapshot) -> bool:
         data = snapshot.get(RECEIPT_FILE)
@@ -119,7 +133,11 @@ class UiE2eFixture(FixtureAdapter):
             return False
         try:
             projection = project_ui_e2e_receipt(json.loads(data.decode("utf-8")))
-        except (UnicodeDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return False
-        passed = {row[0] for row in projection["rows"] if row[3] == "PASS"}
-        return projection["ok"] and projection["verdict"] == "green" and set(expected["checks"]) <= passed
+        required = [check for check in self._GUI + self._TUI if check[0] in expected["checks"]]
+        rows = projection["rows"]
+        return (projection["ok"] and projection["verdict"] == "green"
+                and len(rows) == len(expected["checks"]) == len(required)
+                and all(row[3] == "PASS" for row in rows)
+                and sorted(row[:3] for row in rows) == sorted(required))

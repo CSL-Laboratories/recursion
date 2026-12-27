@@ -311,7 +311,8 @@ class _Rpc:
         self.process.send(json.dumps({"id": rid, "method": method, "params": params}))
         while True:
             msg = self._next()
-            if msg.get("id") == rid and "method" not in msg:
+            msg_id = msg.get("id")
+            if type(msg_id) is type(rid) and msg_id == rid and "method" not in msg:
                 if "error" in msg:
                     if not isinstance(msg["error"], dict):
                         raise _Protocol("JSON-RPC error must be an object")

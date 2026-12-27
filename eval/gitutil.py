@@ -12,6 +12,7 @@ from pathlib import Path
 
 FIXED_DATE = "2026-01-01T00:00:00+0000"
 IDENTITY = ("recursion-eval", "eval@invalid")
+GIT_TIMEOUT_S = 300
 
 
 class GitError(RuntimeError):
@@ -41,8 +42,11 @@ def git_env(extra: dict | None = None) -> dict:
 def git(args: list, cwd: Path, *, input: bytes | None = None, check: bool = True) -> bytes:
     command = ["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.quotePath=false",
                *args]
-    result = subprocess.run(command, cwd=str(cwd), input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=git_env(), check=False)
+    try:
+        result = subprocess.run(command, cwd=str(cwd), input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=git_env(), check=False, timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(f"git {args[0]} timed out after {exc.timeout:g} s") from exc
     if check and result.returncode != 0:
         raise GitError(f"git {' '.join(args[:3])} failed ({result.returncode}): "
                        f"{result.stderr.decode('utf-8', 'replace').strip()[:500]}")
@@ -88,8 +92,9 @@ def diff_from(work: Path, base_commit: str) -> tuple:
     are staged even when .gitignore matches it, and a new file that .gitignore matches stays out.
     """
     git(["add", "-A"], work)
-    diff = git(["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", base_commit],
+    diff = git(["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", base_commit, "--"],
                work)
-    names = git(["diff", "--cached", "--name-only", "-z", "--no-ext-diff", base_commit], work)
+    # Count every changed path, including the old path of a renamed file.
+    names = git(["diff", "--cached", "--no-renames", "--name-only", "-z", "--no-ext-diff", base_commit, "--"], work)
     paths = sorted(p for p in names.decode("utf-8", "surrogateescape").split("\0") if p)
     return diff, paths

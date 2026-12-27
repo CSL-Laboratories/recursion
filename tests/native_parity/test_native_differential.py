@@ -431,12 +431,27 @@ class Differential(ContractCase):
                 check.side_effect = [True, False, False]
                 self.check_ring_error("E_RING_SEAL_DRIFT", ring.pop)
                 self.check_ring_error("E_RING_SEAL_DRIFT", ring.pop)
-                # The host checks seals after native copy-out has published tail.
-                if mode == "1":
-                    self.assertEqual((ring.run_state, ring.tail), (wire.STATE_DEAD, ring.head))
-                else:
-                    self.assertEqual(ring.tail, 0)
+                self.assertEqual((ring.run_state, ring.tail), (wire.STATE_DEAD, 0))
                 ring.close()
+
+    def test_ring_post_read_checker_crash(self):
+        for mode, shadow in MODES:
+            for lease in (False, True):
+                with self.subTest(mode=mode, shadow=shadow, lease=lease), switches(mode, shadow):
+                    failure = RuntimeError("probe crash")
+                    check = Mock(side_effect=[True, True, failure, True])
+                    # Exercise the lease-capable pure path even on copy-only platforms.
+                    with patch.object(wire.platform, "machine", return_value="AMD64"):
+                        ring = dispatch.impl("spsc_ring")(initialized(), "both", seal_checker=check)
+                    self.addCleanup(ring.close)
+                    self.assertEqual(ring.push(2, b"sealed"), 0)
+                    with self.assertRaises(RuntimeError) as caught:
+                        (ring.pop_lease if lease else ring.pop)()
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(check.call_count, 3)
+                    self.assertEqual((ring.run_state, ring.tail, ring.cons_seq), (wire.STATE_DEAD, 0, 0))
+                    self.assertEqual((ring.pins_live, ring.pins_issued, ring.pins_released), (0, 0, 0))
+                    self.check_ring_error("E_RING_DEAD", ring.pop)
 
     def test_ring_dispatch_api_and_epoch(self):
         for mode, shadow in MODES:
@@ -630,7 +645,7 @@ class LiveNative(ContractCase):
                 self.check_ring_error("E_RING_SEAL_DRIFT", pop, commit_tuple=(1, 1))
                 self.assertEqual(check.call_count, 3)
                 self.assertEqual(ring.run_state, wire.STATE_DEAD)
-                self.assertEqual(ring.tail, ring.head)
+                self.assertEqual(ring.tail, 0)
                 self.assertIsNone(ring._read_commit)
                 self.assertEqual((ring.pins_live, ring.pins_issued, ring.pins_released), (0, 0, 0))
                 ring.close()
@@ -643,8 +658,8 @@ class LiveNative(ContractCase):
         with self.assertRaises(KeyboardInterrupt) as caught:
             ring.pop_lease()
         self.assertIs(caught.exception, interrupted)
-        self.assertEqual(ring.run_state, wire.STATE_RUN)
-        self.assertEqual(ring.tail, ring.head)
+        self.assertEqual(ring.run_state, wire.STATE_DEAD)
+        self.assertEqual(ring.tail, 0)
         self.assertEqual((ring.pins_live, ring.pins_issued, ring.pins_released), (0, 0, 0))
         ring.close()
 

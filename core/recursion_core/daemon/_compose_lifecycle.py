@@ -192,6 +192,25 @@ def start_composition_runtime(
     return hostos_svc, mcp_server
 
 
+def _close_stores(plugins: Any, breaker: Any) -> None:
+    """Attempt both closes, preserving the first failure if both raise."""
+    failure = None
+    try:
+        if plugins is not None:
+            plugins.close()
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if breaker is not None:
+            try:
+                breaker.close()
+            except BaseException as exc:
+                if failure is None:
+                    raise
+                failure.add_note(f"breaker close also failed: {exc!r}")
+
+
 def teardown_composition(
     *,
     hooks: Any,
@@ -227,9 +246,7 @@ def teardown_composition(
                             door.close()
                     finally:
                         try:
-                            for item in (plugins, breaker):
-                                if item is not None:
-                                    item.close()
+                            _close_stores(plugins, breaker)
                         finally:
                             try:
                                 if resolved_hostos is not None:

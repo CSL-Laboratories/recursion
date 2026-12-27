@@ -1,10 +1,10 @@
-# Public release runbook — fresh history
+# Public release runbook - fresh history
 
 Recursion is published from a clean, single-commit history that contains only the Recursion
-product. The private history — which retains removed workstreams, private content, and local
-paths — is never published.
+product. Never publish the private history. It retains removed workstreams, private content,
+and local paths.
 
-Agents must not rewrite history (`AGENTS.md` rules 1 and 4). The commands below are run by a founder.
+Agents must not rewrite history. A founder runs the commands below.
 The push is irreversible for the destination repository; do it deliberately.
 
 ## Preconditions
@@ -63,12 +63,11 @@ id is the source commit's tree id, whose header and message are the ones step on
 which the scope gate passed. Anything else is a line that begins `REFUSED:` with the reason and
 what to do, and a status that is not zero.
 
-## Caveat — the history leak remains
+## Caveat - the history leak remains
 
 On this tree the scope gate is clean: `tools/check_public_scope.py` passes and no known foreign
-identifier remains in the published text. The private git history is the only remaining
-publication concern — a fresh history fixes that **history** leak, but it is not fixed by
-scrubbing `HEAD` alone.
+identifier remains in the published text. Scrubbing `HEAD` alone leaves earlier commits
+in the history. A fresh history keeps those commits out of the release.
 
 Do not publish until the scope gate passes and the secret scan is empty.
 

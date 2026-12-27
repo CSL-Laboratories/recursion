@@ -29,6 +29,7 @@ import re
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.join(ROOT, "core")
@@ -104,7 +105,7 @@ def assertion_detail(line: str) -> bool:
     return True
 
 
-def classify_killed(returncode: int, stdout: str, stderr: str) -> str | None:
+def classify_killed(returncode: int, stdout: str, stderr: str, expected: str | None = None) -> str | None:
     """None when the report is one complete, assertion-only failure report; otherwise why not."""
     if returncode != 1:
         return "exit status %d, not 1" % returncode
@@ -135,6 +136,8 @@ def classify_killed(returncode: int, stdout: str, stderr: str) -> str | None:
     if not parents or len(parents) > 2:
         return "progress does not describe one test"
     parent = parents[0].split(" ...", 1)[0]
+    if expected is not None and parent != f"{expected.rsplit('.', 1)[-1]} ({expected})":
+        return "the report names a different test"
     if any(line.split(" ...", 1)[0] != parent for line in parents) or parents[0].endswith("ok"):
         return "inconsistent parent progress"
     if len(parents) == 2 and (parents[0].endswith("FAIL") or not parents[1].endswith("FAIL")):
@@ -242,16 +245,34 @@ def apply(path: str, original: str, replacement: str) -> bytes:
     return data
 
 
+def stage_core(scratch):
+    core = os.path.join(scratch, "core")
+    shutil.copytree(CORE, core, ignore=shutil.ignore_patterns("__pycache__"))
+    tool_dir = os.path.join(scratch, "tools")
+    os.mkdir(tool_dir)
+    shutil.copyfile(__file__, os.path.join(tool_dir, os.path.basename(__file__)))
+    return core
+
+
+def run_staged(core, name, original, replacement, target):
+    """Restore the shared copy even if the mutation write or child fails."""
+    path = Path(core, "tests", "dst", name)
+    saved = path.read_bytes()
+    try:
+        apply(path, original, replacement)
+        return run_child(target, core)
+    finally:
+        path.write_bytes(saved)
+        if path.read_bytes() != saved:
+            raise RuntimeError(f"cw21: {name} was not restored in the copy")
+
+
 def run_mutant(name, original, replacement, target):
     """Only temporary copies are writable, even if mutation writing fails partway through."""
     before = tree_digest()
     try:
         with tempfile.TemporaryDirectory(prefix="cw21-mutant-") as scratch:
-            core = os.path.join(scratch, "core")
-            shutil.copytree(CORE, core, ignore=shutil.ignore_patterns("__pycache__"))
-            tool_dir = os.path.join(scratch, "tools")
-            os.mkdir(tool_dir)
-            shutil.copyfile(__file__, os.path.join(tool_dir, os.path.basename(__file__)))
+            core = stage_core(scratch)
             apply(os.path.join(core, "tests", "dst", name), original, replacement)
             return run_child(target, core)
     finally:
@@ -264,29 +285,31 @@ def main() -> int:
     print("cw21: %s %s gil=%s" % (sys.implementation.name, sys.version.split()[0], "on" if gil else "off"))
     before = tree_digest()
     killed, failures = 0, []
-    for ident, name, original, replacement, test in MUTANTS:
-        code, out, err = run_mutant(name, original, replacement, MODULE if test is None else CASE + test)
-        if test is None:
-            why = classify_ok(code, out, err)
-            verdict = "SURVIVED / OK" if why is None else "BROKEN (%s)" % why
-            if why is not None:
-                failures.append((ident, err))
-        else:
-            why = classify_killed(code, out, err)
-            verdict = "KILLED" if why is None else "NOT KILLED (%s)" % why
-            if why is None:
-                killed += 1
-            else:
-                failures.append((ident, err))
-        print("%-9s %-15s %-44s %s" % (ident, name, test or "(whole module, control)", verdict), flush=True)
-    after = tree_digest()
-    identical = before == after
+    try:
+        with tempfile.TemporaryDirectory(prefix="cw21-mutants-") as scratch:
+            core = stage_core(scratch)
+            for ident, name, original, replacement, test in MUTANTS:
+                target = MODULE if test is None else CASE + test
+                code, out, err = run_staged(core, name, original, replacement, target)
+                if test is None:
+                    why = classify_ok(code, out, err)
+                    verdict = "SURVIVED / OK" if why is None else "BROKEN (%s)" % why
+                else:
+                    why = classify_killed(code, out, err, expected=target)
+                    verdict = "KILLED" if why is None else "NOT KILLED (%s)" % why
+                    killed += why is None
+                if why is not None:
+                    failures.append((ident, err))
+                print("%-9s %-15s %-44s %s" % (ident, name, test or "(whole module, control)", verdict), flush=True)
+    finally:
+        after = tree_digest()
+        if before != after:
+            raise RuntimeError("cw21: live tree changed during mutant execution")
     print("cw21: %d/%d mutants killed" % (killed, len(MUTANTS) - 1))
-    print("cw21: live tree %s (%d files under core/ and tools/)"
-          % ("byte-identical before and after" if identical else "CHANGED", len(after)))
+    print("cw21: live tree byte-identical before and after (%d files under core/ and tools/)" % len(after))
     for ident, err in failures:
         print("---- %s report tail ----\n%s" % (ident, "\n".join(err.split("\n")[-25:])))
-    ok = identical and not failures and killed == len(MUTANTS) - 1
+    ok = not failures and killed == len(MUTANTS) - 1
     print("cw21: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

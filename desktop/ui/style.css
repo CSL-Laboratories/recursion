@@ -14,6 +14,11 @@
   --core-mono: ui-monospace, monospace;
 }
 
+/* Leave room for the fixed approval region when scrolling to a focused control. */
+html {
+  scroll-padding-bottom: 15rem;
+}
+
 body {
   margin: 0;
   background: var(--core-bg);
@@ -39,6 +44,15 @@ body {
   color: var(--core-fg);
   background: transparent;
   border: 1px solid var(--core-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
+}
+
+.core-bar button:focus-visible {
+  outline: 2px solid var(--core-accent);
+  outline-offset: 2px;
 }
 
 #stop-confirm {
@@ -81,6 +95,25 @@ body {
   color: var(--theme-fg);
   background: transparent;
   border: 1px solid var(--theme-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
+}
+
+[data-theme-scope] input,
+[data-theme-scope] textarea {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.25rem 0.5rem;
+  scroll-margin-bottom: 15rem;
+}
+
+[data-theme-scope] button:focus-visible,
+[data-theme-scope] input:focus-visible,
+[data-theme-scope] textarea:focus-visible {
+  outline: 2px solid var(--theme-accent);
+  outline-offset: 2px;
 }
 
 [data-theme-scope] table.runs td,
@@ -145,7 +178,16 @@ body {
   color: var(--core-fg);
   background: var(--core-bg);
   border: 1px solid var(--core-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
   margin-right: 0.5rem;
+}
+
+#core-approval button:focus-visible {
+  outline: 2px solid var(--core-accent);
+  outline-offset: 2px;
 }
 
 footer.core-bar {

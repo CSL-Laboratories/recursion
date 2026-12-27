@@ -32,6 +32,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = absPath("..", HERE);
 export const DELEGATE_RELPATH = join("desktop", "tests", "run_test_ui.mjs");
 export const MEASURE_FPS_RELPATH = join("desktop", "tests", "measure_surface_fps.mjs");
+// Match the desktop runner, between the probe's 82s deadline and the Python wrapper's 120s.
+export const DEFAULT_FPS_TIMEOUT_MS = 100_000;
 export const MIN_SURFACE_FPS = 120;
 export const PROBE_NAME = "interactive_agent_human_surface";
 export const E2E_SCRIPTS = Object.freeze([
@@ -245,7 +247,7 @@ function validateFpsMetrics(raw, options = {}) {
   return { ok: passed, reason, metrics: normalized };
 }
 
-function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = 60_000) {
+function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = DEFAULT_FPS_TIMEOUT_MS) {
   const allowSqliteStub = String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
   if (typeof measureFps === "function") {
     return validateFpsMetrics(measureFps(), { allowSqliteStub });
@@ -304,7 +306,9 @@ export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stde
       failures.push({ kind: "js_suite", file: rel.replaceAll("\\", "/"), status: typeof res.status === "number" ? res.status : 1 });
     } else jsPassed += 1;
   }
-  const fpsCheck = runOfflineSurfaceFps(root, stderr, options.measureFps ?? null);
+  const requested = options?.fpsTimeoutMs;
+  const fpsTimeoutMs = Number.isSafeInteger(requested) && requested > 0 ? requested : DEFAULT_FPS_TIMEOUT_MS;
+  const fpsCheck = runOfflineSurfaceFps(root, stderr, options?.measureFps ?? null, fpsTimeoutMs);
   writeJson(stdout, fpsCheck.metrics);
   if (!fpsCheck.ok) {
     failures.push({ kind: "surface_fps", reason: fpsCheck.reason, fps: fpsCheck.metrics.fps, limit: MIN_SURFACE_FPS });

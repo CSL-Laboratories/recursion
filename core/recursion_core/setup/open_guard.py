@@ -154,13 +154,15 @@ def _open_walk(real: str, dir_flags: int, file_flags: int) -> int:
         raise OSError("not a plain absolute path")
     current = os.open(os.sep, dir_flags)
     try:
-        for part in parts[:-1]:
-            child = os.open(part, dir_flags, dir_fd=current)
-            os.close(current)
-            current = child
-        return os.open(parts[-1], file_flags, dir_fd=current)
-    finally:
+        for index, part in enumerate(parts):
+            flags = file_flags if index == len(parts) - 1 else dir_flags
+            child = os.open(part, flags, dir_fd=current)
+            prev, current = current, child
+            os.close(prev)
+    except BaseException:
         os.close(current)
+        raise
+    return current
 
 
 def _real(path: str) -> str | None:

@@ -14,6 +14,7 @@ import math
 import os
 import re
 import stat
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -175,15 +176,158 @@ def computer_use_env_opt_in(environ: Mapping[str, str] | None = None) -> Compute
     return None
 
 
+def _win32_owner_safe_dacl(sddl: str | None, allowed_owners: frozenset[str]) -> bool:
+    """Accept profile inheritance only when every grant names a trusted trustee."""
+    from recursion_core.win32.paths import _ACE, _dacl_section, _flag_codes
+
+    if not sddl or not sddl.isascii():
+        return False
+    section = _dacl_section(sddl)
+    if section is None or not re.fullmatch(r"P?(?:AR)?(?:AI)?", section[0]):
+        return False
+    # A token's default owner can be a group. Never trust grants to broad groups.
+    broad = {"WD", "S-1-1-0", "BU", "S-1-5-32-545", "AU", "S-1-5-11",
+             "IU", "S-1-5-4", "AN", "S-1-5-7"}
+    trusted = (allowed_owners - broad) | {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA", "OW", "S-1-3-4"}
+    body = section[1]
+    pos = 0
+    object_allow = False
+    while pos < len(body):
+        ace = _ACE.match(body, pos)
+        if not ace or "(" in ace[1]:
+            return False
+        pos = ace.end()
+        fields = ace[1].split(";")
+        if len(fields) != 6:
+            return False
+        ace_type, ace_flags, rights, obj, inh, account = fields
+        flags = _flag_codes(ace_flags)
+        if len(flags) * 2 != len(ace_flags) or not flags <= {"OI", "CI", "NP", "IO", "ID"}:
+            return False
+        if not rights or obj or inh or not account:
+            return False
+        if ace_type == "D":
+            continue
+        if ace_type != "A":
+            return False
+        trustee = account.upper()
+        if trustee in ("CO", "S-1-3-0"):
+            if "IO" not in flags:
+                return False
+        elif trustee not in trusted:
+            return False
+        if "IO" not in flags:
+            object_allow = True
+    return object_allow
+
+
+def _read_win32_trusted_config_bytes(path: str, max_bytes: int) -> bytes:
+    """Verify the parent, then open and read the leaf relative to that same handle."""
+    from recursion_core.control_transport.errors import InsecureSocketPath
+    from recursion_core.daemon._local_endpoint_win32 import (
+        _check_win32_component, _fast_final_path_dos, _final_path_matches,
+        _get_native_api, _get_wapi, _is_local_volume_cached, _normalize_dir_cached,
+        cached_native_allowed_owners,
+    )
+    from recursion_core.win32.paths import Win32Refused
+
+    dir_h = file_h = None
+    try:
+        norm_dir, drive, has_names = _normalize_dir_cached(os.path.dirname(path))
+        leaf = _check_win32_component(os.path.basename(path))
+        if not has_names or ":" in leaf or leaf.endswith((" ", ".")):
+            raise Win32Refused("path_refused")
+        wapi = _get_wapi()
+        real = _get_native_api()
+        dir_h = wapi._kernel32.CreateFileW(
+            norm_dir, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
+            wapi.FILE_SHARE_ALL, None, wapi.OPEN_EXISTING,
+            wapi.FILE_FLAG_BACKUP_SEMANTICS | wapi.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if dir_h in (None, 0, wapi._INVALID):
+            dir_h = None
+            if wapi.ctypes.get_last_error() in (wapi.ERROR_FILE_NOT_FOUND, wapi.ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(path)
+            raise Win32Refused("directory_open_failed")
+
+        dir_is_dir, dir_is_reparse, _, dir_vol, _ = real.file_meta(dir_h)
+        if dir_is_reparse or not dir_is_dir:
+            raise Win32Refused("reparse_point" if dir_is_reparse else "not_a_directory")
+        final_path = _fast_final_path_dos(real, wapi, dir_h, drive, vol_serial=dir_vol)
+        if not _final_path_matches(real, norm_dir, final_path):
+            raise Win32Refused("reparse_point")
+        allowed_owners = cached_native_allowed_owners(real.current_user_sid())
+        dir_owner, dir_dacl = real.read_security_cached(dir_h)
+        if (dir_owner or "").upper() not in allowed_owners | {"S-1-5-18", "S-1-5-32-544"}:
+            raise Win32Refused("owner_mismatch")
+        if not _is_local_volume_cached(real, wapi, dir_h, dir_vol):
+            raise Win32Refused("volume_not_local")
+        if not _win32_owner_safe_dacl(dir_dacl, allowed_owners):
+            raise Win32Refused("dacl_refused")
+
+        status, file_h = wapi._nt_open(
+            dir_h, leaf,
+            wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
+            wapi.FILE_OPEN,
+            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            share=wapi.FILE_SHARE_ALL,
+        )
+        if file_h is None:
+            if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
+                raise FileNotFoundError(path)
+            if status == wapi.STATUS_FILE_IS_A_DIRECTORY:
+                raise Win32Refused("config must be a regular non-symlink file")
+            raise Win32Refused("file_open_failed")
+        is_dir, is_reparse, links, vol, file_size = real.file_meta(file_h)
+        if is_reparse:
+            raise Win32Refused("reparse_point")
+        if is_dir:
+            raise Win32Refused("config must be a regular non-symlink file")
+        if links != 1:
+            raise Win32Refused("hard_linked")
+        owner, dacl = real.read_security_cached(file_h)
+        if (owner or "").upper() not in allowed_owners:
+            raise Win32Refused("owner_mismatch")
+        if (dir_vol is None or vol != dir_vol) and not _is_local_volume_cached(real, wapi, file_h, vol):
+            raise Win32Refused("volume_not_local")
+        if not _win32_owner_safe_dacl(dacl, allowed_owners):
+            raise Win32Refused("dacl_refused")
+        if file_size > max_bytes:
+            raise Win32Refused("file_too_large")
+        return real.read_handle_bounded(file_h, max_bytes, hint_size=file_size, strict_limit=True, regular_file=True)
+    except Win32Refused as exc:
+        if exc.reason == "file_too_large":
+            raise ValueError(f"mcp_config_invalid: config exceeds {max_bytes} bytes") from None
+        raise ValueError(f"mcp_config_untrusted: {exc.reason}") from None
+    except InsecureSocketPath as exc:
+        raise ValueError(f"mcp_config_untrusted: {exc}") from None
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"mcp_config_untrusted: {type(exc).__name__}") from None
+    finally:
+        if file_h is not None:
+            wapi._release(file_h)
+        if dir_h is not None:
+            wapi._release(dir_h)
+
+
+def _is_native_win32() -> bool:
+    if sys.platform != "win32":
+        return False
+    from recursion_core.daemon._local_endpoint import is_native_win32
+
+    return is_native_win32()
+
+
 def read_trusted_config_bytes(path: str, *, max_bytes: int = MAX_CONFIG_BYTES) -> bytes:
     """Read an absolute, non-symlink, owner-only regular config file up to ``max_bytes``."""
-
     if not os.path.isabs(path):
         raise ValueError("mcp_config_untrusted: config path must be absolute")
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
     if hasattr(os, "geteuid"):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
         uid = os.geteuid()
         if info.st_uid != uid or (info.st_mode & 0o077) != 0:
             raise ValueError("mcp_config_untrusted: config must be owner-only mode 0600")
@@ -192,25 +336,32 @@ def read_trusted_config_bytes(path: str, *, max_bytes: int = MAX_CONFIG_BYTES) -
             raise ValueError("mcp_config_untrusted: config parent must be a real directory")
         if pinfo.st_uid not in (uid, 0) or (pinfo.st_mode & 0o022) != 0:
             raise ValueError("mcp_config_untrusted: config parent directory is group/other writable")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(path, flags)
-        try:
-            finfo = os.fstat(fd)
-            if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
-                raise ValueError("mcp_config_untrusted: config file changed during open")
-            if finfo.st_size > max_bytes:
-                raise ValueError(f"mcp_config_invalid: config exceeds {max_bytes} bytes")
-            with os.fdopen(fd, "rb") as handle:
-                fd = -1
-                raw = handle.read(max_bytes + 1)
-        finally:
-            if fd >= 0:
-                os.close(fd)
+    elif _is_native_win32():
+        return _read_win32_trusted_config_bytes(path, max_bytes)
     else:
-        if info.st_size > max_bytes:
+        info = os.lstat(path)
+        reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & reparse):
+            raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
+        pinfo = os.lstat(os.path.dirname(path))
+        if (stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode)
+                or getattr(pinfo, "st_file_attributes", 0) & reparse):
+            raise ValueError("mcp_config_untrusted: config parent must be a real directory")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        finfo = os.fstat(fd)
+        if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
+            raise ValueError("mcp_config_untrusted: config file changed during open")
+        if finfo.st_size > max_bytes:
             raise ValueError(f"mcp_config_invalid: config exceeds {max_bytes} bytes")
-        with open(path, "rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
             raw = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > max_bytes:
         raise ValueError(f"mcp_config_invalid: config exceeds {max_bytes} bytes")
     return raw

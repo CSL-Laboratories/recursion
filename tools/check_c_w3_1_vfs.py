@@ -161,6 +161,8 @@ def classify_report(stdout: str, stderr: str, returncode: int, wanted) -> tuple:
     counts = {}
     for item in filter(None, counts_text.split(", ")):
         key, _, value = item.partition("=")
+        if key in counts:
+            raise Unclassifiable("duplicate summary counter: %s" % key)
         counts[key] = int(value)
     if ran != len(wanted):
         raise Unclassifiable("the report ran %d tests, not the %d asked for" % (ran, len(wanted)))
@@ -326,6 +328,12 @@ def main(argv=None) -> int:
     parser.add_argument("--only", action="append", default=[], help="run only these mutant ids")
     parser.add_argument("--show", action="store_true", help="print each child's unittest report")
     args = parser.parse_args(argv)
+    unknown = set(args.only) - {m[0] for m in MUTANTS}
+    if unknown:
+        parser.error("unknown mutant ids: " + ", ".join(sorted(unknown)))
+    chosen = [m for m in MUTANTS if not args.only or m[0] in args.only]
+    if not chosen:
+        parser.error("no mutants selected")
     checked = _self_check()
     print("classifier self-check: %d reports classified as expected" % checked)
     if sys._xoptions.get("gil") == "0" and hasattr(sys, "_is_gil_enabled"):
@@ -334,7 +342,6 @@ def main(argv=None) -> int:
         runtime = "GIL build"
     print("interpreter: %s %s (%s)" % (sys.implementation.name, sys.version.split()[0], runtime))
     before = tree_digest(VFS)
-    chosen = [m for m in MUTANTS if not args.only or m[0] in args.only]
     killed = 0
     survived_control = False
     with tempfile.TemporaryDirectory(prefix="check-c-w3-1-") as tmp:

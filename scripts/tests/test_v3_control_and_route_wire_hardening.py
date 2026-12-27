@@ -2,7 +2,11 @@
 
 import io
 import json
+import os
+import signal
 import sys
+import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -272,6 +276,76 @@ class RouteTests(unittest.TestCase):
             self.assertFalse(close_called.is_set())
         finally:
             release.set()
+
+    def test_exited_child_with_blocked_stdin_kills_tree_and_joins_writer(self):
+        writing, released = threading.Event(), threading.Event()
+
+        class BlockedStdin(io.BytesIO):
+            def write(self, data):
+                self.writer = threading.current_thread()
+                writing.set()
+                released.wait(5.0)
+                raise BrokenPipeError("reader exited")
+
+        stdin = BlockedStdin()
+        proc = mock.Mock(stdin=stdin, stdout=io.BytesIO(b"ok"), stderr=io.BytesIO(b"note"))
+        proc.poll.side_effect = lambda: 3 if writing.is_set() else None
+        proc.wait.return_value = 3
+
+        def kill_tree(proc, pgid):
+            self.assertTrue(stdin.writer.is_alive())
+            self.assertFalse(stdin.closed)
+            stdin.writer.join = mock.Mock(wraps=stdin.writer.join)
+            released.set()
+
+        start = time.monotonic()
+        try:
+            with mock.patch.object(transport, "kill_tree", side_effect=kill_tree) as kill:
+                result = transport._communicate_bounded(proc, "payload", 3.0, 1024, 4242)
+            self.assertLess(time.monotonic() - start, 1.5)
+            kill.assert_called_once_with(proc, pgid=4242)
+            stdin.writer.join.assert_called_once()
+            self.assertFalse(stdin.writer.is_alive())
+            self.assertTrue(stdin.closed)
+            self.assertEqual((result.returncode, result.timed_out), (3, False))
+            self.assertEqual((result.stdout, result.stderr, result.raw_output_bytes), ("ok", "note", 6))
+        finally:
+            released.set()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group cleanup")
+    def test_exited_child_does_not_leave_descendant_holding_stdin(self):
+        helper = textwrap.dedent("""
+            import subprocess, sys
+            from pathlib import Path
+
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            Path(sys.argv[1]).write_text(str(child.pid), encoding="ascii")
+            print("ok")
+        """)
+        with tempfile.NamedTemporaryFile() as pid_file:
+            try:
+                start = time.monotonic()
+                result = transport.SubprocessTransport().run(
+                    [sys.executable, "-c", helper, pid_file.name], "p" * (2 * 1024 * 1024), 10.0, None
+                )
+                self.assertLess(time.monotonic() - start, 5.0)
+                self.assertEqual((result.returncode, result.timed_out), (0, False))
+                self.assertEqual((result.stdout, result.stderr), ("ok\n", ""))
+            finally:
+                recorded_pid = pid_file.read()
+                if recorded_pid:
+                    pid = int(recorded_pid)
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                        self.fail(f"descendant {pid} survived the transport")
+            self.assertTrue(recorded_pid, "helper did not record a descendant PID")
 
     def test_public_refs_uses_a_snapshot_during_registration(self):
         vault = credentials.LocalCredentialResolver()

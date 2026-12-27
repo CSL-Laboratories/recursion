@@ -106,9 +106,8 @@ def kill_tree(proc: subprocess.Popen, pgid: int | None = None) -> dict[str, obje
 
     ``tree_status`` covers the child's own process group (POSIX) or the
     taskkill tree (Windows, unverified in CI). A descendant that left the
-    group is not observable here and is not claimed. ``pgid`` is the group
-    captured while the leader was alive; after the leader exits ``getpgid``
-    cannot recover it.
+    group is not observable here and is not claimed. Pass the original
+    ``pgid`` because ``getpgid`` cannot recover it after the leader exits.
     """
 
     pid = proc.pid
@@ -116,12 +115,13 @@ def kill_tree(proc: subprocess.Popen, pgid: int | None = None) -> dict[str, obje
     remaining: list[str] = []
     try:
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                timeout=KILL_GRACE_SECONDS,
-                check=False,
-            )
+            if isinstance(pid, int):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=KILL_GRACE_SECONDS,
+                    check=False,
+                )
         else:
             group = pgid
             if group is None:
@@ -257,13 +257,19 @@ def _communicate_bounded(
     done.set()
     grace = max(0.0, min(0.2, deadline - time.monotonic()))
     threads[2].join(timeout=grace)
+    observation = None
+    if threads[2].is_alive():
+        # A descendant can keep stdin open after both output pipes have drained.
+        observation = kill_tree(proc, pgid=pgid)
+        threads[2].join(timeout=min(0.5, REAP_GRACE_SECONDS))
     if proc.stdin is not None and not threads[2].is_alive():
         try:
             proc.stdin.close()
         except OSError:
             pass
     if cap is not None and len(out) + len(err) > cap:
-        observation = kill_tree(proc, pgid=pgid)
+        if observation is None:
+            observation = kill_tree(proc, pgid=pgid)
         return ProcResult(1, "", "", False, observation, oversized=True)
     returncode = proc.wait()
     return ProcResult(
@@ -302,5 +308,6 @@ class SubprocessTransport:
             try:
                 pgid = os.getpgid(proc.pid)
             except ProcessLookupError:
-                pgid = None
+                # start_new_session made the child the process-group leader.
+                pgid = proc.pid
         return _communicate_bounded(proc, input_text, timeout_s, max_output_bytes, pgid)

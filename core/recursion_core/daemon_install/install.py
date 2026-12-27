@@ -662,22 +662,8 @@ _KEY_MOVED = (" The authority key this run made at {path} was moved or replaced 
               "ledger; remove it wherever it was moved, then run the command again.")
 
 
-def _remove_entry(fd: int, name: str, mine: tuple[int, int]) -> None:
-    """Remove ``name`` in the opened folder ``fd`` while it is the file ``mine``; anything else there is kept."""
-
-    with contextlib.suppress(OSError):
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if (info.st_dev, info.st_ino) == mine:
-            os.unlink(name, dir_fd=fd)
-
-
 def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
-    """Remove the file ``name`` of the opened folder ``fd`` only if, at the moment it is removed, it is the very
-    file ``mine`` this run made: the entry is first renamed to a fresh name of this run in the same folder, where
-    no other program puts a file, and the file at that name is compared with ``mine``; only then is it unlinked. A
-    file of another program found so is put back at its name (never over a file put there since) and kept.
-    Returns ("removed", ""), ("gone", "") when nothing is at the name, ("other", "") when another file is there,
-    or ("left", the name the run's file is at) when it could not be removed."""
+    """Rename before comparing identity. Report a displaced replacement separately from our own leftovers."""
 
     aside = f".{name}.{secrets.token_hex(8)}.gone"
     try:
@@ -702,28 +688,57 @@ def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
         os.link(aside, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         os.unlink(aside, dir_fd=fd)
     except OSError:
-        with contextlib.suppress(OSError):
+        try:
             os.stat(name, dir_fd=fd, follow_symlinks=False)
-            return "other", ""
-        with contextlib.suppress(OSError):
-            os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except FileNotFoundError:
+            try:
+                os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                return "unrestored", aside
+        except OSError:
+            return "unrestored", aside
+        else:  # A new entry occupies the original name.
+            return "unrestored", aside
     return "other", ""
 
 
-def _open_store(path: str, magic: str, *, check_only: bool = False) -> None:
-    """``plugin_security.stores``' own check (``check_store``) or open (``open_store``) of a store, its refusal
-    kept as the installer's."""
-
+def _open_store(path: str, magic: str, *, check_only: bool = False) -> str | None:
+    """Probe existing application tables without running migrations. Return the ledger anchor if present."""
     from recursion_core.plugin_security import Refused, stores
 
     try:
         if check_only:
             stores.check_store(path, magic)
-        else:
-            stores.open_store(path, magic).close()
+            return None
+        tables = {
+            stores.BREAKER_MAGIC: {"runs": "run_id connection plugin_id provider model_version",
+                                   "faulted": "run_id", "tripped": "connection event_type"},
+            stores.REVOCATION_MAGIC: {"revoked": "key_id generation"},
+            stores.LEDGER_MAGIC: {"profiles": "profile_id digest", "charges": "idempotency_key profile_id amount_minor"},
+        }[magic]
+        with contextlib.closing(stores.open_store(path, magic)) as db:
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("quick_check failed")
+            names = db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND rootpage>0")
+            if not tables.keys() <= {row[0] for row in names}:
+                raise sqlite3.DatabaseError("missing application table")
+            for table, fields in tables.items():
+                # Touch the table b-tree even when a covering index is intact.
+                probe = db.execute(f"SELECT * FROM {table} NOT INDEXED LIMIT 1")
+                probe.fetchone()
+                columns = {col[0] for col in probe.description}
+                if table == "revoked" and columns == {"key_id"}:  # before generation was added
+                    continue
+                if not columns.issuperset(fields.split()):
+                    raise sqlite3.DatabaseError(f"invalid columns in {table}")
+            if magic == stores.LEDGER_MAGIC:
+                row = db.execute("SELECT v FROM meta WHERE k='anchor'").fetchone()
+                return None if row is None else row[0]
     except Refused as refusal:
         raise InstallRefused(refusal.code, f"{path}: {refusal.detail}") from None
-    except (OSError, sqlite3.Error) as exc:
+    except sqlite3.Error as exc:
+        raise InstallRefused(f"{stores.KINDS[magic]}_invalid", f"{path}: {exc}") from None
+    except OSError as exc:
         raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
 
 
@@ -950,10 +965,11 @@ class _Run:
             out = os.open(part, flags, 0o600, dir_fd=fd)
         except OSError as exc:
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
-        self.held.callback(os.close, out)  # the file made stays open until the answer: its identity is not reused
-        info = os.fstat(out)
-        mine = (info.st_dev, info.st_ino)
+        info = None
         try:
+            self.held.callback(os.close, out)  # keep its identity in use until the answer
+            info = os.fstat(out)
+            mine = (info.st_dev, info.st_ino)
             view = memoryview(data)
             while view:
                 view = view[os.write(out, view):]
@@ -970,7 +986,12 @@ class _Run:
         except OSError as exc:
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
         finally:
-            _remove_entry(fd, part, mine)
+            if info is None:
+                with contextlib.suppress(OSError):
+                    info = os.stat(out)
+            with contextlib.suppress(OSError):
+                if info is None or os.path.samestat(info, os.stat(part, dir_fd=fd, follow_symlinks=False)):
+                    os.unlink(part, dir_fd=fd)
         self.proven(path, fd, name, mine)
         _open_store(path, magic, check_only=True)  # the store and the folders above it, by the stores' own rules
         self.stores.append((path, fd, name, mine))
@@ -986,6 +1007,13 @@ class _Run:
             self.held.callback(os.close, fd)
             self.key_dirs.append(fd)
 
+    def _remove_file(self, fd, name, mine, folder) -> tuple[bool, list[str]]:
+        status, at = _take_away(fd, name, mine)
+        if status == "unrestored":
+            self.notes.append(f" Could not restore the replacement for {_shown(os.path.join(folder, name))}."
+                              f" It was retained at {_shown(os.path.join(folder, at))}.")
+        return status == "removed", [os.path.join(folder, at)] if status == "left" else []
+
     def _key_by_path(self) -> tuple[bool, list[str]]:
         """The key at its path, while the path still names the file read (``held_regular``) and that file holds the
         bytes this step made: removed through its folder, opened now, renamed aside and compared first
@@ -999,8 +1027,7 @@ class _Run:
                     entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if data != self.pem or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino):
                         return False, []  # another file at the path now: kept
-                    status, at = _take_away(fd, name, (info.st_dev, info.st_ino))
-                    return status == "removed", [os.path.join(folder, at)] if status == "left" else []
+                    return self._remove_file(fd, name, (info.st_dev, info.st_ino), folder)
             finally:
                 os.close(fd)
         return False, []
@@ -1044,11 +1071,9 @@ class _Run:
                 os.close(handle)
             if data != self.pem:
                 continue
-            status, at = _take_away(fd, entry, (info.st_dev, info.st_ino))
-            if status == "removed":
-                removed = True
-            elif status == "left":
-                left.append(os.path.join(where, at))
+            found, kept = self._remove_file(fd, entry, (info.st_dev, info.st_ino), where)
+            removed = removed or found
+            left += kept
         return removed, left
 
     def proven(self, path: str, fd: int, name: str, mine: tuple[int, int] | None) -> tuple[int, int]:
@@ -1082,9 +1107,8 @@ class _Run:
         left = []
         for what, fd, name, mine, path in reversed(self.made):
             if what == "file":  # proven to be the very file made at the moment it is removed
-                status, at = _take_away(fd, name, mine)
-                if status == "left":
-                    left.append(os.path.join(os.path.dirname(path), at))
+                _, kept = self._remove_file(fd, name, mine, os.path.dirname(path))
+                left += kept
                 continue
             try:
                 info = os.stat(name, dir_fd=fd if fd >= 0 else None, follow_symlinks=False)
@@ -1234,17 +1258,6 @@ def _ensure_ledger(paths: Owned, anchor_public_key: str | None, *, create: bool)
             return (path, True, "")
         run.store(path, stores.LEDGER_MAGIC, None)
         return (path, False, "")
-
-
-def _open_ledger(path: str) -> None:
-    from recursion_core.plugin_security import Refused, stores
-
-    try:
-        stores.open_store(path, stores.LEDGER_MAGIC).close()
-    except Refused as refusal:
-        raise InstallRefused(refusal.code, f"{path}: {refusal.detail}") from None
-    except (OSError, sqlite3.Error) as exc:
-        raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
 
 
 @dataclass(frozen=True)
@@ -1474,21 +1487,8 @@ def _read_anchor_key(path: str, backend) -> str:
 
 
 def _ledger_anchor(path: str) -> str | None:
-    from recursion_core.plugin_security import Refused, stores
-
-    try:
-        db = stores.open_store(path, stores.LEDGER_MAGIC)
-    except Refused as refusal:
-        raise InstallRefused(refusal.code, f"{path}: {refusal.detail}") from None
-    except (OSError, sqlite3.Error) as exc:
-        raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
-    try:
-        row = db.execute("SELECT v FROM meta WHERE k='anchor'").fetchone()
-    except sqlite3.Error:
-        raise InstallRefused("ledger_invalid", f"{path}: not a readable ledger") from None
-    finally:
-        db.close()
-    return None if row is None else row[0]
+    from recursion_core.plugin_security import stores
+    return _open_store(path, stores.LEDGER_MAGIC)
 
 
 def _found(paths: Owned, anchor_public_key: str | None, make_anchor: bool) -> _Found | None:

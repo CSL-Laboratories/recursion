@@ -68,6 +68,7 @@ from ._argv_binding import _MODEL_FLAGS, _argv0_is_pinned, _argv_binds_model
 import secrets
 import stat
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -778,36 +779,34 @@ def _hermes_config_is_ours(engine: str, route_home: str) -> bool:
     dest = os.path.join(parent, "config.yaml")
     try:
         parent_mode = os.lstat(parent).st_mode
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        raise _refuse_hermes_config(engine, ".hermes") from None
     if not stat.S_ISDIR(parent_mode):
         raise _refuse_hermes_config(engine, ".hermes")
     try:
         st = os.lstat(dest)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        raise _refuse_hermes_config(engine, "config.yaml") from None
     if not stat.S_ISREG(st.st_mode) or st.st_size != len(_HERMES_ADOPT_YAML) or st.st_uid != os.geteuid():
         raise _refuse_hermes_config(engine, "config.yaml")
     try:
-        dir_fd = os.open(parent, _DIR_OPEN_FLAGS)
-    except OSError:
-        raise _refuse_hermes_config(engine, ".hermes") from None
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
-        try:
+        with ExitStack() as files:
+            dir_fd = os.open(parent, _DIR_OPEN_FLAGS)
+            files.callback(os.close, dir_fd)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
             fd = os.open("config.yaml", flags, dir_fd=dir_fd)
-        except OSError:
-            raise _refuse_hermes_config(engine, "config.yaml") from None
-        try:
+            files.callback(os.close, fd)
             opened = os.fstat(fd)
             if (not stat.S_ISREG(opened.st_mode) or opened.st_size != len(_HERMES_ADOPT_YAML)
                     or opened.st_uid != os.geteuid()):
                 raise _refuse_hermes_config(engine, "config.yaml")
             data = os.read(fd, len(_HERMES_ADOPT_YAML) + 1)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(dir_fd)
+    except OSError:
+        raise _refuse_hermes_config(engine, "config.yaml") from None
     if data != _HERMES_ADOPT_YAML:
         raise _refuse_hermes_config(engine, "config.yaml")
     return True
@@ -849,17 +848,13 @@ def _check_hermes_home(engine: str, route_home: str, checked: _Checked) -> None:
 def _fsync_dir(directory: str | int) -> None:
     """Best effort: a directory that cannot be opened or synced does not fail the write."""
 
-    try:
+    with suppress(OSError):
         fd = os.open(directory, _DIR_OPEN_FLAGS) if isinstance(directory, str) else directory
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        if isinstance(directory, str):
-            os.close(fd)
+        try:
+            os.fsync(fd)
+        finally:
+            if isinstance(directory, str):
+                os.close(fd)
 
 
 def _create_adopt_switch(path: str, dir_fd: int | None = None) -> None:
@@ -868,17 +863,16 @@ def _create_adopt_switch(path: str, dir_fd: int | None = None) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600, dir_fd=dir_fd)
     try:
-        if os.write(fd, _HERMES_ADOPT_YAML) != len(_HERMES_ADOPT_YAML):
-            raise OSError(errno.EIO, "short write of the Hermes adopt switch")
-        os.fsync(fd)
-    except BaseException:
         try:
-            os.unlink(path, dir_fd=dir_fd)  # the file this call created; O_EXCL means no one else's
-        except OSError:
-            pass
+            if os.write(fd, _HERMES_ADOPT_YAML) != len(_HERMES_ADOPT_YAML):
+                raise OSError(errno.EIO, "short write of the Hermes adopt switch")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(path, dir_fd=dir_fd)  # O_EXCL means this call created it
         raise
-    finally:
-        os.close(fd)
 
 
 def _stage_hermes_dir(engine: str, route_home: str, parent: str) -> None:
@@ -889,27 +883,24 @@ def _stage_hermes_dir(engine: str, route_home: str, parent: str) -> None:
     """
 
     staging = os.path.join(route_home, _HERMES_STAGING_PREFIX + secrets.token_hex(8))
-    os.mkdir(staging, 0o700)
     try:
-        staging_fd = os.open(staging, _DIR_OPEN_FLAGS)
+        os.mkdir(staging, 0o700)
         try:
-            _create_adopt_switch("config.yaml", dir_fd=staging_fd)
-            _fsync_dir(staging_fd)
-        finally:
-            os.close(staging_fd)
-        try:
-            os.rename(staging, parent)
-        except OSError as exc:
-            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                raise _refuse_hermes_config(engine, ".hermes") from None
-            raise
-    except BaseException:
-        for remove, path in ((os.unlink, os.path.join(staging, "config.yaml")), (os.rmdir, staging)):
+            staging_fd = os.open(staging, _DIR_OPEN_FLAGS)
             try:
-                remove(path)
-            except OSError:
-                pass
-        raise
+                _create_adopt_switch("config.yaml", dir_fd=staging_fd)
+                _fsync_dir(staging_fd)
+            finally:
+                os.close(staging_fd)
+            os.rename(staging, parent)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(os.path.join(staging, "config.yaml"))
+            with suppress(OSError):
+                os.rmdir(staging)
+            raise
+    except OSError:
+        raise _refuse_hermes_config(engine, ".hermes") from None
     _fsync_dir(route_home)
 
 

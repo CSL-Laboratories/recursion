@@ -80,12 +80,25 @@ _DARWIN_OSASCRIPT_MODS: dict[str, str] = {
 
 
 def _parse_png_dims(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
-    if len(data) < 24 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
+    """Check chunk framing in the bounded capture without decoding pixel data."""
+    offset = 8 + 12 + 13  # Signature and complete IHDR, including its CRC.
+    if len(data) < offset or not data.startswith(_PNG_SIG):
         return None
-    if struct.unpack(">I", data[8:12])[0] < 13:
+    length, kind, w, h = struct.unpack_from(">I4sII", data, 8)
+    if kind != b"IHDR" or length != 13 or not (1 <= w <= max_dim and 1 <= h <= max_dim):
         return None
-    w, h = struct.unpack(">II", data[16:24])
-    return (w, h) if (1 <= w <= max_dim and 1 <= h <= max_dim) else None
+
+    seen_idat = False
+    while offset + 12 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        offset += 12 + length  # Length, type, payload and CRC.
+        if offset > len(data) or kind == b"IHDR" or not kind.isalpha():
+            return None
+        if kind == b"IDAT":
+            seen_idat = True
+        elif kind == b"IEND":
+            return (w, h) if seen_idat and length == 0 and offset == len(data) else None
+    return None
 
 
 def _prealloc_error(detail: str = "desktop_unavailable: CGEvent creation failed") -> Exception:
@@ -423,13 +436,13 @@ def _read_bounded_regular_file(path: str, *, max_bytes: int) -> bytes:
             raise ComputerUseError("engine_error", "invalid_screenshot_png", "screenshot output is not a regular file")
         if info.st_size > max_bytes:
             raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {max_bytes} bytes")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
     finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
     if len(data) > max_bytes:
         raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {max_bytes} bytes")
     if not data:

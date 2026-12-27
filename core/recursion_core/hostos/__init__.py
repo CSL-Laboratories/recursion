@@ -173,6 +173,8 @@ def _check_private_runtime(path):
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o700):
             raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+    except OSError as exc:
+        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
     finally:
         os.close(fd)
     return path
@@ -195,13 +197,12 @@ def _ensure_private_runtime(path):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise RuntimeDirRefused(_RUNTIME_REFUSAL)
         if stat.S_IMODE(info.st_mode) != 0o700:
-            try:
-                os.fchmod(fd, 0o700)
-            except OSError as exc:
-                raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
+            os.fchmod(fd, 0o700)
             info = os.fstat(fd)
         if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
             raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+    except OSError as exc:
+        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
     finally:
         os.close(fd)
     return path

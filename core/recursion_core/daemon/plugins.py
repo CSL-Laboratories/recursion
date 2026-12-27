@@ -693,9 +693,7 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way
     folders above are opened only to pass through them (``O_PATH`` where the system has it, which needs no read
     permission); only the root itself is opened by a path.
     """
-    # Same shape as subscription_routes.policy._check_home: a typed refusal before any
-    # file is opened. Windows has no O_NOFOLLOW; a no-follow open for it is not this round,
-    # so install refuses instead of dropping the guard (no default of 0, no open without it).
+    # Refuse before opening anything on platforms without a no-follow open.
     if os.name == 'nt' or not hasattr(os, 'O_NOFOLLOW'):
         raise PluginRefused('platform_unsupported', 'O_NOFOLLOW is missing; no plugin file is read')
     if not hasattr(os, 'O_NONBLOCK') or not hasattr(os, 'O_DIRECTORY'):
@@ -763,8 +761,6 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way
             if missing_ok:
                 return None
             raise PluginRefused('plugin_file_missing', name) from None
-        except OSError as exc:
-            raise PluginRefused('plugin_file_unreadable', f'{name}: {type(exc).__name__}') from None
         if stat.S_ISLNK(seen.st_mode):
             # The code a no-follow open has always given a link; the words now say what was found.
             raise PluginRefused('plugin_file_unreadable', f'{name}: {_kind(seen.st_mode)}; it was not opened')
@@ -784,10 +780,12 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way
                 raise PluginRefused('plugin_file_untrusted',
                                     f'{name}: changed between the look and the open; nothing was read')
             _check_owned(name, info, limit)
-            with os.fdopen(os.dup(fd), 'rb') as handle:
+            with os.fdopen(fd, 'rb', closefd=False) as handle:
                 return handle.read(limit + 1)
         finally:
             os.close(fd)
+    except OSError as exc:
+        raise PluginRefused('plugin_file_unreadable', f'{name}: {type(exc).__name__}') from None
     finally:
         if own is not None:
             own.close()
@@ -935,8 +933,7 @@ class PluginHost:
         self._judged = {}
         # The way each judged directory was reached by, for the one opener's walk: str(path) -> path text, or None.
         self._ways = {}
-        # Each judged directory opened once in this run: str(path) -> PluginDirectory, or None (absent). close() and
-        # the host's collection close them.
+        # Each judged directory opened once: str(path) -> PluginDirectory, or None (absent).
         self._opened = {}
         weakref.finalize(self, _close_all, self._opened)
         # The install directory as this start opened it (None: absent), and its refusal when it was refused.
@@ -964,8 +961,7 @@ class PluginHost:
         if not sources:
             return
         if not available:
-            # No signature can be checked. Loading anyway, even as "unsigned", would be an
-            # unverified load: refuse every plugin and say why.
+            # Without verification even an "unsigned" load would skip the check.
             log.error('%s: %s; %d plugin(s) refused, none loaded', VERIFICATION_UNAVAILABLE, why, len(sources))
             self._refuse_all(sources, VERIFICATION_UNAVAILABLE, why)
             return
@@ -977,9 +973,7 @@ class PluginHost:
             self._install_refusal = exc.code
             detail = exc.detail
             if exc.code == 'plugin_directory_untrusted':
-                # The one opener refused install.json's own directory, so the file was not opened. The reserved
-                # effects, grants and trusted keys it may hold cannot be checked, so no plugin is loaded, wherever
-                # its own directory lies, and none of its code runs: each row says why and what to do.
+                # Without install.json we cannot check reserved effects, grants or keys for any plugin.
                 self._install_unread = exc
                 detail = self._install_words(exc)
                 self._say_install_unread(exc)
@@ -987,8 +981,7 @@ class PluginHost:
                 log.error('no plugin can load: %s: %s', exc.code, detail)
             self._refuse_all(sources, exc.code, detail)
             return
-        # The label is not a gate: it is on the host before the trust store can refuse below.
-        self._labels = install['registry_labels']
+        self._labels = install['registry_labels']  # Keep labels even if the trust store refuses below.
         try:
             self._trust = TrustStore(install['trusted_keys'], revocation_store=self._revocation_store())
         except (PluginRefused, Refused) as exc:
@@ -999,12 +992,19 @@ class PluginHost:
             log.error('no plugin can load: revocation_store_invalid: %s', type(exc).__name__)
             self._refuse_all(sources, 'revocation_store_invalid', type(exc).__name__)
             return
-        self.loader = PluginLoader(self._trust, install['grants'], install['reserved'], self.health, self._gil,
-                                   signature_policy=REQUIRE_SIGNED if require_signed else ALLOW_MISSING)
-        self._compose_core(install, breaker)
-        for source in sources:
-            self.records.append(self._load(source))
-        self.registries = tuple(self._registries)
+        try:
+            self.loader = PluginLoader(self._trust, install['grants'], install['reserved'], self.health, self._gil,
+                                       signature_policy=REQUIRE_SIGNED if require_signed else ALLOW_MISSING)
+            self._compose_core(install, breaker)
+            for source in sources:
+                self.records.append(self._load(source))
+            self.registries = tuple(self._registries)
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                log.exception('plugin host cleanup failed')
+            raise
 
     # -- discovery ------------------------------------------------------------------------------
     def _sources(self, plugin_dirs):

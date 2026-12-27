@@ -264,10 +264,10 @@ def _read_owned(path, *, owner: int, limit: int) -> tuple[bytes | None, str | No
                 return None, "another account owns it or its folder, or can write either"
             with os.fdopen(fd, "rb", closefd=False) as fh:
                 data = fh.read(limit + 1)
-        except OSError as exc:
-            return None, f"it cannot be read ({type(exc).__name__})"
         finally:
             os.close(fd)
+    except OSError as exc:
+        return None, f"it cannot be read ({type(exc).__name__})"
     finally:
         os.close(dir_fd)
     if len(data) > limit:
@@ -457,21 +457,21 @@ def _write_confirmations(folder: Path, rows_: dict) -> None:
 
 
 def _write_store(folder: Path, filename: str, kept: dict) -> None:
-    path = folder / filename
     temp = folder / f"{filename}.{os.getpid()}.{id(kept)}.new"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"version": STORE_VERSION, "rows": kept}, fh, sort_keys=True, indent=1)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(temp, path)
-    except BaseException:
         try:
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as fh:
+                json.dump({"version": STORE_VERSION, "rows": kept}, fh, sort_keys=True, indent=1)
+                fh.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, folder / filename)
+    except BaseException:
+        with contextlib.suppress(OSError):
             os.unlink(temp)
-        except OSError:
-            pass
         raise
 
 

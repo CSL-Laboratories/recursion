@@ -754,21 +754,21 @@ def _verify_developer_signature(report: Report, path: str, developer_key: str, s
 def _check_entry(report: Report, tree: _Tree, entry_dir: str, in_examples: bool) -> dict | None:
     entry_path = os.path.join(entry_dir, ENTRY_FILE)
     subdirs: dict[str, str] = {}
+    non_dirs: set[str] = set()
     for name, path, kind in tree.children(entry_dir):
-        if kind == "link":
-            report.error(path, "registry_symlink")
-        elif name == ENTRY_FILE and kind == "file":
-            continue
+        if name == ENTRY_FILE:
+            if kind != "file":
+                report.error(path, "registry_symlink" if kind == "link" else "entry_unexpected_file")
+                return None
         elif kind == "dir":
             subdirs[name] = path
         else:
-            report.error(path, "entry_unexpected_file")
+            non_dirs.add(name)
+            report.error(path, "registry_symlink" if kind == "link" else "entry_unexpected_file")
     try:
         raw = tree.read(entry_path, MAX_ENTRY_BYTES)
     except _TooLarge:
         report.error(entry_path, "entry_too_large")
-        return None
-    except (_Symlink, _NotRegular):
         return None
     if raw is None:
         report.error(entry_path, "entry_missing")
@@ -823,12 +823,10 @@ def _check_entry(report: Report, tree: _Tree, entry_dir: str, in_examples: bool)
             version = release["version"]
             named.add(version)
             release_dir = os.path.join(entry_dir, version)
-            if version not in subdirs:
-                if tree.kind(release_dir) is not None:
-                    continue
-                report.error(release_dir, "release_directory_missing")
-                continue
-            _check_release_directory(report, tree, release_dir, plugin_id, release, in_examples)
+            if version in subdirs:
+                _check_release_directory(report, tree, release_dir, plugin_id, release, in_examples)
+            elif version not in non_dirs:
+                report.error(release_dir, "release_directory_missing", "not in the entry directory listing")
     for name, path in subdirs.items():
         if name not in named:
             report.error(path, "entry_release_unlisted")
@@ -941,4 +939,6 @@ def _check(tree: _Tree) -> Report:
         report.error(exc.path or registry, "registry_unexpected_file")
     except FileNotFoundError:
         report.error(registry, "registry_missing")
+    except OSError as exc:
+        report.error(registry, "root_unavailable", exc.strerror or type(exc).__name__)
     return report

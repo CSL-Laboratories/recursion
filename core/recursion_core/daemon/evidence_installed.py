@@ -15,15 +15,19 @@ Nothing here ships: ``pyproject.toml`` leaves ``daemon/evidence_*`` out of the w
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import posixpath
 import secrets
 import shutil
+import stat
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -94,10 +98,62 @@ def make_private(*folders):
         Path(folder).mkdir(mode=0o700, exist_ok=True)
 
 
+@contextmanager
+def _staged_text(path, text, *, mode=None):
+    """Yield a closed, synced sibling for either replace or create-only publication."""
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False,
+                                       mode='w', encoding='utf-8', newline='\n')
+    staged = Path(temp.name)
+    try:
+        with temp:
+            temp.write(text)
+            temp.flush()
+            if mode is not None and hasattr(os, 'fchmod'):
+                os.fchmod(temp.fileno(), mode)
+            os.fsync(temp.fileno())
+        if mode is not None and not hasattr(os, 'fchmod'):
+            os.chmod(staged, mode)
+        yield staged
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _atomic_write_texts(*artifacts):
+    """Finish all writes before replacing any file. Each replacement preserves its destination's mode."""
+    with ExitStack() as stack:
+        pending = []
+        for path, text in artifacts:
+            try:
+                mode = stat.S_IMODE(path.stat().st_mode)
+            except FileNotFoundError:
+                mode = None
+            staged = stack.enter_context(_staged_text(path, text, mode=mode))
+            pending.append((staged, path))
+        for staged, path in pending:
+            os.replace(staged, path)
+
+
+def _ensure_routes(path, routes):
+    def check_existing():
+        if json.loads(path.read_text(encoding='utf-8')) != routes:
+            raise RuntimeError(f'routes_present: {path} holds other routes; this harness does not overwrite it')
+
+    try:
+        check_existing()
+        return
+    except FileNotFoundError:
+        pass
+    with _staged_text(path, json.dumps(routes, indent=2), mode=0o600) as staged:
+        try:
+            os.link(staged, path)  # Create only. A concurrent writer owns the name if it got here first.
+        except FileExistsError:
+            check_existing()
+
+
 def answer_of(stdout):
     try:
         value = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {'unparsed_stdout': stdout[-2000:]}
     return value if isinstance(value, dict) else {'unparsed_stdout': stdout[-2000:]}
 
@@ -153,12 +209,8 @@ class InstalledHarness(e2e.Harness):
             engine = (self.work / 'bin' / 'claude').resolve()
             shutil.copyfile(e2e.STANDIN, engine)
             os.chmod(engine, 0o700)
-        routes, path = routes_for(engine, self.model), self.config / 'routes.json'
-        if path.exists() and json.loads(path.read_text()) != routes:
-            raise RuntimeError(f'routes_present: {path} holds other routes; this harness does not overwrite it')
         make_private(self.config.parent, self.config)
-        path.write_text(json.dumps(routes, indent=2))
-        os.chmod(path, 0o600)
+        _ensure_routes(self.config / 'routes.json', routes_for(engine, self.model))
         said = self.run([self.python, '-I', '-c', 'import importlib.metadata as m, recursion_core, sys; '
                          'print(recursion_core.__file__); print(m.version("csl-recursion")); '
                          'print(sys._is_gil_enabled())']).stdout.split()
@@ -281,15 +333,27 @@ class InstalledHarness(e2e.Harness):
                    code == 0 and receipt3.get('code') == 'stopped' and self.is_clean(view3), json.dumps(receipt3))
 
     def finish(self):
-        code = super().finish()
         engine = (f'**{self.engine_binary}** (a real agent CLI, signed in by the operator)' if self.engine_binary
                   else '**stand-in engine** (evidence_standin_engine.py: no subscription, API key, model or network)')
-        report_path, md_path = self.out / 'evidence.json', self.out / 'evidence.md'
-        report = json.loads(report_path.read_text())
-        report.update(harness='recursion_core/daemon/evidence_installed.py', spec=spec_label(),
-                      installed=self.installed, steps_written=list(STEPS))
-        report_path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
-        md_path.write_text(relabel(md_path.read_text(), spec_label(), engine))
+        # The base harness writes directly to self.out. Keep its drafts and success message private.
+        out = self.out
+        with tempfile.TemporaryDirectory(dir=out, prefix='.evidence-') as staging:
+            drafts = Path(staging)
+            self.out = drafts
+            try:
+                with redirect_stdout(io.StringIO()) as summary:
+                    code = super().finish()
+            finally:
+                self.out = out
+            spec = spec_label()
+            report = json.loads((drafts / 'evidence.json').read_text(encoding='utf-8'))
+            report.update(harness='recursion_core/daemon/evidence_installed.py', spec=spec,
+                          installed=self.installed, steps_written=list(STEPS))
+            markdown = relabel((drafts / 'evidence.md').read_text(encoding='utf-8'), spec, engine)
+            # JSON is the last file published, after the human-readable report is in place.
+            _atomic_write_texts((out / 'evidence.md', markdown),
+                                (out / 'evidence.json', json.dumps(report, indent=2, sort_keys=True, default=str)))
+        print(summary.getvalue().replace(staging, str(out)), end='')
         return code
 
 

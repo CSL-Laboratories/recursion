@@ -28,10 +28,12 @@ Standard library only. No threads, sockets, subprocesses or files.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import combinations
 
 from ..shown_address import shown_address
 from ..tui.sanitize import sanitize
@@ -685,23 +687,6 @@ def _full_reason(prev, curr):
     return None
 
 
-def _merge_overlaps(rects) -> list:
-    rects = list(rects)
-    merged = True
-    while merged:
-        merged = False
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                if _overlap(rects[i], rects[j]):
-                    joined = _bbox(rects[i], rects[j])
-                    rects = [r for k, r in enumerate(rects) if k not in (i, j)] + [joined]
-                    merged = True
-                    break
-            if merged:
-                break
-    return rects
-
-
 def _bands(rects, max_regions, height) -> list:
     step = -(-height // max_regions)
     out = []
@@ -721,22 +706,37 @@ def _coalesce(rects, max_regions, height) -> list:
     rects = [tuple(r) for r in rects if r[2] and r[3]]
     if len(rects) > PAIRWISE_MAX:
         return sorted(_bands(rects, max_regions, height))
-    rects = _merge_overlaps(rects)
+    # Increasing IDs preserve the original remove-two-and-append tie order.
+    rects = dict(enumerate(rects))
+    uid = len(rects)
+    while pair := next(((i, j) for i, j in combinations(rects, 2) if _overlap(rects[i], rects[j])), None):
+        i, j = pair
+        rects[uid] = _bbox(rects.pop(i), rects.pop(j))
+        uid += 1
+    if len(rects) <= max_regions:
+        return sorted(rects.values())
+
+    def candidate(i, j):
+        a, b = rects[i], rects[j]
+        box = _bbox(a, b)
+        return box[2] * box[3] - a[2] * a[3] - b[2] * b[3], i, j
+
+    heap = [candidate(i, j) for i, j in combinations(rects, 2)]
+    heapq.heapify(heap)
     while len(rects) > max_regions:
-        best = None
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                box = _bbox(rects[i], rects[j])
-                cost = box[2] * box[3] - rects[i][2] * rects[i][3] - rects[j][2] * rects[j][3]
-                if best is None or cost < best[0]:
-                    best = (cost, i, j, box)
-        _, i, j, box = best
-        rects = _merge_overlaps([r for k, r in enumerate(rects) if k not in (i, j)] + [box])
-    return sorted(rects)
-
-
-def _painted(cmd) -> tuple:
-    return tuple(cmd["rect"])
+        _, i, j = heapq.heappop(heap)
+        if i not in rects or j not in rects:
+            continue
+        box = _bbox(rects.pop(i), rects.pop(j))
+        # Survivors are disjoint. Only the appended box can overlap, in ID order.
+        while (hit := next((k for k, r in rects.items() if _overlap(r, box)), None)) is not None:
+            box = _bbox(rects.pop(hit), box)
+        rects[uid] = box
+        for k in rects:
+            if k != uid and len(rects) > max_regions:
+                heapq.heappush(heap, candidate(k, uid))
+        uid += 1
+    return sorted(rects.values())
 
 
 def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamagePatch:
@@ -766,7 +766,7 @@ def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamageP
             budget[key] -= 1
             common_old.append(key)
         else:
-            dirty.append(_painted(cmd))
+            dirty.append(tuple(cmd["rect"]))
     budget = {}
     for key, _ in old:
         budget[key] = budget.get(key, 0) + 1
@@ -776,7 +776,7 @@ def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamageP
             budget[key] -= 1
             common_new.append(key)
         else:
-            dirty.append(_painted(cmd))
+            dirty.append(tuple(cmd["rect"]))
     if common_old != common_new:
         # The unchanged commands paint in another order; only a full repaint is exact.
         return patch(True, "order", [(0, 0, width, height)])

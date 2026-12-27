@@ -286,9 +286,12 @@ def compile_head(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules
 def _stable_record(record: Mapping) -> bytes:
     if type(record) is dict:
         for k, v in record.items():
-            if type(k) is not str or k in VOLATILE or not k.isascii() or type(v) is not str or not v.isascii():
+            if type(k) is not str or k in VOLATILE or not k.isascii() or type(v) is not str:
                 return _stable(2, dict(record))
-        return _FAST_CANONICAL(record).encode("utf-8") + b"\n"
+        try:
+            return _FAST_CANONICAL(record).encode("utf-8") + b"\n"
+        except UnicodeEncodeError:
+            return _stable(2, dict(record))
     if not isinstance(record, Mapping):
         raise ValueError("a tool or history record must be a mapping")
     return _stable(2, dict(record))

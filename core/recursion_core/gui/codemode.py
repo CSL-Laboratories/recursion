@@ -26,6 +26,7 @@ import ast
 import builtins
 import datetime
 import hashlib
+import io
 import json
 import math
 import re
@@ -149,16 +150,14 @@ def _check_json(value, depth, code):
 def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESULT_BYTES",
                     deadline_check=None) -> bytes:
     """Incrementally validate and serialize canonical ASCII JSON, refusing over ``max_bytes`` early."""
-    chunks: list[bytes] = []
-    total = 0
-    nodes = 0
-
+    buffer = io.BytesIO()
+    total = nodes = 0
     def emit(piece: bytes) -> None:
         nonlocal total
         total += len(piece)
         if total > max_bytes:
             raise _Refusal(limit_code)
-        chunks.append(piece)
+        buffer.write(piece)
 
     def walk(item, depth: int) -> None:
         nonlocal nodes
@@ -217,12 +216,13 @@ def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESU
             emit(json.dumps(item, ensure_ascii=True, allow_nan=False).encode("ascii"))
         else:
             raise _Refusal(code)
-
     try:
         walk(value, 0)
+        return buffer.getvalue()
     except (RecursionError, ValueError):
         raise _Refusal(code) from None
-    return b"".join(chunks)
+    finally:
+        buffer.close()
 
 
 def canonical_json(value, code="NOT_JSON") -> bytes:

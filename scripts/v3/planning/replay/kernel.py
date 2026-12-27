@@ -81,7 +81,8 @@ def _bind_projection(state: dict) -> None:
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(state.get("projection_schema_version")))
     if not isinstance(state.get("records"), list) or not isinstance(state.get("object_states"), list):
         raise M1AError("E-SCHEMA-INVALID", "projection collections")
-    if len(_projection_bytes(state, omit_content_digest=False)) > 262_144:
+    parts = _projection_bytes(state, omit_content_digest=False)
+    if sum(map(len, parts)) > 262_144:
         raise M1AError("E-SCHEMA-BOUND", "canonical byte bound exceeded")
 
 
@@ -93,42 +94,37 @@ def _cached_canonical(value, cache: dict, key: tuple) -> bytes:
     return blob
 
 
-def _projection_bytes(state: dict, *, omit_content_digest: bool) -> bytes:
-    """RFC 8785 projection bytes, with untouched records taken from cache."""
-
-    keys = [key for key in state if not (omit_content_digest and key == "content_digest")]
-    keys.sort(key=lambda key: key.encode("utf-16be"))
-    parts = []
-    for key in keys:
+def _projection_bytes(state: dict, *, omit_content_digest: bool):
+    """Yield RFC 8785 fragments, reusing cached records and object states."""
+    yield b"{"
+    keys = (k for k in state if not (omit_content_digest and k == "content_digest"))
+    for pos, key in enumerate(sorted(keys, key=lambda k: k.encode("utf-16be"))):
+        if pos:
+            yield b","
+        yield canonical_bytes(key)
+        yield b":"
         value = state[key]
-        if key == "records":
-            encoded = b"[" + b",".join(
-                _cached_canonical(
-                    item, _RECORD_CANONICAL,
-                    (item["object_type"], item["id"], item["version"], item["content_digest"]),
-                )
-                for item in value
-            ) + b"]"
-        elif key == "object_states":
-            encoded = b"[" + b",".join(
-                _cached_canonical(
-                    item, _OBJECT_STATE_CANONICAL,
-                    (
-                        item["object_ref"]["object_type"], item["object_ref"]["id"],
-                        item["object_ref"]["version"], item["object_ref"]["content_digest"],
-                        item["state"],
-                    ),
-                )
-                for item in value
-            ) + b"]"
-        else:
-            encoded = canonical_bytes(value)
-        parts.append(canonical_bytes(key) + b":" + encoded)
-    return b"{" + b",".join(parts) + b"}"
+        if key not in ("records", "object_states"):
+            yield canonical_bytes(value)
+            continue
+        yield b"["
+        for index, item in enumerate(value):
+            if index:
+                yield b","
+            if key == "records":
+                yield _cached_canonical(item, _RECORD_CANONICAL, _ref_state_key(item))
+            else:
+                cache_key = (*_ref_state_key(item["object_ref"]), item["state"])
+                yield _cached_canonical(item, _OBJECT_STATE_CANONICAL, cache_key)
+        yield b"]"
+    yield b"}"
 
 
 def _projection_digest(state: dict) -> str:
-    return hashlib.sha256(_projection_bytes(state, omit_content_digest=True)).hexdigest()
+    hasher = hashlib.sha256()
+    for part in _projection_bytes(state, omit_content_digest=True):
+        hasher.update(part)
+    return hasher.hexdigest()
 
 
 def _record(state: dict, ref: dict | None, object_type: str | None = None, index: dict | None = None) -> dict | None:

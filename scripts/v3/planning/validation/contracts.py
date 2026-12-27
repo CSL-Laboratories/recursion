@@ -139,6 +139,7 @@ def validate_dag(plan: dict, tasks: list[dict]) -> tuple[str | None, dict | None
     for edge in edges:
         graph[edge["from_node_id"]].append(edge["to_node_id"])
     visiting, visited = set(), set()
+    post: list[str] = []
     cycle_nodes: set[str] = set()
 
     def visit(node: str, trail: list[str]) -> bool:
@@ -153,11 +154,16 @@ def validate_dag(plan: dict, tasks: list[dict]) -> tuple[str | None, dict | None
                 return True
         visiting.remove(node)
         visited.add(node)
+        post.append(node)
         return False
 
     for node in sorted(node_ids):
         if visit(node, [node]):
             return "E-DAG-CYCLE", _witness("E-DAG-CYCLE", object_ids=cycle_nodes, edges=edges)
+
+    # Adjacent edges in reverse postorder prove every task pair is ordered.
+    if len(tasks) == len(post) and all(a in graph[b] for a, b in zip(post, post[1:])):
+        return None, None
 
     # Transitive closure: (source, node) for every node reachable from source.
     reach: set[tuple[str, str]] = set()

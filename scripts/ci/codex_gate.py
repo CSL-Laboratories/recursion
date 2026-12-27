@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+GH_TIMEOUT_S = 60
 LISTING_ATTEMPTS = 3
 LISTING_RETRY_SECONDS = 1.0
 CI_FULL_LABEL = "ci:full"
@@ -223,14 +224,21 @@ def _token_env(token: str) -> dict[str, str]:
 
 
 def _gh(args: list[str], token: str, input_text: str | None = None) -> str:
-    result = subprocess.run(
-        ["gh", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_token_env(token),
-        input=input_text,
-    )
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GH_TIMEOUT_S,
+            env=_token_env(token),
+            input=input_text,
+        )
+    except subprocess.TimeoutExpired as exc:
+        # A transport failure: only the listing caller retries automatically.
+        raise TimeoutError("gh timed out") from exc
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, ["gh", *args], stderr=result.stderr)
     return result.stdout
@@ -596,10 +604,6 @@ def run_verdict(
                 notice("READY label ownership could not be established; inspect ci:full manually")
             return {"action": "skip-readiness", "verdict": "READY"}
     elif action == "mediate" and number:
-        try:
-            post_comment(repo, number, acted_comment_body(sha, "MEDIATE"), pat, gh=gh)
-        except (OSError, subprocess.CalledProcessError):
-            notice("failed to post MEDIATE marker")
         ok = dispatch_workflow(
             repo,
             MEDIATE_WORKFLOW,
@@ -614,7 +618,13 @@ def run_verdict(
                 "stuck-thread-watch may not be on the default branch yet"
             )
         else:
-            log(f"handed PR #{number} to {MEDIATE_WORKFLOW}")
+            try:
+                post_comment(repo, number, acted_comment_body(sha, "MEDIATE"), pat, gh=gh)
+            except (OSError, subprocess.CalledProcessError):
+                notice("MEDIATE dispatch accepted but marker publication uncertain. "
+                       "Check workflow runs before retrying to avoid duplicate dispatch.")
+            else:
+                log(f"handed PR #{number} to {MEDIATE_WORKFLOW}")
     emit({"action": action, "pr_number": number, "head_sha": sha, "verdict": decision["verdict"]})
     return decision
 

@@ -82,6 +82,9 @@ def _same_prefix(old: str, new: str) -> int:
     written is never a combining one, and the last one kept is never followed by one."""
 
     k, n = 0, min(len(old), len(new))
+    if type(old) is str and type(new) is str and old.isascii() and new.isascii():
+        while k + 32 <= n and old[k:k + 32] == new[k:k + 32]:
+            k += 32
     while k < n and old[k] == new[k]:
         k += 1
     while k > 0 and ((k < len(new) and cell_width(new[k]) == 0) or (k < len(old) and cell_width(old[k]) == 0)):
@@ -118,7 +121,7 @@ def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, 
                 commands.append(Command("clear", r, 0, "", None, layer))
             else:
                 k = _same_prefix(old_text, text) if style == old_style else 0
-                col = sum(cell_width(ch) for ch in text[:k])
+                col = k if type(text) is str and text.isascii() else sum(cell_width(ch) for ch in text[:k])
                 commands.append(Command("text", r, col, text[k:], style, layer))
     return Plan(width, height, tuple(regions), _by_painter(commands))
 

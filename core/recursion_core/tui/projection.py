@@ -234,14 +234,20 @@ class RowIndex:
             row = sub if previous is not None else 0
             # Cold jumps scan to the requested row without retaining skipped rows.
             # Warm windows continue at the character position saved beside the prior row.
+            width = self._width
+            probe_ascii = type(text) is str and width <= 512
             while True:
-                end, used = start, 0
-                while end < len(text):
-                    size = cell_width(text[end])
-                    if used + size > self._width and end > start:
-                        break
-                    used += size
-                    end += 1
+                # Include the next character so a combining mark stays with its base.
+                if probe_ascii and text[start:start + width + 1].isascii():
+                    end = min(start + width, len(text))
+                else:
+                    end, used = start, 0
+                    while end < len(text):
+                        size = cell_width(text[end])
+                        if used + size > width and end > start:
+                            break
+                        used += size
+                        end += 1
                 if row == sub:
                     break
                 start = end

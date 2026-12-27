@@ -319,7 +319,8 @@ def _extract_json_key(payload: object, key_path: str):
     return True, cur
 
 
-def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
+def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence,
+                    json_cache: list[tuple[bytes, object]] | None = None) -> CheckOutcome:
     kind = check.kind
     target = check.path or check.key_path or kind
     if kind == "file_exists":
@@ -354,10 +355,20 @@ def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
         raw = ev.post_files.get(check.path or "")
         if raw is None:
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "file_missing")
-        try:
-            doc = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "invalid_json")
+        # Never expose a shared parse tree to user-defined equality or key lookup.
+        reusable = (json_cache is not None and type(raw) is bytes and type(check.key_path) is str
+                    and any(type(check.expected) is t for t in (str, int, float, bool, type(None))))
+        if reusable and json_cache and json_cache[0][0] is raw:
+            doc = json_cache[0][1]
+        else:
+            if json_cache:
+                json_cache.clear()
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "invalid_json")
+            if reusable:
+                json_cache.append((raw, doc))
         found, actual = _extract_json_key(doc, check.key_path or "")
         ok = found and actual == check.expected and type(actual) is type(check.expected)
         detail = "matched" if ok else f"actual={actual!r} expected={check.expected!r}"
@@ -439,7 +450,11 @@ class SplitRubric:
 
     def grade(self, bundle: FlightBundle, *, post_view: View | None = None) -> GradeVerdict:
         evidence, prose_stats = strip_cot_and_prose(bundle, post_view=post_view)
-        outcomes = tuple(_evaluate_check(check, evidence) for check in self.checks)
+        json_cache: list[tuple[bytes, object]] = []
+        try:
+            outcomes = tuple(_evaluate_check(check, evidence, json_cache) for check in self.checks)
+        finally:
+            json_cache.clear()
         total_weight = sum(item.weight for item in outcomes)
         earned_weight = sum(item.weight for item in outcomes if item.passed)
         rubric_score = round(earned_weight / total_weight, 6) if total_weight > 0 else 0.0

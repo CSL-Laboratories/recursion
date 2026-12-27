@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from functools import cached_property
 import hashlib
 import importlib.util
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -36,6 +38,41 @@ def invoke(root, *args):
     stdout = io.StringIO()
     code = gates.main([*args, "--json"], root=root, stdout=stdout)
     return code, json.loads(stdout.getvalue())
+
+
+def _enable_linux_subreaper(test):
+    """Reparent orphaned descendants to this process on Linux so the test reaps them."""
+    if sys.platform != "linux":
+        return False
+    try:
+        prctl = ctypes.CDLL(None).prctl
+        prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+        prctl.restype = ctypes.c_int
+        previous = ctypes.c_int(0)
+        if prctl(37, ctypes.addressof(previous), 0, 0, 0) != 0:
+            return False
+        if prctl(36, 1, 0, 0, 0) != 0:
+            return False
+    except (AttributeError, OSError):
+        return False
+    test.addCleanup(prctl, 36, previous.value, 0, 0, 0)
+    return True
+
+
+def _reap_child(pid, timeout=2.0):
+    """Wait up to timeout seconds for a specific child PID without blocking forever."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            waited_pid, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 0, 0
+        if waited_pid:
+            return waited_pid, status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0, 0
+        time.sleep(min(0.01, remaining))
 
 
 class ScratchCase(unittest.TestCase):
@@ -426,8 +463,94 @@ class RunnerTests(ScratchCase):
         child.wait.assert_called_once_with(timeout=0.5)
         child.kill.assert_not_called()
 
+    def _write_proc_stat(self, proc_dir, pid, state, pgid, *, comm="python", threads=1):
+        fields = [
+            "1", str(pgid), str(pgid), "0", "-1",
+            "0", "0", "0", "0", "0", "0", "0", "0", "0",
+            "20", "0", str(threads), "0", "1",
+        ]
+        line = f"{pid} ({comm}) {state} {' '.join(fields)}\n".encode("ascii")
+        return self.write(f"{proc_dir}/{pid}/stat", line)
+
+    def test_group_has_live_members_treats_zombie_only_proc_group_as_exited(self):
+        proc_root = self.root / "proc"
+        self.write("proc/self/stat", b"1 (ignored) S 0 200 200\n")
+        self._write_proc_stat("proc", 100, "S", 1, comm="init")
+        self._write_proc_stat("proc", 202, "Z", 200, comm="py (worker)")
+        self._write_proc_stat("proc", 203, "X", 200, comm="dead")
+
+        with mock.patch.object(gates.os, "killpg", return_value=None, create=True) as killpg:
+            self.assertFalse(gates._group_has_live_members(200, proc_root=proc_root))
+            killpg.assert_called_once_with(200, 0)
+
+            live = self._write_proc_stat("proc", 204, "S", 200, comm="grandchild")
+            self.assertTrue(gates._group_has_live_members(200, proc_root=proc_root))
+
+            self._write_proc_stat("proc", 204, "Z", 200, comm="threaded", threads=2)
+            self.assertTrue(gates._group_has_live_members(200, proc_root=proc_root))
+
+            (proc_root / "204" / "stat").unlink()
+            (proc_root / "204").rmdir()
+            orig_read = Path.read_bytes
+
+            def fail_205(path):
+                if path.parent.name == "205":
+                    raise PermissionError("restricted")
+                return orig_read(path)
+
+            self._write_proc_stat("proc", 205, "S", 200, comm="restricted")
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=fail_205):
+                self.assertTrue(gates._group_has_live_members(200, proc_root=proc_root))
+                with mock.patch.object(gates, "_PROC_ROOT", proc_root), \
+                        mock.patch.object(gates.os, "getpgid", return_value=1, create=True):
+                    self.assertFalse(gates._group_has_live_members(200))
+                with mock.patch.object(gates, "_PROC_ROOT", proc_root), \
+                        mock.patch.object(gates.os, "getpgid", return_value=200, create=True):
+                    self.assertTrue(gates._group_has_live_members(200))
+
+            # Missing stat on an active member in pgid must not be ignored either.
+            (proc_root / "205" / "stat").unlink()
+            with mock.patch.object(gates, "_PROC_ROOT", proc_root), \
+                    mock.patch.object(gates.os, "getpgid", return_value=200, create=True):
+                self.assertTrue(gates._group_has_live_members(200))
+            with mock.patch.object(gates, "_PROC_ROOT", proc_root), \
+                    mock.patch.object(gates.os, "getpgid", side_effect=ProcessLookupError, create=True):
+                self.assertFalse(gates._group_has_live_members(200))
+
+            (proc_root / "205").rmdir()
+            for pid in (202, 203):
+                (proc_root / str(pid) / "stat").unlink()
+                (proc_root / str(pid)).rmdir()
+            self.assertTrue(gates._group_has_live_members(200, proc_root=proc_root))
+            self.assertTrue(gates._group_has_live_members(200, proc_root=self.root / "absent"))
+
+            killpg.side_effect = ProcessLookupError
+            with mock.patch.object(gates.os, "scandir", side_effect=AssertionError("must not scan /proc")):
+                self.assertFalse(gates._group_has_live_members(200, proc_root=proc_root))
+
+    def test_posix_tree_completes_when_only_zombies_remain_after_sigkill(self):
+        child, killpg, clock = self.mock_posix_tree()
+        gates.os.scandir.side_effect = os.scandir
+        proc_root = self.root / "proc"
+        self._write_proc_stat("proc", child.pid + 1, "S", child.pid, comm="grandchild")
+
+        def signal_group(pid, sig):
+            self.assertEqual(pid, child.pid)
+            if sig == 9:
+                self.assertEqual(clock.monotonic.return_value, 0.5)
+                self._write_proc_stat("proc", child.pid + 1, "Z", child.pid, comm="grandchild")
+
+        killpg.side_effect = signal_group
+        with mock.patch.object(gates, "_PROC_ROOT", proc_root):
+            gates.stop_tree(child)
+        self.assertIn(mock.call(child.pid, 9), killpg.call_args_list)
+        self.assertEqual(clock.monotonic.return_value, 0.5)
+        child.wait.assert_called_once_with(timeout=0.5)
+        child.kill.assert_not_called()
+
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_timeout_kills_grandchild_ignoring_sigterm(self):
+        subreaper = _enable_linux_subreaper(self)
         path = "tools/check_c_timeout.py"
         ready_file = self.root / "grandchild.pid"
         self.write(path, b"""
@@ -442,28 +565,54 @@ if len(sys.argv) == 1:
 else:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     pending = ready.with_suffix(".tmp")
-    pending.write_text(str(os.getpid()), encoding="ascii")
+    pending.write_text(f"{os.getpid()} {os.getpgrp()}", encoding="ascii")
     pending.replace(ready)
 time.sleep(60)
 """)
+        reaped = False
 
-        def kill_grandchild():
-            if ready_file.exists():
-                try:
-                    os.kill(int(ready_file.read_text(encoding="ascii")), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        def cleanup_grandchild():
+            if reaped or not ready_file.exists():
+                return
+            pid, pgid = (int(tok) for tok in ready_file.read_text(encoding="ascii").split())
+            try:
+                if os.getpgid(pid) == pgid:
+                    os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            if subreaper:
+                _reap_child(pid, timeout=2.0)
 
-        self.addCleanup(kill_grandchild)
+        self.addCleanup(cleanup_grandchild)
         row = gates.run_file(self.root, "check-c", path, timeout=2.0)
         self.assertTrue(ready_file.exists(), row)
-        grandchild_pid = int(ready_file.read_text(encoding="ascii"))
+        grandchild_pid, grandchild_pgid = (int(tok) for tok in ready_file.read_text(encoding="ascii").split())
         self.assertEqual(row["status"], "failed")
         self.assertIn("timeout", row["reason"])
         self.assertEqual(row["cleanup_error"], "")
         self.assertEqual(row["returncode"], -signal.SIGTERM)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+        if subreaper:
+            waited_pid, status = _reap_child(grandchild_pid, timeout=2.0)
+            self.assertEqual(waited_pid, grandchild_pid)
+            reaped = True
+            self.assertTrue(os.WIFSIGNALED(status), status)
+            self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        else:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                parsed = gates._proc_stat(f"/proc/{grandchild_pid}/stat")
+                if parsed is None:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(grandchild_pid, 0)
+                else:
+                    state, member_pgid, threads = parsed
+                    if member_pgid == grandchild_pgid:
+                        self.assertIn(state, gates._DEAD_PROC_STATES)
+                        self.assertLessEqual(threads, 1)
+            reaped = True
         ready_file.unlink()  # Do not signal a potentially reused PID during cleanup.
 
     def test_normal_exit_does_not_stop_tree(self):

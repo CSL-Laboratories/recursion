@@ -192,13 +192,87 @@ def windows_job(proc):
     return None
 
 
-def _wait_for_group_exit(pgid, deadline):
-    """Return whether the POSIX process group disappeared by the deadline."""
+_PROC_ROOT = "/proc"
+_DEAD_PROC_STATES = frozenset({"Z", "X", "x"})
+
+
+def _proc_stat(path):
+    """Parse (state, pgrp, num_threads) from Linux /proc/<pid>/stat, or None."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    end = raw.rfind(b")")
+    if end < 0:
+        return None
+    fields = raw[end + 1:].split()
+    if len(fields) < 3:
+        return None
+    try:
+        state = fields[0].decode("ascii")
+        pgrp = int(fields[2])
+        threads = int(fields[17]) if len(fields) > 17 else 1
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return state, pgrp, threads
+
+
+def _pid_could_be_in_group(pid, pgid, *, use_getpgid):
+    if not use_getpgid:
+        return True
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return True
+    try:
+        member_pgid = getpgid(pid)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return type(member_pgid) is not int or member_pgid == pgid
+
+
+def _group_has_live_members(pgid, proc_root=None):
+    """Return whether POSIX process group pgid still has a non-zombie member."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    root = _PROC_ROOT if proc_root is None else proc_root
+    use_getpgid = proc_root is None
+    try:
+        with os.scandir(root) as entries:
+            saw_member = False
+            for entry in entries:
+                if not (entry.name.isascii() and entry.name.isdigit()):
+                    continue
+                parsed = _proc_stat(Path(entry.path, "stat"))
+                if parsed is None:
+                    if _pid_could_be_in_group(int(entry.name), pgid, use_getpgid=use_getpgid):
+                        return True
+                    continue
+                state, member_pgid, threads = parsed
+                if member_pgid != pgid:
+                    continue
+                saw_member = True
+                if state not in _DEAD_PROC_STATES or threads > 1:
+                    return True
+    except OSError:
+        return True
+    return not saw_member
+
+
+def _wait_for_group_exit(pgid, deadline, *, allow_zombies=False):
+    """Return whether POSIX process group pgid exited by deadline."""
     while True:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
+        if allow_zombies:
+            if not _group_has_live_members(pgid):
+                return True
+        else:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -228,7 +302,7 @@ def _stop_posix_group(proc):
         pass
     if proc.returncode is None:
         proc.wait(timeout=5)
-    if not _wait_for_group_exit(proc.pid, time.monotonic() + 5):
+    if not _wait_for_group_exit(proc.pid, time.monotonic() + 5, allow_zombies=True):
         raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
 
 

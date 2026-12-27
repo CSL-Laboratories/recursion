@@ -40,7 +40,7 @@ from recursion_core.control_transport.unix import (
 )
 
 _mod = sys.modules[__name__]
-_HELPERS = frozenset(("_ConnWorkerPool", "_apply_worker_qos", "_check_reply", "_close_clients", "_close_idle_bucket",
+_HELPERS = frozenset(("_ConnWorkerPool", "_accept_selector", "_apply_worker_qos", "_check_reply", "_close_clients", "_close_idle_bucket",
                       "_endpoint_fingerprint", "_is_socket_idle_healthy", "_map_call_err", "_read_and_check_reply",
                       "_read_frame_fast", "_unavail"))
 
@@ -94,6 +94,7 @@ class _LoopbackAuthServer:
         self._gid = os.getegid() if hasattr(os, "getegid") else None
         self._slots, self._stop, self._lock = threading.BoundedSemaphore(max_connections), threading.Event(), threading.Lock()
         self._sock = self._wake_r = self._wake_w = self._address = self._thread = None
+        self._closed = False
         self._token_bytes, self._endpoint_identity = b"", None
         self._posix_lock_fd, self._win32_lock = None, None
         self._workers: set[threading.Thread] = set()
@@ -113,7 +114,7 @@ class _LoopbackAuthServer:
 
     def _require_not_started_or_closed(self) -> None:
         if self._sock is not None: raise RuntimeError("server already started")
-        if self._stop.is_set(): raise RuntimeError("server already closed")
+        if self._closed: raise RuntimeError("server already closed")
 
     def _acquire_lock_impl(self) -> None:
         if self._use_win32(): self._win32_lock = win32_acquire_endpoint_lock(self.directory, self._lock_name, api=self._win32_api)
@@ -134,17 +135,21 @@ class _LoopbackAuthServer:
         with self._lock:
             self._require_not_started_or_closed()
             prelocked = self._has_lock_locked()
-            if not prelocked: self._acquire_lock_impl()
-            sock, wake_r, wake_w = socket.socket(socket.AF_INET, socket.SOCK_STREAM), None, None
+            sock = wake_r = wake_w = selector = ident = None
+            token_bytes = b""
             try:
+                if not prelocked: self._acquire_lock_impl()
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 wake_r, wake_w = socket.socketpair()
                 wake_r.setblocking(False); wake_w.setblocking(False)
                 excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
                 if excl is not None:
                     with contextlib.suppress(OSError): sock.setsockopt(socket.SOL_SOCKET, excl, 1)
                 sock.bind(("127.0.0.1", 0)); sock.listen(self._listen_backlog); sock.setblocking(False)
+                selector = _mod._accept_selector(sock, wake_r, _WAKE)
                 host, port = sock.getsockname()
                 token = os.urandom(32).hex()
+                token_bytes = token.encode("ascii")
                 payload = json.dumps({
                     "v": ENDPOINT_VERSION, "transport": TRANSPORT_LOOPBACK_AUTH, "host": host, "port": port,
                     "token": token, "pid": os.getpid(), "started_ns": time.time_ns(),
@@ -153,21 +158,23 @@ class _LoopbackAuthServer:
                     win32_write_endpoint(self.directory, self._name, payload, api=self._win32_api)
                     if self._use_win32() else posix_write_endpoint(self.directory, self._name, payload)
                 )
+                thread = threading.Thread(target=self._accept_loop, args=(selector,), name="local-control-accept", daemon=True)
+                self._sock, self._wake_r, self._wake_w = sock, wake_r, wake_w
+                self._token_bytes, self._endpoint_identity, self._wake_users = token_bytes, ident, 1
+                thread.start()
+                self._thread, self._address = thread, (host, port)
             except BaseException:
+                self._sock = self._wake_r = self._wake_w = self._thread = self._address = None
+                self._token_bytes, self._endpoint_identity, self._wake_users = b"", None, 0
+                if selector is not None:
+                    with contextlib.suppress(Exception): selector.close()
                 for s in (sock, wake_r, wake_w):
                     if s is not None: _close_quietly(s)
-                if not prelocked:
-                    posix_fd, self._posix_lock_fd = self._posix_lock_fd, None
-                    win32_lock, self._win32_lock = self._win32_lock, None
-                    release_endpoint_locks(posix_fd, win32_lock)
-                raise
-            self._sock, self._wake_r, self._wake_w, self._address = sock, wake_r, wake_w, (host, port)
-            self._token_bytes, self._endpoint_identity = token.encode("ascii"), ident
-            self._thread = threading.Thread(target=self._accept_loop, name="local-control-accept", daemon=True)
-            self._wake_users = 1  # the accept loop; every served connection adds one
-            try: self._thread.start()
-            except BaseException:
-                self._wake_users, self._thread = 0, None
+                try: self._unlink_owned_endpoint(ident, token_bytes)
+                finally:
+                    if not prelocked and self._has_lock_locked():
+                        posix_fd, self._posix_lock_fd, win32_lock, self._win32_lock = self._posix_lock_fd, None, self._win32_lock, None
+                        release_endpoint_locks(posix_fd, win32_lock)
                 raise
 
     def _release_wake_user(self, worker: threading.Thread | None = None, conn: socket.socket | None = None) -> None:
@@ -193,11 +200,10 @@ class _LoopbackAuthServer:
             with contextlib.suppress(OSError): os.unlink(self._path)
 
     def close(self, *, release_lock: bool = True) -> None:
+        with self._lock: self._closed, wake_w, thread = True, self._wake_w, self._thread
         self._stop.set()
-        wake_w = self._wake_w
         if wake_w is not None:
             with contextlib.suppress(OSError): wake_w.send(b"\x01")
-        thread = self._thread
         if thread is not None and thread is not threading.current_thread(): thread.join(timeout=5.0)
         pool_workers = self._worker_pool.close_and_list()
         with self._lock: workers, conns = list(self._workers), list(self._conns)
@@ -211,11 +217,10 @@ class _LoopbackAuthServer:
                 worker.join(timeout=max(0.0, join_deadline - time.monotonic()))
         with self._lock:  # a worker still alive past the deadline keeps _wake_r; its _release_wake_user closes it
             sock, wake_r, wake_w = self._sock, self._wake_r, self._wake_w
-            self._sock = self._wake_w = self._address = None
+            self._sock = self._wake_w = self._address = self._thread = None
             self._closing_wake_r, close_wake_r = True, self._wake_users == 0
             if close_wake_r: self._wake_r = None
-            ident, self._endpoint_identity = self._endpoint_identity, None
-            token_bytes, self._token_bytes = self._token_bytes, b""
+            ident, self._endpoint_identity, token_bytes, self._token_bytes = self._endpoint_identity, None, self._token_bytes, b""
         for s in ((wake_r,) if close_wake_r else ()) + (wake_w, sock):
             if s is not None: _close_quietly(s)
         if sock is not None: self._unlink_owned_endpoint(ident, token_bytes)
@@ -235,14 +240,16 @@ class _LoopbackAuthServer:
             with contextlib.suppress(OSError): conn.shutdown(socket.SHUT_WR)
         _close_quietly(conn)
 
-    def _accept_loop(self) -> None:
-        _mod._apply_worker_qos()
-        sock, wake_r, selector = self._sock, self._wake_r, None
+    def _accept_loop(self, selector: selectors.BaseSelector | None = None) -> None:
+        if selector is not None:
+            with self._lock:  # An interrupted Thread.start() may have spawned us before rolling back.
+                if self._thread is not threading.current_thread(): return
+        sock, wake_r = self._sock, self._wake_r
         try:
+            _mod._apply_worker_qos()
             assert sock is not None and wake_r is not None
-            selector = selectors.DefaultSelector()  # may raise OSError(EMFILE): the finally still releases _wake_r
-            selector.register(sock, selectors.EVENT_READ, None)
-            selector.register(wake_r, selectors.EVENT_READ, _WAKE)
+            if selector is None:
+                selector = _mod._accept_selector(sock, wake_r, _WAKE)
             while not self._stop.is_set():
                 wait = _ACCEPT_POLL_S
                 if self._auth_stage:
@@ -598,11 +605,11 @@ class LocalControlClient:
         total, sent, view = len(frame), 0, None
         while sent < total:
             if sent and deadline is None:
-                deadline = time.monotonic() + getattr(self, "_timeout_s", 60.0)
+                deadline = dl if (dl := getattr(self, "_req_deadline", None)) is not None else (time.monotonic() + getattr(self, "_timeout_s", 60.0))
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0: raise TimeoutError("control write timeout")
-                sock.settimeout(max(0.001, rem)); self._sock_timeout_dirty = True
+                sock.settimeout(rem); self._sock_timeout_dirty = True
             chunk = frame if (sent == 0 and total <= 65536) else (view := view or memoryview(frame))[sent:sent + 65536]
             try: written = sock.send(chunk)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -621,30 +628,22 @@ class LocalControlClient:
             if sock is None: raise ConnectionError("client closed")
             try:
                 expected_id = (True, message["id"]) if "id" in message else (False, None)
+                req_start = time.monotonic(); req_dl = req_start + self._timeout_s
                 if unix is not None:
-                    deadline = time.monotonic() + self._timeout_s
                     sock.settimeout(self._timeout_s)
-                    try: self._send_encoded(sock, encoded, track_first=track_first, deadline=deadline)
+                    try: self._send_encoded(sock, encoded, track_first=track_first, deadline=req_dl)
                     except OSError as exc:
-                        if not isinstance(exc, TimeoutError):
-                            refusal = _pending_refusal(sock)
-                            if refusal is not None: raise refusal from None
+                        if not isinstance(exc, TimeoutError) and (refusal := _pending_refusal(sock)) is not None: raise refusal from None
                         raise
-                    return _mod._read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id)
-                req_start = time.monotonic()
-                if self._sock_timeout_dirty:
-                    sock.settimeout(self._timeout_s); self._sock_timeout_dirty = False
-                init_dl = (req_start + self._timeout_s) if len(encoded) > 32768 else None
-                deadline = self._send_encoded(sock, encoded, track_first=track_first, deadline=init_dl)
+                    return _mod._read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=req_dl, expected_id=expected_id)
+                if getattr(self, "_sock_timeout_dirty", False): sock.settimeout(self._timeout_s); self._sock_timeout_dirty = False
+                self._req_deadline = req_dl
+                try: deadline = self._send_encoded(sock, encoded, track_first=track_first, deadline=(req_dl if len(encoded) > 32768 else None))
+                finally: self._req_deadline = None
                 rbuf = getattr(self, "_rbuf", None)
                 if rbuf is None: rbuf = self._rbuf = bytearray()
-                req_dl = req_start + self._timeout_s
-                if deadline is None and (time.monotonic() - req_start) > 0.05 * self._timeout_s:
-                    deadline = req_dl
-                reply, r_dirty = _mod._read_frame_fast(
-                    sock, rbuf, max_bytes=self._max_frame_bytes, timeout_s=self._timeout_s,
-                    deadline=deadline, fallback_deadline=req_dl,
-                )
+                if deadline is None and (time.monotonic() - req_start) > 0.05 * self._timeout_s: deadline = req_dl
+                reply, r_dirty = _mod._read_frame_fast(sock, rbuf, max_bytes=self._max_frame_bytes, timeout_s=self._timeout_s, deadline=deadline, fallback_deadline=req_dl)
                 if r_dirty: self._sock_timeout_dirty = True
                 return _mod._check_reply(reply, expected_id)
             except BaseException:

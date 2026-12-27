@@ -309,9 +309,9 @@ class Blackboard:
             self._require_lease(getattr(lease, "author", None), lease)
             if not isinstance(labels, int) or not 0 < labels < 2**63:
                 raise BlackboardError(E_BB_SCHEMA, "invalid taint")
-            self.conn.execute("INSERT INTO bb_taint(entry_id,labels,at_ms) VALUES (?,?,?)",
-                              (entry_id, int(labels), self._clock()))
-            self._undo[-1].append(("db_taint", entry_id))
+            taint_id = self.conn.execute("INSERT INTO bb_taint(entry_id,labels,at_ms) VALUES (?,?,?)",
+                                         (entry_id, int(labels), self._clock())).lastrowid
+            self._undo[-1].append(("db_taint", entry_id, taint_id))
 
     def readers_of(self, entry_id):
         with self._lock:

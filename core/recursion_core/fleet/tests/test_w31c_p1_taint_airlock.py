@@ -338,8 +338,8 @@ class CommittedTaintTests(unittest.TestCase):
                     self.assert_tool_output(lock, board)
 
     def test_detached_quarantine_keeps_committed_taint_after_sqlite_fault(self):
-        for query in ("ROLLBACK TO", "OFFSET"):
-            with self.subTest(query=query), bb.Blackboard() as board:
+        for targets in (("ROLLBACK TO",), ("RELEASE", "ROLLBACK"), ("ROLLBACK TO", "ROLLBACK")):
+            with self.subTest(targets=targets), bb.Blackboard() as board:
                 lock = air.TaintAirlock()
                 system = board.issue_lease("host:security")
                 r = board.append("fact", system.author, {}, lease=system, taint_labels=air.TOOL_OUTPUT)
@@ -347,19 +347,23 @@ class CommittedTaintTests(unittest.TestCase):
                 statements, interrupted = [], []
 
                 def interrupt_once():
-                    if not interrupted and statements and query in statements[-1].upper():
+                    if (len(interrupted) < len(targets) and statements
+                            and statements[-1].startswith(targets[len(interrupted)])):
                         interrupted.append(statements[-1])
                         return 1
                     return 0
 
                 cause = KeyboardInterrupt()
-                error = KeyboardInterrupt if query == "OFFSET" else sqlite3.OperationalError
-                with self.assertRaises(error) as caught, board.transaction():
+
+                def fail_append(*args, **kwargs):
+                    board.conn.set_progress_handler(interrupt_once, 1)
+                    raise cause
+
+                with self.assertRaises(sqlite3.OperationalError) as caught, board.transaction():
                     board.record_taint(s, air.UNTRUSTED_REPO, lease=system)
                     board.conn.set_trace_callback(statements.append)
-                    board.conn.set_progress_handler(interrupt_once, 1)
                     try:
-                        with mock.patch.object(board, "append", side_effect=cause):
+                        with mock.patch.object(board, "append", side_effect=fail_append):
                             lock.quarantine_tainted_entry(
                                 board, r, labels=air.UNTRUSTED_WEB, system_lease=system,
                                 agent_contexts={"agent:a": (r,)},
@@ -367,13 +371,16 @@ class CommittedTaintTests(unittest.TestCase):
                     finally:
                         board.conn.set_progress_handler(None, 0)
                         board.conn.set_trace_callback(None)
-                        self.assertEqual(len(interrupted), 1)
-                        self.assertEqual(board.conn.in_transaction, query == "OFFSET")
-                if query == "OFFSET":
-                    self.assertIs(caught.exception, cause)
-                else:
-                    self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
-                    self.assertIs(caught.exception.__context__, cause)
+                        self.assertEqual(len(interrupted), len(targets))
+                        self.assertEqual(board.conn.in_transaction, len(targets) == 2)
+                self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                self.assertIs(caught.exception.__context__, cause)
+                self.assertFalse(board.conn.in_transaction)
+                self.assertEqual(board._undo, [])
+                self.assertEqual(board._deferred_undo, [])
+                self.assertEqual(board.effective_taint(r), air.TOOL_OUTPUT)
+                self.assertEqual(board.effective_taint(s), 0)
+                self.assertEqual(board.agent_taint("agent:a"), air.TOOL_OUTPUT)
                 self.assert_tool_output(lock, board)
 
     def check_matching_provisional_taint(self, lock, a, b, pre):

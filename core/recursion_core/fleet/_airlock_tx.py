@@ -35,29 +35,22 @@ def _retain_detached(air, board, candidates):
         cutoff = None
         if board._depth and board.conn.in_transaction:
             outer_inserted = {k for f in board._undo for op, k, *_ in f if op == "inserted"}
-            outer_taints = sum(1 for f in board._undo for op, *_ in f if op == "db_taint")
-            if outer_taints:
-                with suppress(sqlite3.Error):
-                    row = board.conn.execute(
-                        "SELECT taint_id FROM bb_taint ORDER BY taint_id DESC LIMIT 1 OFFSET ?",
-                        (outer_taints,),
-                    ).fetchone()
-                    cutoff = row[0] if row is not None else 0
+            outer_taint_ids = [rest[0] for f in board._undo for op, _, *rest in f
+                               if op == "db_taint" and rest and rest[0] is not None]
+            if outer_taint_ids:
+                cutoff = min(outer_taint_ids) - 1
         else:
             outer_inserted = set()
         masks = {}
 
         def committed(item):
-            if item in outer_inserted:
+            if item in outer_inserted or cutoff == 0:
                 return 0
             if item not in masks:
                 masks[item] = 0
                 with suppress(BlackboardError, sqlite3.Error):
                     if cutoff is None:
                         masks[item] = board.effective_taint(item)
-                    elif cutoff == 0:
-                        if board.conn.execute("SELECT 1 FROM bb_entry WHERE entry_id=?", (item,)).fetchone() is None:
-                            return 0
                     else:
                         for (mask,) in board.conn.execute(
                             """WITH RECURSIVE a(id) AS (

@@ -41,7 +41,7 @@ calls. The frozen M1 `RouteCapabilityDescriptor@1` schema is unchanged.
 ## Deferred
 
 - **D-RP2-1.** AT1 closes on the fake driver. Codex App Server
-  `start → send → observe → cancel` is a separate follow-up cell, not
+  `start -> send -> observe -> cancel` is a separate follow-up cell, not
   this slice. `CODEX_APP_SERVER_PROOF["status"]` is `skipped` and
   `live_calls` is false. That cell is gated on Lucas confirming
   existing authorized access (no new spend, no borrowed tokens). There

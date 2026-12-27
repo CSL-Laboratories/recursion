@@ -1,34 +1,47 @@
 # Control MCP server (lane MCP)
 
-An MCP client spawns `python -m recursion_core.control.mcp` and drives Recursion's run verbs through it.
-The server speaks MCP over its stdin and stdout and forwards every tool call to the daemon's owner-only
-control socket, the same socket and client (`control/client.py`) the control CLI uses. It has no Stop
-path of its own: the stop tool forwards to `run.stop` and answers what it answered.
+An MCP client spawns `python -m recursion_core.control.mcp` and speaks MCP over stdin
+and stdout. The server connects to the local daemon over a Unix socket or authenticated
+loopback. Its Stop tool forwards `run.stop` to the daemon.
 
-This is the lane's first slice. What it covers and what it does not:
+The server supports the following protocol and tools.
 
 | | In this slice | Not yet |
 |---|---|---|
 | Protocol | revision `2025-06-18` (the legacy era) | `2026-07-28` with `server/discover`, the `_meta` envelope and Tasks |
-| Tools | the four run tools of `control/mcp_tools.py`, unchanged | the tool table projected from the method table; session and other verbs |
-| Caller | the daemon's same-user rule, as for the CLI | caller tokens, scopes, a failed-auth limit (lane CONTROL's interface; how a client gets and loses its token is not decided) |
+| Tools | Four legacy run tools plus orchestration, harness and plugin tools when extensions are enabled | Automatic projection of the entire method table |
+| Caller | Local endpoint checks and an optional verified lineage grant | General token management for clients |
 | Entry | this module entry | a registered `recursion mcp` command |
 | Checked against | scripted clients in the tests and the fixtures below | a real MCP client product, or a conformance tool: none was run |
 
 ## Starting
 
-The process takes no arguments. Before it reads anything from stdin it runs the socket check
-(`socket_check.py`): the platform has the Unix transport; the socket path is absolute; its folder
-exists, is a real folder of this user with mode 0700 or narrower; the socket exists, is a socket of
-this user with mode 0600 or narrower; and one read (`run.list`, `limit: 1`) gets an answer in the control
-API's shape, which also proves the listener runs as this user and admits this process (a process inside a
-run unit is not admitted). It proves the socket is sound and answered, not which program answered. If any
-step fails it writes one JSON line to stderr, `{"code": "socket_check_failed", "reason": ..., "detail": ...}`,
-nothing to stdout, and exits 1. The folder and socket steps are repeated before every forwarded call.
+`python -m recursion_core.control.mcp [--socket <path>] [--lineage-file <path>]`
 
-Exit statuses: 0 when the client ends stdin (once the answers owed have been read) or stdout fails; 1 when
-the socket check fails; 2 for an argument; 3 for an unexpected error while serving (one JSON line,
-`internal_error`); 130 when interrupted. An answer is never dropped, so a client that ends stdin and stops
+By default the server checks the local endpoint before reading stdin. To select a
+running `local-serve` instance, set `RECURSION_LOCAL_ENDPOINT` to the absolute
+`endpoint_path` from its readiness JSON. Windows normally uses the authenticated
+loopback descriptor `control.endpoint.json`. macOS normally uses `control.sock`.
+On Linux without an explicit local endpoint the server checks the conventional
+Unix socket. An explicit `--socket` overrides the environment's endpoint selection.
+
+On the conventional Unix path, `socket_check.py` requires an absolute path, a
+user-owned directory with mode 0700 or narrower and a user-owned socket with mode
+0600 or narrower. The startup probe calls `run.list` with `limit: 1`.
+
+`--lineage-file` supplies a caller grant that the server verifies before connecting.
+If `RECURSION_MCP_LINEAGE_FILE` is also set, the paths must agree. A failed check
+writes one JSON diagnostic with code `socket_check_failed` to stderr, with no stdout.
+
+`extension_tools.py` enables extensions by default on authenticated loopback.
+For a Unix socket it looks for a trusted marker beside the socket.
+`RECURSION_MCP_EXTENSIONS=1` or `RECURSION_MCP_EXTENSIONS=0` overrides that choice.
+Use `tools/list` after initialization to see the available tools.
+
+The server exits 0 after EOF on stdin and delivery of outstanding replies, or if stdout
+fails. Exit 1 indicates an endpoint or grant failure, 2 invalid arguments, 3 an unexpected
+serving error (`internal_error` on stderr), and 130 an interrupt.
+An answer is never dropped, so a client that ends stdin and stops
 reading stdout without shutting it keeps the process until it reads again or stdout fails.
 Ending stdin never stops a run: admitted calls finish and are answered, and the runs go on. The process
 reads fd 0 and writes fd 1 and fd 2 directly (`stdio.py`): nothing is buffered in `sys.stdout` or

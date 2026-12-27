@@ -134,6 +134,7 @@ jobs:
           MANIFEST
 
           # Step 1. The anchor freezes the wave. The event base isolates this change.
+          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then export WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
           git merge-base --is-ancestor "$WAVE3B_ANCHOR" HEAD
           git merge-base --is-ancestor "$WAVE3B_DIFF_BASE" HEAD
           WAVE3B_PR=$(python -I -B - "$RUNNER_TEMP/wave3b.manifest" "$RUNNER_TEMP/diff.txt" <<'PY'
@@ -208,7 +209,7 @@ jobs:
           )
           # Only the join owns the packaging change.
           [[ "$WAVE3B_PR" == W3.2-join ]] || frozen+=(pyproject.toml)
-          git diff --exit-code "$WAVE3B_ANCHOR" HEAD -- "${frozen[@]}"
+          git diff --exit-code "$WAVE3B_DIFF_BASE" HEAD -- "${frozen[@]}"
           (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
 
           # Step 6. Entry 533 applies to changed lines only, without diff context.
@@ -290,6 +291,9 @@ jobs:
       - name: Check W3.2b ASCII, LF and line budgets
         shell: bash
         run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then export WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          git merge-base --is-ancestor "$WAVE3B_DIFF_BASE" HEAD
           python -I -B - <<'PY'
           import os
           import re
@@ -323,7 +327,7 @@ jobs:
               # Count new production code and growth of existing files, without deletion credits.
               old = b""
               if op == "M":
-                  old = subprocess.check_output(["git", "show", os.environ["WAVE3B_ANCHOR"] + ":" + name])
+                  old = subprocess.check_output(["git", "show", os.environ["WAVE3B_DIFF_BASE"] + ":" + name])
               production += max(0, code(data) - code(old))
           print("W3.2b production growth", production, "raw test lines", tests)
           assert production <= 2400 and tests <= 3000

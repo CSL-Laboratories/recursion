@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from unittest.mock import patch
 import unittest
@@ -458,6 +459,8 @@ class SupervisoryWorkspace(unittest.TestCase):
             self.assertEqual(bridge._hem05._rows["human:reader"], ([11000], None))
 
     def test_desktop_card_round_trip(self):
+        if shutil.which("node") is None:
+            self.skipTest("node is required for desktop card round-trip")
         pid, now = "human:reader", 10
         registry = principal_registry.PrincipalRegistry()
         verifier = None

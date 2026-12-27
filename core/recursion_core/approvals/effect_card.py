@@ -544,7 +544,7 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
 
 def validate_gain_cost_options(options, *, on_plane_b=None) -> list[dict]:
     assert_no_banned_affordances(options, on_plane_b=on_plane_b, options=True)
-    require = functools.partial(_check, code="E_CARD_UNSOURCED_FIELD", on_plane_b=on_plane_b, detail="gain or cost")
+    require = lambda ok: _check(ok, "E_CARD_UNSOURCED_FIELD", on_plane_b, "gain or cost")
     require(type(options) is list and 2 <= len(options) <= 4)
     for option in options:
         require(type(option) is dict and option.keys() == {"option_id", "gain", "cost", "params_digest"})
@@ -583,7 +583,7 @@ def narration_forged(*models) -> bool:
 
 def validate_card_narration(payload, *, on_plane_b=None) -> None:
     assert_no_banned_affordances(payload, on_plane_b=on_plane_b)
-    require = functools.partial(_check, code="E_EFFECT_CARD_NARRATION_FORGED", on_plane_b=on_plane_b, detail="narration")
+    require = lambda ok: _check(ok, "E_EFFECT_CARD_NARRATION_FORGED", on_plane_b, "narration")
     require(type(payload) is dict and type(payload.get("gate", {})) is dict)
     effect = payload.get("effect", payload)
     require(payload.get("options") or type(effect) is dict and effect.get("action")

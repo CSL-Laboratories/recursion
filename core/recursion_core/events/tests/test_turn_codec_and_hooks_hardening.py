@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,6 +33,32 @@ class _HooksStub:
 
 
 class TestEventsHardening(unittest.TestCase):
+    def test_turnlog_lookup_during_unbind_and_replace(self) -> None:
+        """Closing a detached handle must serialize mutations but allow concurrent lookups."""
+        for replace in (False, True):
+            with self.subTest(replace=replace), ThreadPoolExecutor(max_workers=1) as pool:
+                hooks_obj = _HooksStub()
+                looked_up = []
+
+                def close() -> None:
+                    self.assertTrue(eh._TURNLOG_OP_LOCK.locked())
+                    looked_up.append(pool.submit(eh.turnlog_of, hooks_obj).result(timeout=2.0))
+
+                original = SimpleNamespace(close=close)
+                replacement = SimpleNamespace(close=lambda: None)
+                with patch.object(eh, "open_turnlog", side_effect=[original, replacement]):
+                    eh.bind_turnlog(hooks_obj, Path.cwd())
+                    try:
+                        if replace:
+                            eh.bind_turnlog(hooks_obj, Path.cwd(), replace=True)
+                        else:
+                            eh.unbind_turnlog(hooks_obj)
+                        self.assertEqual(looked_up, [None])
+                        self.assertIs(eh.turnlog_of(hooks_obj), replacement if replace else None)
+                    finally:
+                        eh.unbind_turnlog(hooks_obj)
+
+    @unittest.skipIf(tl.fcntl is None and tl.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking")
     def test_unbind_turnlog_no_deadlock_with_callback_lookup(self) -> None:
         """unbind_turnlog must release _TURNLOG_LOCK before joining the writer thread."""
         hooks_obj = _HooksStub()
@@ -44,7 +71,7 @@ class TestEventsHardening(unittest.TestCase):
 
             def on_settle(_seq: int) -> None:
                 entered.set()
-                release.wait(2.0)
+                self.assertTrue(release.wait(5.0), "callback was not released")
                 looked_up.append(eh.turnlog_of(hooks_obj))
 
             ticket = tl.EffectTicket(on_settle)
@@ -57,25 +84,35 @@ class TestEventsHardening(unittest.TestCase):
                 )
                 append_done.set()
 
-            t_append = threading.Thread(target=do_append, daemon=True)
-            t_append.start()
-            self.assertTrue(entered.wait(2.0), "callback did not start")
-
             unbind_done = threading.Event()
 
             def do_unbind() -> None:
                 eh.unbind_turnlog(hooks_obj)
                 unbind_done.set()
 
+            t_append = threading.Thread(target=do_append, daemon=True)
             t_unbind = threading.Thread(target=do_unbind, daemon=True)
-            t_unbind.start()
-            threading.Event().wait(0.05)
-            release.set()
+            try:
+                t_append.start()
+                self.assertTrue(entered.wait(2.0), "callback did not start")
+                t_unbind.start()
+                with log._cond:
+                    self.assertTrue(log._cond.wait_for(lambda: log._closing, timeout=2.0), "close did not start")
+                release.set()
 
-            self.assertTrue(unbind_done.wait(2.0), "DEADLOCK: unbind_turnlog hung while callback called turnlog_of")
-            self.assertTrue(append_done.wait(2.0), "append_turn hung")
-            self.assertEqual(len(looked_up), 1)
-            self.assertIsNone(eh.turnlog_of(hooks_obj))
+                self.assertTrue(unbind_done.wait(2.0), "unbind_turnlog hung during callback lookup")
+                self.assertTrue(append_done.wait(2.0), "append_turn hung")
+                self.assertIsNone(ticket.error)
+                self.assertEqual(looked_up, [None])
+                self.assertIsNone(eh.turnlog_of(hooks_obj))
+            finally:
+                release.set()
+                for thread in (t_append, t_unbind):
+                    if thread.ident is not None:
+                        thread.join(2.0)
+                # Do not block cleanup on the operation lock if unbind itself deadlocked.
+                if not t_unbind.is_alive():
+                    eh.unbind_turnlog(hooks_obj)
 
     def test_turn_codec_rejects_lone_and_paired_surrogates(self) -> None:
         """turn_codec must reject UTF-16 surrogates in both values and object keys."""

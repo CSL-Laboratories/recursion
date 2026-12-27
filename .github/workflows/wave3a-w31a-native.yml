@@ -142,15 +142,15 @@ jobs:
               assert not delta, f"expected 36A + 0M, differences {sorted(delta)}"
           assert not list(Path(".").rglob("target"))
           crate_limits = {
-              "csl-ring-verus": 1500,
+              "csl-ring-verus": 1880,
               "csl-ffi-kani": 1000,
-              "csl-crypto-jcs": 1300,
-              "csl-recursion-native": 1000,
+              "csl-crypto-jcs": 2200,
+              "csl-recursion-native": 1350,
           }
           limits = {
               "csl-ring-verus": {
                   "lib.rs": 60, "ring_state.rs": 520, "capability_lattice.rs": 360,
-                  "escrow_ledger.rs": 340, "wire_bounds.rs": 220,
+                  "escrow_ledger.rs": 340, "wire_bounds.rs": 220, "rsl_fence.rs": 380,
               },
               "csl-ffi-kani": {
                   "lib.rs": 40, "shm_view.rs": 360, "frame_codec.rs": 330, "lz4_bounded.rs": 270,
@@ -158,15 +158,24 @@ jobs:
               "csl-crypto-jcs": {
                   "lib.rs": 40, "jcs.rs": 480, "cbor.rs": 330,
                   "ed25519_strict.rs": 280, "blake3_crc32c.rs": 170,
+                  "bao_iblt.rs": 480, "dsse_multisig.rs": 420,
               },
               "csl-recursion-native": {
-                  "lib.rs": 100, "py_ring.rs": 320, "py_jcs.rs": 220, "py_crypto.rs": 220, "alloc_guard.rs": 140,
+                  "lib.rs": 120, "py_ring.rs": 320, "py_jcs.rs": 380, "py_crypto.rs": 260, "alloc_guard.rs": 140,
               },
           }
           subtotals = dict.fromkeys(crate_limits, 0)
           tests = fuzz = 0
-          for name in sorted(expected):
-              path = Path(name)
+          paths = {Path(name) for name in expected}
+          paths.update(Path("native/crates").rglob("*.rs"))
+          paths.update(Path("native/fuzz").rglob("*.rs"))
+          paths.update(Path("tests/native_parity").glob("*.py"))
+          benches = Path("native/benches_gungraun")
+          if benches.exists():
+              assert benches.is_dir(), benches
+              paths.update(path for path in benches.rglob("*") if path.is_file())
+          for path in sorted(paths):
+              name = path.as_posix()
               raw = path.read_bytes()
               assert raw.isascii() and raw.endswith(b"\n") and b"\r" not in raw, name
               lines = raw.splitlines()
@@ -175,22 +184,30 @@ jobs:
                   body = raw.split(b"#[cfg(test)]", 1)[0].splitlines()
                   code = sum(bool(line.strip()) and not line.lstrip().startswith(b"//") for line in body)
                   if name.startswith("native/crates/"):
+                      assert len(path.parts) == 5 and path.parts[3] == "src", name
                       crate = path.parts[2]
+                      assert crate in limits and path.name in limits[crate], name
                       assert code <= limits[crate][path.name], (name, code)
                       subtotals[crate] += code
-                  else:
+                  elif name.startswith("native/fuzz/"):
                       fuzz += code
-              if name.startswith("tests/"):
+                  elif path == benches / "src/lib.rs":
+                      assert code <= 40, (name, code)
+                  else:
+                      assert path.parent == benches / "benches" and code <= 380, (name, code)
+              elif benches in path.parents:
+                  assert path == benches / "Cargo.toml" and len(lines) <= 40, name
+              elif name.startswith("tests/native_parity/"):
                   tests += len(lines)
-              if name.endswith("_native_dispatch.py"):
+              elif name.endswith("_native_dispatch.py"):
                   code = sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in lines)
-                  assert code <= 250 and len(lines) <= 400
+                  assert code <= 380 and len(lines) <= 550
           for crate, subtotal in subtotals.items():
               assert subtotal <= crate_limits[crate], (crate, subtotal)
           production = sum(subtotals.values())
-          assert 3200 <= production <= 4800, production
+          assert 3200 <= production <= 6500, production
           assert fuzz <= 480, fuzz
-          assert 900 <= tests + fuzz <= 2200, tests + fuzz
+          assert 900 <= tests + fuzz <= 3000, tests + fuzz
           PY
       - name: Check verifier and allocator isolation
         run: |
@@ -421,9 +438,6 @@ jobs:
               "test_validated_recovers_from_transient_torn_header",
               "test_validated_copy_retries_once_and_dies",
               "test_leases_zero_copy_and_ordered_release",
-              # Only the Python path checks seals before publishing the tail.
-              # test_ring_dispatch_descriptor_and_seals covers the native post-check.
-              "test_seal_drift_after_map",
           }
           names = unittest.defaultTestLoader.getTestCaseNames(WireTests)
           assert pure_only < set(names)

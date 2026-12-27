@@ -30,10 +30,13 @@ Linux, macOS or NTFS is refused everywhere, so a branch built on one host publis
 
 from __future__ import annotations
 
+import re
+
 MAX_NAME_CHARS = 4096
 MAX_DEPTH = 128
 MAX_COMPONENT_CHARS = 255
 ROOT = "/"
+_FORBIDDEN = re.compile(r'[<>"|?*]')
 
 _DEVICES = frozenset(
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
@@ -65,32 +68,32 @@ def is_device(component: str) -> bool:
 
 def check_component(component, name="") -> str:
     """Refuse one component that is not portable. Returns it unchanged."""
-    shown = _shown(name or component)
     if type(component) is not str:
         raise NameRefused("type", "a component must be a str, not %s" % _shown(component))
+    source = name or component
     if component == "":
-        raise NameRefused("empty_component", "%s has an empty component" % shown)
-    for ch in component:
-        if not " " <= ch <= "~":
-            raise NameRefused("control", "%s holds a character outside printable ASCII" % shown)
+        raise NameRefused("empty_component", "%s has an empty component" % _shown(source))
+    if not component.isascii() or not component.isprintable():
+        raise NameRefused("control", "%s holds a character outside printable ASCII" % _shown(source))
     if "\\" in component:
-        raise NameRefused("backslash", "%s holds a backslash" % shown)
+        raise NameRefused("backslash", "%s holds a backslash" % _shown(source))
     if "/" in component:
-        raise NameRefused("empty_component", "%s: a component holds no slash" % shown)
+        raise NameRefused("empty_component", "%s: a component holds no slash" % _shown(source))
     if component in (".", ".."):
-        raise NameRefused("traversal", "%s has a %r component" % (shown, component))
+        raise NameRefused("traversal", "%s has a %r component" % (_shown(source), component))
     if len(component) > MAX_COMPONENT_CHARS:
-        raise NameRefused("component_length", "%s has a component over %d characters" % (shown, MAX_COMPONENT_CHARS))
+        raise NameRefused("component_length", "%s has a component over %d characters" %
+                          (_shown(source), MAX_COMPONENT_CHARS))
     if "::" in component:
-        raise NameRefused("ads_stream", "%s uses NTFS stream syntax" % shown)
+        raise NameRefused("ads_stream", "%s uses NTFS stream syntax" % _shown(source))
     if ":" in component:
-        raise NameRefused("colon", "%s holds a colon (a stream or a drive)" % shown)
-    if any(ch in '<>"|?*' for ch in component):
-        raise NameRefused("forbidden", "%s holds a Windows-forbidden character" % shown)
+        raise NameRefused("colon", "%s holds a colon (a stream or a drive)" % _shown(source))
+    if _FORBIDDEN.search(component):
+        raise NameRefused("forbidden", "%s holds a Windows-forbidden character" % _shown(source))
     if is_device(component):
-        raise NameRefused("device", "%s names a Windows device" % shown)
+        raise NameRefused("device", "%s names a Windows device" % _shown(source))
     if component[-1] in ". " and component not in (".", ".."):
-        raise NameRefused("trailing", "%s has a component ending in a dot or a space" % shown)
+        raise NameRefused("trailing", "%s has a component ending in a dot or a space" % _shown(source))
     return component
 
 
@@ -102,9 +105,8 @@ def canonical(name) -> str:
         raise NameRefused("empty", "a virtual name is never empty")
     if len(name) > MAX_NAME_CHARS:
         raise NameRefused("length", "a virtual name is at most %d characters" % MAX_NAME_CHARS)
-    for ch in name:
-        if not " " <= ch <= "~":
-            raise NameRefused("control", "%s holds a character outside printable ASCII" % _shown(name))
+    if not name.isascii() or not name.isprintable():
+        raise NameRefused("control", "%s holds a character outside printable ASCII" % _shown(name))
     if name.startswith("\\\\") or (name.startswith("//") and not name.startswith("///")):
         raise NameRefused("unc", "%s is a UNC path" % _shown(name))
     if "\\" in name:
@@ -158,11 +160,16 @@ def case_key(name) -> str:
 
 def check_case_unique(names) -> None:
     """Refuse two different spellings of one name (``case_conflict``), directories included."""
+    _case_index(names)
+
+
+def _case_index(names) -> dict:
     seen = {}
     for name in names:
-        prefixes = ancestors(name) + (canonical(name),)
+        prefixes = ancestors(name) + (name,)  # ancestors already validates the full name
         for spelled in prefixes:
             key = spelled.lower()
             other = seen.setdefault(key, spelled)
             if other != spelled:
                 raise NameRefused("case_conflict", "%s and %s differ only in case" % (_shown(other), _shown(spelled)))
+    return seen

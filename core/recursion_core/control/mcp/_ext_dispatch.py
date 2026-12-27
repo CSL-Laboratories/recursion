@@ -469,15 +469,29 @@ class ExternalMcpBridge:
         records: list[dict[str, Any]] = []
         instream = outstream = None
         terminate_before_close: Callable[[], None] | None = None
-        tear_down: Callable[[], None] = lambda: None
+        tear_down: Callable[[], None] | None = None
+        teardown_lock = threading.Lock()
         client: McpClient | None = None
         deadline_lock = threading.Lock()
         finished = False
+        closing_out = False
         hard_timed_out = threading.Event()
         active_call: list[Any] = []
         timer: threading.Timer | None = None
 
+        def _tear_down_once() -> None:
+            nonlocal tear_down
+            with teardown_lock:
+                if tear_down is None:
+                    return
+                closer, tear_down = tear_down, None
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - teardown stays non-throwing
+                    pass
+
         def _timeout_reply() -> dict[str, Any]:
+            hard_timed_out.set()  # the client's own timeout may beat the watchdog
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": "call_timeout",
                 "detail": f"external MCP call exceeded absolute deadline ({deadline_s:.3f}s)",
@@ -494,23 +508,28 @@ class ExternalMcpBridge:
 
         def _on_hard_deadline() -> None:
             with deadline_lock:
-                if finished:
-                    return
-                hard_timed_out.set()
-                in_flight = active_call[0] if active_call else None
-                cur_client, stopper = client, terminate_before_close
-            for fn in (stopper, getattr(in_flight, "abandon", None), getattr(cur_client, "close", None)):
+                callbacks = ()
+                should_tear_down = False
+                if not finished:
+                    should_tear_down = True
+                    hard_timed_out.set()
+                    in_flight = active_call[0] if active_call else None
+                    callbacks = (terminate_before_close, getattr(in_flight, "abandon", None), getattr(client, "close", None))
+                elif closing_out:
+                    should_tear_down = True
+            for fn in callbacks:
                 if callable(fn):
                     try:
                         fn()
                     except Exception:  # noqa: BLE001 - watchdog stays non-throwing
                         pass
+            if target.transport == "pipe" and should_tear_down:
+                _tear_down_once()
 
         def _commit_ok(reply: dict[str, Any]) -> dict[str, Any]:
             nonlocal finished
             with deadline_lock:
                 if hard_timed_out.is_set() or time.monotonic() >= hard_deadline:
-                    hard_timed_out.set()
                     return _timeout_reply()
                 finished = True
             return reply
@@ -520,7 +539,6 @@ class ExternalMcpBridge:
             client = McpClient(instream, outstream, on_record=records.append)
             rem = hard_deadline - time.monotonic()
             if rem <= 0:
-                hard_timed_out.set()
                 return _timeout_reply()
             timer = threading.Timer(rem, _on_hard_deadline)
             timer.daemon = True
@@ -528,7 +546,6 @@ class ExternalMcpBridge:
             client.open(deadline_s=rem)
             rem = hard_deadline - time.monotonic()
             if rem <= 0 or hard_timed_out.is_set():
-                hard_timed_out.set()
                 return _timeout_reply()
             if action == "list_tools":
                 listed = client.list_tools(deadline_s=rem)
@@ -577,21 +594,23 @@ class ExternalMcpBridge:
         finally:
             with deadline_lock:
                 finished = True
-            if timer is not None:
-                timer.cancel()
             for fn in (terminate_before_close, getattr(client, "close", None)):
                 if callable(fn):
                     try:
                         fn()
                     except Exception:  # noqa: BLE001 - teardown stays non-throwing
                         pass
+            # A stalled writer owns the buffer lock. Release its peer first on timeout,
+            # and keep the watchdog armed through normal EOF in case the writer stalls.
+            if target.transport == "pipe" and hard_timed_out.is_set():
+                _tear_down_once()
+            with deadline_lock:
+                closing_out = True
             _clean_stream(outstream)
-            try:
-                tear_down()
-            except Exception:  # noqa: BLE001 - teardown stays non-throwing
-                pass
-            finally:
-                _clean_stream(instream)
+            if timer is not None:
+                timer.cancel()
+            _tear_down_once()
+            _clean_stream(instream)
 
 
 class ExtensionRuntime:

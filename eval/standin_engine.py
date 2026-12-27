@@ -60,12 +60,13 @@ def _plain_above(name):
     return True
 
 
-def write_files(files):
+def write_files(files, modes=None):
     """Deletions first, then the files written, so a file replaced by a folder (or the reverse) is laid out
     whatever the order of the plan; what stands in a written path's way is removed, a link never followed."""
     good = {}
     for name, content in (files or {}).items():
-        if name.startswith("/") or ".." in name.split("/") or posixpath.normpath(name) != name:
+        if (not name or name == "." or name.startswith("/") or ".." in name.split("/")
+                or any(c in name for c in ("\0", "\\", ":")) or posixpath.normpath(name) != name):
             emit(type="system", subtype="stand_in_bad_path", path=name)
             continue
         good[name] = content
@@ -80,13 +81,15 @@ def write_files(files):
             above = "/".join(parts[:i])
             if os.path.islink(above) or (os.path.lexists(above) and not os.path.isdir(above)):
                 _remove(above)
-        if os.path.islink(name) or os.path.isdir(name):
+        if os.path.lexists(name):
             _remove(name)
         folder = os.path.dirname(name)
         if folder:
             os.makedirs(folder, exist_ok=True)
-        with open(name, "w", encoding="utf-8") as handle:
+        with open(name, "x", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
+        if modes is not None:
+            os.chmod(name, modes.get(name, 0o644))
 
 
 def main():
@@ -141,7 +144,7 @@ def main():
              result="stand-in engine: gave up without changing anything")
         return 1
     if behaviour == "solve":
-        write_files(plan.get("solution"))
+        write_files(plan.get("solution"), plan.get("modes"))
     elif behaviour == "wrong":
         write_files(plan.get("wrong"))
     result = {"type": "result", "subtype": "success", "is_error": False,

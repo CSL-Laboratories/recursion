@@ -27,6 +27,19 @@ from recursion_core.control_transport.unix import _transport_refusal
 UNAVAILABLE = "control_api_unavailable"
 
 
+def _accept_selector(sock: socket.socket, wake_r: socket.socket, wake: object) -> selectors.BaseSelector:
+    """Return a ready selector, closing it if either registration fails."""
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(sock, selectors.EVENT_READ, None)
+        selector.register(wake_r, selectors.EVENT_READ, wake)
+    except BaseException:
+        with contextlib.suppress(OSError, ValueError):
+            selector.close()
+        raise
+    return selector
+
+
 def _endpoint_fingerprint(info: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         info.get("transport"), info.get("path"), info.get("host"), info.get("port"),

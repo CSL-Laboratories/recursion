@@ -14,7 +14,7 @@ from typing import Any
 
 SCHEMA = "recursion-perf-bench/1"
 DEFAULT_RATIO_LIMIT = 1.10
-# Fast benches are ~100–160 us, so a 10% move is 10–16 us. 25 us sits above
+# Fast benches are ~100-160 us, so a 10% move is 10-16 us. 25 us sits above
 # paired-median jitter yet still flags a 40% move (40 us) on a 100 us bench.
 DEFAULT_ABSOLUTE_FLOOR_S = 25e-6
 
@@ -23,7 +23,20 @@ class CompareError(ValueError):
     """A report is missing, duplicated, or not a finite positive time."""
 
 
-def _reports(payload: dict[str, Any], label: str) -> dict[str, float]:
+def _finite(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CompareError(f"{label} is not a number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise CompareError(f"{label} is out of range") from exc
+    if not math.isfinite(number):
+        raise CompareError(f"{label} must be finite")
+    return number
+
+
+def report_medians(payload: dict[str, Any], label: str) -> dict[str, float]:
+    """Validate the report even when CI has no base to compare against."""
     if not isinstance(payload, dict):
         raise CompareError(f"{label} report is not an object")
     if payload.get("schema") != SCHEMA:
@@ -40,12 +53,12 @@ def _reports(payload: dict[str, Any], label: str) -> dict[str, float]:
             raise CompareError(f"{label} benchmark is missing a name")
         if name in found:
             raise CompareError(f"{label} benchmark {name} is duplicated")
-        median = row.get("median_s")
-        if isinstance(median, bool) or not isinstance(median, (int, float)):
-            raise CompareError(f"{label} benchmark {name} median_s is not a number")
-        if not math.isfinite(median) or median <= 0:
+        if row.get("unit", "s/op") != "s/op":
+            raise CompareError(f"{label} benchmark {name} must use s/op")
+        median = _finite(row.get("median_s"), f"{label} benchmark {name} median_s")
+        if median <= 0:
             raise CompareError(f"{label} benchmark {name} median_s must be positive")
-        found[name] = float(median)
+        found[name] = median
     return found
 
 
@@ -57,14 +70,16 @@ def compare_reports(
     absolute_floor_s: float = DEFAULT_ABSOLUTE_FLOOR_S,
 ) -> dict[str, Any]:
     """Return a JSON-ready report. Regressions are listed; nothing here fails CI."""
-    if not math.isfinite(ratio_limit) or ratio_limit <= 1:
-        raise CompareError("ratio limit must be a finite number greater than 1")
-    if isinstance(absolute_floor_s, bool) or not isinstance(absolute_floor_s, (int, float)):
-        raise CompareError("absolute floor must be a number of seconds")
-    if not math.isfinite(absolute_floor_s) or absolute_floor_s < 0:
+    ratio_limit = _finite(ratio_limit, "ratio limit")
+    if ratio_limit <= 1 or not math.isfinite((ratio_limit - 1) * 100):
+        raise CompareError("ratio limit must exceed 1 and yield a finite percentage")
+    absolute_floor_s = _finite(absolute_floor_s, "absolute floor")
+    if absolute_floor_s < 0:
         raise CompareError("absolute floor must be zero or a positive finite number")
-    base = _reports(baseline, "baseline")
-    head = _reports(candidate, "candidate")
+    base = report_medians(baseline, "baseline")
+    head = report_medians(candidate, "candidate")
+    if base.keys().isdisjoint(head):
+        raise CompareError("baseline and candidate have no benchmarks in common")
     rows: list[dict[str, Any]] = []
     regressions: list[dict[str, Any]] = []
     for name in sorted(set(base) | set(head)):
@@ -85,6 +100,8 @@ def compare_reports(
         ratio = head_s / base_s
         delta_s = head_s - base_s
         delta_pct = (ratio - 1.0) * 100.0
+        if ratio <= 0 or not math.isfinite(ratio) or not math.isfinite(delta_pct):
+            raise CompareError(f"benchmark {name} ratio or percentage is out of range")
         # Both gates are strict: equal to 10% or equal to the floor is not over it.
         over_ratio = ratio > ratio_limit
         over_floor = delta_s > absolute_floor_s
@@ -125,6 +142,9 @@ def job_exit_code(*, bench_ok: bool) -> int:
 
 
 def format_seconds(seconds: float) -> str:
+    seconds = _finite(seconds, "seconds")
+    if seconds < 0:
+        raise CompareError("seconds must be nonnegative")
     if seconds < 1e-3:
         return f"{seconds * 1e6:.1f} us"
     if seconds < 1:
@@ -132,7 +152,22 @@ def format_seconds(seconds: float) -> str:
     return f"{seconds:.3f} s"
 
 
+def display_text(value: str) -> str:
+    """Keep labels on one ASCII line without changing report keys."""
+    parts = []
+    for char in value:
+        if not char.isascii():
+            parts.append(ascii(char)[1:-1])
+        elif char.isalnum() or char in " ._/-":
+            parts.append(char)
+        else:
+            parts.append(f"\\x{ord(char):02x}")
+    return "".join(parts)
+
+
 def render_markdown(report: dict[str, Any], *, baseline_label: str, candidate_label: str) -> str:
+    baseline_label = display_text(baseline_label)
+    candidate_label = display_text(candidate_label)
     limit_pct = (report["ratio_limit"] - 1.0) * 100.0
     floor = format_seconds(report["absolute_floor_s"])
     lines = [
@@ -148,20 +183,21 @@ def render_markdown(report: dict[str, Any], *, baseline_label: str, candidate_la
         "|---|---:|---:|---:|---|",
     ]
     for row in report["rows"]:
-        base = "—" if row["baseline_s"] is None else format_seconds(row["baseline_s"])
-        head = "—" if row["candidate_s"] is None else format_seconds(row["candidate_s"])
+        base = "-" if row["baseline_s"] is None else format_seconds(row["baseline_s"])
+        head = "-" if row["candidate_s"] is None else format_seconds(row["candidate_s"])
         if row["delta_pct"] is None:
-            delta = "—"
+            delta = "-"
         else:
             delta = f"{row['delta_pct']:+.1f}% ({format_seconds(abs(row['delta_s']))})"
-        lines.append(f"| `{row['name']}` | {base} | {head} | {delta} | {row['status']} |")
+        name = display_text(row["name"])
+        lines.append(f"| `{name}` | {base} | {head} | {delta} | {row['status']} |")
     if not report["flagged"]:
         lines.extend(["", "No benchmark was slower than the threshold."])
     else:
         lines.extend(["", "Flagged regressions (warning only):"])
         for row in report["regressions"]:
             lines.append(
-                f"- `{row['name']}` {row['delta_pct']:+.1f}% "
+                f"- `{display_text(row['name'])}` {row['delta_pct']:+.1f}% "
                 f"({format_seconds(row['baseline_s'])} -> {format_seconds(row['candidate_s'])})"
             )
     lines.append("")
@@ -172,7 +208,7 @@ def warning_lines(report: dict[str, Any]) -> list[str]:
     lines = []
     for row in report["regressions"]:
         lines.append(
-            f"{row['name']} median is {row['delta_pct']:.1f}% slower than the PR base "
+            f"{display_text(row['name'])} median is {row['delta_pct']:.1f}% slower than the PR base "
             f"({format_seconds(row['baseline_s'])} -> {format_seconds(row['candidate_s'])} per op, "
             f"{format_seconds(row['delta_s'])} absolute). "
             f"Threshold is {(report['ratio_limit'] - 1) * 100:.0f}% and "
@@ -180,5 +216,6 @@ def warning_lines(report: dict[str, Any]) -> list[str]:
         )
     for row in report["rows"]:
         if row["status"] == "removed":
-            lines.append(f"{row['name']} ran on the PR base and is missing from this branch.")
+            name = display_text(row["name"])
+            lines.append(f"{name} ran on the PR base and is missing from this branch.")
     return lines

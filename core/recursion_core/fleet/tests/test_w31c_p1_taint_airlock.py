@@ -13,7 +13,7 @@ from recursion_core.fleet import taint_airlock as air
 
 
 class RetractionTests(unittest.TestCase):
-    def test_retractor_stays_tainted_and_can_quarantine_again(self):
+    def test_reader_retractor_is_fenced_and_quarantine_rolls_back(self):
         for author in ("host:security", "human:owner"):
             for source in ("read_since", "record_context_read", "agent_contexts"):
                 for descendant in (False, True):
@@ -21,7 +21,12 @@ class RetractionTests(unittest.TestCase):
                         with bb.Blackboard(clock_ms=lambda: 1000) as board:
                             self.check_retractor(board, author, source, descendant)
 
-    def check_retractor(self, board, author, source, descendant):
+    def test_clean_retractor_quarantines_all_readers_and_can_quarantine_again(self):
+        for author in ("host:security", "human:owner"):
+            with self.subTest(author=author), bb.Blackboard(clock_ms=lambda: 1000) as board:
+                self.check_retractor(board, author)
+
+    def check_retractor(self, board, author, source=None, descendant=False):
         # Keep the board detached so its taint and fences are independently observable.
         lock = air.TaintAirlock()
         writer = board.issue_lease("agent:writer")
@@ -35,7 +40,7 @@ class RetractionTests(unittest.TestCase):
             board.read_since(item - 1, limit=1, reader=author)
         elif source == "record_context_read":
             lock.record_context_read(author, item, blackboard=board)
-        else:
+        elif source == "agent_contexts":
             contexts[author] = (item,)
 
         board.read_since(limit=1, reader="agent:a")
@@ -46,6 +51,34 @@ class RetractionTests(unittest.TestCase):
         epoch = board.claim(author, author, 5000, lease=system)
         # Discovery after the reads distinguishes the masks for root and child.
         board.record_taint(child, air.TOOL_OUTPUT, lease=writer)
+        if source is not None:
+            before = lock.snapshot()
+            entries = board.read_since()
+            claims = board.conn.execute("SELECT * FROM bb_claim ORDER BY path_sha256").fetchall()
+            append = board.append
+
+            def check_fence(*args, **kwargs):
+                self.assertTrue(lock.is_fenced(author))
+                self.assertTrue(board.is_fenced(author))
+                self.assertEqual(lock.agent_taint(author), board.effective_taint(item))
+                self.assertEqual(board.agent_taint(author), board.effective_taint(item))
+                return append(*args, **kwargs)
+
+            with mock.patch.object(board, "append", side_effect=check_fence) as attempted:
+                with self.assertRaises(bb.BlackboardError) as caught:
+                    lock.quarantine_tainted_entry(
+                        board, root, labels=air.UNTRUSTED_WEB, system_lease=system, agent_contexts=contexts,
+                    )
+            attempted.assert_called_once()
+            self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
+            self.assertEqual(lock.snapshot(), before)
+            self.assertEqual(board.read_since(), entries)
+            self.assertEqual(board.conn.execute("SELECT * FROM bb_claim ORDER BY path_sha256").fetchall(), claims)
+            for holder in (*affected, author):
+                self.assertFalse(board.is_fenced(holder))
+                self.assertEqual(board.agent_taint(holder), 0)
+            return
+
         event = lock.quarantine_tainted_entry(
             board, root, labels=air.UNTRUSTED_WEB, system_lease=system, agent_contexts=contexts,
         )
@@ -69,18 +102,41 @@ class RetractionTests(unittest.TestCase):
             self.assertEqual(entry["body"], {"retracts": target, "source": root})
             self.assertIn(target, board.ancestors(entry["entry_id"]))
 
-        expected = air.UNTRUSTED_WEB | (air.TOOL_OUTPUT if descendant else 0)
-        self.assertEqual(lock.agent_taint(author), expected)
-        self.assertEqual(board.agent_taint(author), expected)
+        self.assertEqual(lock.agent_taint(author), 0)
+        self.assertEqual(board.agent_taint(author), 0)
         self.assertFalse(lock.is_fenced(author))
         self.assertFalse(board.is_fenced(author))
-        with self.assertRaises(air.TaintAirlockError) as caught:
-            lock.check_egress(author, channel="tool", target_ref="export")
-        self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
-        self.assertEqual(caught.exception.detail, air.E_AIRLOCK_SECURITY_CARD_REQUIRED)
+        self.assertTrue(lock.check_egress(author, channel="tool", target_ref="export", blackboard=board))
         again = lock.quarantine_tainted_entry(board, other, labels=air.UNTRUSTED_REPO, system_lease=system)
+        self.assertEqual(again.fenced_agents, ())
         self.assertEqual(again.retracted_ids, (other,))
         self.assertEqual(board.read_since()[-1]["body"], {"retracts": other, "source": other})
+
+    def test_failed_retraction_preserves_prior_taint_and_discovery_time(self):
+        for attached in (False, True):
+            now = 1000
+            lock = air.TaintAirlock(clock_ms=lambda: now)
+            with self.subTest(attached=attached), bb.Blackboard(airlock=lock if attached else None) as board:
+                system = board.issue_lease("human:owner")
+                writer = board.issue_lease("agent:writer")
+                item = board.append("fact", writer.author, {}, lease=writer, taint_labels=air.TOOL_OUTPUT)
+                board.read_since(reader=system.author)
+                self.assertEqual(board.agent_taint(system.author), air.TOOL_OUTPUT)
+                before = lock.snapshot()
+                now += 10
+                with self.assertRaises(bb.BlackboardError) as caught:
+                    lock.quarantine_tainted_entry(
+                        board, item, labels=air.UNTRUSTED_WEB, system_lease=system,
+                        agent_contexts={"agent:other": (item,)},
+                    )
+                self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
+                self.assertEqual(lock.snapshot(), before)
+                self.assertEqual(board.agent_taint(system.author), air.TOOL_OUTPUT)
+                self.assertEqual(board.agent_taint("agent:other"), 0)
+                self.assertFalse(board.is_fenced(system.author))
+                self.assertFalse(board.is_fenced("agent:other"))
+                self.assertEqual(board.effective_taint(item), air.TOOL_OUTPUT)
+                self.assertEqual(board.read_since(item), [])
 
     def test_explicit_host_fence_still_blocks_retraction(self):
         board = self.enterContext(bb.Blackboard())
@@ -361,9 +417,89 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snap.sticky, ())
         self.assertEqual(snap.discovered, ())
 
+    def test_invalid_clock_does_not_log_undo(self):
+        before = self.lock.snapshot()
+        with self.board.transaction():
+            for clock, error in ((mock.Mock(side_effect=RuntimeError), RuntimeError), (lambda: True, ValueError)):
+                with mock.patch.object(self.lock, "_clock", clock), self.assertRaises(error):
+                    self.lock.ingest_untrusted("agent:a", air.TOOL_OUTPUT, entry_id=7)
+                self.assertEqual(self.board._undo, [[]])
+                self.assertEqual(self.lock.snapshot(), before)
+
+    def test_restore_retains_stores_and_tracks_later_reads(self):
+        self.quarantine(self.fact(), "agent:a")
+        saved = self.lock.snapshot()
+        names = ("_contexts", "_sticky", "_discovered", "_quarantined", "_fenced")
+        stores = {name: getattr(self.lock, name) for name in names}
+        for preserve in (False, True):
+            with (self.subTest(preserve=preserve), self.assertRaisesRegex(RuntimeError, "abort"),
+                  self.board.transaction()):
+                self.lock.restore(saved, preserve_sticky=preserve)
+                for name, store in stores.items():
+                    self.assertIs(getattr(self.lock, name), store)
+                self.assertEqual(self.board._undo, [[]])
+                item = self.fact(air.TOOL_OUTPUT)
+                self.board.read_since(item - 1, reader="agent:a")
+                self.assertIn(item, self.lock._contexts["agent:a"])
+                self.assertEqual(self.lock.agent_taint("agent:a"), air.UNTRUSTED_WEB | air.TOOL_OUTPUT)
+                raise RuntimeError("abort")
+            self.assertEqual(self.lock.snapshot(), saved)
+
+    def test_failed_detached_quarantine_does_not_pin_outer_writes(self):
+        other = self.enterContext(bb.Blackboard(airlock=air.TaintAirlock()))
+        host = other.issue_lease("host:security")
+        item = other.append("fact", host.author, {}, lease=host)
+        before = self.lock.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "abort"), self.board.transaction():
+            # Reassert the same provisional mask, fence and row id on a different board.
+            self.assertEqual(self.fact(), item)
+            self.quarantine(item, "agent:a")
+            provisional = self.lock.snapshot()
+            frame = self.board._undo[-1][:]
+            with (mock.patch.object(other, "append", side_effect=KeyboardInterrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                self.lock.quarantine_tainted_entry(
+                    other, item, labels=air.UNTRUSTED_WEB, system_lease=host, agent_contexts={"agent:a": (item,)},
+                )
+            self.assertEqual(self.lock.snapshot(), provisional)
+            self.assertEqual(self.board._undo[-1], frame)
+            self.assertEqual(self.lock._deferred, [])
+            self.assertEqual(self.lock._bb_stack, [self.board])
+            self.assertEqual(other.effective_taint(item), 0)
+            self.assertFalse(other.is_fenced("agent:a"))
+            raise RuntimeError("abort")
+        self.assertEqual(self.lock.snapshot(), before)
+
+    def test_failed_commit_removes_imported_contexts_but_keeps_real_reads(self):
+        def deny_commit(action, name, *args):
+            if action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        for attached in (False, True):
+            with self.subTest(attached=attached):
+                self.board.attach_airlock(self.lock if attached else None)
+                item = self.fact()
+                self.lock.record_context_read("agent:prior", item)
+                before = self.lock.snapshot()
+                self.board.conn.set_authorizer(deny_commit)
+                try:
+                    with self.assertRaises(sqlite3.DatabaseError) as caught:
+                        self.quarantine(item, "agent:imported")
+                finally:
+                    self.board.conn.set_authorizer(None)
+                self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_AUTH)
+                self.assertEqual(self.lock.snapshot(), before)
+                self.assertEqual(self.board.effective_taint(item), 0)
+                self.assertEqual(self.board.read_since(item), [])
+                for agent in ("agent:prior", "agent:imported"):
+                    self.assertFalse(self.board.is_fenced(agent))
+                    self.assertEqual(self.board.agent_taint(agent), 0)
+
     def test_concurrent_snapshot_restore_read_and_quarantine(self):
         items = [self.fact() for _ in range(32)]
-        self.board.read_since(reader=self.system.author)
+        observer = "agent:observer"
+        self.board.read_since(reader=observer)
         source = self.fact(air.TOOL_OUTPUT)
         baseline = self.lock.snapshot()
         barrier = threading.Barrier(4, timeout=10)
@@ -375,6 +511,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(masks.keys(), dict(state.discovered).keys())
             self.assertLessEqual(state.fenced, masks.keys())
             self.assertNotIn(self.system.author, state.fenced)
+            self.assertNotIn(self.system.author, masks)
 
         def restore(_):
             self.lock.restore(baseline, preserve_sticky=True)
@@ -384,7 +521,7 @@ class SnapshotTests(unittest.TestCase):
 
         def quarantine(item):
             event = self.quarantine(item, f"agent:worker{item}")
-            self.assertEqual(event.fenced_agents, (f"agent:worker{item}",))
+            self.assertEqual(event.fenced_agents, (observer, f"agent:worker{item}"))
 
         def run(operation):
             try:
@@ -405,10 +542,10 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse([t.name for t in threads if t.is_alive()], "airlock concurrency deadlock")
 
         final = self.lock.snapshot()
-        self.assertEqual(final.fenced, {f"agent:worker{i}" for i in items})
+        self.assertEqual(final.fenced, {observer} | {f"agent:worker{i}" for i in items})
         expected = {f"agent:reader{i}": air.TOOL_OUTPUT for i in items}
         expected.update({f"agent:worker{i}": air.UNTRUSTED_WEB for i in items})
-        expected[self.system.author] = air.UNTRUSTED_WEB
+        expected[observer] = air.UNTRUSTED_WEB
         self.assertEqual(dict(final.sticky), expected)
         self.assertEqual(dict(final.discovered), dict.fromkeys(expected, self.now))
         self.assertEqual([e["body"]["retracts"] for e in self.board.read_since(source)], items)

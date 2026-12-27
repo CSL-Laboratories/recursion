@@ -4,9 +4,15 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntFlag
+
+# Blackboard imports its transaction helpers through this module.
+from recursion_core.fleet._airlock_tx import (
+    _QUARANTINE_WRITE, _deferred_keep, _note_deferred, _ordered_airlocks, _propagate_deferred, _replace_state,
+    _restore_frame, _snapshot_frame, _suspend_tracking, _track_airlock, _validated_state,
+)
 
 
 class TaintLabel(IntFlag):
@@ -79,6 +85,16 @@ def build_security_card(agent_id, *, channel, target_ref, lineage_ids=(), signer
                                         signer=signer, **kwargs)
 
 
+_JOINT_GATE = threading.RLock()
+
+
+@contextmanager
+def _joint_gate():
+    # A nested transaction may need a lower-id airlock while holding a board.
+    with _JOINT_GATE:
+        yield
+
+
 class TaintAirlock:
     untainted_ancestors = staticmethod(untainted_ancestors)
 
@@ -109,63 +125,13 @@ class TaintAirlock:
 
     def _apply_snapshot(self, saved: TaintAirlockSnapshot) -> None:
         """Roll back under the lock without revalidating our own saved state."""
-        self._contexts = {agent: set(ids) for agent, ids in saved.contexts}
-        self._sticky = dict(saved.sticky)
-        self._discovered = dict(saved.discovered)
-        self._quarantined = dict(saved.quarantined)
-        self._fenced = set(saved.fenced)
+        _replace_state(self, saved.contexts, saved.sticky, saved.discovered, saved.quarantined, saved.fenced)
 
     def restore(self, snapshot: TaintAirlockSnapshot, *, preserve_sticky: bool = False) -> None:
         """Restore reader and quarantine state, optionally retaining all known taint and fences."""
         if not isinstance(snapshot, TaintAirlockSnapshot):
             raise TypeError("expected TaintAirlockSnapshot")
-        if (not isinstance(snapshot.contexts, tuple) or not isinstance(snapshot.sticky, tuple)
-                or not isinstance(snapshot.discovered, tuple) or not isinstance(snapshot.quarantined, tuple)
-                or not isinstance(snapshot.fenced, frozenset)):
-            raise TypeError("invalid TaintAirlockSnapshot fields")
-        contexts: dict[str, set[int]] = {}
-        for pair in snapshot.contexts:
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise TypeError("invalid context entry")
-            agent, ids = pair
-            if not isinstance(agent, str) or not isinstance(ids, frozenset):
-                raise TypeError("invalid context entry")
-            if any(type(item) is not int for item in ids):
-                raise TypeError("invalid context entry id")
-            contexts[agent] = set(ids)
-        sticky: dict[str, int] = {}
-        for pair in snapshot.sticky:
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise TypeError("invalid sticky entry")
-            agent, mask = pair
-            if not isinstance(agent, str) or not isinstance(mask, int) or isinstance(mask, bool):
-                raise TypeError("invalid sticky entry")
-            if not 0 < mask < 2**63:
-                raise ValueError("invalid sticky taint mask")
-            sticky[agent] = int(mask)
-        discovered: dict[str, int] = {}
-        for pair in snapshot.discovered:
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise TypeError("invalid discovered entry")
-            agent, timestamp = pair
-            if not isinstance(agent, str) or type(timestamp) is not int:
-                raise TypeError("invalid discovered entry")
-            discovered[agent] = timestamp
-        if sticky.keys() != discovered.keys():
-            raise ValueError("mismatched sticky and discovered keys")
-        quarantined: dict[int, int] = {}
-        for pair in snapshot.quarantined:
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                raise TypeError("invalid quarantined entry")
-            item, mask = pair
-            if type(item) is not int or not isinstance(mask, int) or isinstance(mask, bool):
-                raise TypeError("invalid quarantined entry")
-            if not 0 < mask < 2**63:
-                raise ValueError("invalid quarantined taint mask")
-            quarantined[item] = int(mask)
-        if any(not isinstance(agent, str) for agent in snapshot.fenced):
-            raise TypeError("invalid fenced agent")
-        fenced = set(snapshot.fenced)
+        contexts, sticky, discovered, quarantined, fenced = _validated_state(snapshot)
         with self._lock:
             if preserve_sticky:
                 for agent, mask in self._sticky.items():
@@ -175,22 +141,47 @@ class TaintAirlock:
                 for item, mask in self._quarantined.items():
                     quarantined[item] = quarantined.get(item, 0) | mask
                 fenced.update(self._fenced)
-            self._contexts, self._quarantined = contexts, quarantined
-            self._sticky, self._discovered, self._fenced = sticky, discovered, fenced
+            _replace_state(self, contexts, sticky, discovered, quarantined, fenced)
+
+    @contextmanager
+    def _joint(self, blackboard, *, quarantine=False):
+        if blackboard is None:
+            with self._lock:
+                yield
+            return
+        with _joint_gate():
+            attached = getattr(blackboard, "_airlock", None)
+            other = attached if isinstance(attached, TaintAirlock) else None
+            with _ordered_airlocks(self, other):
+                if attached is self:
+                    with blackboard.transaction():
+                        yield
+                    return
+                # Only an attached board can undo our writes. Include failure
+                # to commit the detached transaction in the rollback window.
+                with _suspend_tracking(self) as post:
+                    saved = self.snapshot() if quarantine else None
+                    try:
+                        with blackboard.transaction():
+                            yield
+                    except BaseException:
+                        if saved is not None:
+                            post.clear()
+                            self._apply_snapshot(saved)
+                        raise
 
     def record_context_read(self, agent_id, entry_id, *, blackboard=None):
         _check_agent_id(agent_id)
         _check_entry_id(entry_id)
-        # All joint operations acquire the board before the airlock, including
-        # reads initiated by the board while holding its writer lock.
-        with blackboard.transaction() if blackboard is not None else nullcontext(), self._lock:
+        with self._joint(blackboard):
             labels = self._quarantined.get(entry_id, 0)
             if blackboard is not None:
                 labels |= blackboard.effective_taint(entry_id)
                 labels |= blackboard.agent_taint(agent_id) & ~self.agent_taint(agent_id)
-            self._contexts.setdefault(agent_id, set()).add(entry_id)
             if labels:
-                self.ingest_untrusted(agent_id, labels)
+                self.ingest_untrusted(agent_id, labels, entry_id=entry_id)
+            else:
+                self._contexts.setdefault(agent_id, set()).add(entry_id)
             if entry_id in self._quarantined:
                 self._fenced.add(agent_id)
             if blackboard is not None:
@@ -221,6 +212,12 @@ class TaintAirlock:
             now = self._clock()
             if type(now) is not int:
                 raise ValueError("integer clock_ms required")
+            if stack := getattr(self, "_bb_stack", None):
+                stack[-1]._note(self._sticky, agent_id, int(labels), self._sticky.get(agent_id))
+                stack[-1]._note(self._discovered, agent_id, None, self._discovered.get(agent_id))
+            elif deferred := getattr(self, "_deferred", None):
+                _note_deferred(deferred, self._sticky, agent_id, int(labels))
+                _note_deferred(deferred, self._discovered, agent_id)
             if entry_id is not None:
                 self._contexts.setdefault(agent_id, set()).add(entry_id)
             self._sticky[agent_id] = self.agent_taint(agent_id) | int(labels)
@@ -233,43 +230,39 @@ class TaintAirlock:
             raise TypeError("expected agent_contexts mapping")
         # Hold the admission fence while closing the DAG. BEGIN IMMEDIATE keeps
         # other writers from adding a descendant between closure and pruning.
-        with blackboard.transaction(), self._lock:
-            saved = self.snapshot()
-            try:
-                blackboard.record_taint(entry_id, labels, lease=system_lease)
-                retractor = system_lease.author if system_lease.author.startswith(("host:", "human:")) else None
-                closure = (entry_id, *blackboard.descendants(entry_id))
-                for item in closure:
-                    for reader in blackboard.readers_of(item):
-                        if isinstance(reader, str):
-                            self._contexts.setdefault(reader, set()).add(item)
-                for agent, ids in (agent_contexts or {}).items():
+        with self._joint(blackboard, quarantine=True):
+            blackboard.record_taint(entry_id, labels, lease=system_lease)
+            closure = (entry_id, *blackboard.descendants(entry_id))
+            # Attribute imported readers, fences and masks to this write even
+            # on a detached board. The transaction restores the prior source.
+            blackboard._source = _QUARANTINE_WRITE, None
+            for item in closure:
+                for reader in blackboard.readers_of(item):
+                    if isinstance(reader, str):
+                        self._contexts.setdefault(reader, set()).add(item)
+            if agent_contexts is not None:
+                for agent, ids in agent_contexts.items():
                     _check_agent_id(agent)
                     context = self._contexts.setdefault(agent, set())
                     for item in ids:
                         _check_entry_id(item)
                         context.add(item)
-                # The retractor needs to append, but still inherits taint from every entry it read.
-                readers = tuple(sorted(a for a, ids in self._contexts.items() if not ids.isdisjoint(closure)))
-                affected = tuple(a for a in readers if a != retractor)
-                self._fenced.update(affected)
-                blackboard.fence_agents(affected)
-                for item in closure:
-                    self._quarantined[item] = blackboard.effective_taint(item)
-                for agent in readers:
-                    mask = 0
-                    for item in self._contexts[agent].intersection(closure):
-                        mask |= self._quarantined[item]
-                    self.ingest_untrusted(agent, mask)
-                    blackboard.record_agent_taint(agent, mask)
-                blackboard.revoke_claims_for_holders(affected)
-                for item in closure:
-                    blackboard.append("retraction", system_lease.author, {"retracts": item, "source": entry_id},
-                                      lease=system_lease, parent_ids=(item,))
-                return TaintEvent(entry_id, int(labels), "PRUNE", affected, closure, self._clock())
-            except BaseException:
-                self._apply_snapshot(saved)
-                raise
+            affected = tuple(sorted(a for a, ids in self._contexts.items() if not ids.isdisjoint(closure)))
+            self._fenced.update(affected)
+            blackboard.fence_agents(affected)
+            for item in closure:
+                self._quarantined[item] = blackboard.effective_taint(item)
+            for agent in affected:
+                mask = 0
+                for item in self._contexts[agent].intersection(closure):
+                    mask |= self._quarantined[item]
+                self.ingest_untrusted(agent, mask)
+                blackboard.record_agent_taint(agent, mask)
+            blackboard.revoke_claims_for_holders(affected)
+            for item in closure:
+                blackboard.append("retraction", system_lease.author, {"retracts": item, "source": entry_id},
+                                  lease=system_lease, parent_ids=(item,))
+            return TaintEvent(entry_id, int(labels), "PRUNE", affected, closure, self._clock())
 
     def _clearance(self, card, approval, params):
         from recursion_core.approvals import effect_card as cards
@@ -301,7 +294,7 @@ class TaintAirlock:
     def check_egress(self, agent_id: str, *, channel: str, target_ref: str, lineage_ids: Sequence[int] = (),
                      blackboard=None, security_card=None, approval=None) -> bool:
         from recursion_core.fleet.blackboard import BlackboardError
-        with blackboard.transaction() if blackboard is not None else nullcontext(), self._lock:
+        with self._joint(blackboard):
             ids = tuple(lineage_ids)
             if ids and blackboard is None:
                 raise TaintAirlockError(E_AIRLOCK_TAINTED_EGRESS, "lineage requires a blackboard")

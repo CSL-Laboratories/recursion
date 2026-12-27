@@ -8,8 +8,13 @@ import sqlite3
 import threading
 import time
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+
+from recursion_core.fleet.taint_airlock import (
+    _deferred_keep, _joint_gate, _note_deferred, _ordered_airlocks, _propagate_deferred,
+    _restore_frame, _snapshot_frame, _track_airlock,
+)
 
 E_BB_SQLITE_WAL_AFFECTED = "E_BB_SQLITE_WAL_AFFECTED"
 E_BB_APPEND_ONLY = "E_BB_APPEND_ONLY"
@@ -22,35 +27,26 @@ SCALEMAS_TOP_K = 4
 
 SCHEMA = """
 PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
-PRAGMA foreign_keys = ON;
-PRAGMA recursive_triggers = ON;
-CREATE TABLE IF NOT EXISTS bb_entry(
-  entry_id   INTEGER PRIMARY KEY,
+PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;
+CREATE TABLE IF NOT EXISTS bb_entry(entry_id INTEGER PRIMARY KEY,
   type       TEXT NOT NULL CHECK (type IN ('fact','plan','result','claim_audit','retraction')),
   author     TEXT NOT NULL CHECK (author GLOB 'agent:*' OR author GLOB 'human:*' OR author GLOB 'host:*'),
   body_jcs   BLOB NOT NULL CHECK (length(body_jcs) <= 262144),
   body_sha256 BLOB NOT NULL CHECK (length(body_sha256) = 32),
-  created_ms INTEGER NOT NULL
-) STRICT;
+  created_ms INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS bb_edge(            -- provenance DAG, append-only
   child_id  INTEGER NOT NULL REFERENCES bb_entry(entry_id),
   parent_id INTEGER NOT NULL REFERENCES bb_entry(entry_id),
-  CHECK (parent_id < child_id),
-  PRIMARY KEY (child_id, parent_id)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS bb_taint(           -- append-only taint events
-  taint_id  INTEGER PRIMARY KEY,
+  CHECK (parent_id < child_id), PRIMARY KEY (child_id, parent_id)) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bb_taint(taint_id INTEGER PRIMARY KEY,  -- append-only taint events
   entry_id  INTEGER NOT NULL REFERENCES bb_entry(entry_id),
   labels    INTEGER NOT NULL CHECK (labels > 0),  -- bit0 UNTRUSTED_WEB bit1 UNTRUSTED_REPO
                                                   -- bit2 TOOL_OUTPUT bit3 SECRET_ADJACENT
-  at_ms     INTEGER NOT NULL
-) STRICT;
+  at_ms     INTEGER NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS bb_taint_by_entry ON bb_taint(entry_id, labels);
 CREATE TABLE IF NOT EXISTS bb_claim(           -- the ONLY mutable table; CAS updates only
-  path_sha256 BLOB PRIMARY KEY CHECK (length(path_sha256) = 32),
-  holder      TEXT,
-  lease_until_ms INTEGER NOT NULL DEFAULT 0,
-  claim_epoch INTEGER NOT NULL DEFAULT 0
-) STRICT, WITHOUT ROWID;
+  path_sha256 BLOB PRIMARY KEY CHECK (length(path_sha256) = 32), holder TEXT,
+  lease_until_ms INTEGER NOT NULL DEFAULT 0, claim_epoch INTEGER NOT NULL DEFAULT 0) STRICT, WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS bb_entry_ro_u BEFORE UPDATE ON bb_entry BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
 CREATE TRIGGER IF NOT EXISTS bb_entry_ro_d BEFORE DELETE ON bb_entry BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
 CREATE TRIGGER IF NOT EXISTS bb_edge_ro_u  BEFORE UPDATE ON bb_edge  BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
@@ -83,11 +79,14 @@ def _path_digest(path_key):
 class Blackboard:
     def __init__(self, path=":memory:", *, clock_ms=None, airlock=None):
         self._lock = threading.RLock()
+        self._sp, self._depth, self._aborted = 0, 0, False
+        self._owner = self._airlock = None
+        self._undo: list[list[tuple]] = []
+        self._deferred_undo: list[tuple[list[tuple], object, dict, dict]] = []
+        self._source = None, None
         self._clock = clock_ms or (lambda: time.time_ns() // 1_000_000)
-        self._leases = {}
-        self._agent_order = {}
-        self._ranking = ()
-        self._airlock = airlock
+        self._leases, self._agent_order, self._ranking = {}, {}, ()
+        self.attach_airlock(airlock)
         self._agent_taint: dict[str, int] = {}
         self._fenced: set[str] = set()
         self._readers: dict[int, set[str]] = {}
@@ -112,46 +111,138 @@ class Blackboard:
     def __exit__(self, *args):
         self.close()
 
+    def _note(self, store, agent, added, old):
+        # A context read mirrors the airlock's entire mask and fence back
+        # to us. Only the row's own labels and newly imported bits are fresh.
+        source, mask = self._source
+        if mask is not None and store is self._agent_taint:
+            added = mask | (added & ~(old or 0))
+        if self._undo and added != 0 and not (source and old and store is self._fenced):
+            self._undo[-1].append(("state", source, store, agent, old, added))
+        if not self._undo and self._deferred_undo and added != 0:
+            _note_deferred((self._deferred_undo[-1][3],), store, agent, None if isinstance(store, set) else added)
+
+    def _restore(self, frame, air, keep=None):
+        _restore_frame(self, frame, air, keep)
+
+    @contextmanager
+    def _joint_lock(self, extra=None):
+        # Serialize joint entry ahead of airlock and board locks.
+        with _joint_gate():
+            air = self._airlock
+            with _ordered_airlocks(air, extra), self._lock:
+                yield air
+
+    def _recover(self):
+        # An interrupt can outlast both rollback attempts. Restore memory only
+        # after SQLite has discarded the writes, while the original airlock is held.
+        if self.conn.in_transaction:
+            self.conn.rollback()
+        while self._deferred_undo:
+            frame, air, snap, post = self._deferred_undo.pop()
+            if air is not None:
+                # Two stuck boards can have equal (even empty) dictionaries.
+                air._deferred[:] = [pending for pending in air._deferred if pending is not post]
+            self._restore(frame, air, _deferred_keep(air, snap, post))
+
     @contextmanager
     def transaction(self):
-        """Serialize writers across connections. Nested writes share the outer transaction."""
-        with self._lock:
-            if self.conn.in_transaction:
-                yield
-                return
+        with self._joint_lock() as air:
+            nested = self._depth > 0
+            if nested and (self._aborted or not self.conn.in_transaction):
+                raise BlackboardError(E_BB_SCHEMA, "outer transaction aborted")
+            if nested and air is not None and (not air._bb_stack or air._bb_stack[-1] is not self):
+                raise BlackboardError(E_BB_SCHEMA, "cannot re-enter board under sibling transaction")
+            if not nested:
+                self._recover()
+            self._sp += int(nested)
+            savepoint = f"bb_sp_{self._sp}"
+            self.conn.execute(f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE")
+            self._owner = threading.get_ident()
+            self._depth, self._aborted = self._depth + 1, False
+            self._undo.append(frame := [])
+            source, stack = self._source, air._bb_stack if air is not None else []
+            stack.append(self)
+            committed = False
             try:
-                self.conn.execute("BEGIN IMMEDIATE")
-                yield
-                self.conn.commit()
+                # Only the outer scope may let sqlite3 commit or roll back
+                # the connection. A savepoint is released independently.
+                with nullcontext() if nested else self.conn:
+                    yield
+                    if self._aborted or not self.conn.in_transaction:
+                        raise BlackboardError(E_BB_SCHEMA, "outer transaction aborted")
+                    if nested:
+                        self.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        self._undo[-2].extend(frame)
+                committed = True
+                if not nested:
+                    _propagate_deferred(air, frame, self)
             except BaseException as exc:
-                self.conn.rollback()
+                if committed:
+                    raise
+                try:
+                    if nested and not self._aborted and self.conn.in_transaction:
+                        # Allow outer commit only after both cleanup statements succeed.
+                        self._aborted = True
+                        self.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        self.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        self._aborted = False
+                finally:
+                    if (not nested or self._aborted) and self.conn.in_transaction:
+                        with suppress(sqlite3.Error):
+                            self.conn.rollback()
+                    if not self.conn.in_transaction or (nested and not self._aborted):
+                        self._restore(frame, air)
+                    elif nested:
+                        # Keep tracking the rows until a full rollback succeeds.
+                        self._undo[-2].extend(frame)
+                    else:
+                        snap, post = _snapshot_frame(frame), {}
+                        self._deferred_undo.append((frame, air, snap, post))
+                        if air is not None:
+                            air._deferred.append(post)
                 if isinstance(exc, sqlite3.IntegrityError):
-                    reason = E_BB_APPEND_ONLY if str(exc) == E_BB_APPEND_ONLY else E_BB_SCHEMA
-                    raise BlackboardError(reason) from exc
+                    raise BlackboardError(E_BB_APPEND_ONLY if str(exc) == E_BB_APPEND_ONLY else E_BB_SCHEMA) from exc
                 raise
+            finally:
+                self._source = source
+                stack.pop()
+                self._undo.pop()
+                self._depth -= 1
+                if not self._depth:
+                    self._owner = None
 
     def attach_airlock(self, airlock):
-        with self._lock:
+        if self._depth and self._owner == threading.get_ident():
+            raise BlackboardError(E_BB_SCHEMA, "cannot attach airlock in transaction")
+        with self._joint_lock(airlock):
+            if self._depth:
+                raise BlackboardError(E_BB_SCHEMA, "cannot attach airlock in transaction")
+            if self._deferred_undo:
+                self._recover()
+            _track_airlock(airlock)
             self._airlock = airlock
 
     def record_agent_taint(self, agent_id, labels):
         with self._lock:
             if not isinstance(labels, int) or not 0 <= labels < 2**63:
                 raise BlackboardError(E_BB_SCHEMA, "invalid taint")
+            self._note(self._agent_taint, agent_id, int(labels), self._agent_taint.get(agent_id))
             self._agent_taint[agent_id] = self._agent_taint.get(agent_id, 0) | int(labels)
 
     def fence_agents(self, agents):
         with self._lock:
-            self._fenced.update(agents)
+            for agent in agents:
+                self._note(self._fenced, agent, True, agent in self._fenced)
+                self._fenced.add(agent)
 
     def agent_taint(self, agent_id) -> int:
-        with self._lock:
-            attached = self._airlock.agent_taint(agent_id) if self._airlock is not None else 0
-            return self._agent_taint.get(agent_id, 0) | attached
+        with self._joint_lock() as air:
+            return self._agent_taint.get(agent_id, 0) | (air.agent_taint(agent_id) if air is not None else 0)
 
     def is_fenced(self, agent_id) -> bool:
-        with self._lock:
-            return agent_id in self._fenced or self._airlock is not None and self._airlock.is_fenced(agent_id)
+        with self._joint_lock() as air:
+            return agent_id in self._fenced or air is not None and air.is_fenced(agent_id)
 
     def _require_not_fenced(self, author):
         if self.is_fenced(author):
@@ -193,9 +284,11 @@ class Blackboard:
                 raise BlackboardError(E_BB_SCHEMA, "body exceeds 256 KiB")
         except (TypeError, ValueError, RecursionError, OverflowError) as exc:
             raise BlackboardError(E_BB_SCHEMA, "invalid canonical body") from exc
-        return self.conn.execute(
+        item = self.conn.execute(
             "INSERT INTO bb_entry(type,author,body_jcs,body_sha256,created_ms) VALUES (?,?,?,?,?)",
             (entry_type, author, raw, hashlib.sha256(raw).digest(), self._clock())).lastrowid
+        self._undo[-1].append(("inserted", item))
+        return item
 
     def append(self, entry_type, author, body, *, lease=None, parent_ids=(), taint_labels=0) -> int:
         with self.transaction():
@@ -207,9 +300,7 @@ class Blackboard:
             self.conn.executemany("INSERT INTO bb_edge(child_id,parent_id) VALUES (?,?)",
                                   ((child, parent) for parent in parent_ids))
             # Include retroactive taints on ancestors, even when a parent predates discovery.
-            writer_taint = self.agent_taint(author)
-            combined = int(taint_labels) | self.effective_taint(child) | writer_taint
-            if combined:
+            if combined := int(taint_labels) | self.effective_taint(child) | self.agent_taint(author):
                 self.record_taint(child, combined, lease=lease)
             return child
 
@@ -220,6 +311,7 @@ class Blackboard:
                 raise BlackboardError(E_BB_SCHEMA, "invalid taint")
             self.conn.execute("INSERT INTO bb_taint(entry_id,labels,at_ms) VALUES (?,?,?)",
                               (entry_id, int(labels), self._clock()))
+            self._undo[-1].append(("db_taint", entry_id))
 
     def readers_of(self, entry_id):
         with self._lock:
@@ -228,43 +320,45 @@ class Blackboard:
     def read_since(self, since_id=0, limit=100, *, reader=None):
         # An attached airlock joins this transaction for the entire batch.
         with self.transaction() if reader is not None else self._lock:
-            rows = self.conn.execute("SELECT entry_id,type,author,body_jcs,created_ms FROM bb_entry "
-                                     "WHERE entry_id > ? ORDER BY entry_id LIMIT ?", (since_id, max(0, min(limit, 1000))))
+            # Skip lineage queries only when the same SQLite snapshot has no taint events.
+            rows = self.conn.execute("""SELECT entry_id,type,author,body_jcs,created_ms,EXISTS(SELECT 1 FROM bb_taint)
+                FROM bb_entry WHERE entry_id > ? ORDER BY entry_id LIMIT ?""", (since_id, max(0, min(limit, 1000))))
             entries = [dict(entry_id=i, type=t, author=a, body=json.loads(b), created_ms=ms,
-                            taint_labels=self.effective_taint(i)) for i, t, a, b, ms in rows]
+                            taint_labels=self.effective_taint(i) if taints else 0) for i, t, a, b, ms, taints in rows]
             if reader is not None:
                 for entry in entries:
                     item = entry["entry_id"]
-                    self._readers.setdefault(item, set()).add(reader)
-                    self.record_agent_taint(reader, entry["taint_labels"])
+                    if reader not in (readers := self._readers.setdefault(item, set())):
+                        self._undo[-1].append(("reader", item, reader))
+                        readers.add(reader)
+                    self._source = item, entry["taint_labels"]
                     if self._airlock is not None:
                         self._airlock.record_context_read(reader, item, blackboard=self)
+                    elif entry["taint_labels"]:
+                        self.record_agent_taint(reader, entry["taint_labels"])
             return entries
 
     def descendants(self, entry_id: int) -> list[int]:
         with self._lock:
-            return [row[0] for row in self.conn.execute("""
-                WITH RECURSIVE d(id) AS (
-                    SELECT child_id FROM bb_edge WHERE parent_id=?
-                    UNION SELECT child_id FROM bb_edge JOIN d ON parent_id=d.id
-                ) SELECT id FROM d ORDER BY id""", (entry_id,))]
+            return [row[0] for row in self.conn.execute("""WITH RECURSIVE d(id) AS (
+                SELECT child_id FROM bb_edge WHERE parent_id=?
+                UNION SELECT child_id FROM bb_edge JOIN d ON parent_id=d.id)
+                SELECT id FROM d ORDER BY id""", (entry_id,))]
 
     def ancestors(self, entry_id: int) -> list[int]:
         with self._lock:
-            return [row[0] for row in self.conn.execute("""
-                WITH RECURSIVE a(id) AS (
-                    SELECT parent_id FROM bb_edge WHERE child_id=?
-                    UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id
-                ) SELECT id FROM a ORDER BY id""", (entry_id,))]
+            return [row[0] for row in self.conn.execute("""WITH RECURSIVE a(id) AS (
+                SELECT parent_id FROM bb_edge WHERE child_id=?
+                UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id)
+                SELECT id FROM a ORDER BY id""", (entry_id,))]
 
     def effective_taint(self, entry_id: int) -> int:
         with self._lock:
             labels = None
-            for (mask,) in self.conn.execute("""
-                WITH RECURSIVE a(id) AS (
-                    SELECT entry_id FROM bb_entry WHERE entry_id=?
-                    UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id
-                ) SELECT COALESCE(labels,0) FROM a LEFT JOIN bb_taint ON entry_id=a.id""", (entry_id,)):
+            for (mask,) in self.conn.execute("""WITH RECURSIVE a(id) AS (
+                SELECT entry_id FROM bb_entry WHERE entry_id=?
+                UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id)
+                SELECT COALESCE(labels,0) FROM a LEFT JOIN bb_taint ON entry_id=a.id""", (entry_id,)):
                 labels = (labels or 0) | mask
             if labels is None:
                 raise BlackboardError(E_BB_SCHEMA, "unknown entry")
@@ -275,7 +369,7 @@ class Blackboard:
                      dict(operation=op, path_sha256=digest.hex(), holder=holder, claim_epoch=epoch))
 
     def set_scalemas_ranking(self, ranked_agents: Sequence[str], *, host_lease: BBLease):
-        with self._lock:
+        with self._joint_lock():
             author = getattr(host_lease, "author", None)
             self._require_lease(author, host_lease)
             if not author.startswith(("host:", "human:")):
@@ -361,7 +455,7 @@ class Blackboard:
             if name == "bb.append":
                 return self.append(lease=lease, **args)
             if name == "bb.read_since":
-                with self._lock:
+                with self._joint_lock():
                     self._require_lease(getattr(lease, "author", None), lease)
                     self._require_not_fenced(lease.author)
                     if "reader" in args:

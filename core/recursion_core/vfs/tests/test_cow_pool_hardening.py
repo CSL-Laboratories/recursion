@@ -1,4 +1,5 @@
 """A warm workspace must represent the source tree at checkout."""
+import ctypes
 import errno
 import hashlib
 import os
@@ -20,6 +21,25 @@ from recursion_core.vfs.cow_darwin import DarwinTemplatePoolBackend
 from recursion_core.vfs.cow_win32 import WinDevDriveRefsPoolBackend
 
 TIMEOUT_S = 30.0
+_HAS_WIN32 = os.name == "nt" and hasattr(ctypes, "WinDLL")
+
+
+def _copy_tree_with_links(src, dst):
+    if os.name != "nt" or _HAS_WIN32:
+        return shutil.copytree(src, dst, symlinks=True)
+
+    # POSIX stat results lack the reparse tag copytree expects under simulated Windows.
+    os.mkdir(dst)
+    with os.scandir(src) as entries:
+        for entry in entries:
+            target = os.path.join(dst, entry.name)
+            if entry.is_symlink():
+                os.symlink(os.readlink(entry.path), target)
+            elif entry.is_dir(follow_symlinks=False):
+                _copy_tree_with_links(entry.path, target)
+            else:
+                shutil.copy2(entry.path, target)
+    return dst
 
 
 class WarmPoolTests(unittest.TestCase):
@@ -217,10 +237,8 @@ class WarmPoolTests(unittest.TestCase):
         refs.warm(self.src, 5001)
         refs.provision(self.src, 5001).release()
 
-    @unittest.skipUnless(os.name == "nt", "requires Windows attributes")
+    @unittest.skipUnless(_HAS_WIN32, "requires Windows attributes")
     def test_windows_hidden_attribute_changes_key_with_fixed_change_time(self):
-        import ctypes
-
         self.file.rename(self.src / "tool.exe")
         self.file = self.src / "tool.exe"
         attrs = self.file.lstat().st_file_attributes
@@ -438,12 +456,30 @@ class WarmPoolTests(unittest.TestCase):
 
         pool = self.refs()
         with chdir(self.src.parent):
-            pool.warm("src", 5001)
-            self.assertEqual(pool.probe(self.src).warm_slots, 1)
-            slot = cow.select(Path("src"), 5001, cow.Isolation.ADVERSARIAL, backends=[pool],
-                              platform_override="win32")
-            self.addCleanup(slot.release)
-        self.assertEqual(slot.src, self.src)
+            for warm, requested in (("src", self.src), (self.src, Path("src"))):
+                pool.warm(warm, 5001)
+                self.assertEqual(pool.probe(requested).warm_slots, 1)
+                slot = cow.select(requested, 5001, cow.Isolation.ADVERSARIAL, backends=[pool],
+                                  platform_override="win32")
+                self.addCleanup(slot.release)
+                self.assertEqual(slot.src, requested.absolute())
+                self.assertTrue(slot.src.samefile(self.src))
+                self.assertEqual(slot.src.resolve(), self.src.resolve())
+
+    def test_parent_alias_shares_slot_but_source_link_is_refused(self):
+        alias = self.work / "alias"
+        self.make_link(alias, self.src.parent, directory=True)
+        pool = self.refs()
+        pool.warm(self.src, 5001)
+        requested = alias / "src"
+        self.assertEqual(pool.probe(requested).warm_slots, 1)
+        slot, _ = pool._take_warm(requested, 5001)
+        self.assertIsNotNone(slot)
+        self.addCleanup(slot.release)
+        self.assertEqual(slot.src, requested)
+        link = self.work / "link"
+        self.make_link(link, self.src, directory=True)
+        self.refused("E_COW_ESCAPE", pool._take_warm, link, 5001)
 
     def test_unavailable_and_cold_probes_skip_tree_scans(self):
         self.enterContext(mock.patch.object(sys, "platform", "darwin"))
@@ -521,7 +557,7 @@ class WarmPoolTests(unittest.TestCase):
         self.assertEqual(list(self.work.iterdir()), [])
 
         def clone(src, dst):
-            shutil.copytree(src, dst, symlinks=True)
+            _copy_tree_with_links(src, dst)
 
         def wrong_link(src, dst):
             clone(src, dst)
@@ -562,6 +598,33 @@ class WarmPoolTests(unittest.TestCase):
         self.make_link(nested / "link", "c/..", directory=True)
         self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)
 
+    def test_link_components_without_symlink_privileges(self):
+        tool, link = Path("node_modules/.bin/tool"), Path("a/b/link")
+        targets = {self.src / tool: "../pkg/tool", self.src / "a/b/c": "../..", self.src / "y": "x"}
+        root = self.src.lstat()
+        symlink = SimpleNamespace(st_dev=root.st_dev, st_mode=stat.S_IFLNK, st_ino=1)
+
+        # A short Windows temp path can disagree with the canonical source root.
+        with mock.patch.object(os.path, "realpath", lambda p: self.work if p == self.src / tool else self.src), \
+                mock.patch.object(Path, "lstat", side_effect=AssertionError), \
+                mock.patch.object(os, "lstat", lambda p: symlink if p in targets else root), \
+                mock.patch.object(os, "readlink", targets.__getitem__):
+            self.assertEqual(_cow_pool._link_target(self.src, tool, None), b"../pkg/tool")
+            for rel, target in ((link, "c/.."), (link, r"c\.."), (Path("x"), "y")):
+                targets[self.src / rel] = target
+                with self.subTest(target=target):
+                    self.refused("E_COW_ESCAPE", _cow_pool._link_target, self.src, rel, None)
+
+    def swap_before_open(self, link, staged):
+        source_fd = _cow_pool._source_fd
+
+        def replace_before_open(path, parent_fd, directory):
+            if path == link:
+                os.replace(staged, link)
+            return source_fd(path, parent_fd, directory)
+
+        return mock.patch.object(_cow_pool, "_source_fd", replace_before_open)
+
     def test_link_read_failure_or_concurrent_replacement(self):
         link = self.src / "link"
         self.make_link(link, "file")
@@ -569,20 +632,37 @@ class WarmPoolTests(unittest.TestCase):
             self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)
         read = os.readlink
 
-        def replace(*args, **kwargs):
+        def during_read(*args, **kwargs):
             target = read(*args, **kwargs)
-            if link.is_symlink():
+            if _HAS_WIN32:
+                self.assertRaises(PermissionError, link.unlink)
+            elif link.is_symlink():
                 link.unlink()
                 link.touch()
             return target
 
-        with mock.patch.object(os, "readlink", replace):
+        with mock.patch.object(os, "readlink", side_effect=during_read) as attempt:
+            if not _HAS_WIN32:
+                self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)
+                return
+            cow.source_tree_fingerprint(self.src)
+            attempt.assert_called_once_with(link)
+
+        staged = self.work / "regular"
+        staged.touch()
+        with self.swap_before_open(link, staged):
             self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)
 
     @unittest.skipUnless(os.name == "posix", "requires byte-oriented filenames")
     def test_surrogate_name_and_directory_descriptor(self):
         unusual = self.src / os.fsdecode(b"\xff")
-        unusual.mkdir()
+        try:
+            unusual.mkdir()
+        except OSError as exc:
+            if exc.errno not in (errno.EILSEQ, errno.EINVAL):
+                raise
+            unusual = self.src / "sub"
+            unusual.mkdir()
         (unusual / "empty").touch()
         real = os.scandir
         with mock.patch.object(os, "scandir", wraps=real) as scan:
@@ -591,10 +671,8 @@ class WarmPoolTests(unittest.TestCase):
         self.assertTrue(all(isinstance(call.args[0], int) for call in scan.call_args_list))
         self.assertEqual(digest, cow.source_tree_fingerprint(self.src))
 
-    @unittest.skipUnless(os.name == "nt", "requires Windows file handles")
+    @unittest.skipUnless(_HAS_WIN32, "requires Windows file handles")
     def test_windows_open_reports_file_and_directory_identity(self):
-        from recursion_core.vfs import cow_win32
-
         for entry in (self.src, self.file):
             info = entry.lstat()
             fd = cow_win32._open_source(entry)
@@ -658,21 +736,16 @@ class WarmPoolTests(unittest.TestCase):
         other.write_bytes(b"v2data")
         link = self.src / "link"
         staged = self.work / "next_link"
-        link_target, source_fd = _cow_pool._link_target, _cow_pool._source_fd
+        link_target = _cow_pool._link_target
 
-        def replace_after_read(src, rel, parent_fd):
-            target = link_target(src, rel, parent_fd)
+        def replace_after_read(*args, **kwargs):
+            target = link_target(*args, **kwargs)
             os.replace(staged, link)
             return target
 
-        def replace_before_open(path, parent_fd, directory):
-            if path == link:
-                os.replace(staged, link)
-            return source_fd(path, parent_fd, directory)
-
         def swap():
-            if os.name == "nt":  # The open handle pins the link against deletion.
-                return mock.patch.object(_cow_pool, "_source_fd", replace_before_open)
+            if _HAS_WIN32:  # The open handle pins the link against deletion.
+                return self.swap_before_open(link, staged)
             return mock.patch.object(_cow_pool, "_link_target", replace_after_read)
 
         self.make_link(link, "file")
@@ -683,7 +756,7 @@ class WarmPoolTests(unittest.TestCase):
 
         link.unlink()
         self.make_link(link, "file")
-        pool = self.darwin(lambda src, dst: shutil.copytree(src, dst, symlinks=True))
+        pool = self.darwin(_copy_tree_with_links)
         pool.warm(self.src, 5000)
         self.assertEqual(pool.probe(self.src).warm_slots, 1)
         self.make_link(staged, "other")
@@ -692,7 +765,7 @@ class WarmPoolTests(unittest.TestCase):
         self.assertEqual((report.warm_slots, report.reason_code), (0, None))
         self.assertEqual(os.readlink(link), "other")
 
-        if os.name == "nt":
+        if _HAS_WIN32:
             self.make_link(staged, "../outside")
             with swap():
                 self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)
@@ -704,9 +777,9 @@ class WarmPoolTests(unittest.TestCase):
             self.make_link(link, "file")
             self.make_link(staged, "../outside")
 
-            def replace_before_read(src, rel, parent_fd):
+            def replace_before_read(*args, **kwargs):
                 os.replace(staged, link)
-                return link_target(src, rel, parent_fd)
+                return link_target(*args, **kwargs)
 
             with mock.patch.object(_cow_pool, "_link_target", replace_before_read):
                 self.refused("E_COW_ESCAPE", cow.source_tree_fingerprint, self.src)

@@ -12,12 +12,22 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
+def _win32_handles() -> bool:
+    import ctypes
+    return os.name == "nt" and hasattr(ctypes, "WinDLL")
+
+
 def _source_fd(path, parent_fd, directory):
     from .cow_substrate import CowRefused, _has_openat2_number, _openat2
 
-    if os.name == "nt":
+    if _win32_handles():
         from .cow_win32 import _open_source
         return _open_source(path)
+    if os.name == "nt":
+        # Simulated Windows has POSIX descriptors but no Win32 handles.
+        if "\0" in str(path) or (hasattr(os.path, "isreserved") and os.path.isreserved(path)):
+            raise CowRefused("E_COW_ESCAPE")
+        return os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise CowRefused("E_COW_BACKEND_UNAVAILABLE")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0)
@@ -54,35 +64,72 @@ def _metadata(info):
 
 
 def _change_time(fd, info):
-    if os.name == "nt":
+    if _win32_handles():
         from .cow_win32 import _change_time_ns
         return _change_time_ns(fd, info.st_ctime_ns)
     return info.st_ctime_ns
 
 
-def _link_target(src, rel, parent_fd):
+def _check_scan_id(info, *, checked_link=False):
+    # FindFirstFileW can return attributes without an ID for delete-pending children.
+    if os.name == "nt" and info.st_dev == 0 and getattr(info, "st_ino", 0) == 0:
+        from .cow_substrate import CowRefused
+        if checked_link:
+            if not stat.S_ISLNK(info.st_mode):
+                raise CowRefused("E_COW_ESCAPE")
+        elif stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise CowRefused("E_COW_ESCAPE")
+        raise CowRefused("E_COW_TIER_UNAVAILABLE", "source changed during scan")
+
+
+def _link_parts(target):
     from .cow_substrate import CowRefused
 
-    path = src / rel
+    text = target.replace("\\", "/")
+    if not text or "\0" in text or text.startswith("/") or ntpath.splitdrive(target)[0]:
+        raise CowRefused("E_COW_ESCAPE")
+    return text.split("/")
+
+
+def _link_target(src, rel, parent_fd, *, root_dev=None):
+    from .cow_substrate import CowRefused
+
     if parent_fd is not None and os.name == "posix":
         target = os.readlink(rel.name, dir_fd=parent_fd)
     else:
-        target = os.readlink(path)
-    parts = target.replace("\\", "/").split("/")
-    if not target or "\0" in target or not parts[0] or ntpath.splitdrive(target)[0]:
-        raise CowRefused("E_COW_ESCAPE")
-    depth = len(rel.parent.parts)
-    for part in parts:
+        target = os.readlink(src / rel)
+    # Expand each link before interpreting a later "..", even on Windows.
+    pending = deque(_link_parts(target))
+    current = list(rel.parent.parts)
+    if root_dev is None:
+        root_dev = os.lstat(src).st_dev
+    hops = 0
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
         if part == "..":
-            depth -= 1
-            if depth < 0:
+            if not current:
                 raise CowRefused("E_COW_ESCAPE")
-        elif part not in ("", "."):
-            depth += 1
-    # A preceding link can change what a later ".." means.
-    base = os.path.realpath(src)
-    if os.path.commonpath([base, os.path.realpath(path)]) != base:
-        raise CowRefused("E_COW_ESCAPE")
+            current.pop()
+            continue
+        current.append(part)
+        candidate = src.joinpath(*current)
+        try:
+            info = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        _check_scan_id(info)
+        if info.st_dev != root_dev:
+            raise CowRefused("E_COW_CROSS_VOLUME")
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > 40:
+                raise CowRefused("E_COW_ESCAPE")
+            current.pop()
+            pending.extendleft(reversed(_link_parts(os.readlink(candidate))))
+        elif getattr(info, "st_file_attributes", 0) & 0x400:
+            raise CowRefused("E_COW_ESCAPE")
     return os.fsencode(target)
 
 
@@ -92,25 +139,18 @@ def _visit_source(src, visit, *, allow_in_tree_symlinks=True):
 
     def scan_lstat(path, rel, *, checked_link=False):
         info = path.lstat()
-        # For a delete-pending child, FindFirstFileW can supply attributes
-        # without a volume or file ID. Only visit_link has checked the target.
-        if os.name == "nt" and rel.parts and info.st_dev == 0 and getattr(info, "st_ino", 0) == 0:
-            if checked_link:
-                if not stat.S_ISLNK(info.st_mode):
-                    raise CowRefused("E_COW_ESCAPE")
-            elif stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise CowRefused("E_COW_ESCAPE")
-            raise CowRefused("E_COW_TIER_UNAVAILABLE", "source changed during scan")
+        if rel.parts:
+            _check_scan_id(info, checked_link=checked_link)
         return info
 
     def visit_link(rel, info, parent_fd):
         # OPEN_REPARSE_POINT pins the link itself on Windows. POSIX uses the
         # parent descriptor for readlink and the link's own lstat change time.
         path = src / rel
-        fd = _source_fd(path, parent_fd, False) if os.name == "nt" else None
+        fd = _source_fd(path, parent_fd, False) if _win32_handles() else None
         try:
             change = _change_time(fd, os.fstat(fd)) if fd is not None else None
-            target = _link_target(src, rel, parent_fd)
+            target = _link_target(src, rel, parent_fd, root_dev=root.st_dev)
             current = scan_lstat(path, rel, checked_link=True)
             if not stat.S_ISLNK(current.st_mode):
                 raise CowRefused("E_COW_ESCAPE")
@@ -189,8 +229,7 @@ def _visit_source(src, visit, *, allow_in_tree_symlinks=True):
 
 def _tree_digests(src, *, include_mode=False):
     """Hash each file once for both the source key and the portable clone layout."""
-    key = hashlib.sha256()
-    layout = hashlib.sha256()
+    key, layout = hashlib.sha256(), hashlib.sha256()
 
     def record(rel, info, entry):
         if stat.S_ISLNK(info.st_mode):
@@ -224,7 +263,7 @@ def source_tree_fingerprint(src: Path) -> str:
 
 
 def _pool_source(src):
-    """Use one absolute key without resolving a link at the source root."""
+    """Keep the caller's absolute path for source checks and backends."""
     from .cow_substrate import CowRefused
 
     if not src:
@@ -241,6 +280,11 @@ def _pool_source(src):
         return path
     except (OSError, ValueError) as exc:
         raise CowRefused("E_COW_ESCAPE") from exc
+
+
+def _slot_source(src):
+    parent = Path(os.path.realpath(src.parent))
+    return parent / src.name if src.parent != src and parent != src.parent else src
 
 
 class _WarmPool:
@@ -278,12 +322,12 @@ class _WarmPool:
                     raise CowRefused("E_COW_TIER_UNAVAILABLE", "clone mismatch")
             if source_tree_fingerprint(src) != fingerprint:
                 raise CowRefused("E_COW_TIER_UNAVAILABLE", "source changed during clone")
+            key = (_slot_source(src), n_files, fingerprint) if enqueue else None
             with self._lock:
                 self._check_open()
-                if enqueue:
-                    self._slots[src, n_files, fingerprint].append(slot)
-                else:
+                if key is None:
                     return slot
+                self._slots[key].append(slot)
         except BaseException:
             slot.release()
             raise
@@ -295,10 +339,10 @@ class _WarmPool:
             self._check_open()
             if src is None:
                 return sum(map(len, self._slots.values()))
-        root = _source_root(src)
+        root, source = _source_root(src), _slot_source(src)
         with self._lock:
             self._check_open()
-            if not any(path == src for path, _, _ in self._slots):
+            if not any(path == source for path, _, _ in self._slots):
                 return 0
         try:
             fingerprint = source_tree_fingerprint(src)
@@ -314,7 +358,7 @@ class _WarmPool:
         with self._lock:
             self._check_open()
             return sum(len(q) for (path, _, fp), q in self._slots.items()
-                       if path == src and fp == fingerprint)
+                       if path == source and fp == fingerprint)
 
     @staticmethod
     def _release_queues(queues):
@@ -325,29 +369,28 @@ class _WarmPool:
 
     def _take_warm(self, src, n_files):
         while True:
+            source = _slot_source(src)
             with self._lock:
                 self._check_open()
                 # Popping from the left cannot change the tail of a live queue.
-                tails = {k: q[-1] for k, q in self._slots.items() if k[0] == src}
+                tails = {k: q[-1] for k, q in self._slots.items() if k[0] == source}
             snapshot = _tree_digests(src, include_mode=self._include_mode)
-            fingerprint = snapshot[0]
-            key = src, n_files, fingerprint
+            key = source, n_files, snapshot[0]
             with self._lock:
                 self._check_open()
                 # A newer clone may represent a change that our scan missed.
-                if any(tails.get(k) is not q[-1] for k, q in self._slots.items() if k[0] == src):
+                if any(tails.get(k) is not q[-1] for k, q in self._slots.items() if k[0] == source):
                     continue
-                stale = [self._slots.pop(k) for k in tails if k[2] != fingerprint and k in self._slots]
+                stale = [self._slots.pop(k) for k in tails if k[2] != snapshot[0] and k in self._slots]
                 if not stale:
-                    queue = self._slots.get(key)
-                    if not queue:
+                    if not (queue := self._slots.get(key)):
                         return None, snapshot
                     slot = queue.popleft()
                     if not queue:
                         del self._slots[key]
+                    slot.src = src
                     return slot, snapshot
-            # Release can block or fail. Leave matching slots owned by the
-            # pool and refresh the fingerprint before transferring one.
+            # Release can block or fail. Refresh before transferring a slot.
             self._release_queues(stale)
 
     def close(self):

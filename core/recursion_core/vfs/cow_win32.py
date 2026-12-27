@@ -69,14 +69,14 @@ def _basic_info_api():
 
 def _change_time_ns(fd, fallback):
     """Windows st_ctime can be creation time. Query the pinned handle instead."""
-    import msvcrt
-
     try:
+        import msvcrt
+
         query, basic, size = _basic_info_api()
         info = basic()
         if query(msvcrt.get_osfhandle(fd), 0, info, size):
             return info.ChangeTime * 100
-    except (AttributeError, OSError):
+    except (AttributeError, ImportError, OSError):
         pass
     return fallback
 

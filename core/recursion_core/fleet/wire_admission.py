@@ -171,9 +171,16 @@ def record_wire_telemetry(plane, table="pa_event", **fields):
 def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
     from recursion_core.hostos import preexec_seam
     from recursion_core.win32 import lpac_pool
-    if not slot.slot_id or not argv or (lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
+    if (not slot.slot_id or isinstance(argv, (str, bytes))
+            or lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
         raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
-    return preexec_seam.TrampolineSpec(argv[0], tuple(argv), preexec_seam.scrub_env(slot.env or {}),
+    try:
+        argv, pass_fds = tuple(argv), tuple(pass_fds)
+    except TypeError as exc:
+        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot") from exc
+    if not argv or any(type(fd) is not int or fd < 0 for fd in pass_fds):
+        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
+    return preexec_seam.TrampolineSpec(argv[0], argv, preexec_seam.scrub_env(slot.env or {}),
                                         keep_fds=(0, 1, 2, *pass_fds))
 
 
@@ -193,6 +200,13 @@ def _windows_fd(path, ctypes):
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
     api.CreateFileW.restype = w.HANDLE
+    api.GetFileInformationByHandle.argtypes = [w.HANDLE, w.LPDWORD]
+    api.GetFileInformationByHandle.restype = w.BOOL
+    api.GetFileType.argtypes = [w.HANDLE]
+    api.GetFileType.restype = w.DWORD
+    release = getattr(api, "C" + "loseHandle")
+    release.argtypes = [w.HANDLE]
+    release.restype = w.BOOL
     # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
     handle = w.HANDLE(api.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None))
     if handle.value == w.HANDLE(-1).value:
@@ -204,7 +218,7 @@ def _windows_fd(path, ctypes):
         # Transfer ownership, preserving the sharing restrictions until the stream closes.
         return msvcrt.open_osfhandle(handle.value, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except BaseException:
-        api.CloseHandle(handle)
+        release(handle)
         raise
 
 
@@ -299,12 +313,14 @@ def verify_override_approval(override_card, approval, *, expected_action: str, e
             or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
         raise ValueError("pinned authorities and replay ledger required")
     now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    if type(now) is not int or now < 0 or type(card_ttl_ms) is not int or card_ttl_ms < 0:
+        raise ValueError("invalid override time or lifetime")
     card = cards.verify(raw(override_card), trusted_proposers=trusted_proposers)
     proposed = cards.parse_strict_jcs(card.canonical)
     effect, issued = proposed["effect"], proposed["issued_at_ms"]
     if (proposed["gate"]["kind"] != gate_kind or effect["action"] != expected_action
             or cards.jcs_bytes(effect["params"]) != cards.jcs_bytes(dict(expected_params))
-            or type(card_ttl_ms) is not int or not issued <= now <= issued + card_ttl_ms):
+            or not issued <= now <= issued + card_ttl_ms):
         raise ValueError("override scope or lifetime mismatch")
     decision = cards.verify_approval(raw(approval), card, trusted_approvers=trusted_approvers,
                                      replay_ledger=replay_ledger, now_ms=now)
@@ -344,6 +360,9 @@ def _probe_anchored(anchored, *, adapter_name="acp", pinned_fingerprints, pinned
 
 
 def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> TerminalResult:
+    if (type(exit_code) is not int or type(frame_valid) is not bool
+            or terminal_frame is not None and not isinstance(terminal_frame, Mapping)):
+        raise WireAdmissionError(E_WIRE_ADMISSION)
     if terminal_frame is not None and frame_valid:
         if exit_code != 0:
             err = WireAdmissionError(E_WIRE_EXIT_AFTER_TERMINAL)
@@ -373,6 +392,8 @@ def cli_frames(frames):
 
 def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> dict:
     from recursion_core.approvals.effects import EffectRefused, read_json_strict
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_FRAME_BYTES:
+        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid max_bytes")
     if not isinstance(raw_frame, (bytes, bytearray)) or not 0 < len(raw_frame) <= max_bytes:
         raise WireAdmissionError(E_WIRE_ADMISSION, "invalid frame size")
     try:
@@ -494,12 +515,17 @@ class FleetAdmissionController:
                    cwnd_sum=1, t_max=None, alpha=0.05, agent_id=None, override_card=None, override_approval=None,
                    trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> AdmissionDecision:
         _validate_crossover_inputs(agent_count, alpha)
-        if not isinstance(adapter_name, str) or not adapter_name or self._airlock is not None and not agent_id:
+        if type(adapter_name) is not str or not adapter_name.strip():
             raise WireAdmissionError(E_WIRE_ADMISSION)
         if self._airlock is not None:
+            if type(agent_id) is not str or not agent_id:
+                raise WireAdmissionError(E_WIRE_ADMISSION)
             self._airlock.check_turn(agent_id)
-        if probe_report is not None and (not isinstance(probe_report, ProbeReport) or not probe_report.handshake_ok
-                                         or probe_report.adapter_name != adapter_name or probe_report.tokens_spent):
+        if probe_report is not None and (
+            not isinstance(probe_report, ProbeReport) or probe_report.handshake_ok is not True
+            or probe_report.adapter_name != adapter_name
+            or type(probe_report.tokens_spent) is not int or probe_report.tokens_spent != 0
+        ):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         with self._admit_lock, self._rlock(self._quota_broker):
             cap = self._t_max if t_max is None else t_max

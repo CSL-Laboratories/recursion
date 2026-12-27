@@ -124,7 +124,7 @@ class DaemonSessionsBridge:
         self._lock = threading.RLock()
         self._tls = threading.local()
         self._nonce = os.urandom(12).hex()
-        # run_id -> (kind, target_id, tenant) where kind in {"session", "session_turn", "subagent", "aborted_turn"}
+        # run_id -> (kind, target_id, tenant), including aborted_turn and failed_start owners.
         self._managed_runs: dict[str, tuple[str, str, str]] = {}
         # Unforgeable bridge-issued client_key -> (kind, target_id, tenant) while start is in flight.
         self._issued_keys: dict[str, tuple[str, str, str]] = {}
@@ -194,56 +194,53 @@ class DaemonSessionsBridge:
         owner: tuple[str, str, str],
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"tenant": tenant, "engine": engine, "prompt": prompt, "client_key": client_key}
-        with self._lock:
-            self._issued_keys[client_key] = owner
         depth = getattr(self._tls, "internal_start", 0)
-        self._tls.internal_start = depth + 1
-        ephemeral_fn = getattr(self._registry, "ephemeral_in_process_commit", None)
-        ephemeral_ctx = (
-            ephemeral_fn()
-            if owner[0] == "subagent" and callable(ephemeral_fn)
-            else contextlib.nullcontext()
-        )
         try:
-            with ephemeral_ctx:
+            with self._lock:
+                self._issued_keys[client_key] = owner
+            self._tls.internal_start = depth + 1
+            ephemeral_fn = getattr(self._registry, "ephemeral_in_process_commit", None)
+            ephemeral = owner[0] == "subagent" and callable(ephemeral_fn)
+            with ephemeral_fn() if ephemeral else contextlib.nullcontext():
                 answer = self._control.call("run.start", params)
-        finally:
-            self._tls.internal_start = depth
-        result = answer if isinstance(answer, Mapping) else {"code": "start_failed", "detail": "invalid_answer"}
-        run = result.get("run") if isinstance(result.get("run"), Mapping) else None
-        run_id = _extract_run_id(result)
-        code = result.get("code")
-        stop_info = result.get("stop") if isinstance(result.get("stop"), Mapping) else None
-        early_result: Any = None
-        has_early = False
-        is_inproc_sub = owner[0] == "subagent" and engine in _IN_PROCESS_SUBAGENT_ENGINES
-        with self._lock:
-            if run_id is not None and run_id in self._early_results:
-                popped = self._early_results.pop(run_id)
-                if is_inproc_sub and code in ("started", "start_unconfirmed"):
-                    early_result = popped
-                    has_early = True
-            if run_id is not None and code in ("started", "start_unconfirmed"):
+            out = dict(answer) if isinstance(answer, Mapping) else {"code": "start_failed", "detail": "invalid_answer"}
+            run_id, code = _extract_run_id(out), out.get("code")
+            if run_id is None:
+                return out
+            run, stop = out.get("run"), out.get("stop")
+            stop_code = stop.get("code") if isinstance(stop, Mapping) else None
+            with self._lock:
+                has_early = run_id in self._early_results
+                early_result = self._early_results.pop(run_id, None)
+                if code == "start_failed":
+                    self._managed_runs[run_id] = ("failed_start", *owner[1:])
+                    self._run_states[run_id] = "start_failed"
+                    runs = self._session_runs.get(owner[1])
+                    if runs and run_id in runs:
+                        runs.remove(run_id)
+                if code not in ("started", "start_unconfirmed"):
+                    return out
                 self._managed_runs[run_id] = owner
-                if stop_info is not None and stop_info.get("code") == "stopped":
-                    self._run_states[run_id] = "stopped"
-                elif stop_info is not None and stop_info.get("code") == "pending":
-                    self._run_states[run_id] = "stop_pending"
+                prev = self._run_states.get(run_id)
+                if stop_code in ("stopped", "pending"):
+                    candidate = "stopped" if stop_code == "stopped" else "stop_pending"
                 else:
-                    candidate = _raw_run_state(run) if run is not None else "starting"
-                    self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), candidate)
+                    candidate = _raw_run_state(run) if isinstance(run, Mapping) else "starting"
+                self._run_states[run_id] = candidate if prev == "start_failed" else _merge_run_state(prev, candidate)
                 if owner[0] == "session_turn":
                     runs = self._session_runs.setdefault(owner[1], [])
                     if run_id not in runs:
                         runs.append(run_id)
-            self._issued_keys.pop(client_key, None)
-        out = dict(result)
-        if has_early and run_id is not None and (stop_info is None or stop_info.get("code") not in ("stopped", "pending")):
-            if self._run_daemon_is_terminal(run_id):
-                with self._lock:
-                    if self._run_states.get(run_id) not in ("stopped", "stop_pending"):
-                        self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
-                        out["_early_result"] = early_result
+        finally:
+            self._tls.internal_start = depth
+            with self._lock:
+                self._issued_keys.pop(client_key, None)
+        if (has_early and owner[0] == "subagent" and engine in _IN_PROCESS_SUBAGENT_ENGINES
+                and stop_code not in ("stopped", "pending") and self._run_daemon_is_terminal(run_id)):
+            with self._lock:
+                if self._run_states.get(run_id) not in ("stopped", "stop_pending"):
+                    self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
+                    out["_early_result"] = early_result
         return out
 
     def _call_run_stop(self, run_id: str) -> Mapping[str, Any]:
@@ -366,20 +363,22 @@ class DaemonSessionsBridge:
             return {"code": "start_failed", "detail": f"daemon_start:{detail}"}
         done_flag = False
 
-        def commit() -> None:
+        def claim() -> bool:
             nonlocal done_flag
-            if done_flag:
-                return
-            done_flag = True
-            self._release_pending_turn(session_id)
-            self._recompute_session_status(session_id)
+            with self._lock:
+                if done_flag:
+                    return False
+                done_flag = True
+                return True
+
+        def commit() -> None:
+            if claim():
+                self._release_pending_turn(session_id)
+                self._recompute_session_status(session_id)
 
         def abort() -> None:
-            nonlocal done_flag
-            if done_flag:
-                return
-            done_flag = True
-            self._abort_turn_run(session_id, run_id)
+            if claim():
+                self._abort_turn_run(session_id, run_id)
 
         out: dict[str, Any] = {
             "code": "start_unconfirmed" if code == "start_unconfirmed" else "ok",
@@ -464,24 +463,20 @@ class DaemonSessionsBridge:
                 self._clear_pending_aborted(sid, run_id)
                 continue
             try:
-                ans = self._call_run_stop(run_id)
+                code = self._call_run_stop(run_id).get("code")
             except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
-                pending.append(run_id)
-                continue
-            code = ans.get("code") if isinstance(ans, Mapping) else None
-            if code == "stopped":
-                with self._lock:
+                code = "pending"
+            with self._lock:
+                if code == "stopped":
                     self._run_states[run_id] = "stopped"
-                self._clear_pending_aborted(sid, run_id)
-                stopped.append(run_id)
-            elif code in ("ended", "run_unknown"):
-                with self._lock:
+                    stopped.append(run_id)
+                elif code in ("ended", "run_unknown"):
                     self._run_states[run_id] = "ended"
-                self._clear_pending_aborted(sid, run_id)
-            else:
-                with self._lock:
+                elif self._run_states.get(run_id) not in _TERMINAL_DAEMON_STATES:
                     self._run_states[run_id] = "stop_pending"
-                pending.append(run_id)
+                    pending.append(run_id)
+                    continue
+                self._clear_pending_aborted(sid, run_id)
         if pending:
             return {"code": "pending", "pending_runs": pending, "stopped_runs": stopped}
         return {"code": "stopped" if stopped else "ended", "stopped_runs": stopped}
@@ -650,7 +645,8 @@ class DaemonSessionsBridge:
     def _apply_stop_code(self, run_id: str, code: str) -> None:
         with self._lock:
             entry = self._managed_runs.get(run_id)
-            self._run_states[run_id] = "stopped" if code == "stopped" else ("ended" if code == "ended" else "stop_pending")
+            candidate = code if code in ("stopped", "ended") else "stop_pending"
+            self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), candidate)
         if entry is None:
             return
         kind, target_id, _tenant = entry
@@ -722,47 +718,49 @@ class DaemonSessionsBridge:
     def _recompute_session_status(
         self, session_id: str, *, _observed: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
-        with self._lock:
-            if self._pending_turn_sessions.get(session_id, 0) > 0:
-                return
-            run_items = [(rid, self._run_states.get(rid)) for rid in self._session_runs.get(session_id, ())]
         ses = self.orchestrator.store.get_session(session_id)
         if ses is None:
             return
-        states: list[str] = []
-        for rid, st in run_items:
-            found: Mapping[str, Any] | None = _observed.get(rid) if _observed is not None else None
+        with self._lock:
+            if session_id in self._pending_turn_sessions:
+                return
+            run_ids = tuple(self._session_runs.get(session_id, ()))
+            cached = {rid: self._run_states.get(rid) for rid in run_ids}
+        updates = {}
+        for rid, st in cached.items():
+            found = _observed.get(rid) if _observed is not None else None
             if found is None and self._registry is not None:
                 try:
                     found = self._read_observed_run(rid, full=False)
                 except Exception:  # noqa: BLE001 - fall back to cached state
-                    found = None
+                    continue
             if isinstance(found, Mapping):
-                merged = _merge_run_state(st, _raw_run_state(found))
-                with self._lock:
-                    merged = _merge_run_state(self._run_states.get(rid), merged)
-                    self._run_states[rid] = merged
-                st = merged
-            if st is not None:
-                states.append(st)
-        if not states:
-            return
-        has_active_run = any(st in _ACTIVE_DAEMON_STATES for st in states)
-        has_stop_pending = any(st == "stop_pending" for st in states)
-        has_stopped = any(st == "stopped" for st in states)
-        has_active_subs = bool(self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True))
-        if has_stop_pending:
-            desired = "stopping"
-        elif has_active_run:
-            desired = "stopping" if ses.status == "stopping" else "active"
-        elif has_active_subs:
-            desired = "stopping" if (has_stopped or ses.status == "stopping") else "active"
-        elif has_stopped or ses.status in ("stopping", "stopped"):
-            desired = "stopped"
-        else:
-            desired = "ended"
-        if ses.status != desired and not (ses.status == "stopped" and desired == "active"):
-            self.orchestrator.store.mark_session_status(session_id, desired)
+                updates[rid] = _merge_run_state(st, _raw_run_state(found))
+        with self._lock, self.orchestrator.store._lock:
+            if (session_id in self._pending_turn_sessions or tuple(self._session_runs.get(session_id, ())) != run_ids
+                    or any(self._run_states.get(rid) != st for rid, st in cached.items())
+                    or self.orchestrator.store.get_session(session_id) is not ses):
+                return
+            self._run_states.update(updates)
+            states = {self._run_states.get(rid) for rid in run_ids} - {None}
+            if not states:
+                return
+            has_active_run = bool(states & _ACTIVE_DAEMON_STATES)
+            has_stopped = "stopped" in states
+            if "stop_pending" in states:
+                desired = "stopping"
+            elif has_active_run:
+                desired = "stopping" if ses.status == "stopping" else "active"
+            elif "unknown" in states:
+                return
+            elif self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
+                desired = "stopping" if (has_stopped or ses.status == "stopping") else "active"
+            elif has_stopped or ses.status in ("stopping", "stopped"):
+                desired = "stopped"
+            else:
+                desired = "ended"
+            if ses.status != desired and not (ses.status == "stopped" and desired == "active"):
+                self.orchestrator.store.mark_session_status(session_id, desired)
 
     def _sync_subagent_run(self, subagent_id: str, run: Mapping[str, Any]) -> None:
         sub = self.orchestrator.store.get_subagent(subagent_id)

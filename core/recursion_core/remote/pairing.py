@@ -149,8 +149,19 @@ def split_grant(scopes: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]
 def _finite_time(value: float) -> bool:
     try:
         return not isinstance(value, bool) and math.isfinite(value)
-    except (TypeError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _checked_time(value: float) -> float:
+    if not _finite_time(value):
+        raise PairingRefused("clock_invalid")
+    return value
+
+
+def _check_limits(*limits: int) -> None:
+    if not all(type(v) is int and v > 0 for v in limits):
+        raise ValueError("limits must be positive integers")
 
 
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
@@ -259,14 +270,16 @@ class _Offer:
 class AttemptLimiter:
     """Failed tries in a sliding window: at most ``per_source`` from one source, ``overall`` from all.
 
-    Not thread-safe on its own; ``OfferBook`` calls it under its lock. At most ``max_sources`` sources are
-    tracked; the least recently seen is dropped first, and the overall limit still holds for all of them.
+    Books sharing this limiter use its lock across each decision and failure update.
+    At most ``max_sources`` sources are tracked, dropping the least recently seen first.
     """
 
     def __init__(self, *, per_source: int = 5, overall: int = 30, window_s: float = 60.0,
                  max_sources: int = 1024) -> None:
-        if per_source < 1 or overall < 1 or window_s <= 0 or max_sources < 1:
-            raise ValueError("limits must be positive")
+        _check_limits(per_source, overall, max_sources)
+        if not (_finite_time(window_s) and window_s > 0):
+            raise ValueError("window_s must be finite and positive")
+        self._lock = threading.RLock()
         self.per_source, self.overall, self.window_s, self.max_sources = per_source, overall, window_s, max_sources
         self._by_source: OrderedDict[str, deque[float]] = OrderedDict()
         self._all: deque[float] = deque()
@@ -275,25 +288,41 @@ class AttemptLimiter:
         while times and times[0] <= now - self.window_s:
             times.popleft()
 
+    @staticmethod
+    def _check_attempt(source: str, now: float) -> None:
+        if type(source) is not str:
+            raise TypeError("a source is a string")
+        if not _finite_time(now):
+            raise ValueError("time must be finite")
+
     def allow(self, source: str, now: float) -> bool:
-        self._prune(self._all, now)
-        if len(self._all) >= self.overall:
-            return False
-        times = self._by_source.get(source)
-        if times is None:
-            return True
-        self._prune(times, now)
-        return len(times) < self.per_source
+        self._check_attempt(source, now)
+        with self._lock:
+            self._prune(self._all, now)
+            times = self._by_source.get(source)
+            if times is not None:
+                self._prune(times, now)
+                if not times:
+                    del self._by_source[source]
+                elif len(times) >= self.per_source:
+                    return False
+            return len(self._all) < self.overall
 
     def record_failure(self, source: str, now: float) -> None:
-        self._all.append(now)
-        times = self._by_source.pop(source, None)
-        if times is None:
-            times = deque()
-        times.append(now)
-        self._by_source[source] = times  # most recently seen last
-        while len(self._by_source) > self.max_sources:
-            self._by_source.popitem(last=False)
+        self._check_attempt(source, now)
+        with self._lock:
+            times = self._by_source.get(source)
+            if times is None:
+                times = self._by_source[source] = deque()
+            else:
+                self._by_source.move_to_end(source)
+            for history, limit in ((self._all, self.overall), (times, self.per_source)):
+                self._prune(history, now)
+                history.append(now)
+                while len(history) > limit:
+                    history.popleft()
+            while len(self._by_source) > self.max_sources:
+                self._by_source.popitem(last=False)
 
 
 @dataclass
@@ -314,7 +343,11 @@ class OfferBook:
     def __post_init__(self) -> None:
         if not _finite_time(self.ttl_s) or self.ttl_s <= 0:
             raise ValueError("ttl_s must be finite and positive")
-        self._lock = threading.Lock()
+        _check_limits(self.max_wrong, self.max_open)
+        if isinstance(self.limiter, AttemptLimiter) and hasattr(self.limiter, "_lock"):
+            self._lock = self.limiter._lock
+        else:
+            self._lock = threading.RLock()
         self._offers: dict[str, _Offer] = {}
 
     def issue(self, *, scopes: Iterable[str], label: str) -> IssuedOffer:
@@ -322,7 +355,10 @@ class OfferBook:
         checked = device_scopes(scopes)
         name = device_label(label)
         with self._lock:
-            now = self.clock()
+            now = _checked_time(self.clock())
+            deadline = now + self.ttl_s
+            if not _finite_time(deadline) or deadline <= now:
+                raise PairingRefused("clock_invalid")
             if sum(1 for offer in self._offers.values() if self._state(offer, now) == OPEN) >= self.max_open:
                 raise PairingRefused("pairing_busy", f"at most {self.max_open} offers are open at once")
             offer_id = _urlsafe(self.random_bytes(9))
@@ -335,21 +371,21 @@ class OfferBook:
                 if oldest is None:
                     raise PairingRefused("pairing_busy", "offer book full")
                 del self._offers[oldest]
-            self._offers[offer_id] = _Offer(offer_id, _digest(code), checked, name, now, now + self.ttl_s)
-            return IssuedOffer(offer_id, code, checked, name, now + self.ttl_s)
+            self._offers[offer_id] = _Offer(offer_id, _digest(code), checked, name, now, deadline)
+            return IssuedOffer(offer_id, code, checked, name, deadline)
 
     def redeem(self, offer_id: object, code: object, *, source: str) -> PairingGrant:
         """Redeem an offer once. Every refusal but the rate limit counts as a failed try from ``source``.
 
         ``source`` is the door's name for where the try came from (the overlay peer's address, say): a string.
         """
-        if not isinstance(source, str):
+        if type(source) is not str:
             raise PairingRefused("source_invalid", "a source is a string")
         with self._lock:
-            now = self.clock()
+            now = _checked_time(self.clock())
             if not self.limiter.allow(source, now):
                 raise PairingRefused("pairing_rate_limited")
-            offer = self._offers.get(offer_id) if isinstance(offer_id, str) else None
+            offer = self._offers.get(offer_id) if type(offer_id) is str else None
             if offer is None:
                 self._fail(source, now, "pairing_code_invalid")
             state = self._state(offer, now)
@@ -370,16 +406,18 @@ class OfferBook:
     def cancel(self, offer_id: str) -> bool:
         """End an open offer; ``False`` when it was not open."""
         with self._lock:
-            offer = self._offers.get(offer_id)
-            if offer is None or self._state(offer, self.clock()) != OPEN:
+            now = _checked_time(self.clock())
+            offer = self._offers.get(offer_id) if type(offer_id) is str else None
+            if offer is None or self._state(offer, now) != OPEN:
                 return False
             offer.state = CANCELLED
             return True
 
     def state(self, offer_id: str) -> str | None:
         with self._lock:
-            offer = self._offers.get(offer_id)
-            return None if offer is None else self._state(offer, self.clock())
+            now = _checked_time(self.clock())
+            offer = self._offers.get(offer_id) if type(offer_id) is str else None
+            return None if offer is None else self._state(offer, now)
 
     def _state(self, offer: _Offer, now: float) -> str:
         if offer.state == OPEN and now >= offer.deadline:
@@ -404,6 +442,12 @@ class _Assertion:
     action: str
     issued_at: float
     used: bool = False
+
+    def expiry(self) -> float:
+        expires_at = self.issued_at + DANGEROUS_ASSERTION_TTL_S
+        if not _finite_time(expires_at) or expires_at <= self.issued_at:
+            raise PairingRefused("clock_invalid")
+        return expires_at
 
 
 @dataclass
@@ -431,17 +475,19 @@ class AssertionBook:
         if not isinstance(action, str) or action not in DANGEROUS_ACTIONS:
             raise PairingRefused("action_not_dangerous", "only a dangerous action takes an assertion")
         with self._lock:
-            now = self.clock()
+            now = _checked_time(self.clock())
             assertion_id = _urlsafe(self.random_bytes(9))
             if assertion_id in self._by_id:
                 raise PairingRefused("assertion_busy", "assertion id collision")
+            assertion = _Assertion(assertion_id, action, now)
+            assertion.expiry()
             if len(self._by_id) >= _MAX_RETAINED_ASSERTIONS:
                 oldest = next((key for key, record in self._by_id.items()
-                               if record.used or now >= record.issued_at + DANGEROUS_ASSERTION_TTL_S), None)
+                               if record.used or now >= record.expiry()), None)
                 if oldest is None:
                     raise PairingRefused("assertion_busy", "assertion book full")
                 del self._by_id[oldest]
-            self._by_id[assertion_id] = _Assertion(assertion_id, action, now)
+            self._by_id[assertion_id] = assertion
             return assertion_id
 
     def accept(self, assertion_id: object, action: str) -> None:
@@ -453,11 +499,11 @@ class AssertionBook:
         if not isinstance(action, str):
             raise PairingRefused("action_invalid", "an action is a string")
         with self._lock:
-            now = self.clock()
+            now = _checked_time(self.clock())
             record = self._by_id.get(assertion_id) if type(assertion_id) is str else None
             if record is None:
                 raise PairingRefused("assertion_invalid")
-            if now >= record.issued_at + DANGEROUS_ASSERTION_TTL_S:
+            if now >= record.expiry():
                 raise PairingRefused("assertion_expired")
             if record.used:
                 raise PairingRefused("assertion_replayed")

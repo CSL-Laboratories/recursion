@@ -293,7 +293,7 @@ _ALLOW_DIGESTS: dict = {}  # the digest of each row of each list read (see _row_
 # lists already checked whole, by (SHA-256 of their exact bytes, their length, the digest of the wall's tables they
 # were checked against): their prctl options, futex operations and row digests, never a row a caller can hold. The
 # file is read afresh on every call; bytes changed in any place are another key and are checked whole again.
-_ALLOW_SEEN: dict = {}
+_ALLOW_SEEN: dict = {}; _ALLOW_WRITE = threading.RLock()
 _ALLOW_SEEN_MAX = 8
 _ALLOW_CHUNK = 250  # allow rows per run of comparisons: a classic BPF jump reaches 255 rows forward at most
 _RESOLVE_NO_SYMLINKS = 0x04  # struct open_how's resolve flag (include/uapi/linux/openat2.h)
@@ -958,16 +958,15 @@ def _read_allow_list_parts(path: str) -> tuple:
     refused = _refused_by_name()
     by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
     seen_key = (hashlib.sha256(raw).hexdigest(), len(raw), _allow_tables_digest(refused, by_name))
-    seen = _ALLOW_SEEN.get(seen_key)
-    if seen is not None:
-        data = json.loads(raw.decode("utf-8"))
-        allow_options, allow_futex, allow_digests = seen[0], seen[1], dict(seen[2])
-        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
-        return tuple(data["rows"]), allow_options, allow_futex, allow_digests
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         refuse("it is not JSON text")
+    if (seen := _ALLOW_SEEN.get(seen_key)) is not None:
+        allow_options, allow_futex, allow_digests = seen[0], seen[1], dict(seen[2])
+        with _ALLOW_WRITE:
+            _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+        return tuple(data["rows"]), allow_options, allow_futex, allow_digests
     if not isinstance(data, dict) or data.get("format") != _ALLOW_FORMAT or not isinstance(data.get("rows"), list) \
             or not data["rows"]:
         refuse(f"it is not a list of the wall's form (an object with format {_ALLOW_FORMAT!r} and a list of rows)")
@@ -1024,10 +1023,9 @@ def _read_allow_list_parts(path: str) -> tuple:
         if not named:
             refuse(f"{where} gives no number on any arch")
         names.add(call)
-    options = data.get("prctl_options", [])
+    options, seen_options = data.get("prctl_options", []), set()
     if not isinstance(options, list):
         refuse("its prctl options are not a list")
-    seen_options = set()
     for index, entry in enumerate(options, 1):
         where = f"prctl option {index}"
         if not isinstance(entry, dict) or set(entry) != set(_ALLOW_OPTION_KEYS):
@@ -1042,10 +1040,9 @@ def _read_allow_list_parts(path: str) -> tuple:
         if option in seen_options:
             refuse(f"{where} names an option an entry above names already")
         seen_options.add(option)
-    operations = data.get("futex_operations", [])
+    operations, seen_operations = data.get("futex_operations", []), set()
     if not isinstance(operations, list):
         refuse("its futex operations are not a list")
-    seen_operations = set()
     for index, entry in enumerate(operations, 1):
         where = f"futex operation {index}"
         if not isinstance(entry, dict) or set(entry) != set(_ALLOW_FUTEX_KEYS):
@@ -1066,13 +1063,13 @@ def _read_allow_list_parts(path: str) -> tuple:
     allow_options = tuple(entry["option"] for entry in options)
     allow_futex = tuple(entry["operation"] for entry in operations)
     allow_digests = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
-    while len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX:  # the oldest first; another thread taking one too is no fault
-        try:
-            del _ALLOW_SEEN[next(iter(_ALLOW_SEEN))]
-        except (StopIteration, KeyError, RuntimeError):
-            break
-    _ALLOW_SEEN[seen_key] = (allow_options, allow_futex, tuple(allow_digests.items()))
-    _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+    full = len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX
+    with _ALLOW_WRITE:
+        if seen_key not in _ALLOW_SEEN and (full or len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX):
+            while len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX:
+                del _ALLOW_SEEN[next(iter(_ALLOW_SEEN))]
+        _ALLOW_SEEN[seen_key] = (allow_options, allow_futex, tuple(allow_digests.items()))
+        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
     return tuple(data["rows"]), allow_options, allow_futex, allow_digests
 
 
@@ -1630,11 +1627,14 @@ def _close_all_but(kept) -> None:
         for low, high in gaps[1:]:
             _kernel("close_range", *_call(libc, number, low, high, 0))
     standard = [n for n in range(3) if n not in kept]
-    if standard:
-        null = os.open("/dev/null", os.O_RDWR)
+    if not standard:
+        return
+    null = os.open("/dev/null", os.O_RDWR)
+    try:
         for n in standard:
             if n != null:
                 os.dup2(null, n)
+    finally:
         if null not in standard:
             os.close(null)
 
@@ -2324,8 +2324,8 @@ def shared_wait_for(plugin_ids, refused=(), installed=None, walled: bool = True)
     installed plugin (``not_installed``), with words that name the setting. ``walled`` False (a plugin that runs in
     the daemon's own process): the choice is ``not_applying``, never keep. ``words``: what a person reads.
     ``wall_choice_refused`` where the setting's value is not a list of names."""
-    if isinstance(refused, str) or not isinstance(refused, (list, tuple)) or not all(
-            isinstance(entry, str) and entry for entry in refused):
+    if (isinstance(plugin_ids, (str, bytes)) or isinstance(installed, (str, bytes))
+            or not isinstance(refused, (list, tuple)) or not all(isinstance(entry, str) and entry for entry in refused)):
         raise WallRefused("wall_choice_refused", WORDS["shared_wait_row_unreadable"].format(row=SHARED_WAIT_ROW))
     ids = [str(entry) for entry in plugin_ids]
     named = ", ".join(ids) or "no plugin"
@@ -2396,7 +2396,7 @@ def why_not_proven(record: dict) -> list:
         return []
     lines = [WORDS["not_loaded"]]
     threads = record.get("threads")
-    if "threads" in record and threads != 1:
+    if "threads" in record and (type(threads) is not int or threads != 1):
         known = isinstance(threads, int) and not isinstance(threads, bool) and threads > 1
         lines.append(WORDS["second_thread"].format(threads=threads) if known else WORDS["threads_unknown"])
     if "descriptors_open_for_write" in record:
@@ -2552,7 +2552,7 @@ def probe_wall(canary_path, daemon_pid, write_file=None, write_folder=None) -> d
                         and all(held_objects[kind] in _HELD_HELD
                                 or (held_objects[kind] == "not_tried" and held_not_tried.get(kind))
                                 for kind in HELD_KINDS)
-                        and threads == 1 and held == [] and maps == []
+                        and type(threads) is int and threads == 1 and held == [] and maps == []
                         and all(record[name] for name in RECORD_CHECKS) and attribution_ok(record)
                         and record["arch"] in _NR and _STATE["failed"] is None
                         # nothing is proven without its limits named: the shared wait with its forms where one is let

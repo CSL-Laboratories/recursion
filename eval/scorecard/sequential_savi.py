@@ -178,30 +178,24 @@ class ErtcMonitor:
                         total, sq, crossed = total + d, sq + 1, True
                         break
                     if e < 1e-150 or e > 1e150:
-                        offset += math.log(e)
-                        e = 1.0
-                total += d
-                sq += 1
+                        offset, e = offset + math.log(e), 1.0
+                total, sq = total + d, sq + 1
             diffs = ()
         for d in diffs:
-            if d not in (-1, 0, 1):
-                raise SaviError(E_SAVI_INVALID_INPUT)
+            _require(d in (-1, 0, 1))
             if n and (diff := total / n - null) > 0:
                 # Form the variance numerator in integer arithmetic to
                 # avoid cancellation on a constant stream near the null.
                 variance = (n * sq - total * total) / (n * n) if n >= 2 else 0.25
                 bet = total / sq if n >= 2 and null == 0 else diff / (variance + diff * diff)
                 e *= 1 + min(bet, cap) * (d - null)
-            n += 1
-            total += d
-            sq += d * d
+            n, total, sq = n + 1, total + d, sq + d * d
             if e >= threshold:
                 crossed |= not offset or math.log(e) + offset >= math.log(threshold)
                 if crossed and stop:
                     break
             if e > 1e150 or e < 1e-150:
-                offset += math.log(e)
-                e = 1.0
+                offset, e = offset + math.log(e), 1.0
         self.n, self.sum_d, self._squares = n, total, sq
         self._wealth, self._offset, self.crossed = e, offset, crossed
         self.log_e = math.log(e) + offset
@@ -210,6 +204,7 @@ class ErtcMonitor:
 
 
 def _exp(log_value):
+    _require(not math.isnan(log_value))
     return math.exp(log_value) if log_value < 709.782712893384 else _MAX_FLOAT
 
 
@@ -227,8 +222,7 @@ def _golub_welsch(n):
                 break
             g = (d[left + 1] - d[left]) / (2 * e[left])
             g = d[right] - d[left] + e[left] / (g + math.copysign(math.hypot(g, 1), g))
-            s = c = 1.0
-            p = 0.0
+            s, c, p = 1.0, 1.0, 0.0
             for i in range(right - 1, left - 1, -1):
                 f, b = s * e[i], c * e[i]
                 e[i + 1] = r = math.hypot(f, g)
@@ -256,30 +250,40 @@ def gauss_hermite_256() -> tuple[tuple[float, ...], tuple[float, ...]]:
 
 def _t_scale(t, n, g):
     _require(type(n) is int and n >= 2 and 0 < g < math.inf and not math.isnan(t))
-    return t / math.hypot(math.sqrt((n - 1) * (1 + n * g)), t) if math.isfinite(t) else math.copysign(1, t)
+    # Form the scale without ever squaring it.
+    scale = math.sqrt(n - 1) * math.hypot(1, math.sqrt(n) * math.sqrt(g))
+    return t / math.hypot(scale, t) if math.isfinite(t) else math.copysign(1, t)
 
 
 def safe_t_two_sided_closed(t: float, n: int, g: float = 1.0) -> float:
     r = _t_scale(t, n, g)
-    return min(_MAX_FLOAT / 2, _exp((n * math.log1p(n * g * r * r) - math.log1p(n * g)) / 2))
+    if math.isfinite(ng := n * float(g)):
+        gain, log_ng = math.log1p(ng * r * r), math.log1p(ng)
+    else:
+        # At this scale 1 + n*g rounds to n*g, but the gain can still be tiny.
+        log_ng = math.log(n) + math.log(g)
+        c = math.sqrt(n) * math.sqrt(g) * r if t else 0.0
+        gain = math.log1p(c * c) if math.isfinite(c * c) else 2 * math.log(abs(c))
+    return min(_MAX_FLOAT / 2, _exp((n * gain - log_ng) / 2))
 
 
 def safe_t_two_sided_quadrature(t: float, n: int, g: float = 1.0) -> float:
     # L(lambda) = exp(-lambda^2/2) E[exp(lambda*t*chi_n/sqrt(nu+t^2))].
     # Complete the square and rescale the Hermite nodes to absorb the
     # Gaussian factor. The symmetric chi moments obey a two-step recurrence.
-    shift = _t_scale(t, n, g) * math.sqrt(2 * n * g)
+    shift = _t_scale(t, n, g) * math.sqrt(2 * n) * math.sqrt(g)
     def moment(a):
-        prev, curr = math.exp(-a * a / 2), 1.0
-        if n % 2 == 0:
-            curr = prev + math.sqrt(math.pi / 2) * a * math.erf(a / math.sqrt(2))
+        prev = math.exp(-a * a / 2)
+        curr = prev + math.sqrt(math.pi / 2) * a * math.erf(a / math.sqrt(2)) if n % 2 == 0 else 1.0
         for k in range(1 + (n + 1) % 2, n, 2):
-            value = ((2 * k - 1 + a * a) * curr - (k - 1) * prev) / k
-            prev, curr = curr, value
+            prev, curr = curr, ((2 * k - 1 + a * a) * curr - (k - 1) * prev) / k
         return curr
-    nodes, weights = gauss_hermite_256()
-    factor = math.sqrt((1 + shift * shift / 2) / ((1 + n * g) * math.pi))
-    return factor * math.fsum(w * moment(shift * x) for x, w in zip(nodes, weights))
+    factor = math.hypot(1.0, shift / math.sqrt(2.0)) / (math.sqrt(math.pi) * math.hypot(1.0, math.sqrt(n) * math.sqrt(g)))
+    # For n=2 a large shift leaves an unresolved |x| cusp. Integrate the
+    # folded normal exactly by adding the two independent Gaussian variances.
+    if n == 2 and abs(shift) > 4:
+        return factor * math.sqrt(math.pi) * math.hypot(1.0, shift / math.sqrt(2.0))
+    return factor * math.fsum(w * moment(shift * x) for x, w in zip(*gauss_hermite_256()))
 
 
 def _beta(x, a, b):
@@ -306,20 +310,22 @@ def _beta(x, a, b):
 
 def safe_t_one_sided_pair(t: float, n: int, g: float = 1.0) -> tuple[float, float]:
     e = safe_t_two_sided_closed(t, n, g)
-    c = math.sqrt(n * g) * _t_scale(t, n, g)
+    if t == 0.0:
+        return e, e
+    c = math.sqrt(n) * math.sqrt(g) * _t_scale(t, n, g)
     # Evaluate opposite beta tails directly without subtracting large e-values.
     # Near zero, 1 / (1 + c^2) rounds to one. Use the small argument
     # directly for the complement while it is well away from cancellation.
-    x = c * c / (1 + c * c)
-    p = 0.5 * (1 - _beta(x, 0.5, n / 2) if x < 1 / (n + 1) else _beta(1 / (1 + c * c), n / 2, 0.5))
-    small = 2.0 * e * p
-    large = e * (1.0 + _beta(x, 0.5, n / 2))
+    norm = math.hypot(1, c)
+    x = (c / norm) ** 2
+    tail = _beta(x, 0.5, n / 2)
+    small = e * (1 - tail if x < 1 / (n + 1) else _beta((1 / norm) ** 2, n / 2, 0.5))
+    large = e * (1.0 + tail)
     return (small, large) if t >= 0 else (large, small)
 
 
 def _average(a, b):
-    total = a + b
-    return total * 0.5 if math.isfinite(total) else a * 0.5 + b * 0.5
+    return total * 0.5 if math.isfinite(total := a + b) else a * 0.5 + b * 0.5
 
 
 def _median(values):
@@ -337,8 +343,7 @@ def _weighted_select(rows, rank):
     groups = [(sorted(rows[i:i + 5])[2][0], 1) for i in range(0, len(rows) - 4, 5)]
     pivot = _weighted_select(groups, len(groups) // 2)
     lower = [row for row in rows if row[0] < pivot]
-    before = sum(w for _, w in lower)
-    if rank < before:
+    if rank < (before := sum(w for _, w in lower)):
         return _weighted_select(lower, rank)
     after = before + sum(w for x, w in rows if x == pivot)
     return pivot if rank < after else _weighted_select([row for row in rows if row[0] > pivot], rank - after)
@@ -347,8 +352,7 @@ def _weighted_select(rows, rank):
 def hodges_lehmann(diffs: Sequence[float]) -> float:
     _require(diffs and all(map(math.isfinite, diffs)))
     data = sorted(diffs)
-    n = len(data)
-    if n <= 256:
+    if (n := len(data)) <= 256:
         return _median(_average(a, b) for i, a in enumerate(data) for b in data[i:])
 
     def bounds(limit):
@@ -404,10 +408,8 @@ def delta_mde(n: int, *, alpha: float = 0.05, g: float = 1.0) -> float:
         hi *= 2
     for _ in range(60):
         mid = (lo + hi) / 2
-        if safe_t_two_sided_closed(mid * math.sqrt(n), n, g) >= 1 / alpha:
-            hi = mid
-        else:
-            lo = mid
+        crossed = safe_t_two_sided_closed(mid * math.sqrt(n), n, g) >= 1 / alpha
+        lo, hi = (lo, mid) if crossed else (mid, hi)
     return hi
 
 
@@ -436,9 +438,13 @@ def safe_t_test(score_a: Sequence[float], score_b: Sequence[float], *, alpha: fl
     diffs = [b - a for a, b in zip(score_a, score_b)]
     hl, base = hodges_lehmann(diffs), abs(_median(score_a))
     rel = 0.0 if hl == 0.0 else (r if base and math.isfinite(r := hl / base) else None)
-    mean = math.fsum(diffs) / n
-    s = math.sqrt(math.fsum((x - mean) ** 2 for x in diffs) / (n - 1))
-    t = mean * math.sqrt(n) / s if s else (math.copysign(math.inf, mean) if mean else 0.0)
+    mean = s = t = 0.0
+    if (scale := max((abs(x) for x in diffs), default=0.0)) > 0:
+        u = [x / scale for x in diffs]
+        mu = math.fsum(u) / n
+        su = math.sqrt(math.fsum((x - mu) ** 2 for x in u) / (n - 1))
+        mean, s = mu * scale, su * scale
+        t = mu * math.sqrt(n) / su if su else (math.copysign(math.inf, mu) if mu else 0.0)
     e = safe_t_two_sided_closed(t, n, g)
     minus, plus = safe_t_one_sided_pair(t, n, g)
     mde = delta_mde(n, alpha=alpha, g=g)
@@ -494,9 +500,7 @@ def filter_verifiers_p3(verifiers: Sequence[VerifierRecord]):
 
 def evaluate_p1(n_pairs: int, e_minus: float, ertc_crossed: bool,
                 ledger_sigstore_verdict: str | None = None) -> GateResult:
-    reasons = []
-    if ledger_sigstore_verdict not in (None, "VERIFIED"):
-        reasons.append(E_SAVI_LEDGER_UNVERIFIED)
+    reasons = [] if ledger_sigstore_verdict in (None, "VERIFIED") else [E_SAVI_LEDGER_UNVERIFIED]
     if type(n_pairs) is not int or n_pairs < 1000 or not 0 <= e_minus < 20 or ertc_crossed is not False:
         reasons.append("P1")
     return GateResult(not reasons, tuple(reasons))

@@ -35,8 +35,9 @@ def _get_ip_tables():
                 network = ipaddress.ip_network
                 _IP_TABLES = (
                     ipaddress,
-                    (network("169.254.169.254/32"), network("169.254.170.2/32"), network("100.100.100.200/32")),
-                    (network("fd00:ec2::254/128"),),
+                    (network("169.254.169.254/32"), network("169.254.170.2/32"),
+                     network("100.100.100.200/32"), network("168.63.129.16/32")),
+                    (network("fd00:ec2::254/128"), network("fd20:ce::254/128")),
                     network("100.64.0.0/10"),
                     (network("10.0.0.0/8"), network("172.16.0.0/12"), network("192.168.0.0/16")),
                     network("fc00::/7"), network("169.254.0.0/16"), network("fe80::/10"),
@@ -107,12 +108,13 @@ def _parse_host_ip(host: str) -> _url.ipaddress.IPv4Address | _url.ipaddress.IPv
     """
 
     ipaddress = _get_ip_tables()[0]
+    lower = host.rstrip(".").lower()
     try:
-        return ipaddress.ip_address(host)
+        return ipaddress.ip_address(lower)
     except ValueError:
         pass
     # One to four dot-separated numbers, decimal, 0x hex or 0-led octal; the last fills the bytes that remain.
-    parts = host.split(".")
+    parts = lower.split(".")
     try:
         numbers = [int(part, 16 if part.startswith("0x") else 8 if part.startswith("0") and part != "0" else 10)
                    for part in parts]

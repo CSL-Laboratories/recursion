@@ -4,8 +4,8 @@ from __future__ import annotations
 import sqlite3
 from contextlib import ExitStack, contextmanager, suppress
 
-# Fences and detached quarantine masks are provisional. Attached masks
-# carry the contributing row ids so rollback can recover committed labels.
+# Fences and quarantine imports are provisional. Reader masks carry the
+# contributing row ids so rollback can recover committed labels.
 _QUARANTINE_WRITE = object()
 
 
@@ -23,6 +23,46 @@ def _note_deferred(deferred, store, key, added=None):
     slot = id(store), key
     for post in deferred:
         post[slot] = 1 if added is None or isinstance(store, set) else post.get(slot, 0) | int(added)
+
+
+def _retain_detached(air, board, candidates):
+    if not candidates or board._deferred_undo:
+        return
+    from recursion_core.fleet.blackboard import BlackboardError
+
+    with board._lock:
+        # A detached airlock cannot recheck these rows on an outer rollback.
+        dirty = {k for f in board._undo for op, k, *_ in f
+                 if op in ("inserted", "db_taint")} if board._depth else set()
+        masks = {}
+
+        def committed(item):
+            if item not in masks:
+                masks[item] = 0
+                with suppress(BlackboardError, sqlite3.Error):
+                    if not dirty or (item not in dirty and dirty.isdisjoint(board.ancestors(item))):
+                        masks[item] = board.effective_taint(item)
+            return masks[item]
+
+        for agent, items, ts in candidates:
+            kept_items = [item for item in items if committed(item)]
+            mask = 0
+            for item in kept_items:
+                mask |= committed(item)
+            if not mask:
+                continue
+            air._contexts.setdefault(agent, set()).update(kept_items)
+            old = air._sticky.get(agent, 0)
+            if mask & ~old:
+                if type(ts) is not int:
+                    with suppress(Exception):
+                        ts = air._clock()
+                if type(ts) is int:
+                    air._sticky[agent] = old | mask
+                    air._discovered[agent] = ts
+                    if deferred := getattr(air, "_deferred", None):
+                        _note_deferred(deferred, air._sticky, agent, mask)
+                        _note_deferred(deferred, air._discovered, agent)
 
 
 def _shared_stores(air):

@@ -52,7 +52,6 @@ class RetractionTests(unittest.TestCase):
         # Discovery after the reads distinguishes the masks for root and child.
         board.record_taint(child, air.TOOL_OUTPUT, lease=writer)
         if source is not None:
-            before = lock.snapshot()
             entries = board.read_since()
             claims = board.conn.execute("SELECT * FROM bb_claim ORDER BY path_sha256").fetchall()
             append = board.append
@@ -71,12 +70,16 @@ class RetractionTests(unittest.TestCase):
                     )
             attempted.assert_called_once()
             self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
-            self.assertEqual(lock.snapshot(), before)
+            self.assertEqual(lock._quarantined, {})
+            self.assertEqual(lock._fenced, set())
             self.assertEqual(board.read_since(), entries)
             self.assertEqual(board.conn.execute("SELECT * FROM bb_claim ORDER BY path_sha256").fetchall(), claims)
             for holder in (*affected, author):
+                expected = air.TOOL_OUTPUT if holder == "agent:b" or (holder == author and descendant) else 0
                 self.assertFalse(board.is_fenced(holder))
-                self.assertEqual(board.agent_taint(holder), 0)
+                self.assertFalse(lock.is_fenced(holder))
+                self.assertEqual(board.agent_taint(holder), expected)
+                self.assertEqual(lock.agent_taint(holder), expected)
             return
 
         event = lock.quarantine_tainted_entry(
@@ -122,7 +125,6 @@ class RetractionTests(unittest.TestCase):
                 item = board.append("fact", writer.author, {}, lease=writer, taint_labels=air.TOOL_OUTPUT)
                 board.read_since(reader=system.author)
                 self.assertEqual(board.agent_taint(system.author), air.TOOL_OUTPUT)
-                before = lock.snapshot()
                 now += 10
                 with self.assertRaises(bb.BlackboardError) as caught:
                     lock.quarantine_tainted_entry(
@@ -130,18 +132,10 @@ class RetractionTests(unittest.TestCase):
                         agent_contexts={"agent:other": (item,)},
                     )
                 self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
-                self.assertEqual(board.agent_taint(system.author), air.TOOL_OUTPUT)
-                if attached:
-                    self.assertEqual(lock.agent_taint(system.author), air.TOOL_OUTPUT)
-                    self.assertEqual(lock._discovered[system.author], 1000)
-                    self.assertFalse(lock.is_fenced(system.author))
-                    self.assertEqual(lock._discovered["agent:other"], 1010)
-                    self.assert_committed_reader(board, lock, "agent:other", item)
-                else:
-                    self.assertEqual(lock.snapshot(), before)
-                    self.assertEqual(board.agent_taint("agent:other"), 0)
-                self.assertFalse(board.is_fenced(system.author))
-                self.assertFalse(board.is_fenced("agent:other"))
+                self.assertEqual(lock._discovered[system.author], 1000 if attached else 1010)
+                self.assertEqual(lock._discovered["agent:other"], 1010)
+                self.assert_committed_reader(board, lock, system.author, item)
+                self.assert_committed_reader(board, lock, "agent:other", item)
                 self.assertEqual(board.effective_taint(item), air.TOOL_OUTPUT)
                 self.assertEqual(board.read_since(item), [])
 
@@ -157,46 +151,48 @@ class RetractionTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
 
     def test_failed_quarantine_keeps_committed_taint_for_imported_readers(self):
-        for source in ("read_since", "agent_contexts", "descendant"):
-            for fenced in (False, True):
-                with self.subTest(source=source, fenced=fenced), bb.Blackboard() as board:
-                    lock = air.TaintAirlock()
-                    writer = board.issue_lease("agent:writer")
-                    system = board.issue_lease("host:security")
-                    reader = "agent:reader"
-                    root = item = board.append("fact", writer.author, {}, lease=writer)
-                    if source == "descendant":
-                        item = board.append("result", writer.author, {}, lease=writer, parent_ids=(root,))
-                    if source == "read_since":
-                        board.read_since(reader=reader)
-                        contexts = None
-                    else:
-                        contexts = {reader: (root, item) if item != root else (item,)}
-                    if fenced:
-                        board.read_since(item - 1, reader=system.author)
-                    board.record_taint(item, air.TOOL_OUTPUT, lease=writer)
-                    board.attach_airlock(lock)
-                    self.assertNotIn(reader, lock._contexts)
-                    self.assertEqual(board.agent_taint(reader), 0)
+        for attached in (True, False):
+            for source in ("read_since", "agent_contexts", "descendant"):
+                for fenced in (False, True):
+                    with self.subTest(attached=attached, source=source, fenced=fenced), bb.Blackboard() as board:
+                        lock = air.TaintAirlock()
+                        writer = board.issue_lease("agent:writer")
+                        system = board.issue_lease("host:security")
+                        reader = "agent:reader"
+                        root = item = board.append("fact", writer.author, {}, lease=writer)
+                        if source == "descendant":
+                            item = board.append("result", writer.author, {}, lease=writer, parent_ids=(root,))
+                        if source == "read_since":
+                            board.read_since(reader=reader)
+                            contexts = None
+                        else:
+                            contexts = {reader: (root, item) if item != root else (item,)}
+                        if fenced:
+                            board.read_since(item - 1, reader=system.author)
+                        board.record_taint(item, air.TOOL_OUTPUT, lease=writer)
+                        if attached:
+                            board.attach_airlock(lock)
+                        self.assertNotIn(reader, lock._contexts)
+                        self.assertEqual(board.agent_taint(reader), 0)
 
-                    def quarantine():
-                        lock.quarantine_tainted_entry(
-                            board, root, labels=air.UNTRUSTED_WEB, system_lease=system, agent_contexts=contexts,
-                        )
+                        def quarantine():
+                            lock.quarantine_tainted_entry(
+                                board, root, labels=air.UNTRUSTED_WEB, system_lease=system, agent_contexts=contexts,
+                            )
 
-                    if fenced:
-                        with self.assertRaises(bb.BlackboardError) as caught:
-                            quarantine()
-                        self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
-                        self.assert_committed_reader(board, lock, system.author, item)
-                    else:
-                        with mock.patch.object(board, "append", side_effect=KeyboardInterrupt):
-                            with self.assertRaises(KeyboardInterrupt):
+                        if fenced:
+                            with self.assertRaises(bb.BlackboardError) as caught:
                                 quarantine()
-                    self.assertEqual(board.effective_taint(item), air.TOOL_OUTPUT)
-                    if item != root:
-                        self.assertEqual(board.effective_taint(root), 0)
-                    self.assert_committed_reader(board, lock, reader, item)
+                            self.assertEqual(caught.exception.code, bb.E_BB_FENCED)
+                            self.assert_committed_reader(board, lock, system.author, item)
+                        else:
+                            with mock.patch.object(board, "append", side_effect=KeyboardInterrupt):
+                                with self.assertRaises(KeyboardInterrupt):
+                                    quarantine()
+                        self.assertEqual(board.effective_taint(item), air.TOOL_OUTPUT)
+                        if item != root:
+                            self.assertEqual(board.effective_taint(root), 0)
+                        self.assert_committed_reader(board, lock, reader, item)
 
     def test_explicit_host_fence_still_blocks_retraction(self):
         board = self.enterContext(bb.Blackboard())
@@ -505,27 +501,32 @@ class SnapshotTests(unittest.TestCase):
                 raise RuntimeError("abort")
             self.assertEqual(self.lock.snapshot(), saved)
 
-    def test_failed_attached_quarantine_rechecks_imports_on_outer_abort(self):
+    def test_failed_quarantine_rechecks_imports_on_outer_abort(self):
         agent = "agent:imported"
         existing = self.fact()
         before = self.lock.snapshot()
-        for inserted in (False, True):
-            with self.subTest(inserted=inserted):
-                with self.assertRaisesRegex(RuntimeError, "abort"), self.board.transaction():
-                    item = self.fact() if inserted else existing
-                    self.board.record_taint(item, air.TOOL_OUTPUT, lease=self.writer)
-                    with (mock.patch.object(self.board, "append", side_effect=KeyboardInterrupt),
-                          self.assertRaises(KeyboardInterrupt)):
-                        self.quarantine(item, agent)
-                    self.assertEqual(self.lock._contexts[agent], {item})
-                    self.assertEqual(self.lock.agent_taint(agent), air.TOOL_OUTPUT)
-                    self.assertEqual(self.board.agent_taint(agent), air.TOOL_OUTPUT)
-                    raise RuntimeError("abort")
-                self.assertEqual(self.lock.snapshot(), before)
-                self.assertEqual(self.board.agent_taint(agent), 0)
-                self.assertFalse(self.board.is_fenced(agent))
-                self.assertEqual(self.board.effective_taint(existing), 0)
-                self.assertEqual(self.board.read_since(existing), [])
+        for attached in (True, False):
+            self.board.attach_airlock(self.lock if attached else None)
+            for inserted in (False, True):
+                with self.subTest(attached=attached, inserted=inserted):
+                    with self.assertRaisesRegex(RuntimeError, "abort"), self.board.transaction():
+                        item = self.fact() if inserted else existing
+                        self.board.record_taint(item, air.TOOL_OUTPUT, lease=self.writer)
+                        with (mock.patch.object(self.board, "append", side_effect=KeyboardInterrupt),
+                              self.assertRaises(KeyboardInterrupt)):
+                            self.quarantine(item, agent)
+                        if attached:
+                            self.assertEqual(self.lock._contexts[agent], {item})
+                            self.assertEqual(self.lock.agent_taint(agent), air.TOOL_OUTPUT)
+                        else:
+                            self.assertEqual(self.lock.snapshot(), before)
+                        self.assertEqual(self.board.agent_taint(agent), air.TOOL_OUTPUT)
+                        raise RuntimeError("abort")
+                    self.assertEqual(self.lock.snapshot(), before)
+                    self.assertEqual(self.board.agent_taint(agent), 0)
+                    self.assertFalse(self.board.is_fenced(agent))
+                    self.assertEqual(self.board.effective_taint(existing), 0)
+                    self.assertEqual(self.board.read_since(existing), [])
 
     def test_failed_detached_quarantine_does_not_pin_outer_writes(self):
         other = self.enterContext(bb.Blackboard(airlock=air.TaintAirlock()))

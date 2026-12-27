@@ -11,7 +11,7 @@ from enum import IntFlag
 # Blackboard imports its transaction helpers through this module.
 from recursion_core.fleet._airlock_tx import (
     _QUARANTINE_WRITE, _deferred_keep, _note_deferred, _ordered_airlocks, _propagate_deferred, _replace_state,
-    _restore_frame, _snapshot_frame, _suspend_tracking, _track_airlock, _validated_state,
+    _restore_frame, _retain_detached, _snapshot_frame, _suspend_tracking, _track_airlock, _validated_state,
 )
 
 
@@ -161,13 +161,15 @@ class TaintAirlock:
                 # to commit the detached transaction in the rollback window.
                 with _suspend_tracking(self) as post:
                     saved = self.snapshot() if quarantine else None
+                    retained = [] if quarantine else None
                     try:
                         with blackboard.transaction():
-                            yield
+                            yield retained
                     except BaseException:
                         if saved is not None:
                             post.clear()
                             self._apply_snapshot(saved)
+                            _retain_detached(self, blackboard, retained)
                         raise
 
     def record_context_read(self, agent_id, entry_id, *, blackboard=None):
@@ -230,7 +232,7 @@ class TaintAirlock:
             raise TypeError("expected agent_contexts mapping")
         # Hold the admission fence while closing the DAG. BEGIN IMMEDIATE keeps
         # other writers from adding a descendant between closure and pruning.
-        with self._joint(blackboard, quarantine=True):
+        with self._joint(blackboard, quarantine=True) as retained:
             blackboard.record_taint(entry_id, labels, lease=system_lease)
             imported = ()
             if agent_contexts is not None:
@@ -240,7 +242,6 @@ class TaintAirlock:
                     for item in ids:
                         _check_entry_id(item)
             closure = (entry_id, *blackboard.descendants(entry_id))
-            attached = getattr(blackboard, "_airlock", None) is self
             blackboard._source = _QUARANTINE_WRITE, None
             for item in closure:
                 for reader in blackboard.readers_of(item):
@@ -249,18 +250,21 @@ class TaintAirlock:
             for agent, ids in imported:
                 self._contexts.setdefault(agent, set()).update(ids)
             affected = tuple(sorted(a for a, ids in self._contexts.items() if not ids.isdisjoint(closure)))
+            agent_items = {agent: tuple(sorted(self._contexts[agent].intersection(closure))) for agent in affected}
+            if retained is not None:
+                retained.extend([agent, items, None] for agent, items in agent_items.items())
             self._fenced.update(affected)
             blackboard.fence_agents(affected)
             for item in closure:
                 self._quarantined[item] = blackboard.effective_taint(item)
-            for agent in affected:
-                items = tuple(sorted(self._contexts[agent].intersection(closure)))
+            for idx, (agent, items) in enumerate(agent_items.items()):
                 mask = 0
                 for item in items:
                     mask |= self._quarantined[item]
-                if attached:
-                    blackboard._source = items, None
+                blackboard._source = items, None
                 self.ingest_untrusted(agent, mask)
+                if retained is not None:
+                    retained[idx][2] = self._discovered[agent]
                 blackboard.record_agent_taint(agent, mask)
             blackboard._source = _QUARANTINE_WRITE, None
             blackboard.revoke_claims_for_holders(affected)

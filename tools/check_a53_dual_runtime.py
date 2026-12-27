@@ -122,9 +122,12 @@ def wheel_excludes(pyproject: Path = PYPROJECT) -> list[str]:
 
 def shipped_modules(core: Path = CORE, globs=None) -> list[str]:
     """The dotted names of the modules the wheel ships, less the __main__ modules, sorted."""
+    def onerror(error: OSError) -> None:
+        raise error
+
     globs = wheel_excludes() if globs is None else globs
     names = []
-    for dirpath, dirnames, filenames in os.walk(core / PACKAGE):
+    for dirpath, dirnames, filenames in os.walk(core / PACKAGE, onerror=onerror):
         dirnames[:] = sorted(name for name in dirnames if name != "__pycache__")
         for filename in filenames:
             if not filename.endswith(".py") or filename == "__main__.py":
@@ -169,18 +172,27 @@ def run_lane(python: str, lane: str, modules: list[str], *, core: Path = CORE, p
     return report, None
 
 
+def _valid_runtime(state: dict) -> bool:
+    version = state["version"]
+    return (type(state["implementation"]) is str
+            and type(version) is list and len(version) >= 2 and all(type(part) is int for part in version)
+            and type(state["gil_enabled"]) is bool and type(state["free_threaded_build"]) is bool
+            and (state["gil_xoption"] is None or type(state["gil_xoption"]) is str))
+
+
 def lane_errors(lane: str, report: object, floor: tuple) -> list[str]:
     """Every way one lane's report breaks A53; empty means the lane is what A53 names."""
     name = f"{lane} lane"
     try:
         before, after, modules = report["before"], report["after"], report["modules"]
-        implementation, version = before["implementation"], tuple(int(part) for part in before["version"])
-        states = (("before the imports", bool(before["gil_enabled"])), ("after the imports", bool(after["gil_enabled"])))
-        free_threaded_build, gil_xoption = bool(before["free_threaded_build"]), before["gil_xoption"]
-        if not isinstance(modules, dict) or not isinstance(report["pin_sha256"], str):
+        if not (_valid_runtime(before) and _valid_runtime(after) and type(report["pin_sha256"]) is str
+                and type(modules) is dict and all(type(k) is str and type(v) is str for k, v in modules.items())):
             raise TypeError
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError):
         return [f"{name}: the probe report is malformed"]
+    implementation, version = before["implementation"], tuple(before["version"])
+    states = (("before the imports", before["gil_enabled"]), ("after the imports", after["gil_enabled"]))
+    free_threaded_build, gil_xoption = before["free_threaded_build"], before["gil_xoption"]
     out = []
     if implementation != "cpython":
         out.append(f"{name}: {implementation} is not CPython")
@@ -202,7 +214,7 @@ def lane_errors(lane: str, report: object, floor: tuple) -> list[str]:
         if gil_xoption != "0":
             out.append(f"{name}: not started with -X gil=0")
         out.extend(f"{name}: the GIL is on {when}" for when, enabled in states if enabled)
-    if not modules:
+    if "ok" not in modules.values():
         out.append(f"{name}: the probe imported no module")
     return out
 
@@ -225,7 +237,8 @@ def check(gil_python: str, free_threaded_python: str, *, pin_path: Path = PIN, c
     """The whole check as plain values: {"problems": [...], "pin": ..., "lanes": ..., "alike": [...]}."""
     result = {"problems": [], "pin": None, "lanes": {}, "alike": []}
     try:
-        pin = json.loads(Path(pin_path).read_text(encoding="utf-8"))
+        pin_bytes = Path(pin_path).read_bytes()
+        pin = json.loads(pin_bytes.decode("utf-8"))
     except (OSError, ValueError) as exc:
         result["problems"].append(f"cannot read {pin_path}: {exc}")
         return result
@@ -236,14 +249,19 @@ def check(gil_python: str, free_threaded_python: str, *, pin_path: Path = PIN, c
         result["problems"].extend(f"product pin: {problem}" for problem in problems)
         return result
     result["pin"] = {"commit": pin["commit"], "sha256": pin["sha256"],
-                     "file_sha256": hashlib.sha256(Path(pin_path).read_bytes()).hexdigest()}
+                     "file_sha256": hashlib.sha256(pin_bytes).hexdigest()}
     with open(pyproject, "rb") as handle:
         requires = tomllib.load(handle)["project"].get("requires-python")
     floor = requires_python_floor(requires)
     if floor is None:
         result["problems"].append(f"pyproject.toml requires-python {requires!r} is not one '>=X.Y' floor")
         return result
-    modules = shipped_modules(core, wheel_excludes(pyproject))
+    try:
+        modules = shipped_modules(core, wheel_excludes(pyproject))
+    except OSError as exc:
+        result["problems"].append(f"cannot enumerate shipped modules: {exc}")
+        return result
+    expected = set(modules)
     reports = {}
     for lane, python in ((GIL, gil_python), (FREE_THREADED, free_threaded_python)):
         report, problem = run_lane(python, lane, modules, core=core, pin=pin_path)
@@ -252,7 +270,12 @@ def check(gil_python: str, free_threaded_python: str, *, pin_path: Path = PIN, c
             continue
         reports[lane] = report
         result["lanes"][lane] = {"python": python, "runtime": report.get("before") if isinstance(report, dict) else None}
-        result["problems"].extend(lane_errors(lane, report, floor))
+        errors = lane_errors(lane, report, floor)
+        result["problems"].extend(errors)
+        if not errors and report["modules"].keys() != expected:
+            found = report["modules"].keys()
+            result["problems"].append(f"{lane} lane: missing modules {sorted(expected - found)}, "
+                                      f"unexpected modules {sorted(found - expected)}")
     if len(reports) == len(LANES) and not result["problems"]:
         result["problems"].extend(parity_errors(reports[GIL], reports[FREE_THREADED]))
         if reports[GIL]["pin_sha256"] != result["pin"]["file_sha256"]:

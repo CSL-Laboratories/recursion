@@ -57,7 +57,7 @@
   },
   "prod_module_hashes": {
     "core/recursion_core/plugin_host/ring_lease.py": "39320aa2c1a3c4ea2c887167705d97df99b389f02756c6f4d4443a8610c5db56", "core/recursion_core/plugin_host/shm_ring.py": "5b0a7c83f56c0ff72d48764470d8bd8ad6986d7e7667d161d78b2d5fce086321",
-    "core/recursion_core/workspace/replay.py": "b5acd46c00843722fbad5c6e6d49349edebfece54ad9eebe7415e3cb69007fc9", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
+    "core/recursion_core/workspace/replay.py": "4e95c68eb61faaf242de01cb96a9e5f7b73ea5be2f308d4739c339525c706786", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
     "native/crates/csl-ffi-kani/src/frame_codec.rs": "74ce132687a91e136e79a930a32309a8839a79dd3049c3a4bc51b5b090e7e177", "native/crates/csl-ffi-kani/src/lib.rs": "a52c260783ca88ea9fbc65574646e99e556d9cb56a01c96e5bdb76b358e8898a",
     "native/crates/csl-ffi-kani/src/lz4_bounded.rs": "3849bab2fc672d65b28ffb32281906745844a046d4f794d16cef0468355f4818", "native/crates/csl-ffi-kani/src/shm_view.rs": "3dd75fa1f72bd0683192762b464b0d58ff312c7d98e28cab116a17f3895b73ef",
     "native/crates/csl-ring-verus/Cargo.toml": "857cc70ea903ed1fa07531b88a8e0717bcde24dbf55c04c2b082a792ed4ee034", "native/crates/csl-ring-verus/src/capability_lattice.rs": "17075a3290b3b295d1578b719f2a31ae1ede59dd0be2347c847c43d5e57eef72",
@@ -72,7 +72,7 @@
     "ShmRing.pop_lease": "c6f03934c39bbfa311607f59dec112fcb72d78ad37bbdc02d22670b47b8faf44", "SlabPool.unpin": "4948c9715c41d968208bffc7d2493d097ca78fbfaeb61e460afe16a741dab22f",
     "SlabPool.advance_epoch": "e196da9c5112fd2c60a4ad0e2cbe62412d2c363395a065547673db6017a99994", "SlabPool.retire": "5739b2d4ec945c5456b9166c6e9ffe82fd01a576a9becd86ab8c15d09500d565",
     "ShmRing.retire": "f54ed97df842ab8b40d1fa6089b9a8229bd265df14e70f2a89cc736b303f1b6d", "SlabPool.reclaim": "f0d7f846072cae7d9379ed968717ef9a58e146face35bd0826596368e5887ede",
-    "classify_terminal_status": "80f937a803aae17e0dcbe27e341e36ea8c9ab8cb79d68445f6e299806e45afc2", "ConsumeOnceResumeGate.consume": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c"
+    "classify_terminal_status": "119118b05ce9180ad5ebe3cc5bada4780ca9b9436d52f1e5c8c12294557248c0", "ConsumeOnceResumeGate.consume": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c"
   },
   "bridge_rust_hashes": {
     "RingState::reserve": "b17fbd3808b4247775fe9456b320ce1623dbc487ac89564eaae01f9511a8e19a", "RingState::plan": "c0d7e183167ae95b9fa4b3abb4635497db28ff6e82769ed6a11f2fcdbec491c1",

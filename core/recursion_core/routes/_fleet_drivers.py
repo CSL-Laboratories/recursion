@@ -24,6 +24,7 @@ from recursion_core.routes.launch import ReadTimeout, child_env
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
+_MISSING = object()
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
 _AUTH_ERROR_TAGS = frozenset({"auth_failed", "authentication_failed", "unauthorized", "oauth_token_expired"})
@@ -432,8 +433,8 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
     if not seen_valid and parser.anomalies:
         raise _Protocol("opencode stdout is not valid JSON events")
     exit_code: int | None = None
-    if hasattr(process, "exit_code"):
-        probe = getattr(process, "exit_code")
+    probe = getattr(process, "exit_code", _MISSING)
+    if probe is not _MISSING:
         raw_code = probe() if callable(probe) else probe
         exit_code = raw_code if type(raw_code) is int else None
     parser.end(exit_code)

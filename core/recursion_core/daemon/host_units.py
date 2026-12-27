@@ -338,7 +338,8 @@ class HostUnit:
     def __init__(self, plugin_id, unit, sock, process, end):
         self.plugin_id, self.unit, self.group = plugin_id, unit, ''
         self.end = end  # host_channel.DaemonEnd: answers what the host asks of the core
-        self.ended = self.stopped = self.replaced = False  # ended: the kill was given (the life says what is shown)
+        self.ended = self.stopped = self.replaced = False  # ended: the kill was claimed (life says what is shown)
+        self._kill_done = threading.Event()
         self.life = STARTING  # the host's one record of its life: starting, running, ending, ended or unconfirmed
         self.stop_words = ''  # what a person reads when the system did not confirm this host's Stop
         self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
@@ -1117,8 +1118,8 @@ class PluginHostUnits:
         killed = []
         for host in hosts:
             host.stopped = True
-            if self._kill(host):
-                killed.append(host)
+            self._kill(host, deadline=deadline)
+            killed.append(host)  # Stop proves its whole snapshot, whoever claimed the kill.
         self._kill_starting(starting, deadline, killed)
         named = []
         if making:
@@ -1153,19 +1154,14 @@ class PluginHostUnits:
 
     def _kill_starting(self, starting, deadline, killed, *, proven_here=False):
         """Kill each host of ``starting`` and wake its start; the control groups the system had not yet shown are
-        read in ONE read by ``deadline`` (none once it has passed: nothing shown). A host this gave the kill to, or
-        every one with ``proven_here``, joins ``killed``, the hosts the Stop proves."""
+        read in ONE read by ``deadline`` (none once it has passed: nothing shown). Stop proves every such host."""
         unknown = [host.unit for host in starting if not host.group]
-        if not unknown:
-            shown = {}
-        elif deadline > time.monotonic():
-            shown = self._unit_states(unknown, deadline)
-        else:
-            shown = {unit: {} for unit in unknown}
+        shown = ({} if not unknown else self._unit_states(unknown, deadline) if deadline > time.monotonic()
+                 else {unit: {} for unit in unknown})
         for host in starting:
             host.stopped = True
-            if self._kill(host, shown.get(host.unit)) or proven_here:
-                killed.append(host)
+            self._kill(host, shown.get(host.unit), deadline=deadline)
+            killed.append(host)
             host.wake()
 
     def _end(self, host, deadline=None):
@@ -1282,7 +1278,7 @@ class PluginHostUnits:
             log.error('plugin %s: %s', host.plugin_id, words)
         return False
 
-    def _kill(self, host, shown=None):
+    def _kill(self, host, shown=None, deadline=None):
         """SIGKILL the unit's whole cgroup now, once. True for the one caller that gave the kill. ``shown``: what one
         read of the system already showed of the unit (``_end_all``), whose control group is taken with no read of its
         own."""
@@ -1295,20 +1291,24 @@ class PluginHostUnits:
                 self._ending[host.unit] = host
                 host.life = ENDING
         if not first:
+            wait_s = self._stop_confirm_s if deadline is None else max(deadline - time.monotonic(), 0.0)
+            if wait_s > 0:
+                host._kill_done.wait(min(wait_s, _LONGEST_WAIT_S))
             return False
-        group = host.group
-        if not group and shown is not None:
-            group = _group_shown(shown, host.unit)
-        elif not group:
-            try:
-                group, _ = self._manager.unit_identity(host.unit, timeout_s=self._stop_confirm_s)
-            except Exception:  # noqa: BLE001 - no cgroup known: the unit never ran
-                group = ''
-        if not (group and Path(group).name == host.unit and self._manager.kill_cgroup(group, host.unit)):
-            if host._process.poll() is None:
-                host._process.kill()  # our own systemd-run, whose unit never got a cgroup
         try:
-            os.rmdir(self._state / 'plugin-hosts' / host.unit[len('recursion-host-'):-len('.service')])
-        except OSError:
-            pass
+            group = host.group
+            if not group and shown is not None:
+                group = _group_shown(shown, host.unit)
+            elif not group:
+                try:
+                    group, _ = self._manager.unit_identity(host.unit, timeout_s=self._stop_confirm_s)
+                except Exception:  # noqa: BLE001 - no cgroup known: the unit never ran
+                    group = ''
+            if not (group and Path(group).name == host.unit and self._manager.kill_cgroup(group, host.unit)):
+                if host._process.poll() is None:
+                    host._process.kill()  # our own systemd-run, whose unit never got a cgroup
+            with contextlib.suppress(OSError):
+                os.rmdir(self._state / 'plugin-hosts' / host.unit[len('recursion-host-'):-len('.service')])
+        finally:
+            host._kill_done.set()
         return True

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 import inspect
 import json
+import math
 import threading
 import time
 from typing import Any
@@ -15,6 +17,7 @@ from recursion_core.routes.engines.local_uds import StreamCancelled, StreamTimeo
 
 __all__ = [
     "CombinedCancel",
+    "ToolCallAccumulator",
     "TurnUsageAccumulator",
     "accepts_cancel_event",
     "accumulate_tool_deltas",
@@ -24,6 +27,8 @@ __all__ = [
     "openai_messages",
     "openai_tools",
     "run_tool_cancellable",
+    "tool_arguments",
+    "tool_output",
     "usage_event",
 ]
 
@@ -189,6 +194,11 @@ def run_tool_cancellable(
                 return
             worker_entered = True
         try:
+            if effective_cancel.is_set():
+                raise StreamCancelled("cancelled before worker entry")
+            if clock() >= deadline_at:
+                box["expired"] = True
+                return
             if pass_cancel:
                 box["output"] = executor(name, args, cancel_event=effective_cancel)
             else:
@@ -235,7 +245,7 @@ def run_tool_cancellable(
         raise StreamCancelled("cancelled after tool call")
     if box.get("cancelled"):
         raise StreamCancelled("tool signalled cancellation")
-    if clock() >= deadline_at:
+    if box.get("expired") or clock() >= deadline_at:
         tool_cancel.set()
         raise StreamTimeout("deadline exceeded after tool call")
     if "error" in box:
@@ -326,21 +336,37 @@ class TurnUsageAccumulator:
             self._emitted = True
 
 
-def accumulate_tool_deltas(deltas: Sequence[ToolCallDelta]) -> list[dict[str, Any]]:
-    by_index: dict[int, dict[str, Any]] = {}
-    for delta in deltas:
-        slot = by_index.setdefault(delta.index, {"id": f"call_{delta.index}", "name": "", "parts": []})
+class ToolCallAccumulator:
+    """Keep only the latest identifiers and argument fragments for each streamed call."""
+
+    __slots__ = ("_by_index",)
+
+    def __init__(self) -> None:
+        self._by_index: dict[int, dict[str, Any]] = {}
+
+    def add(self, delta: ToolCallDelta) -> None:
+        slot = self._by_index.get(delta.index)
+        if slot is None:
+            slot = self._by_index[delta.index] = {"id": f"call_{delta.index}", "name": "", "parts": []}
         if delta.call_id:
             slot["id"] = delta.call_id
         if delta.name:
             slot["name"] = delta.name
         if delta.arguments_delta:
             slot["parts"].append(delta.arguments_delta)
-    return [
-        {"index": idx, "id": by_index[idx]["id"], "name": by_index[idx]["name"],
-         "arguments": "".join(by_index[idx]["parts"])}
-        for idx in sorted(by_index)
-    ]
+
+    def calls(self) -> list[dict[str, Any]]:
+        return [
+            {"index": idx, "id": slot["id"], "name": slot["name"], "arguments": "".join(slot["parts"])}
+            for idx, slot in sorted(self._by_index.items())
+        ]
+
+
+def accumulate_tool_deltas(deltas: Sequence[ToolCallDelta]) -> list[dict[str, Any]]:
+    acc = ToolCallAccumulator()
+    for delta in deltas:
+        acc.add(delta)
+    return acc.calls()
 
 
 def openai_messages(system_prompt: str, pinned_rules: Sequence[str], facts: Mapping[str, Any],
@@ -355,11 +381,36 @@ def openai_messages(system_prompt: str, pinned_rules: Sequence[str], facts: Mapp
         msg: dict[str, Any] = {"role": str(entry.get("role", "user"))}
         for key in ("content", "tool_calls", "tool_call_id", "name"):
             if key in entry and entry[key] is not None:
-                msg[key] = entry[key]
+                msg[key] = deepcopy(entry[key]) if key == "tool_calls" else entry[key]
         messages.append(msg)
     if turn_prompt:
         messages.append({"role": "user", "content": turn_prompt})
     return messages
+
+
+def _finite_number(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite tool argument")
+    return value
+
+
+def tool_arguments(raw: str) -> Mapping[str, Any] | None:
+    try:
+        parsed = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number) if raw.strip() else {}
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, Mapping) else {"value": parsed}
+
+
+def tool_output(output: Any) -> str:
+    try:
+        if isinstance(output, str):
+            output.encode("utf-8")
+            return output
+        return json.dumps(output, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return '{"error":"invalid_tool_output"}'
 
 
 def openai_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

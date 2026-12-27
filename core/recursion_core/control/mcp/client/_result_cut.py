@@ -175,6 +175,21 @@ def _wire_size(value: Any) -> int:
     return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
 
 
+def _parts_size(parts: list) -> int:
+    """Measure separate JSON values in small batches, excluding brackets and commas."""
+
+    if len(parts) == 1:
+        return _wire_size(parts[0])
+    total = 0
+    for start in range(0, len(parts), 64):
+        batch = parts[start:start + 64]
+        try:
+            total += _wire_size(batch) - len(batch) - 1
+        except RecursionError:  # the extra list may cross the encoder's depth limit
+            total += sum(map(_wire_size, batch))
+    return total
+
+
 def _held(content: Any, name: str) -> list:
     """The ``name`` values (``annotations``, ``_meta``) of a result's items and of their resources (one part of
     the budget each)."""
@@ -183,7 +198,10 @@ def _held(content: Any, name: str) -> list:
     for item in content if isinstance(content, list) else ():
         if isinstance(item, dict):
             resource = item.get("resource")
-            found.extend(holder[name] for holder in (item, resource) if isinstance(holder, dict) and name in holder)
+            if name in item:
+                found.append(item[name])
+            if isinstance(resource, dict) and name in resource:
+                found.append(resource[name])
     return found
 
 
@@ -235,34 +253,46 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
                     kept.append(data[:budget].decode("utf-8", "ignore"))
                 budget = 0
                 continue
-            resource = item.get("resource") if isinstance(item, dict) else None
-            holders = {"item": item, "resource": resource}
-            places = [(whose, key) for whose, key in _TEXTS
-                      if isinstance(holders[whose], dict) and isinstance(holders[whose].get(key), str)]
-            if not places:
+            if not isinstance(item, dict):
                 kept.append(item)
                 continue
-            new, spent = item, 0
-            for whose, key in places:
-                data = holders[whose][key].encode("utf-8", "surrogatepass")
+            resource = item.get("resource")
+            # Scan in budget order without constructing a holders dict and a
+            # list of locations for every item. Copy only on the first cut.
+            new, has_text, keep_text = item, False, False
+            for whose, key in _TEXTS:
+                holder = item if whose == "item" else resource
+                if not isinstance(holder, dict):
+                    continue
+                text = holder.get(key)
+                if not isinstance(text, str):
+                    continue
+                has_text = True
+                data = text.encode("utf-8", "surrogatepass")
                 total += len(data)
                 if len(data) <= budget:
+                    keep_text = True  # includes an empty string at zero budget
                     budget -= len(data)
                     continue
                 cut = True
-                if budget == 0:  # the budget was spent before this text
-                    spent += 1
-                part = data[:budget].decode("utf-8", "ignore")  # a character the limit splits is left out whole
+                if budget:
+                    keep_text = True
+                part = data[:budget].decode("utf-8", "ignore")
                 budget = 0
-                new = {**new, key: part} if whose == "item" else {**new, "resource": {**new["resource"], key: part}}
-            if spent < len(places):  # an item whose every text found the budget spent is left out
+                if new is item:
+                    new = {**item}
+                if whose == "item":
+                    new[key] = part
+                else:
+                    new["resource"] = {**resource, key: part}
+            if not has_text or keep_text:
                 kept.append(new)
         content = kept
     notes, metas = _held(content, "annotations"), _held(content, "_meta")
     parts = (("structuredContent", "structuredContent" in result, lambda: _wire_size(result["structuredContent"])),
-             ("annotations", bool(notes), lambda: sum(_wire_size(note) for note in notes)),
+             ("annotations", bool(notes), lambda: _parts_size(notes)),
              ("_meta", "_meta" in result or bool(metas),
-              lambda: (_wire_size(result["_meta"]) if "_meta" in result else 0) + sum(map(_wire_size, metas))))
+              lambda: (_wire_size(result["_meta"]) if "_meta" in result else 0) + _parts_size(metas)))
     left_out = []
     for name, present, size in parts:
         if present:

@@ -328,7 +328,7 @@ class EngineUnitManager(SystemdUserManager):
         if (not isinstance(group, str) or not group.startswith('/') or '..' in Path(group).parts
                 or Path(group).name != unit):
             return False
-        return self._kill_recorded_cgroup(self.cgroup_root / group.lstrip('/'), group)
+        return bool(self._kill_recorded_cgroup(self.cgroup_root / group.lstrip('/'), group))
 
     def unit_state(self, unit, timeout_s):
         """What systemd shows of ``unit`` now (LoadState, ActiveState, SubState and Job, blank for none), read within
@@ -492,6 +492,25 @@ def _main_exit(code, status):
     return {'1': status, '2': f'signal {status}', '3': f'signal {status}, core dumped'}.get(code)
 
 
+def _write_all(fd, data, deadline, timeout_message):
+    pending = memoryview(data)
+    while pending:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(errno.ETIMEDOUT, timeout_message)
+        try:
+            written = os.write(fd, pending)
+        except BlockingIOError:
+            poller = select.poll()
+            poller.register(fd, select.POLLOUT)
+            if not poller.poll(left * 1000):
+                raise TimeoutError(errno.ETIMEDOUT, timeout_message) from None
+            continue
+        if not written:
+            raise OSError(errno.EIO, 'FIFO write made no progress')
+        pending = pending[written:]
+
+
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
 
@@ -527,22 +546,11 @@ class UnitEngineProcess:
                 raise
 
     def send(self, line):
-        data = line.encode('utf-8') + b'\n'
         deadline = time.monotonic() + SEND_TIMEOUT_S
         with self._lock:
             if self._stdin is None:
                 raise BrokenPipeError(errno.EPIPE, 'engine stdin is closed')
-            while data:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError(errno.ETIMEDOUT, 'engine did not read its stdin')
-                if not select.select([], [self._stdin], [], min(left, 1.0))[1]:
-                    continue
-                try:
-                    written = os.write(self._stdin, data)
-                except BlockingIOError:
-                    continue
-                data = data[written:]
+            _write_all(self._stdin, line.encode('utf-8') + b'\n', deadline, 'engine did not read its stdin')
 
     def close_stdin(self):
         with self._lock:
@@ -555,7 +563,9 @@ class UnitEngineProcess:
         if self._ended_seen:
             return True
         if self._pidfd is not None:
-            self._ended_seen = bool(select.select([self._pidfd], [], [], 0)[0])
+            poller = select.poll()
+            poller.register(self._pidfd, select.POLLIN)
+            self._ended_seen = any(mask & (select.POLLIN | select.POLLHUP) for _, mask in poller.poll(0))
             return self._ended_seen
         now = time.monotonic()
         if now - self._liveness_at < 0.5:
@@ -568,10 +578,7 @@ class UnitEngineProcess:
         return self._ended_seen
 
     def _take(self, end, after):
-        """The held bytes up to ``end``, as bytes; the next read starts at ``after``.
-
-        The buffer is dropped once all of it is taken, and its taken front is cut once that front is at
-        least ``_COMPACT_BYTES`` and at least half of it, so memory stays bounded by what is still held."""
+        """Take bytes up to ``end``, resume at ``after`` and compact the consumed prefix."""
         line = bytes(self._buffer[self._cursor:end])
         if after >= len(self._buffer):
             self._buffer = bytearray()
@@ -586,13 +593,13 @@ class UnitEngineProcess:
         deadline = time.monotonic() + timeout_s
         while True:
             cut = self._buffer.find(b'\n', self._scan)
+            if (cut if cut >= 0 else len(self._buffer)) - self._cursor > MAX_LINE_BYTES:
+                if cut < 0 and self._over is not None:
+                    raise OutputLimit(self._over[0], self._cap, self._over[1])
+                raise OSError(errno.EMSGSIZE, 'engine stdout line is too long')
             if cut >= 0:
                 return self._take(cut, cut + 1).decode('utf-8', 'replace')
             self._scan = len(self._buffer)
-            if self._scan - self._cursor > MAX_LINE_BYTES:
-                if self._over is not None:
-                    raise OutputLimit(self._over[0], self._cap, self._over[1])
-                raise OSError(errno.EMSGSIZE, 'engine stdout line is too long')
             if self._over is not None and self._read_total >= self._cap:
                 # Every byte below the cap was read and each whole line in it returned; no byte after the cap is read.
                 raise OutputLimit(self._over[0], self._cap, self._over[1])
@@ -653,10 +660,11 @@ class UnitEngineProcess:
         return None if self._over is None else OutputLimit(self._over[0], self._cap, self._over[1])
 
     def fence(self, reason):
-        """End the run's whole tree: durable Stop intent, then the #916 stop of the unit's cgroup."""
+        """Bring the launch cgroup to Stop even when the run was never published."""
         self.fenced.append(reason)
         try:
-            self._daemon.stop(self.run_id)
+            paths = {} if self._group is None else {'cgroup': self._group}
+            self._daemon.stop(self.run_id, **paths)
         except Exception:  # noqa: BLE001 - the Stop intent is replayed by the sweep when it was recorded
             log.exception('fence (%s) of %s did not finish', reason, self.run_id)
 
@@ -759,6 +767,7 @@ class ProductionLauncher:
         return self._spawn_unit(ctx, executable, argv, validated.to_dict(), home)
 
     def _spawn_unit(self, ctx, executable, argv, env_dict, home):
+        deadline = time.monotonic() + self._start_timeout_s
         payload = json.dumps(env_dict).encode('utf-8')
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
@@ -785,8 +794,7 @@ class ProductionLauncher:
                 self._daemon.start(ctx.run_id, self.unit_argv(executable, argv, run_dir / 'env.fifo'))
             finally:
                 self._manager.discard(unit)
-            # engine_exec is now the unit's main process, blocked on the environment FIFO: the cgroup
-            # is populated and systemd names it, before any engine code has run.
+            # engine_exec holds the cgroup populated while it waits for the environment.
             group, main_pid = self._manager.unit_identity(unit)
             if not group:
                 raise OSError(errno.ESRCH, 'unit has no control group after start')
@@ -795,7 +803,7 @@ class ProductionLauncher:
                                         group=group, run_dir=run_dir, cap=self._max_output_bytes,
                                         cgroup_root=getattr(self._manager, 'cgroup_root', None))
             stdin_fd = None
-            os.write(env_fd, b'%d\n' % len(payload) + payload)
+            _write_all(env_fd, b'%d\n' % len(payload) + payload, deadline, 'engine environment write timed out')
             self._wait_env_read(env_fd)
             sent_fd, env_fd = env_fd, None
             os.close(sent_fd)
@@ -821,8 +829,7 @@ class ProductionLauncher:
             except OSError:
                 pass
         if not ctx.launched(group, process):
-            # The start was abandoned after the check above and has been answered as timed out. The
-            # launch is not published, and its tree is ended like any other launch that failed.
+            # The start was abandoned after the check above. Fence the unpublished launch.
             process.fence('launch_failed')
             process.close()
             raise OSError(errno.ECANCELED, 'start was abandoned as the unit launched')
@@ -899,14 +906,7 @@ class UnitKillTree:
         self._daemon.stop(self.run_id_of(cgroup), cgroup=cgroup)
 
     def confirm(self, cgroup, timeout_s):
-        """``REMOVED`` when this Stop removed the cgroup directory after an empty walk.
-        ``EMPTY`` when the row is ``terminated`` and the directory was already absent, or is still
-        on disk with no live process. Anything else is not an attested stop.
-
-        The row alone is not enough. It ends on what was seen of the unit and of the cgroup on the
-        control record, and a sweep or a fence can end it for a run whose record carries no cgroup
-        without ever looking at this path. The receipt names this path, so this path is walked.
-        """
+        """Attest Stop only after termination and fresh empty walks of the supplied and recorded paths."""
         inproc = in_process_confirm(self._daemon, cgroup, timeout_s)
         if inproc is not None:
             return inproc

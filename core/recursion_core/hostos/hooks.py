@@ -141,6 +141,7 @@ class HostPersistenceService:
         self._lock_lost = False
         self._unavailable_reason: str | None = None
         self._outer_listener: Callable[[InstanceLock | None], None] | None = None
+        self._outer_generation = 0
         self._attached_control_ref: weakref.ReferenceType[Any] | None = None
         self._composition_owned = False
 
@@ -186,7 +187,7 @@ class HostPersistenceService:
                 except TypeError:
                     pass
 
-    def _on_outer_lock_released(self, handed_off: InstanceLock | None = None) -> None:
+    def _on_outer_lock_released(self, generation: int, handed_off: InstanceLock | None) -> None:
         """Fail-closed reaction when an adopted supervisor lock is released while running.
 
         ``InstanceLock.release()`` atomically transfers the live OS lock handle into
@@ -198,7 +199,7 @@ class HostPersistenceService:
         hooks_to_close = None
         orphan: InstanceLock | None = None
         with self._lock:
-            if self._lock_owner != "process":
+            if self._lock_owner != "process" or generation != self._outer_generation:
                 orphan = handed_off
             else:
                 self._ready = False
@@ -310,6 +311,13 @@ class HostPersistenceService:
             acquired: InstanceLock | None = None
             lock_owner: str | None = None
             outer_listener: Callable[[InstanceLock | None], None] | None = None
+            # A release may already have copied the old listener when stop detaches it.
+            self._outer_generation += 1
+            generation = self._outer_generation
+
+            def listener(handed_off: InstanceLock | None = None) -> None:
+                self._on_outer_lock_released(generation, handed_off)
+
             try:
                 if norm == "win32" and injected_api is None:
                     # Create the parent folder only when state_abs is a local_appdata parent
@@ -356,7 +364,6 @@ class HostPersistenceService:
                         ):
                             adopted_outer = None
                     if adopted_outer is not None and adopted_outer.verify_held():
-                        listener = self._on_outer_lock_released
                         if adopted_outer.add_release_listener(listener, take_ownership=True):
                             acquired = adopted_outer
                             lock_owner = "process"
@@ -371,7 +378,6 @@ class HostPersistenceService:
                             outer = process_held_lock(expected_lock_path)
                             if outer is None:
                                 raise
-                            listener = self._on_outer_lock_released
                             if not outer.add_release_listener(listener, take_ownership=True):
                                 raise
                             acquired = outer
@@ -407,7 +413,6 @@ class HostPersistenceService:
                             outer = process_held_lock(expected_lock_path)
                             if outer is None:
                                 raise
-                        listener = self._on_outer_lock_released
                         if not outer.add_release_listener(listener, take_ownership=True):
                             raise
                         acquired = outer

@@ -32,6 +32,11 @@ from recursion_core.gui.workspace_widgets import WorkspaceWidgets
 SECRET = "gv8b-live-surface-token"
 
 
+def _expected_js_suites() -> int:
+    js_dir = REPO_ROOT / "desktop" / "tests" / "js"
+    return sum(1 for p in js_dir.glob("check_*.mjs") if p.is_file())
+
+
 def _ui_child_env(*, allow_wal_stub: bool = False) -> tuple[dict[str, str], bool]:
     env = dict(os.environ)
     env["PYTHON"] = sys.executable
@@ -468,11 +473,13 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
             self.assertEqual(fps_line["canvas_patch_frames"], 0)
             self.assertGreaterEqual(fps_line.get("http_patch_frames", 0), fps_line["frames"])
         self.assertTrue(fps_line["passed"])
+        expected_js = _expected_js_suites()
+        self.assertGreaterEqual(expected_js, 12)
         expected_npm_summary = {
             "probe": "interactive_agent_human_surface",
             "mode": "ci",
             "e2e_checked": 4,
-            "js_suites": 12,
+            "js_suites": expected_js,
             "passed": True,
         }
         if needs_wal_stub:
@@ -559,7 +566,7 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
             "probe": "interactive_agent_human_surface",
             "mode": "ci",
             "e2e_checked": 4,
-            "js_suites": 12,
+            "js_suites": expected_js,
             "passed": True,
         }
         if needs_wal_stub:

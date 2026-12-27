@@ -20,6 +20,7 @@ __all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_o
 MAX_TEXT = 65536
 MAX_TOOLS = 64
 MAX_TOOL_TEXT = 4096
+_TAIL_LINES = 50  # daemon.control_adapter.OUTPUT_TAIL_LINES
 MAX_TAIL_WINDOW = 256
 _COUNT_MAX = 2 ** 53 - 1
 
@@ -207,6 +208,24 @@ class _Reader:
         }
 
 
+def _byte_count(output):
+    size = output.get("bytes") if type(output) is dict else None
+    return size if type(size) is int and size >= 0 else None
+
+
+def _new_lines(lines, advance):
+    """Disambiguate repeated suffixes using the wire size of whole LF or CRLF lines."""
+    size = 0
+    for count, raw in enumerate(reversed(lines), 1):
+        size += len(raw.encode("utf-8", "replace")) + 1
+        if advance in (size, size + count):
+            return count
+        if size > advance:
+            break
+    # The byte count may include part of the next record.
+    return 0
+
+
 class StreamAccumulator:
     """Bounded per-run stream state that deduplicates overlapping 50-line output tails across polls."""
 
@@ -214,13 +233,36 @@ class StreamAccumulator:
         self._reader = _Reader()
         self._prev_lines: list[str] = []
         self._complete = False
+        self._bytes = None
+
+    def stale(self, output) -> bool:
+        size = _byte_count(output)
+        return size is not None and self._bytes is not None and size < self._bytes
+
+    @property
+    def line_count(self) -> int:
+        return self._reader.lines
+
+    def snapshot(self) -> dict:
+        return self._reader.snapshot(self._complete)
 
     def ingest(self, output) -> dict:
+        if self.stale(output):
+            return self.snapshot()
+        size = _byte_count(output)
         raw_lines = output.get("lines") if type(output) is dict else None
         lines = [raw for raw in raw_lines if type(raw) is str] if type(raw_lines) is list else []
         overlap = 0
         if self._prev_lines and lines:
             max_k = min(len(self._prev_lines), len(lines))
+            if len(lines) >= _TAIL_LINES and self._bytes is not None and size is not None and size > self._bytes:
+                advance = size - self._bytes
+                fresh = _new_lines(lines, advance)
+                # An approximate count must still cover at least one complete record.
+                if (lines == self._prev_lines and lines[1:] == lines[:-1]
+                        and advance >= len(lines[-1].encode("utf-8", "replace")) + 1):
+                    fresh = max(1, fresh)
+                max_k = min(max_k, len(lines) - fresh)
             for k in range(max_k, 0, -1):
                 if self._prev_lines[-k:] == lines[:k]:
                     overlap = k
@@ -229,9 +271,11 @@ class StreamAccumulator:
             self._reader.feed(raw)
         if lines:
             self._prev_lines = lines[-MAX_TAIL_WINDOW:]
+        if size is not None:
+            self._bytes = size
         if type(output) is dict and output.get("complete") is True:
             self._complete = True
-        return self._reader.snapshot(self._complete)
+        return self.snapshot()
 
 
 def read_stream(output) -> dict:
@@ -241,25 +285,28 @@ def read_stream(output) -> dict:
 
 def usage_of(result, streamed=None) -> dict:
     """The usage the run reported: route ``usage`` events first (turn, then session total), then the stream."""
-    out = {"input_tokens": None, "output_tokens": None, "cache_read_tokens": None,
-           "cache_write_tokens": None, "cost_usd": None, "duration_ms": None, "source": None}
+    fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd", "duration_ms")
+    out = dict.fromkeys(fields)
+    out.update(source=None, span=None)
     events = result.get("events") if type(result) is dict else None
-    for event in events if type(events) is list else ():
+    for event in reversed(events) if type(events) is list else ():
         if type(event) is not dict or event.get("kind") != "usage" or type(event.get("data")) is not dict:
             continue
         spans = event["data"].get("spans")
         if type(spans) is not dict:
             continue
-        span = spans.get("turn") if type(spans.get("turn")) is dict else spans.get("session_total")
-        if type(span) is not dict:
-            continue
-        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd"):
-            got = _count(span.get(key))
-            if got is not None:
-                out[key] = got
-        out["source"] = "route usage event"
+        for label in ("turn", "session_total"):
+            span = spans.get(label)
+            if type(span) is not dict:
+                continue
+            values = {key: _count(span.get(key)) for key in fields}
+            if any(value is not None for value in values.values()):
+                out.update(values, source="route usage event", span=label)
+                break
+        if out["span"] is not None:
+            break
     for key, value in ((streamed or {}).get("usage") or {}).items():
-        if key in out and out[key] is None and value is not None:
+        if key in fields and out[key] is None and value is not None:
             out[key] = value
             out["source"] = out["source"] or "engine stream"
     given, cached = out["input_tokens"], out["cache_read_tokens"]

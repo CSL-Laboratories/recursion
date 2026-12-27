@@ -1,14 +1,7 @@
 """Child-environment allowlist for engine children in the new core (CSL-785, candidate).
 
-The old route transport hands every engine child the whole parent environment
-(``scripts/v3/route_contract/transport.py:283`` at master ``209b3ddb``,
-``"env": os.environ.copy()``). That file is frozen; this module is the new-core
-replacement. It builds the child environment from nothing:
+Each engine profile has an exact-name allowlist. The following rules apply before launch.
 
-* an exact-name allowlist per engine profile (Claude Code, Codex). Nothing outside
-  it reaches the child, so credential names are absent by construction (except the
-  user's own sign-in token below), and each profile also lists the names it scrubs so a
-  test can assert them by name;
 * the value rules ported from csl-research candidate records C2-37 and C2-38
   (``submissions/20261102-csl678-value-check-v3-01``, rule N5h, and
   ``submissions/20261103-csl678-envpath-path-noproxy-01``, rule N5i): file, directory,
@@ -21,57 +14,25 @@ replacement. It builds the child environment from nothing:
   ``CLAUDE_CODE_CERT_STORE``, ``network-config.md:64-105``) for the Claude profile, each under
   the same value rules as its peers. An override cannot set the client certificate, its
   private key or the passphrase; the parent's own values are still carried;
-* the user's own ``CLAUDE_CODE_OAUTH_TOKEN`` passes through to a Claude child unchanged
-  (PRODUCT.md d84cdd26 section 3.3, Nov 8 fleet correction: nothing removes a built-in sign-in
-  method from every run). Only string/NUL serialization validity is checked; it is never logged or settable by an override. Absent in the
-  parent means absent in the child;
-* every call names its auth mode (``subscription``, ``api_key`` or ``cloud_provider``; PRODUCT.md
-  d84cdd26 section 3.3, "Every route starts with an explicit auth mode"; CSLR-D-012). An omitted or
-  unknown mode refuses. The vendor key, the base URL and the cloud-provider switches are route-owned:
-  the parent's values never reach the child in any mode, and the child gets one only from the
-  ``ChildRoute`` the caller passes for the route it launched. This module reads no keyring and no key
-  file; the caller hands it a key it already fetched, on an ``api_key`` route only;
-* a ``subscription`` route's base URL is refused unless its origin is exactly ``https://api.anthropic.com``, the
-  caller passes that origin as one the user already trusted, or the run uses the named full-access profile
-  (owner call; CSLR-D-011): the ``CLAUDE_CODE_OAUTH_TOKEN`` passed through would go to that base. This module
-  stores no trusted list and asks nothing; the driver does both;
-* while a proxy is set, a ``NO_PROXY`` entry that matches the route's own base URL host refuses
-  (``no_proxy_route_host``, CSL-839; PRODUCT.md 055cc7a5 / CSLR-D-011): the child would reach the route gateway
-  around the proxy. A loopback route host (``localhost``, ``127.0.0.0/8``, ``::1``) is exempt. ``NO_PROXY``
-  and ``no_proxy`` are read as one combined list. CIDR entries that cover every IPv4 address, alone or as the
-  union of that list's blocks (``0.0.0.0/0``, ``0.0.0.0/1,128.0.0.0/1``, or in IPv6 all of ``::ffff:0:0/96``,
-  ``64:ff9b::/96`` or ``::/96``), count as ``*`` on any route (``no_proxy_wildcard``). An entry with a ``/``
-  that is no CIDR block with a plain decimal prefix length, with a second ``/``, or with a ``%``, refuses on
-  any route (``no_proxy_unparseable``). No ``NO_PROXY`` refusal shows any text of an entry: it names the
-  variable, the entry's position in it and the reason. Each entry is also read the looser ways real client
-  matchers read it (Devin rt343 MEDIUM-2; PRODUCT.md d84cdd26 / CSLR-D-012, section 3.4 row S8 and section 11.5
-  on the child environment and N5i's ``NO_PROXY`` rule), and any one of those readings refuses: ``*.host`` is
-  ``host`` too (undici), U+FEFF is whitespace (undici, Node), spaces inside an entry are deleted (requests),
-  ``a-b`` is an IPv4 range (Node), and names are folded as IDNA would (Go). An entry that cannot be folded
-  with confidence refuses as ``no_proxy_unparseable`` (``_no_proxy_readings``);
-* one change beyond N5h/N5i: links are resolved one component at a time and every
-  link met on the way, including links inside a link's target, must be root's or
-  ours in a directory chain no one else can write, and no step may enter ``/proc``,
-  ``/dev/fd`` or ``/dev/std*``. That answers the hidden-inner-link and owned-alias
-  refutations (csl-research ledger CX-3770, CX-3771) for the shapes tested here.
+* Claude inherits ``CLAUDE_CODE_OAUTH_TOKEN`` unchanged if present (PRODUCT.md d84cdd26 section 3.3).
+  Only serialization is checked. The token is never logged or set by an override.
+* Each call requires an explicit auth mode (CSLR-D-012). Only the caller's ``ChildRoute`` supplies
+  vendor keys, base URLs and cloud-provider switches. This module reads no keyring or key file.
+* Claude's subscription origin must be ``https://api.anthropic.com`` or trusted by the user
+  unless the run uses the acknowledged full-access profile (CSLR-D-011).
+* With a proxy, NO_PROXY and no_proxy are checked together for engine hosts, all-address covers
+  and non-loopback route hosts (CSL-839, PRODUCT.md 055cc7a5 / CSLR-D-011). Refusals omit entry text.
+* _resolve checks every link, including links inside targets, and rejects perspective paths
+  (csl-research ledger CX-3770, CX-3771).
+* As defense in depth, engine children get a private XDG_RUNTIME_DIR when the inherited value
+  exposes a daemon runtime directory. Overrides pointing there are refused. A same-UID child
+  can still reach files directly, for example when RECURSION_CONTROL_SOCKET names
+  <runtime>/recursion/control.sock. Full isolation requires token storage in a separate
+  directory protected by a separate UID.
 
-The engine is an explicit profile id, never inferred from argv (ledger CX-082: a
-first-token guess let wrapped or renamed argv through). An unknown engine refuses.
-
-On Windows (``os.name == "nt"``) the ownership checks do not run. ``build_child_env``
-returns an allow-list instead of passing the parent through: ``SystemRoot``, ``windir``,
-``PATHEXT``, ``ComSpec``, ``TEMP``, ``TMP``, ``NUMBER_OF_PROCESSORS`` and
-``PROCESSOR_ARCHITECTURE`` are copied when the parent has them, and ``USERPROFILE``,
-``APPDATA`` and ``LOCALAPPDATA`` are set from the route home. Every other parent name is
-dropped and recorded, as on Linux. Names are compared case-insensitively; two spellings of
-one name refuse with ``env_name_ambiguous``. ``spawn`` still refuses ``platform_unsupported``
-on Windows, because there is no Windows launcher here. A build whose ``os.name`` is not
-``nt`` and which has no ``os.geteuid`` still refuses ``platform_unsupported``. The owner
-helpers refuse (``owner_check_unsupported``, or a false owned-chain / private-dir result)
-without ``os.geteuid``.
-
-Candidate policy code used by the daemon and subscription-route launch helpers.
-Policy validation itself starts no engine and makes no provider or network call.
+Profiles are explicit, never inferred from argv (CX-082). Windows uses NT_INHERITED_NAMES
+case-insensitively and derives the profile paths from the route home. Other platforms require
+os.geteuid for ownership checks. Validation starts no engine and makes no network call.
 """
 
 from __future__ import annotations
@@ -186,6 +147,15 @@ VALUE_FILES = ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "SH
                "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY")
 VALUE_DIRS = ("SSL_CERT_DIR",)
 VALUE_DIR_SINGLE = ("XDG_RUNTIME_DIR",)  # one directory, not a list: no separator split
+_GUI_TOKEN_NAMES = (
+    "gui-device-token",
+    "gui-device-token.tmp",
+    "control.endpoint.json",
+    "control.sock",
+    "operator-reads.sock",
+    "mcp-extensions.json",
+)
+_RUNTIME_EXPOSURE_NAMES = ("recursion", "recursion-daemon.lock", *_GUI_TOKEN_NAMES)
 VALUE_URLS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 # ALL_PROXY may name a SOCKS proxy (curl's ALL_PROXY); same shape rule otherwise, and it counts as a proxy for NO_PROXY.
 VALUE_ALL_PROXY = ("ALL_PROXY", "all_proxy")
@@ -381,33 +351,16 @@ def build_child_env(
 ) -> ValidatedEnv:
     """Return the environment for one engine child, or raise ``EnvRefused`` before any spawn.
 
-    ``auth_mode`` is required: one of ``AUTH_MODES``. Omitted refuses with ``auth_mode_missing``, anything else
-    with ``auth_mode_unknown``. ``route`` carries what the caller says about the route it launched (see
-    ``ChildRoute``); the parent's vendor key, base URL and provider switches are dropped in every mode. On a
-    ``subscription`` route a base URL that is not Anthropic's own, not in the route's trusted list and not under
-    an acknowledged full-access run refuses with ``route_base_url_untrusted``.
-    ``home`` is the route-owned private home the child gets as HOME; the parent's HOME is never passed.
-    On Windows (``os.name == "nt"``) the same argument is ``USERPROFILE``, and ``APPDATA`` /
-    ``LOCALAPPDATA`` are its ``AppData/Roaming`` and ``AppData/Local`` subfolders. The parent
-    allow-list there is ``NT_INHERITED_NAMES``; every other parent name is dropped. ``spawn``
-    still refuses ``platform_unsupported`` on Windows.
-    ``overrides`` are values the core itself sets. An override may only set a name already on this engine's
-    allowlist (never HOME, PATH, a credential or a scrubbed name), and it is merged before the checks, so it
-    meets exactly the value, PATH, NO_PROXY and temp rules an inherited value meets. While a proxy is set, a
-    NO_PROXY entry that matches the route's base URL host refuses with ``no_proxy_route_host`` (CSL-839), unless
-    that host is loopback (``localhost``, ``127.0.0.0/8``, ``::1`` or IPv4-mapped loopback); a ``*`` or
-    engine-host entry anywhere in either name is reported first, with its own cause, loopback route or not.
-    NO_PROXY and no_proxy are read as one combined list, NO_PROXY's entries first, and a refusal names the
-    variable that holds the refusing entry and that entry's position, counted from 1 among that variable's own
-    entries as ``_no_proxy_entries`` splits them (``EnvRefused.position``, and in ``EnvRefused.detail`` with the
-    reason). No NO_PROXY refusal shows any text of an entry. CIDR entries that cover every IPv4 address are a ``*``:
-    ``no_proxy_wildcard`` on any route, with or without a base URL. That is one block, or the union of the
-    combined list's blocks and bare addresses, covering ``0.0.0.0/0`` or, in IPv6, all of ``::ffff:0:0/96``,
-    ``64:ff9b::/96`` or ``::/96``; a union cover is reported at the entry that completes it. An entry with a
-    ``/`` that is no CIDR block with a plain decimal prefix length (``0/0``, ``10.0.0.0/33``,
-    ``10.0.0.0/255.0.0.0``, ``example.com/``), with more than one ``/`` (``10.1.2.3:8080/path/8``), with a
-    ``:port`` before the ``/`` that is not a plain decimal 1-65535 (``1.2.3.4:x/8``), or with a ``%``, refuses
-    with ``no_proxy_unparseable`` on any route.
+    ``auth_mode`` must be in ``AUTH_MODES`` or the call refuses with ``auth_mode_missing`` or
+    ``auth_mode_unknown``. Only ``route`` supplies vendor keys, base URLs and provider switches.
+    Untrusted subscription origins outside acknowledged full access cause ``route_base_url_untrusted``.
+    The private ``home`` sets HOME or, on Windows, USERPROFILE and its AppData paths. Windows
+    inherits only ``NT_INHERITED_NAMES`` and ``spawn`` still refuses ``platform_unsupported``.
+    Overrides pass the same checks as inherited values and cannot set HOME, PATH or credentials.
+    As defense in depth, the child gets a private XDG_RUNTIME_DIR if it would inherit a daemon
+    runtime directory. Overrides pointing there are refused. Blocking direct same-UID access
+    requires storing tokens in a separate directory under a separate UID.
+    For NO_PROXY refusal order and positions see _no_proxy_bypass and _no_proxy_route_bypass.
     """
 
     if os.name == "nt":
@@ -429,8 +382,7 @@ def build_child_env(
     passed = {name: source[name] for name in profile.passthrough if name in source}
     dropped = tuple(sorted(name for name in source if name not in env and name not in passed and name != "HOME"))
 
-    # Overrides are merged first and then checked by exactly the rules below, like any inherited value.
-    # They may only set a name this engine's allowlist already carries: never HOME, PATH or a credential.
+    # Merge allowed overrides before checking values so inherited and explicit values follow the same rules.
     for name, value in (overrides or {}).items():
         if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
             raise EnvRefused(None, "override_malformed")
@@ -443,8 +395,7 @@ def build_child_env(
             raise EnvRefused(name, "override_denied")
         env[name] = value
 
-    # Serialization validity applies to passthrough and NO_PROXY too.
-    # Temp values are replaced below, so they never reach the child unchanged.
+    # Check serialization for passthrough and NO_PROXY too. Temp values are replaced below.
     for name, value in (*env.items(), *passed.items()):
         if name not in TEMP_NAMES and (not isinstance(value, str) or (name not in NO_PROXY_NAMES and "\0" in value)):
             raise EnvRefused(name, "value_malformed")
@@ -452,6 +403,10 @@ def build_child_env(
         cause = _unsafe_value(name, env[name]) if env[name] else None  # empty: no path or URL to check
         if cause is not None:
             raise EnvRefused(name, cause)
+    if env.get("XDG_RUNTIME_DIR") and _xdg_hosts_gui_token(env["XDG_RUNTIME_DIR"]):
+        if "XDG_RUNTIME_DIR" in (overrides or {}):
+            raise EnvRefused("XDG_RUNTIME_DIR", "xdg_runtime_token_exposed")
+        env["XDG_RUNTIME_DIR"] = _route_runtime_dir(env["XDG_RUNTIME_DIR"])
     if "PATH" in env and (cause := _unsafe_path(env["PATH"])) is not None:
         raise EnvRefused("PATH", cause)
     # A bypass only matters when a proxy is set: "*" or an all-address CIDR block skips it for every host, an
@@ -471,9 +426,7 @@ def build_child_env(
             for name in [name for name in NO_PROXY_NAMES if name in env]:
                 if (found := _no_proxy_route_bypass(env[name], host)) is not None:
                     raise _no_proxy_refused(name, *found)
-    # Keep existing NO_PROXY refusal precedence, positions and safe messages.
-    # An otherwise accepted NUL entry still cannot be serialized into exec's env,
-    # even when no proxy is configured.
+    # After higher-priority NO_PROXY refusals, reject NUL even when no proxy is configured.
     for name in NO_PROXY_NAMES:
         if name in env:
             for position, entry in enumerate(_no_proxy_entries(env[name]), 1):
@@ -883,6 +836,24 @@ def _unsafe_dir(path: str) -> str | None:
     if not stat.S_ISDIR(mode):
         return "value_dir_unsafe"
     return None if _owned_chain(real) else "value_chain_unsafe"
+
+
+def _xdg_hosts_gui_token(path: str) -> bool:
+    """The daemon directory or lock can precede token publication. Unreadable entries and dangling links count."""
+    real, missing, cause = _resolve(path)
+    if cause is not None:
+        return True
+    if missing or real is None:
+        return False
+    for name in _RUNTIME_EXPOSURE_NAMES:
+        try:
+            os.lstat(os.path.join(real, name))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        return True
+    return False
 
 
 def _unsafe_path(value: str) -> str | None:
@@ -1521,6 +1492,9 @@ def _private_dir(path: str | None) -> bool:
 
 
 _TMP: dict[int, str] = {}
+_RUNTIME: dict[int, str] = {}
+_TMP_ERROR = ("TMPDIR", "tmp_root_unsafe")
+_RUNTIME_ERROR = ("XDG_RUNTIME_DIR", "xdg_runtime_unsafe")
 _TMP_LOCK = threading.Lock()
 
 
@@ -1531,9 +1505,7 @@ def _tmp_bases() -> list[str]:
 
 
 def _private_parent(path: str) -> bool:
-    """Every folder from / to ``path`` may hold a private child: root's or ours, and writable by others only
-    where root owns it and it is sticky (/tmp). ``_owned_chain`` refuses a world-writable LAST folder, so it
-    cannot be asked of the base itself."""
+    """Apply the owned-chain rule, allowing a root-owned sticky directory such as /tmp at the leaf too."""
     euid, parts = _posix_euid(), Path(path).parts
     if euid is None:
         return False
@@ -1549,41 +1521,67 @@ def _private_parent(path: str) -> bool:
     return True
 
 
-def _make_route_tmp() -> str:
-    # The daemon's own TMPDIR may name a directory someone else can write (Devin r4503135904). Make the root,
-    # then keep it only if its whole resolved chain passes the owned-chain rule; otherwise remove it and try
-    # the next base. No safe base refuses rather than handing children a root another user could swap.
+def _make_route_dir(prefix: str, error: tuple[str, str], *, reject=None) -> str:
+    # The daemon's TMPDIR may be writable by others. Check the base before creation and the chain after.
     for base in _tmp_bases():
         real = os.path.realpath(base)
-        if not _private_parent(real):
+        if not _private_parent(real) or (reject is not None and reject(real)):
             continue
         try:
-            path = tempfile.mkdtemp(prefix="recursion-child-tmp-", dir=real)
+            path = tempfile.mkdtemp(prefix=prefix, dir=real)
         except OSError:
             continue
-        if _owned_chain(path):
+        if _owned_chain(path) and (reject is None or not _xdg_hosts_gui_token(path)):
             return path
         try:
             os.rmdir(path)
         except OSError:
             pass
-    raise EnvRefused("TMPDIR", "tmp_root_unsafe")
+    raise EnvRefused(*error)
 
 
-def _route_tmp() -> str:
-    """One private temp root per process for engine children: a fresh random 0700 name, remade if it changed."""
-
+def _route_dir(cache: dict[int, str], make, error: tuple[str, str], *, invalid=None) -> str:
+    """Reuse a process's private directory only while it remains safe."""
     key = os.getpid()
     with _TMP_LOCK:
-        path = _TMP.get(key)
+        path = cache.get(key)
         try:
             st = os.lstat(path) if path else None
         except OSError:
             st = None
         euid = _posix_euid()
         if euid is None:
-            raise EnvRefused("TMPDIR", "tmp_root_unsafe")
+            raise EnvRefused(*error)
         if (st is None or not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or st.st_mode & 0o077
-                or not _owned_chain(path)):
-            path = _TMP[key] = _make_route_tmp()
+                or not _owned_chain(path) or (invalid is not None and invalid(path))):
+            path = cache[key] = make()
         return path
+
+
+def _make_route_tmp() -> str:
+    return _make_route_dir("recursion-child-tmp-", _TMP_ERROR)
+
+
+def _route_tmp() -> str:
+    return _route_dir(_TMP, _make_route_tmp, _TMP_ERROR)
+
+
+def _inside_dir(path: str, ancestor: str) -> bool:
+    sep = os.path.sep
+    base = ancestor.rstrip(sep) or sep
+    return path == base or path.startswith(base if base == sep else base + sep)
+
+
+def _runtime_base_exposed(base: str, exposed_real: str | None) -> bool:
+    return exposed_real is not None and _inside_dir(base, exposed_real)
+
+
+def _route_runtime_dir(exposed: str | None = None) -> str:
+    exposed_real = (_resolve(exposed)[0] or os.path.realpath(exposed)) if exposed is not None else None
+
+    def make() -> str:
+        return _make_route_dir("recursion-child-runtime-", _RUNTIME_ERROR,
+                               reject=lambda base: _runtime_base_exposed(base, exposed_real))
+
+    return _route_dir(_RUNTIME, make, _RUNTIME_ERROR, invalid=lambda path: (
+        _xdg_hosts_gui_token(path) or _runtime_base_exposed(os.path.dirname(path), exposed_real)))

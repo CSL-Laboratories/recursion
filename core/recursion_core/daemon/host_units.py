@@ -1,72 +1,24 @@
-"""Plugin hosts as run units on Linux: one host per plugin, ended by the system's kill.
+"""Plugin hosts as transient Linux user units, one per plugin.
 
-Each plugin host (``python -I -c START_CODE <core folder>``, the code of ``recursion_core.plugin_host``) is one transient
-unit in the operator's user manager, started by ``EngineUnitManager.start_piped``: the launcher's own unit path
-(``KillMode=control-group``, ``Delegate=yes``, the #916 ``STOP_PROPERTIES``, the argv passed verbatim) with ``--pipe``.
-The host reads no variable of its environment, so the folder that holds Recursion's own code is handed to it as an
-argument: by default the folder this daemon's own code was imported from.
+EngineUnitManager.start_piped runs HOST_ARGV with the daemon's core folder and a socket pair
+for stdin and stdout. The daemon drops its copy of the host end immediately. The host reads
+no environment variables. Only launcher.PIPED_UNIT_ALLOWED properties are accepted, with
+Restart=no written last.
 
-* The channel is ONE socket pair (``AF_UNIX``, ``SOCK_STREAM``). One end is the unit's standard input AND standard
-  output, and the daemon closes its own copy of that end as soon as systemd-run holds it. systemd-run stays running
-  for the host's whole life and ends with it, so once the host has ended no copy of its end is left: the daemon's
-  next read sees the end of the channel and its next send fails at once (``EPIPE``), and a send that was waiting on
-  a host that read nothing more is released the same way.
-* Stop of a host is ``cgroup.kill`` of its unit (by pidfd where the kernel has no ``cgroup.kill``), never a message
-  to it. It waits on nothing the host does: a host that loops and swallows every exception and signal ends the same
-  way as any other. Then Stop PROVES it: within its bound (plugin_host.stop_confirm_s) it reads what the system shows
-  of the unit until the unit is gone, or inactive with no restart pending and no start queued. A host is recorded
-  ended only then, from what the system shows, never from the daemon's own intent. Past the bound the daemon asks the
-  system's own stop of the unit, records the host's Stop as unconfirmed, says so in the log and in ``status``, and
-  ``status`` reads such a unit again each time until the system shows it ended. A host unit carries only the
-  properties the launcher's allow list names (``launcher.PIPED_UNIT_ALLOWED``), and ``Restart=no`` is written last,
-  so nothing can make the system start a host again after its Stop.
-* Nothing watches a host between calls. A host that has ended by itself is found by the next call into it, and that
-  call fails with ``ended``; a host that has not answered a call by its deadline is ended, and that call fails with
-  ``timed_out``. Either way the call runs Stop's bounded proof (plugin_host.stop_confirm_s) without waiting on the
-  host, marks its plugin degraded, and fails without starting a replacement. The kill is given under the plugin's
-  turn and the proof runs once that turn is let go, so a slow proof never holds the plugin's next start or call
-  (CSL-941). A new unit is started for it with the
-  plugin's next call, inside that call's deadline, with the package of its last
-  start. The mark goes when the plugin answers a call again, as the in-process operator deadline in ``plugins.py``
-  does for a plugin in the daemon's process. The calls of one plugin start at most plugin_host.restarts_max such
-  hosts within plugin_host.restarts_window_s: past it a call starts none and ends ``not_started`` with words that name
-  both rows, until the window has passed or the plugin is started again.
-* The daemon's own time on a message of the host (a slow core request, say) does not count against the call's
-  deadline: the deadline moves on by that time, up to a bound of its own (plugin_host.call_daemon_time_max_s): past it
-  the call ends ``timed_out`` and says that row, also while a core request of the host is still running: the
-  request then goes on alone in a thread of its own and its answer is dropped (CSL-942). And before a call is said
-  to have timed out, a frame the host had already written is read without waiting and taken, so a host that answered in time is never ended as timed out.
-* A call whose own message the channel refuses (an argument name it does not take, say) is not sent: it fails with
-  ``CallRefused`` (``call_invalid``), and the host is not touched. ``ended`` is said only of what the host's end
-  does; an answer of the daemon's that the channel refuses (a core answer over the frame limit, say) reaches the
-  host as a refusal of its message, and the call goes on.
-* A second ``start`` of a plugin ends its running host before it waits for the plugin's turn, as ``stop`` does: a
-  call that waits on that host (one with no deadline, say) ends at once with ``replaced``, and so does a start of
-  the plugin still under way. Then the new host starts.
-* ``stop`` and ``close`` (the daemon's own Stop) end every host the same way, a host that is still starting
-  included (its start ends with ``stopped``), and wait on no host, only on the system's proof. Each read they make
-  of the system is ONE read of every unit it asks about (``EngineUnitManager.unit_states``), never one read per host.
-  The control groups of the hosts still starting that the system had not yet shown are read in one such read, and
-  the proof of every host is one such read each round, all within one bound (plugin_host.stop_confirm_s); a read
-  begun at that bound's end is given one poll (plugin_host.stop_confirm_poll_s). The hosts it did not confirm get ONE
-  system stop together, within a second bound, and ONE more read of all of them, within a third. So the daemon's
-  Stop waits at most three Stop bounds and one poll, whatever the count of hosts; both are rows of the settings. A
-  start that begins after the daemon's Stop has begun, or that reaches the making of its unit after it, is refused
-  (``stopped``, 'the daemon is closing') and makes no unit. A start whose unit the system was making as a Stop began
-  is waited for, within the proof's bound and no longer: the host it records is ended and proven with the rest. A
-  start still making its unit when that bound ends is NAMED, in the Stop's answer, in the log and in ``status``
-  (``starts_still_making``): its host may still appear, its own start ends it and proves it as soon as it records it,
-  and that start ends ``stopped`` and hands the host to no caller. The name stays in ``status`` until that host's own
-  record says what the system showed of it, so nothing is called stopped that the system has not shown ended.
-* A start inside a call is held to what is left of the call's deadline in the read of the unit's control group and
-  in the wait for the host's hello, or to the start deadline where the call has none (the launcher's one read of
-  systemd-run's version, made once per manager, keeps the manager's own wait).
-* ``sweep_strays``, for the daemon's own start: a plugin host unit that this daemon did not start (left by an earlier
-  life) and that the system shows active, starting again or queued is stopped by the system's stop and reported, so
-  a host never outlives the daemon's Stop unseen.
+Stop kills the unit's cgroup, wakes channel users and proves termination from the manager's
+state. Hosts still starting or already in teardown share the same proof. For the time bounds
+and handling of starts still making a unit, see PluginHostUnits.close and _end_all. Status
+rechecks unconfirmed units. On daemon startup, sweep_strays stops active or queued units
+left by an earlier daemon.
 
-Not here: which plugins go to a host (the daemon still runs every plugin in its own process), the wall around a
-host, and handing a descriptor to a host.
+Calls detect dead hosts without a watcher. A timeout or lost host marks the plugin degraded
+until it answers a later call. The next call can restart it within the restart limits.
+The plugin's turn covers the kill, with proof deferred until the turn is released (CSL-941).
+Time spent on core requests extends a call only up to call_daemon_time_max_s (CSL-942).
+A refused outgoing call leaves the host alone. A refused core answer becomes a refusal
+on the same channel and the call continues.
+
+Host selection, the wall around a host and descriptor handoff are outside this module.
 """
 from __future__ import annotations
 
@@ -99,39 +51,19 @@ from .plugins import OPERATOR_DEADLINE_S
 
 log = logging.getLogger(__name__)
 
-# Each of these two becomes a row of the person's own settings file, read through its one reader. Until that file is
-# at this base each stands here once, as its shipped default. None means no deadline; any other value is a number of
-# seconds above zero, and a number too large for a float is a wait that no clock reaches. Any other value is refused
-# when the PluginHostUnits is made, before anything starts.
-# plugin_host.call_deadline_s: how long a call into a host may go unanswered before the host is ended and started
-# again. Shipped default: the deadline of an operator call into a plugin in the daemon's process.
+# Deadlines in seconds. None removes a deadline. PluginHostUnits validates all bounds before starting.
 CALL_DEADLINE_S = OPERATOR_DEADLINE_S
-# plugin_host.start_deadline_s: how long a new host may take to say hello. Shipped default: the engine launcher's
-# own start wait.
 START_DEADLINE_S = 10.0
-# plugin_host.call_daemon_time_max_s: the most of the daemon's own time (its answers to the host's core requests) one
-# call may take; that time moves the call's deadline on, so without a bound a host that keeps the daemon busy would
-# hold the call, its thread and the plugin's turn for ever. Shipped default 300 s. None means no bound: in the person's
-# settings file it is written none, the no-limit word of the settings (NO_LIMIT in code). Past it the call ends
-# timed_out, and its words name this row.
+# Limit the time a host can hold the plugin's turn by keeping the daemon busy answering core requests.
 CALL_DAEMON_TIME_MAX_S = 300.0
 
-# plugin_host.restarts_max: how many new hosts the calls of one plugin may start (each after its host ended by itself,
-# or was ended for no answer) within plugin_host.restarts_window_s; past it a call starts none and ends not_started with
-# words that name both rows, and a start of the plugin counts again from nothing. Shipped default 5; a whole number, 0
-# or more (0: a call never starts a host again). None means no bound: in the person's settings file it is written
-# none, the no-limit word of the settings (NO_LIMIT in code).
+# Per-plugin restarts by calls. An explicit start resets the count. Zero disables restarts, None removes the bound.
 RESTARTS_MAX = 5
-# plugin_host.restarts_window_s: the window over which those starts are counted. Shipped default 60 s; a number of
-# seconds above zero, or None for no window: every such start since the plugin's last start counts.
+# None counts every restart since the last explicit start.
 RESTARTS_WINDOW_S = 60.0
 
-# plugin_host.stop_confirm_s: how long Stop waits, after the kill, for the system to show a host's unit ended and not
-# about to start again. Shipped default 5 s. A number of seconds above zero; no limit is NOT offered for this row: a
-# Stop with no bound on its proof is no Stop.
+# Stop always has a finite proof bound and poll interval.
 STOP_CONFIRM_S = 5.0
-# plugin_host.stop_confirm_poll_s: how long Stop waits between two reads of the unit's state while it waits for that
-# proof. Shipped default 0.05 s, a number of seconds above zero.
 STOP_CONFIRM_POLL_S = 0.05
 # What a host's record of its life says: one of these, in this order. ``ended`` is said only from what the system shows.
 STARTING, RUNNING, ENDING, LIFE_ENDED, UNCONFIRMED = 'starting', 'running', 'ending', 'ended', 'unconfirmed'
@@ -340,6 +272,7 @@ class HostUnit:
         self.end = end  # host_channel.DaemonEnd: answers what the host asks of the core
         self.ended = self.stopped = self.replaced = False  # ended: the kill was claimed (life says what is shown)
         self._kill_done = threading.Event()
+        self._killed_without_group = False
         self.life = STARTING  # the host's one record of its life: starting, running, ending, ended or unconfirmed
         self.stop_words = ''  # what a person reads when the system did not confirm this host's Stop
         self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
@@ -355,6 +288,7 @@ class HostUnit:
         self._io_lock = threading.Lock()
         self._io_users = 0
         self._close_wanted = False
+        self._sock_closed = False
 
     def send(self, message, deadline=None):
         self.send_frame(hc.encode(hc.check_message(message, receiver='host')), deadline)
@@ -491,17 +425,23 @@ class HostUnit:
 
     def wake(self):
         """Wake a thread of the daemon's that waits on this channel: it reads the end of the channel at once."""
+        with self._io_lock:
+            if self._sock_closed:
+                return
+            self._io_users += 1
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        finally:
+            self._io_done()
 
     def _io_done(self):
         close_now = False
         with self._io_lock:
             self._io_users -= 1
-            if self._io_users == 0 and self._close_wanted:
-                close_now = True
+            if self._io_users == 0 and self._close_wanted and not self._sock_closed:
+                self._sock_closed = close_now = True
         if close_now:
             self._close_sock()
 
@@ -515,8 +455,8 @@ class HostUnit:
         close_now = False
         with self._io_lock:
             self._close_wanted = True
-            if self._io_users == 0:
-                close_now = True
+            if self._io_users == 0 and not self._sock_closed:
+                self._sock_closed = close_now = True
         if close_now:
             self._close_sock()
         if self._process.poll() is None:
@@ -562,6 +502,7 @@ class PluginHostUnits:
         self._packages = {}    # plugin id -> (manifest, files): what a restart loads again
         self._units = {}       # plugin id -> the running HostUnit
         self._starting = {}    # plugin id -> the HostUnit whose start is under way
+        self._stopping = {}    # unit -> host removed from service but not yet claimed by _kill
         self._making = {}      # token -> plugin id: a start inside the making of its unit, its host not yet recorded
         self.starts_still_making = {}  # token -> what a Stop says of a start it could not see record its host in time
         self._replacements = {}  # plugin id -> how many starts have replaced its host: a start begun before is late
@@ -597,6 +538,7 @@ class PluginHostUnits:
             turn = self._turns.setdefault(plugin_id, threading.Lock())
             self._replacements[plugin_id] = self._replacements.get(plugin_id, 0) + 1
             running = self._units.pop(plugin_id, None)
+            self._mark_stopping(running)
             starting = self._starting.get(plugin_id)
             self._waiting_starts[plugin_id] = self._waiting_starts.get(plugin_id, 0) + 1
         with contextlib.ExitStack() as stack:
@@ -612,6 +554,7 @@ class PluginHostUnits:
             with self._lock:
                 self._packages[plugin_id] = package  # under the turn: the last start's package is what a call loads again
                 old = self._units.pop(plugin_id, None)
+                self._mark_stopping(old)
             if old is not None:  # a host that started while this start waited for the turn
                 self._replace(old)
                 self._discard(old)
@@ -713,10 +656,9 @@ class PluginHostUnits:
             self._stopped.add(plugin_id)
             host = self._units.pop(plugin_id, None)
             starting = self._starting.get(plugin_id)
-            ending = [item for item in self._ending.values() if item.plugin_id == plugin_id]
-            making = self._watch(lambda making_id: making_id == plugin_id)
-        named = self._end_all([host] if host is not None else [], [starting] if starting is not None else [],
-                              making, ending)
+            snapshot = self._stop_snapshot([host] if host else [], [starting] if starting else [],
+                                           lambda name: name == plugin_id)
+        named = self._end_all(*snapshot)
         with self._lock:
             turn = self._turns.get(plugin_id)
         if turn is None or turn.acquire(blocking=False):
@@ -745,10 +687,8 @@ class PluginHostUnits:
             self._closed = True
             hosts = list(self._units.values())
             self._units.clear()
-            starting = list(self._starting.values())
-            ending = list(self._ending.values())
-            making = self._watch(lambda making_id: True)
-        named = self._end_all(hosts, starting, making, ending)
+            snapshot = self._stop_snapshot(hosts, list(self._starting.values()), lambda name: True)
+        named = self._end_all(*snapshot)
         with self._lock:
             ended, self._ended = self._ended, []
         for host in ended:
@@ -898,6 +838,7 @@ class PluginHostUnits:
                 host.replaced = late = True
         if late:
             self._end_start(host)
+            self._finish_untyped_kill(host)
         if named:  # a Stop named this start: the host's own record now says what the system showed of it
             with self._lock:
                 self.starts_still_making.pop(making, None)
@@ -931,7 +872,9 @@ class PluginHostUnits:
             refused = host.start_refusal() if isinstance(exc, (OSError, HostUnavailable)) else None
             with self._lock:
                 self._starting.pop(plugin_id, None)
+                self._mark_stopping(host)
             self._end(host)
+            self._finish_untyped_kill(host)
             self._discard(host)
             if host.replaced and isinstance(exc, Exception):
                 raise HostUnavailable(plugin_id, REPLACED, 'a later start of the plugin replaced this host while it '
@@ -952,8 +895,10 @@ class PluginHostUnits:
                 self._units[plugin_id] = host
                 host.life = RUNNING
                 return host
+            self._mark_stopping(host)
         host.stopped = True
         self._end(host)
+        self._finish_untyped_kill(host)
         self._discard(host)
         if host.replaced:
             raise HostUnavailable(plugin_id, REPLACED, 'a later start of the plugin replaced this host while it was '
@@ -1028,7 +973,12 @@ class PluginHostUnits:
                 if most is not None and daemon_time > most:
                     raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
                 if reply is not None:
-                    host.send_frame(reply, deadline)
+                    try:
+                        host.send_frame(reply, deadline)
+                    except BrokenPipeError:
+                        if not host.ended:
+                            raise
+                        # Stop shut down writes. A result already queued before the kill still counts.
         except TimeoutError:
             if starting:
                 raise _HostWentAway(TIMED_OUT, f"the host did not answer its load within the start's bound ({row}), "
@@ -1101,10 +1051,26 @@ class PluginHostUnits:
         if first:
             self._prove(host, deadline)
 
+    def _mark_stopping(self, host):
+        """Keep a popped host visible until _kill claims it. The caller holds _lock."""
+        if host is not None and not host.ended:
+            self._stopping[host.unit] = host
+
     def _watch(self, mine):
-        """The starts inside the making of a unit, of the plugins ``mine`` takes, that a Stop now beginning waits
-        for. The caller holds the lock."""
         return [token for token, plugin_id in self._making.items() if mine(plugin_id)]
+
+    def _stop_snapshot(self, hosts, starting, mine):
+        """Under _lock, include earlier removals and publish this Stop's removals together."""
+        pending = [item for item in self._stopping.values() if mine(item.plugin_id)]
+        for host in hosts:
+            self._mark_stopping(host)
+        seen = {item.unit for item in (*hosts, *starting)}
+        for item in pending:
+            if item.unit not in seen:
+                (hosts if item.group else starting).append(item)
+        making = self._watch(mine)
+        ending = [item for item in self._ending.values() if mine(item.plugin_id)]
+        return hosts, starting, making, ending
 
     def _end_all(self, hosts, starting, making=(), ending=()):
         """``stop`` and ``close``: kill every host first, then prove them ended together (``_confirm_all``). The
@@ -1119,6 +1085,7 @@ class PluginHostUnits:
         for host in hosts:
             host.stopped = True
             self._kill(host, deadline=deadline)
+            host.wake()
             killed.append(host)  # Stop proves its whole snapshot, whoever claimed the kill.
         self._kill_starting(starting, deadline, killed)
         named = []
@@ -1247,10 +1214,14 @@ class PluginHostUnits:
                 if unit_shows_ended(state):
                     with self._lock:
                         host.life, host.stop_words = LIFE_ENDED, ''  # said only from what the system shows
+                        host._killed_without_group = False
+                        self._stopping.pop(host.unit, None)
                         self._ending.pop(host.unit, None)
                         self.unconfirmed.pop(host.unit, None)
                         self._made.discard(host.unit)  # shown ended: no longer this life's to leave alone
                     pending.remove(host)
+                elif host._killed_without_group:
+                    self._finish_untyped_kill(host, state)
             left = deadline - time.monotonic()
             if not pending or left <= 0:
                 break
@@ -1261,28 +1232,58 @@ class PluginHostUnits:
         last = self._unit_states([host.unit for host in pending], time.monotonic() + self._stop_confirm_s)
         for host in pending:
             after = last[host.unit]
+            if host._killed_without_group and not unit_shows_ended(after):
+                self._finish_untyped_kill(host, after)
             words = (f'the daemon ended the host of {host.plugin_id} but could not confirm within '
                      f'{self._stop_confirm_s:g} s (plugin_host.stop_confirm_s) that the system will not start it again: '
                      f'the system showed {_shown(shown[host.unit])}. The daemon then {did} ({host.unit}), and the system '
                      f'now shows {_shown(after)}. Do not trust this host until the status shows it ended')
             with self._lock:
+                self._stopping.pop(host.unit, None)
+                self._ending.pop(host.unit, None)
+                if unit_shows_ended(after):
+                    host._killed_without_group = False
                 if host.life == LIFE_ENDED:
-                    self._ending.pop(host.unit, None)
                     continue
                 once = host.unit not in self.unconfirmed  # a Stop and the host's own start may both prove it
                 host.life, host.stop_words = UNCONFIRMED, words
                 self.unconfirmed[host.unit] = host
-                self._ending.pop(host.unit, None)
                 if once:
                     self.stops_unconfirmed[host.plugin_id] = self.stops_unconfirmed.get(host.plugin_id, 0) + 1
             log.error('plugin %s: %s', host.plugin_id, words)
         return False
+
+    def _group_for_kill(self, host, shown):
+        if host.group or shown is not None:
+            return host.group or _group_shown(shown, host.unit)
+        try:
+            group, _ = self._manager.unit_identity(host.unit, timeout_s=self._stop_confirm_s)
+            return group
+        except Exception:  # noqa: BLE001 - the manager may have timed out
+            return ''
+
+    def _finish_untyped_kill(self, host, shown=None):
+        """Claim a missed cgroup once. Only the start thread may spend time looking it up."""
+        if shown is not None:
+            group = self._group_for_kill(host, shown)
+            if not group:
+                return
+        with self._lock:
+            if not host._killed_without_group:
+                return
+            host._killed_without_group = False
+        if shown is None:
+            group = self._group_for_kill(host, None)
+        if group and Path(group).name == host.unit:
+            self._manager.kill_cgroup(group, host.unit)
+            host.wake()
 
     def _kill(self, host, shown=None, deadline=None):
         """SIGKILL the unit's whole cgroup now, once. True for the one caller that gave the kill. ``shown``: what one
         read of the system already showed of the unit (``_end_all``), whose control group is taken with no read of its
         own."""
         with self._lock:
+            self._stopping.pop(host.unit, None)
             first, host.ended = not host.ended, True
             if self._units.get(host.plugin_id) is host:
                 del self._units[host.plugin_id]
@@ -1296,17 +1297,14 @@ class PluginHostUnits:
                 host._kill_done.wait(min(wait_s, _LONGEST_WAIT_S))
             return False
         try:
-            group = host.group
-            if not group and shown is not None:
-                group = _group_shown(shown, host.unit)
-            elif not group:
-                try:
-                    group, _ = self._manager.unit_identity(host.unit, timeout_s=self._stop_confirm_s)
-                except Exception:  # noqa: BLE001 - no cgroup known: the unit never ran
-                    group = ''
-            if not (group and Path(group).name == host.unit and self._manager.kill_cgroup(group, host.unit)):
+            group = self._group_for_kill(host, shown)
+            killed_cgroup = bool(group and Path(group).name == host.unit and self._manager.kill_cgroup(group, host.unit))
+            if not killed_cgroup:
+                if not group:
+                    with self._lock:
+                        host._killed_without_group = True
                 if host._process.poll() is None:
-                    host._process.kill()  # our own systemd-run, whose unit never got a cgroup
+                    host._process.kill()  # our own systemd-run
             with contextlib.suppress(OSError):
                 os.rmdir(self._state / 'plugin-hosts' / host.unit[len('recursion-host-'):-len('.service')])
         finally:

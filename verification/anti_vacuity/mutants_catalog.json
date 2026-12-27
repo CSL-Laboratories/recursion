@@ -56,7 +56,7 @@
     "lz4_flex": {"version": "0.14.2", "checksum": "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"}
   },
   "prod_module_hashes": {
-    "core/recursion_core/plugin_host/ring_lease.py": "39320aa2c1a3c4ea2c887167705d97df99b389f02756c6f4d4443a8610c5db56", "core/recursion_core/plugin_host/shm_ring.py": "5b0a7c83f56c0ff72d48764470d8bd8ad6986d7e7667d161d78b2d5fce086321",
+    "core/recursion_core/plugin_host/ring_lease.py": "0b42e0f3215029c59a49b1527e538cee614afe409163d5438ca28eca06809ee5", "core/recursion_core/plugin_host/shm_ring.py": "5b0a7c83f56c0ff72d48764470d8bd8ad6986d7e7667d161d78b2d5fce086321",
     "core/recursion_core/workspace/replay.py": "b5acd46c00843722fbad5c6e6d49349edebfece54ad9eebe7415e3cb69007fc9", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
     "native/crates/csl-ffi-kani/src/frame_codec.rs": "74ce132687a91e136e79a930a32309a8839a79dd3049c3a4bc51b5b090e7e177", "native/crates/csl-ffi-kani/src/lib.rs": "a52c260783ca88ea9fbc65574646e99e556d9cb56a01c96e5bdb76b358e8898a",
     "native/crates/csl-ffi-kani/src/lz4_bounded.rs": "3849bab2fc672d65b28ffb32281906745844a046d4f794d16cef0468355f4818", "native/crates/csl-ffi-kani/src/shm_view.rs": "3dd75fa1f72bd0683192762b464b0d58ff312c7d98e28cab116a17f3895b73ef",

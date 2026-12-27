@@ -1,0 +1,506 @@
+name: Wave 3B W3.2d flywheel and release prep
+
+on:
+  pull_request:
+    branches: [master]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w32d-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  WAVE3B_MANIFEST_SHA256: 92990d18800f7d3063f6d524c6709992059577f91d1b911856bea27df7ffde57
+  WAVE3B_ANCHOR: 64ac7d66803b43377eefe8e7b448510aa1499d96
+  WAVE3B_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '64ac7d66803b43377eefe8e7b448510aa1499d96' }}
+  WAVE3B_PR_REF: ${{ github.head_ref }}
+  WAVE3B_CONTRACT_OVERLAY: "0"
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  g-own:
+    if: startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: G-OWN manifest and pre-merge gates
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/wave3b.manifest" <<'MANIFEST_EOF'
+          W3.2a M core/recursion_core/plugin_security/_native_dispatch.py
+          W3.2a M core/recursion_core/plugin_security/canonical.py
+          W3.2a M core/recursion_core/plugin_security/signing.py
+          W3.2a M core/recursion_core/plugin_host/shm_ring.py
+          W3.2a M core/recursion_core/plugin_host/__init__.py
+          W3.2a A core/recursion_core/plugin_host/_ring_host_bridge.py
+          W3.2a M core/recursion_core/daemon/_crossos_plugins.py
+          W3.2a M core/recursion_core/daemon/crossos_runtime.py
+          W3.2a M core/recursion_core/daemon/_fleet_compose.py
+          W3.2a A core/recursion_core/daemon/_runtime_wave3b.py
+          W3.2a M native/crates/csl-recursion-native/src/py_jcs.rs
+          W3.2a M native/crates/csl-recursion-native/src/py_crypto.rs
+          W3.2a M native/crates/csl-recursion-native/src/lib.rs
+          W3.2a A tools/perf_two_tier_gate.py
+          W3.2a A native/benches_gungraun/Cargo.toml
+          W3.2a A native/benches_gungraun/src/lib.rs
+          W3.2a A native/benches_gungraun/benches/hotpath_gungraun.rs
+          W3.2a A core/recursion_core/daemon/tests/test_wave3b_runtime_wiring.py
+          W3.2a A tests/native_parity/test_live_hotpath_dispatch.py
+          W3.2a A tools/test_perf_two_tier_gate.py
+          W3.2a A .github/workflows/wave3b-w32a-runtime-perf.yml
+          W3.2b A schemas/control/v2/agent-story.v1.json
+          W3.2b A schemas/control/v2/supervisory-rung.v1.json
+          W3.2b A core/recursion_core/approvals/principal_registry.py
+          W3.2b M core/recursion_core/approvals/effect_card.py
+          W3.2b A core/recursion_core/gui/supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/agent_stories.py
+          W3.2b A core/recursion_core/gui/mobile_bridge.py
+          W3.2b A core/recursion_core/gui/jhm3_monitor.py
+          W3.2b M core/recursion_core/gui/workspace_bridge.py
+          W3.2b M core/recursion_core/gui/workspace.py
+          W3.2b A desktop/ui/js/supervisory.js
+          W3.2b M desktop/ui/js/effect_card.js
+          W3.2b M desktop/ui/js/actions.js
+          W3.2b M desktop/ui/js/app.js
+          W3.2b M desktop/ui/index.html
+          W3.2b M desktop/ui/style.css
+          W3.2b A core/recursion_core/approvals/tests/test_principal_registry.py
+          W3.2b A core/recursion_core/gui/tests/test_supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/tests/test_agent_stories_bridge.py
+          W3.2b A core/recursion_core/gui/tests/test_jhm3_attention.py
+          W3.2b A desktop/tests/js/check_supervisory.mjs
+          W3.2b A .github/workflows/wave3b-w32b-supervisory-ux.yml
+          W3.2c A schemas/control/v2/dsse-multisig.v1.json
+          W3.2c A schemas/control/v2/storm-contract.v1.json
+          W3.2c M core/CORE-PACKAGES.toml
+          W3.2c M core/recursion_core/remote/__main__.py
+          W3.2c A core/recursion_core/mesh/__init__.py
+          W3.2c A core/recursion_core/mesh/pq_transport.py
+          W3.2c A core/recursion_core/mesh/two_store_sync.py
+          W3.2c A core/recursion_core/mesh/storm_rsl.py
+          W3.2c A core/recursion_core/mesh/hw_dsse_multisig.py
+          W3.2c M native/Cargo.toml
+          W3.2c M native/Cargo.lock
+          W3.2c M native/crates/csl-crypto-jcs/Cargo.toml
+          W3.2c A native/crates/csl-ring-verus/src/rsl_fence.rs
+          W3.2c M native/crates/csl-ring-verus/src/lib.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/bao_iblt.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/dsse_multisig.rs
+          W3.2c M native/crates/csl-crypto-jcs/src/lib.rs
+          W3.2c A core/recursion_core/mesh/tests/test_pq_transport.py
+          W3.2c A core/recursion_core/mesh/tests/test_two_store_sync.py
+          W3.2c A core/recursion_core/mesh/tests/test_storm_rsl.py
+          W3.2c A core/recursion_core/mesh/tests/test_hw_dsse_multisig.py
+          W3.2c A .github/workflows/wave3b-w32c-mesh.yml
+          W3.2d A eval/flywheel/__init__.py
+          W3.2d A eval/flywheel/stage_controller.py
+          W3.2d A eval/flywheel/verifier_quarantine.py
+          W3.2d A eval/flywheel/zdr_safety_merge.py
+          W3.2d M core/recursion_core/events/hooks.py
+          W3.2d A core/recursion_core/events/compliance_export.py
+          W3.2d A tools/release/signing_prep.py
+          W3.2d A eval/tests/tests_flywheel_stage_controller.py
+          W3.2d A eval/tests/tests_flywheel_quarantine_and_zdr.py
+          W3.2d A core/recursion_core/events/tests/test_compliance_export.py
+          W3.2d A tools/test_signing_prep.py
+          W3.2d A .github/workflows/wave3b-w32d-flywheel-release-prep.yml
+          W3.2-join M pyproject.toml
+          W3.2-join M? tools/test_beta_packaging.py
+          MANIFEST_EOF
+          set -euo pipefail
+          export LC_ALL=C
+          : "${WAVE3B_MANIFEST_SHA256:?E_W3B_OWN_ENV: WAVE3B_MANIFEST_SHA256 unset}"
+          : "${WAVE3B_ANCHOR:?E_W3B_OWN_ENV: WAVE3B_ANCHOR (WAVE_3A_PASS sha) unset}"
+          MANIFEST="${WAVE3B_MANIFEST:-$RUNNER_TEMP/wave3b.manifest}"
+          BASE="${WAVE3B_DIFF_BASE:?E_W3B_OWN_ENV: set WAVE3B_DIFF_BASE from pull_request.base.sha or merge_group.base_sha}"
+          EXACT="${WAVE3B_EXACT:-0}"
+          [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] && EXACT=1
+          fail() { echo "::error::$1"; exit 1; }
+          REF="${WAVE3B_PR_REF:-${GITHUB_HEAD_REF:-}}"
+          case "$REF" in ""|wave3b/*) ;; *) echo "G-OWN SKIP_NON_WAVE3B: ref=$REF"; exit 0 ;; esac
+          # 1. Anchor ancestry (P2-R4) & manifest integrity: pinned hash, 79 lines, pure ASCII LF, 0 duplicates.
+          git merge-base --is-ancestor "$WAVE3B_ANCHOR" HEAD || fail "E_W3B_BRANCH_BASE: HEAD does not descend from $WAVE3B_ANCHOR"
+          got="$(sha256sum "$MANIFEST" | cut -d' ' -f1)"
+          [ "$got" = "$WAVE3B_MANIFEST_SHA256" ] || fail "E_W3B_OWN_MANIFEST_HASH: $got"
+          [ "$(wc -l < "$MANIFEST")" -eq 79 ] || fail "E_W3B_OWN_MANIFEST_COUNT"
+          python -c "import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if all(x==10 or 32<=x<=126 for x in b) else 1)" "$MANIFEST" || fail "E_W3B_OWN_MANIFEST_ASCII"
+          dups="$(cut -d' ' -f3 "$MANIFEST" | sort | uniq -d)"
+          [ -z "$dups" ] || fail "E_W3B_OWN_DUPLICATE_PATH: $dups"
+          awk '$2!="A" && $2!="M" && $2!="M?"{exit 1}' "$MANIFEST" || fail "E_W3B_OWN_BAD_OP"
+          [ "$(grep -c '^W3.2a ' "$MANIFEST")" -eq 21 ] || fail "E_W3B_OWN_COUNT_W32A"
+          [ "$(grep -c '^W3.2b ' "$MANIFEST")" -eq 22 ] || fail "E_W3B_OWN_COUNT_W32B"
+          [ "$(grep -c '^W3.2c ' "$MANIFEST")" -eq 22 ] || fail "E_W3B_OWN_COUNT_W32C"
+          [ "$(grep -c '^W3.2d ' "$MANIFEST")" -eq 12 ] || fail "E_W3B_OWN_COUNT_W32D"
+          [ "$(grep -c '^W3.2-join ' "$MANIFEST")" -eq 2 ] || fail "E_W3B_OWN_COUNT_JOIN"
+          # 2. Derive WAVE3B_PR dynamically from branch ref (never hardcoded per workflow).
+          git diff --name-status --no-renames "$BASE"...HEAD | awk '{print $2}' | sort > "$RUNNER_TEMP/diff.txt"
+          case "$REF" in
+            wave3b/w32[a-d]-*) WAVE3B_PR="W3.2${REF:10:1}" ;;
+            wave3b/w32-join*) WAVE3B_PR="W3.2-join" ;;
+            "")
+              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" <<'PY'
+          import pathlib, sys
+          own = {p: pr for pr, _, p in (line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines())}
+          changed = [p for p in pathlib.Path(sys.argv[2]).read_text().splitlines() if p]
+          matched = {own[p] for p in changed if p in own}
+          foreign = [p for p in changed if p not in own]
+          if not matched and foreign:
+              print("SKIP_NON_WAVE3B"); sys.exit(0)
+          if len(matched) != 1 or foreign:
+              sys.exit(1)
+          print(next(iter(matched)))
+          PY
+          )" || fail "E_W3B_OWN_UNKNOWN_PR: cannot map merge_group diff uniquely to one Wave 3B PR"
+              [ "$WAVE3B_PR" = "SKIP_NON_WAVE3B" ] && { echo "G-OWN SKIP_NON_WAVE3B (merge_group)"; exit 0; }
+              ;;
+            *) fail "E_W3B_OWN_UNKNOWN_PR: $REF" ;;
+          esac
+          # 3. Ownership check: subset on pull_request; exact completeness (M? optional) on merge_group.
+          awk -v pr="$WAVE3B_PR" '$1==pr{print $3}' "$MANIFEST" | sort > "$RUNNER_TEMP/own_all.txt"
+          awk -v pr="$WAVE3B_PR" '$1==pr && $2!="M?"{print $3}' "$MANIFEST" | sort > "$RUNNER_TEMP/own_req.txt"
+          foreign="$(comm -23 "$RUNNER_TEMP/diff.txt" "$RUNNER_TEMP/own_all.txt")"
+          [ -z "$foreign" ] || fail "E_W3B_OWN_DIFF_MISMATCH: foreign paths: $foreign"
+          if [ "$EXACT" -eq 1 ]; then
+            missing="$(comm -23 "$RUNNER_TEMP/own_req.txt" "$RUNNER_TEMP/diff.txt")"
+            [ -z "$missing" ] || fail "E_W3B_OWN_DIFF_MISMATCH: missing required paths: $missing"
+          fi
+          # 4. A/M/M? existence against the WAVE_3A_PASS anchor.
+          while read -r pr op path; do
+            [ "$pr" = "$WAVE3B_PR" ] || continue
+            if git cat-file -e "$WAVE3B_ANCHOR:$path" 2>/dev/null; then at_anchor=1; else at_anchor=0; fi
+            if [ "$op" = "A" ] && [ "$at_anchor" -eq 1 ]; then fail "E_W3B_OWN_ADD_EXISTS: $path"; fi
+            if [ "$op" != "A" ] && [ "$at_anchor" -eq 0 ]; then fail "E_W3B_OWN_MOD_MISSING: $path"; fi
+            [ "$EXACT" -ne 1 ] || [ "$op" = "M?" ] || [ -f "$path" ] || fail "E_W3B_OWN_DELETE_FORBIDDEN: $path"
+          done < "$MANIFEST"
+          # 5. Frozen blob equality versus anchor (guarded with cat-file -e for optional files like AGENTS.md).
+          blob_id() { git cat-file -e "$1:$2" 2>/dev/null && git rev-parse "$1:$2" || echo "ABSENT"; }
+          frozen_files="core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py \
+          core/recursion_core/events/db.py eval/FROZEN.sha256 eval/PROTOCOL.md eval/analyze.py \
+          eval/passk.py eval/scorecard/stats.py AGENTS.md CLAUDE.md .github/workflows/ci.yml"
+          [ "$WAVE3B_PR" = "W3.2-join" ] || frozen_files="$frozen_files pyproject.toml"
+          for f in $frozen_files; do
+            [ "$(blob_id "$WAVE3B_ANCHOR" "$f")" = "$(blob_id HEAD "$f")" ] || fail "E_W3B_FROZEN_BLOB: $f"
+          done
+          git diff --quiet "$WAVE3B_ANCHOR" HEAD -- '.claude' \
+            '.github/workflows/release*.yml' '.github/workflows/wave3a-*.yml' \
+            || fail "E_W3B_FROZEN_GLOB: .claude/** or release*.yml or wave3a-*.yml changed"
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256) || fail "E_W3B_FROZEN_EVAL_HASH"
+          # 6. Entry 533 fence: no governance rollout content rides on Wave 3B code PRs.
+          if git diff "$BASE"...HEAD -- . ':(exclude).github/workflows/wave3b-*.yml' \
+             | grep -nE '^\+.*(liaison-alignment|Meta-Governor|Layer-0 rollout)'; then
+            fail "E_W3B_ENTRY533_FENCE: governance rollout tokens in code diff"
+          fi
+          # 7. Human-gated release lock. Never import candidate release files.
+          python - <<'PY'
+          import ast, pathlib, re, sys
+          def refuse_automated_release(detail):
+              sys.exit(f"E_RELEASE_HUMAN_GATED: {detail}")
+          _FORBIDDEN = (
+              re.compile(r"(?im)(?:^|[{,])\s*(?:-\s*)?['\"]?uses['\"]?\s*:\s*['\"]?(?:pypa/"
+                         r"gh-action-pypi-publish|softprops/" r"action-gh-release|actions/" r"create-release)\b"),
+              re.compile(r"(?im)(?:^|[{,])\s*(?:-\s*)?['\"]?[\w-]+['\"]?\s*:\s*['\"]?wri" r"te\b"),
+              re.compile(r"(?i)\b(?:(?:uv|hatch|poetry|flit|pdm)\s+" r"publish\b|tw" r"ine\s+['\"]?up" r"load\b['\"]?"
+                         r"|git\s+(?:tag\b|push\b[^\n]*(?:--tags|--follow-tags|refs/tags))|gh\s+(?:re" r"lease\s+"
+                         r"(?:create|up" r"load)\b|api\b[^\n]*refs/tags)|(?:up" r"load|test)\.py" r"pi\.org)"),
+          )
+          _BANNED_MODULES = {"sub" "process", "p" "ty", "asyncio.sub" "process", "import" "lib", "pos" "ix", "n" "t",
+                             "sock" "et", "url" "lib", "ht" "tp", "requ" "ests", "htt" "px", "aio" "http", "ftp" "lib", "tw" "ine",
+                             "key" "ring", "cty" "pes", "_win" "api", "_sock" "et", "run" "py", "pkg" "util", "xml" "rpc"}
+          _BUILTIN_OPS = {"__im" "port__", "ev" "al", "ex" "ec", "va" "rs"}
+          _OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"}
+          _OS_OPS.update(p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))
+          _RESTRICTED = {"os": _OS_OPS, "pos" "ix": _OS_OPS, "n" "t": _OS_OPS,
+                         "builtins": _BUILTIN_OPS, "asyncio": {"sub" "process"},
+                         "sys": {"mod" "ules"}, "oper" "ator": {"attr" "getter"}}
+          _DYNAMIC = {"get" "attr", "builtins.get" "attr"}
+          _CREATE = "create_sub" "process_"
+          def _scan_python(path, source):
+              def reject(node):
+                  refuse_automated_release(f"{path}:{node.lineno}: forbidden import or operation")
+              def resolve(node, scope):
+                  if isinstance(node, ast.Name):
+                      return scope.get(node.id, node.id)
+                  if isinstance(node, ast.Attribute):
+                      return resolve(node.value, scope) + "." + node.attr
+                  return ""
+              def check(node, scope, allow_module=False):
+                  if isinstance(node, (ast.Import, ast.ImportFrom)):
+                      module = (node.module or "") if isinstance(node, ast.ImportFrom) else ""
+                      for item in node.names:
+                          name = module + "." + item.name if module else item.name
+                          if (any(name == m or name.startswith(m + ".") for m in _BANNED_MODULES)
+                                  or module in _RESTRICTED and (item.name in _RESTRICTED[module] or item.name == "*")
+                                  or item.name.startswith(_CREATE)):
+                              reject(node)
+                          root = item.name.split(".")[0]
+                          scope[item.asname or root] = name if module or item.asname else root
+                  elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                      # Defaults and annotations see the enclosing bindings.
+                      local = scope | {a.arg: "" for a in ast.iter_child_nodes(node.args) if isinstance(a, ast.arg)}
+                      for child in ast.iter_child_nodes(node):
+                          check(child, local if isinstance(child, ast.stmt) or child is node.body else scope)
+                      return
+                  elif isinstance(node, ast.ClassDef):
+                      scope = scope.copy()
+                  elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                      simple = all(isinstance(t, ast.Name) for t in targets) and not isinstance(node, ast.NamedExpr)
+                      for child in ast.iter_child_nodes(node):
+                          check(child, scope, simple and child is node.value)
+                      if node.value is not None:
+                          scope.update({t.id: resolve(node.value, scope) for t in targets if isinstance(t, ast.Name)})
+                      return
+                  elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                      name = resolve(node, scope)
+                      if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or (name in _RESTRICTED and not allow_module):
+                          reject(node)
+                  elif isinstance(node, ast.Attribute):
+                      owner = resolve(node.value, scope)
+                      if (node.attr.startswith(_CREATE) or node.attr == "__get" "attribute__"
+                              or owner in _RESTRICTED and (node.attr in _RESTRICTED[owner] or node.attr == "__di" "ct__")):
+                          reject(node)
+                      return check(node.value, scope, True)
+                  elif isinstance(node, ast.Call) and resolve(node.func, scope) in _DYNAMIC and node.args:
+                      key = getattr(node.args[1], "value", "") if len(node.args) > 1 else ""
+                      if (resolve(node.args[0], scope) in _BANNED_MODULES or isinstance(key, str)
+                              and (key.startswith(_CREATE) or any(key in ops for ops in _RESTRICTED.values()))):
+                          reject(node)
+                  for child in ast.iter_child_nodes(node):
+                      check(child, scope)
+              try:
+                  check(ast.parse(source, filename=str(path)), {"__builtins__": "builtins"})
+              except (SyntaxError, RecursionError, ValueError):
+                  refuse_automated_release(f"{path}: cannot parse")
+          def _read_only(text):
+              lines = [s for line in text.splitlines() if (s := line.partition("#")[0].rstrip())]
+              top = 0
+              header = re.compile(r"( *)['\"]?per" r"missions['\"]?\s*:\s*(.*)")
+              for i, match in ((i, m) for i, line in enumerate(lines) if (m := header.fullmatch(line))):
+                  indent, value = match.groups()
+                  top += not indent
+                  if value == "{}" or (indent and value == "read-all"):
+                      continue
+                  if value or i + 1 == len(lines) or not lines[i + 1].startswith(indent + " "):
+                      return False
+                  for row in lines[i + 1:]:
+                      if not row.startswith(indent + " "):
+                          break
+                      if not re.fullmatch(r" +[\w-]+:\s*['\"]?(?:read|none)['\"]?", row):
+                          return False
+              return top == 1
+          def _scan_path(path, workflow):
+              try:
+                  if path.is_symlink():
+                      refuse_automated_release(f"{path}: symbolic link")
+                  text = path.read_text(encoding="utf-8")
+              except (OSError, UnicodeError):
+                  refuse_automated_release(f"{path}: cannot read")
+              for pattern in _FORBIDDEN:
+                  if match := pattern.search(text):
+                      refuse_automated_release(f"{path}: matched {match.group(0)!r}")
+              if workflow and not _read_only(text):
+                  refuse_automated_release(f"{path}: missing explicit read-only permissions")
+              if not workflow:
+                  _scan_python(path, text)
+          for path in sorted(pathlib.Path(".github/workflows").glob("wave3b-*.yml")):
+              _scan_path(path, True)
+          for path in sorted(pathlib.Path("tools/release").glob("*.py")):
+              if path.name != "licence_checks.py":
+                  _scan_path(path, False)
+          PY
+          # 8. Filing 75 erratum row 59 ban: registry-driven AST + citation sweep.
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+          from eval.scorecard import sequential_savi
+          sequential_savi.assert_no_banned_estimators()
+          PY
+          echo "G-OWN PASS: $WAVE3B_PR disjoint (exact=$EXACT), frozen set intact, Entry 533 fenced, release human-gated"
+
+  matrix-gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: U24t
+            os: ubuntu-24.04
+            python: "3.14t"
+          - lane: U24
+            os: ubuntu-24.04
+            python: "3.14"
+          - lane: W25t
+            os: windows-2025
+            python: "3.14t"
+          - lane: W25
+            os: windows-2025
+            python: "3.14"
+          - lane: M15t
+            os: macos-15
+            python: "3.14t"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      PYTHONPATH: ${{ matrix.os == 'windows-2025' && 'core;.' || 'core:.' }}
+      LANE: ${{ matrix.lane }}
+    steps:
+      - name: Preserve LF on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python == '3.14'
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python == '3.14t'
+        with:
+          python-version: "3.14t"
+      - name: G-FROZEN and G-PIN
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset PYTHON_GIL
+          python - <<'PY'
+          import os, sys
+          assert sys.version_info[:2] == (3, 14)
+          assert sys._is_gil_enabled() != os.environ["LANE"].endswith("t")
+          PY
+          python -m unittest eval/tests/tests_frozen.py
+          python tools/check_product_pin.py
+      - name: G-UNIT
+        shell: bash
+        run: |
+          python -m unittest core/tests/test_core_list.py \
+            recursion_core.events.tests.test_hooks recursion_core.events.tests.test_split_plane \
+            tools/test_signing_prep.py tools/test_release_workflow.py tools/test_ci_scheduling.py
+      - name: G-ADV
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest eval/tests/tests_flywheel_stage_controller.py \
+            eval/tests/tests_flywheel_quarantine_and_zdr.py eval/tests/tests_frozen.py \
+            recursion_core.events.tests.test_compliance_export tools/test_signing_prep.py
+          if ! command -v sha256sum >/dev/null; then
+            sha256sum() { gsha256sum "$@"; }
+          fi
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+      - name: G-REACH and G-BAN59
+        if: matrix.lane == 'U24t' || matrix.lane == 'U24'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/check_wheel_reachability.py --json
+          python - <<'PY'
+          from pathlib import Path
+          from eval.scorecard import sequential_savi
+          sequential_savi.assert_no_banned_estimators()
+          sequential_savi.assert_no_banned_estimators(roots=(Path("eval/flywheel").resolve(),))
+          PY
+      - name: G-LOC G-R24 G-SCOPE G-ASCII G-E533
+        if: matrix.lane == 'U24t'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != merge_group && "$WAVE3B_PR_REF" != wave3b/w32d-* ]]; then
+            echo "SKIP_NON_WAVE3B W3.2d diff gates"
+            exit 0
+          fi
+          diff="$WAVE3B_DIFF_BASE...HEAD"
+          git diff --name-only --no-renames -z "$diff" > "$RUNNER_TEMP/changed"
+          hooks="core/recursion_core/events/hooks.py"
+          delta="$(git diff --numstat "$WAVE3B_ANCHOR" HEAD -- "$hooks")"
+          python - "$RUNNER_TEMP/changed" "$RUNNER_TEMP/w32d-paths" "$hooks" "$delta" <<'PY'
+          from pathlib import Path
+          import sys, tomllib
+
+          workflow = ".github/workflows/wave3b-w32d-flywheel-release-prep.yml"
+          text = Path(workflow).read_text(encoding="ascii")
+          owned = {line.split()[2] for line in text.splitlines() if line.startswith("          W3.2d ")}
+          assert len(owned) == 12
+          changed = set(Path(sys.argv[1]).read_bytes().decode().split("\0")) & owned
+          Path(sys.argv[2]).write_text("\n".join(sorted(changed)), encoding="ascii")
+          if not changed:
+              print("SKIP_NON_WAVE3B W3.2d diff gates")
+              sys.exit(0)
+          limits = {
+              "core/recursion_core/events/compliance_export.py": 560,
+              "tools/release/signing_prep.py": 620,
+              "eval/flywheel/stage_controller.py": 540,
+              "eval/flywheel/verifier_quarantine.py": 500,
+              "eval/flywheel/zdr_safety_merge.py": 580,
+              "tools/test_signing_prep.py": 450,
+          }
+          hooks, delta = sys.argv[3:]
+          prod, tests = {}, {}
+          for name in sorted(owned):
+              raw = Path(name).read_bytes()
+              lines = raw.splitlines()
+              assert raw.endswith(b"\n") and all(x == 10 or 32 <= x <= 126 for x in raw), name
+              assert all(line.rstrip() == line for line in lines), name
+              if name == workflow:
+                  start = next(i for i, line in enumerate(lines) if line.startswith(b"          cat > "))
+                  end = next(i for i, line in enumerate(lines) if line.startswith(b'          echo "G-OWN PASS:'))
+                  embedded = end - start + 1
+                  assert len(lines) <= 550 and embedded <= 290 and len(lines) - embedded <= 260, name
+              else:
+                  code = sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in lines)
+                  assert len(lines) <= 800 and code <= limits.get(name, 800), (name, code)
+                  if name != hooks:
+                      group = tests if Path(name).name.startswith(("test_", "tests_")) else prod
+                      group[name] = code
+          assert len(prod) == 6 and sum(prod.values()) <= 2830, prod
+          assert len(tests) == 4 and sum(tests.values()) <= 2300, tests
+          if delta:
+              added, removed, path = delta.strip().split("\t")
+              assert path == hooks and int(added) <= 40 and int(added) - int(removed) <= 40, delta
+          assert tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"] == []
+          PY
+          if [[ ! -s "$RUNNER_TEMP/w32d-paths" ]]; then exit 0; fi
+          git diff "$diff" -- . ':(exclude).github/workflows/wave3b-*.yml' > "$RUNNER_TEMP/patch"
+          if grep -nE '^\+.*(liaison-alignment|Meta-Governor|Layer-0 rollout)' "$RUNNER_TEMP/patch"; then
+            exit 1
+          fi
+          python tools/check_public_scope.py
+      - name: G-TLS-ZERO-PKT (informational on M15t)
+        if: matrix.lane == 'U24t' || matrix.lane == 'W25t' || matrix.lane == 'M15t'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python - <<'PY'
+          import sys, unittest
+          attempts = []
+
+          def deny_socket(event, args):
+              if event.startswith("socket."):
+                  attempts.append(event)
+                  raise PermissionError(event)
+
+          sys.addaudithook(deny_socket)
+          name = "recursion_core.events.tests.test_compliance_export.ComplianceExportTest.test_zero_outbound_packets"
+          suite = unittest.defaultTestLoader.loadTestsFromName(name)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if attempts or not result.wasSuccessful() or result.skipped or result.testsRun != 1:
+              raise SystemExit(f"Offline export check failed, socket events {attempts}")
+          PY
+          then
+            if [[ "$LANE" != M15t ]]; then exit 1; fi
+            echo "::warning::G-TLS-ZERO-PKT failed on the informational M15t lane"
+          fi

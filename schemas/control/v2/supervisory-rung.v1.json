@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "csl:schemas/control/v2/supervisory-rung.v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rung", "n_agents", "visible_nodes", "alarm_rate_per_hr", "pinned"],
+  "properties": {
+    "rung": {"enum": ["R1_chat", "R2_exception_feed", "R3_semantic_zoom", "R4_mission_board"]},
+    "n_agents": {"type": "integer", "minimum": 0, "maximum": 50},
+    "visible_nodes": {"type": "integer", "minimum": 0, "maximum": 15},
+    "alarm_rate_per_hr": {"type": "number", "minimum": 0, "maximum": 6},
+    "escalations_per_agent_hr": {"type": "number", "minimum": 0, "maximum": 0.12},
+    "pinned": {"type": "boolean"}
+  }
+}

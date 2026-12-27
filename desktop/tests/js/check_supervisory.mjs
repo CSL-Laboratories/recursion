@@ -8,11 +8,9 @@ import { assertNoBannedCardFields, createQuietWindowScheduler, createSupervisory
 import { inertTransport } from "../../ui/js/transport.js";
 import { contrast } from "../../ui/js/views.js";
 import { fakeDocument, windowDocument } from "./support.mjs";
-
 // app.js starts a window on import. Effect cards also use the page document.
 globalThis.document = windowDocument();
 const { startWindow, buildAction } = await import("../../ui/js/app.js");
-
 const named = (id, run) => async (t) => {
   const label = id + " " + t.name;
   try { await run(); } catch (error) { console.error(label + ": FAIL"); throw error; }
@@ -41,11 +39,9 @@ function checkSources(check, input, code) {
   if (code) return refused(code, log, run, snapshot);
   assert.equal(run(), true); assert.deepEqual(log.codes, []);
 }
-
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; " +
   "connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const SINK = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|DOMParser|srcdoc)\b|document\s*\.\s*write|\beval\s*\(|new\s+Function\b/i;
-
 function scanUiStatic({ scripts, html, css, onPlaneB }) {
   const fail = () => reject(onPlaneB, "E_UI_STATIC_VIOLATION");
   for (const source of [...Object.values(scripts), html, css])
@@ -62,14 +58,12 @@ function scanUiStatic({ scripts, html, css, onPlaneB }) {
   if (!/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/.test(sheet)) fail();
   return true;
 }
-
 const card = {
   card_id: "test", card_digest: "sha256:" + "a".repeat(64), action: "Publish",
   target: { kind: "branch", ref: "topic" }, gate: { kind: "change", risk: "low" }, binding: {},
   params_rows: [["mode", "fast"]], params_digest: "sha256:" + "b".repeat(64), plan_assumptions: [],
   prose: { policy: "collapsed", lines: ["UNTRUSTED-NARRATION"] },
 };
-
 test("static_sinks_csp_zindex", named("AT-W32B-03", () => {
   const ui = liveUi(), { scripts, html, css } = ui;
   checkSources(scanUiStatic, ui);
@@ -93,7 +87,6 @@ test("static_sinks_csp_zindex", named("AT-W32B-03", () => {
     refused(code, log, () => renderEffectCard(model, root, callbacks), snapshot);
   }
 }));
-
 const byClass = (root, cls) => root.find((n) => n.getAttribute("class")?.split(/\s+/).includes(cls));
 const byTag = (root, tag) => root.find((n) => n.tagName === tag);
 function one(root, cls) { const hits = byClass(root, cls); assert.equal(hits.length, 1, cls); return hits[0]; }
@@ -106,7 +99,6 @@ function view(initial, callbacks) {
   draw();
   return { doc, root, state, draw, timers };
 }
-
 test("quiet_window_queue", named("AT-W32B-12", () => {
   const first = { id: "a", project_id: "p", title: "Building", detail: "Step one", blocking: false };
   const second = { ...first, id: "b", title: "Testing" }, other = { id: "c", project_id: "q", title: "Syncing" };
@@ -167,7 +159,6 @@ test("quiet_window_queue", named("AT-W32B-12", () => {
   assert.equal(scheduler.enqueue(other, {}, 600000).state, "SHOWN");
   assert.equal(scheduler.state().tokens, 0);
 }));
-
 const NETWORK = /fonts\.(?:gstatic|googleapis)\.com|https?:\/\/|\b(?:fetch|import)\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon/i;
 function checkNetworkAndNavContract({ scripts, html, css, doc, onPlaneB }) {
   if ([...Object.values(scripts), html, css].some((s) => NETWORK.test(s))) reject(onPlaneB, "E_UI_NETWORK_BANNED");
@@ -178,7 +169,6 @@ function checkNetworkAndNavContract({ scripts, html, css, doc, onPlaneB }) {
     reject(onPlaneB, "E_UI_NAV_CONTRACT");
   return true;
 }
-
 test("network_and_nav_contract", named("AT-W32B-14", async () => {
   const ui = liveUi(), doc = windowDocument();
   const check = (patch = {}, code) => checkSources(checkNetworkAndNavContract, { ...ui, doc, ...patch }, code);
@@ -205,12 +195,25 @@ test("network_and_nav_contract", named("AT-W32B-14", async () => {
     }
   }
 }));
-
 const seen = { id: "old", ring_state: "seen" }, unseen = { id: "new", ring_state: "unseen" };
 const eureka = { id: "idea", ring_state: "eureka", unread: true };
 const needs = { id: "ask", ring_state: "needs_you", blocking_decision_ref: "decision" };
 const stories = [seen, unseen, eureka, needs];
-
+for (const typing of [true, false]) test(`resolved stories retire ${typing ? "quiet-window" : "over-budget"} banners`, () => {
+  const scheduler = createQuietWindowScheduler({ burst: 1, ratePerHr: 0 });
+  if (!typing) scheduler.enqueue({ id: "first" });
+  const banners = [typing ? { ...needs, id: "alert", story_id: needs.id } : needs];
+  const { root, state, draw } = view({ scheduler, stories: [needs], banners, uiState: { typing } });
+  const header = () => one(root, "supervisory-header");
+  assert.equal(header().childNodes[0].data, "One thing needs you");
+  assert.equal(state.scheduler.state().headerNeedsYou.length, 1);
+  state.stories = [{ ...needs, ring_state: "seen" }]; state.banners = []; draw();
+  assert.equal(one(root, "ring--seen").dataset.storyId, needs.id);
+  assert.equal(byClass(root, "ring--needs-you").length, 0);
+  assert.equal(header().childNodes[0].data, "Nothing needs you"); assert.equal(header().disabled, true);
+  assert.deepEqual(state.scheduler.state().headerNeedsYou, []);
+  state.stories = []; draw(); assert.equal(header().childNodes[0].data, "Nothing needs you");
+});
 test("rings carry visible labels, a decision glyph and accessible names (WCAG 1.4.1)", () => {
   const { root, doc } = view({ stories }), rings = byClass(root, "ring");
   assert.equal(rings.length, 4);
@@ -227,7 +230,6 @@ test("rings carry visible labels, a decision glyph and accessible names (WCAG 1.
   assert.equal(badge.childNodes[0].nodeType, 3);
   assert.equal(badge.childNodes[0].data, "!");
 });
-
 test("the calm header jumps to open decisions, unread breakthroughs, then unseen stories", async () => {
   const read = { ...eureka, unread: false }, earlier = { ...needs, id: "a" };
   for (const [items, target, text] of [
@@ -243,7 +245,6 @@ test("the calm header jumps to open decisions, unread breakthroughs, then unseen
     if (target) { await header.click(); assert.equal(state.activeStoryId, target.id); }
   }
 });
-
 test("opening updates advances the same header without changing published stories", async () => {
   const items = [seen, unseen, eureka], before = structuredClone(items), opened = [];
   const { root, state, draw } = view({ stories: items }, { onJump: (s) => opened.push(s) });
@@ -263,7 +264,6 @@ test("opening updates advances the same header without changing published storie
   draw(); assert.equal(one(root, "supervisory-header").disabled, true);
   assert.deepEqual(items, before);
 });
-
 test("failed opens restore the unread ring and header without leaking callback errors", async () => {
   const fail = () => { throw Error("open failed"); };
   for (const onJump of [async () => null, async () => false, async () => ({ ok: false }), async () => fail(), fail]) {
@@ -276,7 +276,6 @@ test("failed opens restore the unread ring and header without leaking callback e
     assert.equal(one(ring, "ring-label").textContent, "New");
   }
 });
-
 test("helpers topology caps both rows and nodes and shows each fate", () => {
   const fates = ["skipped", "used", "shown_to_you"];
   const helpers = Array.from({ length: 10 }, (_, i) => ({ name: "H" + i, fate: fates[i % 3] }));

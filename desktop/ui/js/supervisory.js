@@ -67,10 +67,7 @@ export function firstJumpStory(stories) {
   return first;
 }
 
-function refuse(code, onPlaneB) {
-  onPlaneB?.({ code });
-  throw Object.assign(new Error(code), { code });
-}
+function refuse(code, onPlaneB) { onPlaneB?.({ code }); throw Object.assign(new Error(code), { code }); }
 
 export function assertNoBannedCardFields(payload, onPlaneB, options = false) {
   const pending = [payload], checked = new WeakSet();
@@ -160,10 +157,11 @@ export function renderGainCostOptions(doc, parent, options) {
 }
 
 const bannerId = (banner) => banner.id ?? banner.banner_id ?? banner.story_id;
+const bannerStoryId = (entry) => entry.story_id ?? bannerId(entry);
 
 export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB = null } = {}) {
-  const queue = new Map(), headerNeedsYou = [], digests = new Map(), displayed = new Map();
-  let tokens = burst, last = null;
+  const queue = new Map(), digests = new Map(), displayed = new Map();
+  let tokens = burst, last = null, headerNeedsYou = [];
   const isBusy = (uiState = {}) => Boolean(uiState.sheet_open || uiState.typing || uiState.story_held ||
     uiState.inspecting_card || uiState.scrolled_in_diff);
 
@@ -187,8 +185,7 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
     const busy = isBusy(uiState);
     if (!busy && tokens >= 1) return show(banner);
     if (ringOf(banner) === "needs_you" || banner.needs_you || banner.blocking) {
-      headerNeedsYou.push(banner);
-      if (headerNeedsYou.length > 256) headerNeedsYou.shift();
+      if (headerNeedsYou.push(banner) > 256) headerNeedsYou.shift();
       return { state: "HEADER_COUNT", banner };
     }
     if (busy) {
@@ -211,9 +208,15 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
     refill(nowMs);
     for (const [key, banner] of queue) {
       if (tokens < 1) break;
-      queue.delete(key);
-      show(banner);
+      queue.delete(key); show(banner);
     }
+  }
+
+  function reconcile(stories) {
+    if (!headerNeedsYou.length || !Array.isArray(stories)) return;
+    const settled = new Set();
+    for (const s of stories) if (isRecord(s) && jumpRank(s) !== 0) settled.add(storyId(s));
+    headerNeedsYou = headerNeedsYou.filter((entry) => !settled.has(bannerStoryId(entry)));
   }
 
   function transition(id, state) {
@@ -224,7 +227,7 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
     return { ...item };
   }
 
-  return Object.freeze({ isBusy, enqueue, flush,
+  return Object.freeze({ isBusy, enqueue, flush, reconcile,
     expand: (id) => transition(id, "EXPANDED"), dismiss: (id) => transition(id, "DISMISSED"),
     state: () => structuredClone({ tokens, queue: [...queue.values()], headerNeedsYou,
       digestStories: [...digests.values()], banners: [...displayed.values()] }) });
@@ -252,6 +255,7 @@ function scheduleBanners(state) {
     state.scheduled.add(banner);
   }
   scheduler.flush(uiState);
+  scheduler.reconcile?.(state.stories);
   return scheduler.state();
 }
 
@@ -405,9 +409,10 @@ function storyWindow(input, pending, readIds) {
     index.set(id, readIds.has(id) ? openedStory(story) : story);
   }
   for (const banner of pending.headerNeedsYou) {
-    const id = banner.story_id ?? bannerId(banner);
+    const id = bannerStoryId(banner), existing = index.get(id);
+    if (existing && jumpRank(existing) !== 0) continue;
     needs.add(id);
-    index.set(id, { ...banner, ...index.get(id), id, ring_state: "needs_you" });
+    index.set(id, { ...banner, ...existing, id, ring_state: "needs_you" });
   }
   for (const digest of pending.digestStories)
     index.set(digest.id, { ...digest, title: `${digest.project_id} (${digest.count} updates)` });
@@ -561,10 +566,7 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
     return Promise.resolve(result).then((ok) => { if (!ok || ok.ok === false) rollback(); }, rollback);
   }
 
-  function move(direction, notify = true) {
-    const other = neighbor(direction);
-    if (other) select(other, notify);
-  }
+  function move(direction, notify = true) { const other = neighbor(direction); if (other) select(other, notify); }
 
   function dismiss() { const story = active; select(null, false); if (story) callbacks.onDismiss?.(story); }
   function togglePause() { state.paused = !state.paused; schedule(); callbacks.onPause?.(state.paused); }

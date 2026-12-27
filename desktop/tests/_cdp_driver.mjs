@@ -476,6 +476,11 @@ export function findBrowserBinary(env = process.env, platform = process.platform
   return null;
 }
 
+function requireTimeoutMs(ms, name) {
+  if (typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0) return ms;
+  throw new RangeError(name + " must be a positive safe integer");
+}
+
 export class CdpClient {
   constructor(ws) {
     this._ws = ws;
@@ -525,36 +530,28 @@ export class CdpClient {
     ws.addEventListener("error", () => failAll("CDP WebSocket error"));
   }
 
-  static connect(wsUrl, timeoutMs = 5000) {
-    if (typeof globalThis.WebSocket !== "function") {
-      return Promise.reject(new Error("Node 22 native WebSocket is unavailable"));
+  static async connect(wsUrl, timeoutMs = 5000) {
+    const deadline = Date.now() + requireTimeoutMs(timeoutMs, "timeoutMs");
+    if (typeof globalThis.WebSocket !== "function") throw new Error("Node 22 native WebSocket is unavailable");
+    const ws = new WebSocket(wsUrl);
+    const timedOut = () => new Error(`CDP WebSocket connect timed out after ${timeoutMs}ms`);
+    let timer;
+    try {
+      await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(timedOut()), timeoutMs);
+        ws.addEventListener("open", resolve, { once: true });
+        ws.addEventListener("error", () => {
+          reject(new Error(`CDP WebSocket failed to connect to ${wsUrl}`));
+        }, { once: true });
+      });
+      if (Date.now() > deadline) throw timedOut();
+      return new CdpClient(ws);
+    } catch (err) {
+      try { ws.close(); } catch { /* Already closed. */ }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return new Promise((res, rej) => {
-      const ws = new WebSocket(wsUrl);
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          // Ignore close error.
-        }
-        rej(new Error(`CDP WebSocket connect timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      ws.addEventListener("open", () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        res(new CdpClient(ws));
-      }, { once: true });
-      ws.addEventListener("error", () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        rej(new Error(`CDP WebSocket failed to connect to ${wsUrl}`));
-      }, { once: true });
-    });
   }
 
   on(method, fn) {
@@ -645,86 +642,81 @@ function buildBrowserArgs(userDataDir, { noSandbox = false } = {}) {
   return args;
 }
 
-async function waitForDevToolsPort(child, userDataDir, timeoutMs) {
-  let stderrBuf = "";
+async function waitForDevToolsPort(child, userDataDir, deadline) {
+  let spawnError, detectedPort, stderrBuf = "";
+  child.once("error", (err) => { spawnError = err; });
   const activePortFile = join(userDataDir, "DevToolsActivePort");
-  let detectedPort = null;
-
-  child.stderr.on("data", (chunk) => {
-    stderrBuf += chunk.toString("utf8");
-    if (stderrBuf.length > 16384) stderrBuf = stderrBuf.slice(-16384);
+  child.stderr?.on("data", (chunk) => {
+    stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-16384);
     const m = /DevTools listening on ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)\//.exec(stderrBuf);
     if (m) detectedPort = Number(m[1]);
   });
 
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (detectedPort && Number.isInteger(detectedPort) && detectedPort > 0) {
-      return { port: detectedPort, stderr: stderrBuf };
-    }
+  while (!spawnError && Date.now() < deadline) {
+    if (Number.isInteger(detectedPort) && detectedPort > 0) return detectedPort;
     if (isExistingFile(activePortFile)) {
       try {
-        const firstLine = readFileSync(activePortFile, "utf8").split(/\r?\n/)[0].trim();
-        const parsed = Number(firstLine);
-        if (Number.isInteger(parsed) && parsed > 0) {
-          return { port: parsed, stderr: stderrBuf };
-        }
-      } catch {
-        // Retry on partial write.
-      }
+        const port = Number(readFileSync(activePortFile, "utf8").split(/\r?\n/)[0]);
+        if (Number.isInteger(port) && port > 0) return port;
+      } catch { /* Retry on partial write. */ }
     }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      const err = new Error(`Browser exited before DevTools ready (code=${child.exitCode}, sig=${child.signalCode}): ${stderrBuf.trim()}`);
-      err.stderr = stderrBuf;
-      throw err;
-    }
-    await sleep(40);
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await sleep(Math.min(40, deadline - Date.now()));
   }
-  const err = new Error(`Timed out waiting for browser DevTools port after ${timeoutMs}ms: ${stderrBuf.trim()}`);
-  err.stderr = stderrBuf;
-  throw err;
+  if (spawnError) throw spawnError;
+  const reason = child.exitCode !== null || child.signalCode !== null
+    ? `Browser exited before DevTools ready (code=${child.exitCode}, sig=${child.signalCode})`
+    : "Timed out waiting for browser DevTools port";
+  throw Object.assign(new Error(`${reason}: ${stderrBuf.trim()}`), { stderr: stderrBuf });
 }
 
-async function discoverPageTarget(debugPort, timeoutMs = 5000) {
+async function fetchDevToolsJson(url, deadline, method = "GET") {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) return null;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("timeout")), Math.max(1, Math.min(2000, Math.ceil(remainingMs))));
+  timer.unref?.();
+  try {
+    const res = await fetch(url, { method, signal: ac.signal });
+    if (method === "PUT" || !res.ok) {
+      await res.body?.cancel();
+      return null;
+    }
+    const data = await res.json();
+    if (Date.now() > deadline) return null;
+    return data;
+  } catch {
+    return null; // DevTools may still be binding or stall mid-body.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function discoverPageTarget(debugPort, timeoutMs = 5000) {
   const base = `http://127.0.0.1:${debugPort}`;
   const start = Date.now();
-  const deadline = start + timeoutMs;
+  const deadline = start + requireTimeoutMs(timeoutMs, "timeoutMs");
   let triedCreate = false;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${base}/json`);
-      if (res.ok) {
-        const targets = await res.json();
-        if (Array.isArray(targets)) {
-          const page = targets.find((t) => t && t.type === "page" && typeof t.webSocketDebuggerUrl === "string");
-          if (page) return page;
-        }
-      }
-    } catch {
-      // DevTools HTTP endpoint may still be binding.
+    const targets = await fetchDevToolsJson(`${base}/json`, deadline);
+    if (Array.isArray(targets)) {
+      const page = targets.find((t) => t?.type === "page" && typeof t.webSocketDebuggerUrl === "string");
+      if (page) return page;
     }
     if (!triedCreate && Date.now() - start >= 1500) {
       triedCreate = true;
-      try {
-        await fetch(`${base}/json/new?about:blank`, { method: "PUT" });
-      } catch {
-        // Optional fallback for Chromium builds without initial blank tab.
-      }
+      await fetchDevToolsJson(`${base}/json/new?about:blank`, deadline, "PUT");
     }
-    await sleep(50);
+    const pause = Math.min(50, deadline - Date.now());
+    if (pause > 0) await sleep(pause);
   }
   throw new Error(`No CDP page target found on ${base}/json`);
 }
 
-async function readBrowserVersion(debugPort) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
-    if (!res.ok) return "unknown";
-    const data = await res.json();
-    return typeof data.Browser === "string" ? data.Browser : "unknown";
-  } catch {
-    return "unknown";
-  }
+export async function readBrowserVersion(debugPort, timeoutMs = 2000) {
+  const deadline = Date.now() + requireTimeoutMs(timeoutMs, "timeoutMs");
+  const data = await fetchDevToolsJson(`http://127.0.0.1:${debugPort}/json/version`, deadline);
+  return typeof data?.Browser === "string" ? data.Browser : "unknown";
 }
 
 function shouldUseLinuxNoSandbox(env) {
@@ -734,42 +726,41 @@ function shouldUseLinuxNoSandbox(env) {
   return false;
 }
 
-async function launchOnce(binaryPath, { noSandbox, timeoutMs }) {
+async function launchOnce(binaryPath, { noSandbox, deadline }) {
+  const remaining = (cap = Infinity) => {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error("Browser launch timed out");
+    return Math.min(cap, left);
+  };
   ensureCleanupHooks();
-  const userDataDir = mkdtempSync(join(tmpdir(), "recursion-cdp-"));
-  ACTIVE_TEMP_DIRS.add(userDataDir);
-  const args = buildBrowserArgs(userDataDir, { noSandbox });
-  const child = spawn(binaryPath, args, { stdio: ["ignore", "ignore", "pipe"] });
-  ACTIVE_CHILDREN.add(child);
-  child.once("close", () => ACTIVE_CHILDREN.delete(child));
-  let cdp = null;
+  let userDataDir = null, child = null, cdp = null;
   let cleaned = false;
-
   const close = async () => {
     if (cleaned) return;
     cleaned = true;
     if (cdp) {
-      try {
-        await cdp.send("Browser.close", {}, 1500);
-      } catch {
-        // Best-effort graceful shutdown before reaping.
-      }
+      try { await cdp.send("Browser.close", {}, 1500); } catch { /* Best effort. */ }
       cdp.close();
-      cdp = null;
+      await waitChildExit(child, 1500);
     }
-    if (!(await waitChildExit(child, 1500))) {
-      await terminateProcessTree(child);
-    }
+    if (child?.pid) await terminateProcessTree(child);
     ACTIVE_CHILDREN.delete(child);
     removeDirSyncBestEffort(userDataDir);
     ACTIVE_TEMP_DIRS.delete(userDataDir);
   };
 
   try {
-    const { port } = await waitForDevToolsPort(child, userDataDir, timeoutMs);
-    const pageTarget = await discoverPageTarget(port, 5000);
-    const browserVersion = await readBrowserVersion(port);
-    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl, 5000);
+    userDataDir = mkdtempSync(join(tmpdir(), "recursion-cdp-"));
+    ACTIVE_TEMP_DIRS.add(userDataDir);
+    const args = buildBrowserArgs(userDataDir, { noSandbox });
+    child = spawn(binaryPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+    ACTIVE_CHILDREN.add(child);
+    child.once("close", () => ACTIVE_CHILDREN.delete(child));
+    const port = await waitForDevToolsPort(child, userDataDir, deadline);
+    const pageTarget = await discoverPageTarget(port, remaining(5000));
+    const browserVersion = await readBrowserVersion(port, remaining(2000));
+    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl, remaining(5000));
+    if (Date.now() > deadline) throw new Error("Browser launch timed out");
     return { cdp, debugPort: port, browserVersion, userDataDir, close };
   } catch (err) {
     await close();
@@ -779,16 +770,17 @@ async function launchOnce(binaryPath, { noSandbox, timeoutMs }) {
 
 export async function launchHeadlessBrowser(binaryPath, options = {}) {
   const env = options.env ?? process.env;
-  const timeoutMs = options.timeoutMs ?? 25_000;
+  const { timeoutMs = 25_000 } = options;
+  const deadline = Date.now() + requireTimeoutMs(timeoutMs, "timeoutMs");
   const initialNoSandbox = options.noSandbox ?? shouldUseLinuxNoSandbox(env);
   try {
-    return await launchOnce(binaryPath, { noSandbox: initialNoSandbox, timeoutMs });
+    return await launchOnce(binaryPath, { noSandbox: initialNoSandbox, deadline });
   } catch (err) {
     const stderrText = String(err?.stderr || err?.message || "");
     const sandboxFailure = process.platform === "linux" && !initialNoSandbox
       && /(?:No usable sandbox|namespace|setuid|SUID sandbox|Running as root without --no-sandbox)/i.test(stderrText);
-    if (sandboxFailure) {
-      return await launchOnce(binaryPath, { noSandbox: true, timeoutMs: Math.min(timeoutMs, 15_000) });
+    if (sandboxFailure && Date.now() < deadline) {
+      return await launchOnce(binaryPath, { noSandbox: true, deadline: Math.min(deadline, Date.now() + 15_000) });
     }
     throw err;
   }

@@ -693,14 +693,19 @@ def install(
     methods = getattr(hooks, "methods", None)
     if methods is not None and "plugin.call" not in methods.registered():
         methods.register("plugin.call", provider.handle_plugin_call, tenant=INSTALL_TENANT)
-    _PROVIDERS[hooks] = provider
+    # The composition owns the service. A strong registry value would root its
+    # own weak key through provider._hooks (needed for socket authorization).
+    _PROVIDERS[hooks] = weakref.ref(provider)
     return provider
 
 
 def provider_of(hooks) -> MCPOrchestrationService:
     """Return the MCPOrchestrationService registered on hooks, or raise KeyError."""
 
-    return _PROVIDERS[hooks]
+    provider = _PROVIDERS[hooks]()
+    if provider is None:
+        raise KeyError(hooks)
+    return provider
 
 
 def register(hooks) -> None:

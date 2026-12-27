@@ -149,13 +149,32 @@ def _deserialize_bundle_envelope(
                 pairs.append((str(pair[0]), str(pair[1])))
             dl_items.append((d, tuple(pairs)))
         dir_listings = tuple(dl_items)
+        raw_prov = doc.get("evidence_provenance")
+        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if raw_prov is not None else None
+        all_blobs = {**dict(prov_obj.known_blobs), **content_blobs} if prov_obj is not None else content_blobs
         pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
-        pre_calc = persist.compute_touched_tree_digest(pre_map, content_blobs, dir_listings)
-        if pre_calc != braw.get("boundary_pre_hash"):
+        pre_prov = (persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings, provenance=prov_obj)
+                    if prov_obj is not None else None)
+        pre_plain = persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings)
+        pre_hash, post_hash = braw.get("boundary_pre_hash"), braw.get("boundary_post_hash")
+        if type(pre_hash) is not str:
             raise ValueError("boundary_pre_hash_mismatch")
-        post_calc = pre_calc if post_map == pre_map else persist.compute_touched_tree_digest(post_map, content_blobs, dir_listings)
-        if post_calc != braw.get("boundary_post_hash"):
+        if type(post_hash) is not str:
             raise ValueError("boundary_post_hash_mismatch")
+        valid_pre = (pre_prov, pre_plain) if prov_obj is not None else (pre_plain,)
+        if pre_hash not in valid_pre:
+            raise ValueError("boundary_pre_hash_mismatch")
+        modes = [m for m, h in (((prov_obj, pre_prov), (None, pre_plain)) if prov_obj is not None else ((None, pre_plain),))
+                 if h == pre_hash]
+        if not any((pre_hash if post_map == pre_map else
+                    persist.compute_touched_tree_digest(post_map, all_blobs, dir_listings, provenance=m)) == post_hash
+                   for m in modes):
+            raise ValueError("boundary_post_hash_mismatch")
+        boundary_blobs = dict(content_blobs)
+        if prov_obj is not None:
+            for sha in (*read_pre.values(), *write_pre.values(), *write_post.values()):
+                if sha is not None and sha not in boundary_blobs and sha in all_blobs:
+                    boundary_blobs[sha] = all_blobs[sha]
         raw_steps = zdr.get("steps")
         if not isinstance(raw_steps, list):
             raise ValueError("steps_invalid")
@@ -191,13 +210,11 @@ def _deserialize_bundle_envelope(
             total_workspace_files=int(braw["total_workspace_files"]),
             read_set=tuple(str(p) for p in read_set_raw), write_set=tuple(str(p) for p in write_set_raw),
             read_pre_values=dict(read_pre), write_pre_values=dict(write_pre),
-            write_post_values=dict(write_post), content_blobs=content_blobs, dir_listings=dir_listings,
+            write_post_values=dict(write_post), content_blobs=boundary_blobs, dir_listings=dir_listings,
         )
         persisted_raw = zdr.get("persisted_turn_seqs", ())
         if not isinstance(persisted_raw, list):
             raise ValueError("persisted_turn_seqs_invalid")
-        raw_prov = doc.get("evidence_provenance")
-        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if raw_prov is not None else None
         bundle = FlightBundle(
             schema=BUNDLE_SCHEMA, run_id=run_id, outcome=outcome, hard_task=bool(zdr.get("hard_task", False)),
             ambient_boundary=ambient, boundary=boundary, steps=tuple(steps),

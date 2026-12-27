@@ -35,12 +35,23 @@ state, so it holds on the free-threaded build.
 from __future__ import annotations
 
 import itertools
+import math
 import threading
 from collections.abc import Callable
 
 from recursion_core.routes import contract as c
 
 CLOSED, OPEN, HALF_OPEN = "closed", "open", "half_open"
+
+
+def _valid_reset_at(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        reset = float(value)
+    except OverflowError:
+        return None
+    return reset if math.isfinite(reset) else None
 
 
 class ConnectionBreaker:
@@ -137,9 +148,9 @@ class ConnectionBreaker:
         with self._lock:
             now = self._clock()
             if code == c.PLAN_LIMIT and _is_signal(outcome.get("limit")):
-                until = self._open(connection, outcome["limit"], now, probe)
-                limit = outcome.get("limit")
-                if isinstance(limit, dict) and limit.get("reset_at") is None:
+                limit = outcome["limit"]
+                until = self._open(connection, limit, now, probe)
+                if until != _valid_reset_at(limit.get("reset_at")):
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
@@ -155,6 +166,7 @@ class ConnectionBreaker:
             return self._release(probe, now) or "none"
 
     def _open(self, connection: str, signal: dict, now: float, probe: str | None = None) -> float:
+        reset_at = _valid_reset_at(signal.get("reset_at"))
         slot = self._slot(connection, None if signal["scope"] == "connection" else signal["model"])
         # The limit can land on the other key than the one the probe leased (a model-scoped limit on a
         # connection probe, or the reverse). That probe is over either way: free its lease so the key
@@ -164,7 +176,6 @@ class ConnectionBreaker:
         rec["failures"] += 1
         shift = min(rec["failures"] - 1, 1000)  # 2**1000 is a float; 2**1024 is not (OverflowError from 1025 on)
         backoff = min(self._cooldown_s * 2 ** shift, self._max_cooldown_s)
-        reset_at = signal.get("reset_at")
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.
         until = min(reset_at, now + self._max_open_s) if reset_at is not None and reset_at > now else now + backoff

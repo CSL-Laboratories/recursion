@@ -65,7 +65,7 @@ def launch_env(
     credential = credential_env
     if credential:
         value = checked.get(credential)
-        if not isinstance(value, str) or not value or "\0" in value:
+        if not isinstance(value, str) or not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             raise EnvRefused(credential, "route_key_malformed")
     parent = {
         name: value for name, value in checked.items()

@@ -1,17 +1,31 @@
 # Recursion
 
-Recursion supervises coding agent sessions on one Linux machine. A per-user daemon,
-`recursiond`, starts each session in its own systemd user unit and records it.
-`recursion-control` is its command-line client. A Stop answers `stopped` only with proof
-that the session's control group is empty or removed; otherwise it answers `pending`.
+Recursion supervises coding agent sessions. On Linux, its per-user daemon,
+`recursiond`, can start each session in its own systemd user unit and record it.
+`recursion-control` is the command-line client. For these units, Stop reports
+`stopped` only after confirming an empty or removed control group. If it cannot
+confirm cleanup, it reports `pending`.
 
-The sections below cover installing and running the Linux systemd user daemon
-from a repository checkout. On Windows and macOS, systemd commands such as
-`recursiond install` and `recursiond up` return `platform_unsupported`.
+## Beta quickstart
 
 For the `v0.1.0b1` beta local runtime on Linux, macOS, and Windows, see the
 [install guide](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-INSTALL.md)
 and the [five-minute demo walkthrough](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-DEMO-WALKTHROUGH.md).
+
+Once the beta is published, try a one-shot boot with uv on Linux or macOS.
+Use free-threaded CPython 3.14 (3.14t) with a WAL-safe SQLite build such as
+3.53.1. Check for `storage.sqlite: ok` before starting the server. On Windows,
+use the signed Python module commands in section 3 of the install guide.
+
+```bash
+uv tool install --python 3.14t "csl-recursion==0.1.0b1"
+recursiond local-doctor
+recursiond local-serve --with-gui --once
+```
+
+The rest of this guide covers the Linux systemd user daemon from a checkout.
+On Windows and macOS, `recursiond install` and `recursiond up` return
+`platform_unsupported`.
 
 ## Requirements
 
@@ -106,8 +120,9 @@ Both exit 0 when the daemon is up.
 
 ```bash
 recursion-control start --tenant me --engine claude_code --prompt "say hello"
-recursion-control status <run_id>
-recursion-control stop <run_id>
+RUN_ID='replace-me'  # Paste the run_id printed by start between the quotes.
+recursion-control status "$RUN_ID"
+recursion-control stop "$RUN_ID"
 ```
 
 `start` prints the run with its `run_id`. Exit codes: 0 ok, started or stopped; 3 pending
@@ -140,7 +155,7 @@ The state folder (`~/.local/state/recursion`, or `$XDG_STATE_HOME/recursion`) an
 | `scripts/` | CI workflow helpers (`scripts/ci/`), v3 planning replay (`scripts/v3/`), and M1/release tests (`scripts/tests/`) |
 | `docs/` | operational and user docs, including extended agent governance (`docs/AGENT-GOVERNANCE.md`) |
 | `contract/PRODUCT.pin.json` | pin to the product contract in csl-research (repository, full commit, path, SHA-256); `tools/check_product_pin.py` checks it (CSL-585) |
-| `pyproject.toml` | the `csl-recursion` distribution and its two commands (`recursiond`, `recursion-control`) |
+| `pyproject.toml` | the `csl-recursion` distribution and its three commands (`recursion`, `recursiond`, `recursion-control`) |
 | `state/` | `INBOX.md` (optional escalation) and `PROPOSALS.md` (protected-change proposals) |
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute. [SECURITY.md](SECURITY.md) is the

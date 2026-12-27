@@ -1,6 +1,7 @@
 """Windows handle confinement. Directory handles deny rename/delete while paths are in use."""
 
 import os
+import threading
 from contextlib import AbstractContextManager
 
 
@@ -9,10 +10,15 @@ def _win_handle_supported() -> bool:
     return os.name == "nt" and hasattr(ctypes, "WinDLL")
 
 
+def _child_prefix(prefix: str) -> str:
+    return prefix if prefix.endswith("\\") else prefix + "\\"
+
+
 class PathGuard(AbstractContextManager):
     def __init__(self, root, enabled=True):
         self.enabled = enabled and _win_handle_supported()
         self.root = root
+        self._lock = threading.RLock()
         self.handles = {}
         self.prefix = None
         self.paths = {}
@@ -27,15 +33,33 @@ class PathGuard(AbstractContextManager):
         return self
 
     def __exit__(self, *args):
-        if self.enabled:
-            api = _api()
-            for handle in reversed(tuple(self.handles.values())):
-                api.CloseHandle(handle)
-            self.handles.clear()
+        with self._lock:
+            failure = None
+            try:
+                if self.enabled:
+                    api = _api()
+                    for handle in reversed(tuple(self.handles.values())):
+                        try:
+                            api.CloseHandle(handle)
+                        except BaseException as exc:
+                            if failure is None or (isinstance(failure, Exception)
+                                                   and not isinstance(exc, Exception)):
+                                failure = exc
+                if failure is not None:
+                    raise failure
+            finally:
+                self.handles.clear()
+                self.paths.clear()
+                self.prefix = None
 
     def pin(self, path):
-        if not self.enabled or path in self.handles:
+        if not self.enabled:
             return
+        with self._lock:
+            if path not in self.handles:
+                self._pin(path)
+
+    def _pin(self, path):
         api = _api()
         # No FILE_SHARE_DELETE: every ancestor remains in place until this guard closes.
         handle = api.CreateFileW(path, 0x80000000, 3, None, 3, 0x02200000, None)
@@ -49,36 +73,40 @@ class PathGuard(AbstractContextManager):
                 if final != expected:
                     raise OSError("root handle path changed")
                 self.prefix = final
-            elif not final.startswith(self.prefix + "\\"):
+            elif not final.startswith(_child_prefix(self.prefix)):
                 raise OSError("directory handle escaped root")
             self.handles[path] = handle
             self.paths[path] = final
         except BaseException:
+            self.handles.pop(path, None)
+            self.paths.pop(path, None)
             api.CloseHandle(handle)
             raise
 
     def verify(self):
         if not self.enabled:
             return
-        api = _api()
-        for path, handle in self.handles.items():
-            _plain_handle(api, handle)
-            if _final(api, handle) != self.paths[path]:
-                raise OSError("held directory moved")
+        with self._lock:
+            api = _api()
+            for path, handle in self.handles.items():
+                _plain_handle(api, handle)
+                if _final(api, handle) != self.paths[path]:
+                    raise OSError("held directory moved")
 
     def verify_fd(self, fd):
         if not self.enabled:
             return
-        self.verify()
         import msvcrt
-        api = _api()
-        handle = msvcrt.get_osfhandle(fd)
-        _plain_handle(api, handle)
-        if not _final(api, handle).startswith(self.prefix + "\\"):
-            raise OSError("file handle escaped root")
-        # Recheck the held canonical root immediately before the caller uses the file.
-        if _final(api, self.handles[self.root]) != self.prefix:
-            raise OSError("root handle moved")
+        with self._lock:
+            self.verify()
+            api = _api()
+            handle = msvcrt.get_osfhandle(fd)
+            _plain_handle(api, handle)
+            if self.prefix is None or not _final(api, handle).startswith(_child_prefix(self.prefix)):
+                raise OSError("file handle escaped root")
+            # Recheck the held canonical root immediately before the caller uses the file.
+            if _final(api, self.handles[self.root]) != self.prefix:
+                raise OSError("root handle moved")
 
 
 def _normalized(path):

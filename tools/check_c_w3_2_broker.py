@@ -189,6 +189,8 @@ def _block(lines: list, at: int) -> tuple:
     exception = lines[index]
     index += 1
     while index < len(lines) and lines[index] not in (SEP_EQ, SEP_DASH):
+        if _EXCEPTION.fullmatch(lines[index].lstrip()):
+            raise ReportRejected(f"line {index + 1}: another exception after the first")
         if any(marker in lines[index] for marker in _FORBIDDEN) or lines[index].lstrip(" ").startswith('File "'):
             raise ReportRejected(f"line {index + 1}: a stray, indented or chained traceback in a block")
         index += 1
@@ -485,7 +487,7 @@ def check(*, run=run_tests, mutants=MUTANTS) -> tuple:
         if tree_digest(scratch, ("core",)) != core_live:
             raise RuntimeError("the temporary copy did not end as the live core")
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch)
     live_after = tree_digest(ROOT)
     identical = live_after == live_before
     good = good and identical

@@ -23,6 +23,12 @@ def delta(text):
 
 
 class StreamTests(unittest.TestCase):
+    def assert_stream(self, acc, data, count, text, *, complete=False):
+        # Like DaemonControl._output, count the entire file but expose only whole records while live.
+        whole = data if complete else data[:data.rfind(b"\n") + 1]
+        got = acc.ingest({"lines": whole.decode().splitlines()[-50:], "bytes": len(data), "complete": complete})
+        self.assertEqual((got["lines"], got["text"], got["complete"]), (count, text, complete))
+
     def test_identical_full_tails_use_byte_progress_and_ignore_stale_snapshots(self):
         line = delta("x")
         for ending in ("\n", "\r\n"):
@@ -37,15 +43,80 @@ class StreamTests(unittest.TestCase):
                 self.assertEqual(stale, got)
                 self.assertEqual(acc.ingest({"lines": [line] * 50, "bytes": size * 55})["lines"], 55)
 
-    def test_partial_record_in_identical_full_window(self):
-        line = delta("x")
-        size = 50 * (len(line) + 1)
-        for advance, fresh in ((1, 0), (len(line) - 1, 0), (len(line) + 1, 1), (len(line) + 5, 1)):
-            with self.subTest(advance=advance):
+    def test_long_partial_record_does_not_replay_an_identical_delta(self):
+        data = (delta("x") + "\n").encode() * 50
+        longer = (delta("y" * 300) + "\n").encode()
+        for length in (1, len(delta("x")) - 1, len(delta("x")) + 5, 200):
+            with self.subTest(length=length):
                 acc = StreamAccumulator()
-                acc.ingest({"lines": [line] * 50, "bytes": size})
-                got = acc.ingest({"lines": [line] * 50, "bytes": size + advance})
-                self.assertEqual((got["lines"], got["text"]), (50 + fresh, "x" * (50 + fresh)))
+                self.assert_stream(acc, data, 50, "x" * 50)
+                self.assert_stream(acc, data + longer[:length], 50, "x" * 50)
+                self.assert_stream(acc, data + longer, 51, "x" * 50 + "y" * 300)
+
+    def test_identical_delta_with_and_without_an_intermediate_partial_poll(self):
+        for ending in (b"\n", b"\r\n"):
+            line = delta("x").encode() + ending
+            for partial in (0, 20, len(line) - 1):
+                with self.subTest(ending=ending, partial=partial):
+                    acc = StreamAccumulator()
+                    self.assert_stream(acc, line * 50, 50, "x" * 50)
+                    if partial:
+                        self.assert_stream(acc, line * 50 + line[:partial], 50, "x" * 50)
+                        before = acc.snapshot()
+                        stale = {"lines": [delta("bad")], "bytes": len(line) * 50 + partial - 1, "complete": True}
+                        self.assertTrue(acc.stale(stale))
+                        self.assertEqual(acc.ingest(stale), before)
+                    self.assert_stream(acc, line * 51, 51, "x" * 51)
+
+    def test_identical_delta_and_partial_next_record_are_recovered_together(self):
+        for ending in (b"\n", b"\r\n"):
+            line = delta("x").encode() + ending
+            other = delta("Y").encode() + ending
+            for partial in (1, 20):
+                with self.subTest(ending=ending, partial=partial):
+                    acc = StreamAccumulator()
+                    self.assert_stream(acc, line * 50, 50, "x" * 50)
+                    self.assert_stream(acc, line * 51 + other[:partial], 50, "x" * 50)
+                    self.assert_stream(acc, line * 51 + other, 52, "x" * 51 + "Y")
+
+    def test_partial_record_when_the_window_first_fills(self):
+        for ending in (b"\n", b"\r\n"):
+            with self.subTest(ending=ending):
+                line = delta("x").encode() + ending
+                acc = StreamAccumulator()
+                self.assert_stream(acc, line * 49, 49, "x" * 49)
+                self.assert_stream(acc, line * 50 + line[:20], 50, "x" * 50)
+                self.assert_stream(acc, line * 51, 51, "x" * 51)
+
+    def test_partial_record_matching_last_line_size_preserves_distinct_tail(self):
+        chunks = [str(i) for i in range(50)]
+        lines = [(delta(chunk) + "\n").encode() for chunk in chunks]
+        data = b"".join(lines)
+        other = (delta("longer") + "\n").encode()
+        acc = StreamAccumulator()
+        self.assert_stream(acc, data, 50, "".join(chunks))
+        self.assert_stream(acc, data + other[:len(lines[-1])], 50, "".join(chunks))
+        self.assert_stream(acc, data + other, 51, "".join(chunks) + "longer")
+
+    def test_unterminated_final_identical_delta(self):
+        for ending in (b"\n", b"\r\n"):
+            line = delta("x").encode() + ending
+            for count in (51, 53):
+                with self.subTest(ending=ending, count=count):
+                    acc = StreamAccumulator()
+                    self.assert_stream(acc, line * 50, 50, "x" * 50)
+                    final = line * (count - 1) + delta("x").encode()
+                    self.assert_stream(acc, final, 50, "x" * 50)
+                    self.assert_stream(acc, final, count, "x" * count, complete=True)
+
+    def test_first_byte_count_after_empty_or_unmeasured_tail(self):
+        line = (delta("x") + "\n").encode()
+        for first in ({"lines": [], "bytes": 20}, {"lines": [delta("x")] * 50}):
+            with self.subTest(initial_count=len(first["lines"])):
+                acc = StreamAccumulator()
+                acc.ingest(first)
+                self.assert_stream(acc, line * 50, 50, "x" * 50)
+                self.assert_stream(acc, line * 51, 51, "x" * 51)
 
     def test_latest_measured_usage_wins(self):
         def event(turn):

@@ -213,14 +213,16 @@ def _byte_count(output):
     return size if type(size) is int and size >= 0 else None
 
 
-def _new_lines(lines, advance):
-    """Disambiguate repeated suffixes using the wire size of whole LF or CRLF lines."""
+def _new_lines(lines, advance, complete, ending):
+    """Match a suffix of whole LF or CRLF records, allowing a final record without its terminator."""
+    widths = (ending,) if ending else (1, 2)
     size = 0
     for count, raw in enumerate(reversed(lines), 1):
-        size += len(raw.encode("utf-8", "replace")) + 1
-        if advance in (size, size + count):
-            return count
-        if size > advance:
+        size += len(raw.encode("utf-8", "replace"))
+        for width in widths:
+            if advance == size + count * width or (complete and advance == size + (count - 1) * width):
+                return count
+        if size + count > advance:
             break
     # The byte count may include part of the next record.
     return 0
@@ -233,7 +235,9 @@ class StreamAccumulator:
         self._reader = _Reader()
         self._prev_lines: list[str] = []
         self._complete = False
-        self._bytes = None
+        self._bytes = None       # Largest file size observed, including any unfinished record.
+        self._line_bytes = None  # Byte offset through the last lines consumed.
+        self._ending = None      # Bytes per terminator, when the initial lines account for the file.
 
     def stale(self, output) -> bool:
         size = _byte_count(output)
@@ -246,23 +250,38 @@ class StreamAccumulator:
     def snapshot(self) -> dict:
         return self._reader.snapshot(self._complete)
 
+    def _record_progress(self, lines, overlap, size):
+        if self._line_bytes is None and size is not None:
+            # Assume consistent endings when the whole file fits. A split CRLF can look like LF.
+            extra = size - sum(len(raw.encode("utf-8", "replace")) for raw in lines)
+            self._ending = extra // len(lines) if extra in (len(lines), 2 * len(lines)) else None
+        elif overlap and self._ending and size is not None:
+            # Even a visibly new line may be followed by an unfinished one in the same poll.
+            consumed = sum(len(raw.encode("utf-8", "replace")) + self._ending for raw in lines[overlap:])
+            end = self._line_bytes + consumed
+            if end <= size:
+                self._line_bytes = end
+                return
+            self._ending = None
+        self._line_bytes = size
+
     def ingest(self, output) -> dict:
         if self.stale(output):
             return self.snapshot()
         size = _byte_count(output)
+        complete = type(output) is dict and output.get("complete") is True
         raw_lines = output.get("lines") if type(output) is dict else None
         lines = [raw for raw in raw_lines if type(raw) is str] if type(raw_lines) is list else []
         overlap = 0
         if self._prev_lines and lines:
             max_k = min(len(self._prev_lines), len(lines))
-            if len(lines) >= _TAIL_LINES and self._bytes is not None and size is not None and size > self._bytes:
-                advance = size - self._bytes
-                fresh = _new_lines(lines, advance)
-                # An approximate count must still cover at least one complete record.
-                if (lines == self._prev_lines and lines[1:] == lines[:-1]
-                        and advance >= len(lines[-1].encode("utf-8", "replace")) + 1):
-                    fresh = max(1, fresh)
-                max_k = min(max_k, len(lines) - fresh)
+            if (len(lines) >= _TAIL_LINES and self._line_bytes is not None
+                    and size is not None and size > self._line_bytes):
+                fresh = _new_lines(lines, size - self._line_bytes, complete, self._ending)
+                # A partial write can have exactly the size of an old record. The overlap must agree.
+                kept = len(lines) - fresh
+                if fresh and (kept == 0 or self._prev_lines[-kept:] == lines[:kept]):
+                    max_k = kept
             for k in range(max_k, 0, -1):
                 if self._prev_lines[-k:] == lines[:k]:
                     overlap = k
@@ -270,10 +289,13 @@ class StreamAccumulator:
         for raw in lines[overlap:]:
             self._reader.feed(raw)
         if lines:
+            # Seed the baseline if earlier polls omitted bytes. Otherwise keep it across partial writes.
+            if overlap < len(lines) or self._line_bytes is None:
+                self._record_progress(lines, overlap, size)
             self._prev_lines = lines[-MAX_TAIL_WINDOW:]
         if size is not None:
             self._bytes = size
-        if type(output) is dict and output.get("complete") is True:
+        if complete:
             self._complete = True
         return self.snapshot()
 

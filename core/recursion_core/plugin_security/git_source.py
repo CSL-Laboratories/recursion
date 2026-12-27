@@ -139,12 +139,15 @@ def registry_address(address: object) -> tuple[str, str]:
     A ``file://`` address is its folder path, percent-decoded. Every other scheme, a ``git@`` path, a URL with a user,
     a query or a fragment, and a relative path refuse ``registry_address_refused``.
     """
-    if type(address) is not str or not address or "\x00" in address or "\n" in address:
+    if type(address) is not str or not address or "\x00" in address or "\n" in address or "\r" in address:
         raise SourceRefused("registry_address_refused")
     lowered = address.lower()
     if lowered.startswith("file://"):
         # A file:// address is percent-encoded ("%20" is a space); the decoded path is checked as any other.
-        return "local", urllib.parse.unquote(address[len("file://"):])
+        decoded = urllib.parse.unquote(address[len("file://"):])
+        if not decoded.startswith("/"):
+            raise SourceRefused("registry_address_refused")
+        return "local", decoded
     if lowered.startswith("https://"):
         if address.startswith("https://") and _HTTPS.fullmatch(address) is not None:
             return "https", address
@@ -280,7 +283,7 @@ def _require_path(path: object, segment: re.Pattern = _SEGMENT) -> None:
 
 
 def _require_local(repository: object, pattern: re.Pattern = _ABS) -> Path:
-    if type(repository) is not str or not repository or "\x00" in repository or "\n" in repository:
+    if type(repository) is not str or not repository or "\x00" in repository or "\n" in repository or "\r" in repository:
         raise SourceRefused("source_not_local")
     lowered = repository.lower()
     if ("://" in repository or lowered.startswith("git@") or lowered.startswith("ssh:")

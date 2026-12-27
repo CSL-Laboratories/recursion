@@ -128,6 +128,8 @@ def needs(rights: Iterable[str], frame: Mapping[str, Any]) -> tuple[str, str] | 
     if held >= ALL_RIGHTS:
         return None
     name, right = frame_method(frame)  # NEEDS_ALL is never held: only all four together reach such a frame
-    if right in held or (name in METHOD_RIGHTS and name in held):
+    if right == NEEDS_ALL:
+        return name, right
+    if (right in ALL_RIGHTS and right in held) or (name in METHOD_RIGHTS and name in held):
         return None
     return name, right

@@ -8,6 +8,7 @@ speak it unchanged (O73).
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 import struct
@@ -23,6 +24,8 @@ from .errors import FrameError
 
 HEADER = struct.Struct(">I")
 MAX_FRAME_BYTES = 1 << 20
+# Keep socket timeouts within the signed 32-bit millisecond range on all platforms.
+_MAX_DEADLINE_S = float((1 << 31) // 1000 - 1)
 
 
 def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
@@ -66,6 +69,20 @@ def decode_body(body: bytes) -> dict[str, Any]:
     return message
 
 
+def _deadline_remaining(deadline: float) -> float:
+    if type(deadline) not in (int, float):
+        raise TimeoutError("frame_deadline")
+    try:
+        if not math.isfinite(deadline):
+            raise TimeoutError("frame_deadline")
+        remaining = deadline - time.monotonic()
+    except OverflowError:
+        raise TimeoutError("frame_deadline") from None
+    if not math.isfinite(remaining) or remaining <= 0 or remaining > _MAX_DEADLINE_S:
+        raise TimeoutError("frame_deadline")
+    return remaining
+
+
 def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes | None:
     """Read exactly ``n`` bytes; ``None`` on a clean close before the first byte.
 
@@ -76,10 +93,7 @@ def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> b
     got = 0
     while got < n:
         if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
+            sock.settimeout(_deadline_remaining(deadline))
         chunk = sock.recv(n - got)
         if not chunk:
             if got == 0:
@@ -125,8 +139,9 @@ def try_decode_chunk(
         if len(chunk) == total:
             return True, decode_body(chunk[HEADER.size:])
         if len(chunk) > total:
+            message = decode_body(chunk[HEADER.size:total])
             buf.extend(chunk[total:])
-            return True, decode_body(chunk[HEADER.size:total])
+            return True, message
     buf.extend(chunk)
     return False, None
 
@@ -135,12 +150,11 @@ def read_frame_buffered(
     sock: socket.socket, buf: bytearray, *, max_bytes: int = MAX_FRAME_BYTES, deadline: float | None = None
 ) -> dict[str, Any] | None:
     """Read one frame using a caller-owned receive buffer so header + body arrive in one ``recv``."""
+    if deadline is not None:
+        _deadline_remaining(deadline)
     while len(buf) < HEADER.size:
         if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
+            sock.settimeout(_deadline_remaining(deadline))
         chunk = sock.recv(65536)
         if not chunk:
             if not buf:
@@ -159,10 +173,7 @@ def read_frame_buffered(
     total = HEADER.size + length
     while len(buf) < total:
         if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
+            sock.settimeout(_deadline_remaining(deadline))
         chunk = sock.recv(min(65536, max(4096, total - len(buf))))
         if not chunk:
             raise FrameError("frame_truncated")

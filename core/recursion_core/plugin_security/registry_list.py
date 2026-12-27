@@ -160,7 +160,10 @@ def _shape_of(value: object) -> int:
 
 def shipped_registries(raw: bytes | None = None) -> list:
     """The registries this release ships, from its data file (or ``raw``, the same form)."""
-    data = json.loads((raw if raw is not None else _SHIPPED_FILE.read_bytes()).decode("utf-8"))
+    try:
+        data = json.loads((raw if raw is not None else _SHIPPED_FILE.read_bytes()).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _refused("registry_list_damaged", "The shipped registry list is not JSON.") from None
     _shape_of(data)
     if set(data) != {"shape", "registries"} or type(data["registries"]) is not list:
         raise _refused("registry_list_damaged", "The shipped registry list is not in its shape.")
@@ -175,17 +178,25 @@ def load(store, *, shipped: list | None = None) -> RegistryList:
         return RegistryList([], {}, shipped)
     try:
         value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise _refused("registry_list_damaged", "The registry list is not JSON. Correct it in your settings, "
                        "or remove it to start an empty list.") from None
     _shape_of(value)
     if type(value) is not dict or not set(value) <= _STORED_KEYS:
         raise _refused("registry_list_damaged", "The registry list holds a field this recursion does not read.")
-    own = [_checked_entry(item) for item in value.get("registries", [])]
+    raw_registries = value.get("registries", [])
+    if type(raw_registries) is not list:
+        raise _refused("registry_list_damaged", "The registry list's registries field is not a list.")
+    own = [_checked_entry(item) for item in raw_registries]
     pins = value.get("pins", {})
-    if type(pins) is not dict or any(type(c) is not str or _COMMIT.fullmatch(c) is None for c in pins.values()):
+    if (type(pins) is not dict
+            or any(type(k) is not str or _NAME.fullmatch(k) is None or type(c) is not str or _COMMIT.fullmatch(c) is None
+                   for k, c in pins.items())):
         raise _refused("registry_list_damaged", "A pin in the registry list is not a full commit.")
-    seen = [_checked_entry(item, shipped=True) for item in value.get("shipped_seen", [])]
+    raw_seen = value.get("shipped_seen", [])
+    if type(raw_seen) is not list:
+        raise _refused("registry_list_damaged", "The registry list's shipped_seen field is not a list.")
+    seen = [_checked_entry(item, shipped=True) for item in raw_seen]
     names = [item.name for item in own]
     if len(set(names)) != len(names) or set(names) & {item.name for item in shipped}:
         raise _refused("registry_list_damaged", "Two registries in the list have the same name. Rename one "

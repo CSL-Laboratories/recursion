@@ -126,7 +126,11 @@ def _hex(value, pattern: re.Pattern, what: str) -> str:
 
 
 def _ttl_ms(ttl_s) -> int:
-    if type(ttl_s) not in (int, float) or not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
+    if type(ttl_s) is int:
+        if not 0 < ttl_s <= MAX_TTL_S:
+            raise BrokerRefused("bad_ttl", f"ttl_s is a finite number above 0 and at most {MAX_TTL_S}")
+        return ttl_s * 1000
+    if type(ttl_s) is not float or not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
         raise BrokerRefused("bad_ttl", f"ttl_s is a finite number above 0 and at most {MAX_TTL_S}")
     ttl_ms = int(round(ttl_s * 1000))
     if ttl_ms < 1:
@@ -199,7 +203,10 @@ class CapabilityBroker:
                  clock: Callable[[], float] = time.monotonic) -> None:
         if isinstance(capabilities, (str, bytes)):
             raise BrokerRefused("unknown_capability", "capabilities are a list of words, not one string")
-        words = tuple(capabilities)
+        try:
+            words = tuple(capabilities)
+        except TypeError:
+            raise BrokerRefused("unknown_capability", "capabilities are a list of words") from None
         for word in words:
             if type(word) is str and self._refused_remote(word):
                 raise BrokerRefused("reserved_capability", f"{word} is never granted to a remote principal")
@@ -215,8 +222,9 @@ class CapabilityBroker:
             raise BrokerRefused("bad_clock", "clock must be callable")
         self._key = key
         self._clock = clock
+        self._in_clock = False
         # ONE lock: the ledger, the revocation head and the Stop epoch are read and written under it only.
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._epoch = 1
         self._stopped = False
         self._stopped_epoch = 0
@@ -259,11 +267,33 @@ class CapabilityBroker:
     def _mac(self, domain: bytes, body: dict) -> str:
         return hmac.new(self._key, _signed_bytes(domain, body), hashlib.sha256).hexdigest()
 
+    def _deny_reentrant_clock(self) -> None:
+        if self._in_clock:
+            raise BrokerRefused("reentrant_clock", "clock callback cannot mutate or re-enter the broker")
+
     def _now_ms(self) -> int:
-        now = self._clock()
-        if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
+        self._deny_reentrant_clock()
+        self._in_clock = True
+        try:
+            now = self._clock()
+        finally:
+            self._in_clock = False
+        limit_ms = U64 - MAX_TTL_S * 1000
+        if type(now) is int:
+            if now < 0:
+                raise BrokerRefused("bad_clock", "the clock gave no finite time")
+            ms = now * 1000
+        elif type(now) is float:
+            if not math.isfinite(now) or now < 0:
+                raise BrokerRefused("bad_clock", "the clock gave no finite time")
+            if now > limit_ms / 1000:
+                raise BrokerRefused("bad_clock", "the clock is out of range")
+            ms = math.floor(now * 1000)
+        else:
             raise BrokerRefused("bad_clock", "the clock gave no finite time")
-        return math.floor(now * 1000)
+        if ms > limit_ms:
+            raise BrokerRefused("bad_clock", "the clock is out of range")
+        return ms
 
     # -- grants ---------------------------------------------------------------------------------
 
@@ -276,6 +306,7 @@ class CapabilityBroker:
         _whole(chunks, 1, MAX_CHUNKS, "chunks")
         ttl_ms = _ttl_ms(ttl_s)
         with self._lock:
+            self._deny_reentrant_clock()
             if hand in self._revoked:
                 raise BrokerRefused("hand_revoked", f"{hand} is revoked")
             if self._stopped:
@@ -306,6 +337,7 @@ class CapabilityBroker:
         """Whether ``call`` may run under ``grant`` now: the checked grant's words, or ``BrokerRefused``."""
         call = dict(call) if type(call) is dict else call
         with self._lock:
+            self._deny_reentrant_clock()
             body = self._verify_locked(grant, stop_gate=True)
             asked = _call_body(call)
             for name in ("hand", "sid", "job", "capability"):
@@ -321,6 +353,7 @@ class CapabilityBroker:
     def stop(self) -> int:
         """Latch Stop on the current epoch and return it. Idempotent while stopped."""
         with self._lock:  # Stop latches under the ledger's own lock
+            self._deny_reentrant_clock()
             if not self._stopped:
                 self._stopped = True
                 self._stopped_epoch = self._epoch
@@ -333,6 +366,7 @@ class CapabilityBroker:
         if hand is not None:
             _ident(hand, "hand")
         with self._lock:
+            self._deny_reentrant_clock()
             if hand is not None and hand in self._revoked:
                 raise BrokerRefused("hand_revoked", f"{hand} is revoked and is never resumed")
             if not self._stopped:
@@ -357,6 +391,7 @@ class CapabilityBroker:
             raise BrokerRefused("frame_mismatch", "the frame's sequence is not the ack's")
         digest = hashlib.sha256(frame).hexdigest()
         with self._lock:
+            self._deny_reentrant_clock()
             if self._stopped or snapshot.epoch <= self._stopped_epoch:
                 return {"status": "discarded", "job": job, "seq": seq, "epoch": snapshot.epoch}
             body = self._verify_locked(grant, stop_gate=False)
@@ -398,7 +433,16 @@ class CapabilityBroker:
         _hex(prev_hash, _HEX64, "prev_hash")
         if isinstance(revoked, (str, bytes)):
             raise BrokerRefused("bad_revocation_head", "revoked is a list of hands")
-        hands = sorted({_ident(hand, "hand") for hand in revoked})
+        try:
+            iterator = iter(revoked)
+        except TypeError:
+            raise BrokerRefused("bad_revocation_head", "revoked is a list of hands") from None
+        seen: set[str] = set()
+        for hand in iterator:
+            seen.add(_ident(hand, "hand"))
+            if len(seen) > MAX_REVOKED:
+                raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
+        hands = sorted(seen)
         body = {"v": REVOCATION_VERSION, "version": version, "prev_hash": prev_hash, "revoked": hands}
         return {**body, "mac": self._mac(REVOCATION_DOMAIN, body)}
 
@@ -431,6 +475,7 @@ class CapabilityBroker:
         new_hash = head_hash(head)
         new_revoked = frozenset(revoked)
         with self._lock:
+            self._deny_reentrant_clock()
             if version <= self._rev_version:
                 raise BrokerRefused("revocation_rollback", "the head is not newer than the current one")
             if version != self._rev_version + 1:

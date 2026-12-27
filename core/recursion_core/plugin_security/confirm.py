@@ -99,15 +99,19 @@ class NetworkFirstUses:
             self._seen.add((plugin_id, destination))
 
 
+def _check_use(handle: object, target: object) -> None:
+    if handle not in HANDLES:
+        raise ValueError("handle must be 'credential', 'network' or 'process'")
+    if type(target) is not str or not target:
+        raise TypeError("target must be a non-empty str")
+
+
 def _check(origin: object, handle: object, target: object, lifted: object) -> str:
     if origin is None:
         origin = "unknown"
     if origin not in ORIGINS:
         raise ValueError("origin must be 'person', 'model', 'unknown' or None")
-    if handle not in HANDLES:
-        raise ValueError("handle must be 'credential', 'network' or 'process'")
-    if type(target) is not str or not target:
-        raise TypeError("target must be a non-empty str")
+    _check_use(handle, target)
     if type(lifted) is not bool:
         raise TypeError("lifted must be a bool")
     return origin
@@ -128,6 +132,10 @@ def decide(origin: str | None, handle: str, target: str, *, lifted: bool = False
 
 def confirmation_effect(handle: str, target: str, *, plugin_id: str, run_id: str, connection: str) -> dict:
     """The effect the approval area draws for one use."""
+    _check_use(handle, target)
+    for name, value in (("plugin_id", plugin_id), ("run_id", run_id), ("connection", connection)):
+        if type(value) is not str or not value:
+            raise TypeError(f"{name} must be a non-empty str")
     return {
         "schema": EFFECT_SCHEMA, "kind": _KINDS[handle], "plugin_id": plugin_id, "run_id": run_id,
         "connection": connection, "scope": {field: _NO_SCOPE for field in SCOPE_FIELDS},

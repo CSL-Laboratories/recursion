@@ -135,6 +135,17 @@ def _bool(errors, where, value, *, nullable=False) -> None:
         errors.add(where, "must be true or false" + (" or null" if nullable else ""))
 
 
+def _post_grading_failure(grade: dict, error) -> bool:
+    """Scratch cleanup can fail after the runner has recorded a passing grader exit."""
+    if grade["verdict"] != "not_graded" or not isinstance(error, dict):
+        return False
+    grader_id, detail = grade["grader_id"], error.get("detail")
+    return (isinstance(grader_id, str) and bool(grader_id.strip())
+            and isinstance(grade["grader_sha256"], str) and isinstance(grade["details_sha256"], str)
+            and isinstance(detail, str) and bool(detail.strip())
+            and error == {"class": "grader_failed", "tier": "grader", "detail": detail})
+
+
 def _trial(errors: _Errors, where: str, trial) -> None:
     keys = ("trial_id", "task_id", "attempt", "run_id", "grade", "error", "engine", "usage", "timing",
             "artifacts", "scratch")
@@ -163,8 +174,11 @@ def _trial(errors: _Errors, where: str, trial) -> None:
         _str(errors, f"{where}.grade.details_sha256", grade["details_sha256"], nullable=True, pattern=SHA256)
         if grade["exit"] is not None and not _is_int(grade["exit"]):
             errors.add(f"{where}.grade.exit", "must be an integer or null")
-        elif (grade["verdict"] == "resolved") != (grade["exit"] == 0):
-            errors.add(f"{where}.grade", "resolved requires exit 0 and only exit 0 is a pass")
+        elif grade["verdict"] == "resolved" and grade["exit"] != 0:
+            errors.add(f"{where}.grade", "resolved requires exit 0")
+        elif (grade["exit"] == 0 and grade["verdict"] != "resolved"
+              and not _post_grading_failure(grade, trial["error"])):
+            errors.add(f"{where}.grade", "exit 0 requires resolved or a recorded post-grading failure")
         elif grade["exit"] == 5 and grade["verdict"] != "not_graded":
             errors.add(f"{where}.grade", "exit 5 means no tests ran")
 

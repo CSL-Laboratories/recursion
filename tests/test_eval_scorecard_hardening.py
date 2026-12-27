@@ -5,8 +5,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -17,9 +19,10 @@ ROOT = str(Path(__file__).resolve().parents[1])
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from eval import heldout, record, runner, suite, validate
+from eval import analyze, arms, heldout, record, runner, scratch, suite, validate
 from eval.competition.receipt import canonical_json
 from eval.scorecard import bundle, register, verify_bundle
+from eval.tests import make_suite, tiny_task
 from eval.tests.tests_record import good
 from eval.tests.tests_scorecard_bundle import KEY, fixture, resign
 
@@ -216,11 +219,71 @@ class RecordTests(unittest.TestCase):
                 self.assertTrue(any(field in e for e in record.validate(data)))
 
     def test_grades_must_agree_with_the_test_exit(self):
-        for i, code in ((0, 1), (0, None), (1, 0), (1, 5), (6, 0)):
+        for i, code in ((0, 1), (0, None), (0, False), (1, 0), (1, 5), (6, 0)):
             data = good()
             data["trials"][i]["grade"]["exit"] = code
             with self.subTest(i=i, code=code):
                 self.assertTrue(any("grade" in e for e in record.validate(data)))
+
+    def test_ungraded_exit_zero_requires_a_recorded_grader_failure(self):
+        data = good()
+        row = data["trials"][0]
+        grade = dict(row["grade"], verdict="not_graded")
+        error = {"class": "grader_failed", "tier": "grader", "detail": "PermissionError: cleanup"}
+        row.update(grade=grade, error=error)
+        self.assertEqual(record.validate(data), [])
+
+        invalid = [{"error": None}, {"error": dict(error, tier="infra")}, {"error": dict(error, extra=True)}]
+        for detail in (None, " \t", []):
+            invalid.append({"error": dict(error, detail=detail)})
+        for cls in ("not_run", "no_tests_ran", "setup_failed", "unclassified"):
+            invalid.append({"error": {**error, "class": cls, "tier": record.CLASS_TIER[cls]}})
+        for key, value in (("grader_id", None), ("grader_id", " "), ("grader_id", []),
+                           ("grader_sha256", None), ("details_sha256", None), ("verdict", [])):
+            invalid.append({"grade": {**grade, key: value}})
+        for change in invalid:
+            with self.subTest(change=change), mock.patch.dict(row, change):
+                problems = record.validate(data)
+                self.assertTrue(any(p.startswith("record.trials[0].grade:") for p in problems), problems)
+
+    def test_cleanup_failure_after_passing_tests_is_saved_and_excluded(self):
+        def windows_run_process(argv, *, cwd, env, stdin, timeout_s):
+            if "SYSTEMROOT" in os.environ:
+                env = dict(env, SYSTEMROOT=os.environ["SYSTEMROOT"])
+            started = time.monotonic()
+            done = subprocess.run(argv, cwd=cwd, env=env, input=stdin, capture_output=True, timeout=timeout_s)
+            return {"exit": done.returncode, "signal": None, "timed_out": False, "stdout": done.stdout,
+                    "stderr": done.stderr, "seconds": time.monotonic() - started}
+
+        # Keep scratch outside HOME on POSIX. TemporaryDirectory also handles read-only Git files on Windows.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp")))
+        if os.name == "nt":
+            self.enterContext(mock.patch.object(scratch, "check_bases"))
+            self.enterContext(mock.patch.object(os, "getuid", return_value=0, create=True))
+            self.enterContext(mock.patch.object(arms, "run_process", windows_run_process))
+
+        bases = {"tmp_base": root / "tmp", "xdg_base": root / "xdg"}
+        manifest = make_suite(root, {"cleanup": tiny_task("cleanup", ["solve"])}, **bases)
+        loaded = suite.load_dev(manifest)
+        with mock.patch.object(scratch, "_rmtree", side_effect=PermissionError("cleanup denied")):
+            outcome = runner.run(loaded, [arms.DirectArm("standin")], k=1, replacements=0,
+                                 out_dir=root / "out", log=lambda _: None, **bases)
+
+        path = outcome.records["direct"]
+        self.assertTrue(path.is_file())
+        data = record.load(path)
+        record.require_valid(data)
+        row, = data["trials"]
+        self.assertEqual(row["grade"]["verdict"], "not_graded")
+        self.assertEqual(row["grade"]["exit"], 0)
+        self.assertEqual(row["grade"]["grader_id"], "hidden-tests/1")
+        self.assertEqual(row["grade"]["grader_sha256"], loaded.task("cleanup").grader_sha256())
+        self.assertRegex(row["grade"]["details_sha256"], record.SHA256)
+        self.assertEqual(row["error"]["class"], "grader_failed")
+        self.assertEqual(row["error"]["tier"], "grader")
+        self.assertIn("PermissionError", row["error"]["detail"])
+        self.assertIs(row["scratch"]["removed"], False)
+        self.assertEqual(analyze.summarize(data)["valid_runs_only"]["excluded"]["grader"], 1)
 
     def test_whole_digest_required(self):
         data = good()

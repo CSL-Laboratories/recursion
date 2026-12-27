@@ -58,15 +58,19 @@ const meta = (name) => S.byName.get(name) || { name, label: name || "engine", fa
 function setConn(state, label, detail) {
   const el = $("conn");
   el.dataset.state = state;
-  $("conn-label").textContent = label;
-  el.title = detail || "";
+  $("conn-label").textContent = safeField(label);
+  el.title = safeField(detail || "");
 }
 const fmtTok = (n) => n === null || n === undefined ? null : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n);
-function setMetric(id, text, title) { const el = $(id); el.textContent = text; el.parentElement.title = title || ""; }
+function setMetric(id, text, title) {
+  const el = $(id);
+  el.textContent = safeField(text);
+  el.parentElement.title = safeField(title || "");
+}
 function updateMetrics() {
   const t = S.current ? S.threads.get(S.current) : null;
   const eng = meta(t ? t.engine : $("engine-picker").value);
-  setMetric("m-engine", eng.label + (eng.family_label ? " - " + eng.family_label : ""), "Active engine and model family");
+  setMetric("m-engine", safeField(eng.label) + (eng.family_label ? " - " + safeField(eng.family_label) : ""), "Active engine and model family");
   const last = t && t.turns.length ? t.turns[t.turns.length - 1] : null;
   const st = last ? S.views.get(last.run_id) : null;
   const m = st ? st.metrics : {};
@@ -92,7 +96,8 @@ function fillPickers() {
   const groups = (sel) => {
     sel.replaceChildren();
     const conf = S.engines.filter((e) => e.configured), cat = S.engines.filter((e) => !e.configured);
-    const opt = (e) => h("option", { value: e.name }, e.label + " - " + e.family_label + (e.configured ? "" : " (not configured)"));
+    const opt = (e) => h("option", { value: e.name }, safeField(e.label) + " - " + safeField(e.family_label) +
+      (e.configured ? "" : " (not configured)"));
     if (conf.length) sel.append(h("optgroup", { label: "Configured routes" }, conf.map(opt)));
     if (cat.length) sel.append(h("optgroup", { label: "Catalogue (no route configured)" }, cat.map(opt)));
   };
@@ -106,15 +111,26 @@ function fillPickers() {
 }
 
 // -- rail --------------------------------------------------------------------------------------
+const MAX_LINEAGE_DEPTH = 64;
+function lineageKids(rows) {
+  const kids = new Map();
+  for (const r of rows) {
+    if (!r.parent_run_id) continue;
+    if (!kids.has(r.parent_run_id)) kids.set(r.parent_run_id, []);
+    kids.get(r.parent_run_id).push(r);
+  }
+  return kids;
+}
+
 function lineageChildren(parentRunId) {
   if (!parentRunId) return [];
   const out = [];
-  const seen = new Set();
+  const seen = new Set([parentRunId]);
+  const kids = lineageKids(S.lineage.values());
   const queue = [parentRunId];
-  while (queue.length) {
-    const pid = queue.shift();
-    for (const row of S.lineage.values()) {
-      if (row.parent_run_id === pid && row.run_id && !seen.has(row.run_id)) {
+  for (const pid of queue) {
+    for (const row of kids.get(pid) || []) {
+      if (row.run_id && !seen.has(row.run_id)) {
         seen.add(row.run_id);
         out.push({ run_id: row.run_id, engine: row.engine || "", state: row.state || "" });
         queue.push(row.run_id);
@@ -173,35 +189,69 @@ function renderRail() {
   const q = $("thread-search").value.trim().toLowerCase();
   const list = $("thread-list");
   const rows = [...S.threads.values()].reverse().filter((t) =>
-    !q || t.title.toLowerCase().includes(q) || meta(t.engine).label.toLowerCase().includes(q));
+    !q || safeField(t.title).toLowerCase().includes(q) || safeField(meta(t.engine).label).toLowerCase().includes(q));
   list.replaceChildren(...rows.map((t) => {
     const m = meta(t.engine);
     const b = h("button", { type: "button", class: "thread", "aria-current": S.current === t.id ? "true" : "false",
       on: { click: () => openThread(t.id) } },
-      h("span", { class: "thread-title" }, t.title),
+      h("span", { class: "thread-title" }, safeField(t.title)),
       h("span", { class: "thread-meta" }, familyBadge(m.label, m.family), t.mode === "bridged" ? "bridged" : "live session",
         " - " + t.turns.length + (t.turns.length === 1 ? " turn" : " turns")));
     return h("li", null, b);
   }));
   $("threads-empty").hidden = rows.length > 0;
-  $("threads-empty").textContent = q ? "No thread matches." : "No threads yet. Start one below.";
+  $("threads-empty").textContent = safeField(q ? "No thread matches." : "No threads yet. Start one below.");
   renderLineage();
 }
 function renderLineage() {
   const rows = [...S.lineage.values()];
-  const kids = new Map();
-  for (const r of rows) if (r.parent_run_id) (kids.get(r.parent_run_id) || kids.set(r.parent_run_id, []).get(r.parent_run_id)).push(r);
-  const node = (r) => {
-    const m = meta(r.engine);
-    const children = kids.get(r.run_id) || [];
-    return h("li", null, h("div", { class: "node" }, familyBadge(m.label, m.family), pill(r.state), h("span", { class: "rid", title: r.run_id }, r.run_id)),
-      children.length ? h("ul", null, children.map(node)) : null);
-  };
-  const roots = [...kids.keys()].map((id) => S.lineage.get(id) || { run_id: id, engine: "", state: "unknown" });
-  $("lineage-tree").replaceChildren(...roots.map(node));
+  const kids = lineageKids(rows);
+  const renderedIds = new Set();
+  const treeNodes = [];
+  function renderNode(r, activePath, depth) {
+    const id = safeField(r.run_id);
+    if (activePath.has(r.run_id)) {
+      return h("li", { class: "lineage-cycle", "data-cycle": "true" }, "Cycle detected: " + id + " (truncated)");
+    }
+    renderedIds.add(r.run_id);
+    activePath.add(r.run_id);
+    try {
+      const m = meta(r.engine);
+      const node = h("li", null, h("div", { class: "node" }, familyBadge(m.label, m.family), pill(r.state),
+        h("span", { class: "rid", title: id }, id)));
+      const children = kids.get(r.run_id) || [];
+      if (children.length) {
+        const branch = depth >= MAX_LINEAGE_DEPTH
+          ? h("li", { class: "lineage-truncated", "data-truncated": "true" }, "Lineage depth limit reached (truncated)")
+          : children.map((c) => renderNode(c, activePath, depth + 1));
+        node.append(h("ul", null, branch));
+      }
+      return node;
+    } finally {
+      activePath.delete(r.run_id);
+    }
+  }
+
+  for (const id of kids.keys()) {
+    const r = S.lineage.get(id) || { run_id: id, engine: "", state: "unknown" };
+    if (!r.parent_run_id || !kids.has(r.parent_run_id)) treeNodes.push(renderNode(r, new Set(), 0));
+  }
+  // Walk remaining parent links once. Only a repeat within the same walk starts a
+  // cycle. A branch below the depth limit must not reappear as a separate root.
+  const walkedFrom = new Map();
+  for (const id of kids.keys()) {
+    if (renderedIds.has(id) || walkedFrom.has(id)) continue;
+    let cursor = id;
+    while (!renderedIds.has(cursor) && !walkedFrom.has(cursor)) {
+      walkedFrom.set(cursor, id);
+      cursor = S.lineage.get(cursor).parent_run_id;
+    }
+    if (walkedFrom.get(cursor) === id) treeNodes.push(renderNode(S.lineage.get(cursor), new Set(), 0));
+  }
+  $("lineage-tree").replaceChildren(...treeNodes);
   const subs = rows.filter((r) => r.role === "subagent").length;
   $("lineage-count").textContent = String(subs);
-  $("lineage-empty").hidden = roots.length > 0;
+  $("lineage-empty").hidden = treeNodes.length > 0;
   updateMetrics();
 }
 
@@ -222,7 +272,8 @@ function note(into, text, t) { into.append(h("p", { class: "note", "data-tone": 
 
 function paint(view, st) {
   const prev = view.lastText;
-  view.head.replaceChildren(view.head.firstChild, pill(st.state), h("span", { class: "run-id", title: st.run_id }, st.run_id));
+  const runId = safeField(st.run_id);
+  view.head.replaceChildren(view.head.firstChild, pill(st.state), h("span", { class: "run-id", title: runId }, runId));
   if (st.text && st.text !== prev) {
     view.content.replaceChildren();
     renderText(st.text, view.content);
@@ -231,13 +282,13 @@ function paint(view, st) {
     view.foot.replaceChildren(copyButton(() => copy, "Copy answer"));
   } else if (!st.text && !st.live) {
     view.content.replaceChildren();
-    note(view.content, st.result && st.result.detail ? "No answer text. " + st.result.detail : "No answer text was reported for this run.", "warn");
+    note(view.content, st.result && st.result.detail ? "No answer text. " + safeText(st.result.detail) : "No answer text was reported for this run.", "warn");
   }
   const openTools = new Set([...view.extra.querySelectorAll("details.tool[open]")].map((el) => el.dataset.toolKey));
   const openTrace = view.extra.querySelector("details.trace[open]") !== null;
   const prevWidgets = view.extra.querySelector(".widget-set");
   view.extra.replaceChildren(...(st.tools || []).map((t, i) => {
-    const k = t.id ? "id:" + t.id : "idx:" + i;
+    const k = t.id ? "id:" + rawStr(t.id) : "idx:" + i;
     return toolCard(t, k, openTools.has(k));
   }), st.widgets && st.widgets.length ? widgetSet(st.widgets, prevWidgets) : "", traceCard(st, openTrace));
 }
@@ -264,7 +315,7 @@ function track(runId, view, t0, isMain) {
     if (!r.ok || !r.data || r.data.code !== "ok") {
       if (slot.view && slot.view.content.isConnected) {
         slot.view.content.replaceChildren();
-        note(slot.view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
+        note(slot.view.content, "Run status unavailable: " + safeText((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
       }
       S.polls.delete(runId);
       return;
@@ -302,12 +353,12 @@ function renderTurn(thread, turn, t0) {
 function spawnView(parentView, sub, t0) {
   const m = meta(sub.engine);
   const v = assistantMsg(sub.engine);
-  const box = h("section", { class: "subagent fam-" + m.family, "aria-label": "Subagent " + m.label },
-    h("div", { class: "subagent-head" }, "Cross-family subagent (" + (m.family_label || "other family") + ")"),
+  const box = h("section", { class: "subagent fam-" + m.family, "aria-label": "Subagent " + safeField(m.label) },
+    h("div", { class: "subagent-head" }, "Cross-family subagent (" + safeField(m.family_label || "other family") + ")"),
     v.head, v.content, v.extra, v.foot);
   parentView.subs.append(box);
   if (sub.run_id) track(sub.run_id, v, t0, false);
-  else note(v.content, "Subagent not started: " + (sub.detail || sub.code || "refused"), "err");
+  else note(v.content, "Subagent not started: " + safeText(sub.detail || sub.code || "refused"), "err");
 }
 
 function openThread(id) {
@@ -370,7 +421,12 @@ function grow() {
   ta.style.height = "auto";
   ta.style.height = Math.min(ta.scrollHeight, Math.round(window.innerHeight * 0.4)) + "px";
 }
-function status(text) { $("composer-status").textContent = text || ""; $("composer-status").title = text || ""; }
+function status(text) {
+  const el = $("composer-status");
+  const label = safeField(text || "");
+  el.textContent = label;
+  el.title = label;
+}
 
 async function send(ev) {
   if (ev) ev.preventDefault();
@@ -435,7 +491,7 @@ async function send(ev) {
     stillViewing = S.current === startThreadId && view.content.isConnected;
     if (stillViewing) status("");
     if (!r.ok) {
-      const msg = "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer"));
+      const msg = "Not sent: " + safeText(d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer"));
       if (pending) { S.threads.delete(pending.id); if (wasOnPending) S.current = null; pending.finishStart(null); }
       const kept = localTurn && thread && thread.turns.find((x) => x.localId === localTurn.localId);
       if (kept) kept.error = msg;
@@ -485,7 +541,7 @@ async function send(ev) {
   reopened = !stillViewing && !!t && S.current === t.id;
   if (!runId) {
     const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
-    const msg = d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused");
+    const msg = d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + safeText(why || "refused");
     const kept = (localTurn && t && t.turns.find((x) => x.localId === localTurn.localId)) || (turnId ? turn : null);
     if (kept && d.code !== "ok") kept.error = msg;
     if (stillViewing) { view.content.replaceChildren(); note(view.content, msg, d.code === "ok" ? "" : "err"); }
@@ -523,7 +579,7 @@ function disarmStop() {
   if (S.stopArmed && S.stopArmed.timer) clearTimeout(S.stopArmed.timer);
   S.stopArmed = null;
   $("stop-btn").dataset.confirm = "false";
-  $("stop-label").textContent = "Stop";
+  $("stop-label").textContent = safeField("Stop");
 }
 async function stop() {
   const ids = liveRuns();
@@ -531,7 +587,7 @@ async function stop() {
   if (!sameArmed(ids)) {
     disarmStop();
     $("stop-btn").dataset.confirm = "true";
-    $("stop-label").textContent = "Confirm stop (" + ids.length + ")";
+    $("stop-label").textContent = safeField("Confirm stop (" + ids.length + ")");
     status("Press again to stop " + ids.length + " run(s)");
     const runs = [...ids];
     const threadId = S.current;
@@ -546,7 +602,8 @@ async function stop() {
   for (const id of targets) {
     const r = await api("/api/workspace/stop", { run_id: id, confirm: "explicit" });
     const d = r.data || {};
-    said.push(d.state && d.state !== "not reported" ? d.state : d.code === "unknown" ? "unknown (no answer)" : d.detail || d.code || "HTTP " + r.status);
+    const report = d.state && d.state !== "not reported" ? d.state : d.code === "unknown" ? "unknown (no answer)" : d.detail || d.code || "HTTP " + r.status;
+    said.push(safeField(report));
   }
   status("Stop: " + [...new Set(said)].join(", ") + " (as reported)");
 }
@@ -567,8 +624,8 @@ async function bootstrap(first) {
   if (first) fillPickers();
   const sessions = (d.sessions && d.sessions.sessions) || [];
   S.mode = (d.sessions && d.sessions.mode) || "";
-  $("session-mode").textContent = S.mode === "live" ? "live sessions" : S.mode === "bridged" ? "bridged over runs" : "";
-  $("session-mode").title = (d.sessions && d.sessions.detail) || "";
+  $("session-mode").textContent = safeField(S.mode === "live" ? "live sessions" : S.mode === "bridged" ? "bridged over runs" : "");
+  $("session-mode").title = safeField((d.sessions && d.sessions.detail) || "");
   for (const row of d.lineage || []) S.lineage.set(row.run_id, { ...(S.lineage.get(row.run_id) || {}), ...row });
   for (const s of sessions) {
     const t = threadFromSession(s);
@@ -589,7 +646,7 @@ async function bootstrap(first) {
 function applyTheme(theme) {
   if (theme) document.documentElement.dataset.theme = theme;
   const light = (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")) === "light";
-  $("theme-label").textContent = light ? "Dark mode" : "Light mode";
+  $("theme-label").textContent = safeField(light ? "Dark mode" : "Light mode");
   $("theme-toggle").setAttribute("aria-pressed", String(light));
 }
 

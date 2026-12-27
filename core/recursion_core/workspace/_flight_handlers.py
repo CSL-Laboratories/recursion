@@ -239,20 +239,21 @@ class PrelimBundleQueue:
                         self._draining = False
                         self._cond.notify_all()
 
-    def drain(self, timeout_s: float = 2.0) -> None:
+    def drain(self, timeout_s: float = 2.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._lock:
-            self._drain_locked(deadline)
+            return self._drain_locked(deadline)
 
-    def _drain_locked(self, deadline: float) -> None:
+    def _drain_locked(self, deadline: float) -> bool:
         if self._pending > 0:
             self._draining = True
             self._cond.notify_all()
         while self._pending > 0:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                return
+                return False
             self._cond.wait(rem)
+        return True
 
     def close(self) -> None:
         with self._lock:
@@ -391,6 +392,8 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
             live = ctrl._live_runs.get(target_id)
             live_copy = dict(live) if live is not None else None
         loaded_b, _r, loaded_m, _load_err = ctrl._load_bundle(target_id, cold_reload=False)
+        if loaded_b is None and _load_err is not None and _load_err.get("detail") == "flight_drain_timeout":
+            return _load_err
         if live_copy is None and loaded_b is None:
             return {"code": "bundle_unknown", "bundle_id": target_id}
         return {

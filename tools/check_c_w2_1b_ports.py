@@ -211,7 +211,7 @@ def classify(returncode: int, report: str, tests: tuple[str, ...]) -> tuple[str,
     if ran is None or int(ran[1]) != len(outcomes) or not take(""):
         return invalid
     final = take(r"OK|FAILED \(failures=([1-9][0-9]*)\)")
-    if final is None or lines[pos:] != [""] or not set(tests).issubset(outcomes):
+    if final is None or lines[pos:] != [""] or set(tests) != set(outcomes):
         return invalid
     if returncode == 0 and final[0] == "OK" and not failures and set(outcomes.values()) == {"ok"}:
         return "SURVIVED", "OK"
@@ -263,21 +263,21 @@ def self_test() -> list[str]:
 
 
 def interpreter_flags() -> list[str]:
-    flags = ["-B", "-W", "error::ResourceWarning"]
+    flags = ["-B", "-X", "utf8", "-W", "error::ResourceWarning"]
     if sysconfig.get_config_var("Py_GIL_DISABLED") and hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
         flags += ["-X", "gil=0"]
     return flags
 
 
-def run_tests(copy_core: pathlib.Path, tests: tuple[str, ...]) -> tuple[int, str]:
+def run_tests(copy_core: pathlib.Path, tests: tuple[str, ...]) -> tuple[int, str, str]:
     import subprocess  # only the runner starts children
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
-    env["PYTHONPATH"] = str(copy_core)
+    env.update(PYTHONPATH=str(copy_core), PYTHONIOENCODING="utf-8", PYTHON_COLORS="0", NO_COLOR="1")
     done = subprocess.run([sys.executable, *interpreter_flags(), "-m", "unittest", "-v", *tests],
-                          capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core),
-                          check=False)
-    return done.returncode, done.stdout + done.stderr
+                          capture_output=True, text=True, encoding="utf-8", errors="strict",
+                          timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core), check=False)
+    return done.returncode, done.stdout, done.stderr
 
 
 def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple[str, str]:
@@ -289,11 +289,13 @@ def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple[str, str]:
         target.write_bytes(mutate(original.decode("utf-8"), old, new).encode("utf-8"))
         for cache in target.parent.glob("__pycache__"):
             shutil.rmtree(cache, ignore_errors=True)
-        returncode, report = run_tests(copy_core, tests)
+        returncode, stdout, report = run_tests(copy_core, tests)
     finally:
         target.write_bytes(original)
     if target.read_bytes() != original:
         raise SystemExit(f"{TAG}: {ident}: the copy of {relative} was not restored")
+    if stdout:
+        return "INVALID", "unexpected stdout"
     return classify(returncode, report, tests)
 
 
@@ -324,7 +326,7 @@ def main(argv: list[str]) -> int:
             target = f"all {len(CONTROL[4])} named tests" if mutant is CONTROL else mutant[4].rsplit(".", 1)[1]
             print(f"{mutant[0]:<10} {verdict:<9} {mutant[5]} -> {target}: {reason}")
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch)
     after = tree_digest()
     killed = sum(1 for mutant in MUTANTS if results.get(mutant[0]) == "KILLED")
     control_ok = results.get(CONTROL[0]) == "SURVIVED"

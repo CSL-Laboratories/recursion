@@ -45,7 +45,7 @@ export function renderRuns(doc, box, answer, onAction) {
   const runs = isMapping(answer) && Array.isArray(answer.runs) ? answer.runs.filter(isMapping) : [];
   const table = el(doc, "table", { class: "runs" });
   const head = el(doc, "tr");
-  for (const name of ["Run", "State", "Engine", "Tenant", ""]) head.appendChild(el(doc, "th", { scope: "col" }, name));
+  for (const name of ["Run", "State", "Engine", "Tenant", "Actions"]) head.appendChild(el(doc, "th", { scope: "col" }, name));
   table.appendChild(head);
   for (const run of runs) {
     const row = el(doc, "tr");
@@ -82,57 +82,237 @@ function lineText(value) {
 }
 
 const TRANSCRIPT_KEY = new WeakMap();
+const LIST_PREV_LINES = new WeakMap();
+const MAX_RECONCILE_MOVES = 64;
 
+function isPrimitive(v) {
+  return v === null || (typeof v !== "object" && typeof v !== "function");
+}
+
+function samePrim(a, b) {
+  return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b);
+}
+
+function matchesRaw(entry, epoch, line) {
+  return Boolean(entry && entry.primitive && samePrim(entry.rawEpoch, epoch)
+    && samePrim(entry.rawSeq, line.seq) && samePrim(entry.rawSource, line.source)
+    && samePrim(entry.rawTrust, line.trust) && samePrim(entry.rawText, line.text));
+}
+
+function buildLineNode(doc, { trusted, meta, text }) {
+  const item = el(doc, "li", { class: "line", "data-trust": trusted ? "trusted" : "untrusted" });
+  item.appendChild(el(doc, "span", { class: "meta" }, meta));
+  if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
+  item.appendChild(el(doc, "span", { class: "text" }, text));
+  return item;
+}
+
+function lineEntry(epoch, seq, source, trust, text, primitive) {
+  const trusted = trust === "trusted";
+  const meta = `${field(seq)} ${field(source)}`;
+  const cleanText = sanitize(lineText(text));
+  let key = `line:${trusted ? "1" : "0"}:${meta.length}:${meta}:${cleanText}`;
+  if (epoch !== undefined) {
+    const label = field(epoch);
+    key = `epoch:${label.length}:${label}:${key}`;
+  }
+  const prepared = { trusted, meta, text: cleanText };
+  if (!primitive) return { key, prepared, build: buildLineNode, primitive: false };
+  return {
+    key, prepared, build: buildLineNode, primitive: true,
+    rawEpoch: epoch, rawSeq: seq, rawSource: source, rawTrust: trust, rawText: text,
+  };
+}
+
+function prepareLine(line, epoch) {
+  const { seq, source, trust, text } = line;
+  // A nested value can change without changing its identity.
+  const primitive = isPrimitive(epoch) && isPrimitive(seq) && isPrimitive(source)
+    && isPrimitive(trust) && isPrimitive(text);
+  return lineEntry(epoch, seq, source, trust, text, primitive);
+}
+
+function buildNoteNode(doc, text) {
+  return el(doc, "li", { class: "note" }, text);
+}
+
+const EPOCH_NOTE = { key: "note:epoch", prepared: EPOCH_ADVANCED, build: buildNoteNode };
+const TIMEOUT_NOTE = { key: "note:timeout", prepared: FOLLOW_TIMED_OUT, build: buildNoteNode };
+
+function rowPool(existing, start) {
+  const pool = new Map();
+  // Stack duplicates in reverse order so popping reuses them in document order.
+  for (let i = existing.length - 1; i >= start; i -= 1) {
+    const node = existing[i];
+    const key = TRANSCRIPT_KEY.get(node);
+    const prior = pool.get(key);
+    if (!prior) pool.set(key, node);
+    else if (Array.isArray(prior)) prior.push(node);
+    else pool.set(key, [prior, node]);
+  }
+  return pool;
+}
+
+function takeOrBuild(doc, entry, pool) {
+  const prior = pool?.get(entry.key);
+  if (prior) {
+    if (!Array.isArray(prior)) {
+      pool.delete(entry.key);
+      return prior;
+    }
+    const node = prior.pop();
+    if (!prior.length) pool.delete(entry.key);
+    return node;
+  }
+  const node = entry.build(doc, entry.prepared);
+  TRANSCRIPT_KEY.set(node, entry.key);
+  return node;
+}
+
+function appendTail(doc, list, want, start, pool) {
+  const target = want.length - start > 1 && typeof doc.createDocumentFragment === "function"
+    ? doc.createDocumentFragment() : list;
+  for (let i = start; i < want.length; i += 1) {
+    target.appendChild(takeOrBuild(doc, want[i], pool));
+  }
+  if (target !== list) list.appendChild(target);
+}
+
+// A partial match can itself end in a shorter matching prefix. Compute these lengths only on
+// a mismatch, so repeated identical lines never require a quadratic scan for a sliding window.
+function prefixLengths(want, start) {
+  const lengths = new Uint32Array(want.length - start);
+  let matched = 0;
+  for (let i = 1; i < lengths.length; i += 1) {
+    const key = want[start + i].key;
+    while (matched && key !== want[start + matched].key) matched = lengths[matched - 1];
+    if (key === want[start + matched].key) matched += 1;
+    lengths[i] = matched;
+  }
+  return lengths;
+}
+
+// Longest suffix of the old window matching the new one after the unchanged prefix.
+function slidingOverlap(existing, want, shared) {
+  let lengths;
+  let kept = 0;
+  for (let i = shared + 1; i < existing.length; i += 1) {
+    const key = TRANSCRIPT_KEY.get(existing[i]);
+    while (kept && (shared + kept === want.length || key !== want[shared + kept].key)) {
+      lengths ??= prefixLengths(want, shared);
+      kept = lengths[kept - 1];
+    }
+    if (key === want[shared + kept].key) kept += 1;
+  }
+  return kept;
+}
+
+function slideRows(doc, list, existing, want, shared) {
+  const kept = slidingOverlap(existing, want, shared);
+  if (!kept) return false;
+  // Snapshot only the dropped rows before mutating a live collection. A rotation can
+  // need some of them again at the tail.
+  const dropped = Array.prototype.slice.call(existing, shared, existing.length - kept);
+  const pool = rowPool(dropped, 0);
+  for (let i = shared; i < shared + kept; i += 1) {
+    // A duplicate in the dropped group must be consumed first by the full FIFO pool.
+    if (pool.has(want[i].key)) return false;
+  }
+  for (const node of dropped) list.removeChild(node);
+  appendTail(doc, list, want, shared + kept, pool);
+  return true;
+}
+
+// Simulate the edits in one forward scan, before touching the live collection. The next
+// reference node is the first old row that hasn't been removed or moved ahead of it.
+function planRowEdits(existing, items, shared, pool, limit) {
+  const removals = new Set();
+  const placements = new Map();
+  for (const unused of pool.values()) {
+    for (const node of Array.isArray(unused) ? unused : [unused]) {
+      removals.add(node);
+      if (removals.size > limit) return null;
+    }
+  }
+  let next = shared;
+  for (let i = shared; i < items.length; i += 1) {
+    while (next < existing.length && (removals.has(existing[next]) || placements.has(existing[next]))) next += 1;
+    if (existing[next] === items[i]) next += 1;
+    else {
+      placements.set(items[i], existing[next] ?? null);
+      if (removals.size + placements.size > limit) return null;
+    }
+  }
+  return { removals, placements };
+}
+
+function reconcileRows(doc, list, existing, want, shared, canEdit) {
+  const pool = rowPool(existing, shared);
+  const items = new Array(want.length);
+  for (let i = 0; i < shared; i += 1) items[i] = existing[i];
+  for (let i = shared; i < want.length; i += 1) items[i] = takeOrBuild(doc, want[i], pool);
+  const limit = typeof list.replaceChildren === "function" ? MAX_RECONCILE_MOVES : Infinity;
+  const edits = canEdit && typeof list.insertBefore === "function"
+    && planRowEdits(existing, items, shared, pool, limit);
+  if (!edits) {
+    // A large shuffle can make repeated insertBefore calls quadratic. Reuse the same nodes in bulk.
+    list.replaceChildren(...items);
+    return;
+  }
+  for (const node of edits.removals) list.removeChild(node);
+  for (const [node, ref] of edits.placements) list.insertBefore(node, ref);
+}
+
+// Each poll scans the window. Appends and ordinary slides do O(changed rows) DOM work.
 export function renderTranscript(doc, list, answer) {
   const lines = isMapping(answer) && Array.isArray(answer.lines) ? answer.lines.filter(isMapping) : [];
-  const existing = Array.isArray(list.children) ? list.children : Array.from(list.children || []);
-  const want = [];
-  if (isMapping(answer) && answer.epoch_advanced === true) {
-    want.push({ key: "note:epoch", build: () => el(doc, "li", { class: "note" }, EPOCH_ADVANCED) });
+  const defaultEpoch = isMapping(answer) ? answer.epoch : undefined;
+  const prevLines = LIST_PREV_LINES.get(list);
+  let shift = 0;
+  if (prevLines && prevLines.length && lines.length) {
+    const { epoch: firstEpoch = defaultEpoch } = lines[0];
+    const limit = Math.min(prevLines.length, 32);
+    for (let s = 0; s < limit; s += 1) {
+      if (matchesRaw(prevLines[s], firstEpoch, lines[0])) {
+        shift = s;
+        break;
+      }
+    }
   }
-  for (const line of lines) {
-    const trusted = line.trust === "trusted";
-    const meta = `${field(line.seq)} ${field(line.source)}`;
-    const text = sanitize(lineText(line.text));
-    const key = `line:${trusted ? "1" : "0"}:${meta.length}:${meta}:${text}`;
-    want.push({
-      key,
-      build: () => {
-        const item = el(doc, "li", { class: "line", "data-trust": trusted ? "trusted" : "untrusted" });
-        item.appendChild(el(doc, "span", { class: "meta" }, meta));
-        if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
-        item.appendChild(el(doc, "span", { class: "text" }, text));
-        return item;
-      },
-    });
+
+  // Polls can recreate every line object. Compare the aligned values before building any keys.
+  const nextLines = new Array(lines.length);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const { epoch = defaultEpoch } = line;
+    const prevCandidate = prevLines ? prevLines[i + shift] : undefined;
+    nextLines[i] = matchesRaw(prevCandidate, epoch, line) ? prevCandidate : prepareLine(line, epoch);
   }
-  if (isMapping(answer) && answer.timed_out === true && !lines.length) {
-    want.push({ key: "note:timeout", build: () => el(doc, "li", { class: "note" }, FOLLOW_TIMED_OUT) });
-  }
+  if (lines.length) LIST_PREV_LINES.set(list, nextLines);
+  else LIST_PREV_LINES.delete(list);
+
+  // Notes are display rows only and must not shift the cached line positions.
+  let want = nextLines;
+  if (isMapping(answer) && answer.epoch_advanced === true) want = [EPOCH_NOTE, ...want];
+  if (isMapping(answer) && answer.timed_out === true && !lines.length) want = [...want, TIMEOUT_NOTE];
+
+  const existing = list.children || [];
   const childCount = list.childNodes ? list.childNodes.length : existing.length;
   let shared = 0;
   while (shared < existing.length && shared < want.length && TRANSCRIPT_KEY.get(existing[shared]) === want[shared].key) {
     shared += 1;
   }
-  if (shared === existing.length && existing.length > 0 && childCount === existing.length && want.length >= existing.length) {
-    for (let i = shared; i < want.length; i += 1) {
-      const node = want[i].build();
-      TRANSCRIPT_KEY.set(node, want[i].key);
-      list.appendChild(node);
-    }
-    return lines.length;
-  }
-  const items = new Array(want.length);
-  for (let i = 0; i < want.length; i += 1) {
-    if (i < existing.length && TRANSCRIPT_KEY.get(existing[i]) === want[i].key) {
-      items[i] = existing[i];
-    } else {
-      const node = want[i].build();
-      TRANSCRIPT_KEY.set(node, want[i].key);
-      items[i] = node;
+  if (childCount === existing.length && shared === existing.length) {
+    if (shared === want.length) return lines.length;
+    if (typeof list.appendChild === "function") {
+      appendTail(doc, list, want, shared);
+      return lines.length;
     }
   }
-  list.replaceChildren(...items);
+  const canEdit = childCount === existing.length && typeof list.removeChild === "function";
+  if (canEdit && shared < existing.length && shared < want.length
+      && slideRows(doc, list, existing, want, shared)) return lines.length;
+  reconcileRows(doc, list, existing, want, shared, canEdit);
   return lines.length;
 }
 
@@ -141,7 +321,7 @@ export function renderSessions(doc, box, answer, onAction) {
   const sessions = isMapping(answer) && Array.isArray(answer.sessions) ? answer.sessions.filter(isMapping) : [];
   const table = el(doc, "table", { class: "sessions" });
   const head = el(doc, "tr");
-  for (const name of ["Session", "State", "Engine", "Model", "Folder", "Turn", ""]) head.appendChild(el(doc, "th", { scope: "col" }, name));
+  for (const name of ["Session", "State", "Engine", "Model", "Folder", "Turn", "Actions"]) head.appendChild(el(doc, "th", { scope: "col" }, name));
   table.appendChild(head);
   for (const s of sessions) {
     const route = isMapping(s.route) ? s.route : {};

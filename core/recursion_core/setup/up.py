@@ -14,6 +14,7 @@ fresh user is not decided here, so the address is the URL only.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -32,6 +33,15 @@ _COMMANDS = (RELOAD, ENABLE)
 _SOCKET_CHECK = "daemon.socket"
 
 
+def _finite_positive_budget(bound_s: object) -> bool:
+    if type(bound_s) not in (int, float):
+        return False
+    try:
+        return bound_s > 0 and math.isfinite(bound_s)
+    except OverflowError:
+        return False
+
+
 def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socket_wait=None,
             environ=None) -> int:
     """Print one JSON object and return 0 only when the socket answered.
@@ -47,6 +57,9 @@ def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socke
     if not sys.platform.startswith("linux"):
         _emit(out, {"code": "platform_unsupported",
                     "detail": f"recursiond up runs on Linux (a systemd user service); this system is {sys.platform}"})
+        return EXIT_REFUSED
+    if not _finite_positive_budget(bound_s):
+        _emit(out, {"code": "unconfirmed", "detail": "the socket wait bound must be finite and positive"})
         return EXIT_REFUSED
     runner = run_systemctl if runner is None else runner
     socket_wait = wait_for_socket if socket_wait is None else socket_wait
@@ -137,7 +150,9 @@ def wait_for_socket(path: str, bound_s: float) -> bool:
 
     import socket
 
-    deadline = time.monotonic() + (bound_s if bound_s > 0 else 0.0)
+    if not _finite_positive_budget(bound_s):
+        return False
+    deadline = time.monotonic() + bound_s
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:

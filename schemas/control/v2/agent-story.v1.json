@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "csl:schemas/control/v2/agent-story.v1.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["id", "project_id", "author_principal", "archetype", "body", "ring_state", "created_at_ms"],
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "pattern": "^st_[0-9a-f]{16}$"},
+    "project_id": {"type": "string", "minLength": 1, "pattern": "^[a-z0-9_.-]{1,64}$"},
+    "author_principal": {"type": "string", "minLength": 1, "pattern": "^agent:[a-z0-9][a-z0-9._-]{0,63}$"},
+    "archetype": {"enum": ["digest_list", "live_progress", "evidence_converge_eureka",
+                           "source_quote_in_place", "conflict_overlap_decision", "verify_check"]},
+    "body": {"type": "object"}, "read": {"type": "boolean"}, "pinned": {"type": "boolean"},
+    "ring_state": {"enum": ["needs_you", "eureka", "unseen", "seen"]},
+    "created_at_ms": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "blocking_decision_ref": {"type": ["string", "null"]},
+    "synthesis_links": {"type": "array", "maxItems": 4, "items": {
+      "type": "object", "additionalProperties": false, "required": ["to_project_id", "basis_event_id"],
+      "properties": {"to_project_id": {"$ref": "#/$defs/text"}, "basis_event_id": {"$ref": "#/$defs/text"},
+                     "target_basis_event_id": {"$ref": "#/$defs/text"}}}},
+    "helpers": {"type": "array", "maxItems": 8, "items": {
+      "type": "object", "additionalProperties": false, "required": ["helper_id", "fate"],
+      "properties": {"helper_id": {"$ref": "#/$defs/text"}, "fate": {"enum": ["skipped", "used", "shown_to_you"]}}}}
+  },
+  "oneOf": [
+    {"properties": {"archetype": {"const": "digest_list"}, "body": {"$ref": "#/$defs/digest_list"}}},
+    {"properties": {"archetype": {"const": "live_progress"}, "body": {"$ref": "#/$defs/live_progress"}}},
+    {"properties": {"archetype": {"const": "evidence_converge_eureka"}, "body": {"$ref": "#/$defs/evidence_converge_eureka"}}},
+    {"properties": {"archetype": {"const": "source_quote_in_place"}, "body": {"$ref": "#/$defs/source_quote_in_place"}}},
+    {"properties": {"archetype": {"const": "conflict_overlap_decision"}, "body": {"$ref": "#/$defs/conflict_overlap_decision"}}},
+    {"properties": {"archetype": {"const": "verify_check"}, "body": {"$ref": "#/$defs/verify_check"}}}
+  ],
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "digest_list": {
+      "type": "object", "additionalProperties": false, "required": ["items"],
+      "properties": {"items": {"type": "array", "maxItems": 7, "items": {
+        "type": "object", "additionalProperties": false, "required": ["event_id", "label"],
+        "properties": {"event_id": {"$ref": "#/$defs/text"}, "label": {"$ref": "#/$defs/text"}}}}}},
+    "live_progress": {
+      "type": "object", "additionalProperties": false, "required": ["done", "total", "unit"],
+      "properties": {"done": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 0},
+                     "unit": {"$ref": "#/$defs/text"}}},
+    "evidence_converge_eureka": {
+      "type": "object", "additionalProperties": false, "required": ["sources", "finding_ref"],
+      "properties": {"finding_ref": {"$ref": "#/$defs/text"}, "sources": {"type": "array", "minItems": 1, "items": {
+        "type": "object", "additionalProperties": false, "required": ["span_ref"],
+        "properties": {"span_ref": {"$ref": "#/$defs/text"}}}}}},
+    "source_quote_in_place": {
+      "type": "object", "additionalProperties": false, "required": ["source_ref", "line_start", "line_end", "quote_digest"],
+      "properties": {"source_ref": {"$ref": "#/$defs/text"}, "quote_digest": {"type": "string", "minLength": 1, "pattern": "^sha256:[0-9a-f]{64}$"},
+                     "line_start": {"type": "integer", "minimum": 1}, "line_end": {"type": "integer", "minimum": 1}}},
+    "conflict_overlap_decision": {
+      "type": "object", "additionalProperties": false, "required": ["options", "effect_card_ref"],
+      "properties": {
+        "gate": {"type": "object"}, "narration": {"type": "object"}, "effect_card_ref": {"$ref": "#/$defs/text"},
+        "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {
+          "type": "object", "additionalProperties": false, "required": ["option_id", "gain", "cost", "params_digest"],
+          "properties": {
+            "option_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "params_digest": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "gain": {"type": "array", "items": {"$ref": "#/$defs/gain_cost"}},
+            "cost": {"type": "array", "items": {"$ref": "#/$defs/gain_cost"}}}}}}},
+    "gain_cost": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "value", "source_event_id"],
+      "properties": {"kind": {"enum": ["files_touched", "tests_delta", "contract_clauses_satisfied",
+                                       "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"]},
+                     "value": {}, "source_event_id": {"type": "string", "minLength": 1, "pattern": "\\S"}}},
+    "verify_check": {
+      "type": "object", "additionalProperties": false, "required": ["check_id", "predicate_ref"],
+      "properties": {"check_id": {"$ref": "#/$defs/text"}, "predicate_ref": {"$ref": "#/$defs/text"},
+                     "result": {"type": ["string", "null"]}}}
+  }
+}

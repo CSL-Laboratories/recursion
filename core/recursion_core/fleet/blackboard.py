@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from recursion_core.fleet.taint_airlock import (
     _deferred_keep, _joint_gate, _note_deferred, _ordered_airlocks, _propagate_deferred,
-    _restore_value, _snapshot_frame, _track_airlock,
+    _restore_frame, _snapshot_frame, _track_airlock,
 )
 
 E_BB_SQLITE_WAL_AFFECTED = "E_BB_SQLITE_WAL_AFFECTED"
@@ -123,54 +123,7 @@ class Blackboard:
             _note_deferred((self._deferred_undo[-1][3],), store, agent, None if isinstance(store, set) else added)
 
     def _restore(self, frame, air, keep=None):
-        # Compare positions as well as ids: a subsequent quarantine cannot
-        # invalidate an earlier discovery from a committed row.
-        backwards = range(len(frame) - 1, -1, -1)
-        inserted = {frame[i][1] for i in backwards if frame[i][0] == "inserted"}
-        writes = {frame[i][1]: i for i in backwards if frame[i][0] in ("inserted", "db_taint", "quarantine")}
-        for i, (op, key, *_) in enumerate(frame):
-            if op == "db_taint":
-                with suppress(sqlite3.Error):
-                    for child in self.descendants(key):
-                        writes[child] = min(writes.get(child, len(frame)), i)
-        keep = {} if keep is None else dict(keep)
-        masks, retained = {}, []
-        for i in backwards:
-            op, key, *args = frame[i]
-            if op in ("reader", "context"):
-                # A read cannot be undone. Only an aborted insert frees its row id.
-                mapping = self._readers if op == "reader" else air._contexts
-                row = key if op == "reader" else args[0]
-                if row in inserted:
-                    mapping[key].discard(args[0])
-                if not mapping[key] and (op == "reader" or row is None):
-                    del mapping[key]
-                elif row not in inserted:
-                    retained.append(frame[i])
-            elif op in ("state", "quarantine"):
-                store, agent, old, added = args
-                slot = id(store), agent
-                if i < writes.get(key, len(frame)):
-                    # Preserve even an external reassertion of a provisional bit.
-                    keep[slot] = keep.get(slot, 0) | (added or 0)
-                    retained.append(frame[i])
-                    continue
-                if op == "state" and isinstance(store, dict) and isinstance(key, int) and key not in inserted:
-                    # A surviving row can still carry labels from other ancestors.
-                    if key not in masks:
-                        masks[key] = 0
-                        with suppress(BlackboardError, sqlite3.Error):
-                            masks[key] = self.effective_taint(key)
-                    committed = masks[key]
-                    if committed and (added is not None or store is air._discovered):
-                        keep[slot] = keep.get(slot, 0) | committed
-                        retained.append((op, key, store, agent, old, committed if added is not None else None))
-                _restore_value(store, agent, old, added, keep.get(slot))
-        if self._depth > 1:
-            # Preserve chronological order for another rollback at the parent level.
-            self._undo[-2].extend(reversed(retained))
-        elif air is not None and air._deferred and retained:
-            _propagate_deferred(air, retained)
+        _restore_frame(self, frame, air, keep)
 
     @contextmanager
     def _joint_lock(self, extra=None):
@@ -198,6 +151,8 @@ class Blackboard:
             nested = self._depth > 0
             if nested and (self._aborted or not self.conn.in_transaction):
                 raise BlackboardError(E_BB_SCHEMA, "outer transaction aborted")
+            if nested and air is not None and (not air._bb_stack or air._bb_stack[-1] is not self):
+                raise BlackboardError(E_BB_SCHEMA, "cannot re-enter board under sibling transaction")
             if not nested:
                 self._recover()
             self._sp += int(nested)
@@ -208,6 +163,7 @@ class Blackboard:
             self._undo.append(frame := [])
             source, stack = self._source, air._bb_stack if air is not None else []
             stack.append(self)
+            committed = False
             try:
                 # Only the outer scope may let sqlite3 commit or roll back
                 # the connection. A savepoint is released independently.
@@ -218,9 +174,12 @@ class Blackboard:
                     if nested:
                         self.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                         self._undo[-2].extend(frame)
-                if not nested and air is not None and air._deferred:
-                    _propagate_deferred(air, frame)
+                committed = True
+                if not nested:
+                    _propagate_deferred(air, frame, self)
             except BaseException as exc:
+                if committed:
+                    raise
                 try:
                     if nested and not self._aborted and self.conn.in_transaction:
                         # Allow outer commit only after both cleanup statements succeed.

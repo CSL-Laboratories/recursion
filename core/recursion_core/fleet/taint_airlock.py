@@ -1,10 +1,11 @@
 """Sticky context labels, append-only quarantine and per-effect human clearance."""
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from enum import IntFlag
 
@@ -76,15 +77,46 @@ def _note_deferred(deferred, store, key, added=None):
         post[slot] = 1 if added is None or isinstance(store, set) else post.get(slot, 0) | int(added)
 
 
-def _propagate_deferred(air, events):
-    if air is None or not air._deferred:
+def _shared_stores(air):
+    return air._sticky, air._discovered, air._fenced, air._quarantined
+
+
+def _propagate_deferred(air, events, owner=None):
+    if air is None or not events:
         return
-    shared = (air._sticky, air._discovered, air._fenced, air._quarantined)
-    for op, _, *args in events:
+    # A board can appear once per savepoint. Recovery can run before the owner is pushed.
+    active = {id(board): board._undo[-1] for board in air._bb_stack if board is not owner and board._undo}
+    if not air._deferred and not active:
+        return
+    shared = _shared_stores(air)
+    for op, key, *args in events:
         if op in ("state", "quarantine"):
             store, agent, _, added = args
             if any(store is candidate for candidate in shared):
-                _note_deferred(air._deferred, store, agent, added)
+                if air._deferred:
+                    _note_deferred(air._deferred, store, agent, added)
+                # Even a committed quarantine is external state, independent of the sibling's row ids.
+                for frame in active.values():
+                    frame.append(("state", None, store, agent, None, added))
+        elif op in ("context", "context_keep") and args[0] is not None:
+            item = args[0]
+            if air._deferred:
+                _note_deferred(air._deferred, air._contexts, (key, item))
+            for frame in active.values():
+                frame.append(("context_keep", key, item))
+
+
+def _propagate_post(air, post):
+    stores = {id(store): store for store in _shared_stores(air)}
+    events = []
+    for (store_id, key), value in post.items():
+        if store_id == id(air._contexts):
+            events.append(("context_keep", *key))
+        else:
+            store = stores[store_id]
+            added = value if store is air._sticky else None
+            events.append(("state", None, store, key, None, added))
+    _propagate_deferred(air, events)
 
 
 def _deferred_keep(air, snap, post):
@@ -117,6 +149,67 @@ def _restore_value(store, agent, old, added, kept):
         dict.__setitem__(store, agent, old)
 
 
+def _restore_frame(board, frame, air, keep=None):
+    from recursion_core.fleet.blackboard import BlackboardError
+
+    # Compare positions as well as ids: a subsequent quarantine cannot
+    # invalidate an earlier discovery from a committed row.
+    backwards = range(len(frame) - 1, -1, -1)
+    inserted = {frame[i][1] for i in backwards if frame[i][0] == "inserted"}
+    writes = {frame[i][1]: i for i in backwards if frame[i][0] in ("inserted", "db_taint", "quarantine")}
+    for i, (op, key, *_) in enumerate(frame):
+        if op == "db_taint":
+            with suppress(sqlite3.Error):
+                for child in board.descendants(key):
+                    writes[child] = min(writes.get(child, len(frame)), i)
+    keep = {} if keep is None else dict(keep)
+    masks, retained = {}, []
+    for i in backwards:
+        op, key, *args = frame[i]
+        if op == "context_keep":
+            keep[id(air._contexts), (key, args[0])] = 1
+            retained.append(frame[i])
+        elif op in ("reader", "context"):
+            # Only an aborted insert frees its row id. For shared contexts,
+            # args[1] protects prior membership and keep protects later reads.
+            mapping = board._readers if op == "reader" else air._contexts
+            row = key if op == "reader" else args[0]
+            bucket = mapping.get(key)
+            if bucket is not None and row in inserted and (
+                    op == "reader" or (not args[1] and (id(mapping), (key, row)) not in keep)):
+                bucket.discard(args[0])
+            if bucket is not None and not bucket and (op == "reader" or row is None):
+                del mapping[key]
+            elif row not in inserted:
+                if op == "context" and row is not None and (bucket is None or row not in bucket):
+                    set.add(mapping._ensure(key), row)
+                retained.append(frame[i])
+        elif op in ("state", "quarantine"):
+            store, agent, old, added = args
+            slot = id(store), agent
+            if i < writes.get(key, len(frame)):
+                # Preserve even an external reassertion of a provisional bit.
+                keep[slot] = keep.get(slot, 0) | (added or 0)
+                retained.append(frame[i])
+                continue
+            if op == "state" and isinstance(store, dict) and isinstance(key, int) and key not in inserted:
+                # A surviving row can still carry labels from other ancestors.
+                if key not in masks:
+                    masks[key] = 0
+                    with suppress(BlackboardError, sqlite3.Error):
+                        masks[key] = board.effective_taint(key)
+                committed = masks[key]
+                if committed and (added is not None or store is air._discovered):
+                    keep[slot] = keep.get(slot, 0) | committed
+                    retained.append((op, key, store, agent, old, committed if added is not None else None))
+            _restore_value(store, agent, old, added, keep.get(slot))
+    if board._depth > 1:
+        # Preserve chronological order for another rollback at the parent level.
+        board._undo[-2].extend(reversed(retained))
+    elif retained:
+        _propagate_deferred(air, retained, board)
+
+
 def _track_airlock(air):
     # Install once under the airlock lock. The innermost board owns joint
     # mutations, even when two boards share an airlock on the same thread.
@@ -131,8 +224,10 @@ def _track_airlock(air):
             self.agent = agent
 
         def add(self, item):
-            if stack and item not in self:
-                stack[-1]._undo[-1].append(("context", self.agent, item))
+            if stack:
+                stack[-1]._undo[-1].append(("context", self.agent, item, item in self))
+            elif deferred:
+                _note_deferred(deferred, air._contexts, (self.agent, item))
             super().add(item)
 
         def update(self, items):
@@ -140,6 +235,9 @@ def _track_airlock(air):
                 self.add(item)
 
     class Contexts(dict):
+        def _ensure(self, agent):
+            return super().setdefault(agent, ContextIds((), agent))
+
         def setdefault(self, agent, default):
             if stack and agent not in self:
                 stack[-1]._undo[-1].append(("context", agent, None))
@@ -221,7 +319,20 @@ class TaintAirlock:
             attached = getattr(blackboard, "_airlock", None)
             other = attached if isinstance(attached, TaintAirlock) else None
             with _ordered_airlocks(self, other), blackboard.transaction():
-                yield
+                if attached is self or not (stack := getattr(self, "_bb_stack", None)):
+                    yield
+                    return
+                # The tracking containers close over this list. Suspend all local
+                # owners in place and preserve writes from the unrelated board.
+                saved, post = stack[:], {}
+                stack.clear()
+                self._deferred.append(post)
+                try:
+                    yield
+                finally:
+                    self._deferred[:] = [p for p in self._deferred if p is not post]
+                    stack[:] = saved
+                    _propagate_post(self, post)
 
     def record_context_read(self, agent_id, entry_id, *, blackboard=None):
         with self._joint(blackboard):

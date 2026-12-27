@@ -3,6 +3,7 @@
 import sqlite3
 import threading
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 from recursion_core.fleet import blackboard as bb
@@ -155,21 +156,14 @@ class DeferredRecoveryTests(unittest.TestCase):
         writer = board.issue_lease("agent:writer")
         return board.append("fact", writer.author, {}, taint_labels=labels, lease=writer)
 
-    def stick(self, board, *, reader=None, repeat=False, quarantine=False):
-        reader = reader or self.reader
+    @contextmanager
+    def defer_rollback(self, board):
         statements = []
         board.conn.set_trace_callback(statements.append)
         try:
             with self.assertRaises(sqlite3.OperationalError) as caught, board.transaction():
                 with board.transaction():
-                    item = self.fact(board, 8)
-                    board.read_since(reader=reader)
-                    if repeat:
-                        self.fact(board, 4)
-                        board.read_since(item, reader=reader)
-                    if quarantine:
-                        self.x.quarantine_tainted_entry(
-                            board, item, labels=8, system_lease=board.issue_lease("host:security"))
+                    yield
                     board.conn.set_progress_handler(lambda: statements[-1].startswith("ROLLBACK"), 1)
                     raise Abort
         finally:
@@ -181,6 +175,18 @@ class DeferredRecoveryTests(unittest.TestCase):
         self.assertTrue(board.conn.in_transaction)
         self.assertEqual((board._depth, board._undo, board._owner), (0, [], None))
         self.assertEqual(len(board._deferred_undo), 1)
+
+    def stick(self, board, *, reader=None, repeat=False, quarantine=False):
+        reader = reader or self.reader
+        with self.defer_rollback(board):
+            item = self.fact(board, 8)
+            board.read_since(reader=reader)
+            if repeat:
+                self.fact(board, 4)
+                board.read_since(item, reader=reader)
+            if quarantine:
+                self.x.quarantine_tainted_entry(
+                    board, item, labels=8, system_lease=board.issue_lease("host:security"))
         self.assertTrue(board._agent_taint[reader] & 8)
         if board._airlock is not None:
             self.assertEqual(self.x._bb_stack, [])
@@ -199,6 +205,378 @@ class DeferredRecoveryTests(unittest.TestCase):
             self.x.check_egress(self.reader, channel="tool", target_ref="sink", blackboard=board)
         self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
         self.assertEqual(caught.exception.detail, air.E_AIRLOCK_SECURITY_CARD_REQUIRED)
+
+    def read_fact(self, board, labels):
+        item = self.fact(board, labels)
+        board.read_since(item - 1, reader=self.reader)
+        return item
+
+    def assert_sibling_taint(self, aborted, labels):
+        self.assertEqual(self.x.agent_taint(self.reader), labels)
+        self.assertEqual(self.x._discovered[self.reader], self.now)
+        self.assertNotIn(self.reader, aborted._agent_taint)
+        self.assert_denied()
+
+    def test_reentry_under_sibling_rejected_before_savepoint(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        b, x, h = self.b, self.x, self.reader
+        with a.transaction():
+            self.assertEqual(self.read_fact(a, 8), 1)
+            sp, frame = a._sp, a._undo[-1][:]
+            statements = []
+            with self.assertRaises(bb.BlackboardError) as caught, b.transaction():
+                self.assertEqual(self.read_fact(b, 2), 1)
+                self.assertEqual(x.agent_taint(h), 10)
+                a.conn.set_trace_callback(statements.append)
+                try:
+                    with a.transaction():
+                        self.fail("re-entered a under b")
+                finally:
+                    a.conn.set_trace_callback(None)
+                    self.assertEqual(x._bb_stack, [a, b])
+            self.assertEqual(caught.exception.code, bb.E_BB_SCHEMA)
+            self.assertEqual(caught.exception.detail, "cannot re-enter board under sibling transaction")
+            self.assertEqual(statements, [])
+            self.assertEqual((a._sp, a._depth, a._undo, x._bb_stack), (sp, 1, [frame], [a]))
+            self.assertFalse(b.conn.in_transaction)
+            self.assertEqual((b._depth, b._owner, b._undo, b._deferred_undo), (0, None, [], []))
+            self.assertEqual((b.read_since(), b._readers, b._agent_taint), ([], {}, {}))
+            self.assertEqual(x.agent_taint(h), 8)
+        self.assertEqual((a.effective_taint(1), a._agent_taint[h], x.agent_taint(h)), (8, 8, 8))
+        self.assertEqual((x._contexts, x._bb_stack), ({h: {1}}, []))
+        self.assert_denied()
+
+    def test_savepoints_require_only_the_top_of_their_own_airlock(self):
+        x, b = self.x, self.b
+        a = self.enterContext(bb.Blackboard(airlock=x))
+        c = self.enterContext(bb.Blackboard(airlock=x))
+        y = air.TaintAirlock()
+        other = self.enterContext(bb.Blackboard(airlock=y))
+        with a.transaction():
+            with a.transaction():
+                self.assertEqual(x._bb_stack, [a, a])
+                self.fact(a, 1)
+            with b.transaction():
+                with b.transaction():
+                    self.assertEqual(x._bb_stack, [a, b, b])
+                    self.fact(b, 2)
+                with c.transaction():
+                    self.assertEqual(x._bb_stack, [a, b, c])
+                    self.fact(c, 4)
+            with other.transaction(), a.transaction():
+                self.assertEqual((x._bb_stack, y._bb_stack), ([a, a], [other]))
+                self.fact(a, 8)
+        self.assertEqual((x._bb_stack, y._bb_stack), ([], []))
+        for board, labels in ((a, [1, 8]), (b, [2]), (c, [4]), (other, [])):
+            self.assertEqual([row["taint_labels"] for row in board.read_since()], labels)
+            self.assertEqual((board._depth, board._owner, board._undo), (0, None, []))
+            self.assertFalse(board.conn.in_transaction)
+
+    def test_aborted_outer_error_takes_precedence_over_sibling_reentry(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(bb.BlackboardError) as outer, a.transaction():
+            a.conn.rollback()
+            with self.b.transaction(), self.assertRaises(bb.BlackboardError) as inner, a.transaction():
+                self.fail("entered an aborted transaction")
+            self.assertEqual(inner.exception.detail, "outer transaction aborted")
+        self.assertEqual(outer.exception.detail, "outer transaction aborted")
+
+    def assert_retroactive_taint_denied(self):
+        b, x, h = self.b, self.x, self.reader
+        self.assertEqual((b.readers_of(1), x._contexts), ((h,), {h: {1}}))
+        self.assertEqual(b.agent_taint(h), 0)
+        b.record_taint(1, 1, lease=b.issue_lease("host:security"))
+        self.assert_denied(b)
+        self.assertEqual((x._contexts, x.agent_taint(h)), ({h: {1}}, 1))
+
+    def test_colliding_sibling_read_preserves_retroactive_taint(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.fact(self.b, 0), 1)
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 0), 1)
+            with self.b.transaction():
+                self.b.read_since(0, reader=self.reader)
+            raise Abort
+        self.assert_retroactive_taint_denied()
+
+    def test_colliding_sibling_read_survives_savepoint_and_parent_rollback(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.fact(self.b, 0), 1)
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 0), 1)
+            with self.assertRaises(Abort), a.transaction():
+                self.b.read_since(0, reader=self.reader)
+                raise Abort
+            raise Abort
+        self.assert_retroactive_taint_denied()
+
+    def test_preexisting_context_survives_colliding_insert_rollback(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.read_fact(self.b, 0), 1)
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 0), 1)
+            raise Abort
+        self.assert_retroactive_taint_denied()
+
+    def test_deferred_rollback_preserves_colliding_sibling_read(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.fact(self.b, 0), 1)
+        self.assertEqual(self.stick(a), 1)
+        with self.b.transaction():
+            self.b.read_since(0, reader=self.reader)
+        self.recover(a)
+        self.assertEqual(self.x._contexts, {self.reader: {1}})
+        self.assertEqual(self.x.agent_taint(self.reader), 0)
+
+    def test_two_deferred_provisional_reads_release_shared_context(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        for board in (a, self.b):
+            with self.defer_rollback(board):
+                self.assertEqual(self.read_fact(board, 0), 1)
+        self.assertEqual(self.x._contexts, {self.reader: {1}})
+        self.recover(a, pending=1)
+        self.assertEqual(self.x._contexts, {})
+        self.recover(self.b)
+        self.assertEqual(self.x._contexts, {})
+
+    def test_second_deferred_rollback_restores_committed_read(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.fact(self.b, 0), 1)
+        with self.defer_rollback(a):
+            self.assertEqual(self.read_fact(a, 0), 1)
+        with self.defer_rollback(self.b):
+            self.b.read_since(reader=self.reader)
+            self.assertEqual(self.fact(self.b, 0), 2)
+        self.recover(a, pending=1)
+        self.assertEqual(self.x._contexts, {})
+        with a.transaction(), self.b.transaction():
+            self.assertNotIn("context", [op for op, *_ in a._undo[-1]])
+            self.assertEqual(self.b.read_since(1), [])
+        self.assertEqual((self.b._deferred_undo, self.x._deferred), ([], []))
+        self.assert_retroactive_taint_denied()
+
+    def test_deferred_rollback_preserves_direct_context_reassertion(self):
+        item = self.stick(self.b)
+        self.x.record_context_read(self.reader, item)
+        self.recover(self.b)
+        self.assertEqual(self.x._contexts, {self.reader: {item}})
+
+    def test_repeated_provisional_reads_and_aborted_sibling_do_not_pin_context(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 0), 1)
+            with a.transaction():
+                a.read_since(reader=self.reader)
+            with self.assertRaises(Abort), self.b.transaction():
+                self.assertEqual(self.read_fact(self.b, 0), 1)
+                raise Abort
+            self.assertEqual(self.x._contexts, {self.reader: {1}})
+            raise Abort
+        self.assertEqual((self.x._contexts, a._readers, self.b._readers), ({}, {}, {}))
+
+    def check_cross_airlock_quarantine(self, overlap):
+        a, x, h = self.b, self.x, self.reader
+        y = air.TaintAirlock()
+        b2 = self.enterContext(bb.Blackboard(airlock=y))
+        self.assertEqual(self.read_fact(b2, 0), 1)
+        host = a.issue_lease("host:security")
+        if not overlap:
+            self.assertEqual(self.fact(a, 0), 1)
+        with self.assertRaises(Abort), a.transaction():
+            if overlap:
+                self.assertEqual(self.read_fact(a, 0), 1)
+                x.quarantine_tainted_entry(a, 1, labels=2, system_lease=host)
+                self.assertTrue(x.is_fenced(h))
+                self.assertEqual((x._quarantined[1], x.agent_taint(h)), (2, 2))
+            else:
+                a.record_taint(1, 2, lease=host)
+            self.now += 10
+            x.quarantine_tainted_entry(b2, 1, labels=8, system_lease=b2.issue_lease("host:security"))
+            self.assertEqual((x._bb_stack, y._bb_stack, x._deferred), ([a], [], []))
+            raise Abort
+        self.assertEqual((a._agent_taint, a._fenced, x._bb_stack), ({}, set(), []))
+        self.assertEqual(b2.effective_taint(1), 8)
+        self.assertTrue(x.is_fenced(h))
+        self.assertEqual(x._quarantined, {1: 8})
+        self.assertEqual(x._contexts, {h: {1}})
+        self.assertEqual((x.agent_taint(h), x._discovered[h]), (8, self.now))
+        with self.assertRaises(air.TaintAirlockError) as caught:
+            x.check_turn(h)
+        self.assertEqual(caught.exception.code, air.E_AIRLOCK_FENCED)
+        self.assert_denied()
+
+    def test_cross_airlock_quarantine_survives_unrelated_taint_rollback(self):
+        self.check_cross_airlock_quarantine(overlap=False)
+
+    def test_cross_airlock_quarantine_survives_overlapping_quarantine_rollback(self):
+        self.check_cross_airlock_quarantine(overlap=True)
+
+    def test_failed_cross_airlock_call_restores_stack_and_pending_recovery(self):
+        x, h = self.x, self.reader
+        a = self.enterContext(bb.Blackboard(airlock=x))
+        other = self.enterContext(bb.Blackboard(airlock=air.TaintAirlock()))
+        self.stick(self.b)
+        pending, = x._deferred
+        stack = x._bb_stack
+        with a.transaction():
+            with self.assertRaises(bb.BlackboardError):
+                x.record_context_read(h, 1, blackboard=other)
+            self.assertIs(x._bb_stack, stack)
+            self.assertEqual(stack, [a])
+            remaining, = x._deferred
+            self.assertIs(remaining, pending)
+            x.ingest_untrusted(h, 2)
+        self.recover(self.b)
+        self.assert_sibling_taint(self.b, 2)
+
+    def test_interrupt_during_propagation_preserves_committed_read_and_fence(self):
+        b, x, h = self.b, self.x, self.reader
+        with mock.patch.object(bb, "_propagate_deferred", side_effect=KeyboardInterrupt) as propagate:
+            with self.assertRaises(KeyboardInterrupt), b.transaction():
+                self.assertEqual(self.read_fact(b, 8), 1)
+                x.quarantine_tainted_entry(b, 1, labels=2, system_lease=b.issue_lease("host:security"))
+            propagate.assert_called_once_with(x, mock.ANY, b)
+        self.assertFalse(b.conn.in_transaction)
+        self.assertEqual((b._depth, b._owner, b._undo, b._source), (0, None, [], (None, None)))
+        self.assertEqual((b._deferred_undo, x._bb_stack, x._deferred), ([], [], []))
+        rows = b.conn.execute("SELECT labels FROM bb_taint WHERE entry_id=1 ORDER BY taint_id")
+        self.assertEqual(rows.fetchall(), [(8,), (2,)])
+        self.assertEqual((b._readers, x._contexts), ({1: {h}}, {h: {1}}))
+        self.assertEqual((x._sticky[h], x._discovered[h], x._fenced), (10, self.now, {h}))
+        self.assertEqual((b._agent_taint[h], b._fenced, x._quarantined), (10, {h}, {1: 10}))
+        self.assert_denied(b)
+
+    def test_active_rollback_preserves_sibling_ingest(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            self.assertEqual(self.x.agent_taint(self.reader), 8)
+            self.now += 10
+            with self.b.transaction():
+                self.x.ingest_untrusted(self.reader, 2)
+            self.assertEqual(self.x.agent_taint(self.reader), 10)
+            raise Abort
+        self.assert_sibling_taint(a, 2)
+
+    def test_active_rollback_preserves_same_bit_sibling_ingest(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            with self.b.transaction():
+                self.x.ingest_untrusted(self.reader, 8)
+            raise Abort
+        self.assert_sibling_taint(a, 8)
+
+    def test_active_rollback_preserves_same_bit_read_with_colliding_row_id(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 8), 1)
+            with self.b.transaction():
+                self.assertEqual(self.read_fact(self.b, 8), 1)
+            raise Abort
+        self.assert_sibling_taint(a, 8)
+
+    def test_active_rollback_preserves_sibling_quarantine_and_fence(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        b, x, h = self.b, self.x, self.reader
+        self.assertEqual(self.read_fact(b, 0), 1)
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 0), 1)
+            x.quarantine_tainted_entry(a, 1, labels=8, system_lease=a.issue_lease("host:security"))
+            self.assertIn(h, a._fenced)
+            self.assertEqual(x._quarantined[1], 8)
+            x.quarantine_tainted_entry(b, 1, labels=2, system_lease=b.issue_lease("host:security"))
+            raise Abort
+        self.assertEqual(x._quarantined[1], 2)
+        self.assertTrue(x.is_fenced(h))
+        self.assertNotIn(h, a._fenced)
+        self.assert_sibling_taint(a, 2)
+
+    def test_sibling_commit_survives_inner_and_outer_rollback(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            with self.assertRaises(Abort), a.transaction():
+                self.read_fact(a, 4)
+                with self.b.transaction():
+                    self.x.ingest_untrusted(self.reader, 2)
+                raise Abort
+            self.assertEqual(self.x.agent_taint(self.reader), 10)
+            raise Abort
+        self.assert_sibling_taint(a, 2)
+
+    def test_sibling_savepoint_propagates_on_outer_commit(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            with self.b.transaction():
+                with self.b.transaction():
+                    self.read_fact(self.b, 2)
+            raise Abort
+        self.assert_sibling_taint(a, 2)
+
+    def test_sibling_savepoint_does_not_propagate_on_outer_abort(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            with self.assertRaises(Abort), self.b.transaction():
+                with self.b.transaction():
+                    self.read_fact(self.b, 2)
+                self.assertEqual(self.x.agent_taint(self.reader), 10)
+                raise Abort
+            self.assertEqual(self.x.agent_taint(self.reader), 8)
+            raise Abort
+        self.assertEqual(self.x.agent_taint(self.reader), 0)
+        self.assertNotIn(self.reader, self.x._discovered)
+        self.assertTrue(self.x.check_egress(self.reader, channel="tool", target_ref="sink", blackboard=None))
+
+    def test_sibling_provisional_reads_roll_back_while_first_board_commits(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        b, x, h = self.b, self.x, self.reader
+        with a.transaction():
+            self.read_fact(a, 8)
+            committed_at = self.now
+            for labels in (2, 8):
+                with self.subTest(labels=labels):
+                    self.now += 10
+                    with self.assertRaises(Abort), b.transaction():
+                        self.read_fact(b, labels)
+                        self.assertEqual(x.agent_taint(h), 8 | labels)
+                        self.assertEqual(x._discovered[h], self.now)
+                        raise Abort
+                    self.assertEqual(x.agent_taint(h), 8)
+                    self.assertEqual(x._discovered[h], committed_at)
+                    self.assertNotIn(h, b._agent_taint)
+        self.assertEqual((a._agent_taint[h], x.agent_taint(h)), (8, 8))
+        self.assert_denied()
+
+    def test_aborted_sibling_read_of_committed_row_survives_active_rollback(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        self.assertEqual(self.fact(self.b, 2), 1)
+        with self.assertRaises(Abort), a.transaction():
+            self.assertEqual(self.read_fact(a, 8), 1)
+            self.now += 10
+            with self.assertRaises(Abort), self.b.transaction():
+                self.b.read_since(reader=self.reader)
+                raise Abort
+            self.assertEqual(self.x.agent_taint(self.reader), 10)
+            raise Abort
+        self.assert_sibling_taint(a, 2)
+
+    def test_third_board_commit_survives_both_active_rollbacks(self):
+        a = self.enterContext(bb.Blackboard(airlock=self.x))
+        c = self.enterContext(bb.Blackboard(airlock=self.x))
+        with self.assertRaises(Abort), a.transaction():
+            self.read_fact(a, 8)
+            with self.assertRaises(Abort), self.b.transaction():
+                self.read_fact(self.b, 4)
+                with c.transaction():
+                    self.x.ingest_untrusted(self.reader, 2)
+                raise Abort
+            self.assertEqual(self.x.agent_taint(self.reader), 10)
+            self.assertNotIn(self.reader, self.b._agent_taint)
+            raise Abort
+        self.assert_sibling_taint(a, 2)
 
     def test_distinct_airlock_and_board_bits_preserve_new_discovery(self):
         b, x, h = self.b, self.x, self.reader

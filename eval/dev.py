@@ -78,6 +78,10 @@ def main(argv=None) -> int:
     parser.add_argument("--tmp-base", type=Path, default=scratch_mod.DEFAULT_TMP_BASE)
     parser.add_argument("--xdg-base", type=Path, default=scratch_mod.DEFAULT_XDG_BASE)
     args = parser.parse_args(argv)
+    if sys.platform == "win32":
+        print("refused: eval.dev requires POSIX scratch directories and process management; use Linux or WSL",
+              file=sys.stderr)
+        return 2
     if args.command == "pin":
         pin(args.tmp_base, args.xdg_base)
         print(f"pinned {MANIFEST}")

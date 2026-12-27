@@ -374,9 +374,12 @@ class _CoalescedStdoutFlusher:
             self._thread = worker
         return True
 
+    def _next_deadline_locked(self) -> float:
+        return min(self._last_ts + self._quiet_s, self._first_ts + self._max_wait_s)
+
     def _batch_ready_locked(self, now: float) -> bool:
         return bool(self._drain_waiters or self._closed or self._count >= self._batch_size
-                    or now - self._last_ts >= self._quiet_s or now - self._first_ts >= self._max_wait_s)
+                    or now >= self._next_deadline_locked())
 
     def _run(self) -> None:
         try:
@@ -401,7 +404,7 @@ class _CoalescedStdoutFlusher:
                     if self._batch_ready_locked(now):
                         if self._yield_to_publish_locked(now): continue
                         break
-                    self._cond.wait(max(0.0, min(self._last_ts + self._quiet_s, self._first_ts + self._max_wait_s) - now))
+                    self._cond.wait(self._next_deadline_locked() - now)
             with self._write_lock:  # taken only after the wait above: never held while sleeping
                 with self._cond:
                     if self._thread is not me: return

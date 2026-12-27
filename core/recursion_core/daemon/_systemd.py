@@ -237,8 +237,11 @@ class SystemdUserManager:
             return None
         directory = self.cgroup_root / group.lstrip('/')
         live = self._recorded_cgroup_live(directory, group)
-        if live is not True or not self._kill_recorded_cgroup(directory, group):
+        if live is not True:
             return None if live is None else not live
+        method = self._kill_recorded_cgroup(directory, group)
+        if not method:
+            return False
         clock = _override("time", time)
         deadline = clock.monotonic() + self.recorded_kill_wait_s
         while True:
@@ -247,6 +250,9 @@ class SystemdUserManager:
                 return True
             if clock.monotonic() >= deadline:
                 return None if live is None else False
+            if live and method == 'pidfd':
+                # A member can fork between the subtree read and signal delivery.
+                self._kill_members(directory, group)
             clock.sleep(0.05)
 
     def _identity_matches(self, info, identity):
@@ -456,7 +462,7 @@ class SystemdUserManager:
         return self._process_still_live({}, group)
 
     def _kill_recorded_cgroup(self, directory, group):
-        """SIGKILL what is in the recorded cgroup. True when any kill was delivered."""
+        """Return the kill method used, or None if no signal was delivered."""
         try:
             fd = os.open(directory / 'cgroup.kill', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError:
@@ -464,11 +470,14 @@ class SystemdUserManager:
         if fd is not None:
             try:
                 os.write(fd, b'1')
-                return True
+                return 'cgroup.kill'
             except OSError:
                 pass  # fall back to the pids
             finally:
                 os.close(fd)
+        return 'pidfd' if self._kill_members(directory, group) else None
+
+    def _kill_members(self, directory, group):
         walked = self._subtree(directory)
         delivered = False
         for pid in (walked[0] if walked else ()):
@@ -549,6 +558,8 @@ class SystemdUserManager:
             events = (self.cgroup_root / group.lstrip('/') / 'cgroup.events').read_text()
             populated = dict(line.split() for line in events.splitlines()).get('populated')
             if populated == '0':
+                if props.get('Job', '') not in ('', '0') or props.get('ActiveState') in ('activating', 'reloading'):
+                    return 'unknown'
                 if self._process_still_live(props, group) is not False:
                     return 'unknown'
                 return 'empty'

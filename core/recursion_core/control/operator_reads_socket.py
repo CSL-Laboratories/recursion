@@ -121,9 +121,18 @@ def _non_finite(name):
     raise ValueError(f"non_finite: {name}")
 
 
+_STRICT_DECODER = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_non_finite, parse_float=_finite)
+
+
 def _strict_loads(text):
     """One JSON line, strictly (standard library only, like the rest of this module): a repeated key, a non-finite
     number and a lone surrogate are refused as not JSON, never repaired into a request or a reply."""
+    # An ASCII line without Unicode escapes cannot decode to a surrogate.
+    # Keep the original encoder depth check on potentially deep trees. Counting
+    # opening delimiters overestimates nesting, including delimiters in strings.
+    if (type(text) is str and text.isascii() and "\\u" not in text
+            and (len(text) < 128 or text.count("[") + text.count("{") < 128)):
+        return _STRICT_DECODER.decode(text)
     value = json.loads(text, object_pairs_hook=_unique, parse_constant=_non_finite, parse_float=_finite)
     json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError here
     return value

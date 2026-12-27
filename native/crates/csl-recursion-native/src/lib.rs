@@ -95,6 +95,7 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_ring::NativeLease>()?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_parse_strict, m)?)?;
+    m.add_function(wrap_pyfunction!(py_jcs::jcs_verify_and_hash, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::cbor_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::ed25519_verify_strict, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::mldsa65_verify, m)?)?;

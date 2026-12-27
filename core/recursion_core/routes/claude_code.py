@@ -129,6 +129,10 @@ _SWITCH_ON = ("1", "true", "yes", "on")
 # anthropics/claude-code#50518. Retrieved 2026-11-09. The two family windows are per model family;
 # every other listed type, and any type not listed, is the login's window.
 _MODEL_FAMILY = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+_ERROR_SUBTYPES = frozenset((
+    "success", "error", "error_during_execution", "error_max_turns",
+    "error_max_budget_usd", "error_max_structured_output_retries",
+))
 USAGE_SOURCE = "claude.result"  # the envelope whose usage is read (see the module text)
 # The result envelope's usage fields, by the recorded fixture's own names (engines/fixtures/claude_code; each
 # is pinned against that file by routes/tests/test_usage_claude_code_recorded.py).
@@ -460,10 +464,14 @@ def _classify_result(rid: str, msg: dict, limit: dict | None, events: list, mode
     if limit is not None:
         return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="typed limit")
     # Auth error names and api_error_status are unverified field names.
-    if msg.get("error") in ("authentication_failed", "oauth_token_expired") or msg.get("api_error_status") == 401:
-        return c.result(rid, c.AUTH_FAILED, events=events, detail=str(msg.get("error") or "401"))
+    err = msg.get("error")
+    if err in ("authentication_failed", "oauth_token_expired") or msg.get("api_error_status") == 401:
+        detail = err if err in ("authentication_failed", "oauth_token_expired") else "401"
+        return c.result(rid, c.AUTH_FAILED, events=events, detail=detail)
     text = msg.get("result")
     errors = msg.get("errors")
     if c.sounds_like_quota(text) or any(c.sounds_like_quota(e) for e in (errors if isinstance(errors, list) else []) if isinstance(e, str)):
         return c.result(rid, c.SHORT_FAULT, events=events, detail=f"untyped quota-like text on {model}")
-    return c.result(rid, c.ENGINE_ERROR, events=events, detail=str(scalar(msg.get("subtype")) or "error"))
+    sub = msg.get("subtype")
+    detail = sub if type(sub) is str and sub in _ERROR_SUBTYPES else "error"
+    return c.result(rid, c.ENGINE_ERROR, events=events, detail=detail)

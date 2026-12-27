@@ -5,13 +5,11 @@ Stages, each reporting findings the developer sees (Q16 accept item 2):
 * ``verify``: manifest bytes are canonical and well formed; the artifact bytes match the
   manifest's SHA-256; the signature is classified signed or unsigned against this install's trusted list,
   a finding by default (``CLASSIFY_ONLY``); ``load()`` enforces an explicit ``signature_policy``, ``doctor()`` never.
-* ``admit``: requested & granted permissions, bound to digest and key; no reserved
-  (effect-owner) credential or destination; process, network and install-script grants
-  reported.
+* ``admit`` checks grants against the digest and key, refuses reserved destinations and
+  credentials, and reports process, network and install-script grants.
 * ``stage``: the artifact compiles.
-* ``active``: the artifact runs in the daemon's process. After *every* load, including
-  one that raised, the loader reads ``sys._is_gil_enabled()``; if the GIL is on, the
-  core is poisoned and refuses every later load and every effect until restart.
+* ``active`` runs in the daemon. After every load attempt, even on error, the loader checks
+  ``sys._is_gil_enabled()``. An enabled GIL poisons the core until restart.
 
 What this does **not** do: contain the plugin. Plugin code runs as ordinary Python in
 the daemon's interpreter, with the daemon's uid. It can import ``gc``, walk to any core
@@ -616,7 +614,9 @@ class PluginLoader:
         try:
             self._verify_admit(manifest_bytes, signature, artifact, registry_label, findings, package_dir)
         except Refused as exc:
-            findings.append(_finding(findings[-1]["stage"] if findings else "verify", exc.code, "refuse", exc.detail))
+            stage = "admit" if exc.code in ("reserved_destination", "reserved_credential", "grant_unbound") else (
+                findings[-1]["stage"] if findings else "verify")
+            findings.append(_finding(stage, exc.code, "refuse", exc.detail))
         return findings
 
     def _verify_admit(self, manifest_bytes, signature, artifact, registry_label, findings, package_dir, *, enforce_policy=False):

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib, inspect, io, json, os
-import selectors, subprocess, threading, time
+import hashlib, inspect, io, json, os, selectors, subprocess, threading, time
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -300,19 +299,21 @@ _WIN_PEEK, _WIN_PEEK_LOCK = None, threading.Lock()
 
 def _win_peek():
     global _WIN_PEEK
-    if _WIN_PEEK is None:
-        with _WIN_PEEK_LOCK:
-            if _WIN_PEEK is None:
-                import ctypes, msvcrt
-                peek = ctypes.WinDLL("kernel32").PeekNamedPipe
-                peek.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p)
-                _WIN_PEEK = (ctypes, msvcrt, peek)
-    return _WIN_PEEK
+    if os.name != "nt": return None
+    import ctypes
+    if not hasattr(ctypes, "WinDLL"): return None
+    with _WIN_PEEK_LOCK:
+        if _WIN_PEEK is None:
+            import msvcrt
+            peek = ctypes.WinDLL("kernel32").PeekNamedPipe
+            peek.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p)
+            _WIN_PEEK = (ctypes, msvcrt, peek)
+        return _WIN_PEEK
 
 
 def _drain_fds(fds, stop, deadline, win_peek=None):
-    if os.name == "nt":
-        ctypes, msvcrt, peek = win_peek or _win_peek()
+    if (api := win_peek or _win_peek()) is not None:
+        ctypes, msvcrt, peek = api
         avail, active = ctypes.c_uint32(), set(fds)
         while active and not stop.is_set() and (rem := deadline - time.monotonic()) > 0:
             progress = False

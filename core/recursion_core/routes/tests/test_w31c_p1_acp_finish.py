@@ -1,5 +1,6 @@
 """Real ACP pipes must keep flowing after the terminal frame."""
 
+import ctypes
 import errno
 import gc
 import io
@@ -15,6 +16,7 @@ from contextlib import contextmanager
 from unittest import mock
 
 from recursion_core.fleet import wire_admission as wire
+from recursion_core.routes import acp_adapter
 from recursion_core.routes.acp_adapter import AcpAdapter, AcpSession, _drain_fds
 
 
@@ -111,6 +113,27 @@ class AcpFinishTests(unittest.TestCase):
 
     def test_large_stdout_and_stderr_after_stdin_eof(self):
         self.complete("after_eof")
+
+    def test_win_peek_requires_native_windows(self):
+        with mock.patch.object(acp_adapter, "_WIN_PEEK", None):
+            with mock.patch.object(os, "name", "posix"), mock.patch.object(ctypes, "WinDLL", create=True):
+                self.assertIsNone(acp_adapter._win_peek())
+            with mock.patch.object(os, "name", "nt"), mock.patch.dict(sys.modules, ctypes=object()):
+                self.assertIsNone(acp_adapter._win_peek())
+
+    @unittest.skipIf(hasattr(ctypes, "WinDLL"), "requires POSIX pipes")
+    def test_simulated_windows_drains_with_selector(self):
+        with running_session("after_eof") as (adapter, session):
+            self.assertTrue(list(adapter.events(session))[-1].is_terminal)
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(acp_adapter, "_WIN_PEEK", None),
+                mock.patch.object(selectors, "DefaultSelector", wraps=selectors.DefaultSelector) as factory,
+                mock.patch("builtins.__import__", wraps=__import__) as imports,
+            ):
+                self.assertEqual(adapter.finish(session), SUCCESS)
+            factory.assert_called_once_with()
+            self.assertNotIn("msvcrt", [call.args[0] for call in imports.call_args_list])
 
     def test_large_stdout_with_terminal_before_stdin_eof(self):
         self.complete("immediate")

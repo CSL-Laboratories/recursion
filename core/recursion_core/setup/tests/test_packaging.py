@@ -93,7 +93,8 @@ class PyprojectTests(unittest.TestCase):
                                               "recursiond": "recursion_core._entrypoints:main",
                                               "recursion-control": "recursion_core.control.__main__:main"})
         self.assertEqual(project["dependencies"], [])
-        self.assertEqual(project["optional-dependencies"], {"plugins": ["cryptography>=43"]})
+        self.assertEqual(project["optional-dependencies"],
+                         {"plugins": ["cryptography>=43"], "native": ["csl-recursion-native==0.1.0b1"]})
         self.assertEqual(project["requires-python"], ">=3.12")
         # PEP 639 licence metadata: an SPDX expression and the two files it rides with.
         self.assertEqual(project["license"], "Apache-2.0")
@@ -197,8 +198,9 @@ class BuiltWheelTests(unittest.TestCase):
         lines = metadata.splitlines()
         self.assertIn("Name: csl-recursion", lines)
         self.assertIn("Requires-Python: >=3.12", lines)
-        self.assertEqual([line for line in lines if line.startswith("Requires-Dist:")],
-                         ["Requires-Dist: cryptography>=43 ; extra == 'plugins'"])
+        self.assertEqual(sorted(line for line in lines if line.startswith("Requires-Dist:")),
+                         ["Requires-Dist: cryptography>=43 ; extra == 'plugins'",
+                          "Requires-Dist: csl-recursion-native==0.1.0b1 ; extra == 'native'"])
         self.assertEqual([line for line in lines if line.startswith(("License", "Classifier: License"))],
                          ["License-Expression: Apache-2.0", "License-File: LICENSE", "License-File: NOTICE"])
 

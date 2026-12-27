@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 from queue import SimpleQueue
 from unittest import mock
@@ -296,6 +297,74 @@ class RetractionTests(unittest.TestCase):
                         self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
                     else:
                         self.assertEqual(event.fenced_agents, ())
+
+
+class CommittedTaintTests(unittest.TestCase):
+    def interrupt_quarantine(self, lock, board, item, system):
+        with mock.patch.object(board, "append", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            lock.quarantine_tainted_entry(
+                board, item, labels=air.UNTRUSTED_WEB, system_lease=system, agent_contexts={"agent:a": (item,)},
+            )
+
+    def assert_tool_output(self, lock, board):
+        self.assertEqual(lock.agent_taint("agent:a"), air.TOOL_OUTPUT)
+        self.assertEqual(lock._sticky.keys(), lock._discovered.keys())
+        self.assertIn("agent:a", lock._discovered)
+        lock.restore(lock.snapshot())
+        for kwargs in ({}, {"blackboard": board}):
+            with self.assertRaises(air.TaintAirlockError) as caught:
+                lock.check_egress("agent:a", channel="tool", target_ref="export", **kwargs)
+            self.assertEqual(caught.exception.code, air.E_AIRLOCK_TAINTED_EGRESS)
+
+    def test_detached_quarantine_keeps_only_taint_committed_before_outer_transaction(self):
+        for ancestors in (False, True):
+            for abort in (False, True):
+                with self.subTest(ancestors=ancestors, abort=abort), bb.Blackboard() as board:
+                    lock = air.TaintAirlock()
+                    writer = board.issue_lease("agent:writer")
+                    system = board.issue_lease("host:security")
+                    item = target = board.append("fact", writer.author, {}, lease=writer, taint_labels=air.TOOL_OUTPUT)
+                    if ancestors:
+                        target = board.append("fact", writer.author, {}, lease=writer)
+                        item = board.append("result", writer.author, {}, lease=writer, parent_ids=(item, target))
+                    outcome = self.assertRaisesRegex(RuntimeError, "abort") if abort else nullcontext()
+                    with outcome, board.transaction():
+                        board.record_taint(target, air.UNTRUSTED_REPO, lease=writer)
+                        self.interrupt_quarantine(lock, board, item, system)
+                        if abort:
+                            raise RuntimeError("abort")
+                    expected = air.TOOL_OUTPUT if abort else air.TOOL_OUTPUT | air.UNTRUSTED_REPO
+                    self.assertEqual(board.agent_taint("agent:a"), expected)
+                    self.assert_tool_output(lock, board)
+
+    def check_matching_provisional_taint(self, lock, a, b):
+        writer = a.issue_lease("agent:writer")
+        system = b.issue_lease("host:security")
+        item = b.append("fact", system.author, {}, lease=system, taint_labels=air.TOOL_OUTPUT)
+        with self.assertRaisesRegex(RuntimeError, "abort"), a.transaction():
+            xa = a.append("fact", writer.author, {}, lease=writer, taint_labels=air.TOOL_OUTPUT)
+            a.read_since(xa - 1, reader="agent:a")
+            self.assertEqual(lock.agent_taint("agent:a"), air.TOOL_OUTPUT)
+            discovered = lock._discovered["agent:a"]
+            with mock.patch.object(lock, "_clock", return_value=discovered + 10):
+                self.interrupt_quarantine(lock, b, item, system)
+            raise RuntimeError("abort")
+        self.assertEqual(lock._bb_stack, [])
+        self.assertEqual(lock._deferred, [])
+        self.assert_tool_output(lock, b)
+        self.assertEqual(lock._discovered["agent:a"], discovered)
+
+    def test_matching_taint_survives_other_board_abort(self):
+        for b_attached in (False, True):
+            lock = air.TaintAirlock()
+            with (self.subTest(b_attached=b_attached), bb.Blackboard(airlock=lock) as a,
+                  bb.Blackboard(airlock=lock if b_attached else None) as b):
+                self.check_matching_provisional_taint(lock, a, b)
+
+    def test_matching_taint_survives_same_board_abort(self):
+        lock = air.TaintAirlock()
+        with bb.Blackboard(airlock=lock) as board:
+            self.check_matching_provisional_taint(lock, board, board)
 
 
 class SnapshotTests(unittest.TestCase):

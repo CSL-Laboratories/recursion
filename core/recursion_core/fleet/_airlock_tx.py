@@ -32,16 +32,46 @@ def _retain_detached(air, board, candidates):
 
     with board._lock:
         # A detached airlock cannot recheck these rows on an outer rollback.
-        dirty = {k for f in board._undo for op, k, *_ in f
-                 if op in ("inserted", "db_taint")} if board._depth else set()
+        if board._depth:
+            outer_inserted = {k for f in board._undo for op, k, *_ in f if op == "inserted"}
+            outer_taints = sum(1 for f in board._undo for op, *_ in f if op == "db_taint")
+            if outer_taints:
+                cutoff = 0
+                with suppress(sqlite3.Error):
+                    row = board.conn.execute(
+                        "SELECT taint_id FROM bb_taint ORDER BY taint_id DESC LIMIT 1 OFFSET ?",
+                        (outer_taints,),
+                    ).fetchone()
+                    if row is not None:
+                        cutoff = row[0]
+            else:
+                cutoff = None
+        else:
+            outer_inserted = set()
+            cutoff = None
         masks = {}
 
         def committed(item):
+            if item in outer_inserted:
+                return 0
             if item not in masks:
                 masks[item] = 0
                 with suppress(BlackboardError, sqlite3.Error):
-                    if not dirty or (item not in dirty and dirty.isdisjoint(board.ancestors(item))):
+                    if cutoff is None:
                         masks[item] = board.effective_taint(item)
+                    elif cutoff == 0:
+                        if board.conn.execute("SELECT 1 FROM bb_entry WHERE entry_id=?", (item,)).fetchone() is None:
+                            return 0
+                    else:
+                        for (mask,) in board.conn.execute(
+                            """WITH RECURSIVE a(id) AS (
+                                   SELECT entry_id FROM bb_entry WHERE entry_id=?
+                                   UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id)
+                               SELECT COALESCE(labels,0) FROM a
+                               LEFT JOIN bb_taint ON entry_id=a.id AND taint_id <= ?""",
+                            (item, cutoff),
+                        ):
+                            masks[item] |= mask
             return masks[item]
 
         for agent, items, ts in candidates:
@@ -53,16 +83,16 @@ def _retain_detached(air, board, candidates):
                 continue
             air._contexts.setdefault(agent, set()).update(kept_items)
             old = air._sticky.get(agent, 0)
-            if mask & ~old:
+            if mask & ~old or agent not in air._discovered:
                 if type(ts) is not int:
                     with suppress(Exception):
                         ts = air._clock()
                 if type(ts) is int:
                     air._sticky[agent] = old | mask
                     air._discovered[agent] = ts
-                    if deferred := getattr(air, "_deferred", None):
-                        _note_deferred(deferred, air._sticky, agent, mask)
-                        _note_deferred(deferred, air._discovered, agent)
+            if agent in air._discovered and (deferred := getattr(air, "_deferred", None)):
+                _note_deferred(deferred, air._sticky, agent, mask)
+                _note_deferred(deferred, air._discovered, agent)
 
 
 def _shared_stores(air):
@@ -152,7 +182,7 @@ def _restore_frame(board, frame, air, keep=None):
                     writes[child] = min(writes.get(child, len(frame)), i)
     keep = {} if keep is None else dict(keep)
     masks, retained = {}, []
-    kept_discovered: set[tuple[object, str]] = set()
+    kept_discovered: dict[tuple[object, str], bool] = {}
 
     def committed_mask(item):
         if item in inserted:
@@ -217,14 +247,22 @@ def _restore_frame(board, frame, air, keep=None):
                         committed |= committed_mask(item)
                 if air is not None and store is air._discovered:
                     if (key, agent) in kept_discovered:
-                        kept_discovered.discard((key, agent))
-                        keep[slot] = keep.get(slot, 0) | 1
-                        retained.append((op, key, store, agent, old, None))
+                        keep_new_ts = kept_discovered.pop((key, agent))
+                        if keep_new_ts:
+                            keep[slot] = keep.get(slot, 0) | 1
+                            retained.append((op, key, store, agent, old, None))
+                            _restore_value(store, agent, old, added, keep.get(slot))
+                        else:
+                            # Restore the prior timestamp before protecting it from earlier frames.
+                            _restore_value(store, agent, old, added, keep.get(slot))
+                            keep[slot] = keep.get(slot, 0) | 1
+                            retained.append((op, key, store, agent, old, None))
+                        continue
                 elif committed and added is not None:
                     keep[slot] = keep.get(slot, 0) | committed
                     retained.append((op, key, store, agent, old, committed))
-                    if air is not None and store is air._sticky and (committed & ~(old or 0)):
-                        kept_discovered.add((key, agent))
+                    if air is not None and store is air._sticky:
+                        kept_discovered[(key, agent)] = bool(committed & ~(old or 0))
             _restore_value(store, agent, old, added, keep.get(slot))
     if board._depth > 1:
         # Preserve chronological order for another rollback at the parent level.

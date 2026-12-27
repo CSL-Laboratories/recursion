@@ -215,7 +215,8 @@ def observe_cached_result(
     lstat_fn, read_fn, live_summary_fn,
 ):
     """Never hold the lock over I/O or replace an entry installed during a slow read."""
-    kept = starter_results.get(run_id)
+    list_get = None if full else getattr(type(starter_results), 'summary_for_list', None)
+    kept = list_get(starter_results, run_id) if callable(list_get) else starter_results.get(run_id)
     if kept is not None:
         return live_summary_fn(kept, full)
     if not run_id_re.fullmatch(run_id):

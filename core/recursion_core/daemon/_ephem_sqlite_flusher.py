@@ -55,7 +55,6 @@ _META_UPSERT = (
     "member_pids_json=excluded.member_pids_json, updated_at=excluded.updated_at"
 )
 
-
 _SUMMARY_KEYS = ("status", "code", "detail")
 
 
@@ -139,6 +138,9 @@ class _ResultLRU(MutableMapping[str, _Record]):
             yield
         finally:
             self._list_scan_tls.depth = depth
+
+    def summary_for_list(self, key: str, default=None):
+        with self.list_scan_mode(): return self.get(key, default)
 
     def _in_list_observe(self) -> bool:
         if getattr(self._list_scan_tls, "depth", 0) > 0:

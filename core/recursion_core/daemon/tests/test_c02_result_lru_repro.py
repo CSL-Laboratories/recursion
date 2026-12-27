@@ -405,6 +405,49 @@ class C02ResultLruSqliteReproTests(unittest.TestCase):
         self.assertEqual(starter.results._bytes, 0)
         self.assertEqual(reg.load_persisted_result("retry"), original)
 
+    def test_raw_list_and_direct_summaries_preserve_recency_without_frames_and_reuse_file_cache(self) -> None:
+        reg, state_dir = self._registry()
+        starter = self._starter(reg)
+        starter.results.max_entries = 3
+        self._publish(starter, 4)
+        reg.flush_ephemeral()
+        control = self._control(reg, state_dir, starter, wrapped=False)
+
+        # Leave r0000 evicted and put both LRUs out of run.list order.
+        self.assertEqual(starter.results["r0002"], self._payload(2))
+        self.assertEqual(reg.load_persisted_result("r0001"), self._payload(1))
+        hot = ("r0001", "r0003", "r0002")
+        self.assertEqual(tuple(starter.results), hot)
+        cached = tuple(reg._result_cache)
+
+        reg.put({"run_id": "r0004", "engine": "codex", "tenant": "t1", "state": "ended", "started_at": 5.0})
+        self.assertFalse(reg.has_persisted_result("r0004"))
+        path = state_dir / "runs" / "r0004" / "result.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps(self._payload(4)).encode())
+        expected = {f"r{i:04d}": {"status": "ok", "code": i, "detail": f"completed {i}"} for i in range(5)}
+        no_frames = SimpleNamespace(_getframe=mock.Mock(side_effect=AssertionError("frame walk")))
+        with mock.patch.object(flusher, "sys", no_frames):
+            rows = control.call("run.list", {})["runs"]
+            self.assertEqual({row["run_id"]: row["result"] for row in rows}, expected)
+            self.assertEqual(tuple(starter.results), hot)
+            self.assertEqual(tuple(reg._result_cache), cached)
+            with mock.patch("recursion_core.daemon.control_adapter._read_summaries",
+                            side_effect=AssertionError("reread unchanged result.json")):
+                for rid, summary in expected.items():
+                    self.assertEqual(control._observed_result(rid, full=False), summary)
+            self.assertEqual(tuple(starter.results), hot)
+            self.assertEqual(tuple(reg._result_cache), cached)
+
+            # A new file with the same size and mtime must invalidate the cached summary.
+            stamp = path.stat().st_mtime_ns
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(json.dumps(self._payload(5)).encode())
+            os.utime(replacement, ns=(stamp, stamp))
+            os.replace(replacement, path)
+            self.assertEqual(control._observed_result("r0004", full=False)["code"], 5)
+        no_frames._getframe.assert_not_called()
+
     def test_list_2000_results_without_sqlite_reads_or_eviction_before_and_after_reopen(self) -> None:
         reg, state_dir = self._registry()
         starter = self._starter(reg)

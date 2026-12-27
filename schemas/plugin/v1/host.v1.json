@@ -129,6 +129,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "channel"],
+      "not": {"required": ["gil_check", "wall"]},
       "properties": {
         "type": {"const": "hello"},
         "channel": {"const": "csl-plugin-host/1"},
@@ -144,7 +145,12 @@
       "properties": {
         "type": {"const": "load"},
         "plugin_id": {"$ref": "api.v1.json#/$defs/plugin_id"},
-        "manifest_b64": {"$ref": "#/$defs/bytes"},
+        "manifest_b64": {
+          "description": "At the encoded limit, only a final quartet with two padding characters fits the 65536-byte manifest limit.",
+          "$ref": "#/$defs/bytes",
+          "maxLength": 87384,
+          "not": {"minLength": 87384, "pattern": "[^=]{3}=?$"}
+        },
         "id": {"$ref": "#/$defs/id", "description": "Daemon only, optional. A load that carries an id is answered with one result (value: offers, the call names the plugin offers, and bind_core: bound, absent or failed:<Type>) or one refusal, each carrying this id; a load without one is answered as at draft 10. The daemon draws it from the ids of its calls on this channel."},
         "files": {
           "description": "Every verified file of the package: its path inside the package and its bytes.",
@@ -152,7 +158,12 @@
           "minProperties": 1,
           "maxProperties": 4096,
           "propertyNames": {"pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$", "maxLength": 512, "not": {"pattern": "[\\r\\n]"}},
-          "additionalProperties": {"$ref": "#/$defs/bytes"}
+          "additionalProperties": {
+            "description": "At the encoded limit, the final quartet needs at least one padding character to fit the 8388608-byte file limit.",
+            "$ref": "#/$defs/bytes",
+            "maxLength": 11184812,
+            "not": {"minLength": 11184812, "pattern": "[^=]{4}$"}
+          }
         }
       }
     },

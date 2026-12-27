@@ -130,7 +130,6 @@ class _BoundedOutputWriter:
             dir_ev, tmp_ev = threading.Event(), threading.Event()
             self._dir_ev, self._tmp_ev = dir_ev, tmp_ev
             sd, rid, creator = self._state_dir, self._run_id, self._dir_creator
-
         def _do_tmp(dh):
             with self._lock:
                 skip = self._tmp_ev is not tmp_ev or not self._keep_dir_handle
@@ -151,7 +150,6 @@ class _BoundedOutputWriter:
                 with contextlib.ExitStack() as stack:  # LIFO: tmp first, and a failing tmp close still closes dh
                     if orphan_dh is not None: stack.callback(_win32_close_handle, orphan_dh)
                     if orphan_tmp is not None: stack.callback(_win32_delete_and_close, orphan_tmp)
-
         def _do():
             dh = pfd = rd = None; fresh = owned = want_tmp = False
             try:
@@ -172,13 +170,15 @@ class _BoundedOutputWriter:
                 if not owned:  # superseded, or a BaseException before the hand-off: never leak dh or pfd
                     try:
                         if pfd is not None:
-                            _quietly(os.close, pfd)
-                            if rd is not None: _quietly(os.unlink, os.path.join(os.fspath(rd), 'stdout.jsonl'))
+                            with self._lock:  # exclude fallback writes between the size check and unlink
+                                try: empty = os.fstat(pfd).st_size == 0
+                                except OSError: empty = False
+                                finally: _quietly(os.close, pfd)
+                                if empty and self._fd is None and rd is not None: _quietly(os.unlink, os.path.join(os.fspath(rd), 'stdout.jsonl'))
                     finally:
                         if dh is not None: _win32_close_handle(dh)
                 if not want_tmp: tmp_ev.set()
             if want_tmp: _do_tmp(dh)  # single hop: already on a prep worker
-
         try: _submit_dir_prep(_do)
         except BaseException:
             with self._lock:
@@ -186,16 +186,16 @@ class _BoundedOutputWriter:
                 if self._tmp_ev is tmp_ev: self._tmp_ev = None
                 self._prep_started = False
             raise
-
     def _consume_dir_locked(self):
         ev = self._dir_ev
         if ev is None: return None
         self._lock.release()
-        try: ev.wait(5.0)
+        try: waited = ev.wait(5.0)
         finally: self._lock.acquire()
         if self._dir_ev is not ev: return None
+        if not waited and self._dir_res is None: self._dir_ev = None; return None
         res, self._dir_res, self._dir_ev = self._dir_res, None, None
-        if res is None: return None, False, None, None
+        if res is None: return None
         if res[0] is not None: self._run_dir_path = res[0]
         if res[2] is not None: self._dir_handle = res[2]
         if res[3] is not None:
@@ -757,14 +757,12 @@ class InProcessLoopLauncher:
                     handle.fence('start_abandoned')
                     if registered: _mark_daemon_state(self._daemon, effective_id, 'terminated', 'start_abandoned')
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
-                if handle._output_writer is not None: handle._output_writer.start_async_dir_prep()
         except BaseException:
             with self._lock:
                 if self._active.get(effective_id) is handle: self._active.pop(effective_id, None)
             if handle._output_writer is not None: handle._output_writer.discard_unused()
             handle.close(); self._release_slot_debt(effective_id); raise
         return handle
-
     def _finalize_run(self, run_id, handle):
         handle._close_output()
         with self._lock:

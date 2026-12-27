@@ -83,6 +83,7 @@ class _Resolved:
 
 
 _lock = threading.Lock()
+_building = threading.local()
 _chosen = AUTO
 _resolved: _Resolved | None = None
 _KEY_ID_CACHE: dict[str, str] = {}
@@ -151,21 +152,56 @@ def _strict_ok(raw_key: bytes, raw_sig: bytes) -> bool:
     return True
 
 
-def _self_test(check) -> bool:
+def _self_test(check, reraise=()) -> bool:
     try:
         return (_strict_ok(_KAT_KEY, _KAT_SIG) and check(_KAT_KEY, _KAT_SIG, b"") is True
                 and check(_KAT_KEY, _KAT_SIG, b"x") is False and not _strict_ok(_FORGERY_KEY, _FORGERY_SIG))
+    except reraise: raise
     except Exception:  # a backend that raises on the known answer has failed it
         return False
 
 
-def _mldsa65_self_test(check_mldsa65) -> bool:
+def _mldsa65_self_test(check_mldsa65, reraise=()) -> bool:
     """A negative known answer: zero bytes never verify. It also loads, now, the submodules pyca imports
     on its first ML-DSA-65 use. No private key is made or held."""
     try:
         return check_mldsa65(bytes(_MLDSA65_KEY_BYTES), bytes(_MLDSA65_SIG_BYTES), b"") is False
+    except reraise: raise
     except Exception:
         return False
+
+
+def _run_native_self_test(oracle, fn, test_fn, err_type):
+    # Shadow comparisons must use the tested Python backend without re-entering _resolve's lock.
+    _building.oracle = oracle
+    try: return test_fn(fn, (err_type,))
+    finally: _building.oracle = None
+
+
+def _oracle(ml):
+    """The tested Python backend, never the accelerated wrapper, for shadow verification."""
+    if (pending := getattr(_building, "oracle", None)) is not None:
+        if (fn := pending[1 if ml else 0]) is None: raise Refused(PQC_UNAVAILABLE if ml else UNAVAILABLE)
+        return fn
+    found = _resolve()
+    check = found.mldsa65 if ml else found.verify
+    if check is None: raise Refused(found.mldsa65_refusal if ml else found.refusal or UNAVAILABLE)
+    return getattr(check, "_python_check", check)
+
+
+def _native_verifier(nd, operation, fallback):
+    def verify_native(raw_key, raw_sig, message):
+        if operation == "ed25519_verify_strict" and not _strict_ok(raw_key, raw_sig): return False
+        mode = nd.MODE_PY if nd.dispatch_mode() != "1" and getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL else nd.active_mode()
+        # The public pyca backend also accepts messages larger than the native input cap.
+        if mode == nd.MODE_PY or (mode == nd.MODE_NATIVE_ACCEL and len(message) > nd._FRAME + 64): return fallback(raw_key, raw_sig, message)
+        try: return nd.impl(operation)(raw_key, message, raw_sig)
+        except nd.NativeDispatchError: raise
+        except Exception as exc:
+            if str(getattr(exc, "code", "")).startswith("E_SIG_"): return False
+            raise
+    verify_native._python_check = fallback
+    return verify_native
 
 
 def _build(name: str) -> _Resolved:
@@ -191,12 +227,30 @@ def _build(name: str) -> _Resolved:
     if not _self_test(check):
         return _Resolved(name, None, SELF_TEST_FAILED, f"cryptography {version} failed the known-answer test",
                          None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version)
-    if mldsa65 is None:
-        return _Resolved(name, check, None, f"cryptography {version}", signing, None, None, PQC_UNAVAILABLE, version)
-    if not _mldsa65_self_test(mldsa65):
-        return _Resolved(name, check, None, f"cryptography {version}", signing, None, None, SELF_TEST_FAILED,
-                         version)
-    return _Resolved(name, check, None, f"cryptography {version}", signing, None, mldsa65, None, version)
+    reason = PQC_UNAVAILABLE if mldsa65 is None else None
+    if mldsa65 is not None and not _mldsa65_self_test(mldsa65):
+        mldsa65, reason = None, SELF_TEST_FAILED
+    detail = f"cryptography {version}"
+    from . import _native_dispatch as nd
+    sel = nd.MODE_PY if nd.dispatch_mode() != "1" and getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL else nd.active_mode()
+    if sel in (nd.MODE_NATIVE_ACCEL, nd.MODE_NATIVE_STRICT):
+        module = nd._probe_checked()
+        oracle = check, mldsa65
+        if nd._has_static(module, "ed25519_verify_strict"):
+            native_check = _native_verifier(nd, "ed25519_verify_strict", check)
+            if not _run_native_self_test(oracle, native_check, _self_test, nd.NativeDispatchError):
+                return _Resolved(name, None, SELF_TEST_FAILED, "native csl_recursion_native failed the known-answer test",
+                                 None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version)
+            check = native_check
+            native_ver = module.NATIVE_VERSION if nd._has_static(module, "NATIVE_VERSION") else ""
+            detail = f"cryptography {version} (+native csl_recursion_native {native_ver})"
+        elif sel == nd.MODE_NATIVE_STRICT and nd._is_lockstep_module(module):
+            raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "ed25519_verify_strict")
+        if mldsa65 is not None and nd._has_static(module, "mldsa65_verify"):
+            native_mldsa = _native_verifier(nd, "mldsa65_verify", mldsa65)
+            if _run_native_self_test(oracle, native_mldsa, _mldsa65_self_test, nd.NativeDispatchError): mldsa65 = native_mldsa
+            else: mldsa65, reason = None, SELF_TEST_FAILED
+    return _Resolved(name, check, None, detail, signing, None, mldsa65, reason, version)
 
 
 def _resolve() -> _Resolved:
@@ -212,6 +266,7 @@ def _resolve() -> _Resolved:
 
 def backend_available() -> bool:
     """Whether Ed25519 verification is available under the chosen backend (resolves it on first call)."""
+    if (pending := getattr(_building, "oracle", None)) is not None: return pending[0] is not None
     return _resolve().verify is not None
 
 
@@ -243,6 +298,9 @@ def signing_backend() -> tuple:
 def mldsa65_verifier():
     """``callable(raw_key, raw_sig, message) -> bool`` over cryptography's ML-DSA-65 (FIPS 204), or a typed
     refusal: never a quiet fallback to Ed25519 alone."""
+    if (pending := getattr(_building, "oracle", None)) is not None:
+        if pending[1] is None: raise Refused(PQC_UNAVAILABLE)
+        return pending[1]
     found = _resolve()
     if found.mldsa65 is None:
         raise Refused(found.mldsa65_refusal)
@@ -289,7 +347,7 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
     if not _strict_ok(raw_key, raw_sig):
         return False
     msg_bytes = bytes(message)
-    cacheable = len(msg_bytes) <= _VERIFY_CACHE_MAX_MSG and (
+    cacheable = not hasattr(found.verify, "_python_check") and len(msg_bytes) <= _VERIFY_CACHE_MAX_MSG and (
         found.name == STDLIB or sys.modules.get("cryptography") is not None
     )
     if cacheable:

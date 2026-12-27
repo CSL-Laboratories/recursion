@@ -515,7 +515,8 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
             fault = f"its mode is {stat.S_IMODE(info.st_mode):04o}; run chmod 600 on it"
         return None, f"must be a regular file (not a link) owned by this user and not group or other writable: {fault}"
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         return None, f"cannot be opened ({type(exc).__name__})"
     try:

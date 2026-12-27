@@ -5,17 +5,31 @@
 // startWindow takes the document and the transport, so desktop/tests/js/check_app.mjs runs this very module
 // against a stand-in of index.html and a recording transport. The page calls it once, on the last line.
 
-import { ActionError, HELD, makeActions } from "./actions.js";
+import { ActionError, HELD, makeActions, makeSupervisoryActions, toWorkspaceSupervisoryDispatch } from "./actions.js";
 import { listAllRuns } from "./model.js";
 import { field } from "./sanitize.js";
+import { createSupervisoryState, renderSupervisoryView } from "./supervisory.js";
 import { inertTransport, RefusedHere, send } from "./transport.js";
 import {
   renderApproval, renderApprovalList, renderConditions, renderPlugins, renderRoutes, renderRuns, renderSession,
   renderSessions, renderTranscript,
 } from "./views.js";
 
-export function startWindow(doc, transport, actions = makeActions()) {
+export function buildAction(actions, supervisoryActions, action, input) {
+  if (typeof action === "string") {
+    if (Object.hasOwn(actions, action)) return actions[action](input);
+    if (Object.hasOwn(supervisoryActions, action)) return supervisoryActions[action](input);
+  }
+  throw new ActionError("unknown action");
+}
+
+export function startWindow(doc, transport, actions = makeActions(), initialSupervisory = {}) {
   const $ = (id) => doc.getElementById(id);
+  const supervisoryActions = makeSupervisoryActions();
+  const dispatch = typeof transport?.dispatchSupervisory === "function" && transport.dispatchSupervisory.bind(transport);
+  const motion = doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const supervisory = createSupervisoryState({ ...initialSupervisory, reducedMotion: motion?.matches });
+  let stopPlayer = null;
 
   // Each region is drawn only by the newest call that draws it: an answer that arrives after a newer call
   // for the same region began is dropped, so a slow list never wipes a newer start, status or opened session.
@@ -53,17 +67,14 @@ export function startWindow(doc, transport, actions = makeActions()) {
       if (refused !== null) refused.text = text;
       return null;
     };
-    let built;
     try {
-      built = actions[action](input);
-    } catch (err) {
-      if (err instanceof ActionError) return notSent(err);
-      throw err;
-    }
-    try {
+      const built = buildAction(actions, supervisoryActions, action, input);
+      if (dispatch && Object.hasOwn(supervisoryActions, action) && !Object.hasOwn(actions, action)) {
+        return await dispatch(toWorkspaceSupervisoryDispatch(built, { author_principal: transport.authorPrincipal }));
+      }
       return await send(transport, action, built);
     } catch (err) {
-      if (err instanceof RefusedHere) return notSent(err);
+      if (err instanceof ActionError || err instanceof RefusedHere) return notSent(err);
       throw err;
     }
   }
@@ -79,12 +90,38 @@ export function startWindow(doc, transport, actions = makeActions()) {
   // A Stop is asked for only after the operator confirms it here; nothing is sent before. The confirmation
   // sits in the core bar every view shares (index.html), so it shows whichever view asked.
   let pendingStop = null;
+  let stopOpener = null;
 
   function askToStop(action, input, text, label) {
+    stopOpener = doc.activeElement ?? null;
     pendingStop = { action, input };
     $("stop-confirm-text").textContent = text;
     $("stop-confirm-yes").textContent = label;
     $("stop-confirm").hidden = false;
+    const cancelBtn = $("stop-confirm-no");
+    if (cancelBtn && typeof cancelBtn.focus === "function") cancelBtn.focus();
+  }
+
+  function stableStopFocusTarget() {
+    const active = Array.from(doc.querySelectorAll("nav button"))
+      .find((b) => b.getAttribute("aria-current") === "page") ?? null;
+    if (active?.dataset.view === "runs") {
+      const refresh = $("runs-refresh");
+      if (typeof refresh?.focus === "function") return refresh;
+    }
+    return active;
+  }
+
+  function restoreStopFocus({ preferStable = false } = {}) {
+    const opener = stopOpener;
+    stopOpener = null;
+    if (!preferStable && opener && opener.isConnected !== false && (!opener.closest || !opener.closest("[hidden]"))
+        && (typeof doc.isShown !== "function" || doc.isShown(opener)) && typeof opener.focus === "function") {
+      opener.focus();
+      return;
+    }
+    const target = stableStopFocusTarget();
+    if (typeof target?.focus === "function") target.focus();
   }
 
   function onRunAction(action, input) {
@@ -145,6 +182,7 @@ export function startWindow(doc, transport, actions = makeActions()) {
     const asked = pendingStop;
     pendingStop = null;
     $("stop-confirm").hidden = true;
+    restoreStopFocus({ preferStable: true });
     if (asked === null) return;
     const refused = {};
     const answer = await ask(asked.action, asked.input, refused);
@@ -154,6 +192,7 @@ export function startWindow(doc, transport, actions = makeActions()) {
   function cancelStop() {
     pendingStop = null;
     $("stop-confirm").hidden = true;
+    restoreStopFocus();
   }
 
   // A start's outcome is its own region, "start-outcome": a Start refresh that begins while run.start is in
@@ -242,23 +281,70 @@ export function startWindow(doc, transport, actions = makeActions()) {
     }
   }
 
+  async function refreshSupervisory() {
+    const ticket = claim("supervisory");
+    if (dispatch) {
+      const snapshot = await dispatch({ op: "supervisory.snapshot", params: {} });
+      if (!current("supervisory", ticket)) return;
+      if (snapshot?.code === "ok" && snapshot.rung) {
+        Object.assign(supervisory, snapshot.rung, { stories: snapshot.stories });
+        if (!supervisory.pinned) supervisory.telemetryRung = supervisory.rung;
+      }
+    }
+    stopPlayer = renderSupervisoryView(doc, $("supervisory-root"), supervisory, {
+      async onJump(story, changed) {
+        if (story.kind === "digest") return true;
+        const result = await ask("story.open", { story_id: story.story_id ?? story.id });
+        if (result?.code !== "ok" || !result.story) return false;
+        if (changed && current("supervisory", ticket)) await refreshSupervisory();
+        return true;
+      },
+      async onPin(rung, pinned) {
+        if (!dispatch) return;
+        const result = await dispatch({ op: "supervisory.pin", params: { rung: pinned ? rung : null } });
+        if (current("supervisory", ticket) && result?.rung) await refreshSupervisory();
+      },
+      async onAction(action, input) {
+        const result = await ask(action, input);
+        if (result?.updated && current("supervisory", ticket)) await refreshSupervisory();
+      },
+    });
+  }
+
+  motion?.addEventListener?.("change", (event) => {
+    supervisory.reducedMotion = event.matches;
+    if (stopPlayer) refreshSupervisory();
+  });
+
   const REFRESH = {
     runs: refreshRuns, start: refreshStart, sessions: refreshSessions, approvals: refreshApprovals, plugins: refreshPlugins,
+    supervisory: refreshSupervisory,
   };
 
   function show(view) {
+    if (!Object.hasOwn(REFRESH, view)) return;
+    if (view !== "supervisory") {
+      claim("supervisory");
+      stopPlayer?.();
+      stopPlayer = null;
+    }
     for (const section of doc.querySelectorAll("main > section")) section.hidden = section.dataset.view !== view;
     for (const button of doc.querySelectorAll("nav button")) {
       if (button.dataset.view === view) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     }
-    return REFRESH[view] ? REFRESH[view]() : undefined;
+    return REFRESH[view]();
   }
 
   for (const button of doc.querySelectorAll("nav button")) button.addEventListener("click", () => show(button.dataset.view));
   $("runs-refresh").addEventListener("click", refreshRuns);
   $("stop-confirm-yes").addEventListener("click", confirmStop);
   $("stop-confirm-no").addEventListener("click", cancelStop);
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("keydown", (event) => {
+      if (event && event.key === "Escape" && pendingStop !== null) cancelStop();
+    });
+  }
   $("stop-answers-clear").addEventListener("click", clearStopAnswers);
   $("start-run").addEventListener("click", startRun);
   renderApproval(doc, $("core-approval"), null, { held: HELD["approval.answer"] });

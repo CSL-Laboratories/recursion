@@ -173,7 +173,10 @@ def build_record(branch, plan, *, grants, expected_writes=(), ro_mounts=None) ->
 
 def encode_record(record) -> bytes:
     validate_record(record)
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    encoded = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(encoded) > MAX_RECORD_BYTES:
+        raise RecordRefused("bad_record", "a record is at most %d bytes" % MAX_RECORD_BYTES)
+    return encoded
 
 
 def _no_duplicates(pairs):
@@ -271,6 +274,4 @@ def import_result(mount, parent_branch, result_files, *, record=None) -> Branch:
         for name in result_files:
             if name not in record["expected_writes"]:
                 raise RecordRefused("undeclared_write", "%r is not an expected write" % (name,))
-    child = mount.fork_head(parent_branch, view.head)
-    child.commit(result_files, child.generation)
-    return child
+    return mount._fork_with_changes(parent_branch, view.head, result_files)

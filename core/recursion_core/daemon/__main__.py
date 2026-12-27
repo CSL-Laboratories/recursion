@@ -16,12 +16,13 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 
 from recursion_core import settings
 from recursion_core.control import accept_risk
-from . import (Daemon, Registry, SystemdUserManager, UserLock, check_operator_linger,
-               refuse_engine_user, require_free_threaded, require_posix)
+from . import (AlreadyRunning, Daemon, PlatformUnsupported, Registry, SystemdUserManager, UserLock,
+               check_operator_linger, refuse_engine_user, require_free_threaded, require_posix)
 
 from .control_adapter import compose_control
 from .gui import LoopbackGUI
@@ -130,6 +131,18 @@ def _start_gui(client, door, plugins, port, *, announced):
     return gui
 
 
+def _cli_refuse(code: str, detail: str, *, reason: str | None = None) -> None:
+    import json
+
+    answer = {"code": code, "detail": detail}
+    if reason is not None:
+        answer["reason"] = reason
+    print(json.dumps(answer, sort_keys=True), flush=True)
+    if sys.stderr is not None:
+        print(detail, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gui-port", type=int, default=8765)
@@ -139,17 +152,27 @@ def cli():
                         help="an installed plugin directory (manifest.json, manifest.sig, plugin.py) to load "
                              "through the plugin loader, besides $XDG_CONFIG_HOME/recursion/plugins/*/")
     args = parser.parse_args()
+    if not 0 <= args.gui_port <= 65535:
+        parser.error("--gui-port must be between 0 and 65535")
     extra = {}
     if args.sweep_seconds is not None:
         if not 0 < args.sweep_seconds <= threading.TIMEOUT_MAX:
             parser.error("--sweep-seconds must be positive and at most %d" % threading.TIMEOUT_MAX)
         extra["sweep_seconds"] = args.sweep_seconds
-    require_free_threaded()
+    try:
+        require_free_threaded()
+    except RuntimeError as exc:
+        _cli_refuse("build_not_free_threaded", str(exc))
     for value in args.plugin:
         if not os.path.isabs(value):
             parser.error("--plugin must be an absolute directory path")
     # Nothing is imported here: plugin code first runs inside the loader, after its checks.
-    main(plugin_dirs=tuple(args.plugin), port=args.gui_port, **extra)
+    try:
+        main(plugin_dirs=tuple(args.plugin), port=args.gui_port, **extra)
+    except PlatformUnsupported as exc:
+        _cli_refuse("platform_unsupported", str(exc))
+    except AlreadyRunning as exc:
+        _cli_refuse("conflict", str(exc), reason="already_running")
 
 
 if __name__ == '__main__':

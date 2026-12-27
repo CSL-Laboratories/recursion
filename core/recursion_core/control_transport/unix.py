@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - Windows has no fcntl; it is the F40 st
 from .errors import (FrameError, InsecureSocketPath, PeerNotAdmitted, PeerRefused, PlatformNotSupported,
                      RemoteBindRefused, TransportBusy)
 from .framing import HEADER, MAX_FRAME_BYTES, _recv_exact, decode_body, encode_frame, read_frame, write_frame
-from ._unix_server_lifecycle import acquire_server_lock, close_server, release_server_lock
+from ._unix_server_lifecycle import acquire_server_lock, close_server, release_server_lock, retire_server_thread
 from .handlers import Connection, Handler, Message
 from .peercred import PeerCred, get_peer_cred
 
@@ -471,9 +471,10 @@ class UnixControlServer:
         directory = refuse_remote_bind(directory)
         if not name or "/" in name or name in (".", ".."):
             raise InsecureSocketPath("socket name must be a single path component")
-        if max_connections < 1:
-            raise ValueError("max_connections must be positive")
-        if reserved_connections < 0 or (reserved_connections and priority is None):
+        if type(max_connections) is not int or max_connections < 1:
+            raise ValueError("max_connections must be a positive integer")
+        if (type(reserved_connections) is not int or reserved_connections < 0
+                or (reserved_connections and not callable(priority))):
             raise ValueError("reserved_connections needs a priority test and cannot be negative")
         check_reserved_shares(reserved_connections, reserved_local, reserved_per_peer)
         idle_timeout_s = _seconds("idle_timeout_s", idle_timeout_s)
@@ -521,11 +522,14 @@ class UnixControlServer:
         self._holders: dict[int | None, dict[int, _Staged]] = {}
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._lock_fd: int | None = None
         self._bound: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
+        self._close_on_retire: bool | None = None
         self._workers: set[threading.Thread] = set()
+        self._worker_conns: dict[threading.Thread, socket.socket] = {}
         self._conns: set[socket.socket] = set()
         self._next_conn_id = 0
         self.refused: list[str] = []
@@ -567,9 +571,10 @@ class UnixControlServer:
             try:
                 if lock_fd is None:
                     lock_fd = _acquire_lock(self._path + ".lock")
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock = None
                 bound = False
                 try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     _clear_stale_socket(self._path, dir_fd=dir_fd)
                     # The 0700 directory already keeps other uids out of the bind-to-chmod window;
                     # chmod rather than umask because umask is process-wide and racy across threads.
@@ -589,7 +594,8 @@ class UnixControlServer:
                     sock.listen(self._listen_backlog)
                     sock.setblocking(False)  # the reading stage waits on it with the connections it reads
                 except BaseException:
-                    sock.close()
+                    if sock is not None:
+                        sock.close()
                     if bound:
                         try:
                             os.unlink(self._name, dir_fd=dir_fd)
@@ -621,10 +627,7 @@ class UnixControlServer:
             self.refused.append(reason)
 
     def _accept_loop(self) -> None:
-        """The accept thread: takes connections in and reads each until its first whole request (the reading
-        stage), then gives it a slot. A turn waits at most ``_ACCEPT_POLL_S``, or until the oldest staged
-        connection's deadline; then it takes one connection in and reads every staged connection that has bytes,
-        once each."""
+        """Stage first requests, polling at most until the oldest staged connection's deadline."""
         sock = self._sock
         assert sock is not None
         selector = selectors.DefaultSelector()
@@ -652,6 +655,7 @@ class UnixControlServer:
                 self._unstage(staged, selector)
                 _close_quietly(staged.conn)
             selector.close()
+            retire_server_thread(self)
 
     def _accept_one(self, sock: socket.socket, selector: selectors.BaseSelector) -> None:
         try:
@@ -839,6 +843,7 @@ class UnixControlServer:
                                       name="control-transport-conn", daemon=True)
             with self._lock:
                 self._workers.add(worker)
+                self._worker_conns[worker] = conn
                 self._conns.add(conn)
             try:
                 worker.start()
@@ -851,6 +856,7 @@ class UnixControlServer:
                 with self._lock:
                     if worker is not None:
                         self._workers.discard(worker)
+                        self._worker_conns.pop(worker, None)
                     self._conns.discard(conn)
                 if share is not None:
                     self._give_share(share)
@@ -927,14 +933,9 @@ class UnixControlServer:
                 if reserved:
                     return  # one priority request per reserved connection
         finally:
-            # The slot is freed before the connection is closed, so a client that has seen the close finds it
-            # free: a Stop sent right after it is served, not refused busy. The worker and its socket stay in
-            # the server's sets until the socket is disposed of, so a server shutting down meanwhile still finds,
-            # shuts and joins them (the round-1 reads of #407: Astra R2, Sol R1). A release that fails is recorded
-            # (``conn_close_failed``) and the descriptor it left open, if any, is released directly, so no socket
-            # stays open untracked; then the worker leaves the sets (round 2, DeepSeek F4; round 3, N2). The slots
-            # bound the handlers that run; a worker that has freed its slot and not yet disposed of its socket is
-            # not counted, so for a moment there can be several such tails. A peer's share is given back first.
+            # Give back the share and slot before the peer observes the close, so Stop finds room.
+            # Keep the worker tracked until its socket is disposed of, even on a failed close.
+            # A handler that requested shutdown leaves final cleanup to the last worker.
             if share is not None:
                 self._give_share(share)
             slots.release()
@@ -949,10 +950,7 @@ class UnixControlServer:
                 except OSError:
                     pass
             finally:
-                with self._lock:
-                    self._workers.discard(threading.current_thread())
-                    self._conns.discard(conn)
-
+                retire_server_thread(self, conn)
 
     def _peer(self, request: Message) -> str | None:
         """The peer a priority request is counted under, None for this machine. A ``peer_of`` that fails or

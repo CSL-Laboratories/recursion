@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 16
+for_owner_max = 17
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -131,6 +131,14 @@ placed_by = [
 name = "_entrypoints"
 section = "for_owner"
 what = "The recursiond console script: install, upgrade, uninstall and serve, each answer one JSON line."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
+name = "__main__"
+section = "for_owner"
+what = "The package module launcher delegates to the daemon console entrypoint."
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]

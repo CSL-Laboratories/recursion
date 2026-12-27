@@ -409,8 +409,7 @@ def _allow_git(data: bytes):
     except UnicodeDecodeError:
         return None
     section = ""
-    name_present = False
-    email_present = False
+    name_present = email_present = False
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped.startswith(";"):
@@ -434,8 +433,7 @@ def _git_section(stripped: str) -> str | None:
 
     if not stripped.startswith("["):
         return None
-    quoted = False
-    escaped = False
+    quoted = escaped = False
     end = None
     for index, char in enumerate(stripped):
         if quoted:
@@ -462,7 +460,8 @@ def _git_section(stripped: str) -> str | None:
     header = stripped[1:end].strip().lower()
     if not header:
         return None
-    return header.split(None, 1)[0].split(".", 1)[0]
+    section = header.split(None, 1)[0].split(".", 1)[0]
+    return header if section == "user" else section
 
 
 _PARSERS = {"json": _allow_json, "toml": _allow_toml, "git": _allow_git}
@@ -633,9 +632,10 @@ def _persist(state_home: str, home: str, report: dict) -> str:
             "record": path,
             "sources": report["sources"],
         }
-        text = json.dumps(body, sort_keys=True) + "\n"
-        _write_bytes(path, text.encode("ascii"), dir_fd=dir_fd)
-        # What this call returns is the record as it stood after the replace.
+        raw = (json.dumps(body, sort_keys=True) + "\n").encode("ascii")
+        if len(raw) > _RECORD_CAP:
+            raise OSError(errno.EFBIG, "file is too large", path)
+        _write_bytes(path, raw, dir_fd=dir_fd)
         return _read_record(path, dir_fd=dir_fd)
     finally:
         if dir_fd is not None:

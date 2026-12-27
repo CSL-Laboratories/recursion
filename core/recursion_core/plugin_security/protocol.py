@@ -106,7 +106,7 @@ class CommitFence:
     __slots__ = ("_lock", "_holder", "_marks_lock", "_position", "_trip_changes")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # Only the acquiring thread can unwind an interrupted entry.
         self._holder: int | None = None  # the thread holding a commit section, set and cleared under _lock
         self._marks_lock = threading.Lock()  # a leaf lock: nothing is taken while it is held
         self._position = 0
@@ -129,19 +129,33 @@ class CommitFence:
         me = threading.get_ident()
         if self._holder == me:
             raise RuntimeError("commit fence: this thread already holds a commit section")
-        self._lock.acquire()
         try:
+            self._lock.acquire()
             self._holder = me
-        except BaseException:  # an interrupt at the holder write: the lock is not left held
-            self._lock.release()
+            return self
+        except BaseException:
+            try:
+                if self._holder == me:
+                    self._holder = None
+            finally:
+                try:
+                    self._lock.release()
+                except RuntimeError:  # Interrupted while waiting, before this thread owned the lock.
+                    pass
             raise
-        return self
 
     def __exit__(self, *exc: object) -> None:
+        me = threading.get_ident()
+        if self._holder != me:
+            self._lock.release()  # RLock rejects a foreign exit without disturbing its owner.
+            return
         try:
             self._holder = None
         finally:
-            self._lock.release()  # released whatever interrupts the holder write
+            # Retry an interrupted clear before making the fence available to another thread.
+            if self._holder == me:
+                self._holder = None
+            self._lock.release()
 
     def drain(self) -> None:
         # Only the holder ever sets _holder to its own id, so this thread reads its own id here exactly

@@ -6,10 +6,11 @@ lies outside its own globs, and a task's hidden tests are files with exactly suc
 """
 from __future__ import annotations
 
-import posixpath
 import re
 
 _MARKER = re.compile(r"^-- (.+) --$")
+_INVALID = re.compile(r'[\x00-\x1f\x85\u2028\u2029\\:*?"<>|]')
+_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\xb9\xb2\xb3])")
 
 
 class TxtarError(ValueError):
@@ -17,14 +18,13 @@ class TxtarError(ValueError):
 
 
 def check_name(name: str) -> str:
-    """A relative POSIX path inside the archive: no absolute path, no '..', no empty part."""
-    if not name or name.startswith("/") or "\\" in name:
+    """A portable relative POSIX path. Validate before a path library can collapse components."""
+    if not isinstance(name, str) or _INVALID.search(name):
         raise TxtarError(f"bad file name {name!r}")
-    parts = name.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise TxtarError(f"bad file name {name!r}")
-    if posixpath.normpath(name) != name:
-        raise TxtarError(f"bad file name {name!r}")
+    for part in name.split("/"):
+        stem = part.partition(".")[0].rstrip(" ").upper()
+        if not part or part.endswith((".", " ")) or _DEVICE.fullmatch(stem):
+            raise TxtarError(f"bad file name {name!r}")
     return name
 
 

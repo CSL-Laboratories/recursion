@@ -113,11 +113,17 @@ class EventLog:
 
 
 # Escape the three non-ASCII line breaks recognised by str.splitlines.
+def _escape_line(line: str) -> str:
+    if line.isascii():
+        return line + "\n"
+    line = line.replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
+    if "\u0085" in line:
+        line = line.replace("\u0085", r"\u0085")
+    return line + "\n"
+
+
 def to_jsonl(events: Iterable[Event]) -> str:
-    return "".join(json.dumps(e.as_dict(), ensure_ascii=False)
-                   .replace("\u0085", r"\u0085")
-                   .replace("\u2028", r"\u2028").replace("\u2029", r"\u2029") + "\n"
-                   for e in events)
+    return "".join(_escape_line(json.dumps(e.as_dict(), ensure_ascii=False)) for e in events)
 
 
 def from_jsonl(text: str) -> list[Event]:

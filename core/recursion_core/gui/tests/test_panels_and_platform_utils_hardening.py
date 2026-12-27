@@ -5,7 +5,9 @@ from __future__ import annotations
 import struct
 import unittest
 from collections import UserDict
+from json import dumps
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from recursion_core.daemon_install.mountinfo import mount_lines
 from recursion_core.gui.panels import READS, REFUSALS, panel_registry
@@ -103,15 +105,39 @@ class VfsMountinfoAndEventsTests(unittest.TestCase):
         self.assertEqual(rows[0].mount_point, b"/data")
 
     def test_event_jsonl_escapes_nel_ls_and_ps_for_single_line_splitlines(self) -> None:
-        for codepoint in (0x0085, 0x2028, 0x2029):
+        for breaks in ("\u0085", "\u2028", "\u2029", "\u0085\u2028\u2029"):
             log = EventLog()
-            text = "A" + chr(codepoint) + "B"
+            text = "A" + breaks + "B"
             log.append(0, "notice", "recursion", "live", text, "", "")
             wire = to_jsonl(log)
             self.assertEqual(len(wire.splitlines()), 1)
             restored = from_jsonl(wire)
             self.assertEqual(len(restored), 1)
             self.assertEqual(restored[0].text, text)
+
+    def test_event_jsonl_limits_escape_passes_without_nel(self) -> None:
+        class TrackedText(str):
+            def replace(self, *args):
+                counts["replace"] += 1
+                return TrackedText(super().replace(*args))
+
+            def translate(self, mapping):
+                counts["translate"] += 1
+                return TrackedText(super().translate(mapping))
+
+        def tracked_dumps(*args, **kwargs):
+            return TrackedText(dumps(*args, **kwargs))
+
+        for text, limit in (("ASCII", 0), ("\u2028\u2029", 2)):
+            with self.subTest(text=text):
+                counts = {"replace": 0, "translate": 0}
+                log = EventLog()
+                log.append(0, "notice", "recursion", "live", text, "", "")
+                with patch("recursion_core.tui.events.json.dumps", tracked_dumps):
+                    wire = to_jsonl(log)
+                self.assertEqual(from_jsonl(wire), list(log))
+                self.assertEqual(counts["translate"], 0)
+                self.assertLessEqual(counts["replace"], limit)
 
 
 if __name__ == "__main__":

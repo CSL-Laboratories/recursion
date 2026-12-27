@@ -150,7 +150,7 @@ jobs:
           anchor = os.environ["WAVE3B_ANCHOR"]
           base = os.environ["WAVE3B_DIFF_BASE"]
           raw = (temp / "wave3b.manifest").read_bytes()
-          diff = set(git("diff", "--no-renames", "--name-only", "-z", base, "HEAD").decode().split("\0")[:-1])
+          diff = set(git("diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD").decode().split("\0")[:-1])
 
           # 1. Authenticate the complete, disjoint ownership table.
           git("merge-base", "--is-ancestor", anchor, "HEAD")
@@ -199,7 +199,7 @@ jobs:
                     ".github/workflows/wave3a-*.yml"]
           if WAVE3B_PR != "W3.2-join":
               frozen.append("pyproject.toml")
-          git("diff", "--quiet", anchor, "HEAD", "--", *frozen)
+          git("diff", "--quiet", f"{base}...HEAD", "--", *frozen)
           subprocess.run(["sha256sum", "-c", "--strict", "--quiet", "FROZEN.sha256"], cwd="eval", check=True)
 
           # 6. G-E533 prevents governance rollout through product code.
@@ -318,7 +318,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$PY_VERSION" == 3.14t ]]; then unset PYTHON_GIL; python -B -c 'import sys; assert sys._is_gil_enabled() is False'; fi
-          git diff --quiet "$WAVE3B_DIFF_BASE" HEAD -- native/crates/csl-recursion-native native/deny.toml
+          git diff --quiet "$WAVE3B_DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
       - name: AT-W32C-01..12 and existing regression suites
         env:
           PYTHONPATH: core

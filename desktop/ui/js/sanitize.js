@@ -31,11 +31,38 @@ export function marker(name) {
   return OPEN + name + CLOSE;
 }
 
+// Unicode 15.1 and 16 additions, in the same order as tui/sanitize.py's _POST_15_0_RANGES.
+const POST_15_0 = [
+  [0x0897, 0x0897], [0x1b4e, 0x1b4f], [0x1b7f, 0x1b7f], [0x1c89, 0x1c8a], [0x2427, 0x2429],
+  [0x2ffc, 0x2fff], [0x31e4, 0x31e5], [0x31ef, 0x31ef], [0xa7cb, 0xa7cd], [0xa7da, 0xa7dc],
+  [0x105c0, 0x105f3], [0x10d40, 0x10d65], [0x10d69, 0x10d85], [0x10d8e, 0x10d8f], [0x10ec2, 0x10ec4],
+  [0x10efc, 0x10efc], [0x11380, 0x11389], [0x1138b, 0x1138b], [0x1138e, 0x1138e], [0x11390, 0x113b5],
+  [0x113b7, 0x113c0], [0x113c2, 0x113c2], [0x113c5, 0x113c5], [0x113c7, 0x113ca], [0x113cc, 0x113d5],
+  [0x113d7, 0x113d8], [0x113e1, 0x113e2], [0x116d0, 0x116e3], [0x11bc0, 0x11be1], [0x11bf0, 0x11bf9],
+  [0x11f5a, 0x11f5a], [0x13460, 0x143fa], [0x16100, 0x16139], [0x16d40, 0x16d79], [0x18cff, 0x18cff],
+  [0x1cc00, 0x1ccf9], [0x1cd00, 0x1ceb3], [0x1e5d0, 0x1e5fa], [0x1e5ff, 0x1e5ff], [0x1f8b2, 0x1f8bb],
+  [0x1f8c0, 0x1f8c1], [0x1fa89, 0x1fa89], [0x1fa8f, 0x1fa8f], [0x1fabe, 0x1fabe], [0x1fac6, 0x1fac6],
+  [0x1fadc, 0x1fadc], [0x1fadf, 0x1fadf], [0x1fae9, 0x1fae9], [0x1fbcb, 0x1fbef], [0x2ebf0, 0x2ee5d],
+];
+
+function assignedAfter15(o) {
+  if (o < POST_15_0[0][0] || o > POST_15_0.at(-1)[1]) return false;
+  let lo = 0, hi = POST_15_0.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const [first, last] = POST_15_0[mid];
+    if (o < first) hi = mid;
+    else if (o > last) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
 function isMarked(o, ch) {
   if (o < 0x20 || o === 0x7f || (o >= 0x80 && o <= 0x9f)) return true;
   if ((o >= 0xfe00 && o <= 0xfe0f) || (o >= 0xe0100 && o <= 0xe01ef)) return true;
   if (o < 0x80) return false;
-  if (EXTRA.has(o)) return true;
+  if (EXTRA.has(o) || assignedAfter15(o)) return true;
   return INVISIBLE.test(ch);
 }
 
@@ -50,6 +77,14 @@ function charMarker(o) {
   return marker("U+" + hex(o, 4));
 }
 
+function asText(value) {
+  try {
+    return String(value);
+  } catch {
+    return "[unprintable value]";
+  }
+}
+
 export class OutputSanitizer {
   constructor() {
     this.state = GROUND;
@@ -62,11 +97,23 @@ export class OutputSanitizer {
 
   feed(text) {
     const out = [];
-    text = this.high + text;
+    text = this.high + asText(text);
     const last = text.charCodeAt(text.length - 1);
     this.high = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : "";
     if (this.high) text = text.slice(0, -1);
-    for (const ch of text) this.step(ch, out);
+    // Only plain text in ground state can bypass the parser. A pending CR needs its next character.
+    const plain = /[\x20-\x7e]+/y;
+    for (let i = 0; i < text.length;) {
+      plain.lastIndex = i;
+      if (this.state === GROUND && !this.cr && plain.test(text)) {
+        out.push(text.slice(i, plain.lastIndex));
+        i = plain.lastIndex;
+        continue;
+      }
+      const ch = String.fromCodePoint(text.codePointAt(i));
+      this.step(ch, out);
+      i += ch.length;
+    }
     return out.join("");
   }
 
@@ -183,6 +230,16 @@ export function sanitize(text) {
   return s.feed(text) + s.flush();
 }
 
+function cutUtf16(text, limit) {
+  if (text.length <= limit) return text;
+  if (limit > 0) {
+    const high = text.charCodeAt(limit - 1);
+    const low = text.charCodeAt(limit);
+    if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) limit -= 1;
+  }
+  return text.slice(0, limit);
+}
+
 // What Python's str() gives for a JSON value, so a row reads exactly as the CLI's and the TUI's do. Held to
 // desktop/tests/fixtures/pystr.json, which is written by Python and checked against str() and the TUI's field().
 //
@@ -194,24 +251,50 @@ export function sanitize(text) {
 // because JSON.parse has already rounded it. An object lists integer-like keys first, where Python keeps the
 // text's order. The fixture's "lost" list names each of these. Only a number with a fraction is a float here.
 export function pyStr(value) {
-  if (typeof value === "string") return value;
-  return pyRepr(value);
+  const pieces = typeof value === "string" ? [value] : pyRepr(value, 0, new Set());
+  let out = "";
+  for (const piece of pieces) {
+    if (out.length + piece.length > MAX_REPR_CHARS) {
+      return cutUtf16(out + piece, MAX_REPR_CHARS - 3) + "...";
+    }
+    out += piece;
+  }
+  return out;
 }
 
 // Containers below the value's top level that are drawn; a deeper one is drawn as the marker
 // gui/surface.py's _withhold draws (_MAX_DEPTH = 64), so a deep answer is drawn, never a crash.
 const MAX_REPR_DEPTH = 64;
+const MAX_REPR_CHARS = 65536;
 const NESTED_TOO_DEEPLY = "[withheld: nested too deeply to show]";
 
-function pyRepr(value, depth = 0) {
-  if (value === null || value === undefined) return "None";
-  if (value === true) return "True";
-  if (value === false) return "False";
-  if (typeof value === "number") return Number.isInteger(value) ? BigInt(value).toString() : pyFloat(value);
-  if (typeof value === "string") return pyText(value);
-  if (depth > MAX_REPR_DEPTH) return pyText(NESTED_TOO_DEEPLY);
-  if (Array.isArray(value)) return "[" + value.map((item) => pyRepr(item, depth + 1)).join(", ") + "]";
-  return "{" + Object.entries(value).map(([k, v]) => pyRepr(k, depth + 1) + ": " + pyRepr(v, depth + 1)).join(", ") + "}";
+// Yield pieces so the caller can stop traversing a shared graph as soon as the budget is spent.
+// Only ancestors are recursive: a sibling may legitimately show the same object again.
+function* pyRepr(value, depth, active) {
+  if (value === null || value === undefined) yield "None";
+  else if (value === true) yield "True";
+  else if (value === false) yield "False";
+  else if (typeof value === "number") yield Number.isInteger(value) ? BigInt(value).toString() : pyFloat(value);
+  else if (typeof value === "string") yield pyText(value);
+  else if (depth > MAX_REPR_DEPTH) yield pyText(NESTED_TOO_DEEPLY);
+  else if (active.has(value)) yield Array.isArray(value) ? "[...]" : "{...}";
+  else {
+    active.add(value);
+    const list = Array.isArray(value);
+    yield list ? "[" : "{";
+    let first = true;
+    for (const item of list ? value : Object.keys(value)) {
+      if (!first) yield ", ";
+      first = false;
+      if (!list) {
+        yield pyText(item);
+        yield ": ";
+      }
+      yield* pyRepr(list ? item : value[item], depth + 1, active);
+    }
+    yield list ? "]" : "}";
+    active.delete(value);
+  }
 }
 
 // Python's repr() of a float with a fraction (every whole value is shown as an integer above, so x here is
@@ -238,9 +321,11 @@ const PY_UNPRINTABLE = /^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$/u;
 const PY_NAMED = new Map([["\t", "\\t"], ["\n", "\\n"], ["\r", "\\r"]]);
 
 function pyText(text) {
+  text = cutUtf16(text, MAX_REPR_CHARS);
   const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
   let out = quote;
   for (const ch of text) {
+    if (out.length >= MAX_REPR_CHARS) break;
     const o = ch.codePointAt(0);
     if (ch === quote || ch === "\\") out += "\\" + ch;
     else if (PY_NAMED.has(ch)) out += PY_NAMED.get(ch);

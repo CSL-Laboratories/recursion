@@ -338,8 +338,11 @@ class Application:
 
     @staticmethod
     def _query(env: dict) -> dict:
+        query = env.get("QUERY_STRING", "")
+        if type(query) is not str:
+            raise _BadRequest("query")
         try:
-            form = parse_qs(env.get("QUERY_STRING", ""), strict_parsing=True)
+            form = parse_qs(query, strict_parsing=True)
         except ValueError:
             raise _BadRequest("query") from None
         return form
@@ -353,7 +356,8 @@ class Application:
         length = int(raw)
         if not 0 < length <= _MAX_BODY:
             raise _BadRequest("length")
-        if (env.get("CONTENT_TYPE") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+        ct = env.get("CONTENT_TYPE")
+        if type(ct) is not str or ct.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
             raise _BadRequest("content type")
         try:
             data = env["wsgi.input"].read(length)

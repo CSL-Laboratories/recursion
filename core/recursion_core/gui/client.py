@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import threading
 from typing import Callable
 
 __all__ = ["ACTIONS", "COMMANDS", "PAGE_CONTROL", "READS", "ControlClient", "ControlError", "o7_command"]
@@ -37,6 +38,7 @@ COMMANDS = READS + ACTIONS
 _RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _METHOD = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}")
 PAGE_CONTROL = "/v1/control"
+MAX_RESPONSE_BYTES = 16 << 20
 
 Transport = Callable[[str, str, "bytes | None"], "tuple[int, bytes]"]
 
@@ -67,8 +69,10 @@ def o7_command(command: str, surface: str, confirmed: bool, request_id: str | No
 
 class ControlClient:
     def __init__(self, transport: Transport) -> None:
+        self._lock = threading.Lock()
         self._transport = transport
         self._attached = False
+        self._attaching = False
 
     def attach(self, wrap: Callable[[Transport], Transport]) -> None:
         """Compose the transport once, at composition and before serving: ``wrap(transport)``.
@@ -76,17 +80,37 @@ class ControlClient:
         The composition root calls this (``gui.hooks.bind_page``) to add the page-method path. A
         second call is refused, so nothing re-wraps the transport while requests are served.
         """
-        if self._attached:
-            raise ControlError("transport_already_attached")
-        wrapped = wrap(self._transport)
-        if not callable(wrapped):
-            raise ControlError("transport_invalid")
-        self._transport, self._attached = wrapped, True
+        with self._lock:
+            if self._attached or self._attaching:
+                raise ControlError("transport_already_attached")
+            self._attaching = True
+            base = self._transport
+        try:
+            wrapped = wrap(base)
+            if not callable(wrapped):
+                raise ControlError("transport_invalid")
+        except BaseException:
+            with self._lock:
+                self._attaching = False
+            raise
+        with self._lock:
+            self._transport = wrapped
+            self._attached = True
+            self._attaching = False
 
     def _call(self, method: str, path: str, payload: object = None) -> object:
-        body = None if payload is None else json.dumps(payload, sort_keys=True).encode()
         try:
-            status, raw = self._transport(method, path, body)
+            body = None if payload is None else json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            raise ControlError("params_invalid") from None
+        with self._lock:
+            transport = self._transport
+        try:
+            status, raw = transport(method, path, body)
+            if type(raw) not in (bytes, bytearray) or len(raw) > MAX_RESPONSE_BYTES:
+                raise ControlError("control_api_unavailable")
+            # Requests require finite numbers. In-process plugin replies may contain NaN or
+            # infinities. The workspace maps them to null and the HTML view renders them as text.
             data = json.loads(raw)
         except ControlError:
             raise

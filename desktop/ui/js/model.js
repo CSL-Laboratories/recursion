@@ -1,7 +1,8 @@
 // How the desktop reads control API answers: the CLI's and the TUI's rules (core/recursion_core/tui/protocol.py).
 //
 // The same labels and words (REFUSED, UNCERTAIN, STALE, UNRECONCILED, UNAVAILABLE), so a condition reads the
-// same on every surface and without colour; and the same walk over run.list's pages, so every run is read.
+// same on every surface and without colour; and the same walk over run.list's pages (with a desktop-only
+// LIST_FOLLOW_MAX_ROWS memory cap on multi-page joins), so every run is read.
 // Held to desktop/tests/fixtures/conditions.json and walks.json, both checked against the TUI's functions.
 
 import { field, pyStr } from "./sanitize.js";
@@ -11,6 +12,7 @@ export const SUCCESS = new Set(["ok", "started", "stopped"]);
 export const UNCERTAIN_CODES = new Set(["pending"]);
 export const LABELS = Object.freeze(["UNAVAILABLE", "UNRECONCILED", "STALE", "REFUSED", "UNCERTAIN"]);
 export const LIST_FOLLOW_MAX_PAGES = 100000;
+export const LIST_FOLLOW_MAX_ROWS = 250000;
 export const LIST_INCOMPLETE = "list_incomplete";
 
 function isMapping(value) {
@@ -35,6 +37,12 @@ function runsOf(answer) {
 export function stopUnconfirmed(run) {
   if (run.state === "stopped") return false;
   return run.state === "stop_pending" || isMapping(run.stop);
+}
+
+function noteRecording(found, stop) {
+  if (stop.recorded !== false) return;
+  const id = get(stop, "run_id", null);
+  found.push(["UNCERTAIN", `run=${pyStr(id)}:record`, `run=${field(id)}: stop registry record not saved`]);
 }
 
 // [label, subject, text] for each condition one answer exposes. Nothing the answer says is dropped. This is
@@ -87,7 +95,7 @@ const STOP_SETTLED = new Set(["stopped", "ended"]);
 // The conditions of an answer to `method`. A run method's answer is read exactly as the CLI and the TUI read
 // it. The CLI has no command for the other methods, so their answers are read by the desktop's own rule,
 // with the same labels and no run-only words: a pending answer is not confirmed and names its session and
-// why, any code but ok is refused, every Stop result in it that is not settled is a Stop not confirmed (with
+// why, ok and settled session Stops are accepted, every unsettled Stop is a Stop not confirmed (with
 // its run, state and reason), and so is every run it lists as pending.
 export function conditionsFor(method, answer) {
   if (typeof method === "string" && method.startsWith("run.")) return keyedConditions(isMapping(answer) ? answer : {});
@@ -107,18 +115,19 @@ export function conditionsFor(method, answer) {
     found.push(session === null
       ? ["UNCERTAIN", "answer", `${field(method)} not confirmed: ${why}`]
       : ["UNCERTAIN", `session=${pyStr(session)}`, `${field(method)} for session=${field(session)} not confirmed: ${why}`]);
-  } else if (code !== "ok") {
+  } else if (code !== "ok" && !(method === "session.stop" && STOP_SETTLED.has(code))) {
     found.push(["REFUSED", "answer", `${field(code)} ${field(get(answer, "detail", ""))}`.trim()]);
   }
   if (answer.stale === true) found.push(["STALE", "answer", "API marked this answer stale"]);
   const named = new Set();
   for (const stop of stopResults(answer)) {
     const runId = get(stop, "run_id", null);
-    named.add(runId);
+    noteRecording(found, stop);
     if (STOP_SETTLED.has(stop.code)) continue;
     found.push(["UNCERTAIN", `run=${pyStr(runId)}`,
       `run=${field(runId)} state=${field(get(stop, "state", null))} reason=${field(get(stop, "reason", null))}: ` +
       "stop requested, not confirmed"]);
+    named.add(runId);
   }
   if (Array.isArray(answer.pending)) {
     for (const runId of answer.pending) {
@@ -130,8 +139,10 @@ export function conditionsFor(method, answer) {
 
 // Read every run: run.list, then run.list {after: next_after} until a page has none. call(method, params)
 // returns the answer or a promise of it.
-export async function listAllRuns(call, params = {}) {
+export async function listAllRuns(call, params = {}, options = {}) {
   const base = { ...params };
+  const maxRows = Number.isSafeInteger(options.maxRows) && options.maxRows >= 0
+    ? options.maxRows : LIST_FOLLOW_MAX_ROWS;
   let answer = await call("run.list", { ...base });
   if (!isMapping(answer) || answer.code !== "ok" || !has(answer, "next_after")) return answer;
   // Own keys, each defined as data: a key named "__proto__" (JSON.parse keeps it as an own key) is copied as a
@@ -144,6 +155,7 @@ export async function listAllRuns(call, params = {}) {
   for (;;) {
     const page = answer.runs;
     if (!Array.isArray(page)) return { code: LIST_INCOMPLETE, detail: "runs_not_a_list", pages };
+    if (page.length > maxRows - runs.length) return { code: LIST_INCOMPLETE, detail: "too_many_runs", pages };
     for (const run of page) {
       const runId = isMapping(run) ? run.run_id : undefined;
       if (typeof runId !== "string") return { code: LIST_INCOMPLETE, detail: "run_without_id", pages };
@@ -159,7 +171,8 @@ export async function listAllRuns(call, params = {}) {
     }
     const nxt = answer.next_after;
     const last = page.length ? page[page.length - 1].run_id : undefined;
-    if (!page.length || typeof nxt !== "string" || nxt !== last || (cursor !== null && !(nxt > cursor))) {
+    if (!page.length || typeof nxt !== "string" || nxt !== last ||
+        (cursor !== null && !(nxt > cursor))) {
       return { code: LIST_INCOMPLETE, detail: `cursor_not_advancing:${pyStr(nxt)}`, pages };
     }
     if (pages >= LIST_FOLLOW_MAX_PAGES) return { code: LIST_INCOMPLETE, detail: "too_many_pages", pages };

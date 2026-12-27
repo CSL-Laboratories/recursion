@@ -31,6 +31,11 @@ from recursion_core.workspace import (
     _flight_store as fstore, _persistence as fpersist, _types as wt, flight_recorder as fr, replay as freplay,
 )
 
+_NEED_LOCK = unittest.skipIf(
+    T.fcntl is None and T.msvcrt is None,
+    "needs POSIX fcntl or Windows msvcrt file locking",
+)
+
 
 def _memory_log(case: unittest.TestCase, k: int = 20001) -> T.TurnLog:
     td = tempfile.TemporaryDirectory()
@@ -241,12 +246,10 @@ class FlightRecorderAndStoreHardeningTests(unittest.TestCase):
         rec2._last_wal_state = fr.persist.WalState(1, 2, 4096, (1,))
         rec2._last_file_sizes = {"db": 4096, "wal": 4152, "shm": 32768}
         calls: list[dict] = []
-
         def flaky_save(*args, **kwargs):
             calls.append(kwargs)
             if kwargs.get("pending_bytes") == 0 and sum(1 for c in calls if c.get("pending_bytes") == 0) == 1:
                 raise OSError("clean ledger failed once")
-
         with patch.object(fr.persist, "read_wal_state", return_value=rec2._last_wal_state) as rw, \
              patch.object(fr.persist, "physical_turnlog_sizes", return_value=rec2._last_file_sizes) as pf, \
              patch.object(fr.persist, "snapshot_db_page_hashes", return_value={}), \
@@ -263,40 +266,7 @@ class FlightRecorderAndStoreHardeningTests(unittest.TestCase):
         self.assertIsNone(rec2._pending_clean_ledger)
         self.assertEqual(rec2.stats().ssd_bytes_written_today, 4096)
         self.assertEqual(sum(1 for c in calls if c.get("pending_bytes") == 0), 2)
-        # 3) Concurrent promoted finish() + writer-thread shutdown() must not deadlock.
-        with tempfile.TemporaryDirectory() as td, fr.CausalFlightRecorder(turnlog_dir=td) as rec3:
-            mount = Mount(snapshot_from_files({"/k": b"v"}))
-            s0 = rec3.start_session("seed-open", mount, mount.fork(mount.main))
-            s0.read_file("/k")
-            s0.finish(failed=True)
-            log3 = rec3.turnlog
-            self.assertIsNotNone(log3)
-            entered, release = threading.Event(), threading.Event()
-            cb_err: list[BaseException | None] = []
-
-            def cb(_seq: int) -> None:
-                entered.set()
-                self.assertTrue(release.wait(5))
-                try:
-                    rec3.shutdown()
-                except BaseException as exc:
-                    cb_err.append(exc)
-
-            t_cb = T.EffectTicket(cb)
-            s_fin = rec3.start_session("promote-race", mount, mount.fork(mount.main))
-            s_fin.read_file("/k")
-            with ThreadPoolExecutor(2) as pool:
-                f_eff = pool.submit(log3.append_turn, _turn(99, "effect"), ticket=t_cb)
-                self.assertTrue(entered.wait(2))
-                f_fin = pool.submit(s_fin.finish, failed=True)
-                time.sleep(0.05)
-                release.set()
-                f_eff.result(timeout=3)
-                f_fin.result(timeout=3)
-            self.assertEqual(len(cb_err), 1)
-            self.assertIsInstance(cb_err[0], T.TurnLogRefusal)
-            self.assertEqual(cb_err[0].reason, "close_from_writer_thread")
-        # 4) Delayed clean-ledger retry must fail closed on read error, concurrent replace, or DB growth.
+        # 3) Delayed clean-ledger retry must fail closed on read error, concurrent replace, or DB growth.
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "turnlog.db"
             db_path.write_bytes(b"\x00" * 8192)
@@ -324,7 +294,6 @@ class FlightRecorderAndStoreHardeningTests(unittest.TestCase):
                                         last_observed_wal=fr.persist.WalState())
             orig_rb = Path.read_bytes
             n_reads = [0]
-
             def replace_after_first_read(p: Path) -> bytes:
                 data = orig_rb(p)
                 n_reads[0] += 1
@@ -333,10 +302,42 @@ class FlightRecorderAndStoreHardeningTests(unittest.TestCase):
                                                 last_observed_files={"db": 8192, "wal": 0, "shm": 0},
                                                 last_observed_wal=fr.persist.WalState())
                 return data
-
             with patch.object(Path, "read_bytes", replace_after_first_read):
                 rec_race.shutdown()
             self.assertEqual(fr.persist.load_dwpd_ledger(db_path, day_ord), 62000)
+
+    @_NEED_LOCK
+    def test_promoted_finish_and_writer_thread_shutdown_do_not_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as td, fr.CausalFlightRecorder(turnlog_dir=td) as rec3:
+            mount = Mount(snapshot_from_files({"/k": b"v"}))
+            s0 = rec3.start_session("seed-open", mount, mount.fork(mount.main))
+            s0.read_file("/k")
+            s0.finish(failed=True)
+            log3 = rec3.turnlog
+            self.assertIsNotNone(log3)
+            entered, release = threading.Event(), threading.Event()
+            cb_err: list[BaseException | None] = []
+            def cb(_seq: int) -> None:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                try:
+                    rec3.shutdown()
+                except BaseException as exc:
+                    cb_err.append(exc)
+            t_cb = T.EffectTicket(cb)
+            s_fin = rec3.start_session("promote-race", mount, mount.fork(mount.main))
+            s_fin.read_file("/k")
+            with ThreadPoolExecutor(2) as pool:
+                f_eff = pool.submit(log3.append_turn, _turn(99, "effect"), ticket=t_cb)
+                self.assertTrue(entered.wait(2))
+                f_fin = pool.submit(s_fin.finish, failed=True)
+                time.sleep(0.05)
+                release.set()
+                f_eff.result(timeout=3)
+                f_fin.result(timeout=3)
+            self.assertEqual(len(cb_err), 1)
+            self.assertIsInstance(cb_err[0], T.TurnLogRefusal)
+            self.assertEqual(cb_err[0].reason, "close_from_writer_thread")
 
     def test_w06_provenance_envelope_round_trip(self) -> None:
         rec = fr.CausalFlightRecorder()
@@ -589,7 +590,6 @@ class TurnLogHardeningTests(unittest.TestCase):
         log.append_turn(_turn(1, "effect"), ticket=t_sub)
         self.assertIsInstance(t_sub.error, T.TurnLogRefusal)
         self.assertEqual(t_sub.error.reason, "submit_from_writer_thread")
-
         entered, joining = threading.Event(), threading.Event()
         t_close = T.EffectTicket(lambda _seq: (entered.set(), joining.wait(3) and log.close()))
         th = threading.Thread(target=log.append_turn, args=(_turn(2, "effect"),), kwargs={"ticket": t_close})
@@ -616,7 +616,6 @@ class TurnLogHardeningTests(unittest.TestCase):
             release.set()
             th.join(3)
         self.assertEqual((seen, shared.seq, shared.error), ([1], 1, None))
-
         # asyncio.CancelledError (BaseException) in callback must record error, settle rest, keep writer alive.
         log_c = _memory_log(self)
         t1 = T.EffectTicket(lambda _seq: (_ for _ in ()).throw(asyncio.CancelledError("cancelled")))
@@ -630,7 +629,6 @@ class TurnLogHardeningTests(unittest.TestCase):
         self.assertEqual(t2.seq, 2)
         self.assertTrue(log_c._writer.is_alive())
         self.assertEqual(log_c.append_turn(_turn(12)), 3)
-
         # SystemExit / KeyboardInterrupt in first callback must not strand later tickets or kill writer.
         for fatal_exc in (SystemExit(1), KeyboardInterrupt("stop")):
             with self.subTest(exc=type(fatal_exc).__name__):
@@ -647,7 +645,7 @@ class TurnLogHardeningTests(unittest.TestCase):
                 self.assertTrue(log_f._writer.is_alive())
                 self.assertEqual(log_f.append_turn(_turn(22)), 3)
 
-    def test_e13_e14_e15_e18_undo_rollback_open_map_dedup_and_tracebacks(self) -> None:
+    def test_e13_e14_e18_undo_rollback_open_map_dedup_and_tracebacks(self) -> None:
         log = _memory_log(self, k=5)
         with patch.object(T, "_copy_state", side_effect=AssertionError("must not copy whole state")):
             for i in range(64):
@@ -675,7 +673,16 @@ class TurnLogHardeningTests(unittest.TestCase):
         with patch.object(log2, "_blob", wraps=log2._blob) as read_blob:
             log2._load(log2._conn, T._Counter(), materialize=True)
             self.assertEqual(read_blob.call_count, 1)
-        # E-15: malformed, invalid-grammar, or duplicate open_approvals in snapshot trips fault latch.
+        # E-13: fresh TurnLogRefusal prevents unbounded traceback growth.
+        with patch.object(log2, "_commit_group", side_effect=RuntimeError("boom")):
+            self.assertRaises(T.TurnLogRefusal, log2.append_turn, _turn(999))
+        for i in range(50):
+            with contextlib.suppress(T.TurnLogRefusal):
+                log2.append_turn(_turn(1000 + i))
+        self.assertLess(len(traceback.extract_tb(log2._writer_error.__traceback__)), 50)
+
+    @_NEED_LOCK
+    def test_invalid_snapshot_open_approvals_trip_fault_latch(self) -> None:
         for bad_oa in ([{}], ["turn-1", "turn-1"], [""], [" "], ["x"], ["turn-" + "a" * 60]):
             with self.subTest(bad_oa=bad_oa), tempfile.TemporaryDirectory() as td:
                 path = os.path.join(td, "snap.db")
@@ -695,14 +702,8 @@ class TurnLogHardeningTests(unittest.TestCase):
                 with self.assertRaises(T.TurnLogRefusal) as ctx_open:
                     T.TurnLog(path, k=1)
                 self.assertEqual(ctx_open.exception.reason, "snapshot_state_invalid")
-        # E-13: fresh TurnLogRefusal prevents unbounded traceback growth.
-        with patch.object(log2, "_commit_group", side_effect=RuntimeError("boom")):
-            self.assertRaises(T.TurnLogRefusal, log2.append_turn, _turn(999))
-        for i in range(50):
-            with contextlib.suppress(T.TurnLogRefusal):
-                log2.append_turn(_turn(1000 + i))
-        self.assertLess(len(traceback.extract_tb(log2._writer_error.__traceback__)), 50)
 
+    @_NEED_LOCK
     def test_s03b_take_lock_refuses_symlink_or_reparse_point(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -721,7 +722,6 @@ class TurnLogHardeningTests(unittest.TestCase):
             with self.assertRaises(T.TurnLogRefusal) as ctx:
                 T._take_lock(str(lock_path))
             self.assertEqual(ctx.exception.reason, "not_a_turn_log")
-
             # Platform ELOOP translates to not_a_turn_log; ENOSYS must propagate as OSError.
             plain = str(root / "plain.lock")
             with patch.object(os, "open", side_effect=OSError(errno.ELOOP, "loop")), \
@@ -733,7 +733,8 @@ class TurnLogHardeningTests(unittest.TestCase):
                 T._take_lock(plain)
             self.assertEqual(ctx_enosys.exception.errno, errno.ENOSYS)
 
-    def test_m47_turnlog_snapshot_fold_blob_integrity_and_decode_guards(self) -> None:
+    @_NEED_LOCK
+    def test_m47_turnlog_snapshot_fold_and_blob_integrity(self) -> None:
         big = "A" * 5000
         # 1) Tampered snapshot omitting live blob fails verify() and gc() even if later turn overwrites field.
         with tempfile.TemporaryDirectory() as td:
@@ -771,7 +772,6 @@ class TurnLogHardeningTests(unittest.TestCase):
                 with self.assertRaises(T.TurnLogRefusal) as ctx_miss:
                     lg.verify()
                 self.assertEqual(ctx_miss.exception.reason, "snapshot_missing")
-
             path2 = os.path.join(td, "dup2.db")
             with contextlib.closing(T.TurnLog(path2, k=4)) as lg2:
                 lg2.append_turn(_turn(1, "effect", doc=big))
@@ -783,7 +783,8 @@ class TurnLogHardeningTests(unittest.TestCase):
                     lg2.append_turn(_turn(1, "effect", doc=big), ticket=t_retry)
                 self.assertEqual(ctx_ret.exception.reason, "blob_digest_mismatch")
                 self.assertFalse(t_retry.settled)
-        # 3) Trailing zlib bytes, non-finite 1e999 in latest/kinds, and nested snapshot refs refuse cleanly.
+
+    def test_snapshot_decode_rejects_trailing_bytes_nonfinite_values_and_nested_refs(self) -> None:
         log_d = _memory_log(self)
         raw_ok = zlib.compress(b'{"head":"00","state":{"count":0,"kinds":{},"latest":{},"open_approvals":[]}}')
         self.assertRaises(T.TurnLogRefusal, log_d._decode_snapshot, raw_ok + b"TRAILING")

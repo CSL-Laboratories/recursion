@@ -377,7 +377,7 @@ def run_program(args: list[str], timeout: int = RUN_TIMEOUT) -> None:
     display = " ".join(args)
     print(f"RUN {display}", flush=True)
     result = subprocess.run(
-        [sys.executable, "-X", "utf8", "-B", *args],
+        _PARALLEL.python_cmd(*args),
         cwd=ROOT,
         timeout=timeout,
         check=False,
@@ -564,7 +564,7 @@ def run_test_file(
     env = _PARALLEL.core_pythonpath_env(rel, base, os.environ, core_root=CORE_ROOT)
     if not count:
         print(header, flush=True)
-        result = _run_bounded(display, [sys.executable, "-X", "utf8", "-B", *cmd], base, timeout, env)
+        result = _run_bounded(display, _PARALLEL.python_cmd(*cmd), base, timeout, env)
         if result.returncode:
             raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=False)
         return None
@@ -573,7 +573,7 @@ def run_test_file(
         print(header, flush=True)
         result = _run_bounded(
             display,
-            [sys.executable, "-X", "utf8", "-B", *cmd, str(counts_path), counted_module_name(rel, base)],
+            _PARALLEL.python_cmd(*cmd, str(counts_path), counted_module_name(rel, base)),
             base,
             timeout,
             env,
@@ -594,7 +594,7 @@ def _run_bounded(
 ) -> subprocess.CompletedProcess:
     """Run one test file; a file that outlasts its time limit is ended and fails the gate."""
     try:
-        return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
+        return _PARALLEL.run_bounded_tree(display, args, cwd, timeout, env)
     except subprocess.TimeoutExpired:
         raise _PARALLEL.timeout_error(display, timeout) from None
 

@@ -690,14 +690,15 @@ def service_fields(unit: str) -> dict[str, str]:
         raise InstallRefused("unit")
     section = ""
     out: dict[str, str] = {}
-    for raw in unit.splitlines():
-        line = raw.strip()
+    for raw in _LINE_END.split(unit):
+        line = raw.strip(_BLANKS)
         if not line or line.startswith("#") or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]") and len(line) > 2:
             section = line[1:-1]
             continue
         key, sep, value = line.partition("=")
+        key, value = key.strip(_BLANKS), value.strip(_BLANKS)
         if sep != "=" or not section or not key:
             raise InstallRefused("unit")
         out[f"{section}.{key}"] = value

@@ -121,12 +121,20 @@ class EscrowLedger:
     def __init__(self, journal_path=None):
         self._lock = threading.Lock()
         self._latch = _EscrowTaintLatch()
-        self._path = Path(journal_path) if journal_path is not None else None
+        self._path = journal_path if journal_path is None or isinstance(journal_path, Path) else Path(journal_path)
         self._counts = {"issued": 0, **{s.value.lower(): 0 for s in EscrowState}}
         self._states: dict[str, EscrowState] = {}
-        if self._path and self._path.exists():
+        if self._path is not None:
             try:
-                data = json.loads(self._path.read_bytes())
+                self._path.stat()
+                raw = self._path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                self._latch.tainted = True
+                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
+            try:
+                data = json.loads(raw)
                 if self._counts.keys() != data["counts"].keys():
                     raise ValueError
                 self._counts = data["counts"]

@@ -41,8 +41,9 @@ version added.
   daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share both
   fit.
 - On a system without an owner check (Windows) no file is read (`settings_not_read_on_this_system`).
-- `python -m recursion_core.settings` shows each setting, its value in force, its default and its source,
-  and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.
+- With no arguments, `python -m recursion_core.settings` shows each setting, its effective value,
+  default and source, and every note. This invocation writes nothing. The daemon logs the same
+  lines at startup. See the risk options below for `--risks`, `--accept` and `--refuse`.
 - The daemon reads the file at start in this build; a later reload may read it again.
 - The list of settings is append-only: a row is added, never renamed or given another meaning.
 

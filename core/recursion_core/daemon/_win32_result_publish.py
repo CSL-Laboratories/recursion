@@ -141,7 +141,16 @@ def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | N
         )
     except (OSError, wapi.Win32Refused):
         return None
-    return RenameCapableTempFile(handle=h) if h is not None and h not in (0, wapi._INVALID) else None
+    if h is None or h in (0, wapi._INVALID):
+        return None
+    try:
+        return RenameCapableTempFile(handle=h)
+    except BaseException:
+        try:
+            mark_handle_delete_on_close(h)
+        finally:
+            wapi._release(h)
+        raise
 
 
 def unwrap_win32_handle(handle: Any) -> int | None:

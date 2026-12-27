@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -49,6 +50,16 @@ def _err(detail: str) -> c.RouteError:
 
 def _has_bad_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _validate_ephemeral_filename(name: object) -> str:
+    from recursion_core.win32.paths import is_device_name
+
+    if (type(name) is not str or not 1 <= len(name) <= 255
+            or any(part in name for part in ("/", "\\", ":", ".."))
+            or name.endswith((".", " ")) or _has_bad_chars(name) or is_device_name(name)):
+        raise _err("mcp_config_path_invalid")
+    return name
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -112,6 +123,7 @@ def _posix_rollback(
 
 
 def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[str]) -> None:
+    name = _validate_ephemeral_filename(name)
     file_flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -213,6 +225,7 @@ def _win32_release_all(real: Any, *handles: Any) -> None:
 def _write_win32_file(
     real: Any, win32_paths: Any, sub_handle: Any, sid: str, sddl: str, run_dir: str, name: str, data: bytes,
 ) -> str:
+    name = _validate_ephemeral_filename(name)
     full_path = os.path.join(run_dir, name)
     file_handle = real.open_lock(sub_handle, name, sddl)
     try:
@@ -325,6 +338,7 @@ def write_ephemeral_bundle(
     lineage_grant: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Create an owner-only per-run directory, optional ``lineage.grant``, and rendered config file."""
+    file_name = _validate_ephemeral_filename(file_name)
     if lineage_grant is not None:
         from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME, is_valid_grant
 
@@ -669,14 +683,22 @@ def render_grok_mcp_toml(spec: Any) -> bytes:
     """Render pure-ASCII ``$GROK_HOME/config.toml`` declaring ``[mcp_servers.<name>]``."""
     from recursion_core.control.codex_config import toml_string
 
+    name = spec.name
+    if type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise _err("mcp_grok_toml_invalid_key")
+    keys = tuple(spec.env)
+    if any(type(key) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key) for key in keys):
+        raise _err("mcp_grok_toml_invalid_key")
+    if len(keys) != len(set(keys)):
+        raise _err("mcp_grok_toml_invalid_key")
     lines = [
-        f"[mcp_servers.{spec.name}]",
+        f"[mcp_servers.{name}]",
         f"command = {toml_string(spec.command)}",
         f"args = [{', '.join(toml_string(a) for a in spec.args)}]",
         "",
-        f"[mcp_servers.{spec.name}.env]",
+        f"[mcp_servers.{name}.env]",
     ]
-    for key in sorted(spec.env):
+    for key in sorted(keys):
         lines.append(f"{key} = {toml_string(spec.env[key])}")
     lines.append("")
     return "\n".join(lines).encode("ascii")

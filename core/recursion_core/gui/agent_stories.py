@@ -1,0 +1,542 @@
+"""Source-bound agent stories and quiet-window delivery for the supervisory GUI."""
+
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from copy import deepcopy
+import hashlib
+import inspect
+import json
+import math
+import re
+
+from recursion_core.approvals.effect_card import EffectCardError, narration_forged, validate_gain_cost_options
+from recursion_core.gui.jhm3_monitor import E_JHM3_AFFECT_LABEL_REFUSED, has_affect_label
+from recursion_core.gui.supervisory_rungs import (
+    E_CARD_BANNED_AFFORDANCE, E_UX_ALARM_BUDGET, PlaneBSource, SupervisoryError, SupervisoryRungError, check_card_payload_affordances, locked,
+)
+
+RING_SPECS = {
+    "needs_you": {"color": "#d94800", "glyph": "!", "label": "Needs you"},
+    "eureka": {"color": "#e0a100", "glyph": "", "label": "Breakthrough"},
+    "unseen": {"color": "#3f74ab", "glyph": "", "label": "New"},
+    "seen": {"color": "#dedae2", "glyph": "", "label": "Seen"},
+}
+ARCHETYPES = ("digest_list", "live_progress", "evidence_converge_eureka", "source_quote_in_place",
+              "conflict_overlap_decision", "verify_check")
+HELPERS_CAPTION = "Helpers post here. I read between steps, so nobody interrupts me."
+MAX_HELPERS = 8
+_PRINCIPAL = re.compile(r"(?:agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+
+E_STORY_STATE_UNBOUND = "E_STORY_STATE_UNBOUND"
+E_STORY_SYNTHESIS_UNBACKED = "E_STORY_SYNTHESIS_UNBACKED"
+E_BANNER_QUIET_WINDOW = "E_BANNER_QUIET_WINDOW"
+E_EFFECT_CARD_NARRATION_FORGED = "E_EFFECT_CARD_NARRATION_FORGED"
+E_CARD_UNSOURCED_FIELD = "E_CARD_UNSOURCED_FIELD"
+
+
+class AgentStoryError(SupervisoryError):
+    def __init__(self, code: str, detail: str = "", *, downgraded_story=None):
+        self.downgraded_story = downgraded_story
+        super().__init__(code, detail)
+
+
+def calm_exception_header(needs_you_count: int) -> str:
+    if needs_you_count == 0:
+        return "Nothing needs you"
+    return "One thing needs you" if needs_you_count == 1 else f"{needs_you_count} things need you"
+
+
+def _text(value):
+    return type(value) is str and bool(value.strip())
+
+
+def decision_refs(story):
+    return story.get("blocking_decision_ref"), story["body"].get("effect_card_ref")
+
+
+def _open_decision(story):
+    ref, closed = story.get("blocking_decision_ref"), ("closed", "resolved", "answered")
+    if story.get("decision_open") is False or story.get("decision_state") in closed:
+        return False
+    if type(ref) is dict:
+        return bool(ref) and ref.get("open", True) and not ref.get("resolved") and (
+            ref.get("state", ref.get("status")) not in closed)
+    return _text(ref)
+
+
+def first_jump_target(stories: list[dict]) -> dict | None:
+    def candidates():
+        for story in stories:
+            ring = story["ring_state"]
+            if ring == "needs_you" and _open_decision(story):
+                yield 0, story
+            elif (ring == "eureka" and not story.get("read") and not story.get("seen")
+                  and story.get("unread") is not False):
+                yield 1, story
+            elif ring == "unseen":
+                yield 2, story
+
+    return min(candidates(), key=lambda pair: (pair[0], pair[1]["created_at_ms"], pair[1]["id"]),
+               default=(None, None))[1]
+
+
+def _require(ok, detail, code=E_STORY_STATE_UNBOUND):
+    if not ok:
+        raise AgentStoryError(code, detail)
+
+
+def _shape(obj, required, optional=""):
+    fields = set(required.split())
+    return type(obj) is dict and fields <= obj.keys() <= fields.union(optional.split())
+
+
+def _check_helpers(helpers):
+    _require(type(helpers) is list and len(helpers) <= MAX_HELPERS, "invalid helper count")
+    for helper in helpers:
+        _require(_shape(helper, "helper_id fate") and _text(helper["helper_id"])
+                 and helper["fate"] in ("skipped", "used", "shown_to_you"), "invalid helper")
+
+
+def _contains(records, ref, field):
+    return type(records) in (dict, set, frozenset, list, tuple) and (
+        ref in records or any(type(item) is dict and item.get(field) == ref for item in records))
+
+
+def _check_links(story, project_events):
+    links, code = story.get("synthesis_links", []), E_STORY_SYNTHESIS_UNBACKED
+    _require(type(links) is list and len(links) <= 4, "invalid synthesis links", code)
+    for link in links:
+        _require(_shape(link, "to_project_id basis_event_id", "target_basis_event_id"), "invalid link", code)
+        target, basis = link["to_project_id"], link["basis_event_id"]
+        other = link.get("target_basis_event_id", basis if project_events is not None else None)
+        _require(_text(target) and _text(basis) and _text(other), "missing event citation", code)
+        if project_events is not None:
+            _require(type(project_events) is dict
+                     and _contains(project_events.get(story["project_id"]), basis, "event_id")
+                     and _contains(project_events.get(target), other, "event_id"), "unbacked link", code)
+
+
+def _check_quote(body, source_reader):
+    code = E_CARD_UNSOURCED_FIELD
+    _require(_shape(body, "source_ref line_start line_end quote_digest"), "invalid quote", code)
+    start, end, ref, digest = body["line_start"], body["line_end"], body["source_ref"], body["quote_digest"]
+    _require(_text(ref) and type(start) is int and type(end) is int and 1 <= start <= end
+             and _text(digest) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid quote span", code)
+    if source_reader is None:
+        return
+    try:
+        # A range reader returns the exact quoted bytes. A document reader supplies
+        # the whole source, from which we select a one-based inclusive span.
+        try:
+            inspect.signature(source_reader).bind(ref, start, end)
+        except (ValueError, TypeError):
+            data = source_reader(ref)
+            lines = data if isinstance(data, (list, tuple)) else data.splitlines(keepends=True)
+            if end > len(lines):
+                raise ValueError
+            data = lines[start - 1:end]
+        else:
+            data = source_reader(ref, start, end)
+        if isinstance(data, (list, tuple)):
+            parts = [part.encode("utf-8") if type(part) is str else part for part in data]
+            data = b"\n".join(part.rstrip(b"\r\n") for part in parts)
+        if type(data) is str:
+            data = data.encode("utf-8")
+        actual = "sha256:" + hashlib.sha256(data).hexdigest()
+    except Exception as exc:
+        raise AgentStoryError(code, "source unavailable") from exc
+    _require(actual == digest, "quote digest mismatch", code)
+
+
+def _check_options(story, body):
+    models = [story, body]
+    models.extend(obj["effect_card"] for obj in (story, body) if type(obj.get("effect_card")) is dict)
+    options = body.get("options")
+    unbound = not options or not _text(body.get("effect_card_ref"))
+    _require(not narration_forged(*models), "card digest mismatch", E_EFFECT_CARD_NARRATION_FORGED)
+    for obj in models:
+        if (unbound and obj.keys() & {"narration", "prose", "prose_state"}
+                or obj.get("canonical_options", options) != options or obj.get("options", options) != options
+                or "canonical_card_digest" in obj and obj["canonical_card_digest"] != obj.get("card_digest")):
+            raise AgentStoryError(E_EFFECT_CARD_NARRATION_FORGED, "card digest mismatch")
+
+    _require(type(options) is not str, "card digest mismatch", E_EFFECT_CARD_NARRATION_FORGED)
+    _require(_shape(body, "effect_card_ref options", "gate narration") and type(body.get("gate", {})) is dict
+             and _text(body["effect_card_ref"]), "invalid decision options", E_CARD_UNSOURCED_FIELD)
+    try:
+        validate_gain_cost_options(options)
+    except EffectCardError as exc:
+        raise AgentStoryError(exc.code, exc.detail) from exc
+
+
+def _evidence(body):
+    return (_shape(body, "sources finding_ref") and _text(body["finding_ref"])
+            and type(body["sources"]) is list and bool(body["sources"])
+            and all(_shape(s, "span_ref") and _text(s["span_ref"]) for s in body["sources"]))
+
+
+def _check_body(story, source_reader):
+    kind, body = story["archetype"], story["body"]
+    if kind == "digest_list":
+        _require(_shape(body, "items") and type(body["items"]) is list and len(body["items"]) <= 7, "invalid digest")
+        for item in body["items"]:
+            _require(_shape(item, "event_id label") and _text(item["event_id"])
+                     and _text(item["label"]), "invalid digest item")
+    elif kind == "live_progress":
+        _require(_shape(body, "done total unit") and _text(body["unit"])
+                 and all(type(body[k]) is int and body[k] >= 0 for k in ("done", "total")), "invalid progress")
+    elif kind == "evidence_converge_eureka":
+        _require(_evidence(body), "invalid evidence")
+    elif kind == "source_quote_in_place":
+        _check_quote(body, source_reader)
+    elif kind == "conflict_overlap_decision":
+        _check_options(story, body)
+    else:
+        _require(_shape(body, "check_id predicate_ref", "result") and _text(body["check_id"])
+                 and _text(body["predicate_ref"]) and type(body.get("result")) in (str, type(None)), "invalid verification")
+
+
+def _check_binding(story, convergence_records):
+    ring, body = story["ring_state"], story["body"]
+    if ring == "needs_you":
+        bound = _text(story.get("blocking_decision_ref")) and _open_decision(story)
+    elif ring == "eureka":
+        bound = story["archetype"] == "evidence_converge_eureka" and _evidence(body) and (
+            convergence_records is None or _contains(convergence_records, body["finding_ref"], "finding_ref"))
+    else:
+        return
+    if not bound:
+        downgraded = dict(deepcopy(story), ring_state="unseen")
+        raise AgentStoryError(E_STORY_STATE_UNBOUND, "unbound ring", downgraded_story=downgraded)
+
+
+def _check_payload(payload):
+    _require(not has_affect_label(payload), "affect field", E_JHM3_AFFECT_LABEL_REFUSED)
+    try:
+        check_card_payload_affordances(payload)
+    except SupervisoryRungError as exc:
+        raise AgentStoryError(E_CARD_BANNED_AFFORDANCE, exc.detail) from exc
+
+
+def story_from_storm_overlap(overlap: dict, *, story_id: str, project_id: str, author_principal: str,
+                             created_at_ms: int, source_event_id: str, effect_card_ref: str | None = None,
+                             options: list[dict] | None = None, blocking_decision_ref: str | None = None,
+                             on_plane_b=None) -> dict:
+    """A STORM overlap is informational unless a sourced card supplies its choices."""
+    groups = ("overlapping_contracts", "overlapping_paths", "overlapping_symbols")
+    try:
+        _require(type(overlap) is dict, "invalid overlap")
+        _check_payload(overlap)
+        _require(overlap.keys() == {"contract_id", *groups} and _text(overlap["contract_id"])
+                 and _text(source_event_id), "invalid overlap source")
+        for key in groups:
+            _require(type(overlap[key]) is list and all(map(_text, overlap[key])), key)
+        story = dict(id=story_id, project_id=project_id, author_principal=author_principal, created_at_ms=created_at_ms)
+        if effect_card_ref is None and options is None:
+            _require(blocking_decision_ref is None, "decision without a card")
+            items = [dict(event_id=source_event_id, label="Overlap for " + overlap["contract_id"])]
+            for key in groups:
+                if values := overlap[key]:
+                    label = f"{key.removeprefix('overlapping_')} ({len(values)}): {values[0]}"
+                    items.append(dict(event_id=source_event_id, label=label))
+            story.update(archetype="digest_list", ring_state="unseen", body={"items": items})
+        else:
+            _require(_text(effect_card_ref) and type(options) is list
+                     and type(blocking_decision_ref) in (str, type(None)), "incomplete overlap decision")
+            story.update(archetype="conflict_overlap_decision", ring_state="needs_you",
+                         blocking_decision_ref=blocking_decision_ref or effect_card_ref,
+                         body={"effect_card_ref": effect_card_ref, "options": options})
+    except AgentStoryError as exc:
+        if on_plane_b is not None:
+            on_plane_b({"code": exc.code, "detail": exc.detail})
+        raise
+    return validate_story(story, on_plane_b=on_plane_b)
+
+
+def validate_story(story: dict, *, convergence_records=None, project_events=None, source_reader=None,
+                   require_source=False, on_plane_b=None) -> dict:
+    try:
+        _require(type(story) is dict, "invalid story")
+        _check_payload(story)
+        story = deepcopy(story)
+        for field, pattern in (("id", r"st_[0-9a-f]{16}"), ("project_id", r"[a-z0-9_.-]{1,64}"),
+                               ("author_principal", r"agent:[a-z0-9][a-z0-9._-]{0,63}")):
+            _require(_text(story.get(field)) and re.fullmatch(pattern, story[field]), field)
+        stamp = story.get("created_at_ms")
+        _require(type(stamp) is int and 0 <= stamp <= 9007199254740991, "invalid creation time")
+        _require(story.get("archetype") in ARCHETYPES and type(story.get("body")) is dict
+                 and _text(story.get("ring_state")) and story["ring_state"] in RING_SPECS, "invalid story type")
+        _check_binding(story, convergence_records)
+        _require(type(story.get("blocking_decision_ref")) in (str, type(None))
+                 and type(story.get("pinned", False)) is bool and type(story.get("read", False)) is bool,
+                 "invalid story state")
+        if require_source and story["archetype"] == "source_quote_in_place":
+            _require(callable(source_reader), "source unavailable", E_CARD_UNSOURCED_FIELD)
+        _check_body(story, source_reader)
+        _require(_shape(story, "id project_id author_principal archetype body ring_state created_at_ms",
+                        "pinned read blocking_decision_ref synthesis_links helpers"), "invalid story fields")
+        _check_links(story, project_events)
+        _check_helpers(story.get("helpers", []))
+        return story
+    except AgentStoryError as exc:
+        event = {"code": exc.code, "detail": exc.detail}
+        if exc.code == E_EFFECT_CARD_NARRATION_FORGED:
+            body = story["body"]
+            event.update(approve_disabled=True, card_digest_mismatch=True,
+                         card_digest=body.get("card_digest", story.get("card_digest", body.get("effect_card_ref"))))
+        if on_plane_b is not None:
+            on_plane_b(event)
+        raise
+
+
+class AgentStoryFeed(PlaneBSource):
+    error = AgentStoryError
+
+    def __init__(self, blackboard=None, *, on_plane_b=None):
+        super().__init__(on_plane_b=on_plane_b)
+        self._published, self._pins, self._resolved, self._read = {}, {}, set(), set()
+        self._owns_blackboard = blackboard is None
+        self.blackboard = [] if blackboard is None else blackboard
+        self.bookmarks, self._bookmark_order, self.user_replies = set(), deque(), []
+
+    @property
+    @locked
+    def stories(self):
+        return [self._copy(sid) for sid in self._published]
+
+    def _copy(self, sid):
+        story = deepcopy(self._published.get(sid))
+        if sid in self._pins:
+            story["pinned"] = self._pins[sid]
+        if sid in self._resolved:
+            story["ring_state"] = "seen"
+        if sid in self._read:
+            story["read"] = True
+            if story["ring_state"] == "unseen":
+                story["ring_state"] = "seen"
+        return story
+
+    @locked
+    def get(self, sid):
+        return self._copy(sid)
+
+    @locked
+    def mark_read(self, sid) -> bool:
+        story = self._published.get(sid)
+        if (story is None or sid in self._read or story["ring_state"] not in ("unseen", "eureka")
+                or story["ring_state"] == "eureka" and story.get("read")):
+            return False
+        self._read.add(sid)
+        return True
+
+    @locked
+    def open(self, sid):
+        self.mark_read(sid)
+        return self._copy(sid)
+
+    @locked
+    def pin(self, sid, pinned):
+        if sid not in self._published:
+            return False
+        self._pins[sid] = pinned
+        return True
+
+    @locked
+    def resolve_decision(self, sid=None, *, decision_ref=None):
+        matches = {k for k, s in self._published.items() if s["ring_state"] == "needs_you"
+                   and (k == sid or decision_ref is not None and decision_ref in decision_refs(s))}
+        new = matches - self._resolved
+        self._resolved.update(new)
+        return bool(new)
+
+    def publish(self, story, *, downgrade_on_unbound=False, **ctx):
+        callback = ctx.pop("on_plane_b", None)
+
+        def report(event):
+            self._emit(event)
+            if callback is not None and callback != self._on_plane_b:
+                callback(deepcopy(event))
+
+        try:
+            validated = validate_story(story, on_plane_b=report, **ctx)
+        except AgentStoryError as exc:
+            if downgrade_on_unbound is not True or exc.downgraded_story is None:
+                raise
+            validated = validate_story(exc.downgraded_story, on_plane_b=report, **ctx)
+        sid = validated["id"]
+        with self._lock:
+            prior = self._published.get(sid)
+            if prior is not None:
+                # Python equality conflates booleans and numbers in gain/cost values.
+                if json.dumps(prior, sort_keys=True) == json.dumps(validated, sort_keys=True):
+                    return self._copy(sid)
+                detail = "story id conflict"
+            else:
+                if len(self._published) >= 512:
+                    oldest = next((k for k, s in self._published.items()
+                                   if (s["ring_state"] != "needs_you" or k in self._resolved)
+                                   and not self._pins.get(k, s.get("pinned"))), None)
+                    if oldest is not None:
+                        del self._published[oldest]
+                        self._pins.pop(oldest, None)
+                        self._resolved.discard(oldest)
+                        self._read.discard(oldest)
+                if len(self._published) < 512:
+                    self._published[sid] = validated
+                    return deepcopy(validated)
+                detail = "open decision capacity reached"
+        report(dict(code=E_STORY_STATE_UNBOUND, detail=detail))
+        raise AgentStoryError(E_STORY_STATE_UNBOUND, detail)
+
+    def post_to_blackboard(self, post, *, entry_type="fact", author=None, lease=None, parent_ids=(), taint_labels=0):
+        if isinstance(self.blackboard, list):
+            with self._lock:
+                self.blackboard.append(deepcopy(post))
+                if self._owns_blackboard:
+                    del self.blackboard[:-512]
+            return post
+        resolved_author = author or getattr(lease, "author", None) or (post.get("author") if type(post) is dict else None)
+        if lease is None or not _text(resolved_author) or not _PRINCIPAL.fullmatch(resolved_author):
+            self._refuse(E_STORY_STATE_UNBOUND, "blackboard author and lease required")
+        return self.blackboard.append(entry_type, resolved_author, deepcopy(post), lease=lease,
+                                      parent_ids=parent_ids, taint_labels=taint_labels)
+
+    @locked
+    def bookmark(self, story_id):
+        if not _text(story_id):
+            self._refuse(E_STORY_STATE_UNBOUND, "invalid story id")
+        if story_id not in self.bookmarks:
+            self.bookmarks.add(story_id)
+            self._bookmark_order.append(story_id)
+            if len(self._bookmark_order) > 1024:
+                self.bookmarks.remove(self._bookmark_order.popleft())
+
+    @locked
+    def reply(self, story_id, text, author_principal):
+        if (not all(_text(value) for value in (story_id, text, author_principal))
+                or not _PRINCIPAL.fullmatch(author_principal)):
+            self._refuse(E_STORY_STATE_UNBOUND, "invalid reply")
+        message = {"kind": "user_message", "is_approval": False, "story_id": story_id,
+                   "text": text, "author": author_principal}
+        self.user_replies.append(message)
+        del self.user_replies[:-512]
+        return dict(message)
+
+    def helpers_mini_topology(self, helpers):
+        try:
+            _check_helpers(helpers)
+        except AgentStoryError as exc:
+            self._refuse(exc.code, exc.detail)
+        return {"caption": HELPERS_CAPTION, "nodes": deepcopy(helpers), "count": len(helpers)}
+
+
+class QuietWindowScheduler(PlaneBSource):
+    error = AgentStoryError
+    capacity = 2
+    refill_per_hr = 6.0
+
+    def __init__(self, *, on_plane_b=None):
+        super().__init__(on_plane_b=on_plane_b)
+        self.tokens, self._last_s, self._serial = self.capacity, None, 0
+        self._queue, self._digests, self.shown = OrderedDict(), OrderedDict(), OrderedDict()
+        self.header_needs_you = []
+
+    @property
+    @locked
+    def queue(self):
+        return deepcopy(list(self._queue.values()))
+
+    @property
+    @locked
+    def digest_stories(self):
+        return deepcopy(list(self._digests.values()))
+
+    @staticmethod
+    def _store(index, key, item, limit=256):
+        index[key] = item
+        if len(index) > limit:
+            index.popitem(last=False)
+
+    @staticmethod
+    def is_busy(ui_state: dict) -> bool:
+        return any(ui_state.get(key) for key in ("sheet_open", "typing", "story_held",
+                                                 "inspecting_card", "scrolled_in_diff"))
+
+    def _available(self, now_s, ui_state):
+        if (type(ui_state) is not dict or type(now_s) not in (int, float) or not -math.inf < now_s < math.inf
+                or self._last_s is not None and now_s < self._last_s):
+            self._refuse(E_BANNER_QUIET_WINDOW, "invalid scheduling sample")
+        elapsed = 0 if self._last_s is None else now_s - self._last_s
+        return min(self.capacity, self.tokens + elapsed * self.refill_per_hr / 3600)
+
+    def _show(self, item, now_s, available):
+        self.tokens, self._last_s = available - 1, now_s
+        item["state"] = "SHOWN"
+        self._store(self.shown, item["id"], item, 64)
+        return deepcopy(item)
+
+    @locked
+    def enqueue(self, banner: dict, *, ui_state: dict, now_s: float) -> dict:
+        available = self._available(now_s, ui_state)
+        if type(banner) is not dict or "project_id" in banner and not _text(banner["project_id"]):
+            self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner")
+        key = banner.get("id", banner.get("banner_id", banner.get("story_id")))
+        if key is None:
+            # A blocking update can precede creation of its story.
+            self._serial += 1
+            key = f"banner-{self._serial}"
+        if not _text(key):
+            self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner id")
+        item = dict(deepcopy(banner), id=key, count=1, state="QUEUED")
+        busy = self.is_busy(ui_state)
+        if not busy and available >= 1:
+            return self._show(item, now_s, available)
+        if banner.get("blocking") or banner.get("needs_you") or banner.get("ring_state") == "needs_you":
+            item["state"] = "HEADER_COUNT"
+            self.header_needs_you.append(item)
+            del self.header_needs_you[:-256]
+            return deepcopy(item)
+        project = item.get("project_id")
+        if busy:
+            if project in self._queue:
+                self._queue[project]["count"] += 1
+            else:
+                self._store(self._queue, project, item)
+            self._refuse(E_BANNER_QUIET_WINDOW, "banner queued")
+        digest = self._digests.setdefault(project, dict(project_id=project, archetype="digest_list", ring_state="unseen",
+                                                        count=0, body={"items": []}))
+        if len(self._digests) > 256:
+            self._digests.popitem(last=False)
+        digest["count"] += 1
+        rows = digest["body"]["items"]
+        rows.append({"event_id": item.get("event_id", key), "label": item.get("title", item.get("text", key))})
+        del rows[:-7]
+        self._refuse(E_UX_ALARM_BUDGET, "banner added to digest")
+
+    admit = enqueue
+
+    @locked
+    def _transition(self, banner_id, state):
+        if not _text(banner_id) or banner_id not in self.shown or self.shown[banner_id]["state"] != "SHOWN":
+            self._refuse(E_BANNER_QUIET_WINDOW, "banner is not shown")
+        item = self.shown.pop(banner_id)
+        item["state"] = state
+        return deepcopy(item)
+
+    def expand(self, banner_id):
+        return self._transition(banner_id, "EXPANDED")
+
+    def dismiss(self, banner_id):
+        return self._transition(banner_id, "DISMISSED")
+
+    @locked
+    def flush(self, ui_state, now_s):
+        available = self._available(now_s, ui_state)
+        promoted = []
+        if not self.is_busy(ui_state):
+            while self._queue and available >= 1:
+                _, item = self._queue.popitem(last=False)
+                promoted.append(self._show(item, now_s, available))
+                available = self.tokens
+        return promoted

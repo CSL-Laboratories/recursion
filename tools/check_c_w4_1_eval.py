@@ -208,7 +208,7 @@ def classify(returncode: int, stdout: str, report: str, tests: tuple) -> tuple:
     if ran is None or int(ran[1]) != len(outcomes) or not take(""):
         return invalid
     final = take(r"OK|FAILED \(failures=([1-9][0-9]*)\)")
-    if final is None or lines[pos:] != [""] or not set(tests) <= set(outcomes):
+    if final is None or lines[pos:] != [""] or set(tests) != set(outcomes):
         return invalid
     failed_rows = {ident for ident, status in outcomes.items() if status == "FAIL"}
     if returncode == 0 and final[0] == "OK" and not failures and not failed_rows:
@@ -236,7 +236,7 @@ def self_test() -> list:
     fail_rows = [("tests_a", a, "FAIL"), ("tests_b", b, "ok")]
     cases = [
         ("survived", 0, "", _report(ok_rows, [], "OK"), (a, b), "SURVIVED"),
-        ("killed", 1, "", _report(fail_rows, [(a, good_fail)], "FAILED (failures=1)"), (a,), "KILLED"),
+        ("killed", 1, "", _report(fail_rows, [(a, good_fail)], "FAILED (failures=1)"), (a, b), "KILLED"),
         ("stdout", 0, "noise\n", _report(ok_rows, [], "OK"), (a, b), "INVALID"),
         ("error block", 1, "", _report(fail_rows, [(a, good_fail)], "FAILED (failures=1)").replace("FAIL: ", "ERROR: "),
          (a,), "INVALID"),
@@ -261,7 +261,7 @@ def self_test() -> list:
 
 
 def interpreter_flags() -> list:
-    flags = ["-B", "-W", "error::ResourceWarning"]
+    flags = ["-B", "-X", "utf8", "-W", "error::ResourceWarning"]
     if sysconfig.get_config_var("Py_GIL_DISABLED") and hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
         flags += ["-X", "gil=0"]
     return flags
@@ -271,10 +271,10 @@ def run_tests(copy_root: pathlib.Path, tests: tuple) -> tuple:
     import subprocess  # only the runner starts children
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
-    env.update(PYTHONPATH=str(copy_root), PYTHON_COLORS="0", NO_COLOR="1")
+    env.update(PYTHONPATH=str(copy_root), PYTHONIOENCODING="utf-8", PYTHON_COLORS="0", NO_COLOR="1")
     done = subprocess.run([sys.executable, *interpreter_flags(), "-m", "unittest", "-v", *tests],
-                          capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_root),
-                          check=False)
+                          capture_output=True, text=True, encoding="utf-8", errors="strict",
+                          timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_root), check=False)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -292,7 +292,12 @@ def run_one(copy_root: pathlib.Path, mutant: tuple) -> tuple:
         target.write_bytes(original)
     if target.read_bytes() != original:
         raise SystemExit(f"CW41: {ident}: the copy of {relative} was not restored")
-    return classify(returncode, stdout, report, tests)
+    verdict, reason = classify(returncode, stdout, report, tests)
+    expected = "SURVIVED" if ident == CONTROL[0] else "KILLED"
+    if verdict != expected:
+        print(f"{ident}: expected {expected}, got {verdict}, returncode={returncode}\n"
+              f"--- stdout tail ---\n{stdout[-1000:]}\n--- report tail ---\n{report[-4000:]}", file=sys.stderr)
+    return verdict, reason
 
 
 def main() -> int:
@@ -315,7 +320,7 @@ def main() -> int:
             target = "all twelve named tests" if mutant is CONTROL else mutant[4].rsplit(".", 1)[1]
             print(f"{mutant[0]:<9} {verdict:<9} {mutant[5]} -> {target}: {reason}")
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch)
     after = tree_digest()
     killed = sum(1 for mutant in MUTANTS if results.get(mutant[0]) == "KILLED")
     control_ok = results.get(CONTROL[0]) == "SURVIVED"

@@ -79,12 +79,38 @@ export function startWindow(doc, transport, actions = makeActions()) {
   // A Stop is asked for only after the operator confirms it here; nothing is sent before. The confirmation
   // sits in the core bar every view shares (index.html), so it shows whichever view asked.
   let pendingStop = null;
+  let stopOpener = null;
 
   function askToStop(action, input, text, label) {
+    stopOpener = doc.activeElement ?? null;
     pendingStop = { action, input };
     $("stop-confirm-text").textContent = text;
     $("stop-confirm-yes").textContent = label;
     $("stop-confirm").hidden = false;
+    const cancelBtn = $("stop-confirm-no");
+    if (cancelBtn && typeof cancelBtn.focus === "function") cancelBtn.focus();
+  }
+
+  function stableStopFocusTarget() {
+    const active = Array.from(doc.querySelectorAll("nav button"))
+      .find((b) => b.getAttribute("aria-current") === "page") ?? null;
+    if (active?.dataset.view === "runs") {
+      const refresh = $("runs-refresh");
+      if (typeof refresh?.focus === "function") return refresh;
+    }
+    return active;
+  }
+
+  function restoreStopFocus({ preferStable = false } = {}) {
+    const opener = stopOpener;
+    stopOpener = null;
+    if (!preferStable && opener && opener.isConnected !== false && (!opener.closest || !opener.closest("[hidden]"))
+        && (typeof doc.isShown !== "function" || doc.isShown(opener)) && typeof opener.focus === "function") {
+      opener.focus();
+      return;
+    }
+    const target = stableStopFocusTarget();
+    if (typeof target?.focus === "function") target.focus();
   }
 
   function onRunAction(action, input) {
@@ -145,6 +171,7 @@ export function startWindow(doc, transport, actions = makeActions()) {
     const asked = pendingStop;
     pendingStop = null;
     $("stop-confirm").hidden = true;
+    restoreStopFocus({ preferStable: true });
     if (asked === null) return;
     const refused = {};
     const answer = await ask(asked.action, asked.input, refused);
@@ -154,6 +181,7 @@ export function startWindow(doc, transport, actions = makeActions()) {
   function cancelStop() {
     pendingStop = null;
     $("stop-confirm").hidden = true;
+    restoreStopFocus();
   }
 
   // A start's outcome is its own region, "start-outcome": a Start refresh that begins while run.start is in
@@ -259,6 +287,11 @@ export function startWindow(doc, transport, actions = makeActions()) {
   $("runs-refresh").addEventListener("click", refreshRuns);
   $("stop-confirm-yes").addEventListener("click", confirmStop);
   $("stop-confirm-no").addEventListener("click", cancelStop);
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("keydown", (event) => {
+      if (event && event.key === "Escape" && pendingStop !== null) cancelStop();
+    });
+  }
   $("stop-answers-clear").addEventListener("click", clearStopAnswers);
   $("start-run").addEventListener("click", startRun);
   renderApproval(doc, $("core-approval"), null, { held: HELD["approval.answer"] });

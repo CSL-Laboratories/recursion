@@ -9,7 +9,7 @@ how a result may be worded.
 | `PROTOCOL.md` | the protocol, frozen with `analyze.py` and `passk.py` by `FROZEN.sha256` |
 | `run` | the runner's command (`eval/run --help`) |
 | `runner.py` | one suite run per arm: scratch runtime, fresh copy, engine, diff, hidden tests, record |
-| `arms.py` | the direct arm (stand-in engine, Claude Code) and the Recursion arm (refuses until WORKSPACE and EVENTS land) |
+| `arms.py` | The direct arm (stand-in engine, Claude Code) and the Recursion arm, which currently refuses at preflight even when the workspace and usage hooks are present |
 | `standin_engine.py` | a scripted stand-in engine that edits the work tree, for offline runs; not a measurement |
 | `record.py`, `schema/recursion-eval-run-1.json` | the `recursion-eval-run/1` record and its checks |
 | `passk.py` | pass^k and pass@1 from per-task counts; task-level bootstrap, paired and clustered intervals |
@@ -20,12 +20,17 @@ how a result may be worded.
 | `devset/`, `dev.py` | the 12-task dev set and its pin and check tool |
 | `tests/` | the lane's tests (`tests_*.py`, so the repository's gate does not count them as its own) |
 
-Run, from the repository root, with the scratch folders the lane preamble names:
+Run the offline example from the repository root on Linux. The runner creates its scratch
+folders under `/var/tmp/csl-lanes-eval` and `/dev/shm/csl-lanes-eval` by default. Replace
+`RECORD_ID` with the record ID from the path the runner prints.
 
     python -m unittest discover -s eval -t .
-    eval/run --suite dev --arms direct,recursion --k 5 --engine standin
-    python -m eval.analyze eval/results/dev/<record>.json
+    eval/run --suite dev --arms direct --k 5 --engine standin
+    python -m eval.analyze eval/results/dev/RECORD_ID.json
     python -m eval.dev check
+
+Asking for both arms with `--arms direct,recursion` makes the runner exit 3 if the direct
+arm runs and the Recursion arm refuses. The direct record alone cannot compare the arms.
 
 Standard library only. Records go to `eval/results/<suite>/` and trial artifacts only where `--artifacts` says;
 neither is committed (`eval/.gitignore`): publishing any record is the owner's decision.

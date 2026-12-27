@@ -14,6 +14,31 @@ This avoids opening the whole dependency tree to prerelease drift. The pin
 does not lock dependency versions or override other resolver settings.
 Leave `PIP_PRE=1` and `UV_PRERELEASE=allow` out of your environment too.
 
+### Check SQLite before installing
+
+Run this with the Python you will use for Recursion. Substitute `python3.14t`
+if that is your interpreter.
+
+```bash
+python -c "import sys, sqlite3; print(sys.executable, sqlite3.sqlite_version)"
+```
+
+**WAL warning.** Ubuntu 24.04 system Python 3.12 with SQLite 3.45.1 and
+Windows Python 3.13 with SQLite 3.50.4 both hit `store_sqlite_wal_bug`
+when opening the store. We recommend `python3.14t` with SQLite 3.53.1.
+Builds vary. Check the printed version against section 5, including the
+accepted backports.
+
+| Task | Runtime | Platforms |
+| --- | --- | --- |
+| Help, version and local diagnosis | Python 3.12+ | Linux, macOS, Windows |
+| Local server and GUI | Python 3.12+ with WAL-safe SQLite | Linux, macOS, Windows |
+| Signed plugins | Use CPython 3.14t with the GIL off, WAL-safe SQLite and `[plugins]` | Linux, macOS, Windows |
+| Linux daemon via `serve` or systemd | Free-threaded CPython 3.14 and WAL-safe SQLite | Linux only |
+
+For wheels only, add `--only-binary=:all:` to the chosen pip installation
+before the package name. If a compatible wheel is missing, pip will stop.
+
 Choose **one** line. In an active virtual environment, use pip or uv pip.
 Choose the `[plugins]` line for Ed25519 signed plugins. It installs
 `cryptography>=43`.
@@ -81,9 +106,15 @@ the listener are gone by then. Omit `--once` to keep them live.
 
 | OS | Default state and runtime locations | Automatic control transport |
 | --- | --- | --- |
-| Windows | `%LOCALAPPDATA%\Recursion\{state,runtime}` | `loopback_auth` |
+| Windows | `%LOCALAPPDATA%\Recursion\state\Recursion` and `%LOCALAPPDATA%\Recursion\runtime` | `loopback_auth` |
 | macOS | `~/Library/Application Support/Recursion/{state,runtime}` | `unix` |
 | Linux | `~/.local/state/recursion` and `$XDG_RUNTIME_DIR/recursion` | `unix` |
+
+On Windows the default state input is `%LOCALAPPDATA%\Recursion\state`.
+The runtime appends `\Recursion` unless the last component already equals
+`Recursion` (case-insensitive). This also applies to a custom state directory.
+Use the reported `state_dir` and `runtime_dir`. Windows `recursion-control`
+can show help and version, but cannot connect to `loopback_auth`.
 
 On Linux and macOS, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` take precedence
 when set. Without `XDG_RUNTIME_DIR`, Linux uses a per-user directory under the
@@ -131,22 +162,22 @@ that wheel. Signed plugin verification then fails closed with
 
 Use `python3.14t.exe` to install and run Recursion. If `python3.14t` is
 not on `PATH`, use the Python Install Manager's `py -V:3.14t` in its place
-in both PowerShell blocks below.
+throughout. Check SQLite first, then install, diagnose and boot once.
 
 ```powershell
+python3.14t -c "import sys, sqlite3; print(sys.executable, sqlite3.sqlite_version)"
 python3.14t -m pip install "csl-recursion[plugins]==0.1.0b1"
+python3.14t -X gil=0 -m recursion_core._entrypoints local-doctor --json
+python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
 ```
 
-Each module below runs inside the signed interpreter without starting an
-unsigned console shim. The two one-shot commands start the same runtime,
-so choose either one.
+These additional commands use the same signed interpreter. The
+`crossos_runtime` command is an alternative to the one-shot boot above.
 
 ```powershell
 python3.14t -X gil=0 -m recursion_core._entrypoints --help
 python3.14t -X gil=0 -m recursion_core._entrypoints --version
 python3.14t -X gil=0 -m recursion_core._entrypoints doctor
-python3.14t -X gil=0 -m recursion_core._entrypoints local-doctor --json
-python3.14t -X gil=0 -m recursion_core._entrypoints local-serve --with-gui --once
 python3.14t -X gil=0 -m recursion_core.daemon.crossos_runtime local-serve --with-gui --once
 python3.14t -X gil=0 -m recursion_core.control --help
 python3.14t -X gil=0 -m recursion_core.workspace.replay --demo-wrong-node --pretty
@@ -182,14 +213,18 @@ execution. The Linux daemon requires this build for foreground
   owner-only Unix domain socket on Linux and macOS. On Windows it uses
   authenticated `127.0.0.1` loopback with a user-only DACL on the endpoint
   descriptor.
-- **GUI access.** `--with-gui` binds only to `127.0.0.1`. Every route checks
-  `Host`, `Origin` and `Sec-Fetch-Site` and requires a per-runtime device
-  token from a cryptographically secure random generator (CSPRNG). The
-  workspace page requires Trusted Types and sets `default-src 'none'` in its CSP.
+- **GUI access.** Use the port in `gui_url`. The GUI binds to `127.0.0.1`
+  and requires the device token and an exact `Host` of `127.0.0.1:PORT`.
+  POST requires `Origin`. Whenever present it must be exactly
+  `http://127.0.0.1:PORT`. Lists and `null` are refused. `Sec-Fetch-Site`
+  may be absent. If sent, use `same-origin`. Only GET also accepts `none`.
+  The workspace page requires Trusted Types and sets `default-src 'none'` in its CSP.
 - **Plugin checks.** The loader checks kernel-reported ownership and permissions
   or ACLs and verifies Ed25519 signatures before executing plugin code.
   Missing verification support yields `plugin_verification_unavailable` and
   unsigned plugins fail the signature check with `signature_missing`.
+  Install only trusted plugins. Python plugins run in the daemon process
+  with the daemon's OS privileges.
 - **Replay.** `recursion_core.workspace.replay` resets a copy-on-write snapshot
   to the starting state (`t0`) for deterministic causal flight-recorder replay.
   The zero-data-retention export replaces detected environment secrets with `<redacted>`.
@@ -197,7 +232,8 @@ execution. The Linux daemon requires this build for foreground
 A separate Rust acceleration wheel, `csl-recursion-native` (import
 `csl_recursion_native`), is planned for a later beta. The pure-Python
 reference path stays active when it is absent, incompatible or disabled
-with `RECURSION_NATIVE=0`. On Linux, inspect `recursiond doctor --show-native`.
+with `RECURSION_NATIVE=0`. Inspect `recursiond doctor --show-native` or
+`recursiond local-doctor --show-native` on Linux, macOS, and Windows.
 
 ## 5. Verification and troubleshooting
 

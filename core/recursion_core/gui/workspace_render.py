@@ -16,23 +16,66 @@ HTML sink would throw. Attribute names are written here, never taken from data.
 
 from __future__ import annotations
 
+from .workspace_views_core import SANITIZE_JS
+
 __all__ = ["RENDER_JS"]
 
-RENDER_JS = r"""// Recursion workspace. Vanilla ES module, no dependencies, no network beyond this origin.
+# The surface harness also loads this module standalone, without a workspace server.
+_RENDER_HEADER = r"""// Recursion workspace. Vanilla ES module, no dependencies, no network beyond this origin.
+"""
+
+_RENDER_BODY = r"""
 const $ = (id) => document.getElementById(id);
+
+// Only characters passed through unchanged in the sanitizer's ground state.
+export const CLEAN_TEXT_RE = /^[\n\x20-\x7e]*$/;
+export const CLEAN_FIELD_RE = /^[\x20-\x7e]*$/;
+export function rawStr(value) {
+  try { return String(value ?? ""); } catch (_) { return pyStr(value); }
+}
+export function safeText(value) {
+  const s = rawStr(value);
+  return CLEAN_TEXT_RE.test(s) ? s : sanitize(s);
+}
+export function safeField(value) {
+  return typeof value === "string" && CLEAN_FIELD_RE.test(value) ? value : field(value);
+}
+
+// Share the display parser's escape states and MAX_SEQ cap. Copy drops sequences
+// silently and keeps formatting such as Makefile tabs and emoji joiners.
+const CLIPBOARD_CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u;
+class ClipboardSanitizer extends OutputSanitizer {
+  ground(o, ch, out) {
+    if (o === ESC || o === 0x9b || C1_STRING.has(o)) return super.ground(o, ch, out);
+    // Discard CR even before LF, which passes through. The Unicode flag keeps surrogate pairs intact.
+    if (!CLIPBOARD_CONTROL.test(ch)) out.push(ch);
+  }
+
+  end() {
+    this.begin(GROUND, "");
+  }
+}
+
+export function safeClipboardText(value) {
+  const s = rawStr(value);
+  if (/^[\t\n\x20-\x7e]*$/.test(s)) return s;
+  const filter = new ClipboardSanitizer();
+  return filter.feed(s) + filter.flush();
+}
 
 export function h(tag, props, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") el.className = v;
-    else if (k === "text") el.textContent = String(v);
+    else if (k === "text") el.textContent = safeText(v);
+    else if (k === "title" || k === "aria-label") el.setAttribute(k, safeField(v));
     else if (k === "on") for (const [ev, fn] of Object.entries(v)) el.addEventListener(ev, fn);
-    else el.setAttribute(k, v === true ? "" : String(v));
+    else el.setAttribute(k, v === true ? "" : rawStr(v));
   }
   for (const kid of kids.flat(4)) {
     if (kid === null || kid === undefined || kid === false) continue;
-    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    el.append(kid instanceof Node ? kid : document.createTextNode(safeText(kid)));
   }
   return el;
 }
@@ -47,19 +90,21 @@ export function tone(state) {
   return "err";
 }
 export function pill(state) {
-  const text = state ? String(state).replace(/_/g, " ") : "unknown";
+  const text = state ? safeField(state).replace(/_/g, " ") : "unknown";
   return h("span", { class: "pill", "data-tone": tone(state) }, text);
 }
 export function familyBadge(label, family) {
-  return h("span", { class: "badge fam-" + (/^[a-z]+$/.test(family || "") ? family : "other") }, label || "engine");
+  const name = typeof family === "string" && /^[a-z]+$/.test(family) ? family : "other";
+  return h("span", { class: "badge fam-" + name }, safeField(label || "engine"));
 }
 
 export function copyButton(getText, label = "Copy") {
-  const b = h("button", { type: "button", class: "btn copy" }, label);
+  const cleanLabel = safeField(label);
+  const b = h("button", { type: "button", class: "btn copy" }, cleanLabel);
   b.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(getText()); b.textContent = "Copied"; }
-    catch (_) { b.textContent = "Copy failed"; }
-    setTimeout(() => { b.textContent = label; }, 1400);
+    try { await navigator.clipboard.writeText(safeClipboardText(getText())); setTextIfChanged(b, "Copied"); }
+    catch (_) { setTextIfChanged(b, "Copy failed"); }
+    setTimeout(() => { setTextIfChanged(b, cleanLabel); }, 1400);
   });
   return b;
 }
@@ -135,10 +180,13 @@ function isDiff(lang, body) {
 }
 
 function codeView(lang, body) {
+  const cleanLang = safeField(lang || "text");
+  const rawBody = rawStr(body);
+  const cleanBody = safeText(rawBody);
   return h("figure", { class: "code" },
-    h("div", { class: "code-head" }, h("span", null, lang || "text"), h("span", { class: "spacer" }),
-      copyButton(() => body)),
-    h("pre", null, h("code", null, body)));
+    h("div", { class: "code-head" }, h("span", null, cleanLang), h("span", { class: "spacer" }),
+      copyButton(() => rawBody)),
+    h("pre", null, h("code", null, cleanBody)));
 }
 
 export function parseDiff(body) {
@@ -171,48 +219,50 @@ export function parseDiff(body) {
 }
 
 export function diffView(body) {
+  const rawBody = rawStr(body);
   const set = h("div", { class: "diff-set" });
-  for (const f of parseDiff(body)) {
+  for (const f of parseDiff(safeText(rawBody))) {
     const rows = f.rows.map((r) => r.k === "hunk"
-      ? h("tr", { class: "hunk" }, h("td", { colspan: "4" }, r.t))
+      ? h("tr", { class: "hunk" }, h("td", { colspan: "4" }, safeField(r.t)))
       : h("tr", { class: r.k }, h("td", { class: "ln" }, String(r.o)), h("td", { class: "ln" }, String(r.n)),
-          h("td", { class: "sg" }, r.s), h("td", { class: "tx" }, r.t)));
+          h("td", { class: "sg" }, r.s), h("td", { class: "tx" }, safeField(r.t))));
     set.append(h("figure", { class: "diff" },
-      h("div", { class: "diff-head" }, h("span", { class: "diff-file" }, f.name || "diff"),
+      h("div", { class: "diff-head" }, h("span", { class: "diff-file" }, safeField(f.name || "diff")),
         h("span", { class: "diff-stat" }, h("span", { class: "a" }, "+" + f.add), " ", h("span", { class: "d" }, "-" + f.del)),
-        h("span", { class: "spacer" }), copyButton(() => body)),
+        h("span", { class: "spacer" }), copyButton(() => rawBody)),
       h("div", { class: "diff-body" }, h("table", { class: "diff-table" }, h("tbody", null, rows)))));
   }
   return set;
 }
 
 export function renderText(text, into) {
-  for (const b of splitBlocks(String(text || ""))) {
+  const raw = rawStr(text).replaceAll("\r\n", "\n");
+  for (const b of splitBlocks(raw)) {
     if (b.kind === "code") into.append(isDiff(b.lang, b.body) ? diffView(b.body) : codeView(b.lang, b.body));
-    else prose(b.body, into);
+    else prose(safeText(b.body), into);
   }
 }
 
 // -- tool calls and traces ---------------------------------------------------------------------
 export function toolCard(t, key, open) {
   return h("details", { class: "card tool", "data-tool-key": key || "", open: !!open },
-    h("summary", null, h("span", { class: "card-title mono" }, t.name || "tool"), pill(t.status)),
-    h("div", { class: "card-body" }, h("h4", null, "Input"), h("pre", null, t.input || "(none)"),
-      t.output ? [h("h4", null, "Output"), h("pre", null, t.output)] : null));
+    h("summary", null, h("span", { class: "card-title mono" }, safeField(t.name || "tool")), pill(t.status)),
+    h("div", { class: "card-body" }, h("h4", null, "Input"), h("pre", null, safeText(t.input || "(none)")),
+      t.output ? [h("h4", null, "Output"), h("pre", null, safeText(t.output))] : null));
 }
 
 export function traceCard(st, open) {
   const rows = [["Run", st.run_id], ["State", st.state], ["Observed unit", st.observed || "not recorded"],
-    ["Result", st.result ? [st.result.status, st.result.code, st.result.detail].filter(Boolean).join(" / ") : "none yet"],
-    ["Stream lines read", String(st.stream_lines || 0)],
+    ["Result", st.result ? [st.result.status, st.result.code, st.result.detail].filter(Boolean).map(safeField).join(" / ") : "none yet"],
+    ["Stream lines read", rawStr(st.stream_lines || 0)],
     ["Parent run", (st.lineage && st.lineage.parent_run_id) || "none"],
-    ["Subagent runs", ((st.lineage && st.lineage.children) || []).join(", ") || "none"]];
+    ["Subagent runs", ((st.lineage && st.lineage.children) || []).map(safeField).join(", ") || "none"]];
   return h("details", { class: "card trace", open: !!open },
     h("summary", null, h("span", { class: "card-title" }, "Run trace"), pill(st.state),
-      h("span", { class: "run-id" }, st.run_id)),
+      h("span", { class: "run-id" }, safeField(st.run_id))),
     h("div", { class: "card-body" },
-      h("dl", null, rows.map(([k, v]) => [h("dt", null, k), h("dd", null, v || "-")])),
-      h("pre", null, JSON.stringify(st.trace, null, 2))));
+      h("dl", null, rows.map(([k, v]) => [h("dt", null, k), h("dd", null, safeField(v || "-"))])),
+      h("pre", null, safeText(JSON.stringify(st.trace, null, 2)))));
 }
 
 // -- S1 widgets (surface_ir.render_desktop nodes + surface_render_plan draw list) ---------------
@@ -225,15 +275,15 @@ const kidsOf = (node, tag) => (node.children || []).filter((k) => k.tag === tag)
 const CARD_STATE = new WeakMap();
 const SLOT_STATE = new WeakMap();
 function setTextIfChanged(el, txt) {
-  const s = String(txt);
+  const s = safeText(txt);
   if (el.textContent !== s) el.textContent = s;
 }
 
 function parseTableData(node) {
   const [head, ...rows] = kidsOf(node, "tr");
-  const heads = head ? kidsOf(head, "th").map((k) => String(k.text || "")) : null;
+  const heads = head ? kidsOf(head, "th").map((k) => rawStr(k.text)) : null;
   const body = rows.map((r) => kidsOf(r, "td").map((k) => {
-    const raw = k.text || "";
+    const raw = rawStr(k.text);
     const num = /^-?\d/.test(raw);
     return { num, text: num ? raw : unquote(raw) };
   }));
@@ -277,8 +327,9 @@ function patchTable(tableEl, data) {
 
 function parsePoints(points) {
   return points.map((p) => {
-    const m = /^(.*): (\S+) (.*)$/.exec(p.text || "") || [];
-    return { label: m[1] || p.text, value: m[2] || "", unit: m[3] || "", bar: Number(p.attrs["data-bar"]) };
+    const text = safeField(p.text || "");
+    const m = /^(.*): (\S+) (.*)$/.exec(text) || [];
+    return { label: m[1] || text, value: m[2] || "", unit: m[3] || "", bar: Number(p.attrs["data-bar"]) };
   });
 }
 
@@ -304,13 +355,14 @@ function chartView(points) {
 function inertAction(label, note) {
   const btn = h("button", { type: "button", class: "btn", "aria-describedby": null }, label);
   btn.addEventListener("click", () => {
-    note.textContent = "\"" + btn.textContent + "\" is an effectful S1 action: only the host's approval sheet (S0) can run it. Nothing was dispatched.";
+    setTextIfChanged(note, "\"" + safeField(btn.textContent) +
+      "\" is an effectful S1 action: only the host's approval sheet (S0) can run it. Nothing was dispatched.");
   });
   return btn;
 }
 
 function splitWidgetNode(node) {
-  const type = (node.attrs && node.attrs["data-type"]) || "";
+  const type = safeField((node.attrs && node.attrs["data-type"]) || "");
   const seq = [], points = [], controls = [], actions = [];
   for (const k of node.children || []) {
     if (k.tag === "h2") seq.push({ kind: "h2", text: k.text || "" });
@@ -320,7 +372,7 @@ function splitWidgetNode(node) {
     else if (k.tag === "blockquote") seq.push({ kind: "blockquote", text: unquote(k.text) });
     else if (k.tag === "figure") seq.push({ kind: "figure", node: k });
     else if (k.tag === "output") controls.push({ label: (k.aria && k.aria.label) || "", text: unquote(k.text) });
-    else if (k.tag === "button" && type === "CitationCard") seq.push({ kind: "cite", text: "Source: " + k.text });
+    else if (k.tag === "button" && type === "CitationCard") seq.push({ kind: "cite", text: "Source: " + safeField(k.text) });
     else if (k.tag === "button") actions.push(k.text);
   }
   return { type, seq, points, controls, actions };
@@ -340,8 +392,9 @@ function widgetView(node) {
     else if (item.kind === "cite") el = h("p", { class: "mono" }, item.text);
     else if (item.kind === "figure") {
       const k = item.node;
-      el = h("figure", { "aria-label": k.aria.label || "media preview" },
-        h("span", null, "Media preview: " + (k.aria.label || "")),
+      const label = safeField((k.aria && k.aria.label) || "");
+      el = h("figure", { "aria-label": label || "media preview" },
+        h("span", null, "Media preview: " + label),
         kidsOf(k, "figcaption").map((c) => h("figcaption", null, unquote(c.text))));
     }
     if (el) { card.append(el); parts.push({ kind: item.kind, el }); }
@@ -416,32 +469,44 @@ function validRegion(r) {
 }
 
 function rectOverlaps(a, b) {
-  return Array.isArray(a) && Array.isArray(b) && a.length === 4 && b.length === 4 &&
-    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+  return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
 }
 
-function drawCommand(ctx, c) {
-  const col = HEX.test(c.color) ? c.color : "#808080";
+function hasDrawBounds(c) {
+  return c && Array.isArray(c.rect) && c.rect.length === 4 && Array.isArray(c.scissor) && c.scissor.length === 4 &&
+    c.rect.every(Number.isFinite) && c.scissor.every(Number.isFinite);
+}
+
+function drawCommand(ctx, c, region) {
+  if (!hasDrawBounds(c) || (region && !rectOverlaps(c.rect, region))) return false;
+  const col = typeof c.color === "string" && HEX.test(c.color) ? c.color : "#808080";
   const [x, y, w, hh] = c.rect;
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]);
-  ctx.clip();
-  ctx.fillStyle = col;
-  ctx.strokeStyle = col;
-  if (c.kind === "fill_rect") ctx.fillRect(x, y, w, hh);
-  else if (c.kind === "stroke_rect") { ctx.lineWidth = c.line || 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, hh - 1); }
-  else if (c.kind === "text_run") {
-    ctx.font = (c.size | 0) + "px ui-monospace, Menlo, Consolas, monospace";
-    ctx.textBaseline = "middle";
-    ctx.fillText(String(c.text), x, y + hh / 2, w);
-  } else if (c.kind === "bar_series") for (const b of c.bars || []) ctx.fillRect(b[0], b[1], b[2], b[3]);
-  else if (c.kind === "diff_row") {
-    ctx.fillRect(x, y, c.added_w, hh);
-    ctx.fillStyle = HEX.test(c.alt_color) ? c.alt_color : col;
-    ctx.fillRect(x + c.added_w, y, w - c.added_w, hh);
+  try {
+    ctx.beginPath();
+    ctx.rect(c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]);
+    ctx.clip();
+    ctx.fillStyle = col;
+    ctx.strokeStyle = col;
+    if (c.kind === "fill_rect") ctx.fillRect(x, y, w, hh);
+    else if (c.kind === "stroke_rect") {
+      ctx.lineWidth = Number.isFinite(c.line) && c.line > 0 ? c.line : 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, hh - 1);
+    } else if (c.kind === "text_run") {
+      ctx.font = (Number.isFinite(c.size) ? c.size | 0 : 0) + "px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textBaseline = "middle";
+      ctx.fillText(safeField(c.text), x, y + hh / 2, w);
+    } else if (c.kind === "bar_series" && Array.isArray(c.bars)) {
+      for (const b of c.bars) if (validRegion(b)) ctx.fillRect(b[0], b[1], b[2], b[3]);
+    } else if (c.kind === "diff_row" && Number.isFinite(c.added_w)) {
+      ctx.fillRect(x, y, c.added_w, hh);
+      ctx.fillStyle = typeof c.alt_color === "string" && HEX.test(c.alt_color) ? c.alt_color : col;
+      ctx.fillRect(x + c.added_w, y, w - c.added_w, hh);
+    } else return false;
+    return true;
+  } finally {
+    ctx.restore();
   }
-  ctx.restore();
 }
 
 export function paintPlan(plan, canvas, patch) {
@@ -449,7 +514,7 @@ export function paintPlan(plan, canvas, patch) {
   const scale = (vp.dpr_milli || 1000) / 1000;
   const cmds = Array.isArray(plan.commands) ? plan.commands : [];
   let maxY = 0;
-  for (const c of cmds) if (c.layer !== "chrome" && Array.isArray(c.rect)) maxY = Math.max(maxY, c.rect[1] + c.rect[3]);
+  for (const c of cmds) if (hasDrawBounds(c) && c.layer !== "chrome") maxY = Math.max(maxY, c.rect[1] + c.rect[3]);
   const targetW = Math.max(1, vp.width | 0);
   const targetH = Math.max(24, Math.min(vp.height | 0, Math.ceil(maxY + 8 * scale)));
   const canPatch = Boolean(
@@ -469,15 +534,14 @@ export function paintPlan(plan, canvas, patch) {
   if (canPatch) {
     for (const r of patch.regions) {
       ctx.save();
-      ctx.beginPath();
-      ctx.rect(r[0], r[1], r[2], r[3]);
-      ctx.clip();
-      for (const c of cmds) {
-        if (!rectOverlaps(c.rect, r)) continue;
-        drawCommand(ctx, c);
-        drawn++;
+      try {
+        ctx.beginPath();
+        ctx.rect(r[0], r[1], r[2], r[3]);
+        ctx.clip();
+        for (const c of cmds) if (drawCommand(ctx, c, r)) drawn++;
+      } finally {
+        ctx.restore();
       }
-      ctx.restore();
     }
     const mode = patch.regions.length ? "patch" : "noop";
     if (canvas.dataset) {
@@ -486,10 +550,7 @@ export function paintPlan(plan, canvas, patch) {
     }
     return { mode, drawn, regions: patch.regions.length };
   }
-  for (const c of cmds) {
-    drawCommand(ctx, c);
-    drawn++;
-  }
+  for (const c of cmds) if (drawCommand(ctx, c)) drawn++;
   if (canvas.dataset) {
     if (typeof plan.digest === "string") canvas.dataset.planDigest = plan.digest;
     canvas.dataset.paintMode = "full";
@@ -498,27 +559,28 @@ export function paintPlan(plan, canvas, patch) {
 }
 
 function planSummaryText(plan) {
-  return (plan.counts ? plan.counts.commands : 0) + " cmds - " + plan.estimated_ops + " ops - " +
-    (plan.fits_120hz_budget ? "fits 120 Hz" : "over 120 Hz budget");
+  return safeField(rawStr(plan.counts ? plan.counts.commands : 0) + " cmds - " + rawStr(plan.estimated_ops) + " ops - " +
+    (plan.fits_120hz_budget ? "fits 120 Hz" : "over 120 Hz budget"));
+}
+
+function planLabel(doc) {
+  const count = Array.isArray(doc.widgets) ? doc.widgets.length : 0;
+  return safeField("Render plan preview of " + count + " S1 widgets");
 }
 
 function buildFoot(doc, plan, patch) {
-  const sVer = h("span", null, "S1 " + doc.version);
-  const sDoc = h("span", null, "doc " + String(doc.digest || "").slice(0, 12));
-  const sPlan = h("span", null, "plan " + String(plan.digest || "").slice(0, 12));
-  const sTarget = h("span", null, plan.target || "");
-  const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
-  const sPatch = h("span", { hidden: !patchLabel }, patchLabel);
-  sPatch.hidden = !patchLabel;
+  const sVer = h("span"), sDoc = h("span"), sPlan = h("span"), sTarget = h("span"), sPatch = h("span");
   const el = h("div", { class: "widget-foot" }, sVer, sDoc, sPlan, sTarget, sPatch);
-  return { el, sVer, sDoc, sPlan, sTarget, sPatch };
+  const foot = { el, sVer, sDoc, sPlan, sTarget, sPatch };
+  patchFoot(foot, doc, plan, patch);
+  return foot;
 }
 
 function patchFoot(foot, doc, plan, patch) {
-  setTextIfChanged(foot.sVer, "S1 " + doc.version);
-  setTextIfChanged(foot.sDoc, "doc " + String(doc.digest || "").slice(0, 12));
-  setTextIfChanged(foot.sPlan, "plan " + String(plan.digest || "").slice(0, 12));
-  setTextIfChanged(foot.sTarget, plan.target || "");
+  setTextIfChanged(foot.sVer, safeField("S1 " + rawStr(doc.version)));
+  setTextIfChanged(foot.sDoc, "doc " + safeField(doc.digest || "").slice(0, 12));
+  setTextIfChanged(foot.sPlan, "plan " + safeField(plan.digest || "").slice(0, 12));
+  setTextIfChanged(foot.sTarget, safeField(plan.target || ""));
   const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
   setTextIfChanged(foot.sPatch, patchLabel);
   const hide = !patchLabel;
@@ -563,7 +625,7 @@ function tryUpdateWidgetSetInPlace(prevSet, docs) {
       slot.cards = nextCards;
     }
     const plan = doc.plan || {}, patch = doc.render_patch || null;
-    const label = "Render plan preview of " + (doc.widgets || []).length + " S1 widgets";
+    const label = planLabel(doc);
     if (slot.canvas.getAttribute("aria-label") !== label) slot.canvas.setAttribute("aria-label", label);
     setTextIfChanged(slot.summaryStats, planSummaryText(plan));
     slot.state.plan = plan;
@@ -599,7 +661,7 @@ export function widgetSet(compiled, prevSet) {
       allOk = false;
       set.append(h("div", { class: "widget refused", role: "note" },
         h("h4", { class: "widget-title" }, "S1 widget refused"),
-        h("p", { class: "mono" }, ((doc && doc.stage) || "admission") + ": " + ((doc && doc.detail) || "refused")),
+        h("p", { class: "mono" }, safeField((doc && doc.stage) || "admission") + ": " + safeText((doc && doc.detail) || "refused")),
         h("p", { class: "note" }, "Nothing from this document was drawn.")));
       continue;
     }
@@ -613,7 +675,7 @@ export function widgetSet(compiled, prevSet) {
     const patch = doc.render_patch || null;
     const slotKey = String(idx);
     const prev = prevPlans.get(slotKey) || null;
-    const label = "Render plan preview of " + (doc.widgets || []).length + " S1 widgets";
+    const label = planLabel(doc);
     const canvas = prev ? prev.canvas : h("canvas", { role: "img", "aria-label": label });
     canvas.setAttribute("aria-label", label);
     const isOpen = Boolean(prev && prev.open);
@@ -642,3 +704,5 @@ export function widgetSet(compiled, prevSet) {
 
 export { $ };
 """
+
+RENDER_JS = _RENDER_HEADER + SANITIZE_JS + _RENDER_BODY

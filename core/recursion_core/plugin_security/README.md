@@ -133,14 +133,14 @@ read installed plugins as bytes and use `PluginLoader.load` to execute them.
   is skipped quietly; the refusal is logged and shown on every surface.
 - A loaded plugin's `registry()` panels need the `panel` permission and its
   `operator(command)` O7 reads need `read`. `bind_core(call)` receives the plugin's
-  `csl-core/v0` client. No surface can approve or veto yet, and every run is bound to
-  `host`, so no effect is authorized today. The authority ledger is never created by the
-  daemon; without an installer-made ledger an order effect refuses `authority_unconfigured`.
-- The breaker store is `$XDG_STATE_HOME/recursion/plugin-security/breaker.sqlite3`. There
-  is no installer yet, so the daemon creates it on first start (`create_breaker_store`)
-  and opens it on every later one; `daemon/breaker.py` writes typed connection limits, run
-  bindings and faults to it, so they survive a daemon restart. A store that was deleted
-  is created empty again and the daemon logs that. `breaker.py` here is unchanged.
+  `csl-core/v0` client. The control CLI can answer approval requests with
+  `recursion-control approval answer`. An order effect still requires an installer-made
+  authority ledger. Without it the effect is refused with `authority_unconfigured`.
+- `recursiond install` creates the breaker store, revocation store and authority ledger.
+  The breaker store is `$XDG_STATE_HOME/recursion/plugin-security/breaker.sqlite3`.
+  The systemd daemon refuses to start if an installed profile is missing any of the three.
+  Outside an installed profile, the daemon can create a missing breaker store. It logs
+  a warning if run records already exist because earlier trips and bindings are lost.
 
 ### Consumer recipe: a free-threaded interpreter with `cryptography`
 
@@ -167,7 +167,7 @@ PYTHONPATH=core python3 -B -m unittest discover -s core/recursion_core/plugin_se
 
 `tests/test_runtime.py` also runs a real `python3.14t` in subprocesses when one is
 installed, and compiles a small C extension to show the GIL check; it skips otherwise.
-`tools/ci_gate.py` does not collect `core/` tests yet (its `TEST_GLOBS` edit is a
-separate protected-path change).
+`tools/ci_gate.py` collects these tests through `core/**/test_*.py` and puts `core/`
+on `PYTHONPATH`.
 
 The frozen ConnectionBreaker surface and its refusal codes are listed in `BREAKER-CONTRACT.md` and pinned by `tests/test_breaker_contract.py`.

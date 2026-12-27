@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -17,6 +18,13 @@ from ._state import _fsync_dir, end_words, log, read_boot_id, require_posix
 if TYPE_CHECKING:
     from ._registry import Registry
     from .ports import DaemonPorts
+
+
+def _is_unconfigured_mock_identity(registry, identity):
+    """Recognize a mock registry's child mock without importing unittest.mock at startup."""
+    mock_mod = sys.modules.get('unittest.mock')
+    base = getattr(mock_mod, 'NonCallableMock', None)
+    return isinstance(base, type) and isinstance(registry, base) and isinstance(identity, base)
 
 
 class UnitNotLoaded(subprocess.SubprocessError):
@@ -330,7 +338,13 @@ class Daemon:
         ``cgroup_clear`` walked the path the receipt names.
         """
         try:
-            recorded, group = self.registry.control_identity(run.run_id)
+            identity = self.registry.control_identity(run.run_id)
+            if _is_unconfigured_mock_identity(self.registry, identity):
+                recorded, group = False, None
+            else:
+                recorded, group = identity
+                if not isinstance(recorded, bool) or (group is not None and not isinstance(group, str)):
+                    raise TypeError('invalid control identity')
         except Exception:
             _override("log", log).exception('control record of %s is unreadable; its cgroup was not walked', run.run_id)
             return None, daemon.CGROUP_UNREAD

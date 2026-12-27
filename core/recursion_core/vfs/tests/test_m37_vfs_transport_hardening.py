@@ -15,6 +15,11 @@ from recursion_core.daemon import _local_endpoint as endpoint
 from recursion_core.daemon import _local_transport as local
 from recursion_core.vfs import capture, escalate, ops, overlay
 
+_NATIVE_WIN32 = endpoint.is_native_win32()
+_POSIX_HOST = os.name != "nt" and hasattr(os, "geteuid") and endpoint.fcntl is not None
+_HAS_REAL_OS_LOCK = _NATIVE_WIN32 or _POSIX_HOST
+_LOCK_SKIP_REASON = "requires native Win32 or POSIX OS lock backend"
+
 
 class _LockProbe:
     """Let a competing call reach the lock (or finish without it) before resuming."""
@@ -152,6 +157,7 @@ class VfsHardeningTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "bad_record")
 
 
+@unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
 class ServerStartupTests(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

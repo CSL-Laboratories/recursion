@@ -35,6 +35,48 @@ class StopEvidenceTests(unittest.TestCase):
             self.tree = launcher.UnitKillTree(self.service)
         self.manager.stop = Mock()
 
+    def test_unconfigured_registry_mock_still_walks_supplied_cgroup(self):
+        run = daemon.Run('demo', UNIT, True, 'stopping', 'boot', '')
+        self.manager.observe = Mock(return_value='empty')
+        self.manager.processes_gone = Mock(return_value=True)
+        for factory in (Mock, MagicMock):
+            for path, clear in ((None, None), (MOVED, False), (MOVED, None), (MOVED, True)):
+                with self.subTest(registry=factory.__name__, path=path, clear=clear):
+                    registry = self.service.registry = factory()
+                    walk = self.manager.recorded_cgroup_clear = Mock(return_value=clear)
+                    self.service._reconcile(run, cgroup=path)
+                    if path is None:
+                        self.assertEqual(self.service._recorded_cgroup_clear(run), (True, ''))
+                        walk.assert_not_called()
+                    else:
+                        walk.assert_called_once_with(UNIT, MOVED)
+                    if path is None or clear is True:
+                        registry.state.assert_called_once_with('demo', 'terminated', '')
+                    else:
+                        registry.state.assert_called_once()
+                        self.assertEqual(registry.state.call_args.args[1], 'stopping')
+
+    def test_malformed_control_identities_fail_closed(self):
+        for factory in (Mock, SimpleNamespace):
+            for identity in (None, 'bad', (True,), (1, None), (True, 123), (True, {})):
+                with self.subTest(registry=factory.__name__, identity=identity):
+                    registry = factory(control_identity=Mock(return_value=identity), state=Mock())
+                    self.assert_unreadable_identity(registry)
+        with self.subTest(registry='non-mock with unconfigured control_identity'):
+            self.assert_unreadable_identity(SimpleNamespace(control_identity=Mock(), state=Mock()))
+
+    def assert_unreadable_identity(self, registry):
+        run = daemon.Run('demo', UNIT, True, 'stopping', 'boot', '')
+        self.service.registry = registry
+        self.manager.observe = Mock(return_value='empty')
+        self.manager.processes_gone = Mock(return_value=True)
+        walk = self.manager.recorded_cgroup_clear = Mock(return_value=True)
+        with self.assertLogs(daemon.log, 'ERROR'):
+            self.assertEqual(self.service._recorded_cgroup_clear(run), (None, daemon.CGROUP_UNREAD))
+            self.service._reconcile(run, cgroup=MOVED)
+        walk.assert_not_called()
+        registry.state.assert_called_once_with('demo', 'stopping', daemon.CGROUP_UNREAD.removeprefix('unit gone; '))
+
     def test_empty_unit_requires_both_paths_before_termination(self):
         run = daemon.Run('demo', UNIT, True, 'running', 'boot', '')
         self.manager.observe = Mock(return_value='empty')

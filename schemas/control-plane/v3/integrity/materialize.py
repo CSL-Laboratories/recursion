@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 
 HERE = Path(__file__).resolve().parent
@@ -612,7 +613,17 @@ def encoded() -> bytes:
 
 def main(argv: list[str]) -> int:
     if argv == ["--write"]:
-        OUTPUT.write_bytes(encoded())
+        data = encoded()
+        # Publish only after the complete file has closed on the same filesystem.
+        staged = OUTPUT.with_name(f".{OUTPUT.name}.{uuid4().hex}.tmp")
+        stream = staged.open("xb")
+        try:
+            with stream:
+                stream.write(data)
+            staged.replace(OUTPUT)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
         print("M1C_SCHEMA_MATERIALIZED")
         return 0
     if argv == ["--check"]:

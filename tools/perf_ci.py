@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,7 @@ from perf_bench import BenchError, HARNESS_ROOT, run_paired, run_suite
 
 GIT = ["git", "-c", "core.longpaths=true", "-c", "core.quotePath=false"]
 DEFAULT_RATIO = perf_compare.DEFAULT_RATIO_LIMIT
+TREE_PREFIX = "perf-base-"
 
 
 class PerfCIError(RuntimeError):
@@ -67,7 +71,7 @@ def _absolute_floor() -> float:
     return value
 
 
-def _run(cmd: list[str], *, cwd: Path, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+def _run(cmd: list[str], *, cwd: Path, timeout: int = 10) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -81,24 +85,37 @@ def _run(cmd: list[str], *, cwd: Path, timeout: int | None = None) -> subprocess
 
 
 def _worktree(sha: str) -> Path:
-    probe = _run([*GIT, "cat-file", "-e", f"{sha}^{{commit}}"], cwd=HARNESS_ROOT)
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        raise PerfCIError("CI_BASE_SHA must be a full 40-digit hexadecimal commit ID")
+    probe = _run([*GIT, "cat-file", "-e", "--", f"{sha}^{{commit}}"], cwd=HARNESS_ROOT)
     if probe.returncode != 0:
         raise PerfCIError(
             f"base commit {sha} is not in this clone; use a full-history checkout"
         )
-    path = Path(tempfile.mkdtemp(prefix="perf-base-"))
-    path.rmdir()
-    added = _run([*GIT, "worktree", "add", "--detach", str(path), sha], cwd=HARNESS_ROOT)
-    if added.returncode != 0:
-        sys.stderr.write(added.stderr)
-        raise PerfCIError(f"git worktree add failed for {sha[:12]}")
+    # Git accepts an existing empty directory. Keep the reservation until removal.
+    path = Path(tempfile.mkdtemp(prefix=TREE_PREFIX))
+    try:
+        added = _run([*GIT, "worktree", "add", "--detach", "--", str(path), sha], cwd=HARNESS_ROOT)
+        if added.returncode != 0:
+            raise PerfCIError(f"git worktree add failed for {sha[:12]}: {added.stderr.strip()}")
+    except BaseException:
+        _remove_worktree(path, partial=True)
+        raise
     return path
 
 
-def _remove_worktree(path: Path | None) -> None:
+def _remove_worktree(path: Path | None, *, partial: bool = False) -> None:
     if path is None:
         return
-    _run([*GIT, "worktree", "remove", "--force", str(path)], cwd=HARNESS_ROOT)
+    try:
+        removed = _run([*GIT, "worktree", "remove", "--force", "--", str(path)], cwd=HARNESS_ROOT)
+        if removed.returncode and not partial:
+            raise PerfCIError(f"git worktree remove failed: {removed.stderr.strip()}")
+    finally:
+        # An interrupted checkout can leave files even without a Git registration.
+        if (path.parent == Path(tempfile.gettempdir()) and path.name.startswith(TREE_PREFIX)
+                and path.exists()):
+            shutil.rmtree(path)
 
 
 def _command_text(text: str) -> str:
@@ -109,6 +126,10 @@ def _command_text(text: str) -> str:
     )
 
 
+def _summary_opener(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+
 def _emit(report: dict, *, baseline_label: str, candidate_label: str) -> None:
     markdown = perf_compare.render_markdown(
         report, baseline_label=baseline_label, candidate_label=candidate_label,
@@ -116,7 +137,14 @@ def _emit(report: dict, *, baseline_label: str, candidate_label: str) -> None:
     print(markdown, flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
-        with open(summary, "a", encoding="utf-8") as handle:
+        try:
+            mode = os.lstat(summary).st_mode
+        except FileNotFoundError:
+            pass  # The first append may create the summary.
+        else:
+            if not stat.S_ISREG(mode):
+                raise PerfCIError("GITHUB_STEP_SUMMARY must be a regular file")
+        with open(summary, "a", encoding="utf-8", newline="\n", opener=_summary_opener) as handle:
             handle.write(markdown)
     warnings = perf_compare.warning_lines(report)
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -129,8 +157,13 @@ def _emit(report: dict, *, baseline_label: str, candidate_label: str) -> None:
 
 def _print_side(label: str, report: dict) -> None:
     for row in report["benchmarks"]:
+        name = perf_compare.display_text(row["name"])
+        for field in ("rounds", "repeats", "iterations_per_round"):
+            count = row.get(field, 1 if field == "repeats" else None)
+            if type(count) is not int or count < 1:
+                raise PerfCIError(f"{label} benchmark {name} needs a positive {field} count")
         print(
-            f"PERF_BENCH side={label} name={row['name']} median_s={row['median_s']:.9f} "
+            f"PERF_BENCH side={label} name={name} median_s={row['median_s']:.9f} "
             f"rounds={row['rounds']} repeats={row.get('repeats', 1)} "
             f"iters={row['iterations_per_round']}",
             flush=True,
@@ -140,32 +173,33 @@ def _print_side(label: str, report: dict) -> None:
 def main() -> int:
     started = time.perf_counter()
     base_sha = os.environ.get("CI_BASE_SHA", "").strip()
-    tree: Path | None = None
     try:
         limit = _ratio_limit()
         floor = _absolute_floor()
         if not base_sha or base_sha == "0" * 40:
             head = run_suite(HARNESS_ROOT)
+            perf_compare.report_medians(head, "head")
             _print_side("head", head)
             print("PERF_CI_NO_BASE no CI_BASE_SHA; recorded head only", flush=True)
             print(f"PERF_CI_SECONDS={time.perf_counter() - started:.3f}", flush=True)
             return job_ok()
         tree = _worktree(base_sha)
-        baseline, head = run_paired(tree, HARNESS_ROOT)
-        _print_side("base", baseline)
-        _print_side("head", head)
+        try:
+            baseline, head = run_paired(tree, HARNESS_ROOT)
+        finally:
+            _remove_worktree(tree)
         report = perf_compare.compare_reports(
             baseline, head, ratio_limit=limit, absolute_floor_s=floor,
         )
+        _print_side("base", baseline)
+        _print_side("head", head)
         _emit(report, baseline_label=base_sha[:12], candidate_label="head")
         print(f"PERF_CI_SECONDS={time.perf_counter() - started:.3f}", flush=True)
         print(f"PERF_REGRESSIONS={len(report['regressions'])}", flush=True)
         return job_ok()
-    except (PerfCIError, BenchError) as exc:
-        print(f"PERF_CI_FAIL: {exc}", file=sys.stderr)
+    except (PerfCIError, BenchError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"PERF_CI_FAIL: {perf_compare.display_text(str(exc))}", file=sys.stderr)
         return perf_compare.job_exit_code(bench_ok=False)
-    finally:
-        _remove_worktree(tree)
 
 
 def job_ok() -> int:
@@ -173,8 +207,4 @@ def job_ok() -> int:
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except (OSError, ValueError) as exc:
-        print(f"PERF_CI_FAIL: {exc}", file=sys.stderr)
-        raise SystemExit(perf_compare.job_exit_code(bench_ok=False))
+    raise SystemExit(main())

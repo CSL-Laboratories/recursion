@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import socket
 import sys
 import time
@@ -26,6 +27,7 @@ WORKLOAD_PATH = Path(__file__).with_name("perf_workload.json")
 DEFAULT_ROUNDS = 5
 DEFAULT_ROUND_MS = 50
 DEFAULT_WARMUP_MS = 30
+MAX_DURATION_MS = 86_400_000  # One day per round or warmup.
 # Paired PR comparison. Rounds alternate which side goes first so a warm cache
 # does not land on only one tree. 8 * 50ms * 2 sides * 4 benches is a few seconds.
 PAIRED_ROUNDS = 8
@@ -281,10 +283,16 @@ def _warmup(fn, warmup_s: float) -> None:
 
 
 def _positive_median(samples: list[float]) -> float:
+    if not samples:
+        raise BenchError("median requires at least one sample")
+    if any(isinstance(sample, bool) or not isinstance(sample, (int, float)) or not math.isfinite(sample)
+           for sample in samples):
+        raise BenchError("median requires finite samples")
     ordered = sorted(samples)
-    median = ordered[len(ordered) // 2]
-    if median <= 0:
-        raise BenchError("median sample was not positive")
+    mid = len(ordered) // 2
+    median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+    if not math.isfinite(median) or median <= 0:
+        raise BenchError("median must be finite and positive")
     return median
 
 
@@ -504,8 +512,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round-ms", type=float, default=DEFAULT_ROUND_MS)
     parser.add_argument("--warmup-ms", type=float, default=DEFAULT_WARMUP_MS)
     args = parser.parse_args(argv)
-    if args.round_ms <= 0 or args.warmup_ms < 0:
-        raise SystemExit("round-ms must be positive and warmup-ms must be >= 0")
+    if not (0 < args.round_ms <= MAX_DURATION_MS and 0 <= args.warmup_ms <= MAX_DURATION_MS):
+        raise SystemExit("round-ms must be positive and warmup-ms must be >= 0, "
+                         f"both finite and at most {MAX_DURATION_MS} ms")
     try:
         report = run_suite(
             args.root,

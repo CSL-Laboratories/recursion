@@ -44,15 +44,21 @@ import os
 import sys
 import sysconfig
 
-PROG = "recursiond"
+
+def _prog() -> str:
+    name = os.path.basename(sys.argv[0]).lower() if sys.argv else ""
+    return "recursion" if name in ("recursion", "recursion.exe", "recursion-script.py") else "recursiond"
+
+
 DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _IMPORT_SOURCES = ("codex", "claude", "cursor")
-_DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
-                "install, upgrade, uninstall and provision each print one JSON object. "
-                "doctor prints a report. observe and up each print one JSON object. "
-                "import prints a proposal and writes nothing. "
-                "--version prints the installed csl-recursion version.")
+_DESCRIPTION = (
+    "Linux only: systemd installation and service management. "
+    "Recursion supports local doctor and serve on Windows, macOS and Linux. "
+    "Use local-doctor or local-serve for the cross-OS runtime. "
+    "--version prints the installed csl-recursion version."
+)
 
 
 def _configure_doctor(parser) -> None:
@@ -82,26 +88,30 @@ def _native_status() -> dict:
 
 def _configure_local_doctor(parser) -> None:
     parser.add_argument("--json", action="store_true", help="print one JSON doctor report")
+    parser.add_argument("--show-native", action="store_true",
+                        help="also report optional native accelerator probe status and ABI tag")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="optional state directory to inspect")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="optional runtime directory to inspect")
 
 
-def _local_doctor(argv, *, prog: str = f"{PROG} local-doctor") -> int:
+def _local_doctor(argv, *, prog: str | None = None) -> int:
     import recursion_core.daemon._win32_qos as _win32_qos  # ast.Import: keeps ImportFrom set unchanged
     _win32_qos.opt_out_win32_ecoqos()
     import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
 
-    return crossos_runtime.run_local_doctor_cli(argv, prog=prog)
+    return crossos_runtime.run_local_doctor_cli(argv, prog=prog or f"{_prog()} local-doctor")
 
 
 def _local_doctor_default(argv) -> int:
-    return _local_doctor(argv, prog=f"{PROG} doctor")
+    return _local_doctor(argv, prog=f"{_prog()} doctor")
 
 
 def _handle_local_doctor(args) -> int:
     argv = []
     if getattr(args, "json", False):
         argv.append("--json")
+    if getattr(args, "show_native", False):
+        argv.append("--show-native")
     if getattr(args, "state_dir", None):
         argv.extend(["--state-dir", args.state_dir])
     if getattr(args, "runtime_dir", None):
@@ -119,13 +129,13 @@ def _configure_local_serve(parser) -> None:
     parser.add_argument("--once", action="store_true", help="boot, print JSON status line, shut down, and exit 0")
 
 
-def _local_serve(argv, *, prog: str = f"{PROG} local-serve") -> int:
+def _local_serve(argv, *, prog: str | None = None) -> int:
     import recursion_core.daemon._win32_qos as _win32_qos  # ast.Import: keeps ImportFrom set unchanged
     _win32_qos.opt_out_win32_ecoqos()
     gc_tuned = _win32_qos.enter_daemon_gc_tuning()
     try:
         import recursion_core.daemon.crossos_runtime as crossos_runtime
-        return crossos_runtime.run_local_serve_cli(argv, prog=prog)
+        return crossos_runtime.run_local_serve_cli(argv, prog=prog or f"{_prog()} local-serve")
     finally:
         if gc_tuned:
             _win32_qos.leave_daemon_gc_tuning()
@@ -337,7 +347,7 @@ def main(argv=None) -> int:
         return _tui(argv[1:])
     from recursion_core.control.commands import setup
 
-    parser = _Parser(prog=PROG, description=_DESCRIPTION)
+    parser = _Parser(prog=_prog(), description=_DESCRIPTION)
     parser.add_argument("--version", action="store_true",
                         help="print the installed csl-recursion version and exit")
     commands = parser.add_subparsers(dest="command", metavar="command")
@@ -381,7 +391,7 @@ def serve(args) -> int:
         argv = list(args)
         if argv in (["-h"], ["--help"]):
             print(
-                "usage: recursiond serve [options]\n\n"
+                f"usage: {_prog()} serve [options]\n\n"
                 "run the daemon in the foreground on Linux (options go to recursion_core.daemon) "
                 "or the cross-OS local runtime on Windows and macOS\n"
                 "options (Windows/macOS): --state-dir PATH, --runtime-dir PATH, "
@@ -391,7 +401,7 @@ def serve(args) -> int:
         if any(tok in ("-h", "--help") for tok in argv):
             print("usage error: --help takes no extra arguments", file=sys.stderr)
             return EXIT_USAGE
-        return _local_serve(argv, prog=f"{PROG} serve")
+        return _local_serve(argv, prog=f"{_prog()} serve")
     if not _daemon_build():
         return _refuse("build_not_free_threaded",
                        f"the daemon needs free-threaded CPython 3.14 (python3.14t); this is "

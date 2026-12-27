@@ -142,7 +142,7 @@ class ControlService:
             if len(raw) > MAX_BODY_BYTES:
                 raise err.TooLarge("body_too_large")
             try:
-                message = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+                message = json.loads(raw.decode("utf-8"), parse_constant=_no_constant, parse_float=_finite_float)
             except (ValueError, UnicodeDecodeError):
                 raise err.ParseFailure() from None
             if not isinstance(message, dict):
@@ -291,6 +291,14 @@ class ControlService:
             )
             try:
                 outcome = adapter.execute(request)
+                result_record = outcome.to_record(request)
+                status, digest = result_record["status"], result_record["output_digest"]
+                error, repaired = result_record["error"], result_record["repaired"]
+                if (not isinstance(status, str) or type(repaired) is not bool
+                        or (digest is not None and not isinstance(digest, str))
+                        or (error is not None and not isinstance(error, str))):
+                    raise ValueError("invalid route result")
+                events = list(outcome.events)
             except RouteRefusal as refusal:
                 self._journal.append(
                     principal.tenant,
@@ -313,11 +321,10 @@ class ControlService:
                     data={"request_id": request_id, "code": err.ControlError.name},
                 )
                 raise
-            result_record = outcome.to_record(request)
             with self._lock:
                 state.runs += 1
-                state.last_status = result_record["status"]
-                state.last_output_digest = result_record["output_digest"]
+                state.last_status = status
+                state.last_output_digest = digest
             self._journal.append(
                 principal.tenant,
                 "run.finished",
@@ -325,16 +332,16 @@ class ControlService:
                 engine=engine,
                 data={
                     "request_id": request_id,
-                    "status": result_record["status"],
-                    "error": result_record["error"],
-                    "repaired": result_record["repaired"],
-                    "output_digest": result_record["output_digest"],
+                    "status": status,
+                    "error": error,
+                    "repaired": repaired,
+                    "output_digest": digest,
                 },
             )
             return {
                 "request": request_record,
                 "result": result_record,
-                "adapter_events": list(outcome.events),
+                "adapter_events": events,
             }
         finally:
             with self._lock:
@@ -390,6 +397,13 @@ def _prune_closed(tenant: _Tenant) -> None:
 
 def _no_constant(constant: str) -> None:
     raise ValueError(f"non-finite JSON constant {constant!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not -float("inf") < value < float("inf"):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
 
 
 def _session_id(params: dict[str, Any]) -> str:

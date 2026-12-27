@@ -16,6 +16,7 @@ from typing import Any, TextIO
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "recursion-control-fake"
 SERVER_VERSION = "0"
+MAX_LINE_BYTES = 64 * 1024
 
 Dispatcher = Callable[[str, dict[str, Any]], dict[str, Any]]
 
@@ -86,6 +87,8 @@ class ControlMcpServer:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _error(None, -32600, "invalid_request")
         method, request_id = message.get("method"), message.get("id")
+        if "id" in message and type(request_id) not in (str, int):
+            return _error(None, -32600, "invalid_request")
         params = message.get("params", {})
         if not isinstance(method, str) or not isinstance(params, dict):
             return _error(request_id, -32600, "invalid_request")
@@ -136,16 +139,32 @@ class ControlMcpServer:
         }
 
     def serve(self, source: TextIO, sink: TextIO) -> None:
-        for line in source:
-            line = line.strip()
-            if not line:
+        while line := source.readline(MAX_LINE_BYTES + 2):
+            ending = 2 if line.endswith("\r\n") else int(line.endswith("\n"))
+            if len(line.encode("utf-8", "surrogatepass")) - ending > MAX_LINE_BYTES:
+                while line and not line.endswith("\n"):
+                    line = source.readline(MAX_LINE_BYTES + 2)
+                response = _error(None, -32600, "line_too_large")
+            elif not line.strip():
                 continue
-            try:
-                message = json.loads(line)
-            except ValueError:
-                response = _error(None, -32700, "parse_error")
             else:
-                response = self.handle(message)
+                try:
+                    message = json.loads(line, parse_constant=_no_constant, parse_float=_finite_float)
+                except (ValueError, RecursionError):
+                    response = _error(None, -32700, "parse_error")
+                else:
+                    response = self.handle(message)
             if response is not None:
                 sink.write(json.dumps(response, sort_keys=True) + "\n")
                 sink.flush()
+
+
+def _no_constant(token: str) -> Any:
+    raise ValueError(f"non_finite:{token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not -float("inf") < value < float("inf"):
+        raise ValueError(f"non_finite:{token}")
+    return value

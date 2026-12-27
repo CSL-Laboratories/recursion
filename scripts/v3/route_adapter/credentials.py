@@ -9,6 +9,7 @@ read or write process-global environment variables.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -72,25 +73,29 @@ class LocalCredentialResolver:
     delivery = "runtime-visible-stub"
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._material: dict[tuple[str, str, str], str] = {}
 
     def __repr__(self) -> str:
-        return f"LocalCredentialResolver(refs={len(self._material)})"
+        with self._lock:
+            return f"LocalCredentialResolver(refs={len(self._material)})"
 
     def register(self, ref: CredentialRef, material: str) -> None:
         if not isinstance(material, str) or not material:
             raise CustodyDenied("empty-material")
-        self._material[(ref.tenant_id, ref.provider, ref.name)] = material
+        with self._lock:
+            self._material[(ref.tenant_id, ref.provider, ref.name)] = material
 
     def authorize(self, ref: CredentialRef, *, caller_tenant: str) -> InvocationHandle:
         if caller_tenant != ref.tenant_id:
             raise CustodyDenied("cross-tenant-denied")
-        if (ref.tenant_id, ref.provider, ref.name) not in self._material:
-            raise CustodyDenied("unknown-ref")
+        with self._lock:
+            if (ref.tenant_id, ref.provider, ref.name) not in self._material:
+                raise CustodyDenied("unknown-ref")
         return InvocationHandle(ref=ref, accepted=True, delivery=self.delivery)
 
     def public_refs(self) -> tuple[CredentialRef, ...]:
-        return tuple(
-            CredentialRef(tenant_id=tenant_id, provider=provider, name=name)
-            for tenant_id, provider, name in self._material
-        )
+        with self._lock:
+            keys = tuple(self._material)
+        return tuple(CredentialRef(tenant_id=tenant, provider=provider, name=name)
+                     for tenant, provider, name in keys)

@@ -104,6 +104,7 @@ import collections
 import json
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
@@ -198,7 +199,8 @@ class LegacySession:
                  max_in_flight: int = MAX_IN_FLIGHT, reserved_stop: int = RESERVED_STOP,
                  max_waiting: int = MAX_WAITING, max_waiting_stops: int = MAX_WAITING_STOPS,
                  log: Log | None = None, output_open: Callable[[], bool] = _always_open) -> None:
-        if max_in_flight < 1 or min(reserved_stop, max_waiting, max_waiting_stops) < 0:
+        if (type(max_in_flight) is not int or max_in_flight < 1
+                or any(type(cap) is not int or cap < 0 for cap in (reserved_stop, max_waiting, max_waiting_stops))):
             raise ValueError("max_in_flight must be positive and the other limits not negative")
         self._api = api
         self._write = write
@@ -232,7 +234,9 @@ class LegacySession:
         goes on to the caller."""
 
         try:
-            self._write(message)
+            if self._write(message) is False:
+                self.output_lost()
+                return False
             return True
         except BaseException as exc:
             self._log({"event": "write_failed", "detail": type(exc).__name__})
@@ -514,22 +518,25 @@ class LegacySession:
                 except BaseException as exc:  # noqa: BLE001 - an answer is owed; the call's effect is unknown
                     outcome = _unknown_outcome(exc)
                 with self._cond:
-                    answer = not call.cancelled
+                    answer = not call.cancelled and not self._output_lost
                     if answer:
                         call.state = ANSWERING
                 if answer:
                     self._answer(call, outcome)
             # Cancelled before the send, or output already lost: the call is not sent at all.
         finally:
+            call.arguments = None
             self._finish(call)
 
     def _answer(self, call: _Call, outcome: dict) -> None:
         try:
             try:
-                self._write(jsonrpc.result(call.request_id, outcome))
+                written = self._write(jsonrpc.result(call.request_id, outcome))
             except (TypeError, ValueError):  # an answer JSON cannot hold; it claims nothing either way
-                self._write(jsonrpc.error(call.request_id, jsonrpc.INTERNAL_ERROR,
-                                          "Internal error: the answer is not JSON"))
+                written = self._write(jsonrpc.error(call.request_id, jsonrpc.INTERNAL_ERROR,
+                                                    "Internal error: the answer is not JSON"))
+            if written is False:
+                self.output_lost()
         except BaseException as exc:  # noqa: BLE001 - a write that raises anything is an output that failed
             self._log({"event": "write_failed", "detail": type(exc).__name__})
             self.output_lost()
@@ -586,9 +593,13 @@ class LegacySession:
     def close(self) -> None:
         """Wait until every admitted call has been run (or dropped) and its answer written (if wanted)."""
 
-        with self._cond:
-            while self._in_flight:
-                self._cond.wait()
+        try:
+            with self._cond:
+                while self._in_flight:
+                    self._cond.wait()
+        except BaseException:
+            self.output_lost()
+            raise
         with self._pool_lock:
             self._pool_gen += 1
             idle = list(self._pool_idle)
@@ -615,14 +626,16 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
     Reading runs on a thread of its own, so that a failure of stdout ends the session even while the
     reader waits for input; the reader's answers are written by the reply queue's thread (REPLIES), and
     every event for ``log`` is delivered by a diagnostics thread (DIAGNOSTICS). An exception raised while
-    reading (an interrupt included) is raised here at once; diagnostics not yet delivered then may be lost.
+    reading (an interrupt included) is raised here after draining the session and queues.
     ``max_diagnostic_drain_s`` is ``None`` for no limit or a number of seconds from 0 to a day
     (``diagnostics.check_seconds``); anything else is a ``ValueError`` before anything is read. The queues'
     bounds and the session's limits are refused before anything is read too: a ``ValueError`` for a number out
-    of range, a ``TypeError`` for a value that is not a number.
+    of range or a bound that is not an integer.
     """
 
     check_seconds(max_diagnostic_drain_s, "max_diagnostic_drain_s")  # refused before anything is read
+    if type(max_pending_diagnostic_bytes) is not int or max_pending_diagnostic_bytes < 1:
+        raise ValueError("max_pending_diagnostic_bytes must be a positive integer")
     diagnostics = DiagnosticQueue(log or _quiet, max_bytes=max_pending_diagnostic_bytes)
     log = diagnostics.offer
     done = threading.Event()
@@ -641,8 +654,46 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
         done.set()
 
     writer.on_broken = output_failed
-    diagnostics.start()
-    replies.start()
+
+    interrupted = False
+
+    def drain_diagnostics() -> None:
+        event = ("interrupted" if interrupted else "input_failed" if failure
+                 else "output_failed" if writer.broken else "end_of_input")
+        diagnostics.close(last={"event": event, "stdout_broken": writer.broken}, timeout=max_diagnostic_drain_s)
+
+    def abort_writer() -> None:
+        # Both cleanup callbacks run on abort. Give a stalled stdout only one bounded wait.
+        if not writer.closed:
+            writer.close(timeout=0.25)
+
+    def close_replies() -> None:
+        nonlocal interrupted
+        if failure or interrupted or writer.broken:
+            abort_writer()
+            replies.close(timeout=max_diagnostic_drain_s, abort=True)
+            return
+        try:
+            replies.close(timeout=max_diagnostic_drain_s)
+        except BaseException:
+            interrupted = True
+            abort_writer()
+            replies.close(timeout=max_diagnostic_drain_s, abort=True)
+            raise
+
+    def close_session() -> None:
+        nonlocal interrupted
+        if failure or interrupted or writer.broken:
+            session.output_lost()
+            abort_writer()
+            return
+        try:
+            session.close()
+        except BaseException:
+            interrupted = True
+            session.output_lost()
+            abort_writer()
+            raise
 
     def read() -> None:
         try:
@@ -653,12 +704,20 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
         finally:
             done.set()
 
-    threading.Thread(target=read, name="mcp-stdin", daemon=True).start()
-    done.wait()
-    if failure:
-        raise failure[0]
-    session.close()
-    replies.close()
-    diagnostics.close(last={"event": "end_of_input" if not writer.broken else "output_failed",
-                            "stdout_broken": writer.broken}, timeout=max_diagnostic_drain_s)
+    try:
+        with ExitStack() as cleanup:
+            cleanup.callback(drain_diagnostics)
+            cleanup.callback(close_replies)
+            cleanup.callback(close_session)
+            try:
+                diagnostics.start()
+                replies.start()
+                threading.Thread(target=read, name="mcp-stdin", daemon=True).start()
+                done.wait()
+            except BaseException:
+                interrupted = True
+                raise
+    finally:
+        if failure and not interrupted:
+            raise failure[0]
     return 0

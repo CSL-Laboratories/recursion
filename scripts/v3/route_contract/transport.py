@@ -173,6 +173,7 @@ def _communicate_bounded(
     err = bytearray()
     lock = threading.Lock()
     exceeded = threading.Event()
+    done = threading.Event()
     cap = max_output_bytes if max_output_bytes is not None else None
 
     def writer() -> None:
@@ -185,7 +186,7 @@ def _communicate_bounded(
                 payload = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
             view = memoryview(payload)
             while len(view):
-                if exceeded.is_set():
+                if exceeded.is_set() or done.is_set():
                     break
                 chunk = bytes(view[:_READ_CHUNK])
                 stream.write(chunk)
@@ -194,9 +195,13 @@ def _communicate_bounded(
                 stream.flush()
             except OSError:
                 pass
-            stream.close()
         except OSError:
             pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     def reader(stream, dest: bytearray) -> None:
         try:
@@ -230,13 +235,16 @@ def _communicate_bounded(
 
     deadline = time.monotonic() + timeout_s
     while True:
-        alive = any(thread.is_alive() for thread in threads) or proc.poll() is None
         if exceeded.is_set():
+            done.set()
             observation = kill_tree(proc, pgid=pgid)
             for thread in threads:
                 thread.join(timeout=REAP_GRACE_SECONDS)
             return ProcResult(1, "", "", False, observation, oversized=True)
+        if proc.poll() is not None and not any(thread.is_alive() for thread in threads[:2]):
+            break
         if time.monotonic() >= deadline:
+            done.set()
             observation = kill_tree(proc, pgid=pgid)
             for thread in threads:
                 thread.join(timeout=REAP_GRACE_SECONDS)
@@ -244,12 +252,16 @@ def _communicate_bounded(
                 124, _decode(bytes(out)), _decode(bytes(err)) + TIMEOUT_DIAGNOSTIC, True, observation,
                 raw_output_bytes=len(out) + len(err),
             )
-        if not alive:
-            break
         time.sleep(0.02)
 
-    for thread in threads:
-        thread.join()
+    done.set()
+    grace = max(0.0, min(0.2, deadline - time.monotonic()))
+    threads[2].join(timeout=grace)
+    if proc.stdin is not None and not threads[2].is_alive():
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
     if cap is not None and len(out) + len(err) > cap:
         observation = kill_tree(proc, pgid=pgid)
         return ProcResult(1, "", "", False, observation, oversized=True)

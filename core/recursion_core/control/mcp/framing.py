@@ -192,11 +192,33 @@ class FrameWriter:
     def __init__(self, stream: BinaryIO, on_broken: Callable[[], None] | None = None) -> None:
         self._stream = stream
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._closed = False
         self.broken = False
         self.on_broken = on_broken
 
+    @property
+    def closed(self) -> bool:
+        with self._state_lock:
+            return self._closed
+
+    def close(self, *, timeout: float | None = None) -> bool:
+        """Refuse new frames and wait for any current write and flush, without closing the stream.
+
+        Return False if the write is still in progress at the timeout. Closing is not a stream failure.
+        """
+
+        with self._state_lock:
+            self._closed = True
+        # Never hold the state lock while waiting for the writer, which takes the locks in reverse order.
+        acquired = (self._lock.acquire() if timeout is None
+                    else self._lock.acquire(timeout=max(0.0, timeout)))
+        if acquired:
+            self._lock.release()
+        return acquired
+
     def write(self, message: dict) -> bool:
-        """Write one message; ``False`` when it was not written (the stream failed now or earlier).
+        """Write one message; ``False`` when the writer is closed or the stream has failed.
 
         A stream that takes part of a message is given the rest. One that takes nothing (``0``, ``None``,
         which a raw stream returns when it would block, or a negative count) has failed, and so has one that raises any
@@ -211,8 +233,9 @@ class FrameWriter:
 
         raised: BaseException | None = None
         with self._lock:
-            if self.broken:
-                return False
+            with self._state_lock:
+                if self.broken or self._closed:
+                    return False
             try:
                 if self._write_all(data):
                     self._stream.flush()
@@ -221,7 +244,8 @@ class FrameWriter:
                 pass
             except BaseException as exc:  # an exit or an interrupt: the stream failed, and the exception goes on
                 raised = exc
-            self.broken = True
+            with self._state_lock:
+                self.broken = True
         if self.on_broken is not None:
             self.on_broken()
         if raised is not None:

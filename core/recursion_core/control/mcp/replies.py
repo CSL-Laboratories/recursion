@@ -59,7 +59,7 @@ def _quiet(_event: dict) -> None:
 class ReplyQueue:
     def __init__(self, writer: FrameWriter, *, max_bytes: int = MAX_PENDING_REPLY_BYTES,
                  log: Log | None = None) -> None:
-        if max_bytes < 1:
+        if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("max_bytes must be positive")
         self._writer = writer
         self._use_encoded = type(writer).write is FrameWriter.write
@@ -139,20 +139,30 @@ class ReplyQueue:
             except BaseException:  # noqa: BLE001 - a writer that raises wrote nothing, and never will
                 written = False
             with self._cond:
-                self._pending.popleft()
-                self._bytes -= size
+                if self._pending and self._pending[0][0] is data:
+                    self._pending.popleft()
+                    self._bytes -= size
                 if not written:  # stdout has failed: nothing queued will ever be written
                     self._lost = True
                     self._pending.clear()
                     self._bytes = 0
                 self._cond.notify_all()
 
-    def close(self, timeout: float | None = DIAGNOSTIC_DRAIN_S) -> bool:
+    def close(self, timeout: float | None = DIAGNOSTIC_DRAIN_S, *, abort: bool = False) -> bool:
         """Wait until every answer taken has been written (or discarded), with no limit: an answer is never
-        dropped. Then give the queue's diagnostics at most ``timeout`` seconds (``None``: no limit); ``True``
-        when nothing of theirs is left (delivered, or discarded by a log that failed)."""
+        dropped unless ``abort`` is set. Then give the queue's diagnostics at most ``timeout`` seconds
+        (``None``: no limit); ``True`` when nothing of theirs is left (delivered, or discarded by a log that
+        failed)."""
 
         check_seconds(timeout, "timeout")  # before anything changes
+        if abort:
+            with self._cond:
+                self._lost = True
+                self._closing = True
+                self._pending.clear()
+                self._bytes = 0
+                self._cond.notify_all()
+            return self._diagnostics.close(timeout=timeout)
         self.start()  # a queue never started still writes what it took
         with self._cond:
             while self._pending:

@@ -394,8 +394,9 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
     out: list[Tool] = []
     for item in items:
         if isinstance(item, Tool):
-            out.append(item)
-            continue
+            if not isinstance(item.descriptor, Mapping) or item.name != item.descriptor.get("name"):
+                continue
+            item = item.descriptor
         if type(item) is not dict and not isinstance(item, Mapping):
             continue
         raw_desc = item.get("descriptor")
@@ -476,41 +477,37 @@ def cached_direct_loop_tool_bundle(
     api: Any, *, is_socket: bool, extensions_enabled: bool, environ: Mapping[str, str] | None = None,
 ) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
     """Return ``(raw_tools, openai_defs, tool_names)``, caching immutable static tool sets."""
+    key = None
+    plugin_tools = None
+    want_host = None
+    cached = None
     if not is_socket:
         rt = _peek_provider_runtime(_provider_for_api(api)) if extensions_enabled else None
-        has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
-        if not has_dyn:
-            want_host = _host_tools_env_flag(environ) if extensions_enabled else False
-            if want_host is None and rt is not None and rt.host_tools_enabled:
-                want_host = True
+        plugin_tools = tuple(rt.plugins.tool_descriptors()) if rt is not None else ()
+        want_host = _host_tools_env_flag(environ) if extensions_enabled else False
+        if want_host is None:
+            want_host = rt is not None and rt.host_tools_enabled
+        if not plugin_tools:
             key = (extensions_enabled, bool(want_host))
             with _DIRECT_BRIDGE_CACHE_LOCK:
                 cached = _DIRECT_BRIDGE_CACHE.get(key)
-            if cached is not None:
-                return cached
-            raw_tools = (
-                composed_extension_tool_table(api, query_api=False, include_host_tools=bool(want_host), environ=environ)
-                if extensions_enabled
-                else mcp_table.tool_table()
-            )
-            openai_defs = tuple(
-                {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
-                for t in raw_tools
-            )
-            entry = (raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs))
+    if cached is None:
+        raw_tools = (
+            composed_extension_tool_table(api, query_api=is_socket, plugin_tools=plugin_tools,
+                                          include_host_tools=want_host, environ=environ)
+            if extensions_enabled else mcp_table.tool_table()
+        )
+        definitions = tuple(
+            {"name": t.name, "description": str(t.descriptor.get("description", "")), "parameters": t.input_schema}
+            for t in raw_tools
+        )
+        cached = (raw_tools, definitions, frozenset(t.name for t in raw_tools))
+        if key is not None:
             with _DIRECT_BRIDGE_CACHE_LOCK:
-                _DIRECT_BRIDGE_CACHE.setdefault(key, entry)
-            return entry
-    raw_tools = (
-        composed_extension_tool_table(api, query_api=is_socket, environ=environ)
-        if extensions_enabled
-        else mcp_table.tool_table()
-    )
-    openai_defs = tuple(
-        {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
-        for t in raw_tools
-    )
-    return raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs)
+                cached = _DIRECT_BRIDGE_CACHE.setdefault(key, cached)
+    raw_tools, definitions, names = cached
+    return (tuple(Tool(t.name, t.method, mcp_table._clone_dict(t.descriptor)) for t in raw_tools),
+            tuple(mcp_table._clone_dict(item) for item in definitions), names)
 
 
 _SORTED_ENCODER = json.JSONEncoder(sort_keys=True)

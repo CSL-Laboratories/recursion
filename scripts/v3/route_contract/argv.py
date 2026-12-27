@@ -41,6 +41,11 @@ CODEX_DISABLED_FEATURES = (
 _MCP_FLAG = re.compile(r"^--mcp(-|s|c|$|=)", re.IGNORECASE)
 
 
+def _check_tokens(tokens: Iterable[str]) -> None:
+    if any(type(token) is not str or "\x00" in token for token in tokens):
+        raise ToolPolicyRefused()
+
+
 def build_argv(
     engine: str,
     *,
@@ -50,7 +55,12 @@ def build_argv(
 ) -> list[str]:
     """The only argv a zero-tools request may launch."""
 
+    _check_tokens((engine, cli_model))
+    if schema_path is not None:
+        _check_tokens((schema_path,))
     if engine == ENGINE_CLAUDE:
+        if type(max_turns) is not int:
+            raise ToolPolicyRefused()
         return [
             "claude", "-p", "--output-format", "json",
             "--model", cli_model,
@@ -87,7 +97,8 @@ def _single_value(tokens: list[str], flag: str) -> str | None:
 def inspect_argv(argv: Iterable[str]) -> None:
     """Refuse any argv that is not exactly a zero-tools profile."""
 
-    tokens = [str(token) for token in argv]
+    tokens = list(argv)
+    _check_tokens(tokens)
     if not tokens:
         raise ToolPolicyRefused()
     if any(_MCP_FLAG.match(token) for token in tokens):

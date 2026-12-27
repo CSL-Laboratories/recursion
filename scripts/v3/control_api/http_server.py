@@ -251,18 +251,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
             self._plain(415, "unsupported_media_type")
             return
-        length_text = self.headers.get("Content-Length")
-        if length_text is None or "Transfer-Encoding" in self.headers:
+        if "Transfer-Encoding" in self.headers:
             self._plain(411, "length_required")
             return
-        if not length_text.isdecimal():
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            self._plain(411, "length_required")
+            return
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
             self._plain(400, "bad_length")
             return
-        length = int(length_text)
+        digits = lengths[0].lstrip("0") or "0"
+        length = int(digits) if len(digits) <= len(str(MAX_BODY_BYTES)) else MAX_BODY_BYTES + 1
         if length > MAX_BODY_BYTES:
             self._plain(413, "body_too_large", close=True)
             return
         body = self.rfile.read(length)
+        if len(body) != length:
+            self._plain(400, "bad_length")
+            return
         self._send_rpc(body)
 
     def do_GET(self) -> None:

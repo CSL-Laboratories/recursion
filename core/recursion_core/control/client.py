@@ -148,7 +148,10 @@ class SocketAPI:
         except (OSError, TransportRefused) as err:
             return {"code": UNAVAILABLE, "delivered": "unknown", "detail": f"request:{type(err).__name__}"}
         finally:
-            client.close()
+            try:
+                client.close()
+            except OSError:
+                pass
         result = reply.get("result") if reply.get("ok") is True else None
         if isinstance(result, dict) and isinstance(result.get("code"), str):
             return result

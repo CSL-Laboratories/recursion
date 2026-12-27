@@ -7,7 +7,6 @@ secret refusal, then session ownership (Busy, custody) via the driver.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from typing import Any
 
@@ -19,7 +18,7 @@ from scripts.v3.route_contract.errors import (
     ToolPolicyRefused,
     Unsupported,
 )
-from scripts.v3.route_contract.health import HealthPort, limit_signal, no_nonfinite, strip_fence
+from scripts.v3.route_contract.health import HealthPort, limit_signal, load_json, strip_fence
 from scripts.v3.route_contract.model import (
     STATUS_LIMIT_HIT,
     STATUS_NEEDS_HUMAN,
@@ -64,7 +63,7 @@ def _output_bytes(proc: ProcResult) -> int:
 
 
 def _loads(text: str) -> Any:
-    return json.loads(strip_fence(text), parse_constant=no_nonfinite)
+    return load_json(strip_fence(text))
 
 
 def _decode(value: Any) -> Any:
@@ -78,12 +77,12 @@ def _decode(value: Any) -> Any:
 
 def _parse_codex(stdout: str, fallback: str | None) -> tuple[Any, str | None, Any]:
     events: list[dict[str, Any]] = []
-    for line in (stdout or "").splitlines():
-        line = line.strip()
+    for line in (stdout or "").split("\n"):
+        line = line.strip(" \t\r")
         if not line:
             continue
         try:
-            event = json.loads(line, parse_constant=no_nonfinite)
+            event = load_json(line)
         except ValueError:
             return None, fallback, None
         if isinstance(event, dict):

@@ -17,6 +17,7 @@ built (``SchemaUnsupported``), so a schema is never half checked.
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -113,8 +114,10 @@ def _require_supported(schema: Any, where: str) -> None:
         if key in schema and (type(schema[key]) is not int or schema[key] < 0):
             raise SchemaUnsupported(f"{where}: {key} must be a whole number of at least 0")
     for key in ("minimum", "maximum"):
-        if key in schema and (isinstance(schema[key], bool) or not isinstance(schema[key], (int, float))):
-            raise SchemaUnsupported(f"{where}: {key} must be a number")
+        if key in schema:
+            value = schema[key]
+            if type(value) is not int and not (type(value) is float and math.isfinite(value)):
+                raise SchemaUnsupported(f"{where}: {key} must be a finite number")
     if "required" in schema and (not isinstance(schema["required"], list)
                                  or any(not isinstance(n, str) for n in schema["required"])):
         raise SchemaUnsupported(f"{where}: required must be a list of names")
@@ -157,7 +160,9 @@ def _type_ok(kind: str, value: Any) -> bool:
     if kind == "string":
         return isinstance(value, str)
     # "integer": a JSON integer. bool is an int in Python and is not one; 1.0 is refused, as run.list refuses it.
-    return type(value) is int
+    if kind == "integer":
+        return type(value) is int
+    raise SchemaUnsupported(f"unsupported type {kind!r}")
 
 
 def check_arguments(schema: Mapping, value: Any, path: str = "arguments") -> str | None:

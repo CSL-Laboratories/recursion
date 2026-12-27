@@ -57,14 +57,25 @@ def no_nonfinite(constant: str) -> None:
     raise ValueError(f"non-finite JSON constant {constant!r}")
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not -float("inf") < value < float("inf"):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def load_json(text: str):
+    return json.loads(text, parse_constant=no_nonfinite, parse_float=_finite_float)
+
+
 def scrub_prompt_echo(stderr: str, prompt: str | None) -> str:
     """Drop stderr lines that repeat the prompt verbatim (an echo of untrusted input)."""
 
     if not prompt or not stderr:
         return stderr or ""
     kept = [
-        line
-        for line in stderr.splitlines()
+        line.rstrip("\r")
+        for line in stderr.split("\n")
         if not (len(line.strip()) >= _MIN_ECHO_LINE and line.strip() in prompt)
     ]
     return "\n".join(kept)
@@ -79,15 +90,15 @@ def limit_signal(stdout: str, stderr: str, prompt: str | None = None) -> bool:
     if not text:
         return False
     try:
-        json.loads(text, parse_constant=no_nonfinite)
+        load_json(text)
         return False
     except ValueError:
         pass
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line.strip(" \t\r") for line in text.split("\n") if line.strip(" \t\r")]
     unparsed = []
     for line in lines:
         try:
-            json.loads(line, parse_constant=no_nonfinite)
+            load_json(line)
         except ValueError:
             unparsed.append(line)
     if not unparsed:

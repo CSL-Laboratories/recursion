@@ -9,6 +9,7 @@ import secrets
 import threading
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import PureWindowsPath
 from typing import Protocol
 
 POOL_SIZE_DEFAULT: int = 4
@@ -55,6 +56,7 @@ class SlotState(enum.Enum):
     BUSY = 4
     RECYCLING = 5
     QUARANTINED = 6
+    CLOSED = 7
 
 
 class LpacRefused(RuntimeError):
@@ -120,7 +122,7 @@ class LpacPool:
         if type(pool_size) is not int or not 1 <= pool_size <= POOL_SIZE_MAX:
             raise ValueError("invalid pool size")
         nonce = secrets.token_hex(8) if install_nonce_hex16 is None else install_nonce_hex16
-        if not re.fullmatch("[a-f0-9]{16}", nonce):
+        if type(nonce) is not str or not re.fullmatch("[a-f0-9]{16}", nonce):
             raise ValueError("invalid install nonce")
         self._pool_limits = _limits(pool_job_limits, POOL_JOB_LIMITS)
         self._slot_limits = _limits(slot_job_limits, SLOT_JOB_LIMITS)
@@ -134,40 +136,132 @@ class LpacPool:
                       for i in range(pool_size)]
         self._condition = threading.Condition(threading.Lock())
         self._pool_job, self._closed = 0, False
+        self._closing = False
+        self._backend_closed = False
+        self._closed_done = False
+        self._pool_job_creating = False
+        self._deferred_close_slots: set[int] = set()
+        self._pool_job_deferred = False
 
     def _check_caps(self, caps):
-        if any(s not in self._allowed or not re.fullmatch(r"S-1-15-3-(?:\d+-)*\d+", s) for s in caps):
+        if any(type(s) is not str or s not in self._allowed or not re.fullmatch(r"S-1-15-3-(?:[0-9]+-)*[0-9]+", s) for s in caps):
             raise LpacRefused("E_LPAC_CAPABILITY_EXCESS")
+
+    def _is_closing(self) -> bool:
+        with self._condition:
+            return self._closing or self._closed
+
+    def _finish_closing_slot(self, slot: LpacSlot) -> None:
+        job_to_close = 0
+        with self._condition:
+            if not self._backend_closed:
+                slot.state = SlotState.CLOSED
+                slot.pool_job = 0
+                slot.worker_pid = 0
+                slot.worker_start_time = 0
+                self._condition.notify_all()
+                return
+            self._deferred_close_slots.discard(slot.slot_id)
+            if self._pool_job_deferred and not self._deferred_close_slots:
+                job_to_close = self._pool_job
+                self._pool_job_deferred = False
+        try:
+            self.backend.close([slot], job_to_close)
+        finally:
+            with self._condition:
+                slot.state = SlotState.CLOSED
+                slot.pool_job = 0
+                slot.worker_pid = 0
+                slot.worker_start_time = 0
+                self._condition.notify_all()
+
+    def _ensure_pool_job(self) -> int:
+        with self._condition:
+            while self._pool_job_creating and not self._closed:
+                self._condition.wait()
+            if self._closed or self._closing:
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+            if self._pool_job:
+                return self._pool_job
+            self._pool_job_creating = True
+        try:
+            job = self.backend.create_job(self._pool_limits)
+            with self._condition:
+                if not (self._closed or self._closing):
+                    self._pool_job = job
+                    self._pool_job_creating = False
+                    self._condition.notify_all()
+                    return job
+            try:
+                self.backend.close([], job)
+            finally:
+                with self._condition:
+                    self._pool_job_creating = False
+                    self._condition.notify_all()
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+        except BaseException:
+            with self._condition:
+                if self._pool_job_creating:
+                    self._pool_job_creating = False
+                    self._condition.notify_all()
+            raise
 
     def provision_slot(self, slot_id=0):
         with self._condition:
             slot = self.slots[slot_id]
-            if self._closed or slot.state is SlotState.QUARANTINED:
+            while slot.state in (SlotState.PROVISIONING, SlotState.VERIFYING) and not self._closed:
+                self._condition.wait()
+            if self._closed or self._closing or slot.state in (SlotState.QUARANTINED, SlotState.CLOSED):
                 raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             if slot.state is not SlotState.COLD:
                 return slot
             slot.state = SlotState.PROVISIONING
-            try:
-                if not self._pool_job:
-                    self._pool_job = self.backend.create_job(self._pool_limits)
-                slot.pool_job = self._pool_job
-                slot.appcontainer_sid = self.backend.create_profile(slot.appcontainer_name)
-                slot.profile_created_count += 1
-                slot.winsta, slot.desktop = self.backend.create_desktop(slot)
-                self._launch(slot)
-            except BaseException:
-                slot.state = SlotState.QUARANTINED
-                raise
-            finally:
+        try:
+            pool_job = self._ensure_pool_job()
+            if self._is_closing():
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+            slot.pool_job = pool_job
+            slot.appcontainer_sid = self.backend.create_profile(slot.appcontainer_name)
+            slot.profile_created_count += 1
+            if self._is_closing():
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+            slot.winsta, slot.desktop = self.backend.create_desktop(slot)
+            if self._is_closing():
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+            self._launch(slot)
+        except BaseException:
+            with self._condition:
+                closing = self._closing or self._closed
+                if not closing:
+                    if slot.state is not SlotState.CLOSED:
+                        slot.state = SlotState.QUARANTINED
+                    self._condition.notify_all()
+            if closing:
+                self._finish_closing_slot(slot)
+            raise
+        with self._condition:
+            if self._closing or self._closed:
+                cleanup_needed = True
+            else:
+                slot.commands_run, slot.state = 0, SlotState.IDLE
                 self._condition.notify_all()
-            return slot
+                cleanup_needed = False
+        if cleanup_needed:
+            self.backend.terminate_job(slot)
+            self._finish_closing_slot(slot)
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+        return slot
 
     def _launch(self, slot):
         self._check_caps(slot.capabilities)
         if slot.capabilities != self._requested:
             raise LpacRefused("E_LPAC_CAPABILITY_EXCESS")
+        if self._is_closing():
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
         slot.slot_job = self.backend.create_job(self._slot_limits)
         try:
+            if self._is_closing():
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             attributes = {
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ("stdin", "stdout"),
                 PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: LPAC_MITIGATION_POLICY,
@@ -176,7 +270,10 @@ class LpacPool:
                 PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
             }
             self.backend.launch(slot, attributes, WORKER_FLAGS)
-            slot.state = SlotState.VERIFYING
+            with self._condition:
+                slot.state = SlotState.VERIFYING
+                if self._closing or self._closed:
+                    raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             try:
                 status, granted = self.backend.access_check(slot)
             except OSError as exc:
@@ -185,6 +282,8 @@ class LpacPool:
                 raise LpacRefused("E_LPAC_ACCESSCHECK")
             if type(granted) is not int or granted != REQUIRED_GRANTED_MASK:
                 raise LpacRefused("E_LPAC_ACCESS_MASK")
+            if self._is_closing():
+                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             self.backend.resume_thread(slot)
         except BaseException:
             try:
@@ -193,7 +292,6 @@ class LpacPool:
             finally:
                 self.backend.terminate_job(slot)
             raise
-        slot.commands_run, slot.state = 0, SlotState.IDLE
 
     def provision(self):
         for slot in self.slots:
@@ -250,35 +348,87 @@ class LpacPool:
             if timed_out.is_set() or slot.state is SlotState.QUARANTINED:
                 raise LpacRefused("E_LPAC_TIMEOUT", "worker command timed out")
             slot.commands_run += 1
-            try:
-                if not self._closed and slot.commands_run >= SLOT_RECYCLE_AFTER:
-                    slot.state = SlotState.RECYCLING
-                    self.backend.terminate_job(slot)
-                    self._launch(slot)
-                else:
-                    slot.state = SlotState.IDLE
-            except BaseException:
-                slot.state = SlotState.QUARANTINED
-                raise
-            finally:
+            recycle = not self._closed and not self._closing and slot.commands_run >= SLOT_RECYCLE_AFTER
+            if recycle:
+                slot.state = SlotState.RECYCLING
+            else:
+                slot.state = SlotState.CLOSED if (self._closed or self._closing) else SlotState.IDLE
                 self._condition.notify_all()
+        if recycle:
+            launched = False
+            try:
+                self.backend.terminate_job(slot)
+                if not self._is_closing():
+                    self._launch(slot)
+                    launched = True
+            except BaseException as exc:
+                with self._condition:
+                    closing = self._closing or self._closed
+                    if not closing:
+                        if slot.state is not SlotState.CLOSED:
+                            slot.state = SlotState.QUARANTINED
+                        self._condition.notify_all()
+                if closing:
+                    self._finish_closing_slot(slot)
+                    if isinstance(exc, LpacRefused):
+                        return result
+                raise
+            with self._condition:
+                if self._closed or self._closing:
+                    cleanup_recycle = True
+                else:
+                    slot.commands_run, slot.state = 0, SlotState.IDLE
+                    self._condition.notify_all()
+                    cleanup_recycle = False
+            if cleanup_recycle:
+                if launched:
+                    self.backend.terminate_job(slot)
+                self._finish_closing_slot(slot)
         return result
 
     def close(self, *, timeout: float = DEFAULT_CLOSE_TIMEOUT_S):
-        if not 0 <= timeout <= threading.TIMEOUT_MAX:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= threading.TIMEOUT_MAX:
             raise ValueError("invalid close timeout")
+        active_states = (SlotState.PROVISIONING, SlotState.VERIFYING, SlotState.RECYCLING)
+        in_flight = (SlotState.BUSY, *active_states)
         with self._condition:
-            if not self._closed:
-                self._closed = True
-                self._condition.notify_all()
+            if self._closed_done:
+                return
+            if self._closing:
+                self._condition.wait_for(lambda: self._closed_done, timeout)
+                return
+            self._closing = True
+            self._closed = True
+            self._condition.notify_all()
+            try:
+                self._condition.wait_for(
+                    lambda: not self._pool_job_creating and all(s.state not in in_flight for s in self.slots),
+                    timeout,
+                )
+                with ExitStack() as aborts:
+                    for slot in reversed(self.slots):
+                        if slot.state is SlotState.BUSY:
+                            aborts.callback(self._abort, slot)
+            finally:
+                self._backend_closed = True
+                active_ids = {s.slot_id for s in self.slots if s.state in active_states}
+                settled = [s for s in self.slots if s.slot_id not in active_ids]
+                defer_job = bool(active_ids) and bool(self._pool_job)
+                self._deferred_close_slots = set(active_ids)
+                self._pool_job_deferred = defer_job
+                close_job = 0 if defer_job else self._pool_job
                 try:
-                    self._condition.wait_for(lambda: all(s.state is not SlotState.BUSY for s in self.slots), timeout)
-                    with ExitStack() as aborts:
-                        for slot in reversed(self.slots):
-                            if slot.state is SlotState.BUSY:
-                                aborts.callback(self._abort, slot)
+                    if settled or close_job or not active_ids:
+                        self.backend.close(settled, close_job)
                 finally:
-                    self.backend.close(self.slots, self._pool_job)
+                    for slot in settled:
+                        slot.pool_job = 0
+                        slot.worker_pid = 0
+                        slot.worker_start_time = 0
+                        if slot.state is not SlotState.QUARANTINED:
+                            slot.state = SlotState.CLOSED
+                    self._closed_done = True
+                    self._condition.notify_all()
 
 
 def _native():
@@ -294,6 +444,7 @@ class Win32LpacBackend:
     def __init__(self, worker_argv=()):
         self.c, self.k, self.a, self.u, self.env, self.lsa = _native()
         self._argv, self._workers = tuple(worker_argv), {}
+        self._created_profiles: set[str] = set()
         self._lock = threading.Lock()
         for fn in (self.k.CreateJobObjectW, self.k.GetCurrentProcess, self.u.GetProcessWindowStation,
                    self.u.CreateWindowStationW, self.u.CreateDesktopW):
@@ -334,10 +485,14 @@ class Win32LpacBackend:
         c, api = self.c, self.env
         sid, text = c.c_void_p(), c.c_wchar_p()
         status = api.CreateAppContainerProfile(name, name, name, None, 0, c.byref(sid))
+        created_new = status == 0
         if status & 0xFFFFFFFF == 0x800700B7:
             status = api.DeriveAppContainerSidFromAppContainerName(name, c.byref(sid))
         if status:
             raise c.WinError(status)
+        if created_new:
+            with self._lock:
+                self._created_profiles.add(name)
         try:
             self._ok(self.a.ConvertSidToStringSidW(sid, c.byref(text)))
             return text.value
@@ -434,7 +589,7 @@ class Win32LpacBackend:
     def launch(self, slot, attributes, flags):
         import msvcrt
         import subprocess
-        if not self._argv or not os.path.isabs(self._argv[0]):
+        if not self._argv or type(self._argv[0]) is not str or not PureWindowsPath(self._argv[0]).is_absolute():
             raise LpacRefused("E_LPAC_PLATFORM", "absolute worker executable required")
         c, k = self.c, self.k
         ptr, dword = c.c_void_p, c.c_uint
@@ -560,12 +715,23 @@ class Win32LpacBackend:
                 cleanup.callback(self.k.CloseHandle, ptr(job))
                 self._ok(self.k.TerminateJobObject(ptr(job), 1))
 
+    def _delete_profile(self, name: str) -> None:
+        hr = self.env.DeleteAppContainerProfile(name)
+        if isinstance(hr, int) and ((hr & 0x80000000) == 0 or (hr & 0xFFFFFFFF) == 0x80070002):
+            with self._lock:
+                self._created_profiles.discard(name)
+
     def close(self, slots, pool_job):
         def close_handle(close, handle):
             self._ok(close(self.c.c_void_p(handle)))
 
         # Register in reverse so every job precedes its desktop and station, pool last.
         with ExitStack() as cleanup:
+            with self._lock:
+                profiles = list(self._created_profiles)
+            if profiles and self.env is not None and hasattr(self.env, "DeleteAppContainerProfile"):
+                for name in reversed(profiles):
+                    cleanup.callback(self._delete_profile, name)
             if pool_job:
                 cleanup.callback(close_handle, self.k.CloseHandle, pool_job)
             for slot in reversed(slots):

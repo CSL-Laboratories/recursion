@@ -1,7 +1,7 @@
 """Single-writer capability escrow and atomic desktop target checks."""
 from __future__ import annotations
 
-import copy
+import contextlib
 import enum
 import errno
 import hashlib
@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -27,6 +28,11 @@ _VERIFY_LOCK = threading.RLock()
 _TAINT_ERRNOS = frozenset(getattr(errno, name) for name in ("EIO", "ENOSPC", "EDQUOT") if hasattr(errno, name))
 _DOMAIN = b"csl.cua-cap.v1\x00"
 _BLOCKED = ("p" + "hash", "p" + "dq", "photo" + "dna", "neural" + "hash")
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+_MAX_JOURNAL_BYTES = 16 * 1024 * 1024
+_WIN_OS = frozenset({"win32", "windows", "nt"})
+_MAC_OS = frozenset({"darwin", "macos"})
+_LINUX_OS = frozenset({"linux", "linux2"})
 
 
 class EscrowState(str, enum.Enum):
@@ -67,7 +73,36 @@ def _replace_with_retry(tmp, path):
             time.sleep(0.01 * 2**attempt)
 
 
-def _atomic_replace_journal(path, data, latch):
+def _journal_bytes_match(path: Path, expected: bytes) -> bool | None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size != len(expected):
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                return handle.read(len(expected) + 1) == expected
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate key")
+        out[k] = v
+    return out
+
+
+def _atomic_replace_journal(path, data, latch, *, committed: list[bool] | None = None):
     import tempfile
     from importlib import import_module
     latch.check()
@@ -80,10 +115,11 @@ def _atomic_replace_journal(path, data, latch):
     errors = (OSError, dio.DurableIOError) if dio is not None else (OSError,)
     tmp = None
     replaced = False
+    dio_latch = dio.TaintLatch() if dio is not None else None
     try:
-        dio_latch = dio.TaintLatch() if dio is not None else None
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            tmp = Path(stream.name)
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        tmp = Path(stream.name)
+        with stream:
             stream.write(data)
             stream.flush()
             if dio is not None:
@@ -95,24 +131,51 @@ def _atomic_replace_journal(path, data, latch):
         else:
             _replace_with_retry(tmp, path)
         replaced = True
+        if committed is not None:
+            committed[0] = True
         if dio is None and os.name == "posix":
-            fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            dir_fd = -1
             try:
-                os.fsync(fd)
+                dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                os.fsync(dir_fd)
             finally:
-                os.close(fd)
-    except errors as exc:
-        if dio is not None and isinstance(exc, dio.DurableIOError):
-            taint = getattr(exc, "code", None) == "E_DIO_TAINTED_EIO"
-        else:
-            taint = exc.errno in _TAINT_ERRNOS or getattr(exc, "winerror", None) == 1117
-        if taint:
+                if dir_fd >= 0:
+                    os.close(dir_fd)
+    except BaseException as exc:
+        if dio_latch is not None and isinstance(getattr(dio_latch, "taint_error", None), BaseException):
             latch.tainted = True
-            raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
+        if not replaced and tmp is not None:
+            tmp_gone = False
+            try:
+                os.lstat(tmp)
+            except FileNotFoundError:
+                tmp_gone = True
+            except OSError:
+                tmp_gone = False
+            if tmp_gone:
+                match = _journal_bytes_match(path, data)
+                if match is True:
+                    replaced = True
+                    if committed is not None:
+                        committed[0] = True
+                    latch.tainted = True
+                elif match is None:
+                    latch.tainted = True
+        elif replaced:
+            latch.tainted = True
+        if isinstance(exc, errors):
+            if dio is not None and isinstance(exc, dio.DurableIOError):
+                taint = getattr(exc, "code", None) == "E_DIO_TAINTED_EIO" or latch.tainted
+            else:
+                taint = exc.errno in _TAINT_ERRNOS or getattr(exc, "winerror", None) == 1117 or latch.tainted
+            if taint:
+                latch.tainted = True
+                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
         raise
     finally:
         if tmp and not replaced:
-            tmp.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 class EscrowLedger:
@@ -122,29 +185,69 @@ class EscrowLedger:
         self._lock = threading.Lock()
         self._latch = _EscrowTaintLatch()
         self._path = journal_path if journal_path is None or isinstance(journal_path, Path) else Path(journal_path)
-        self._counts = {"issued": 0, **{s.value.lower(): 0 for s in EscrowState}}
-        self._states: dict[str, EscrowState] = {}
+        self._snap: tuple[dict[str, int], dict[str, EscrowState]] = (
+            {"issued": 0, **{s.value.lower(): 0 for s in EscrowState}},
+            {},
+        )
         if self._path is not None:
             try:
-                self._path.stat()
-                raw = self._path.read_bytes()
+                st = os.lstat(self._path)
             except FileNotFoundError:
                 return
             except OSError as exc:
                 self._latch.tainted = True
                 raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_JOURNAL_BYTES:
+                self._latch.tainted = True
+                raise EscrowError("E_CUA_JOURNAL_TAINTED")
+            fd = -1
             try:
-                data = json.loads(raw)
-                if self._counts.keys() != data["counts"].keys():
+                fd = os.open(self._path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_JOURNAL_BYTES:
+                    self._latch.tainted = True
+                    raise EscrowError("E_CUA_JOURNAL_TAINTED")
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    raw = handle.read(_MAX_JOURNAL_BYTES + 1)
+                if len(raw) > _MAX_JOURNAL_BYTES:
+                    self._latch.tainted = True
+                    raise EscrowError("E_CUA_JOURNAL_TAINTED")
+            except EscrowError:
+                raise
+            except OSError as exc:
+                self._latch.tainted = True
+                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            try:
+                data = json.loads(raw, object_pairs_hook=_no_dup_pairs)
+                if (not isinstance(data, dict) or not isinstance(data.get("counts"), dict)
+                        or not isinstance(data.get("states"), dict)
+                        or self._counts.keys() != data["counts"].keys()):
                     raise ValueError
-                self._counts = data["counts"]
-                self._states = {k: EscrowState(v) for k, v in data["states"].items()}
-                self.assert_conserved()
-            except (ValueError, KeyError, TypeError, AttributeError, EscrowError) as exc:
+                states: dict[str, EscrowState] = {}
+                for k, v in data["states"].items():
+                    if type(k) is not str or not k:
+                        raise ValueError
+                    states[k] = EscrowState(v)
+                counts = dict(data["counts"])
+                self._check_snapshot(counts, states)
+                self._snap = (counts, states)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError, EscrowError) as exc:
+                self._latch.tainted = True
                 raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
             for key, state in list(self._states.items()):
                 if state is EscrowState.TRANSIT:
                     self.forfeit(key, "interrupted")
+
+    @property
+    def _counts(self) -> dict[str, int]:
+        return self._snap[0]
+
+    @property
+    def _states(self) -> dict[str, EscrowState]:
+        return self._snap[1]
 
     def counts(self) -> dict[str, int]:
         """Return one consistent view for conservation and reporting."""
@@ -184,6 +287,8 @@ class EscrowLedger:
         return self._count("forfeited")
 
     def state_of(self, cap_id: str) -> EscrowState:
+        if type(cap_id) is not str or not cap_id:
+            raise EscrowError("E_CUA_SCHEMA_INVALID")
         with self._lock:
             return self._lookup(cap_id)
 
@@ -192,38 +297,47 @@ class EscrowLedger:
             raise EscrowError("E_CUA_UNKNOWN_CAP_ID")
         return self._states[cap_id]
 
-    def _check(self):
-        counts = self._counts
-        actual = Counter(self._states.values())
+    @staticmethod
+    def _check_snapshot(counts: dict[str, int], states: dict[str, EscrowState]) -> None:
+        actual = Counter(states.values())
         if (any(type(v) is not int or v < 0 for v in counts.values())
                 or sum(counts[s.value.lower()] for s in EscrowState) != counts["issued"]
                 or actual[EscrowState.AVAIL]
                 or any(actual[s] != counts[s.value.lower()] for s in EscrowState if s != EscrowState.AVAIL)):
             raise EscrowError("E_CUA_CONSERVATION_VIOLATION")
 
+    def _check(self):
+        self._check_snapshot(self._counts, self._states)
+
     def assert_conserved(self):
         with self._lock:
             self._check()
 
-    def _publish(self):
-        self._check()
+    def _publish_snapshot(self, counts: dict[str, int], states: dict[str, EscrowState], committed: list[bool]) -> None:
+        self._check_snapshot(counts, states)
         if self._path:
-            payload = json.dumps({"counts": self._counts, "states": self._states}, separators=(",", ":"))
-            _atomic_replace_journal(self._path, payload.encode(), self._latch)
+            raw = json.dumps({"counts": counts, "states": states}, separators=(",", ":")).encode()
+            if len(raw) > _MAX_JOURNAL_BYTES:
+                raise EscrowError("E_CUA_JOURNAL_TAINTED", "journal exceeds size cap")
+            _atomic_replace_journal(self._path, raw, self._latch, committed=committed)
 
     def mint(self, n: int) -> int:
         if type(n) is not int or n < 1:
             raise EscrowError("E_CUA_INVALID_TRANSITION")
         with self._lock:
             self._latch.check()
-            self._counts["issued"] += n
-            self._counts["avail"] += n
+            self._check()
+            counts, states = self._counts.copy(), self._states.copy()
+            counts["issued"] += n
+            counts["avail"] += n
+            committed = [False]
             try:
-                self._publish()
+                self._publish_snapshot(counts, states, committed)
             except BaseException:
-                self._counts["issued"] -= n
-                self._counts["avail"] -= n
+                if committed[0]:
+                    self._snap = (counts, states)
                 raise
+            self._snap = (counts, states)
             return n
 
     def _move(self, key, dest, *allowed):
@@ -231,6 +345,7 @@ class EscrowLedger:
             raise EscrowError("E_CUA_SCHEMA_INVALID")
         with self._lock:
             self._latch.check()
+            self._check()
             if dest is EscrowState.RESERVED:
                 if key in self._states:
                     raise EscrowError("E_CUA_DUP_CAP_ID")
@@ -242,19 +357,18 @@ class EscrowLedger:
                 if old not in allowed:
                     raise EscrowError("E_CUA_INVALID_TRANSITION")
             src, dst = old.value.lower(), dest.value.lower()
-            self._states[key] = dest
-            self._counts[src] -= 1
-            self._counts[dst] += 1
+            counts, states = self._counts.copy(), self._states.copy()
+            states[key] = dest
+            counts[src] -= 1
+            counts[dst] += 1
+            committed = [False]
             try:
-                self._publish()
+                self._publish_snapshot(counts, states, committed)
             except BaseException:
-                self._counts[src] += 1
-                self._counts[dst] -= 1
-                if old is EscrowState.AVAIL:
-                    del self._states[key]
-                else:
-                    self._states[key] = old
+                if committed[0]:
+                    self._snap = (counts, states)
                 raise
+            self._snap = (counts, states)
             return dest
 
     def bind(self, cap_id: str) -> EscrowState:
@@ -310,30 +424,61 @@ class CapabilityToken:
     signature_hex: str = ""
 
 
-def reject_client_hash(value, depth=0, proof=False):
+def _snapshot(value, depth=0, proof=False):
     if depth > 40:
         raise EscrowError("E_CUA_SCHEMA_INVALID")
+    if isinstance(value, (CapabilityToken, TargetBinding)):
+        raw_items = list(vars(value).items())
+        return {k: _snapshot(v, depth + 1, proof or k in ("crop_digest", "identity")) for k, v in raw_items}
     if not isinstance(value, Mapping) and hasattr(value, "__dict__"):
-        value = vars(value)
-    if isinstance(value, Mapping):
-        for key, item in value.items():
+        try:
+            items = list(vars(value).items())
+        except (RuntimeError, TypeError) as exc:
+            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
+        for key, item in items:
             name = str(key).casefold()
             if any(word in name for word in _BLOCKED):
                 raise EscrowError("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
-            reject_client_hash(item, depth + 1, proof or name in ("crop_digest", "identity"))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            reject_client_hash(item, depth + 1, proof)
+            _snapshot(item, depth + 1, proof or name in ("crop_digest", "identity"))
+        return value
+    if isinstance(value, Mapping):
+        try:
+            items = list(value.items())
+        except (RuntimeError, TypeError) as exc:
+            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
+        out = {}
+        for key, item in items:
+            name = str(key).casefold()
+            if any(word in name for word in _BLOCKED):
+                raise EscrowError("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
+            out[key] = _snapshot(item, depth + 1, proof or name in ("crop_digest", "identity"))
+        return out
+    if isinstance(value, (list, tuple)):
+        try:
+            seq = list(value)
+        except (RuntimeError, TypeError) as exc:
+            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
+        copied = [_snapshot(item, depth + 1, proof) for item in seq]
+        return tuple(copied) if isinstance(value, tuple) else copied
+    return value
+
+
+def reject_client_hash(value, depth=0, proof=False):
+    try:
+        _snapshot(value, depth, proof)
+    except RecursionError as exc:
+        raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
 
 
 def parse_token(raw) -> CapabilityToken:
-    reject_client_hash(raw)
     if not isinstance(raw, (CapabilityToken, Mapping)):
+        reject_client_hash(raw)
         raise EscrowError("E_CUA_SCHEMA_INVALID")
     try:
-        data = asdict(raw) if isinstance(raw, CapabilityToken) else dict(raw)
-        if not isinstance(data["target"], TargetBinding):
-            data["target"] = TargetBinding(**data["target"])
+        data = _snapshot(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("target"), Mapping):
+            raise ValueError
+        data["target"] = TargetBinding(**data["target"])
         token = CapabilityToken(**data)
         if (token.schema != "csl.cua-cap/v1" or type(token.reversible) is not bool
                 or type(token.ttl_ms) is not int or token.ttl_ms <= 0
@@ -343,6 +488,8 @@ def parse_token(raw) -> CapabilityToken:
                 or type(token.signer_pubkey_hex) is not str or type(token.signature_hex) is not str):
             raise ValueError
         return token
+    except EscrowError:
+        raise
     except (TypeError, ValueError, KeyError, RecursionError) as exc:
         raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
 
@@ -426,6 +573,8 @@ def verify_token_signature(token, *, verifier=None, trusted_issuer_pubkeys=None)
             raise EscrowError("E_CUA_UNTRUSTED_ISSUER", "no pinned issuer trust anchor configured")
     message = _message(token)
     if verifier is not None:
+        if not sig.isascii():
+            raise EscrowError("E_CUA_BAD_SIGNATURE")
         valid = verifier(key, sig, message)
     else:
         from recursion_core.plugin_security import signing
@@ -457,20 +606,25 @@ def enforce_healing_policy(token, *, healing_requested=False) -> bool:
 
 
 def _identity(target, live):
-    system = str(live.get("os", live.get("platform", live.get("os_name", sys.platform)))).lower()
+    raw_os = live.get("os", live.get("platform", live.get("os_name", sys.platform)))
+    system = raw_os.lower() if type(raw_os) is str else ""
     trusted = live.get("os_trust_verified") is True
-    if system.startswith("win"):
+    if system in _WIN_OS:
         padding = live.get("cert_padding_check_enabled", live.get("enable_cert_padding_check"))
         trusted = live.get("win_verify_trust_ok", trusted) is True and type(padding) in (int, bool) and padding == 1
-    elif system in ("darwin", "macos"):
+    elif system in _MAC_OS:
         trusted = live.get("seccode_valid", trusted) is True
-    elif system.startswith("linux"):
+    elif system in _LINUX_OS:
         trusted = live.get("wp_security_context_ok", trusted) is True
     else:
         trusted = False
+    expected_sha, actual_sha = target.image_sha256, live.get("image_sha256")
     if (not trusted or type(target.pid) is not int or target.pid <= 0
             or type(live.get("pid")) is not int or live["pid"] != target.pid
-            or not _matches(target, live, ("proc_start_time", "image_sha256", "signer_id"))):
+            or type(expected_sha) is not str or _HEX64.fullmatch(expected_sha) is None
+            or type(actual_sha) is not str or _HEX64.fullmatch(actual_sha) is None
+            or not hmac.compare_digest(expected_sha.lower(), actual_sha.lower())
+            or not _matches(target, live, ("proc_start_time", "signer_id"))):
         raise EscrowError("E_CUA_L1_IDENTITY", layer=1)
 
 
@@ -479,7 +633,9 @@ def _matches(target, live, fields):
 
 
 def _window(target, live):
-    if not target.hwnd_or_window_id or live.get("topmost_window_id") != target.hwnd_or_window_id:
+    if (type(target.hwnd_or_window_id) is not str or not target.hwnd_or_window_id
+            or type(live.get("topmost_window_id")) is not str
+            or live["topmost_window_id"] != target.hwnd_or_window_id):
         raise EscrowError("E_CUA_L2_ZORDER", layer=2)
     expected, actual = target.chromium_frame_token, live.get("chromium_frame_token")
     if not (all(type(s) is str and re.fullmatch("[0-9a-f]{32}", s) for s in (actual, expected))
@@ -492,17 +648,14 @@ def _tree(target, live):
         raise EscrowError("E_CUA_L3_TREE", layer=3)
 
 
-def _bbox(target, live):
-    expected, actual = target.bbox_dev_px, live.get("bbox_dev_px")
-    dpi, scale = target.dpi_scale_milli, live.get("dpi_scale_milli")
-    if "bbox_logical_px" in live:
-        actual, scale = live["bbox_logical_px"], 1000
-    def dimensions(box):
-        if isinstance(box, Mapping) and set(box) == {"x", "y", "width", "height"}:
-            return {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
-        return box
+def _norm_box(box):
+    if isinstance(box, Mapping) and set(box) == {"x", "y", "width", "height"}:
+        return {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
+    return box
 
-    expected, actual = dimensions(expected), dimensions(actual)
+
+def _check_box_match(expected, dpi, actual, scale):
+    expected, actual = _norm_box(expected), _norm_box(actual)
     if (not all(type(s) is int and 0 < s < 2**31 for s in (dpi, scale))
             or not all(isinstance(b, Mapping) and set(b) == {"x", "y", "w", "h"}
                        and all(type(v) is int and abs(v) < 2**31 for v in b.values())
@@ -511,8 +664,19 @@ def _bbox(target, live):
         raise EscrowError("E_CUA_L4_BBOX", layer=4)
 
 
+def _bbox(target, live):
+    expected, dpi = target.bbox_dev_px, target.dpi_scale_milli
+    if "bbox_logical_px" in live:
+        _check_box_match(expected, dpi, live["bbox_logical_px"], 1000)
+        if "bbox_dev_px" in live:
+            _check_box_match(expected, dpi, live["bbox_dev_px"], live.get("dpi_scale_milli"))
+        return
+    _check_box_match(expected, dpi, live.get("bbox_dev_px"), live.get("dpi_scale_milli"))
+
+
 def _pixels(target, live):
     expected, actual = target.crop_digest, live.get("crop_digest")
+    norm_proofs = []
     for proof in (expected, actual):
         if not isinstance(proof, Mapping):
             raise EscrowError("E_CUA_L5_PIXELS", layer=5)
@@ -520,14 +684,20 @@ def _pixels(target, live):
             alg = str(proof.get("alg")).casefold()
             code = "E_CUA_PERCEPTUAL_ONLY" if any(word in alg for word in _BLOCKED) else "E_CUA_L5_PIXELS"
             raise EscrowError(code, layer=5)
-        if not any(type(proof.get(k)) is str and proof[k] for k in ("hex", "digest", "value")):
+        present = [k for k in ("hex", "digest", "value") if k in proof]
+        if not present or not all(type(proof[k]) is str and _HEX64.fullmatch(proof[k]) is not None for k in present):
             raise EscrowError("E_CUA_L5_PIXELS", layer=5)
-    if hmac.compare_digest(_canonical(dict(expected)), _canonical(dict(actual))):
+        norm = dict(proof)
+        for k in present:
+            norm[k] = norm[k].lower()
+        norm_proofs.append(norm)
+    if hmac.compare_digest(_canonical(norm_proofs[0]), _canonical(norm_proofs[1])):
         return
     score, change = live.get("masked_ssim"), live.get("global_changed_fraction")
     if not (type(score) in (int, float) and L5_MIN_MASKED_SSIM <= score <= 1
             and type(change) in (int, float) and 0 <= change < L5_MAX_GLOBAL_CHANGE
-            and target.ssim_mask_ref and target.ssim_mask_ref == live.get("ssim_mask_ref")):
+            and type(target.ssim_mask_ref) is str and target.ssim_mask_ref
+            and type(live.get("ssim_mask_ref")) is str and target.ssim_mask_ref == live["ssim_mask_ref"]):
         raise EscrowError("E_CUA_L5_PIXELS", layer=5)
 
 
@@ -537,20 +707,29 @@ def clock_ms():
 
 def verify_five_layers(token, live_snapshot, *, clock_ms=clock_ms, budget_ms=CHECK_BUDGET_MS):
     with _VERIFY_LOCK:
+        if type(budget_ms) is not int or budget_ms < 0:
+            raise EscrowError("E_CUA_CHECK_BUDGET")
         start, began = clock_ms(), time.monotonic_ns()
+        if type(start) is not int:
+            raise EscrowError("E_CUA_CHECK_BUDGET")
+        prev = start
         token = parse_token(token)
         if not isinstance(live_snapshot, Mapping):
             reject_client_hash(live_snapshot)
             raise EscrowError("E_CUA_SCHEMA_INVALID")
-        live_snapshot = copy.deepcopy(dict(live_snapshot))
-        reject_client_hash(live_snapshot)
+        try:
+            live_snapshot = _snapshot(live_snapshot)
+        except RecursionError as exc:
+            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
 
         def deadline():
+            nonlocal prev
             now = clock_ms()
-            if (now < start or now - start > budget_ms
+            if (type(now) is not int or now < prev or now - start > budget_ms
                     or time.monotonic_ns() - began > budget_ms * 1_000_000):
                 raise EscrowError("E_CUA_CHECK_BUDGET")
-            if now > token.issued_at_ms + token.ttl_ms:
+            prev = now
+            if now < token.issued_at_ms or now > token.issued_at_ms + token.ttl_ms:
                 raise EscrowError("E_CUA_TOKEN_EXPIRED")
 
         for check in (_identity, _window, _tree, _bbox, _pixels):
@@ -566,7 +745,9 @@ def validate_downscale_method(method: str) -> str:
 
 
 def downscale_box_gray(pixels: bytes, width: int, height: int, dst_w: int, dst_h: int) -> bytes:
-    if not (0 < dst_w <= width and 0 < dst_h <= height and len(pixels) == width * height):
+    if (not isinstance(pixels, (bytes, bytearray, memoryview))
+            or not all(type(v) is int for v in (width, height, dst_w, dst_h))
+            or not (0 < dst_w <= width and 0 < dst_h <= height and len(pixels) == width * height)):
         raise EscrowError("E_CUA_SCHEMA_INVALID")
 
     def spans(size, dest):

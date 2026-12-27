@@ -531,7 +531,7 @@ class SessionStore:
 
     def complete_subagent(
         self, subagent_id: str, *, status: str = "completed", result: Any = None, error: str | None = None,
-        allow_from_stopping: bool = True,
+        allow_from_stopping: bool = True, stop_if_stopping: bool = False,
     ) -> SubagentRecord:
         if status not in TERMINAL_SUBAGENT_STATUSES:
             raise SessionError("request_invalid", "status")
@@ -542,8 +542,11 @@ class SessionStore:
                 raise SessionError("subagent_unknown", subagent_id)
             if rec.status in TERMINAL_SUBAGENT_STATUSES:
                 return rec
-            if not allow_from_stopping and rec.status == "stopping":
-                return rec
+            if rec.status == "stopping":
+                if stop_if_stopping and status == "completed":
+                    status, result, error = "stopped", None, None
+                elif not allow_from_stopping:
+                    return rec
             updated = rec._replace(status=status, result=copy.deepcopy(result), error=error, completed_at=now)
             self._subagents[subagent_id] = updated
             if status == "stopped":

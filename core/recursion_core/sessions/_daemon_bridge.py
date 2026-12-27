@@ -644,7 +644,7 @@ class DaemonSessionsBridge:
         terminal, res_val, err_val = _subagent_outcome_for_run(self._build_result_run_view(run_id, payload, normalized=True))
         if terminal is not None:
             self.orchestrator.store.complete_subagent(
-                target_id, status=terminal, result=res_val, error=err_val, allow_from_stopping=(terminal == "stopped"),
+                target_id, status=terminal, result=res_val, error=err_val, allow_from_stopping=(terminal != "completed"),
             )
 
     def _apply_stop_code(self, run_id: str, code: str) -> None:
@@ -790,9 +790,7 @@ class DaemonSessionsBridge:
                     terminal, result, error = full_term, full_res, full_err
         if terminal == "completed" and run.get("result") is None and type(rid) is str and self._run_starter_active(rid):
             return
-        if sub.status == "stopping" and terminal == "completed":
-            terminal, result, error = "stopped", None, None
         self.orchestrator.store.complete_subagent(
             subagent_id, status=terminal, result=result, error=error,
-            allow_from_stopping=(sub.status == "stopping" or terminal == "stopped"),
+            allow_from_stopping=(terminal != "completed"), stop_if_stopping=True,
         )

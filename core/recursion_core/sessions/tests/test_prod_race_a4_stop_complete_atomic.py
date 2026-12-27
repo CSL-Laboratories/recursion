@@ -99,6 +99,120 @@ class StopCompleteAtomicTests(unittest.TestCase):
                 self.assertEqual(sub.result, run.get("result"))
                 self.assertIsNotNone(sub.completed_at)
 
+    def test_terminal_sync_preserves_failure_across_concurrent_pending_stop(self) -> None:
+        cases = (
+            ({"state": "failed"}, "daemon_state:failed"),
+            ({"state": "start_failed"}, "daemon_state:start_failed"),
+            ({"state": "lost_reboot"}, "daemon_state:lost_reboot"),
+            ({"state": "running", "observed": {"state": "lost_reboot"}}, "daemon_state:lost_reboot"),
+            ({"state": "ended", "result": {"status": "error", "code": "boom"}}, "engine_error:boom"),
+            ({"state": "ended", "observed": {"detail": "result_publish_failed"}}, "result_publish_failed"),
+        )
+        for run, error in cases:
+            with self.subTest(run=run):
+                rid = "run-concurrent-failed"
+                sid = self._child(rid)
+                complete = self.store.complete_subagent
+
+                def sync(pause):
+                    def before_commit(target, **kwargs):
+                        self.assertEqual((target, kwargs["status"]), (sid, "failed"))
+                        pause()
+                        return complete(target, **kwargs)
+
+                    with mock.patch.object(self.store, "complete_subagent", before_commit):
+                        self.bridge.sync_run_record({"run_id": rid, "tenant": "t1", **run})
+
+                def stop():
+                    self.bridge._apply_stop_code(rid, "pending")
+                    self.assertEqual(self.store.get_subagent(sid).status, "stopping")
+
+                self._interleave(sync, stop)
+                sub = self.store.get_subagent(sid)
+                self.assertEqual(sub.status, "failed")
+                self.assertEqual(sub.error, error)
+                self.assertEqual(sub.result, run.get("result"))
+                self.assertIsNotNone(sub.completed_at)
+
+        with self.subTest(run="enriched engine_error during full read"):
+            rid = "run-enrich-err"
+            sid = self._child(rid)
+            self.bridge._registry = SimpleNamespace()
+            full_view = {"run_id": rid, "tenant": "t1", "state": "ended", "result": {"status": "error", "code": "boom"}}
+
+            def sync(pause):
+                def slow_read(read_rid, *, full=True):
+                    self.assertEqual((read_rid, full), (rid, True))
+                    pause()
+                    return full_view
+
+                with mock.patch.object(self.bridge, "_read_observed_run", slow_read):
+                    self.bridge.sync_run_record({"run_id": rid, "tenant": "t1", "state": "ended"})
+
+            def stop():
+                self.bridge._apply_stop_code(rid, "pending")
+                self.assertEqual(self.store.get_subagent(sid).status, "stopping")
+
+            self._interleave(sync, stop)
+            sub = self.store.get_subagent(sid)
+            self.assertEqual(sub.status, "failed")
+            self.assertEqual(sub.error, "engine_error:boom")
+            self.assertEqual(sub.result, full_view["result"])
+            self.assertIsNotNone(sub.completed_at)
+
+    def test_terminal_sync_finishes_completed_run_as_stopped_across_concurrent_pending_stop(self) -> None:
+        rid = "run-concurrent-ended"
+        sid = self._child(rid)
+        complete = self.store.complete_subagent
+
+        def sync(pause):
+            def before_commit(target, **kwargs):
+                self.assertEqual((target, kwargs["status"]), (sid, "completed"))
+                pause()
+                return complete(target, **kwargs)
+
+            with mock.patch.object(self.store, "complete_subagent", before_commit):
+                self.bridge.sync_run_record({
+                    "run_id": rid, "tenant": "t1", "state": "ended",
+                    "result": {"status": "ok", "text": "done"},
+                })
+
+        def stop():
+            self.bridge._apply_stop_code(rid, "pending")
+            self.assertEqual(self.store.get_subagent(sid).status, "stopping")
+
+        self._interleave(sync, stop)
+        sub = self.store.get_subagent(sid)
+        self.assertEqual(sub.status, "stopped")
+        self.assertIsNone(sub.result)
+        self.assertIsNone(sub.error)
+        self.assertIsNotNone(sub.completed_at)
+
+    def test_result_error_checked_before_pending_stop_preserves_failure(self) -> None:
+        rid = "run-result-err-first"
+        sid = self._child(rid)
+        complete = self.store.complete_subagent
+
+        def result(pause):
+            def before_commit(target, **kwargs):
+                self.assertEqual((target, kwargs["status"]), (sid, "failed"))
+                pause()
+                return complete(target, **kwargs)
+
+            with mock.patch.object(self.store, "complete_subagent", before_commit):
+                self.bridge.on_run_result(rid, {"status": "error", "code": "boom"})
+
+        def stop():
+            self.bridge._apply_stop_code(rid, "pending")
+            self.assertEqual(self.store.get_subagent(sid).status, "stopping")
+
+        self._interleave(result, stop)
+        sub = self.store.get_subagent(sid)
+        self.assertEqual(sub.status, "failed")
+        self.assertEqual(sub.error, "engine_error:boom")
+        self.assertEqual(sub.result, {"status": "error", "code": "boom"})
+        self.assertIsNotNone(sub.completed_at)
+
     def test_terminal_sync_finishes_pending_stop_without_daemon_row(self) -> None:
         for control in (None, SimpleNamespace()):
             with self.subTest(control=control):

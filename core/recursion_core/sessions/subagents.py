@@ -521,7 +521,7 @@ class CrossFamilyOrchestrator:
                             rec = self.store.complete_subagent(
                                 rec.subagent_id, status=status,
                                 result=launched.get("result"), error=launched.get("error"),
-                                allow_from_stopping=(status == "stopped"),
+                                allow_from_stopping=(status != "completed"),
                             )
                         elif launched.get("unconfirmed"):
                             spawn_unconfirmed = True

@@ -311,9 +311,8 @@ class CompactionController:
         self.watermarks = watermarks
         self.capacity_tokens = cap
         self._lock = threading.RLock()
-        self._revision = 0
-        self._live_tokens = 0
-        self._peak_tokens = 0
+        self._advancing = False
+        self._revision = self._live_tokens = self._peak_tokens = 0
         self._turns_since_compaction: int | None = None
         self._consecutive_attempts = 0
 
@@ -338,27 +337,25 @@ class CompactionController:
         required_pinned_rules: Sequence[str] | None = None,
     ) -> CompactionTransition:
         with self._lock:
-            next_revision = self._revision + 1
+            if self._advancing:
+                raise RuntimeError("reentrant compaction advance")
             attempted: list[bool] = []
 
             def tracked(prompt: Prompt) -> Prompt:
                 attempted.append(True)
                 return compact_fn(prompt)
 
+            self._advancing = True
             try:
                 transition = advance(
-                    self.profile,
-                    self.watermarks,
-                    previous,
-                    candidate,
-                    inter_turn_gap_s=inter_turn_gap_s,
-                    token_counter=token_counter,
+                    self.profile, self.watermarks, previous, candidate,
+                    inter_turn_gap_s=inter_turn_gap_s, token_counter=token_counter,
                     compact_fn=tracked if callable(compact_fn) else compact_fn,
                     turns_since_compaction=self._turns_since_compaction,
                     consecutive_attempts=self._consecutive_attempts,
                     capacity_tokens=self.capacity_tokens,
                     required_pinned_rules=required_pinned_rules,
-                    revision=next_revision,
+                    revision=self._revision + 1,
                 )
             except BaseException:
                 # Any failure after the callback ran (refusal, summarizer error, cancellation)
@@ -366,21 +363,20 @@ class CompactionController:
                 if attempted:
                     self._consecutive_attempts += 1
                 raise
-            self._revision = next_revision
-            self._live_tokens = transition.after_tokens
-            self._peak_tokens = max(self._peak_tokens, transition.before_tokens, transition.after_tokens)
-            if transition.compacted:
-                self._turns_since_compaction = 0
-                if transition.after_tokens <= self.watermarks.low_water:
-                    self._consecutive_attempts = 0
-                else:
-                    self._consecutive_attempts += 1
             else:
-                if self._turns_since_compaction is not None:
+                self._revision = transition.revision
+                self._live_tokens = transition.after_tokens
+                self._peak_tokens = max(self._peak_tokens, transition.before_tokens, transition.after_tokens)
+                if transition.compacted:
+                    self._turns_since_compaction = 0
+                    self._consecutive_attempts += 1
+                elif self._turns_since_compaction is not None:
                     self._turns_since_compaction += 1
                 if transition.after_tokens <= self.watermarks.low_water:
                     self._consecutive_attempts = 0
-            return transition
+                return transition
+            finally:
+                self._advancing = False
 
 
 class ConstraintBinding(NamedTuple):

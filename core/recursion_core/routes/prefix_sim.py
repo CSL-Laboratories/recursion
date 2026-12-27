@@ -5,8 +5,8 @@ figures, never mixed:
 
 * ``unexpected_prefix_breaks``: turns whose tiers 0 to 2 do not start with the previous turn's tiers 0 to 2
   while the epoch is unchanged and no compaction was taken. The target is 0.
-* the prefix opportunity: the longest common prefix of each prompt with the one before it, over all prompt
-  bytes, in basis points (whole and rounded down to the profile's block). Offline bytes only.
+* ``report()`` and ``meters()`` compute ``prefix_opportunity_bps`` from raw shared prefix bytes over all
+  compared prompt bytes. For ``block_opportunity_bps``, ``meters()`` rounds each match down to whole blocks.
 * billed reuse: ``None`` here, always. Only counts a provider reported give it (``serving_profile.billed_reuse``).
 
 ``CacheModel`` adds optional per-provider offline cache simulation alongside byte-LCP replay:
@@ -326,6 +326,8 @@ class CacheModel:
 
 class PrefixCacheSimulator:
     def __init__(self, profile: Profile, *, cache_model: CacheModel | None = None) -> None:
+        if type(profile.block_bytes) is not int or profile.block_bytes <= 0:
+            raise ValueError("block_bytes must be a positive integer")
         if cache_model is not None:
             if not isinstance(cache_model, CacheModel) or cache_model.profile != profile:
                 raise ValueError("cache_model must be a CacheModel for the same profile")
@@ -347,6 +349,17 @@ class PrefixCacheSimulator:
 
     def observe(self, prompt: Prompt, *, compacted: bool = False, now_s: int | None = None) -> None:
         with self._lock:
+            last = self._last
+            if last is not None:
+                data = prompt.data
+                size = len(data)
+                shared = common_prefix(last.data, data)
+                rounded = shared - shared % self.profile.block_bytes
+                pinned = last.tiers[:2] == prompt.tiers[:2]
+                stable = prompt.stable.startswith(last.stable)
+                planned = not stable and (bool(compacted) or prompt.epoch != last.epoch)
+                unexpected = not stable and not planned
+
             if self._cache_model is not None:
                 if type(now_s) is not int or now_s < 0:
                     raise ValueError("now_s must be a non-negative integer when cache_model is attached")
@@ -354,23 +367,17 @@ class PrefixCacheSimulator:
                 self.model_observations += 1
                 self.model_hit_tokens += access.hit_tokens
                 self.model_total_tokens += access.total_tokens
-            last, self._last = self._last, prompt
+            self._last = prompt
             self.turns += 1
             if last is None:
                 return
-            data = prompt.data
-            shared = common_prefix(last.data, data)
             self.shared_bytes += shared
-            self.block_bytes += shared - shared % self.profile.block_bytes
-            self.prompt_bytes += len(data)
-            if last.tiers[0] == prompt.tiers[0] and last.tiers[1] == prompt.tiers[1]:
-                self.pinned_hits += 1
-            if prompt.stable.startswith(last.stable):
-                self.stable_hits += 1
-            elif compacted or prompt.epoch != last.epoch:
-                self.planned_breaks += 1
-            else:
-                self.unexpected_prefix_breaks += 1
+            self.block_bytes += rounded
+            self.prompt_bytes += size
+            self.pinned_hits += pinned
+            self.stable_hits += stable
+            self.planned_breaks += planned
+            self.unexpected_prefix_breaks += unexpected
 
     def _bps(self, part: int) -> int:
         return part * 10000 // self.prompt_bytes if self.prompt_bytes else 0

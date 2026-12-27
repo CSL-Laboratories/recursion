@@ -102,6 +102,14 @@ class RouteError(Exception):
         self.code, self.detail = code, detail
 
 
+def finite_number(value: object) -> bool:
+    """Whether a JSON number has a finite float representation."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def validate_request(request: object, *, allowed_engines: Collection[str] | None = None) -> dict:
     """Return a normalised copy of ``request`` or raise ``RouteError(REQUEST_INVALID)``."""
 
@@ -113,7 +121,7 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
         if not isinstance(request.get(name), str) or not request[name]:
             raise RouteError(REQUEST_INVALID, name)
     deadline = request.get("deadline_s")
-    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline) or deadline <= 0:
+    if not finite_number(deadline) or deadline <= 0:
         raise RouteError(REQUEST_INVALID, "deadline_s")
     route = request.get("route")
     if not isinstance(route, Mapping):
@@ -167,8 +175,10 @@ def vendor_reset(epoch: object, clock: Callable[[], float], wall: Callable[[], f
     the breaker uses its own cooldown instead of treating a real epoch as eight days away.
     """
 
-    if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not math.isfinite(float(epoch)):
+    if not finite_number(epoch):
         return None
+    if clock is wall:
+        return epoch if epoch > clock() else None
     translated = clock() + (float(epoch) - wall())
     if not math.isfinite(translated) or translated <= clock():
         return None

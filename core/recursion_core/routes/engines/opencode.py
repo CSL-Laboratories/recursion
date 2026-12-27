@@ -546,13 +546,13 @@ def _retry_after_s(headers: object, now: float) -> float | None:
     if millis:
         number = _js_float(millis)
         if number is not None:
-            return number / 1000.0 if number > 0 else None   # an infinite wait has no timestamp: no reset
+            return _positive_finite(number, scale=1000.0)   # a numeric value always suppresses fallback
     after = lower.get("retry-after")
     if not after:
         return None
     number = _js_float(after)
     if number is not None:
-        return number if number > 0 else None
+        return _positive_finite(number)
     moment = _http_date(after, now)
     if moment is None:
         return None
@@ -568,12 +568,9 @@ def _http_date(text: str, now: float) -> float | None:
     nothing else. An unknown zone, no zone (asctime-date, which ``Date.parse`` reads in the machine's own zone), a word
     or a second time between the time and the zone, a tab or a line break between fields, and an impossible day or
     time ("32 Nov", "25:00", which ``calendar.timegm`` would roll forward) give None. A four-digit year is the year
-    written (0068 is the year 68, long past). A two-digit rfc850 year is first put in the century of ``now``; if the
-    instant it then names, zone included, is MORE than 50 calendar years after ``now``, it means the same date a
-    century earlier (RFC 9110, 5.6.7: "the most recent year in the past that had the same last two digits"). That is
-    past, and this returns None for it at once; any other past date is returned as its instant, and ``_retry_after_s``
-    gives no wait for it, since the wait is not positive. Exactly 50 years ahead stays ahead. Fifty years after a 29
-    February is the 28th.
+    written (0068 is the year 68, long past). For a two-digit rfc850 year, take the latest matching instant
+    in this or the next century at most 50 calendar years ahead, including the zone offset (RFC 9110, 5.6.7).
+    An earlier century could only give a past date, so it gives no wait. Fifty years after 29 February is the 28th.
     """
     match = _IMF_DATE.fullmatch(text) or _RFC850_DATE.fullmatch(text)
     if match is None:
@@ -585,6 +582,10 @@ def _http_date(text: str, now: float) -> float | None:
     day, hour, minute, second = int(day), int(hour), int(minute), int(second or 0)
     year = int(year_text)
     offset = 0 if zone[0] not in "+-" else (-1 if zone[0] == "-" else 1) * (int(zone[1:3]) * 3600 + int(zone[3:]) * 60)
+    if not (1 <= day <= 31 and hour <= 23 and minute <= 59 and second <= 59):
+        return None
+    years = (year,)
+    cutoff = math.inf
     if len(year_text) == 2:
         if not _FIRST_EPOCH <= now <= _LAST_EPOCH:
             return None
@@ -592,18 +593,16 @@ def _http_date(text: str, now: float) -> float | None:
         # is whole seconds, so it lies past "now plus 50 years" exactly when it lies past this second plus 50 years.
         this = _UNIX_EPOCH + timedelta(seconds=math.floor(now))
         year += this.year // 100 * 100
-    # The date is checked before anything is computed from it (timegm refuses the year 0).
-    if not (1 <= year and 1 <= day <= calendar.monthrange(year, month)[1] and hour <= 23 and minute <= 59
-            and second <= 59):
-        return None
-    moment = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0)) - offset
-    if len(year_text) == 2 and this.year + 50 <= 9999:   # a later cutoff lies past every date that can be written
-        # Only a leap year has 29 February, and a leap year plus 50 never is one (50 is not a multiple of 4).
-        cutoff_day = 28 if (this.month, this.day) == (2, 29) else this.day
-        cutoff = calendar.timegm((this.year + 50, this.month, cutoff_day, this.hour, this.minute, this.second, 0, 0, 0))
-        if moment > cutoff:
-            return None   # it names the same date a century earlier, which is past: no wait at all
-    return moment
+        years = (year + 100, year)
+        if this.year + 50 <= 9999:
+            cutoff_day = 28 if (this.month, this.day) == (2, 29) else this.day
+            cutoff = calendar.timegm((this.year + 50, this.month, cutoff_day, this.hour, this.minute, this.second))
+    for candidate in years:
+        if 1 <= candidate <= 9999 and day <= calendar.monthrange(candidate, month)[1]:
+            moment = calendar.timegm((candidate, month, day, hour, minute, second)) - offset
+            if moment <= cutoff:
+                return moment
+    return None
 
 
 def _timestamp(epoch: float) -> str | None:

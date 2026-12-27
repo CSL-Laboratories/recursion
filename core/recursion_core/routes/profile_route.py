@@ -12,6 +12,7 @@ guard has passed. No running core wires a driver yet.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_inject import prepare_engine_mcp
@@ -102,7 +103,8 @@ class ProfileRouteAdapter(RouteAdapter):
                 process.fence("io_error")
                 return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
             except BaseException:
-                process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+                with suppress(Exception):
+                    process.fence("unexpected_error")
                 raise
 
 

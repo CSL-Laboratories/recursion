@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 
 E_LSG_SCHEMA_PLUS_TOOLS = "E_LSG_SCHEMA_PLUS_TOOLS"
@@ -119,13 +120,16 @@ def check(config: ServingConfig) -> GuardDecision:
             or runtime == "vllm" and config.vllm_engine.lower() != "v1"
             or runtime == "vllm-metal" and not _metal_supported(config.runtime_version)):
         return GuardDecision(False, E_LSG_RUNTIME, "Use SGLang, vLLM V1 or vLLM Metal >= 0.28.0")
+    if any(type(v) is not int or v <= 0 for v in (config.gpu_count, config.tensor_parallel_size)):
+        return GuardDecision(False, E_LSG_RUNTIME, "GPU count and tensor parallel size must be positive integers")
     if "5090" in config.gpu_model.lower() and config.gpu_count >= 2 and config.tensor_parallel_size == 2:
         return GuardDecision(False, E_LSG_TP2_5090, "Disable TP2 on dual RTX 5090")
-    if config.tools and config.weight_bits < 4:
+    if config.tools and (type(config.weight_bits) is not int or config.weight_bits < 4):
         return GuardDecision(False, E_LSG_SUB4BIT_TOOLS, "Tools require at least four weight bits")
     if config.kv_eviction_permanent:
         return GuardDecision(False, E_LSG_KV_EVICT, "Use offload without permanent eviction")
-    if max(config.weight_bits, config.act_bits, config.kv_bits) <= 4:
+    bits = (config.weight_bits, config.act_bits, config.kv_bits)
+    if any(type(v) is not int or v <= 0 for v in bits) or max(bits) <= 4:
         return GuardDecision(False, E_LSG_W4A4KV4, "Increase weight, activation or KV precision")
     if config.layer0_kv_dtype.lower() != "bf16":
         return GuardDecision(False, E_LSG_L0_KV_DTYPE, "Layer zero requires bf16 KV")
@@ -140,6 +144,6 @@ def check(config: ServingConfig) -> GuardDecision:
             strategy = "two_pass"
         else:
             return GuardDecision(False, E_LSG_SCHEMA_PLUS_TOOLS, "Enable two-pass output", warnings)
-        plan = TwoPassPlan(strategy, {"tools": list(config.tools), "response_format": None},
-                           {"response_format": dict(config.response_format), "tools": [], "tool_choice": "none"})
+        plan = TwoPassPlan(strategy, {"tools": deepcopy(list(config.tools)), "response_format": None},
+                           {"response_format": deepcopy(config.response_format), "tools": [], "tool_choice": "none"})
     return GuardDecision(True, warnings=warnings, rewrite_plan=plan)

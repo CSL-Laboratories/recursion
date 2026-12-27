@@ -61,9 +61,24 @@ def payload(connection_id: str, model: str | None, span: str, counts: Mapping[st
     if set(counts) - set(COUNTS):
         raise ValueError(sorted(set(counts) - set(COUNTS)))
     out = {"connection_id": connection_id, "model": model or None, "bucket": None, "span": span}
-    for name in COUNTS:
-        out[name] = dict(counts[name]) if name in counts else unknown()
-    out["cost_usd"] = dict(cost_usd) if cost_usd is not None else unknown()
+    items = dict(counts)
+    if cost_usd is not None:
+        items["cost_usd"] = cost_usd
+    for name in (*COUNTS, "cost_usd"):
+        if name not in items:
+            out[name] = unknown()
+            continue
+        measurement = dict(items[name])
+        value = measurement.get("value")
+        if measurement.get("quality") == "unknown":
+            valid = "value" in measurement and value is None
+        elif name == "cost_usd":
+            valid = c.finite_number(value) and value >= 0
+        else:
+            valid = whole(value) is not None
+        if not valid:
+            raise ValueError(name)
+        out[name] = measurement
     return out
 
 

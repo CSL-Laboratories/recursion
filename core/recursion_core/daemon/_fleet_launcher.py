@@ -94,12 +94,18 @@ def exit_code_from_end_record(end):
     if type(raw_exit) is int:
         code = raw_exit
     elif isinstance(raw_exit, str):
-        if raw_exit.isdigit():
-            code = int(raw_exit)
-        elif raw_exit.startswith('signal '):
-            sig = raw_exit[len('signal '):].split(',', 1)[0].strip()
-            if sig.isdigit() and int(sig) > 0:
-                code = -int(sig)
+        signal = raw_exit.startswith('signal ')
+        digits = raw_exit[len('signal '):].split(',', 1)[0].strip() if signal else raw_exit
+        if not (digits.isascii() and digits.isdigit()):
+            return None
+        try:
+            code = int(digits)
+        except ValueError:
+            return None
+        if signal:
+            if code == 0:
+                return None
+            code = -code
     if code is None:
         return None
     kills = end.get('memory_kills')

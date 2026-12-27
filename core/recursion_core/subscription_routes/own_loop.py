@@ -294,7 +294,10 @@ def nous_proxy_doctor(
     warns that the host's users are unknown rather than reporting a clean host.
     """
 
-    warnings = _shared_host_warning(current_user, interactive_users)
+    try:
+        warnings = _shared_host_warning(current_user, interactive_users)
+    except Exception:
+        warnings = (HOST_USERS_UNKNOWN,)
     try:
         url = _loopback_url(base_url)
     except OwnLoopRouteRefused as exc:

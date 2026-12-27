@@ -96,7 +96,9 @@ def _method_table(doc: dict) -> dict:
         method = props.get("method", {})
         names = method.get("enum") or [method.get("const")]
         params = props.get("params")
-        table[names[0]] = _brief(params) if params is not None else None
+        for name in names:
+            if isinstance(name, str):
+                table[name] = _brief(params) if params is not None else None
     return dict(sorted(table.items()))
 
 

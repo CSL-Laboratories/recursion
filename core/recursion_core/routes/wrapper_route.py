@@ -10,6 +10,7 @@ so a route whose connection is not ``subscription`` is refused ``launch_refused`
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_inject import prepare_engine_mcp
@@ -140,5 +141,6 @@ class WrapperRouteAdapter(RouteAdapter):
                 process.fence("io_error")
                 return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
             except BaseException:
-                process.fence("unexpected_error")
+                with suppress(Exception):
+                    process.fence("unexpected_error")
                 raise

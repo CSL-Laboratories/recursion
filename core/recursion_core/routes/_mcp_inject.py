@@ -8,6 +8,7 @@ for each engine's carrier.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import os
@@ -158,7 +159,7 @@ class McpServerSpec:
 
     def command_json(self) -> str:
         return json.dumps({"command": self.command, "args": list(self.args)},
-                          separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+                          separators=(",", ":"), sort_keys=True, ensure_ascii=False)
 
 
 def validate_python_executable(executable: object) -> str:
@@ -396,10 +397,12 @@ def build_mcp_server_spec(
         checked_lineage = validate_ephemeral_lineage_path(lineage_file)
         env[ENV_MCP_LINEAGE_FILE] = checked_lineage
     args = ("-m", MCP_MODULE, "--socket", checked_socket)
-    return McpServerSpec(
+    spec = McpServerSpec(
         name=MCP_SERVER_NAME, command=exe, args=args, env=MappingProxyType(env),
         socket_path=checked_socket, lineage_file=checked_lineage,
     )
+    _validate_env_value(spec.command_json(), label="mcp_command_invalid")
+    return spec
 
 
 def _lookup_opt(route: Mapping[str, Any], request: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
@@ -519,7 +522,8 @@ class EphemeralMcpConfig:
         self.run_dir = run_dir
         self.config_path = config_path
         self._cleaned = not active
-        self._lock = threading.Lock()
+        self._cleaning = False
+        self._lock = threading.Condition()
         self._finalizer = None
         if active and (run_dir or config_path):
             from ._mcp_fs import cleanup_ephemeral_paths
@@ -576,16 +580,24 @@ class EphemeralMcpConfig:
 
     def cleanup(self) -> None:
         with self._lock:
+            while self._cleaning:
+                self._lock.wait()
             if self._cleaned:
                 return
-            self._cleaned = True
+            self._cleaning = True
             fin = self._finalizer
             self._finalizer = None
-        if fin is not None:
-            fin()
-        else:
-            from ._mcp_fs import cleanup_ephemeral_paths
-            cleanup_ephemeral_paths(self.run_dir, self.config_path)
+        try:
+            if fin is not None:
+                fin()
+            else:
+                from ._mcp_fs import cleanup_ephemeral_paths
+                cleanup_ephemeral_paths(self.run_dir, self.config_path)
+        finally:
+            with self._lock:
+                self._cleaned = True
+                self._cleaning = False
+                self._lock.notify_all()
 
     def __enter__(self) -> EphemeralMcpConfig:
         return self
@@ -689,7 +701,11 @@ def build_direct_loop_mcp_bridge(
 
     def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
         if name in tool_names:
-            outcome = dispatch(api, name, dict(args or {}))
+            arguments = dict(args or {})
+            if cancel_event is not None and cancel_event.is_set():
+                from recursion_core.routes.engines.local_uds import StreamCancelled
+                raise StreamCancelled("cancelled before MCP dispatch")
+            outcome = dispatch(api, name, arguments)
             if isinstance(outcome, Mapping):
                 structured = outcome.get("structuredContent")
                 if isinstance(structured, Mapping):
@@ -705,7 +721,8 @@ def build_direct_loop_mcp_bridge(
 
     if owned_api and isinstance(api, CheckedLocalControlAPI):
         weakref.finalize(execute, api.close)
-    return DirectLoopMcpBridge(tools=openai_defs, tool_names=tool_names, tool_executor=execute, socket_path=checked_socket)
+    return DirectLoopMcpBridge(tools=deepcopy(openai_defs), tool_names=tool_names,
+                               tool_executor=execute, socket_path=checked_socket)
 
 
 def resolve_direct_loop_mcp(

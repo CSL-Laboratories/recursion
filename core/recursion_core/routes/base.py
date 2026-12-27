@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
@@ -88,7 +90,8 @@ class RouteAdapter:
                 process.fence("io_error")
                 return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
             except BaseException:
-                process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+                with suppress(Exception):
+                    process.fence("unexpected_error")
                 raise
 
     # -- subclass hooks -----------------------------------------------------------------------
@@ -134,6 +137,8 @@ class RouteAdapter:
             raise Deadline() from None
         if line is None:
             return None
+        if self._clock() > deadline_at:
+            raise Deadline()
         try:
             message = json.loads(line)
         except (ValueError, RecursionError):
@@ -159,4 +164,6 @@ class _Protocol(Exception):
 def scalar(value: object) -> object:
     """Copy only scalar typed fields into events; never nested model payload."""
 
-    return value if isinstance(value, (str, int, float, bool)) or value is None else None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value if isinstance(value, (str, int, float, bool)) else None

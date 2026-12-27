@@ -53,8 +53,8 @@ def _win32_open_dir_no_reparse(directory: str, *, access: int = 0x00100082, shar
         if not _win32_plain_dir(real, parent): return None
         for name in names[:-1]:
             child = real.open_dir_attr(parent, name)
-            wapi._release(parent)
-            parent = child
+            previous, parent = parent, child
+            wapi._release(previous)
             if parent is None or not _win32_plain_dir(real, parent): return None
         return _win32_open_child_dir(wapi, real, parent, names[-1], access, wapi.FILE_SHARE_ALL if share is None else share)
     except Exception: return None  # noqa: BLE001 - any refusal or OS error yields no handle
@@ -292,15 +292,30 @@ class _Win32RunSlotPool:
 
     @staticmethod
     def _cleanup_slot(run_dir: Any, dir_h: Any, tmp_h: Any) -> None:
-        for name, handle in (("_win32_delete_and_close", tmp_h), ("_win32_close_handle", dir_h)):
-            if handle is not None:
-                try: _hook(name)(_unwrap_slot_handle(handle))
-                except Exception: pass  # noqa: BLE001
+        first_error: BaseException | None = None
+
+        def cleanup(name: str, handle: Any) -> None:
+            nonlocal first_error
+            if handle is None: return
+            try: _hook(name)(_unwrap_slot_handle(handle))
+            except Exception: pass  # noqa: BLE001
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+
+        try:
+            cleanup("_win32_delete_and_close", tmp_h)
+        finally:
+            cleanup("_win32_close_handle", dir_h)
         for attempt in range(6 if run_dir is not None else 0):
-            try: return os.rmdir(os.fspath(run_dir))
-            except FileNotFoundError: return
+            try:
+                os.rmdir(os.fspath(run_dir))
+                break
+            except FileNotFoundError: break
             except OSError:  # a just-deleted temp can hold the directory for a moment
                 if attempt < 5: time.sleep(0.001 * (attempt + 1))
+        if first_error is not None:
+            raise first_error
 
     def close(self, timeout_s: float = 5.0) -> None:
         with self._cond:
@@ -314,7 +329,15 @@ class _Win32RunSlotPool:
             self._ready.clear()
             self._claimed.clear()
             self._in_flight.clear()
-        for slot in slots: self._cleanup_slot(*slot)
+        first_error: BaseException | None = None
+        for slot in slots:
+            try:
+                self._cleanup_slot(*slot)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 __all__ = ["_Win32RunSlotPool", "_resolve_hook", "_unwrap_slot_handle", "_win32_create_slot_tmp",

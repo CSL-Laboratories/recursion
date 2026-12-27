@@ -20,13 +20,36 @@ export function inertTransport() {
   });
 }
 
-function sameJson(a, b) {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+function plainObject(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sameJson(a, b, depth = 0, left = new Set(), right = new Set()) {
+  if (depth > 64 || left.has(a) || right.has(b)) return false;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return a === b;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) ? a.length !== b.length : !plainObject(a) || !plainObject(b)) return false;
   const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length &&
-    keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+  if (keys.length !== Object.keys(b).length) return false;
+  left.add(a);
+  right.add(b);
+  const match = keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key], depth + 1, left, right));
+  left.delete(a);
+  right.delete(b);
+  return match;
+}
+
+function detached(value) {
+  try {
+    return structuredClone(value);
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch {
+      throw new RefusedHere("cannot copy replay data");
+    }
+  }
 }
 
 // Answers from recorded exchanges ({method, params, answer}), for checks and demonstrations. A call no
@@ -37,10 +60,10 @@ export function replayTransport(exchanges) {
     kind: "replay",
     calls,
     async call(method, params) {
-      calls.push({ method, params });
+      calls.push({ method, params: detached(params) });
       const hit = exchanges.find((e) => e.method === method && sameJson(e.params, params));
       if (!hit) throw new RefusedHere(`no recorded exchange for ${method}`);
-      return structuredClone(hit.answer);
+      return detached(hit.answer);
     },
   };
 }
@@ -49,9 +72,13 @@ export function replayTransport(exchanges) {
 // another action's name, and only through the transport. action is the actions.json name, built is the
 // builder's {method, params}.
 export async function send(transport, action, built) {
-  for (const name of [action, built.method]) {
+  if (built === null || typeof built !== "object") throw new RefusedHere("invalid request");
+  const { method, params } = built;
+  if (typeof method !== "string") throw new RefusedHere("invalid request");
+  if (typeof transport?.call !== "function") throw new RefusedHere("invalid transport");
+  for (const name of [action, method]) {
     if (Object.prototype.hasOwnProperty.call(HELD, name)) throw new RefusedHere(`${name} is held: ${HELD[name]}`);
   }
-  if (!METHODS.includes(built.method)) throw new RefusedHere(`${built.method} is not a method the desktop may call`);
-  return transport.call(built.method, built.params);
+  if (!METHODS.includes(method)) throw new RefusedHere(`${method} is not a method the desktop may call`);
+  return transport.call(method, params);
 }

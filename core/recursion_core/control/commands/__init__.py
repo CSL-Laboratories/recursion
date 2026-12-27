@@ -55,9 +55,19 @@ class FamilyParsers:
         self._target, self._names, self.added = target, frozenset(names), set()
 
     def add_parser(self, name, **kwargs):
-        claimed = {name, *kwargs.get('aliases', ())}
-        if not claimed <= self._names or claimed & self.added:
+        aliases = kwargs.get("aliases", ())
+        if isinstance(aliases, (str, bytes, bytearray)):
+            raise CommandTableError("invalid command aliases")
+        try:
+            aliases = tuple(aliases)
+        except TypeError as exc:
+            raise CommandTableError("invalid command aliases") from exc
+        if not all(isinstance(a, str) and a for a in aliases):
+            raise CommandTableError("invalid command alias")
+        claimed = {name, *aliases}
+        if len(claimed) != 1 + len(aliases) or not claimed <= self._names or claimed & self.added:
             raise CommandTableError('parser claimed an undeclared or duplicate name')
+        kwargs["aliases"] = aliases
         parser = self._target.add_parser(name, **kwargs)
         self.added.update(claimed)
         return parser

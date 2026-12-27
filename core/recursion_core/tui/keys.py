@@ -33,9 +33,10 @@ from recursion_core.tui.sanitize import visible
 ESC_WAIT_S = 0.05  # how long a lone ESC waits for the rest of a sequence (Neovim's default ttimeoutlen)
 PASTE_CAP = 65_536  # characters of one paste that are kept; the rest are counted in Paste.dropped
 MAX_SEQ = 64  # parameter characters of one CSI or SS3 sequence; a longer one is dropped whole
+MAX_STR_SEQ = 4096  # saturating counter; no control string payload is retained
 
 _PASTE_START, _PASTE_END = "200", "\x1b[201~"
-_GROUND, _ESC, _CSI, _SS3, _SKIP, _PASTE = range(6)
+_GROUND, _ESC, _CSI, _SS3, _SKIP, _PASTE, _STR, _STR_ESC = range(8)
 
 _CSI_FINAL = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
               "P": "f1", "Q": "f2", "R": "f3", "S": "f4"}
@@ -113,6 +114,7 @@ class KeyDecoder:
     def __init__(self) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._state, self._seq = _GROUND, ""
+        self._str_intro, self._str_len = "", 0
         self._paste: list[str] = []
         self._paste_len = self._paste_dropped = 0
         self._paste_tail = ""  # the end of the paste so far that may be the start of its end marker
@@ -124,7 +126,7 @@ class KeyDecoder:
     def waiting(self) -> bool:
         """It holds an ESC or an unfinished sequence that a short wait may complete."""
 
-        return self._state in (_ESC, _CSI, _SS3, _SKIP)
+        return self._state in (_ESC, _CSI, _SS3, _SKIP, _STR, _STR_ESC)
 
     @property
     def in_paste(self) -> bool:
@@ -139,8 +141,23 @@ class KeyDecoder:
         return bool(self._utf8.getstate()[0]) and not self.in_paste or self.waiting
 
     def feed(self, data: bytes | str) -> list[Key]:
-        text = self._utf8.decode(data) if isinstance(data, (bytes, bytearray)) else data
         out: list[Key] = []
+        if isinstance(data, (bytes, bytearray)):
+            start = 0
+            # A raw ST can also be a UTF-8 continuation byte. Let the decoder
+            # take it when a character spans this boundary, even across reads.
+            while (at := data.find(b"\x9c", start)) >= 0:
+                self._feed_text(self._utf8.decode(data[start:at]), out)
+                if self._state in (_STR, _STR_ESC) and not self._utf8.getstate()[0]:
+                    self._step("\x9c", out)
+                else:
+                    self._feed_text(self._utf8.decode(b"\x9c"), out)
+                start = at + 1
+            data = self._utf8.decode(data[start:])
+        self._feed_text(data, out)
+        return out
+
+    def _feed_text(self, text: str, out: list[Key]) -> None:
         i = 0
         while i < len(text):
             if self._state == _PASTE:
@@ -148,7 +165,6 @@ class KeyDecoder:
             else:
                 self._step(text[i], out)
                 i += 1
-        return out
 
     def timeout(self) -> list[Key]:
         """The short wait after an ESC ended with nothing more: a lone ESC is ``esc``; ``ESC [`` and
@@ -157,6 +173,10 @@ class KeyDecoder:
         out: list[Key] = []
         if self._state == _ESC:
             out.append("esc")
+        elif self._state in (_STR, _STR_ESC):
+            if not self._str_len and not self._utf8.getstate()[0]:
+                out.append("alt+" + self._str_intro)
+            self._utf8.reset()
         elif self._state in (_CSI, _SS3) and self._seq == "":
             out.append("alt+[" if self._state == _CSI else "alt+O")
         if self.waiting:
@@ -191,6 +211,8 @@ class KeyDecoder:
                 self._state, self._seq = _CSI, ""
             elif ch == "O":
                 self._state, self._seq = _SS3, ""
+            elif ch in "]P_^":
+                self._state, self._str_intro, self._str_len = _STR, ch, 0
             elif ch == "\x1b":  # ESC ESC: the first is a lone Esc; the second may start a sequence
                 out.append("esc")
             else:
@@ -200,6 +222,15 @@ class KeyDecoder:
                     out.append(_alt(key))
                 else:  # ESC and a character that is no key
                     self.discarded += 1
+        elif st in (_STR, _STR_ESC):
+            if (ch in "\x18\x1a\x9c" or (ch == "\x07" and self._str_intro == "]")
+                    or (st == _STR_ESC and ch == "\\")):
+                self._state = _GROUND
+                self.discarded += 1
+            else:
+                if self._str_len < MAX_STR_SEQ:
+                    self._str_len += 1
+                self._state = _STR_ESC if ch == "\x1b" else _STR
         elif st in (_CSI, _SS3, _SKIP):
             o = ord(ch)
             if 0x20 <= o <= 0x3F:  # parameter and intermediate characters
@@ -217,10 +248,11 @@ class KeyDecoder:
                     self._emit(_SS3_FINAL.get(ch) if params == "" else None, out)
                 else:  # the end of an overlong sequence
                     self.discarded += 1
-            else:  # a control or non-ASCII character ends the sequence unfinished; it is read on its own
+            else:
                 self._state, self._seq = _GROUND, ""
                 self.discarded += 1
-                self._step(ch, out)
+                if ch not in "\x18\x1a":  # CAN and SUB cancel without acting as keys
+                    self._step(ch, out)
 
     def _emit(self, name: str | None, out: list[Key]) -> None:
         if name is not None:

@@ -24,4 +24,5 @@ def occupy_standard_fds() -> None:
         try:
             os.fstat(fd)
         except OSError:
-            os.open(os.devnull, os.O_RDWR)
+            new_fd = os.open(os.devnull, os.O_RDWR)
+            os.set_inheritable(new_fd, True)

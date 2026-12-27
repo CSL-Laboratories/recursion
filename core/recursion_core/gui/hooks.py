@@ -22,6 +22,7 @@ transport it wrapped, unchanged (Stop, the route inventory, the O7 reads).
 from __future__ import annotations
 
 import json
+import math
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.hooks import DEVICE
@@ -69,7 +70,42 @@ def register(hooks) -> None:
 
 
 def _answer(status: int, value: object) -> tuple[int, bytes]:
-    return status, json.dumps(value, sort_keys=True).encode()
+    # Use Python's recursion limit even when the one-shot JSON encoder permits deeper nesting.
+    encoder = json.JSONEncoder(sort_keys=True, allow_nan=False)
+    return status, "".join(encoder.iterencode(value)).encode()
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _invalid_constant(value):
+    raise ValueError(value)
+
+
+def _finite(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non_finite")
+    return number
+
+
+def _page_payload(body):
+    if isinstance(body, str):
+        if len(body) > _MAX_PAGE_BODY:
+            raise ValueError("body too large")
+        body = body.encode("utf-8")
+    elif isinstance(body, memoryview):
+        if body.nbytes > _MAX_PAGE_BODY:
+            raise ValueError("body too large")
+        body = body.tobytes()
+    if not isinstance(body, (bytes, bytearray)) or len(body) > _MAX_PAGE_BODY:
+        raise ValueError("invalid body")
+    return json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object,
+                      parse_constant=_invalid_constant, parse_float=_finite)
 
 
 def page_transport(transport, call, hooks):
@@ -78,12 +114,10 @@ def page_transport(transport, call, hooks):
     def send(method, path, body):
         if (method, path) != ("POST", PAGE_CONTROL):
             return transport(method, path, body)
-        if body is not None and len(body) > _MAX_PAGE_BODY:
-            return _answer(400, {"error": "request_invalid"})
         try:
-            payload = json.loads(body or b"")
-        except ValueError:
-            payload = None
+            payload = _page_payload(body)
+        except (ValueError, RecursionError, UnicodeError):
+            return _answer(400, {"error": "request_invalid"})
         if type(payload) is not dict or not set(payload) <= {"method", "params"}:
             return _answer(400, {"error": "request_invalid"})
         name, params = payload.get("method"), payload.get("params")
@@ -104,7 +138,7 @@ def page_transport(transport, call, hooks):
             return _answer(502, {"error": "page_method_failed"})
         try:
             return _answer(200, answer)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return _answer(502, {"error": "answer_not_json"})
 
     return send

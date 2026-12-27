@@ -29,9 +29,11 @@ INTERNAL_ERROR = -32603
 
 
 def valid_id(value: Any) -> bool:
-    """A string, or an integer that is not a boolean."""
+    """Bound the ID echoed in replies, excluding booleans."""
 
-    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+    if isinstance(value, str):
+        return len(value) <= 1024
+    return isinstance(value, int) and not isinstance(value, bool) and value.bit_length() <= 256
 
 
 def result(request_id: Any, value: dict) -> dict:

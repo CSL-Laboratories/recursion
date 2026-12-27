@@ -38,6 +38,7 @@ There is no token and no scope here: the daemon grants a same-user peer every ve
 
 from __future__ import annotations
 
+import copy
 import os
 import stat
 from collections.abc import Callable, Mapping
@@ -59,20 +60,20 @@ class SocketCheckFailed(Exception):
         self.reason, self.detail = reason, detail
 
 
-def _validate_socket_override(raw: object) -> str:
+def _validate_socket_path(raw: object, source: str) -> str:
     if os.name == "nt" or not hasattr(os, "getuid") or not hasattr(os, "geteuid"):
         raise SocketCheckFailed(
             "platform_unsupported",
             "the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)",
         )
     if not isinstance(raw, str) or not raw or len(raw) > _MAX_SOCKET_PATH_LEN:
-        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
-    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
-        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
+        raise SocketCheckFailed("socket_path_invalid", source)
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        raise SocketCheckFailed("socket_path_invalid", source)
     if not os.path.isabs(raw):
         raise SocketCheckFailed("socket_path_not_absolute", raw)
     if raw.endswith("/") or ".." in raw.split("/"):
-        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
+        raise SocketCheckFailed("socket_path_invalid", source)
     return raw
 
 
@@ -82,16 +83,12 @@ def locate(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     override = env.get(ENV_CONTROL_SOCKET)
     if override is not None and override != "":
-        return _validate_socket_override(override)
+        return _validate_socket_path(override, ENV_CONTROL_SOCKET)
     try:
         path = socket_path(environ)
     except PlatformNotSupported as exc:
         raise SocketCheckFailed("platform_unsupported", str(exc)) from None
-    if not hasattr(os, "geteuid"):
-        raise SocketCheckFailed("platform_unsupported", "no os.geteuid on this platform")
-    if not os.path.isabs(path):
-        raise SocketCheckFailed("socket_path_not_absolute", path)
-    return path
+    return _validate_socket_path(path, "XDG_RUNTIME_DIR")
 
 
 def _private(st: os.stat_result, prefix: str, where: str) -> None:
@@ -141,16 +138,20 @@ class CheckedSocketAPI:
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"socket_check:{exc.reason}"}
         if params is not None and not isinstance(params, Mapping):
             return {"code": UNAVAILABLE, "delivered": False, "detail": "request:params_not_an_object"}
-        frame: dict[str, Any] = {"op": "control", "method": method, "params": dict(params or {})}
-        if self._caller_grant is not None:
-            frame["caller_grant"] = self._caller_grant
-        try:  # the frame SocketAPI.call writes (control/client.py), encoded as the transport encodes it
+        try:
+            # Validate and forward the same snapshot, including nested objects and arrays.
+            params_copy = copy.deepcopy(dict(params)) if params is not None else {}
+            frame: dict[str, Any] = {"op": "control", "method": method, "params": params_copy}
+            if self._caller_grant is not None:
+                frame["caller_grant"] = self._caller_grant
             encode_frame(frame)
+        except RecursionError:
+            return {"code": UNAVAILABLE, "delivered": False, "detail": "request:frame_too_deep"}
         except FrameError as exc:
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"request:{exc}"}
         except (ValueError, TypeError) as exc:  # a string UTF-8 cannot carry (a lone surrogate), a value JSON cannot
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"request:frame_unencodable:{type(exc).__name__}"}
-        return self._api.call(method, params)
+        return self._api.call(method, params_copy)
 
 
 def check(

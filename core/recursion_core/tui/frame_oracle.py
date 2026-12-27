@@ -31,11 +31,14 @@ the two files it is given and nothing else, and makes no network call.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import re
+import stat
 import sys
 from fractions import Fraction
+from pathlib import Path
 from typing import NamedTuple
 
 from recursion_core.tui.frame_budget import SLOT_NS_120HZ
@@ -63,6 +66,8 @@ class Verdict(NamedTuple):
 def p99(values: list[int]) -> int:
     """The 99th percentile by nearest rank: the value at rank ceil(0.99 * n)."""
 
+    if not values:
+        raise ValueError("p99 requires at least one value")
     ranked = sorted(values)
     return ranked[(99 * len(ranked) + 99) // 100 - 1]
 
@@ -129,11 +134,23 @@ def _results_valid(raw: bytes) -> bool:
     return seen
 
 
+class _EvidencePath:
+    """Check the file type when open asks for the native path, before any blocking read."""
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+
+    def __fspath__(self) -> str:
+        if not stat.S_ISREG(self.path.stat().st_mode):
+            raise OSError("expected a regular evidence file")
+        return str(self.path)
+
+
 def _read_bytes(path: str) -> bytes | None:
     try:
-        with open(path, "rb") as f:
+        with open(_EvidencePath(path), "rb") as f:
             return f.read(MAX_BYTES + 1)
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -209,6 +226,19 @@ def evaluate(results_path: str, frames_path: str) -> Verdict:
     return judge(sidecar, results)
 
 
+def _write_line(stream, text: str) -> None:
+    try:
+        stream.write(text + "\n")
+        stream.flush()
+    except OSError as exc:
+        windows_pipe = sys.platform == "win32" and exc.errno in (errno.EPIPE, errno.EINVAL)
+        if not isinstance(exc, BrokenPipeError) and not windows_pipe:
+            raise
+        if stream is sys.stdout:
+            # Only term.py may import os in this package. Use the platform's null device.
+            sys.stdout = open("nul" if sys.platform == "win32" else "/dev/null", "w")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="frame_oracle", description="The 120 Hz frame gate.")
     parser.add_argument("results", help="the ui_e2e_receipt.v1 results file (JSON lines)")
@@ -221,10 +251,11 @@ def main(argv: list[str] | None = None) -> int:
     verdict = evaluate(args.results, args.frames)
     word = {PASS: "PASS", FAIL: "FAIL", MISSING: "MISSING"}[verdict.code]
     if args.json:
-        print(json.dumps({"code": verdict.code, "verdict": word, "reasons": list(verdict.reasons),
-                          "stats": verdict.stats}, sort_keys=True))
+        text = json.dumps({"code": verdict.code, "verdict": word, "reasons": list(verdict.reasons),
+                           "stats": verdict.stats}, sort_keys=True)
     else:
-        print(f"frame_oracle: {word}" + "".join(f"\n  {r}" for r in verdict.reasons))
+        text = f"frame_oracle: {word}" + "".join(f"\n  {r}" for r in verdict.reasons)
+    _write_line(sys.stdout, text)
     return verdict.code
 
 

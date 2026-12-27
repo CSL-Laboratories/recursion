@@ -724,6 +724,8 @@ def diff_render_plans_fast(
     max_regions: int = _srp.MAX_SCISSOR_REGIONS,
 ) -> _srp.DamagePatch:
     """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing or closures)."""
+    if not _srp._exact_int(max_regions, 1, _srp.MAX_SCISSOR_REGIONS):
+        raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
     if prev is not None and prev_keyed is None:
         return _srp.diff_render_plans(prev, curr, max_regions=max_regions)
     width, height = curr.viewport.width, curr.viewport.height

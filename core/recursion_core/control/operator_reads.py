@@ -128,6 +128,8 @@ class _NotPlain(Exception):
 
 def _plain_profile(value, depth: int):
     kind = type(value)
+    if kind is float and not math.isfinite(value):
+        raise ValueError("non_finite")
     if kind is str or kind is float or kind is bool or value is None:
         return value
     if kind is int and value.bit_length() <= _PROFILE_INT_BITS:
@@ -152,14 +154,15 @@ def _profile_copy(profile):
     try:
         return _plain_profile(profile, 0)
     except _NotPlain:
-        return json.loads(json.dumps(profile))
+        return json.loads(json.dumps(profile, allow_nan=False))
 
 
 def _envelope(command, code: str, profile: Mapping, *, result=None, detail=None, stale=False,
               unreconciled=False, empty_reason=None, served_at=None) -> dict:
     out = {
         "api_version": API_VERSION,
-        "command": command if type(command) is str and len(command) <= _COMMAND_MAX else None,
+        "command": command if (type(command) is str and len(command) <= _COMMAND_MAX
+                               and all(0x20 <= ord(ch) < 0x7F for ch in command)) else None,
         "request_id": "req_" + uuid.uuid4().hex,
         "profile": _profile_copy(profile),
         "authority_effect": "none",
@@ -262,9 +265,12 @@ class OperatorReads:
     def _now(self) -> float | None:
         try:
             now = self._clock()
+            if type(now) not in (int, float):
+                return None
+            value = float(now)
+            return value if math.isfinite(value) else None
         except Exception:  # noqa: BLE001
             return None
-        return float(now) if type(now) in (int, float) and math.isfinite(now) else None
 
     def _call(self, method: object, params: object) -> dict:
         read = METHODS.get(method) if type(method) is str else None

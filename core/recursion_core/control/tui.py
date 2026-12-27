@@ -21,6 +21,7 @@ import os
 import sys
 
 from recursion_core import settings as settings_file
+from recursion_core.control._lean import _write_line
 from recursion_core.control.client import SocketAPI
 from recursion_core.tui import term
 
@@ -84,12 +85,12 @@ def main(argv: list[str] | None = None, **streams) -> int:
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] in (["-h"], ["--help"]):
-        print(HELP, file=streams.get("stdout") or sys.stdout)
+        _write_line(streams.get("stdout") or sys.stdout, HELP)
         return 0
     if argv[:1] == ["--version"]:
         import recursion_core
 
-        print(recursion_core.__version__, file=streams.get("stdout") or sys.stdout)
+        _write_line(streams.get("stdout") or sys.stdout, recursion_core.__version__)
         return 0
     if "close_stop_wait_ms" not in streams:
         env = os.environ if streams.get("environ") is None else streams["environ"]

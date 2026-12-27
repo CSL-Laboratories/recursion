@@ -49,32 +49,43 @@ if not {route for route in _ROUTE.values() if route not in (S0_APPROVAL, PROSE)}
 
 def _text(value, limit=MAX_PROSE_CHARS) -> str:
     """Terminal-bound text: sanitized, then cut."""
-    return sanitize(value if type(value) is str else str(value))[:limit]
+    if type(value) is not str:
+        raise ValueError("expected str")
+    return sanitize(value)[:limit]
 
 
 def _base(kit, archetype):
     return {"type": archetype, "id": kit["id"], "title": kit["title"], "live": kit.get("live", "off")}
 
 
+def _items(value):
+    if type(value) is not list:
+        raise ValueError("expected list")
+    return value
+
+
 def _table(kit, bindings):
     columns = [{"id": c["id"], "label": c["label"], "kind": c["kind"], "action_id": "sort_" + c["id"],
-                "target": dict(TARGET)} for c in kit["columns"]]
-    rows = [{"id": r["id"], "cells": list(r["cells"]), "provenance": r["provenance"]} for r in kit["rows"]]
+                "target": dict(TARGET)} for c in _items(kit["columns"])]
+    rows = [{"id": r["id"], "cells": _items(r["cells"]).copy(), "provenance": r["provenance"]}
+            for r in _items(kit["rows"])]
     return {**_base(kit, "ComparisonTable"), "columns": columns, "rows": rows,
             "sort_key": kit.get("sort_key", columns[0]["id"]), "direction": kit.get("direction", "asc")}
 
 
 def _chart(kit, bindings):
-    points = [{"label": p["label"], "value": p["value"]} for p in kit["points"]]
+    points = [{"label": p["label"], "value": p["value"]} for p in _items(kit["points"])]
     return {**_base(kit, "DataChart"), "style": kit.get("style", "bar"), "unit": kit["unit"],
             "baseline_zero": True, "axis_break_shown": False, "points": points}
 
 
 def _form(kit, bindings):
+    kit_controls = _items(kit.get("controls", []))
+    kit_actions = _items(kit.get("actions", []))
     controls, actions = [], []
     if bindings:
-        controls = [{**c, "target": dict(TARGET)} for c in kit.get("controls", ())]
-        labels = {a["action_id"]: a["label"] for a in kit.get("actions", ())}
+        controls = [{**c, "target": dict(TARGET)} for c in kit_controls]
+        labels = {a["action_id"]: a["label"] for a in kit_actions}
         actions = [{"type": "ActionButton", "label": labels.get(b.action_id, b.action_id.replace("_", " ")),
                     "action_id": b.action_id, "target": dict(TARGET)} for b in bindings]
     return {**_base(kit, "DiffAndFormCard"), "added_lines": kit["added_lines"],
@@ -135,6 +146,8 @@ class WidgetBridge:
     @staticmethod
     def _approval(kit, run_id, human) -> dict:
         """S0 is the host's: hand it a request, admit and emit nothing."""
+        if type(run_id) is not str or not run_id.strip() or type(human) is not str or not human.strip():
+            return _reply("INVALID", "WIDGET_SHAPE")
         allowed = {"kind", "id", "title", "summary", "actions", "live", "added_lines",
                    "removed_lines", "reversibility", "controls"}
         if set(kit) - allowed or any(type(kit[k]) is not str for k in
@@ -166,8 +179,12 @@ class WidgetBridge:
     @staticmethod
     def _prose(kit) -> dict:
         done, total = kit.get("done"), kit.get("total")
-        if type(done) is not int or type(total) is not int or not 0 <= done <= total:
+        if type(done) is not int or type(total) is not int or not 0 <= done <= total <= 10**18:
             return _reply("INVALID", "WIDGET_SHAPE")
-        unit = kit.get("unit", "steps")
-        prose = f"{_text(kit.get('title', 'Progress'), 128)}: {done} of {total} {_text(unit, 32)}"
+        try:
+            title = _text(kit.get("title", "Progress"), 128)
+            unit = _text(kit.get("unit", "steps"), 32)
+        except ValueError:
+            return _reply("INVALID", "WIDGET_SHAPE")
+        prose = f"{title}: {done} of {total} {unit}"
         return _reply("DEGRADED_TO_PROSE", "PROGRESS_KIND", prose=prose)

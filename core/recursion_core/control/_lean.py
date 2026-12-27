@@ -17,7 +17,7 @@ When the daemon cannot be reached the answer is ``control_api_unavailable``, wit
 ``detail`` that ``SocketAPI`` gives, and the exit status is 1: there is never a local answer. On a platform
 without the Unix transport (Windows) that is ``detail: "platform_unsupported"``, and nothing is connected.
 
-Import discipline (``IMPORT-BUDGET.json``): this module imports ``sys``, ``os``, ``socket``, ``struct`` and
+Import discipline (``IMPORT-BUDGET.json``): this module imports ``sys``, ``os``, ``errno``, ``socket``, ``struct`` and
 ``recursion_core.control_transport.framing``, and nothing else. JSON and the deadline clock are the very
 modules ``framing`` reads frames with, taken from it, so a reply is decoded, and its deadline checked, the way
 the transport does. The socket location, the address checks, the peer check and the transport refusals are
@@ -28,6 +28,7 @@ none of them; ``tests/test_lean_parity.py`` holds each to its original.
 the run id given on the command line and nothing else; the environment is read only for the runtime folder.
 """
 
+import errno
 import os
 import socket
 import struct
@@ -141,6 +142,18 @@ def _plain(word):
     return isinstance(word, str) and word != "" and not word.startswith("-")
 
 
+def _write_line(stream, text):
+    try:
+        stream.write(text + "\n")
+        stream.flush()
+    except OSError as exc:
+        if not isinstance(exc, BrokenPipeError) and not (os.name == "nt" and exc.errno in (errno.EPIPE, errno.EINVAL)):
+            raise
+        if stream is sys.stdout:
+            # Do not retry a failed flush at interpreter shutdown.
+            sys.stdout = open(os.devnull, "w")
+
+
 def try_run(argv, *, host=None, out=None, timeout_s=DEFAULT_TIMEOUT_S):
     """Run a lean argv and return its exit status; None (nothing done, nothing printed) for any other argv."""
     found = shape(argv)
@@ -151,7 +164,7 @@ def try_run(argv, *, host=None, out=None, timeout_s=DEFAULT_TIMEOUT_S):
         result = call(method, params, host=host or Host(), timeout_s=timeout_s)
     except _NotLean:
         return None
-    print(framing.json.dumps(result, sort_keys=True), file=out or sys.stdout)
+    _write_line(sys.stdout if out is None else out, framing.json.dumps(result, sort_keys=True))
     return EXIT.get(result.get("code"), EXIT_ERROR)
 
 

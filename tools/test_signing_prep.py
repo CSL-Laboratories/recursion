@@ -401,7 +401,7 @@ class SigningPrepTests(unittest.TestCase):
         self.assertIn("        _scan_path(path, False)", lines)
 
     def test_lockstep_manifest_and_pinned_actions(self):
-        text = WORKFLOW.read_bytes().decode("ascii")
+        text = WORKFLOW.read_text(encoding="ascii")
         lines = text.split("\n")
         start = next(i for i, line in enumerate(lines) if line.endswith("<<'MANIFEST_EOF'")) + 1
         rows = [line[10:] for line in lines[start:lines.index("          MANIFEST_EOF")]]

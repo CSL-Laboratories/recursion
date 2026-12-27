@@ -125,8 +125,8 @@ jobs:
           : "${WAVE3B_ANCHOR:?E_W3B_OWN_ENV: WAVE3B_ANCHOR (WAVE_3A_PASS sha) unset}"
           MANIFEST="${WAVE3B_MANIFEST:-$RUNNER_TEMP/wave3b.manifest}"
           BASE="${WAVE3B_DIFF_BASE:?E_W3B_OWN_ENV: set WAVE3B_DIFF_BASE from pull_request.base.sha or merge_group.base_sha}"
-          EXACT="${WAVE3B_EXACT:-0}"
-          [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] && EXACT=1
+          [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1 && BASE="$(git rev-parse HEAD^1)"
+          EXACT="${WAVE3B_EXACT:-0}"; [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] && EXACT=1
           fail() { echo "::error::$1"; exit 1; }
           REF="${WAVE3B_PR_REF:-${GITHUB_HEAD_REF:-}}"
           case "$REF" in ""|wave3b/*) ;; *) echo "G-OWN SKIP_NON_WAVE3B: ref=$REF"; exit 0 ;; esac
@@ -184,18 +184,17 @@ jobs:
             if [ "$op" != "A" ] && [ "$at_anchor" -eq 0 ]; then fail "E_W3B_OWN_MOD_MISSING: $path"; fi
             [ "$EXACT" -ne 1 ] || [ "$op" = "M?" ] || [ -f "$path" ] || fail "E_W3B_OWN_DELETE_FORBIDDEN: $path"
           done < "$MANIFEST"
-          # 5. Frozen blob equality versus anchor (guarded with cat-file -e for optional files like AGENTS.md).
+          # 5. Check frozen files against the merge base so upstream changes are excluded.
+          MB="$(git merge-base "$BASE" HEAD)"
           blob_id() { git cat-file -e "$1:$2" 2>/dev/null && git rev-parse "$1:$2" || echo "ABSENT"; }
           frozen_files="core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py \
           core/recursion_core/events/db.py eval/FROZEN.sha256 eval/PROTOCOL.md eval/analyze.py \
           eval/passk.py eval/scorecard/stats.py AGENTS.md CLAUDE.md .github/workflows/ci.yml"
           [ "$WAVE3B_PR" = "W3.2-join" ] || frozen_files="$frozen_files pyproject.toml"
           for f in $frozen_files; do
-            [ "$(blob_id "$WAVE3B_ANCHOR" "$f")" = "$(blob_id HEAD "$f")" ] || fail "E_W3B_FROZEN_BLOB: $f"
+            [ "$(blob_id "$MB" "$f")" = "$(blob_id HEAD "$f")" ] || fail "E_W3B_FROZEN_BLOB: $f"
           done
-          git diff --quiet "$WAVE3B_ANCHOR" HEAD -- '.claude' \
-            '.github/workflows/release*.yml' '.github/workflows/wave3a-*.yml' \
-            || fail "E_W3B_FROZEN_GLOB: .claude/** or release*.yml or wave3a-*.yml changed"
+          git diff --quiet "$BASE"...HEAD -- '.claude' '.github/workflows/release*.yml' '.github/workflows/wave3a-*.yml' || fail "E_W3B_FROZEN_GLOB: .claude/** or release*.yml or wave3a-*.yml changed"
           (cd eval && sha256sum -c --strict --quiet FROZEN.sha256) || fail "E_W3B_FROZEN_EVAL_HASH"
           # 6. Entry 533 fence: no governance rollout content rides on Wave 3B code PRs.
           if git diff "$BASE"...HEAD -- . ':(exclude).github/workflows/wave3b-*.yml' \
@@ -423,10 +422,12 @@ jobs:
             echo "SKIP_NON_WAVE3B W3.2d diff gates"
             exit 0
           fi
-          diff="$WAVE3B_DIFF_BASE...HEAD"
+          base="$WAVE3B_DIFF_BASE"
+          [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1 && base="$(git rev-parse HEAD^1)"
+          diff="$base...HEAD"
           git diff --name-only --no-renames -z "$diff" > "$RUNNER_TEMP/changed"
           hooks="core/recursion_core/events/hooks.py"
-          delta="$(git diff --numstat "$WAVE3B_ANCHOR" HEAD -- "$hooks")"
+          delta="$(git diff --numstat "$base" HEAD -- "$hooks")"
           python - "$RUNNER_TEMP/changed" "$RUNNER_TEMP/w32d-paths" "$hooks" "$delta" <<'PY'
           from pathlib import Path
           import sys, tomllib

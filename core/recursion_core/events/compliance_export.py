@@ -1,8 +1,7 @@
 """Offline compliance bundles with optional external principal -> public key pins."""
 from __future__ import annotations
 
-import base64, contextvars, errno, hashlib, json, os, re, shutil, socket, stat, struct, sys
-import tempfile, threading, time
+import base64, contextvars, errno, hashlib, json, os, re, shutil, socket, stat, struct, sys, tempfile, threading, time
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,17 +17,18 @@ _PROVENANCE, _ROOT = "provenance.sigstore.json", "trusted_root.json"
 _LINES, _ITE = "attestations.intoto.jsonl", "ite5_envelope.dsse.json"
 _SEAL, _EU, _MANIFEST = "scai_seal.json", "eu_art50_manifest.json", "MANIFEST.json"
 _FILES = (_PROVENANCE, _ROOT, _LINES, _ITE, _SEAL, _EU)
-_MEDIA = "application/vnd.dev.sigstore.bundle.v0.3+json"
-_PT = "application/vnd.in-toto+json"
+_MEDIA, _PT = "application/vnd.dev.sigstore.bundle.v0.3+json", "application/vnd.in-toto+json"
 _SCAI = "https://in-toto.io/attestation/scai/attribute-report/v0.3"
 _STATEMENT = "https://in-toto.io/Statement/v1"
 _MACHINE = re.compile(r"(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}")
 _HUMAN = re.compile(r"human:[a-z0-9][a-z0-9._-]{0,63}")
 _FRAME, _PURE_LIMIT = 1 << 20, 65536
-_lock = threading.Lock()
+_lock, _egress_tls = threading.Lock(), threading.local()
 _egress_scopes = contextvars.ContextVar("_csl_compliance_egress_scopes", default=())
-_egress_tls = threading.local()
 _audit_installed, _users = False, 0
+_REAL_SOCKET = socket.socket
+_MISSING = object()
+_SOCKET_METHODS = ("send", "sendall", "sendto", "sendmsg", "sendfile", "connect", "connect_ex")
 _SOCKET_APIS = ("socket", "create_connection", "getaddrinfo", "gethostbyname", "gethostbyname_ex",
                 "gethostbyaddr", "getfqdn", "getnameinfo", "socketpair")
 
@@ -105,7 +105,7 @@ def _wrap(orig):
 @contextmanager
 def _offline_egress_guard():
     """Cover captured socket references via audit and patched APIs via wrappers."""
-    global _users, _saved, _audit_installed, _start
+    global _users, _saved, _saved_methods, _audit_installed, _start
     with _lock:
         if not _audit_installed:
             sys.addaudithook(_audit_socket)
@@ -113,6 +113,11 @@ def _offline_egress_guard():
         if not _users:
             _saved = {name: getattr(socket, name) for name in _SOCKET_APIS if hasattr(socket, name)}
             vars(socket).update({name: _wrap(orig) for name, orig in _saved.items()})
+            # Restore inherited methods by removing the temporary class attributes.
+            _saved_methods = {n: _REAL_SOCKET.__dict__.get(n, _MISSING)
+                              for n in _SOCKET_METHODS if hasattr(_REAL_SOCKET, n)}
+            for n in _saved_methods:
+                setattr(_REAL_SOCKET, n, _wrap(getattr(_REAL_SOCKET, n)))
             _start = threading.Thread.start
             threading.Thread.start = _inherit(_start)  # Also covers threads with an empty context.
         _users += 1
@@ -130,8 +135,10 @@ def _offline_egress_guard():
             _users -= 1
             if not _users:
                 vars(socket).update(_saved)
+                for n, orig in _saved_methods.items():
+                    delattr(_REAL_SOCKET, n) if orig is _MISSING else setattr(_REAL_SOCKET, n, orig)
                 threading.Thread.start = _start
-                _saved = None
+                _saved = _saved_methods = None
 
 
 @contextmanager
@@ -251,8 +258,7 @@ def _metadata(files):
 
 
 def _verify_records(files, entries, digest):
-    verified = True
-    fields = {"sha256", "size_bytes", "blake3"}
+    verified, fields = True, {"sha256", "size_bytes", "blake3"}
     for name in _FILES:
         data, entry = files[name], entries[name]
         sha = _sha(data)
@@ -327,8 +333,7 @@ _SIG = rb'\{"keyid":"[a-zA-Z0-9:._-]+","sig":"[a-zA-Z0-9+/]{85}[AQgw]=="\}'
 _KEY_ID = re.compile(rb'"keyid":"([a-zA-Z0-9:._-]+)"')
 _FRAME_RE = re.compile(
     rb'\{"payload":"([A-Za-z0-9+/]+={0,2})","payloadType":"' + re.escape(_PT.encode("ascii"))
-    + rb'","signatures":\[(?:' + _SIG + rb'(?:,' + _SIG + rb')*)?\]\}\n'
-)
+    + rb'","signatures":\[(?:' + _SIG + rb'(?:,' + _SIG + rb')*)?\]\}\n')
 
 
 def _validate_line(line):
@@ -499,16 +504,14 @@ def _envelope(body, names, private):
 def _provenance(envelope, root_hash, public):
     ids = [_key_id(s["keyid"], public[s["keyid"]]) for s in envelope["signatures"]]
     hint = "+".join(["sha256:" + root_hash, *ids])
-    material = {"publicKey": {"hint": hint}, "tlogEntries": [],
-                "timestampVerificationData": {"rfc3161Timestamps": []}}
+    material = {"publicKey": {"hint": hint}, "tlogEntries": [], "timestampVerificationData": {"rfc3161Timestamps": []}}
     return {"mediaType": _MEDIA, "verificationMaterial": material, "dsseEnvelope": envelope}
 
 
 def _verify_dsse(envelope, public, registry, available, *, ci=False, allow_unsigned=False, _internal=False):
     _check(envelope.keys() == {"payloadType", "payload", "signatures"} and envelope["payloadType"] == _PT
            and isinstance(envelope["signatures"], list), "DSSE envelope")
-    body = _payload(_decode(envelope["payload"]))
-    sigs = envelope["signatures"]
+    body, sigs = _payload(_decode(envelope["payload"])), envelope["signatures"]
     names = [s["keyid"] for s in sigs]
     if ci:
         _check(names and all(_MACHINE.fullmatch(p) for p in names), "CI principal")
@@ -534,8 +537,7 @@ def _verify_dsse(envelope, public, registry, available, *, ci=False, allow_unsig
 
 
 def _verify_evidence(files, manifest, seal, registry, allow_unsigned, *, _allow_unverified=False):
-    root_hash = manifest["trusted_root_sha256"]
-    public = _read_root(parse(files[_ROOT]))
+    root_hash, public = manifest["trusted_root_sha256"], _read_root(parse(files[_ROOT]))
     available = signing.backend_available()
     envelope, bundle = parse(files[_ITE]), parse(files[_PROVENANCE])
     evidence = bundle["dsseEnvelope"]
@@ -659,8 +661,7 @@ def _read_files(folder):
                 _check(stat.S_ISREG(before.st_mode), "expected regular files")
                 with open(path, "rb", opener=opener) as stream:
                     current = os.fstat(stream.fileno())
-                    _check(stat.S_ISREG(current.st_mode) and os.path.samestat(before, current),
-                           "bundle file changed")
+                    _check(stat.S_ISREG(current.st_mode) and os.path.samestat(before, current), "bundle file changed")
                     files[name] = stream.read()
             return files
     except OSError:

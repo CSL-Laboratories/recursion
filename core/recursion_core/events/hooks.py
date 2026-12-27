@@ -229,21 +229,22 @@ def export_compliance_bundle(run_id, out_dir, *, events=None, ledger=None, **kwa
     import json
     from . import compliance_export
 
-    if events is None:
-        if ledger is None:
+    with compliance_export._offline_egress_guard():
+        if events is None:
+            if ledger is None:
+                raise compliance_export.ComplianceExportError(
+                    compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "events or ledger required")
+            if hasattr(ledger, "log_path"):
+                with open(ledger.log_path, encoding="utf-8") as stream:
+                    events = [row["dsse"] for row in map(json.loads, stream)
+                              if row.get("kind") == "entry" and isinstance(row.get("dsse"), dict)]
+            else:
+                events = ledger
+        events = list(events)
+        if not events:
             raise compliance_export.ComplianceExportError(
-                compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "events or ledger required")
-        if hasattr(ledger, "log_path"):
-            with open(ledger.log_path, encoding="utf-8") as stream:
-                events = [row["dsse"] for row in map(json.loads, stream)
-                          if row.get("kind") == "entry" and isinstance(row.get("dsse"), dict)]
-        else:
-            events = ledger
-    events = list(events)
-    if not events:
-        raise compliance_export.ComplianceExportError(
-            compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "at least one event required")
-    return compliance_export.export_bundle(run_id, out_dir, events=events, **kwargs)
+                compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "at least one event required")
+        return compliance_export.export_bundle(run_id, out_dir, events=events, **kwargs)
 
 
 def register(hooks) -> None:

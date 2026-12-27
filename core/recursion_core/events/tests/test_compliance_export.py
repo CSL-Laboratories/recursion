@@ -207,6 +207,66 @@ class ComplianceExportTest(_ComplianceCase):
                 sentinels[name].assert_not_called()
         self.assertEqual(list(self.out.iterdir()), [folder])
 
+    def test_hook_guards_event_and_ledger_generators(self):
+        def rows(attempt):
+            self.assertIs(export._is_guarded(), True)
+            attempt()
+            yield {"seq": 1}
+
+        s1, s2 = socket.socketpair()
+        with s1, s2:
+            for source in ("events", "ledger"):
+                for operation, attempt in (("create", lambda: socket.socket().close()), ("send", lambda: s1.send(b"x"))):
+                    with self.subTest(source=source, operation=operation):
+                        self.refusal(_EGRESS, hooks.export_compliance_bundle, "offline", self.out, **{source: rows(attempt)})
+            s2.setblocking(False)
+            self.assertRaises(BlockingIOError, s2.recv, 1)
+        self.assertFalse(export._is_guarded())
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_connected_socket_blocked_and_restored(self):
+        s1, s2 = socket.socketpair()
+        with s1, s2:
+            s2.setblocking(False)
+            with export._offline_egress_guard():
+                self.refusal(_EGRESS, s1.send, b"x")
+                self.refusal(_EGRESS, s1.sendall, b"x")
+                self.assertRaises(BlockingIOError, s2.recv, 1)
+            s2.settimeout(5)
+            self.assertEqual(s1.send(b"a"), 1)
+            self.assertEqual(s2.recv(1), b"a")
+            s1.sendall(b"b")
+            self.assertEqual(s2.recv(1), b"b")
+
+    def test_connected_socket_stays_blocked_until_last_guard_exits(self):
+        real = socket.socket
+        before = vars(real).copy()
+        barrier = threading.Barrier(2, timeout=10)
+
+        def first_guard():
+            with export._offline_egress_guard():
+                barrier.wait()
+                barrier.wait()
+
+        s1, s2 = socket.socketpair()
+        with s1, s2, ThreadPoolExecutor(1) as pool:
+            first = pool.submit(first_guard)
+            barrier.wait()
+            with export._offline_egress_guard():
+                barrier.wait()
+                first.result(10)
+                self.refusal(_EGRESS, s1.send, b"x")
+                self.refusal(_EGRESS, s1.sendall, b"x")
+                s2.setblocking(False)
+                self.assertRaises(BlockingIOError, s2.recv, 1)
+            self.assertIs(socket.socket, real)
+            for name in export._SOCKET_METHODS:
+                self.assertIs(vars(real).get(name, export._MISSING), before.get(name, export._MISSING))
+            self.assertIsNone(export._saved_methods)
+            s2.settimeout(5)
+            s1.sendall(b"y")
+            self.assertEqual(s2.recv(1), b"y")
+
     def test_overlapping_guards_restore_only_after_last_exit(self):
         before = {name: getattr(socket, name) for name in export._SOCKET_APIS}
         barrier = threading.Barrier(16, timeout=30)

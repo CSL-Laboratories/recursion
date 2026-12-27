@@ -66,8 +66,13 @@ class GitReadError(Exception):
     """git could not give the gate the commit or its files; the message says why."""
 
 
-def iter_files():
-    for dirpath, dirs, files in os.walk(ROOT, topdown=True):
+def iter_files(unread: list[str] | None = None):
+    def onerror(error: OSError) -> None:
+        if unread is None:
+            raise error
+        unread.append(f"{error.filename or ROOT}: {type(error).__name__}")
+
+    for dirpath, dirs, files in os.walk(ROOT, topdown=True, onerror=onerror):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for name in files:
             path = Path(dirpath) / name
@@ -162,7 +167,7 @@ def scan_text(rel: str, text: str, violations: list[str]) -> None:
 def main_working_tree() -> int:
     violations: list[str] = []
     unread: list[str] = []
-    for path in iter_files():
+    for path in iter_files(unread):
         rel = path.relative_to(ROOT).as_posix()
         scan_path(rel, violations)
         try:
@@ -173,7 +178,7 @@ def main_working_tree() -> int:
         scan_text(rel, decode(data), violations)
 
     if unread:
-        print(f"FAIL: {len(unread)} file(s) could not be read, so the scope gate cannot pass")
+        print(f"FAIL: {len(unread)} path(s) could not be read, so the scope gate cannot pass")
         for item in unread:
             print(" -", item)
     if violations:

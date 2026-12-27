@@ -1,28 +1,8 @@
-"""Prompt cache plans for the core's own loop: a request laid out so a provider's cache can serve its stable head,
-the cache marks placed within a budget, and a local count of how much of each request the cache could serve.
+"""Local cache planning for the core loop. No provider calls or billed estimates.
 
-Built on ``serving_profile``: it compiles the tiers (``compile_prompt``) and places the marks (``breakpoints``).
-This module adds the steps around it, each pure, local and standard library only:
-
-* ``partition`` takes the request as labelled blocks in any order and splits them in two. The stable head is the
-  system text, the tools, the policy rules, the workspace facts and the history. The per-turn tail is the clock,
-  the counters, the ephemeral workspace state and the user's turn. Kinds, not positions, decide where a block
-  goes, so a clock given first still lands after the cached tiers. Each tool's ``required`` lists are put in
-  order (JSON Schema reads them as sets); keys and tools are put in order by ``compile_prompt``. A clock reading
-  in the head text is refused (``HeadJitter``): it would change the head every turn.
-* ``cache_anchors`` gives the SHA-256 of the request at the end of each cached tier. Equal heads give equal
-  digests, on every Python the core runs on; a digest is for local planning and is never sent.
-* ``plan_request`` checks the outgoing headers first (``check_headers``), then partitions and places the marks:
-  at most the breakpoint budget, and none before the minimum token count. No plan is made for a request whose
-  headers claim to be another vendor's client, carry a subscription sign-in, or name a header not allowed.
-* ``CacheLedger`` replays plans in order and counts the bytes a cache record of an earlier plan could serve
-  (at a mark, or at one of the record boundaries a provider looks back over before it), the reuse ratio and
-  the estimated prefill saving. Tokens are estimated from bytes (``bytes_per_token``); the ledger never reports
-  a billed figure (``billed_reuse`` is always ``None``; ``serving_profile.billed_reuse`` reads what a provider
-  reported).
-
-Every limit is a field of ``PlanSettings`` with a default. Nothing here sends, logs or keeps anything outside
-the objects it returns.
+Partition stable blocks from per-turn data, enforce header and prefix checks, and place marks within
+the profile budget. Anchors are local SHA-256 digests and are never sent. CacheLedger estimates reuse
+at marks and provider lookback boundaries. See serving_profile.billed_reuse for provider reports.
 """
 
 from __future__ import annotations
@@ -281,93 +261,40 @@ def _clock_in(value: object, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return False   # canonical_text refuses the depth itself
     t = type(value)
-    if t is str:
-        return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
     if t in _NON_STR_SCALAR_TYPES:
         return False
     nd = depth + 1
-    if t is dict:
-        if nd > _MAX_DEPTH:
-            return False
-        search = _HEAD_CLOCK.search
-        for key, item in value.items():
-            if type(key) is str:
-                if len(key) >= 13 and search(key) is not None:
-                    return True
-            elif _clock_in(key, nd):
-                return True
-            it = type(item)
-            if it is str:
-                if len(item) >= 13 and search(item) is not None:
-                    return True
-            elif it in _NON_STR_SCALAR_TYPES:
-                continue
-            elif _clock_in(item, nd):
-                return True
-        return False
-    if t is list or t is tuple:
-        if nd > _MAX_DEPTH:
-            return False
-        search = _HEAD_CLOCK.search
-        for item in value:
-            it = type(item)
-            if it is str:
-                if len(item) >= 13 and search(item) is not None:
-                    return True
-            elif it in _NON_STR_SCALAR_TYPES:
-                continue
-            elif _clock_in(item, nd):
-                return True
-        return False
     if isinstance(value, str):
         return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
-    if isinstance(value, Mapping):
+    if t is dict or isinstance(value, Mapping):
         for key, item in value.items():
             if _clock_in(key, nd) or _clock_in(item, nd):
                 return True
-        return False
-    if isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             if _clock_in(item, nd):
                 return True
-        return False
     return False
 
 
 def _plain(value: object, depth: int = 0) -> bool:
-    """True when every text in ``value``, keys included, is an exact ``str``: a subclass may read one way and be
-    written another."""
-
+    """Text must be an exact str. A subclass may read one way and be written another."""
     t = type(value)
-    if t in _LEAF_SCALAR_TYPES:
-        return True
-    if depth > _MAX_DEPTH:
-        return True   # canonical_text refuses the depth itself
+    if t in _LEAF_SCALAR_TYPES or depth > _MAX_DEPTH:
+        return True   # canonical_text refuses excessive depth
+    if isinstance(value, str):
+        return False
     nd = depth + 1
-    if t is dict:
+    if t is dict or isinstance(value, Mapping):
         for key, item in value.items():
             if type(key) is not str and not _plain(key, nd):
                 return False
             if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
                 return False
-        return True
-    if t is list or t is tuple:
+    elif isinstance(value, (list, tuple)):
         for item in value:
             if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
                 return False
-        return True
-    if isinstance(value, str):
-        return False
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not _plain(key, nd) or not _plain(item, nd):
-                return False
-        return True
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            if not _plain(item, nd):
-                return False
-        return True
     return True
 
 
@@ -521,9 +448,90 @@ def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
     )
 
 
+def _snapshot(value, depth=0):
+    """Detach plain records before encoding. Leave unusual inputs to the full validator."""
+    if type(value) in _LEAF_SCALAR_TYPES:
+        return value
+    if depth < _MAX_DEPTH:
+        if type(value) is dict:
+            items = value.copy()
+            if all(type(k) is str for k in items):
+                return {k: _snapshot(v, depth + 1) for k, v in items.items()}
+        elif type(value) in (list, tuple):
+            return type(value)(_snapshot(v, depth + 1) for v in tuple(value))
+    raise TypeError
+
+
+def _unchanged(value, saved):
+    # Only immutable leaves can alias the snapshot. Equality alone conflates True and 1.
+    if value is saved:
+        return True
+    if type(value) is not type(saved):
+        return False
+    if type(value) is dict:
+        # Iterate a stable set of items even if a free-threaded caller edits the same dict.
+        items = value.copy()
+        if len(items) != len(saved):
+            return False
+        for key, item in items.items():
+            if type(key) is not str or key not in saved or not _unchanged(item, saved[key]):
+                return False
+        return True
+    if type(value) in (list, tuple):
+        items = tuple(value)
+        return len(items) == len(saved) and all(map(_unchanged, items, saved))
+    return False
+
+
+class _History(NamedTuple):
+    head: CompiledHead
+    records: tuple
+    tier2: bytes
+    running: object
+    digests: dict
+
+
+class HistoryCache:
+    """Publish one coherent snapshot. Readers can safely retain an older generation across reset or append."""
+
+    _state: _History | None = None
+
+    def reset(self):
+        self._state = None
+
+    def _extend(self, head, previous, added, suffix):
+        if not added:
+            if previous is None:
+                self.reset()
+                return b""
+            return previous.tier2
+        if previous is None:
+            running = hashlib.sha256(ANCHOR_TAG)
+            running.update(head.tier0)
+            running.update(head.tier1)
+            digests = {a.end: a.sha256 for a in (head.static_anchor, head.pinned_anchor)}
+            records, tier2 = (), b""
+        else:
+            running, digests = previous.running.copy(), previous.digests.copy()
+            records, tier2 = previous.records, previous.tier2
+        base, start, view = head.pinned_anchor.end + len(tier2), 0, memoryview(suffix)
+        while start < len(suffix):
+            end = suffix.index(b"\n", start) + 1
+            running.update(view[start:end])
+            digests[base + end] = running.hexdigest()
+            start = end
+        tier2 += suffix
+        self._state = _History(head, records + added, tier2, running, digests)
+        return tier2
+
+    def _lookup(self, head, tier2):
+        state = self._state
+        return state.digests if state and state.head is head and state.tier2 is tier2 else None
+
+
 def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks: Iterable = (), *,
                         epoch: tuple[int, int, int] | None = None,
-                        settings: PlanSettings | None = None) -> sp.Prompt:
+                        settings: PlanSettings | None = None, history_cache: HistoryCache | None = None) -> sp.Prompt:
     """Validate and compile history and tail blocks onto a pre-compiled ``CompiledHead``."""
 
     if type(head) is not CompiledHead: raise ValueError("expected a CompiledHead")
@@ -532,18 +540,25 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
             or eff_settings.refuse_head_clock != head.settings.refuse_head_clock):
         raise ValueError("compiled head settings mismatch")
     eff_epoch = head.epoch if epoch is None else epoch
-    hist_list = history if (type(history) is list or type(history) is tuple) and not history else list(history)
+    hist_list = tuple(history)
     tail_list = tail_blocks if type(tail_blocks) is tuple else list(tail_blocks)
     if head.head_block_count + len(hist_list) + len(tail_list) > eff_settings.max_blocks:
         raise ValueError(f"more than {eff_settings.max_blocks} blocks")
-    for record in hist_list:
-        if type(record) is dict:
-            for k, v in record.items():
-                if type(k) is not str or type(v) is not str:
-                    if not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
-                    break
-        elif not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
-        elif not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
+    previous = history_cache._state if history_cache is not None else None
+    if previous and (previous.head is not head or len(hist_list) < len(previous.records)
+                     or not all(map(_unchanged, hist_list, previous.records))):
+        previous = None
+    added = hist_list[len(previous.records):] if previous else hist_list
+    if history_cache is not None:
+        try:
+            if not all(type(record) is dict for record in added):
+                raise TypeError
+            added = tuple(map(_snapshot, added))
+        except TypeError:
+            history_cache, previous, added = None, None, hist_list
+    for record in added:
+        if not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
+        if not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
     tail, counters = {}, {}
     for block in tail_list:
         if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
@@ -552,10 +567,12 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
         if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
         if not _add_tail_block(kind, body, tail, counters): raise ValueError(f"unknown tail block kind {kind!r}")
     if counters: tail["counters"] = counters
-    prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=hist_list, tail=tail, epoch=eff_epoch)
-    if sum(len(tier) for tier in prompt.tiers) > eff_settings.max_request_bytes:
+    prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=added, tail=tail, epoch=eff_epoch)
+    if (len(previous.tier2) if previous else 0) + sum(map(len, prompt.tiers)) > eff_settings.max_request_bytes:
         raise ValueError(f"the request is over {eff_settings.max_request_bytes} bytes")
-    return prompt
+    if history_cache is None: return prompt
+    tier2 = history_cache._extend(head, previous, added, prompt.tiers[2])
+    return sp.Prompt((head.tier0, head.tier1, tier2, prompt.tiers[3]), eff_epoch)
 
 
 def cache_anchors(prompt: sp.Prompt) -> tuple[Anchor, ...]:
@@ -563,18 +580,12 @@ def cache_anchors(prompt: sp.Prompt) -> tuple[Anchor, ...]:
 
     if type(prompt) is not sp.Prompt:
         raise ValueError("expected a serving_profile.Prompt")
-    t0, t1, t2 = prompt.tiers[0], prompt.tiers[1], prompt.tiers[2]
-    h = hashlib.sha256(ANCHOR_TAG)
-    h.update(t0)
-    a0 = Anchor(ANCHOR_NAMES[0], len(t0), h.hexdigest())
-    h.update(t1)
-    end1 = len(t0) + len(t1)
-    d1 = h.hexdigest()
-    a1 = Anchor(ANCHOR_NAMES[1], end1, d1)
-    if not t2:
-        return (a0, a1, Anchor(ANCHOR_NAMES[2], end1, d1))
-    h.update(t2)
-    return (a0, a1, Anchor(ANCHOR_NAMES[2], end1 + len(t2), h.hexdigest()))
+    h, end, anchors = hashlib.sha256(ANCHOR_TAG), 0, []
+    for name, tier in zip(ANCHOR_NAMES, prompt.tiers):
+        h.update(tier)
+        end += len(tier)
+        anchors.append(Anchor(name, end, h.hexdigest()))
+    return tuple(anchors)
 
 
 def boundaries(prompt: sp.Prompt) -> tuple[int, ...]:
@@ -627,7 +638,7 @@ def breakpoint_budget(profile: sp.Profile, settings: PlanSettings = DEFAULT_SETT
 def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, history: Iterable = (),
                            tail_blocks: Iterable = (), *, headers: Mapping | Iterable = (),
                            epoch: tuple[int, int, int] | None = None,
-                           settings: PlanSettings | None = None) -> RequestPlan:
+                           settings: PlanSettings | None = None, history_cache: HistoryCache | None = None) -> RequestPlan:
     """Plan one request using a pre-compiled ``CompiledHead``, preserving every header, tail, and anchor check."""
 
     if type(head) is not CompiledHead:
@@ -635,25 +646,28 @@ def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, histor
     eff_settings = head.settings if settings is None else check_settings(settings)
     profile = _profile(profile)
     checked = check_headers(headers, eff_settings)
-    prompt = partition_with_head(head, history, tail_blocks, epoch=epoch, settings=eff_settings)
-    budget = breakpoint_budget(profile, eff_settings)
-    if budget:
-        ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
-        marks = tuple(end for end in ends if estimated_tokens(end, eff_settings) >= eff_settings.min_anchor_tokens)
-    else:
-        marks = ()
+    prompt = partition_with_head(head, history, tail_blocks, epoch=epoch, settings=eff_settings, history_cache=history_cache)
+    marks = _marks(profile, prompt, eff_settings)
     t2 = prompt.tiers[2]
+    end = head.pinned_anchor.end + len(t2)
     if not t2:
-        anchors = (head.static_anchor, head.pinned_anchor,
-                   Anchor(ANCHOR_NAMES[2], head.pinned_anchor.end, head.pinned_anchor.sha256))
+        digest = head.pinned_anchor.sha256
+    elif history_cache is not None and (digests := history_cache._lookup(head, t2)):
+        digest = digests[end]
     else:
         h = hashlib.sha256(ANCHOR_TAG)
-        h.update(prompt.tiers[0]); h.update(prompt.tiers[1]); h.update(t2)
-        anchors = (head.static_anchor, head.pinned_anchor,
-                   Anchor(ANCHOR_NAMES[2], head.pinned_anchor.end + len(t2), h.hexdigest()))
-    size = head.pinned_anchor.end + len(t2) + len(prompt.tiers[3])
-    return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, anchors[-1].sha256, size,
-                       estimated_tokens(size, eff_settings))
+        for tier in prompt.tiers[:3]: h.update(tier)
+        digest = h.hexdigest()
+    anchors = (head.static_anchor, head.pinned_anchor, Anchor(ANCHOR_NAMES[2], end, digest))
+    size = end + len(prompt.tiers[3])
+    return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, digest, size, estimated_tokens(size, eff_settings))
+
+
+def _marks(profile, prompt, settings):
+    budget = breakpoint_budget(profile, settings)
+    if not budget: return ()
+    ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
+    return tuple(end for end in ends if estimated_tokens(end, settings) >= settings.min_anchor_tokens)
 
 
 def plan_request(profile: sp.Profile | str, blocks: Iterable, *, headers: Mapping | Iterable = (),
@@ -666,9 +680,7 @@ def plan_request(profile: sp.Profile | str, blocks: Iterable, *, headers: Mappin
     profile = _profile(profile)
     checked = check_headers(headers, settings)
     prompt = partition(blocks, epoch=epoch, settings=settings)
-    budget = breakpoint_budget(profile, settings)
-    ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
-    marks = tuple(end for end in ends if estimated_tokens(end, settings) >= settings.min_anchor_tokens)
+    marks = _marks(profile, prompt, settings)
     anchors = cache_anchors(prompt)
     size = sum(len(tier) for tier in prompt.tiers)
     return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, anchors[-1].sha256, size,
@@ -698,10 +710,10 @@ class CacheLedger:
         self.request_tokens = 0
         self.saved_tokens = 0
 
-    def _points(self, plan: RequestPlan) -> tuple[list[int], list[int]]:
-        bounds = boundaries(plan.prompt)
+    def _points(self, plan: RequestPlan, bounds):
         if self.profile.max_breakpoints == 0:
-            return list(bounds), list(bounds)
+            return bounds, bounds
+        if not isinstance(bounds, tuple): bounds = tuple(bounds)
         reads: set[int] = set()
         for mark in plan.marks:
             upto = bisect.bisect_right(bounds, mark)
@@ -715,14 +727,14 @@ class CacheLedger:
 
         return self._observe_impl(plan, head_hint=None)
 
-    def observe_with_head(self, plan: RequestPlan, head: CompiledHead) -> int:
+    def observe_with_head(self, plan: RequestPlan, head: CompiledHead, *, history_cache: HistoryCache | None = None) -> int:
         """Observe ``plan`` reusing verified ``CompiledHead`` digests when tiers 0 and 1 match by identity."""
 
         if type(head) is not CompiledHead:
             raise ValueError("expected a CompiledHead")
-        return self._observe_impl(plan, head_hint=head)
+        return self._observe_impl(plan, head_hint=head, history_cache=history_cache)
 
-    def _observe_impl(self, plan: RequestPlan, *, head_hint: CompiledHead | None) -> int:
+    def _observe_impl(self, plan: RequestPlan, *, head_hint: CompiledHead | None, history_cache=None) -> int:
         if (type(plan) is not RequestPlan or type(plan.prompt) is not sp.Prompt
                 or plan.profile_id != self.profile.profile_id):
             raise ValueError("a plan for this ledger's profile")
@@ -732,35 +744,27 @@ class CacheLedger:
         size = head + t3_len
         if not all(type(mark) is int and 0 < mark <= head for mark in plan.marks):
             raise ValueError("a plan's marks lie inside its stable head")
-        if (head_hint is not None and t2_len == 0 and self.profile.max_breakpoints == 0
-                and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1):
-            p0, p1 = t0_len, t0_len + t1_len
-            d0, d1 = head_hint.static_anchor.sha256, head_hint.pinned_anchor.sha256
-            reads, writes, digests = (p0, p1), (p0, p1), {p0: d0, p1: d1}
+        same_head = head_hint is not None and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1
+        digests = history_cache._lookup(head_hint, tiers[2]) if same_head and t2_len and history_cache else None
+        if digests and all(mark in digests for mark in plan.marks):
+            reads, writes = self._points(plan, digests)
+        elif same_head and not t2_len and all(mark in (t0_len, head) for mark in plan.marks):
+            reads, writes = self._points(plan, (t0_len, head))
+            digests = {t0_len: head_hint.static_anchor.sha256, head: head_hint.pinned_anchor.sha256}
         else:
-            reads, writes = self._points(plan)
+            reads, writes = self._points(plan, boundaries(plan.prompt))
             digests = {}
-            pts = sorted(set(reads) | set(writes))
-            if (head_hint is not None and t2_len == 0 and pts == [t0_len, t0_len + t1_len]
-                    and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1):
-                digests[t0_len], digests[t0_len + t1_len] = head_hint.static_anchor.sha256, head_hint.pinned_anchor.sha256
-            elif t2_len == 0 and pts == [t0_len, t0_len + t1_len]:
-                running = hashlib.sha256(ANCHOR_TAG); running.update(tiers[0])
-                digests[t0_len] = running.copy().hexdigest(); running.update(tiers[1])
-                digests[t0_len + t1_len] = running.hexdigest()
-            else:
-                running, t0, t1, mv2 = hashlib.sha256(ANCHOR_TAG), tiers[0], tiers[1], memoryview(tiers[2])
-                base1, at = t0_len + t1_len, 0
-                for end in pts:
-                    if end <= t0_len: running.update(t0[at:end])
-                    elif end <= base1:
-                        if at < t0_len: running.update(t0[at:t0_len]); at = t0_len
-                        running.update(t1[at - t0_len:end - t0_len])
-                    else:
-                        if at < t0_len: running.update(t0[at:t0_len]); at = t0_len
-                        if at < base1: running.update(t1[at - t0_len:t1_len]); at = base1
-                        running.update(mv2[at - base1:end - base1])
-                    at = end; digests[end] = running.copy().hexdigest()
+            running, at = hashlib.sha256(ANCHOR_TAG), 0
+            views = tuple(map(memoryview, tiers[:3]))
+            for end in sorted(set(reads) | set(writes)):
+                base = 0
+                for tier in views:
+                    if at < base + len(tier):
+                        running.update(tier[at - base:end - base])
+                        at = min(end, base + len(tier))
+                    if at == end: break
+                    base += len(tier)
+                digests[end] = running.hexdigest()
         with self._lock:
             reused = 0
             for end in reads:

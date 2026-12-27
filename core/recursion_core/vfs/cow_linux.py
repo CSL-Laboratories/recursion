@@ -120,8 +120,19 @@ class LinuxOverlayUserxattrBackend:
                          meta={"root": root, "lower": lower, "upper": upper, "work": work}, _backend=self)
 
     def release(self, h):
-        self._run(["/bin/umount", "-i", str(h.workspace)])
-        shutil.rmtree(h.meta["root"])
+        if h.meta.get("unmounted") is not True or os.path.ismount(h.workspace):
+            was_mounted = os.path.ismount(h.workspace)
+            try:
+                self._run(["/bin/umount", "-i", str(h.workspace)])
+            except CowRefused:
+                if not was_mounted or os.path.ismount(h.workspace):
+                    raise
+            if os.path.ismount(h.workspace):
+                raise CowRefused("E_COW_TIER_UNAVAILABLE", "/bin/umount")
+            h.meta["unmounted"] = True
+        root = h.meta["root"]
+        if root.exists():
+            shutil.rmtree(root)
 
 
 class LinuxBtrfsSnapshotBackend:
@@ -164,5 +175,16 @@ class LinuxBtrfsSnapshotBackend:
         return CowHandle(self.tier, src, workspace, Isolation.ADVERSARIAL, n_files, _backend=self)
 
     def release(self, h):
-        self._run(["/usr/bin/btrfs", "subvolume", "delete", str(h.workspace)])
-        h.workspace.parent.rmdir()
+        if h.meta.get("deleted") is not True or h.workspace.exists():
+            existed = h.workspace.exists()
+            try:
+                self._run(["/usr/bin/btrfs", "subvolume", "delete", str(h.workspace)])
+            except CowRefused:
+                if not existed or h.workspace.exists():
+                    raise
+            if h.workspace.exists():
+                raise CowRefused("E_COW_TIER_UNAVAILABLE", "/usr/bin/btrfs")
+            h.meta["deleted"] = True
+        parent = h.workspace.parent
+        if parent.exists():
+            parent.rmdir()

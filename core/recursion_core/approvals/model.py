@@ -140,6 +140,25 @@ def _require_shape(record: dict) -> None:
         raise ApprovalRefused("record_invalid")
 
 
+def _event_depth_limit() -> int:
+    from recursion_core.events import db
+    return db.MAX_DEPTH
+
+
+def _require_event_depth(value, limit: int, depth: int = 1) -> None:
+    """The approval record starts at depth one as the event's payload."""
+    if depth > limit:
+        raise ApprovalRefused("too_deep")
+    if isinstance(value, dict):
+        children = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
+        return
+    for child in children:
+        _require_event_depth(child, limit, depth + 1)
+
+
 def _opened(record: dict, principal: dict, surface: str) -> bool:
     return any((item["principal"], item["surface"], item["revision"]) == (principal, surface, record["revision"])
                for item in record["opened_by"])
@@ -231,6 +250,7 @@ def change(record: dict, effect: object = None, expires_at: object = None) -> di
     problems = effects.record_problems(candidate)
     if problems:
         raise ApprovalRefused(problems[0])
+    _require_event_depth(candidate, _event_depth_limit())
     return candidate
 
 
@@ -288,4 +308,5 @@ def new_request(*, approval_id: str, source: str, effect: dict, session_id, run_
     problems = effects.record_problems(record)
     if problems:
         raise ApprovalRefused(problems[0])
+    _require_event_depth(record, _event_depth_limit())
     return record

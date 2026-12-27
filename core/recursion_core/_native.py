@@ -39,7 +39,7 @@ def build_tag() -> str:
 
 def probe():
     """The native module when it is enabled, importable and built for this interpreter; else ``None``."""
-    if os.environ.get(SWITCH) == "0":
+    if os.environ.get(SWITCH, "").strip() == "0":
         return None
     try:
         module = importlib.import_module(MODULE)

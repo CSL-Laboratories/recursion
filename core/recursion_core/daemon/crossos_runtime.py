@@ -170,7 +170,7 @@ class _CrossOSStarter:
         finally:
             with self._result_lock:
                 self._notifying_results.discard(run_id)
-                self.results.unpin(run_id)
+                self.results.unpin(run_id, retain=not (notified and self.results.has_persisted_result(run_id)))
                 if notified: self._notified_results.add(run_id)
 
     def is_inproc_publishing(self, run_id: str) -> bool:

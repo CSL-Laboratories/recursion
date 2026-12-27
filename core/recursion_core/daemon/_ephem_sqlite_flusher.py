@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
-import copy
-import json
-import sqlite3
-import sys
-import threading
-import time
+import contextlib, copy, json, sqlite3, sys, threading, time
 from collections import OrderedDict, deque
 from collections.abc import Callable, MutableMapping
 
@@ -111,7 +105,7 @@ def _summary_list_control(control_cls):
 
 
 class _ResultLRU(MutableMapping[str, _Record]):
-    """Bound completed results by entry count and serialized bytes under the owner's RLock."""
+    """Bound reloadable results by count and bytes, keeping fallback payloads outside the LRU."""
 
     def __init__(self, lock: threading.RLock, *, registry=None, max_entries: int = 256,
                  max_bytes: int = 16 * 1024 * 1024) -> None:
@@ -119,20 +113,18 @@ class _ResultLRU(MutableMapping[str, _Record]):
         self.max_entries, self.max_bytes = max_entries, max_bytes
         self._items: OrderedDict[str, tuple[_Record, int]] = OrderedDict()
         self._pinned: dict[str, tuple[_Record, int]] = {}
+        self._retained: dict[str, tuple[_Record, int]] = {}
         self._list_scan_tls = threading.local()
         self._bytes = 0
 
     def __len__(self) -> int:
-        with self._lock:
-            return len(self._items)
+        with self._lock: return len(self._items)
 
     def __iter__(self):
-        with self._lock:
-            return iter(tuple(self._items))
+        with self._lock: return iter(tuple(self._items))
 
     def __contains__(self, key: object) -> bool:
-        with self._lock:
-            return key in self._items or key in self._pinned
+        with self._lock: return key in self._items or key in self._pinned or key in self._retained
 
     def has_persisted_result(self, key: str) -> bool:
         with self._lock:
@@ -163,12 +155,11 @@ class _ResultLRU(MutableMapping[str, _Record]):
     def _cached_locked(self, key, *, touch=True):
         if touch and key in self._items:
             self._items.move_to_end(key)
-        return self._items.get(key) or self._pinned.get(key)
+        return self._items.get(key) or self._pinned.get(key) or self._retained.get(key)
 
     def __getitem__(self, key: str) -> _Record:
         result = self.get(key)
-        if result is None:
-            raise KeyError(key)
+        if result is None: raise KeyError(key)
         return result
 
     def get(self, key, default=None):
@@ -212,13 +203,16 @@ class _ResultLRU(MutableMapping[str, _Record]):
     def __setitem__(self, key: str, result: _Record) -> None:
         self.put(key, result, self.measure(result))
 
+    def _drop_item_locked(self, key: str) -> None:
+        if key in self._items:
+            self._bytes -= self._items.pop(key)[1]
+
     def put(self, key: str, result: _Record, size: int) -> None:
         with self._lock:
+            self._retained.pop(key, None)
             if key in self._pinned:
                 self._pinned[key] = result, size
-            old = self._items.pop(key, None)
-            if old is not None:
-                self._bytes -= old[1]
+            self._drop_item_locked(key)
             if size <= self.max_bytes:
                 self._bytes += size
                 self._items[key] = result, size
@@ -226,11 +220,10 @@ class _ResultLRU(MutableMapping[str, _Record]):
 
     def __delitem__(self, key: str) -> None:
         with self._lock:
-            if key not in self:
-                raise KeyError(key)
+            if key not in self: raise KeyError(key)
             self._pinned.pop(key, None)
-            if key in self._items:
-                self._bytes -= self._items.pop(key)[1]
+            self._retained.pop(key, None)
+            self._drop_item_locked(key)
 
     def pin(self, key: str, result: _Record, size: int | None = None) -> _Record:
         while True:
@@ -245,9 +238,15 @@ class _ResultLRU(MutableMapping[str, _Record]):
                     return result
             size = self.measure(result)
 
-    def unpin(self, key: str) -> None:
+    def unpin(self, key: str, *, retain: bool = False) -> None:
         with self._lock:
             entry = self._pinned.pop(key, None)
+            if retain:
+                if entry is not None:
+                    self._retained[key] = entry
+                    self._drop_item_locked(key)
+                return
+            self._retained.pop(key, None)
             if entry is not None and key not in self._items:
                 self.put(key, *entry)
 
@@ -255,10 +254,9 @@ class _ResultLRU(MutableMapping[str, _Record]):
         while len(self._items) > self.max_entries or self._bytes > self.max_bytes:
             oldest = next((key for key in self._items if key not in self._pinned), None)
             if oldest is None:
-                # Even when all slots are in flight, keep only bounded cache entries.
-                # The publication still owns the payload until unpin().
+                # All slots are in flight. The publication owns the payload until unpin().
                 oldest = next(reversed(self._items))
-            self._bytes -= self._items.pop(oldest)[1]
+            self._drop_item_locked(oldest)
 
 
 class _RegistryResults:

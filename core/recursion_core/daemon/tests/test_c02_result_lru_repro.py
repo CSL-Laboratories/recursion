@@ -67,6 +67,28 @@ class _StubReconciler:
 
 
 class C02StarterBoundsReproTests(unittest.TestCase):
+    def test_without_registry_fallback_survives_until_deleted_or_restored(self) -> None:
+        starter = _CrossOSStarter()
+        results = starter.results
+        results.max_entries = 1
+        for rid in ("remove", "restore"):
+            starter.record_result_and_notify(rid, {"status": "error", "detail": rid})
+        self.assertIn("remove", results)
+        self.assertEqual(results["remove"]["detail"], "remove")
+        self.assertEqual((len(results), results._bytes), (0, 0))
+        self.assertFalse(results._pinned)
+        del results["remove"]
+        self.assertNotIn("remove", results)
+        self.assertIsNone(results.get("remove"))
+        with self.assertRaises(KeyError):
+            del results["remove"]
+
+        starter.restore_persisted_result("restore", {"status": "ok"})
+        self.assertFalse(results._retained)
+        self.assertEqual(results["restore"], {"status": "ok"})
+        starter.restore_persisted_result("new", {"status": "ok"})
+        self.assertIsNone(results.get("restore"))
+
     def test_result_sizing_is_outside_publication_lock_and_reused_on_unpin(self) -> None:
         starter = _CrossOSStarter()
         results = starter.results
@@ -234,6 +256,154 @@ class C02ResultLruSqliteReproTests(unittest.TestCase):
                 from recursion_core.daemon._crossos_daemon import _PosixDaemonControl as platform_control
             cls = flusher._summary_list_control(platform_control)
         return cls(api, reg, daemon, starter, state_dir, list_reply_bytes=8 * 1024 * 1024)
+
+    def test_failed_in_process_writes_keep_all_270_results_visible_to_control(self) -> None:
+        reg, state_dir = self._registry()
+        starter = self._starter(reg)
+        failure = StoreError("store_unavailable", "busy")
+        with (mock.patch.object(starter._daemon_registry, "persist_in_process_result", side_effect=failure) as write,
+              mock.patch("recursion_core.daemon.crossos_runtime.log")):
+            self._publish(starter, 270)
+        self.assertEqual(write.call_count, 270)
+        ids = {f"r{i:04d}" for i in range(270)}
+        self.assertEqual(starter._notified_results, ids)
+        self.assertFalse(any(reg.has_persisted_result(rid) for rid in ids))
+        self.assertFalse(list(state_dir.glob("runs/*/result.json")))
+        starter.record_result_and_notify("r0000", {"status": "duplicate"})
+        control = self._control(reg, state_dir, starter, wrapped=False)
+        for i in range(270):
+            rid = f"r{i:04d}"
+            self.assertEqual(starter.results.get(rid), self._payload(i))
+            self.assertEqual(control._result(rid), self._payload(i))
+        for i in (0, 1, 13, 269):
+            status = control.call("run.status", {"run_id": f"r{i:04d}"})
+            self.assertEqual(status["run"]["result"], self._payload(i))
+        rows = self._control(reg, state_dir, starter, wrapped=True).call("run.list", {})["runs"]
+        self.assertEqual({row["run_id"] for row in rows}, ids)
+        for row in rows:
+            i = int(row["run_id"][1:])
+            self.assertEqual(row["result"], {"status": "ok", "code": i, "detail": f"completed {i}"})
+        self.assertEqual(set(starter.results._retained), ids)
+        self.assertFalse(starter.results._pinned)
+        self.assertEqual((len(starter.results), starter.results._bytes), (0, 0))
+
+    def _oversized_payload(self, starter):
+        self.assertEqual(starter.results.max_bytes, 16 * 1024 * 1024)
+        return dict(self._payload(0), text="X" * (starter.results.max_bytes + 1))
+
+    def test_failed_external_write_keeps_oversized_payload_without_file(self) -> None:
+        reg, state_dir = self._registry()
+        starter = self._starter(reg)
+        control = self._control(reg, state_dir, starter, wrapped=False)
+        reg.save_observation("large", observed={"state": "terminated"})
+        payload = self._oversized_payload(starter)
+        with (mock.patch.object(reg, "save_observation", side_effect=sqlite3.OperationalError("busy")) as write,
+              self.assertLogs("recursion_core.daemon.crossos_runtime", "WARNING")):
+            starter.record_result_and_notify("large", payload)
+        write.assert_called_once_with("large", observed=None, result=payload)
+        self.assertFalse((state_dir / "runs" / "large" / "result.json").exists())
+        self.assertFalse(reg.has_persisted_result("large"))
+        self.assertIn("large", starter._notified_results)
+        self.assertIsNotNone(starter.results.get("large"))
+        self.assertEqual(starter.results.get("large"), payload)
+        self.assertEqual(control._result("large"), payload)
+        self.assertIn("large", starter.results._retained)
+        self.assertFalse(starter.results._pinned)
+        self.assertEqual((len(starter.results), starter.results._bytes), (0, 0))
+
+    def test_save_without_observed_row_retains_result_after_eviction_pressure(self) -> None:
+        reg, state_dir = self._registry()
+        starter = self._starter(reg)
+        starter.results.max_entries = 1
+        with mock.patch.object(reg, "save_observation", wraps=reg.save_observation) as save:
+            starter.record_result_and_notify("missing", self._payload(1))
+        save.assert_called_once_with("missing", observed=None, result=self._payload(1))
+        self.assertFalse(reg.has_persisted_result("missing"))
+        self.assertFalse((state_dir / "runs" / "missing" / "result.json").exists())
+        reg.save_observation("external", observed={"state": "terminated"})
+        starter.record_result_and_notify("external", self._payload(2))
+        self.assertTrue(reg.has_persisted_result("external"))
+        self.assertEqual(starter.results.get("missing"), self._payload(1))
+        self.assertEqual(set(starter.results._retained), {"missing"})
+        self.assertFalse(starter.results._pinned)
+        self.assertEqual(list(starter.results), ["external"])
+        self.assertEqual(starter.results._bytes, len(json.dumps(self._payload(2))))
+
+    def test_interleaved_failures_leave_full_lru_for_persisted_results(self) -> None:
+        reg, _ = self._registry()
+        starter = self._starter(reg)
+        persist = starter._daemon_registry.persist_in_process_result
+        failed = {"r0001", "r0100", "r0269"}
+
+        def selective_write(rid, result):
+            if rid in failed:
+                raise OSError("write failed")
+            return persist(rid, result)
+
+        with (mock.patch.object(starter._daemon_registry, "persist_in_process_result", selective_write),
+              self.assertLogs("recursion_core.daemon.crossos_runtime", "WARNING")):
+            self._publish(starter, 273)
+        reg.flush_ephemeral()
+        results = starter.results
+        persisted = [f"r{i:04d}" for i in range(273) if f"r{i:04d}" not in failed]
+        self.assertEqual(reg._persisted_result_ids, set(persisted))
+        self.assertFalse(results._pinned)
+        self.assertEqual(list(results), persisted[-256:])
+        self.assertEqual(results._bytes, sum(len(json.dumps(self._payload(int(r[1:])))) for r in results))
+        self.assertEqual(set(results._retained), failed)
+        for rid in failed:
+            self.assertEqual(results.get(rid), self._payload(int(rid[1:])))
+        self.assertNotIn("r0000", results)
+        self.assertNotIn("r0000", reg._result_cache)
+        statements = []
+        reg._conn.set_trace_callback(statements.append)
+        self.assertEqual(results.get("r0000"), self._payload(0))
+        self.assertEqual(len(self._result_reads(statements)), 1)
+        self.assertEqual(list(results), persisted[-255:] + ["r0000"])
+        self.assertEqual(set(results._retained), failed)
+
+    def test_persisted_oversized_external_result_reloads_without_caching(self) -> None:
+        reg, _ = self._registry()
+        starter = self._starter(reg)
+        payload = self._oversized_payload(starter)
+        reg.save_observation("large", observed={"state": "terminated"})
+        starter.record_result_and_notify("large", payload)
+        self.assertTrue(reg.has_persisted_result("large"))
+        self.assertNotIn("large", starter.results)
+        self.assertNotIn("large", reg._result_cache)
+        statements = []
+        reg._conn.set_trace_callback(statements.append)
+        self.assertEqual(starter.results.get("large"), payload)
+        self.assertEqual(len(self._result_reads(statements)), 1)
+        for cache in (starter.results, reg._result_cache):
+            self.assertNotIn("large", cache)
+            self.assertFalse(cache._pinned)
+            self.assertEqual((len(cache), cache._bytes), (0, 0))
+
+    def test_interrupted_notify_retries_original_oversized_result_then_releases_it(self) -> None:
+        reg, _ = self._registry()
+        starter = self._starter(reg)
+        reg.save_observation("retry", observed={"state": "terminated"})
+        original = self._oversized_payload(starter)
+        observer = mock.Mock()
+        starter.add_result_observer(observer)
+        with (mock.patch.object(starter._result_observers, "notify", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            starter.record_result_and_notify("retry", original)
+        self.assertTrue(reg.has_persisted_result("retry"))
+        self.assertNotIn("retry", starter._notified_results)
+        self.assertNotIn("retry", starter._notifying_results)
+        self.assertIn("retry", starter.results)
+        self.assertIn("retry", starter.results._retained)
+        self.assertFalse(starter.results._pinned)
+        starter.record_result_and_notify("retry", {"status": "replacement"})
+        observer.assert_called_once_with("retry", original)
+        self.assertIn("retry", starter._notified_results)
+        self.assertFalse(starter.results._retained)
+        self.assertFalse(starter.results._pinned)
+        self.assertNotIn("retry", starter.results)
+        self.assertEqual(starter.results._bytes, 0)
+        self.assertEqual(reg.load_persisted_result("retry"), original)
 
     def test_list_2000_results_without_sqlite_reads_or_eviction_before_and_after_reopen(self) -> None:
         reg, state_dir = self._registry()

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -34,6 +35,56 @@ except ModuleNotFoundError as exc:
     del scripts.v3.control_api
 else:
     from scripts.v3.control_api import client, http_server, mcp_server, service
+
+
+def _proc_stat_state(text: str) -> str:
+    end = text.rfind(")")
+    if end == -1:
+        return ""
+    fields = text[end + 1:].split(maxsplit=1)
+    return fields[0] if fields else ""
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _descendant_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+    # Unreaped zombies still pass the signal probe but cannot hold stdin open.
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        except FileNotFoundError:
+            return _pid_exists(pid)
+        except OSError:
+            return True
+        state = _proc_stat_state(stat_text)
+        return state not in ("Z", "X", "x")
+
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5.0, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _pid_exists(pid)
+    stat_text = result.stdout.strip()
+    if result.returncode != 0 or not stat_text:
+        return _pid_exists(pid)
+    return not stat_text.startswith(("Z", "X", "x"))
 
 
 class HttpTests(unittest.TestCase):
@@ -312,6 +363,54 @@ class RouteTests(unittest.TestCase):
         finally:
             released.set()
 
+    def test_descendant_liveness_distinguishes_zombies_from_active_processes(self):
+        self.assertEqual(_proc_stat_state("42 (a (b) c) S 1 2"), "S")
+        self.assertEqual(_proc_stat_state("42 (unfinished Z 1 2"), "")
+        self.assertEqual(_proc_stat_state("42 (a)"), "")
+
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "kill") as kill,
+              mock.patch.object(Path, "read_text") as read_stat):
+            kill.side_effect = ProcessLookupError
+            self.assertFalse(_descendant_alive(42))
+            kill.side_effect = PermissionError
+            self.assertTrue(_descendant_alive(42))
+            kill.side_effect = None
+            for state, alive in (("Z", False), ("X", False), ("x", False), ("S", True), ("R", True)):
+                with self.subTest(state=state):
+                    read_stat.return_value = f"42 (a (b) c) {state} 1 2"
+                    self.assertEqual(_descendant_alive(42), alive)
+            read_stat.side_effect = FileNotFoundError
+            kill.side_effect = [None, None]
+            self.assertTrue(_descendant_alive(42))
+            kill.side_effect = [None, ProcessLookupError]
+            self.assertFalse(_descendant_alive(42))
+            kill.side_effect = None
+            read_stat.side_effect = OSError
+            self.assertTrue(_descendant_alive(42))
+
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "kill") as kill,
+              mock.patch.object(subprocess, "run") as ps):
+            for code, output, alive in (
+                (0, "Z+\n", False), (0, "X\n", False), (0, "S+\n", True), (0, "R\n", True),
+            ):
+                with self.subTest(code=code, output=output):
+                    ps.return_value = SimpleNamespace(returncode=code, stdout=output)
+                    self.assertEqual(_descendant_alive(42), alive)
+            for outcome in (
+                SimpleNamespace(returncode=1, stdout="R\n"),
+                SimpleNamespace(returncode=0, stdout=""),
+                subprocess.TimeoutExpired("ps", 5.0),
+                OSError,
+            ):
+                with self.subTest(outcome=outcome):
+                    ps.side_effect = [outcome, outcome]
+                    kill.side_effect = [None, None]
+                    self.assertTrue(_descendant_alive(42))
+                    kill.side_effect = [None, ProcessLookupError]
+                    self.assertFalse(_descendant_alive(42))
+
     @unittest.skipUnless(os.name == "posix", "POSIX process-group cleanup")
     def test_exited_child_does_not_leave_descendant_holding_stdin(self):
         helper = textwrap.dedent("""
@@ -338,13 +437,15 @@ class RouteTests(unittest.TestCase):
                 recorded_pid = pid_file.read()
                 if recorded_pid:
                     pid = int(recorded_pid)
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        pass
-                    else:
-                        os.kill(pid, signal.SIGKILL)
-                        self.fail(f"descendant {pid} survived the transport")
+                    deadline = time.monotonic() + 1.0
+                    while _descendant_alive(pid):
+                        if time.monotonic() >= deadline:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            self.fail(f"descendant {pid} survived the transport")
+                        time.sleep(0.02)
             self.assertTrue(recorded_pid, "helper did not record a descendant PID")
 
     def test_public_refs_uses_a_snapshot_during_registration(self):

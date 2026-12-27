@@ -124,11 +124,19 @@ def model_others(parsed: dict, model: str) -> list:
 
     others = string_values(parsed, skip="model")
     profiles = parsed.get("profiles")
-    if type(profiles) is dict:
-        for profile in profiles.values():
-            if type(profile) is dict and profile.get("model") == model:
-                others.remove(model)
-    return others
+    if type(profiles) is not dict:
+        return others
+    copies = sum(1 for profile in profiles.values()
+                 if type(profile) is dict and profile.get("model") == model)
+    if not copies:
+        return others
+    kept = []
+    for value in others:
+        if copies and value == model:
+            copies -= 1
+        else:
+            kept.append(value)
+    return kept
 
 
 def string_values(data, skip=None) -> list:

@@ -133,113 +133,62 @@ LIST_REPLY_BYTES = MAX_FRAME_BYTES - LIST_ENVELOPE_BYTES
 # the frame with it, so a result past this is shortened until the answer fits (E18). Every member that can
 # be large is shortened, not only text: a large detail alone used to fail the whole answer.
 RESULT_STATUS_BYTES = MAX_FRAME_BYTES // 4
-# Members of the status branch of run.view.v1 ``result``. A cut keeps these and adds none: the record
-# has no mark for a shortened result, and an added member matches no branch of that schema.
-_STATUS_RESULT_KEYS = ('contract', 'request_id', 'status', 'code', 'text', 'limit', 'events', 'detail',
-                       'retry_at', 'breaker_effect', 'limit_notice')
-_LIST_RESULT_KEYS = ('status', 'code', 'detail')
-
-def _wire_size(value):
-    """Bytes ``value`` takes with the control frame's JSON separators.
-
-    ``surrogatepass`` counts a lone surrogate instead of raising, and a non-finite float is
-    counted as its dump text. ``framing.encode_frame`` refuses both, so a route result is
-    rewritten with ``_frame_scalar`` before an answer carries it. Other text keeps the same
-    length as a strict UTF-8 encode.
-    """
-    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
-        'utf-8', 'surrogatepass'))
+from ._summary_cache import (  # noqa: E402 - exports share RESULT_STATUS_BYTES above
+    _LIST_CACHE_BYTES, _LIST_CACHE_ENTRIES, _LIST_RESULT_KEYS, _STATUS_CACHE_BYTES,
+    _STATUS_CACHE_ENTRIES, _STATUS_RESULT_KEYS, SummaryCache as _SummaryCache,
+    clone_json_value as _clone_json_value, copy_summary as _copy_summary,
+    drop_if_that_fits as _drop_if_that_fits_impl, fit_prefix as _fit_prefix_impl,
+    list_result as _list_result, observe_cached_result as _observe_cached_result,
+    result_sig as _result_sig, status_result as _status_result_impl,
+    text_prefix as _text_prefix, wire_size as _wire_size,
+)
 
 def _frame_scalar(value):
     return _frame_scalar_impl(value, surrogate=_SURROGATE)
 
 def _fit_prefix(short, key, kind, empty, *, force=False):
     """Keep the longest prefix that fits. Unless forced, preserve a value if even emptying it cannot help."""
-    value = short.get(key)
-    if not isinstance(value, kind) or _wire_size(short) <= RESULT_STATUS_BYTES:
-        return
-    if not force:
-        short[key] = empty
-        if _wire_size(short) > RESULT_STATUS_BYTES:
-            short[key] = value
-            return
-    lo, hi = 0, len(value)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        short[key] = value[:mid]
-        if _wire_size(short) <= RESULT_STATUS_BYTES:
-            lo = mid
-        else:
-            hi = mid - 1
-    short[key] = value[:lo]
+    return _fit_prefix_impl(short, key, kind, empty, budget=RESULT_STATUS_BYTES,
+                            wire_size_fn=_wire_size, text_prefix_fn=_text_prefix, force=force)
 
 def _fit_chars(short, key, *, force=False): _fit_prefix(short, key, str, '', force=force)
 def _fit_items(short, key, *, force=False): _fit_prefix(short, key, list, [], force=force)
 
 def _drop_if_that_fits(short, key):
-    """Replace a bulky object with ``None`` when that is what brings ``short`` under the budget."""
-    if key not in short or short[key] is None or _wire_size(short) <= RESULT_STATUS_BYTES:
-        return
-    saved = short[key]
-    short[key] = None
-    if _wire_size(short) > RESULT_STATUS_BYTES:
-        short[key] = saved
+    return _drop_if_that_fits_impl(short, key, budget=RESULT_STATUS_BYTES, wire_size_fn=_wire_size)
 
 def _status_result(result):
-    """The route result as ``run.status`` carries it: whole while it fits ``RESULT_STATUS_BYTES``.
+    return _status_result_impl(result, budget=RESULT_STATUS_BYTES, wire_size_fn=_wire_size,
+                               fit_chars=_fit_chars, fit_items=_fit_items, drop=_drop_if_that_fits)
 
-    A larger one keeps the members the public record already names. When the result has the status
-    branch (``run.view.v1``), those members stay and nothing is added; otherwise only status, code
-    and detail stay. Text is shortened first, then the events list, then a limit object is dropped,
-    and detail is shortened only once the rest cannot make room. The whole result stays in the run's
-    ``result.json`` when that write succeeded. A result kept only in memory is one whose write failed.
-    """
-    if not isinstance(result, dict) or _wire_size(result) <= RESULT_STATUS_BYTES:
-        return result
-    keys = _STATUS_RESULT_KEYS if all(key in result for key in _STATUS_RESULT_KEYS) else _LIST_RESULT_KEYS
-    short = {key: result[key] for key in keys if key in result}
-    # Shorten one member at a time, and only when that member is what does not fit, so a short text
-    # survives a large detail and a short detail survives a large text.
-    _fit_chars(short, 'text')
-    _fit_items(short, 'events')
-    _drop_if_that_fits(short, 'limit_notice')
-    _drop_if_that_fits(short, 'limit')
-    _fit_chars(short, 'detail')
-    if _wire_size(short) > RESULT_STATUS_BYTES:
-        # More than one member is large, so each non-force cut restored the member
-        # it tried. Take the detail from the original first, then the limit when
-        # that still fits, then a text head. The event list is shortened last and
-        # keeps whatever budget remains. The head is at most an eighth of the
-        # status budget: the rest stays an event prefix, not more text.
-        saved_detail = result.get('detail') if isinstance(result.get('detail'), str) else ''
-        saved_text = result.get('text') if isinstance(result.get('text'), str) else ''
-        saved_limit = result.get('limit')
-        saved_events = result.get('events') if isinstance(result.get('events'), list) else []
-        if 'limit_notice' in short:
-            short['limit_notice'] = None
-        short['detail'] = ''
-        short['text'] = ''
-        short['events'] = []
-        if 'limit' in short:
-            short['limit'] = None
-        if saved_detail:
-            short['detail'] = saved_detail
-            if _wire_size(short) > RESULT_STATUS_BYTES:
-                _fit_chars(short, 'detail', force=True)
-        if 'limit' in short:
-            short['limit'] = saved_limit
-            if _wire_size(short) > RESULT_STATUS_BYTES:
-                short['limit'] = None
-        if saved_text:
-            head = RESULT_STATUS_BYTES // 8
-            short['text'] = saved_text if len(saved_text) <= head else saved_text[:head]
-            if _wire_size(short) > RESULT_STATUS_BYTES:
-                _fit_chars(short, 'text', force=True)
-        if saved_events:
-            short['events'] = saved_events
-            if _wire_size(short) > RESULT_STATUS_BYTES:
-                _fit_items(short, 'events', force=True)
-    return short
+def _live_summary(result, full):
+    framed = _frame_scalar(result)
+    return _copy_summary(_status_result(framed) if full else _list_result(framed))
+
+def _read_result(path, sig):
+    """Check the opened file before reading and never cache an unstable or anonymous identity."""
+    with _open_regular(path) as handle:
+        opened = _result_sig(os.fstat(handle.fileno()))
+        if opened != sig or not hasattr(os, 'O_NOFOLLOW'):
+            current = _result_sig(os.lstat(path))
+            if opened is not None and current is not None and current != opened:
+                raise OSError(errno.EINVAL, 'result file changed')
+            if current is None:
+                sig = None
+        raw = handle.read()
+        if _result_sig(os.fstat(handle.fileno())) != opened:
+            raise OSError(errno.EINVAL, 'result changed during read')
+    return json.loads(raw.decode('utf-8')), opened if sig is not None else None
+
+
+def _read_summaries(path, sig):
+    data, opened = _read_result(path, sig)
+    if not isinstance(data, dict):
+        return None, None, None
+    framed = _frame_scalar(data)
+    brief, status = _list_result(framed), _status_result(framed)
+    return opened, (brief, _wire_size(brief)), (status, _wire_size(status))
+
 
 def _open_regular(path):
     """``path`` open for reading, or ``OSError`` when it is not a regular file.
@@ -580,7 +529,7 @@ class RouteStarter:
         raise self._refuse(run_id, 'start_in_flight', '')  # _refuse also takes the lock
 
     def __call__(self, params):
-        request, ws_dir = self._route_request(params, lambda route: json.loads(json.dumps(route)))
+        request, ws_dir = self._route_request(params, _clone_json_value)
         run_id = request['request_id']
         ctx = _lazy('RunContext')(run_id, breaker=self._breaker, working_directory=ws_dir)
         self._claim_run(ctx)
@@ -786,6 +735,9 @@ class DaemonControl:
                  breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None, wired_engines=None):
         self.api, self.registry, self.daemon, self.starter = api, registry, daemon, starter
         self._list_reply_bytes, self._state = list_reply_bytes, Path(state_dir)
+        self._result_cache_lock = threading.Lock()
+        self._result_cache = _SummaryCache(_LIST_CACHE_ENTRIES, _LIST_CACHE_BYTES)
+        self._status_cache = _SummaryCache(_STATUS_CACHE_ENTRIES, _STATUS_CACHE_BYTES)
         self._routes, self._plugins = dict(routes or {}), plugins
         self._breaker, self._breaker_store = breaker, breaker_store
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
@@ -993,12 +945,15 @@ class DaemonControl:
                 # The record says the run is live and the last observation does not: say what was seen.
                 run['recorded_state'] = run['state']
                 run['state'] = {'terminated': ENDED, 'lost_reboot': LOST_REBOOT}.get(row.state, 'unknown')
-        result = self._result(run_id) if isinstance(run_id, str) else None
-        if result is not None:
-            # Counted surrogates still sit in the answer. The frame encode refuses them, and a
-            # non-finite float, and the socket worker does not turn that into an error reply.
-            result = _frame_scalar(result)
-            run['result'] = _status_result(result) if full else {k: result.get(k) for k in ('status', 'code', 'detail')}
+        if isinstance(run_id, str):
+            if type(self)._result is DaemonControl._default_result and '_result' not in self.__dict__:
+                result = self._observed_result(run_id, full=full)
+            else:
+                result = self._result(run_id)
+                if result is not None:
+                    result = _live_summary(result, full)
+            if result is not None:
+                run['result'] = result
         if full and isinstance(run_id, str):
             # run.status carries the tail of the engine's stdout, so every surface that can read a
             # status can watch output arrive without a second method (the CLI and TUI share one
@@ -1014,11 +969,22 @@ class DaemonControl:
         if not RUN_ID.fullmatch(run_id):
             return None
         try:
-            with _open_regular(self._state / 'runs' / run_id / 'result.json') as handle:
-                data = json.loads(handle.read().decode('utf-8'))
-        except (OSError, ValueError):
+            path = self._state / 'runs' / run_id / 'result.json'
+            data, _ = _read_result(path, _result_sig(os.lstat(path)))
+        except (OSError, ValueError, RecursionError):
             return None
         return data if isinstance(data, dict) else None
+
+    # Keep the unbound implementation for comparison even when the class method is replaced.
+    _default_result = _result
+
+    def _observed_result(self, run_id, *, full):
+        return _observe_cached_result(
+            run_id, full=full, state_dir=self._state, starter_results=self.starter.results,
+            run_id_re=RUN_ID, lock=self._result_cache_lock, list_cache=self._result_cache,
+            status_cache=self._status_cache, lstat_fn=os.lstat, read_fn=_read_summaries,
+            live_summary_fn=_live_summary,
+        )
 
     def _output(self, run_id, live):
         """The tail of the engine's stdout file: whole lines only, newest last. A read of a file."""

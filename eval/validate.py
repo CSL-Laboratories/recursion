@@ -51,8 +51,8 @@ def _run(task, side: str, tmp_base: Path, xdg_base: Path) -> tuple:
 
 def validate(task, *, reruns: int = 2, tmp_base: Path = scratch_mod.DEFAULT_TMP_BASE,
              xdg_base: Path = scratch_mod.DEFAULT_XDG_BASE) -> Validation:
-    if reruns < 1:
-        raise ValueError("reruns must be at least 1")
+    if type(reruns) is not int or reruns < 1:
+        raise ValueError("reruns must be an integer of at least 1")
     result = Validation(ok=False, reason=None)
     for run in range(1, reruns + 1):
         # A failure on a later run than the first means the outcome changed between runs: flaky.
@@ -65,6 +65,9 @@ def validate(task, *, reruns: int = 2, tmp_base: Path = scratch_mod.DEFAULT_TMP_
             return result
         if timed_out:
             result.reason = prefix + "hidden tests ran past their limit on the parent"
+            return result
+        if type(code) is not int or code < 0:
+            result.reason = prefix + "the hidden-test command did not exit normally on the parent"
             return result
         if code == 0:
             result.reason = prefix + "hidden tests pass on the parent: nothing to solve"
@@ -81,7 +84,7 @@ def validate(task, *, reruns: int = 2, tmp_base: Path = scratch_mod.DEFAULT_TMP_
         if code == NO_TESTS_RAN:
             result.reason = prefix + "the hidden-test command ran no test on the commit"
             return result
-        if timed_out or code != 0:
+        if timed_out or type(code) is not int or code != 0:
             result.reason = prefix + ("hidden tests ran past their limit on the commit" if timed_out
                                       else f"hidden tests fail on the commit (exit {code}): "
                                       + log.decode("utf-8", "replace")[-400:])

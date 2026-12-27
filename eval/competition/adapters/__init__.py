@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import json
 import copy
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from eval.competition import OFFLINE_FIXTURE_MARKER
-from eval.competition.safeio import confined
+from eval.competition.safeio import confined, safe_relative
 from eval.competition.task_protocol import Action, Observation, SimClock, Snapshot, TaskSpec, recipe_digest
 
 SETUP_MS = 7
@@ -26,22 +26,12 @@ TEARDOWN_MS = 2
 STEP_MS = 11
 
 
-def safe_relative(name: str) -> str:
-    """A relative POSIX path inside the work folder; anything else is refused."""
-    if not isinstance(name, str) or not name or "\\" in name or ":" in name:
-        raise ValueError("unsafe_path")
-    path = PurePosixPath(name)
-    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
-        raise ValueError("unsafe_path")
-    return path.as_posix()
-
-
 class FixtureEnvironment:
     """One attempt's environment. Holds no grading knowledge; the grader never sees this object."""
 
     def __init__(self, adapter: "FixtureAdapter", recipe: dict, *, repair_tools: bool, flaky: bool):
         self._adapter = adapter
-        self._recipe = recipe
+        self._recipe = {"files": dict(recipe.get("files", {}))}
         self._repair = repair_tools
         self._flaky = flaky
         self.workdir = None
@@ -77,10 +67,13 @@ class FixtureEnvironment:
 
     # Tools every fixture shares.
     def write_text(self, name: str, text: str) -> None:
+        if not isinstance(text, str):
+            raise TypeError("fixture content must be text")
         if self._adapter.tool_bug and not self._repair:
             text = text[:-1]  # the harness bug the tool-repair replay removes
+        data = text.encode("utf-8")
         with confined(self.workdir, safe_relative(name), write=True) as stream:
-            stream.write(text.encode("utf-8"))
+            stream.write(data)
 
     def read_text(self, name: str) -> str:
         with confined(self.workdir, safe_relative(name)) as stream:
@@ -171,8 +164,8 @@ class ReferencePolicy:
         self._cost_base = cost_base
 
     def clone(self):
-        # Adapter recipes are read-only; only policy state needs a fresh instance.
-        return copy.copy(self)
+        # Keep the fixture adapters, but isolate mutable state on policy subclasses.
+        return copy.deepcopy(self, {id(self._adapters): self._adapters.copy()})
 
     def plan(self, ctx) -> tuple:
         adapter = self._adapters[ctx.task.suite]

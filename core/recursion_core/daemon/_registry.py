@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
 from recursion_core import daemon
@@ -32,45 +32,48 @@ _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
 
 
 class Registry:
-    """Durable run records. A commit is a temp file, fsync, and rename.
+    """Publish a private copy on each write, or opt into a FULL-sync WAL.
 
-    The live file's WAL, SHM, and rollback journal are checkpointed and removed
-    before the rename. A crash after the rename must not leave the previous WAL
-    beside the new file: SQLite would replay it onto the new bytes. A crash
-    before the rename leaves the previous file, with its committed rows
-    checkpointed into it.     A zero-length or truncated file is refused. The directory fsync is the
-    barrier after the rename and before the file is reopened: if it fails the
-    published file stays, and the error is RegistryDurabilityError. If the
-    new file cannot be reopened, later calls raise RegistryIntegrityError until
-    an open succeeds.
+    The lock covers the connection, its caches and the directory barrier.
+    Readers cannot act on a rename or a new WAL until its name is durable.
     """
-    def __init__(self, directory: Path):
+    _wal_mode = False
+
+    def __init__(self, directory: Path, *, wal_mode: bool = False):
+        if type(wal_mode) is not bool:
+            raise TypeError('wal_mode must be a bool')
         _override("require_posix", require_posix)()
-        directory = Path(directory)
-        _override("_require_private_dir", _require_private_dir)(directory)
-        self.directory = directory
-        self.path = directory / 'runs.sqlite3'
+        if wal_mode:
+            from recursion_core.events import db as events_db
+            events_db._refuse_sqlite_wal_bug()
+
+        self.directory = Path(directory)
+        _override("_require_private_dir", _require_private_dir)(self.directory)
+        self.path = self.directory / 'runs.sqlite3'
+        self._wal_path = self.directory / 'runs.sqlite3-wal'
+        self._wal_mode = wal_mode
         self.lock = threading.RLock()
-        self.closed = False
-        self.db = None
-        self._open_error = None
-        self._dir_durable = False
+        with self.lock:
+            self.closed = False
+            self.db = None
+            self._open_error = None
+            self._dir_durable = False
+            self._wal_synced_inode = None
+            self._control_table_ready = False
+            self._initialize()
+
+    def _initialize(self):
         self._sweep_stale_temps()
         try:
             self.path.lstat()
         except FileNotFoundError:
+            if self._wal_mode:
+                self._seal_sidecars(self.path, strict=True)
             self._publish_new()
         else:
             self._assert_sound(self.path)
-            # The name already on disk is not acknowledged until its directory
-            # entry is durable.
-            _override("_sync_directory", _sync_directory)(self.directory)
-        self._dir_durable = True
-        try:
-            self._reopen()
-        except _override("sqlite3", sqlite3).Error as exc:
-            raise RegistryIntegrityError('registry is not open') from exc
-        self._seal_files()
+        self._require_dir_durable()
+        self._open_reader()
 
     def _temp_path(self):
         return self.directory / f'.runs.sqlite3.tmp-{os.getpid()}-{threading.get_ident()}'
@@ -98,11 +101,12 @@ class Registry:
             if match is None:
                 continue
             pid = int(match.group(1))
-            if pid == own or not _override("_pid_is_gone", _pid_is_gone)(pid):
-                continue
             try:
+                if pid == own or not _override("_pid_is_gone", _pid_is_gone)(pid):
+                    continue
                 info = entry.lstat()
-            except FileNotFoundError:
+            except (FileNotFoundError, OverflowError):
+                # A malformed temp name may not fit in the OS pid type.
                 continue
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
                 continue
@@ -113,17 +117,59 @@ class Registry:
             except OSError:
                 _override("log", log).warning('could not remove stale registry temp %s', entry, exc_info=True)
 
-    def _seal_files(self):
-        """Force 0600 on the registry and any sqlite sidecar. umask does not apply."""
-        for entry in self.directory.iterdir():
-            name = entry.name
-            if name != 'runs.sqlite3' and not name.startswith('runs.sqlite3-'):
+    def _check_file(self, info, *, sidecar=False):
+        # A hard link could make sealing or recovery modify another private file.
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or ((self._wal_mode or sidecar) and info.st_nlink != 1)):
+            raise RegistryIntegrityError('torn or partial registry')
+
+    def _seal_file(self, entry, info, *, strict=False, sidecar=False):
+        self._check_file(info, sidecar=sidecar)
+        if stat.S_IMODE(info.st_mode) == 0o600:
+            return
+        if strict:
+            raise RegistryIntegrityError('registry sidecar must be private mode 0600')
+        fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            current = os.fstat(fd)
+            self._check_file(current, sidecar=sidecar)
+            if not os.path.samestat(info, current):
+                raise RegistryIntegrityError('registry file changed while sealing')
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+    def _seal_sidecars(self, path, *, strict=False):
+        """Validate even a lone SHM. Return the WAL identity from the same pass."""
+        inode = None
+        for entry in (self._wal_path, path.with_name(path.name + '-shm'),
+                      path.with_name(path.name + '-journal')):
+            try:
+                info = os.lstat(entry)
+            except FileNotFoundError:
                 continue
-            info = entry.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                raise RegistryIntegrityError('torn or partial registry')
-            if stat.S_ISREG(info.st_mode):
-                os.chmod(entry, 0o600)
+            self._seal_file(entry, info, strict=strict, sidecar=True)
+            if entry == self._wal_path:
+                inode = info.st_dev, info.st_ino
+        return inode
+
+    def _seal_files(self):
+        """Seal the registry and SQLite sidecars without scanning the directory."""
+        self._seal_file(self.path, self.path.lstat())
+        return self._seal_sidecars(self.path)
+
+    def _sync_wal(self):
+        """Pay the directory fsync once per WAL inode, including after recovery."""
+        try:
+            inode = self._seal_files()
+            if inode != self._wal_synced_inode:
+                self._dir_durable = False
+            self._require_dir_durable()
+            self._wal_synced_inode = inode
+        except BaseException:
+            self._dir_durable = False
+            self._wal_synced_inode = None
+            raise
 
     def _open_temp(self):
         tmp = self._temp_path()
@@ -162,35 +208,29 @@ class Registry:
         """
         if self._dir_durable:
             return
+        self._wal_synced_inode = None
         _override("_sync_directory", _sync_directory)(self.directory)
         self._dir_durable = True
 
     def _publish_new(self):
         tmp, dest = self._open_temp()
-        published = False
         try:
-            dest.execute('BEGIN IMMEDIATE')
-            dest.execute(_RUNS_TABLE)
-            dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
-            dest.execute('COMMIT')
-            if dest.execute('PRAGMA user_version').fetchone()[0] != daemon.SCHEMA_VERSION:
+            with closing(dest):
+                dest.execute('BEGIN IMMEDIATE')
+                dest.execute(_RUNS_TABLE)
                 dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
-            self._require_intact(dest)
-            dest.close()
-            dest = None
+                dest.execute('COMMIT')
+                if dest.execute('PRAGMA user_version').fetchone()[0] != daemon.SCHEMA_VERSION:
+                    dest.execute(f'PRAGMA user_version={daemon.SCHEMA_VERSION}')
+                self._require_intact(dest)
             # Nothing is live at this name yet. Remove a journal that SQLite
             # would replay onto the file this rename is about to publish.
             self._drop_live_sidecars()
             if not self._journals_gone():
                 raise RegistryIntegrityError('registry journal was not removed before publish')
             self._publish(tmp)
-            published = True
-            _override("_sync_directory", _sync_directory)(self.directory)
         except BaseException:
-            if dest is not None:
-                dest.close()
-            if not published:
-                self._discard(tmp)
+            self._discard(tmp)
             raise
 
     def _assert_sound(self, path: Path):
@@ -202,39 +242,43 @@ class Registry:
             raise PermissionError('Registry file must be operator-owned mode 0600')
         if info.st_size < 100:
             raise RegistryIntegrityError('torn or partial registry')
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         try:
+            current = os.fstat(fd)
+            self._check_file(current)
+            if not os.path.samestat(info, current):
+                raise RegistryIntegrityError('registry changed while opening')
             os.fchmod(fd, 0o600)
             header = os.read(fd, 16)
         finally:
             os.close(fd)
         if header != b'SQLite format 3\x00':
             raise RegistryIntegrityError('torn or partial registry')
-        import urllib.parse
-        uri = 'file:' + urllib.parse.quote(path.resolve().as_posix(), safe='/') + '?mode=ro'
+        self._seal_sidecars(path, strict=self._wal_mode)
+        # SQLite can rebuild the WAL index in our private directory. A hot
+        # rollback journal also needs write access to restore database pages.
+        # Neither mode may create a missing database.
+        mode = 'rw' if path.with_name(path.name + '-journal').exists() else 'ro'
+        target = path.absolute().as_uri() + '?mode=' + mode
         sql = _override("sqlite3", sqlite3)
         try:
-            conn = sql.connect(uri, uri=True)
+            with closing(sql.connect(target, uri=True)) as conn:
+                if mode == 'rw':
+                    conn.execute('PRAGMA synchronous=FULL')
+                verdict = conn.execute('PRAGMA integrity_check').fetchone()
+                if not verdict or verdict[0] != 'ok':
+                    raise RegistryIntegrityError('torn or partial registry')
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                if version != daemon.SCHEMA_VERSION:
+                    if version == 0:
+                        raise RegistryIntegrityError('torn or partial registry')
+                    raise RuntimeError(f'Unknown registry schema {version}; refusing to guess')
+                table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()
+                if table is None:
+                    raise RegistryIntegrityError('torn or partial registry')
         except sql.DatabaseError as exc:
             raise RegistryIntegrityError('torn or partial registry') from exc
-        try:
-            try:
-                verdict = conn.execute('PRAGMA integrity_check').fetchone()
-            except sql.DatabaseError as exc:
-                raise RegistryIntegrityError('torn or partial registry') from exc
-            if not verdict or verdict[0] != 'ok':
-                raise RegistryIntegrityError('torn or partial registry')
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version != daemon.SCHEMA_VERSION:
-                if version == 0:
-                    raise RegistryIntegrityError('torn or partial registry')
-                raise RuntimeError(f'Unknown registry schema {version}; refusing to guess')
-            table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()
-            if table is None:
-                raise RegistryIntegrityError('torn or partial registry')
-        finally:
-            conn.close()
 
     def _drop_live_sidecars(self):
         """Unlink journals beside the live name. A missing file is not an error."""
@@ -249,8 +293,11 @@ class Registry:
 
     def _journals_gone(self):
         for suffix in ('-journal', '-wal', '-shm'):
-            if (self.directory / f'runs.sqlite3{suffix}').exists():
-                return False
+            try:
+                (self.directory / f'runs.sqlite3{suffix}').lstat()
+            except FileNotFoundError:
+                continue
+            return False
         return True
 
     def _restore_open(self):
@@ -272,20 +319,13 @@ class Registry:
             try:
                 conn.execute('PRAGMA query_only=OFF')
                 row = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                if row is None or row[0]:
+                    raise RegistryIntegrityError('registry checkpoint did not finish')
             except BaseException as exc:
-                try:
-                    conn.execute('PRAGMA query_only=ON')
-                except sql.Error:
-                    pass
+                self._restore_query_only(conn)
                 if not isinstance(exc, sql.Error):
                     raise
                 raise RegistryIntegrityError('registry checkpoint failed') from exc
-            if row is None or row[0]:
-                try:
-                    conn.execute('PRAGMA query_only=ON')
-                except sql.Error:
-                    pass
-                raise RegistryIntegrityError('registry checkpoint did not finish')
             try:
                 conn.close()
             finally:
@@ -318,30 +358,121 @@ class Registry:
             self._open_error = exc
             raise
         self.db = conn
+        self._control_table_ready = False
         self._open_error = None
 
-    def _ensure_open(self):
-        """Return with a live connection, or raise RegistryIntegrityError.
+    def _reopen_wal(self):
+        """Install a reader only after WAL setup and the directory barrier succeed."""
+        if self.db is not None:
+            previous, self.db = self.db, None
+            previous.close()
+        # A close can free a WAL inode for immediate reuse.
+        self._wal_synced_inode = None
+        self._check_file(self.path.lstat())
+        self._seal_sidecars(self.path, strict=True)
+        sql = _override("sqlite3", sqlite3)
+        # The initial file was already published. Never recreate it on reopen.
+        target = self.path.absolute().as_uri() + '?mode=rw'
+        with ExitStack() as cleanup:
+            conn = sql.connect(target, uri=True, check_same_thread=False, isolation_level=None)
+            cleanup.enter_context(closing(conn))
+            conn.execute('PRAGMA synchronous=FULL')
+            conn.execute('PRAGMA busy_timeout=5000')
+            mode = conn.execute('PRAGMA journal_mode=WAL').fetchone()
+            if not mode or len(mode) != 1 or str(mode[0]).lower() != 'wal':
+                raise RegistryIntegrityError('registry failed to enable WAL mode')
+            conn.execute('PRAGMA wal_autocheckpoint=1000')
+            conn.execute('PRAGMA query_only=ON')
+            self._sync_wal()
+            cleanup.pop_all()
+        self.db = conn
+        self._control_table_ready = False
+        self._open_error = None
 
-        A publish whose directory fsync has not finished is not readable yet.
-        Reopening the file without that fsync would let a sweep act on a Stop
-        that is not crash-durable.
-        """
+    def _open_reader(self):
+        try:
+            if self._wal_mode:
+                self._reopen_wal()
+            else:
+                self._reopen()
+                self._seal_files()
+        except BaseException as exc:
+            self._discard_connection(exc)
+            if isinstance(exc, _override("sqlite3", sqlite3).Error):
+                raise RegistryIntegrityError('registry is not open') from exc
+            raise
+
+    def _ensure_open(self):
+        """All public reads and writes cross this barrier under the registry lock."""
         if self.closed:
             raise RuntimeError('Registry closed')
         if self.db is None:
+            self._require_dir_durable()
+            if self._wal_mode:
+                self._assert_sound(self.path)
+            self._open_reader()
+        elif self._wal_mode:
+            self._sync_wal()
+        else:
+            self._require_dir_durable()
+
+    def _discard_connection(self, exc):
+        with self.lock:
+            conn, self.db = self.db, None
+            self._open_error = exc
+            self._control_table_ready = False
+            if self._wal_mode:
+                self._dir_durable = False
+                self._wal_synced_inode = None
+            if conn is not None:
+                with suppress(sqlite3.Error, OSError):
+                    conn.close()
+
+    def _restore_query_only(self, conn):
+        try:
+            conn.execute('PRAGMA query_only=ON')
+        except BaseException as exc:
+            self._discard_connection(exc)
+            raise
+
+    @contextmanager
+    def _write_wal(self):
+        """Roll back caller errors. A failed COMMIT has an uncertain outcome."""
+        conn = self.db
+        try:
             try:
-                self._reopen()
-            except _override("sqlite3", sqlite3).Error as exc:
-                raise RegistryIntegrityError('registry is not open') from exc
-        self._require_dir_durable()
+                conn.execute('PRAGMA query_only=OFF')
+                conn.execute('BEGIN IMMEDIATE')
+                yield conn
+            except BaseException:
+                try:
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
+                except BaseException as exc:
+                    # Never expose a transaction whose rollback failed to readers.
+                    self._discard_connection(exc)
+                raise
+            try:
+                conn.execute('COMMIT')
+            except BaseException as exc:
+                self._discard_connection(exc)
+                raise
+            self._sync_wal()
+        finally:
+            if self.db is conn:
+                self._restore_query_only(conn)
 
     @contextmanager
     def _write(self):
-        """Apply one change on a copy, then publish it with fsync and rename."""
+        """Serialize the entire transaction and its durability barrier with readers."""
         with self.lock:
             self._ensure_open()
-            self._require_dir_durable()
+            if self._wal_mode:
+                with self._write_wal() as conn:
+                    yield conn
+                return
+
+            # Legacy copy-and-publish path for registries without WAL setup.
             tmp, dest = self._open_temp()
             published = False
             try:
@@ -376,13 +507,7 @@ class Registry:
                 # Barrier: the rename is visible. Do not reopen, and do not
                 # return, until the directory entry is durable.
                 self._require_dir_durable()
-                try:
-                    self._reopen()
-                except _override("sqlite3", sqlite3).Error as exc:
-                    self.db = None
-                    self._open_error = exc
-                    raise RegistryIntegrityError('registry reopen failed') from exc
-                self._seal_files()
+                self._open_reader()
             except BaseException:
                 if dest is not None:
                     dest.close()
@@ -394,11 +519,12 @@ class Registry:
         if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
         now = _override("time", time).time()
-        with self._write() as db:
-            db.execute('INSERT INTO runs VALUES (?, ?, 0, ?, ?, ?, ?, ?)',
-                       (run_id, f'recursion-run-{run_id}.service', 'starting',
-                        boot_id, '', now, now))
-        return self.get(run_id)
+        with self.lock:
+            with self._write() as db:
+                db.execute('INSERT INTO runs VALUES (?, ?, 0, ?, ?, ?, ?, ?)',
+                           (run_id, f'recursion-run-{run_id}.service', 'starting',
+                            boot_id, '', now, now))
+            return self.get(run_id)
 
     def all(self):
         with self.lock:
@@ -439,26 +565,33 @@ class Registry:
                        "AND state NOT IN ('terminated', 'lost_reboot')",
                        (value, value, detail[:500], _override("time", time).time(), run_id))
 
-    # Control-API run records (CSL-798 record shape), one JSON document per run. They share
-    # this file and its publish discipline, so a control record and the run row it belongs
-    # to are covered by the same fsync, rename and directory-fsync barrier. The table is
-    # additive: SCHEMA_VERSION stays 1 and a daemon that predates it ignores the table.
+    # Control records share the run registry's commit and directory barriers.
+    # The table is additive, so SCHEMA_VERSION stays 1.
+    def _has_control_table(self):
+        if not self._control_table_ready:
+            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='control_runs'").fetchone()
+            self._control_table_ready = table is not None
+        return self._control_table_ready
+
     def control_put(self, run_id, document):
         if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
         if not isinstance(document, str):
             raise ValueError('control record must be a JSON string')
-        with self._write() as db:
-            db.execute(_CONTROL_TABLE)
-            db.execute('INSERT OR REPLACE INTO control_runs VALUES (?, ?)', (run_id, document))
+        with self.lock:
+            with self._write() as db:
+                if not self._control_table_ready:
+                    db.execute(_CONTROL_TABLE)
+                db.execute('INSERT OR REPLACE INTO control_runs VALUES (?, ?)', (run_id, document))
+            # Table creation is transactional too. Cache only after COMMIT.
+            self._control_table_ready = True
 
     def control_all(self):
         """Every stored control record as (run_id, JSON text). No table yet is no records."""
         with self.lock:
             self._ensure_open()
-            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                    "AND name='control_runs'").fetchone()
-            if table is None:
+            if not self._has_control_table():
                 return []
             return self.db.execute('SELECT run_id, record FROM control_runs ORDER BY run_id').fetchall()
 
@@ -470,9 +603,7 @@ class Registry:
         """
         with self.lock:
             self._ensure_open()
-            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                    "AND name='control_runs'").fetchone()
-            if table is None:
+            if not self._has_control_table():
                 return False, None
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
@@ -499,9 +630,7 @@ class Registry:
         """
         with self.lock:
             self._ensure_open()
-            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                    "AND name='control_runs'").fetchone()
-            if table is None:
+            if not self._has_control_table():
                 return None
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
@@ -513,8 +642,16 @@ class Registry:
 
     def close(self):
         with self.lock:
-            if not self.closed:
-                self.closed = True
-                if self.db is not None:
-                    self.db.close()
-                    self.db = None
+            if self.closed:
+                return
+            self.closed = True
+            conn, self.db = self.db, None
+            if conn is None:
+                return
+            try:
+                if self._wal_mode:
+                    with suppress(sqlite3.Error):
+                        conn.execute('PRAGMA query_only=OFF')
+                        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            finally:
+                conn.close()

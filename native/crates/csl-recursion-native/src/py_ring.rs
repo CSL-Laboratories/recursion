@@ -6,9 +6,7 @@ use crate::alloc_guard::{ensure_not_forked, private_bytes, try_alloc_bounded, In
 use crate::boundary::{RingControl, RingRecordHeader, ShmView, DATA_OFF};
 use crate::{py_crypto, ring_err, Status, StatusExt, MAX_FRAME_BYTES};
 use csl_ring_verus::{Counters, RingState, KIND_PAD};
-use pyo3::exceptions::{PyBufferError, PyRuntimeError};
-use pyo3::sync::MutexExt;
-use pyo3::{ffi, prelude::*, types::PyBytes};
+use pyo3::{exceptions::{PyBufferError, PyRuntimeError}, ffi, prelude::*, sync::MutexExt, types::PyBytes};
 use std::{collections::VecDeque, ffi::c_int, time::Instant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -18,6 +16,7 @@ const PINS: &str = "E_RING_PIN_LEAK";
 const STALE: &str = "E_RING_STALE_EPOCH";
 const BUSY: &str = "lease released or exported";
 type Frame = (RingRecordHeader, usize, Input);
+type Peek = (RingRecordHeader, usize, Input, u64, u64, u64);
 type Pop = (u64, u64, u16, Py<PyBytes>);
 
 fn heartbeat() -> u64 {
@@ -30,18 +29,12 @@ pub struct NativeSpscRing(Arc<RingCore>);
 struct RingCore(Mutex<RingInner>);
 struct Ticket { start: u64, pinned: bool }
 struct RingInner {
-    pin: Option<Box<PinnedPyBuffer>>,
-    key: Option<Input>,
-    capacity: u64, ring_id: u64,
-    producer: bool, consumer: bool,
-    pending: VecDeque<Ticket>,
-    cursor: u64, seq: u64,
-    active_leases: u64,
+    pin: Option<Box<PinnedPyBuffer>>, key: Option<Input>,
+    capacity: u64, ring_id: u64, producer: bool, consumer: bool,
+    pending: VecDeque<Ticket>, cursor: u64, seq: u64, active_leases: u64,
 }
 
-fn pins(v: &ShmView) -> Status<(u32, u32)> {
-    Ok((v.load_u32_acquire(200).status()?, v.load_u32_acquire(204).status()?))
-}
+fn pins(v: &ShmView) -> Status<(u32, u32)> { Ok((v.load_u32_acquire(200).status()?, v.load_u32_acquire(204).status()?)) }
 
 impl RingCore {
     fn guard(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, RingInner>> {
@@ -53,92 +46,114 @@ impl RingCore {
         let mut inner = self.guard(py)?;
         let result = inner.pin.as_deref().ok_or(BAD).and_then(PinnedPyBuffer::mapping).and_then(|v| f(&mut inner, &v));
         drop(inner);
-        result.map_err(|code| match code {
-            BUSY => PyBufferError::new_err(BUSY),
-            _ => ring_err(py, code, "shared ring"),
-        })
+        result.map_err(|code| if code == BUSY { PyBufferError::new_err(BUSY) } else { ring_err(py, code, "shared ring") })
+    }
+
+    fn seal_failure(&self, py: Python<'_>, error: Option<PyErr>) -> PyErr {
+        let _ = self.access(py, |_, v| v.store_u64_release(208, 2).status());
+        let Some(err) = error else { return ring_err(py, "E_RING_SEAL_DRIFT", "seal set changed"); };
+        if !err.is_instance_of::<pyo3::exceptions::PyOSError>(py) { return err; }
+        let drift = ring_err(py, "E_RING_SEAL_DRIFT", "seal query failed");
+        drift.set_cause(py, Some(err));
+        drift
+    }
+
+    fn take_checked(&self, py: Python<'_>, lease: bool, seal_checker: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Frame>> {
+        loop {
+            let (Some(frame), at) = self.access(py, |r, v| {
+                if !r.consumer || r.pin.is_none() { return Err(BAD); }
+                let result = r.peek(py, v);
+                if matches!(result, Err("E_RING_CRC" | BAD | "E_RING_OVERSIZE" | "E_RING_ROLLBACK")) {
+                    v.store_u64_release(208, 2).status()?;
+                }
+                // Without a callback, keep concurrent callers serialized through commit.
+                let at = (r.cursor, r.seq);
+                if let (None, Ok(Some(f))) = (seal_checker, &result) { r.commit(v, lease, f, at)?; }
+                Ok((result?, at))
+            })? else { return Ok(None); };
+            // Only the private copy crosses the unlocked Python call.
+            if let Some(checker) = seal_checker {
+                match checker.call0().and_then(|res| res.is_truthy()) {
+                    Ok(true) => self.access(py, |r, v| r.commit(v, lease, &frame, at))?,
+                    failure => return Err(self.seal_failure(py, failure.err())),
+                }
+            }
+            let (h, off, body, ..) = frame;
+            if h.kind != KIND_PAD { return Ok(Some((h, off, body))); }
+        }
     }
 }
 
 impl RingInner {
     fn conserved(&self, v: &ShmView) -> Status<()> {
         let (live, prev) = pins(v)?;
-        if u64::from(live) + u64::from(prev) != self.active_leases { return Err(PINS); }
-        Ok(())
+        if u64::from(live) + u64::from(prev) == self.active_leases { Ok(()) } else { Err(PINS) }
     }
 
     fn publish(&mut self, v: &ShmView) -> Status<()> {
-        if self.pending.front().is_some_and(|t| !t.pinned) {
-            while self.pending.front().is_some_and(|t| !t.pinned) { self.pending.pop_front(); }
-            let tail = self.pending.front().map_or(self.cursor, |t| t.start);
-            v.store_u64_release(136, self.seq - self.pending.len() as u64).status()?;
-            v.store_u64_release(152, heartbeat()).status()?;
-            v.store_u64_release(128, tail).status()?;
-        }
-        Ok(())
+        if self.pending.front().is_none_or(|t| t.pinned) { return Ok(()); }
+        while self.pending.front().is_some_and(|t| !t.pinned) { self.pending.pop_front(); }
+        let tail = self.pending.front().map_or(self.cursor, |t| t.start);
+        v.store_u64_release(136, self.seq - self.pending.len() as u64).status()?;
+        v.store_u64_release(152, heartbeat()).status()?;
+        v.store_u64_release(128, tail).status()
     }
 
-    fn take(&mut self, py: Python<'_>, v: &ShmView, lease: bool) -> Status<Option<Frame>> {
-        if !self.consumer || self.pin.is_none() { return Err(BAD); }
-        let result = self.read(py, v, lease);
-        if matches!(result, Err("E_RING_CRC" | BAD | "E_RING_OVERSIZE" | "E_RING_ROLLBACK")) {
-            v.store_u64_release(208, 2).status()?;
-        }
-        result
-    }
-
-    fn read(&mut self, py: Python<'_>, v: &ShmView, lease: bool) -> Status<Option<Frame>> {
+    fn position(&self, v: &ShmView) -> Status<(u64, u64)> {
         if v.load_u64_acquire(208).status()? > 1 { return Err("E_RING_DEAD"); }
         self.conserved(v)?;
         let tail = v.load_u64_acquire(128).status()?;
-        if self.pending.is_empty() {
-            (self.cursor, self.seq) = (tail, v.load_u64_acquire(136).status()?);
-        } else if self.pending.front().is_some_and(|t| t.start != tail) { return Err(BAD); }
-        loop {
-            let head = v.load_u64_acquire(64).status()?;
-            if (head | self.cursor) & 63 != 0 { return Err(BAD); }
-            if head == self.cursor { return Ok(None); }
-            let pos = self.cursor & (self.capacity - 1);
-            let start = DATA_OFF + pos as usize;
-            let bytes = v.copy_out(start, 32).status()?;
-            let h = RingRecordHeader::unpack_raw(&bytes).status()?;
-            let len = 32 + h.payload_len as usize + 32 * usize::from(h.rflags & 1);
-            let total = len.next_multiple_of(64) as u64;
-            if !(total..=self.capacity).contains(&head.checked_sub(self.cursor).ok_or(BAD)?)
-                || pos + total > self.capacity { return Err(BAD); }
-            let body = if len - 32 <= MAX_FRAME_BYTES {
-                Input::Heap(v.copy_out(start + 32, len - 32).status()?)
-            } else {
-                Input::large_body(v, start + 32, len - 32)?
-            };
-            let crc = || py_crypto::check_crc(&bytes[..24], &body, h.crc);
-            if body.len() > 4096 { py.detach(crc)?; } else { crc()?; }
-            if h.reserved != 0 || h.seq != self.seq || h.seq == u64::MAX { return Err(BAD); }
-            if !matches!(h.kind, 1 | 2 | KIND_PAD) { return Err("E_RING_BAD_KIND"); }
-            if h.rflags != u16::from(self.key.is_some()) { return Err("E_RING_BAD_FLAGS"); }
-            if h.epoch <= v.load_u64_acquire(192).status()? || h.epoch > v.load_u64_acquire(80).status()? {
-                return Err(STALE);
-            }
-            if h.kind == KIND_PAD && pos + len as u64 != self.capacity { return Err(BAD); }
-            if let Some(key) = self.key.as_deref() {
-                let id = self.ring_id;
-                let mac = || py_crypto::check_mac(key, id, &bytes[..24], &body, h.payload_len as usize);
-                if body.len() > 4096 { py.detach(mac)?; } else { mac()?; }
-            }
-            let pinned = lease && h.kind != KIND_PAD;
-            self.pending.try_reserve(1).map_err(|_| "E_ALLOC_BOUND")?;
-            if pinned {
-                if h.epoch != v.load_u64_acquire(144).status()? { return Err("E_LEASE_STALE_EPOCH"); }
-                let live = v.load_u32_acquire(200).status()?.checked_add(1).ok_or(PINS)?;
-                v.store_u32_release(200, live).status()?;
-                self.active_leases += 1;
-            }
-            self.pending.push_back(Ticket { start: self.cursor, pinned });
-            self.cursor += total;
-            self.seq += 1;
-            self.publish(v)?;
-            if h.kind != KIND_PAD { return Ok(Some((h, start + 32, body))); }
+        // When idle, sample the mapped position without changing the cached cursor.
+        let Some(first) = self.pending.front() else { return Ok((tail, v.load_u64_acquire(136).status()?)); };
+        if first.start != tail { return Err(BAD); }
+        Ok((self.cursor, self.seq))
+    }
+
+    fn peek(&self, py: Python<'_>, v: &ShmView) -> Status<Option<Peek>> {
+        let (cursor, seq) = self.position(v)?;
+        let head = v.load_u64_acquire(64).status()?;
+        if (head | cursor) & 63 != 0 { return Err(BAD); }
+        if head == cursor { return Ok(None); }
+        let pos = cursor & (self.capacity - 1);
+        let start = DATA_OFF + pos as usize;
+        let bytes = v.copy_out(start, 32).status()?;
+        let h = RingRecordHeader::unpack_raw(&bytes).status()?;
+        let len = 32 + h.payload_len as usize + 32 * usize::from(h.rflags & 1);
+        let total = len.next_multiple_of(64) as u64;
+        if !(total..=self.capacity).contains(&head.checked_sub(cursor).ok_or(BAD)?)
+            || pos + total > self.capacity { return Err(BAD); }
+        let body = if len - 32 <= MAX_FRAME_BYTES { Input::Heap(v.copy_out(start + 32, len - 32).status()?) }
+                   else { Input::large_body(v, start + 32, len - 32)? };
+        let crc = || py_crypto::check_crc(&bytes[..24], &body, h.crc);
+        if body.len() > 4096 { py.detach(crc)?; } else { crc()?; }
+        if h.reserved != 0 || h.seq != seq || h.seq == u64::MAX { return Err(BAD); }
+        if !matches!(h.kind, 1 | 2 | KIND_PAD) { return Err("E_RING_BAD_KIND"); }
+        if h.rflags != u16::from(self.key.is_some()) { return Err("E_RING_BAD_FLAGS"); }
+        if h.epoch <= v.load_u64_acquire(192).status()? || h.epoch > v.load_u64_acquire(80).status()? { return Err(STALE); }
+        if h.kind == KIND_PAD && pos + len as u64 != self.capacity { return Err(BAD); }
+        if let Some(key) = self.key.as_deref() {
+            let id = self.ring_id;
+            let mac = || py_crypto::check_mac(key, id, &bytes[..24], &body, h.payload_len as usize);
+            if body.len() > 4096 { py.detach(mac)?; } else { mac()?; }
         }
+        Ok(Some((h, start + 32, body, total, cursor, seq)))
+    }
+
+    fn commit(&mut self, v: &ShmView, lease: bool, frame: &Peek, at: (u64, u64)) -> Status<()> {
+        let (h, _, _, total, cursor, seq) = *frame;
+        if !self.consumer || self.pin.is_none() || (self.cursor, self.seq) != at { return Err(BAD); }
+        if self.position(v)? != (cursor, seq) { return Err(BAD); }
+        let pinned = lease && h.kind != KIND_PAD;
+        self.pending.try_reserve(1).map_err(|_| "E_ALLOC_BOUND")?;
+        if pinned {
+            if h.epoch != v.load_u64_acquire(144).status()? { return Err("E_LEASE_STALE_EPOCH"); }
+            let live = v.load_u32_acquire(200).status()?.checked_add(1).ok_or(PINS)?;
+            v.store_u32_release(200, live).status()?;
+            self.active_leases += 1;
+        }
+        self.pending.push_back(Ticket { start: cursor, pinned });
+        (self.cursor, self.seq) = (cursor + total, seq + 1);
+        self.publish(v)
     }
 }
 
@@ -153,16 +168,13 @@ impl NativeSpscRing {
         let admit = || -> Status<RingInner> {
             let v = pin.mapping()?;
             let ctrl = RingControl::decode(&v.copy_out(0, 256).status()?).status()?;
-            if !matches!(role, "producer" | "consumer" | "both") || v.map_len() != DATA_OFF + ctrl.data_len as usize {
-                return Err("E_SHM_BAD_HEADER");
-            }
-            if (ctrl.flags & 1 != 0) != key.is_some() || key.as_ref().is_some_and(|k| k.len() != 32) {
-                return Err("E_RING_MAC_UNAVAILABLE");
-            }
-            Ok(RingInner {
-                pin: Some(pin), key, capacity: ctrl.data_len, ring_id: ctrl.ring_id,
-                producer: role != "consumer", consumer: role != "producer",
-                pending: VecDeque::new(), cursor: ctrl.consumer[0], seq: ctrl.consumer[1],
+            if !matches!(role, "producer" | "consumer" | "both")
+                || v.map_len() != DATA_OFF + ctrl.data_len as usize { return Err("E_SHM_BAD_HEADER"); }
+            if (ctrl.flags & 1 != 0) != key.is_some()
+                || key.as_ref().is_some_and(|k| k.len() != 32) { return Err("E_RING_MAC_UNAVAILABLE"); }
+            Ok(RingInner { pin: Some(pin), key, capacity: ctrl.data_len, ring_id: ctrl.ring_id,
+                producer: role != "consumer", consumer: role != "producer", pending: VecDeque::new(),
+                cursor: ctrl.consumer[0], seq: ctrl.consumer[1],
                 active_leases: u64::from(ctrl.pins_live) + u64::from(ctrl.pins_prev),
             })
         };
@@ -177,14 +189,11 @@ impl NativeSpscRing {
         self.0.access(py, |r, v| {
             if v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
             let epoch = v.load_u64_acquire(80).status()?;
-            let counts = Counters {
-                head: v.load_u64_acquire(64).status()?, tail: v.load_u64_acquire(128).status()?,
-                prod_seq: v.load_u64_acquire(72).status()?, prod_epoch: epoch, ..Counters::default()
-            };
+            let counts = Counters { head: v.load_u64_acquire(64).status()?, tail: v.load_u64_acquire(128).status()?,
+                prod_seq: v.load_u64_acquire(72).status()?, prod_epoch: epoch, ..Counters::default() };
             let Some(plan) = RingState::plan(r.capacity, counts, body.len(), r.key.is_some()).status()?
                 else { return Ok(None); };
-            let key = r.key.as_deref();
-            let id = r.ring_id;
+            let (key, id) = (r.key.as_deref(), r.ring_id);
             let write = |off: u64, k, s, data: &[u8]| -> Status<()> {
                 let seal = || py_crypto::seal(key, id, k, s, epoch, data);
                 let frame = if data.len() > 4096 { py.detach(seal)? } else { seal()? };
@@ -202,17 +211,18 @@ impl NativeSpscRing {
         })
     }
 
-    fn try_pop(&self, py: Python<'_>) -> PyResult<Option<Pop>> {
-        let frame = self.0.access(py, |r, v| r.take(py, v, false))?;
+    #[pyo3(signature = (seal_checker=None))]
+    fn try_pop(&self, py: Python<'_>, seal_checker: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Pop>> {
+        let frame = self.0.take_checked(py, false, seal_checker)?;
         Ok(frame.map(|(h, _, bytes)| (h.seq, h.epoch, h.kind,
             PyBytes::new(py, &bytes[..h.payload_len as usize]).unbind())))
     }
 
-    fn pop_lease(&self, py: Python<'_>) -> PyResult<Option<NativeLease>> {
-        let frame = self.0.access(py, |r, v| r.take(py, v, true))?;
+    #[pyo3(signature = (seal_checker=None))]
+    fn pop_lease(&self, py: Python<'_>, seal_checker: Option<&Bound<'_, PyAny>>) -> PyResult<Option<NativeLease>> {
+        let frame = self.0.take_checked(py, true, seal_checker)?;
         Ok(frame.map(|(h, payload_off, _)| NativeLease {
-            core: self.0.clone(), seq: h.seq, epoch: h.epoch, kind: h.kind,
-            payload_off, payload_len: h.payload_len as usize,
+            core: self.0.clone(), seq: h.seq, epoch: h.epoch, kind: h.kind, payload_off, payload_len: h.payload_len as usize,
             released: AtomicBool::new(false), active_exports: AtomicUsize::new(0),
         }))
     }
@@ -222,8 +232,7 @@ impl NativeSpscRing {
     }
     fn pins(&self, py: Python<'_>) -> PyResult<(u32, u32)> { self.0.access(py, |_, v| pins(v)) }
     fn advance_epoch(&self, py: Python<'_>) -> PyResult<u64> {
-        let producer = self.0.guard(py)?.producer;
-        if producer { self.advance_prod_epoch(py) } else { self.advance_cons_epoch(py) }
+        if self.0.guard(py)?.producer { self.advance_prod_epoch(py) } else { self.advance_cons_epoch(py) }
     }
     fn advance_prod_epoch(&self, py: Python<'_>) -> PyResult<u64> {
         self.0.access(py, |r, v| {
@@ -272,12 +281,9 @@ impl NativeSpscRing {
 #[pyclass(frozen)]
 pub struct NativeLease {
     core: Arc<RingCore>,
-    #[pyo3(get)] seq: u64,
-    #[pyo3(get)] epoch: u64,
-    #[pyo3(get)] kind: u16,
+    #[pyo3(get)] seq: u64, #[pyo3(get)] epoch: u64, #[pyo3(get)] kind: u16,
     payload_off: usize, payload_len: usize,
-    released: AtomicBool,
-    active_exports: AtomicUsize,
+    released: AtomicBool, active_exports: AtomicUsize,
 }
 
 #[pymethods]
@@ -306,8 +312,7 @@ impl NativeLease {
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf }
     fn __exit__(&self, py: Python<'_>, _exc_type: &Bound<'_, PyAny>, _exc_val: &Bound<'_, PyAny>,
                 _exc_tb: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.release(py)?;
-        Ok(false)
+        self.release(py).map(|()| false)
     }
     unsafe fn __getbuffer__(slf: Bound<'_, Self>, view: *mut ffi::Py_buffer, flags: c_int) -> PyResult<()> {
         let lease = slf.get();
@@ -330,9 +335,7 @@ impl NativeLease {
         }
         Ok(())
     }
-    unsafe fn __releasebuffer__(slf: Bound<'_, Self>, _view: *mut ffi::Py_buffer) {
-        slf.get().active_exports.fetch_sub(1, SeqCst);
-    }
+    unsafe fn __releasebuffer__(slf: Bound<'_, Self>, _view: *mut ffi::Py_buffer) { slf.get().active_exports.fetch_sub(1, SeqCst); }
 }
 
 impl Drop for NativeLease {

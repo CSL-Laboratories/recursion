@@ -309,7 +309,7 @@ def mutate(source: str, mutant: Mutant) -> str:
     if len(hits) != 1:
         raise ValueError(f"{mutant.id}: the line occurs {len(hits)} times in {mutant.path}, not once")
     line = lines[hits[0]]
-    lines[hits[0]] = line[:len(line) - len(line.lstrip())] + mutant.new
+    lines[hits[0]] = line[:len(line) - len(line.lstrip())] + mutant.new + ("\r" if line.endswith("\r") else "")
     return "\n".join(lines)
 
 

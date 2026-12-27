@@ -425,11 +425,19 @@ class ShmRing:
             _commit(commit, self._read_commit)
             if not self._native:
                 return self._take_python(lease)
-            item = self._native.pop_lease() if lease else self._native.try_pop()
+            args = (self.seal_checker,) if self.seal_checker is not None else ()
+            item = self._native.pop_lease(*args) if lease else self._native.try_pop(*args)
             if item is None:
                 return None
             if lease:
-                return RingLease(self, memoryview(item), item.seq, item.epoch, item.kind, item)
+                try:
+                    return RingLease(self, memoryview(item), item.seq, item.epoch, item.kind, item)
+                except BaseException as exc:
+                    try:
+                        item.release()
+                    except BaseException as cleanup:
+                        exc.add_note(f"Native lease cleanup failed: {type(cleanup).__name__}")
+                    raise
             seq, epoch, kind, data = item if len(item) == 4 else (item[0], self.cons_epoch, *item[1:])
             return RingRecord(data, seq, epoch, kind)
         except ShmRingError as err:
@@ -453,7 +461,11 @@ class ShmRing:
                         raise
                     raise ShmRingError("E_RING_CRC", "unstable copy") from exc
             data, seq, epoch, kind, total = fields
-            _check_seals(self.seal_checker)
+            try:
+                _check_seals(self.seal_checker)
+            except BaseException:
+                self._words[26] = STATE_DEAD
+                raise
             pin = None
             if lease and kind != KIND_PAD:
                 _require(epoch == self.cons_epoch, "E_LEASE_STALE_EPOCH", "consumer epoch")
@@ -482,14 +494,6 @@ class ShmRing:
             item = self._take(lease, commit)
             if item is None:
                 return None
-            if self._native:
-                try:
-                    _check_seals(self.seal_checker)
-                except ShmRingError:
-                    self._words[26] = STATE_DEAD
-                    if lease:
-                        item._native.release()
-                    raise
             if lease:
                 self.pins_issued += 1
             if commit is not None:

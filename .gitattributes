@@ -25,3 +25,9 @@ desktop/tests/_cdp_driver.mjs text eol=lf
 AGENTS.md text eol=lf
 CLAUDE.md text eol=lf
 docs/AGENT-GOVERNANCE.md text eol=lf
+
+# eval/FROZEN.sha256 pins the raw bytes of the protocol and analysis files, so no CRLF checkout.
+eval/FROZEN.sha256 text eol=lf
+eval/PROTOCOL.md text eol=lf
+eval/analyze.py text eol=lf
+eval/passk.py text eol=lf

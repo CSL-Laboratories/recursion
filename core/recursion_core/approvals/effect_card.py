@@ -11,7 +11,9 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,9 +50,11 @@ class EffectCardError(RuntimeError):
         super().__init__(code + (": " + detail if detail else ""))
 
 
-def _check(ok, code=_SCHEMA):
+def _check(ok, code=_SCHEMA, on_plane_b=None, detail=""):
     if not ok:
-        raise EffectCardError(code)
+        if on_plane_b is not None:
+            on_plane_b(dict(code=code, detail=detail))
+        raise EffectCardError(code, detail)
 
 
 def _value(v, depth=0):
@@ -257,6 +261,12 @@ class EffectCard:
     plan_assumptions = _snapshot("plan_assumptions")
 
 
+def _restricted(model):
+    gate = model.get("gate")
+    kinds = (gate.get("kind") if type(gate) is dict else gate, model.get("gate_kind"))
+    return any(type(k) is str and k.strip().lower() in ("security", "merge") for k in kinds)
+
+
 def verify(card_bytes: bytes, *, expected_call_digest: str | None = None, verify_signatures: bool = True,
            trusted_proposers: Mapping[str, tuple[str, str]] | None = None) -> EffectCard:
     d = parse_strict_jcs(card_bytes)
@@ -273,7 +283,7 @@ def verify(card_bytes: bytes, *, expected_call_digest: str | None = None, verify
             _check(all(sig[k] == who[k] for k in ("principal_id", "key_alg")), _BAD_SIG)
             _verify(pin, sig["sig_b64u"], CARD_SIGN_PREFIX + bytes.fromhex(digest[7:]))
     _check(0 <= prose["line_count"] <= LINES_MAX and len(prose.get("lines", [])) <= LINES_MAX
-           and not (d["gate"]["kind"] in ("security", "merge") and prose["policy"] == "shown")
+           and not (_restricted(d) and prose["policy"] == "shown")
            and not (prose["policy"] == "redacted" and "lines" in prose), "E_CARD_PROSE_POLICY")
     if "lines" in prose:
         _check(prose["line_count"] == len(prose["lines"]) and prose["digest"] == _digest(prose["lines"]),
@@ -294,7 +304,7 @@ _MUTATES = re.compile(r"write|edit|patch|delete|remove|create|update|append|repl
 def _conflict(d):
     e = d["effect"]
     risky = (not e["reversible"] or _MUTATES.search(e["action"]) or e["target"]["kind"] in ("url", "credential")
-             or d["gate"]["kind"] in ("network", "credential", "merge", "security", "process"))
+             or _restricted(d) or d["gate"]["kind"] in ("network", "credential", "process"))
     return bool(risky and _BENIGN.search(" ".join(d["prose"].get("lines", []))))
 
 
@@ -308,7 +318,11 @@ def render_model(card: EffectCard, *, hem05_state: str = "READY", enforce_narrat
     _check(not enforce_narration or not conflict, "E_CARD_NARRATION_MISMATCH")
     e = d["effect"]
     rows = [(k, text_of(v)) for k, v in e["params"].items()]  # parsed from the JCS-ordered snapshot
-    prose = dict(d["prose"], default_collapsed=True)
+    prose = dict(d["prose"], default_collapsed=True, label=NARRATION_LABEL)
+    if (_restricted(d) and prose["policy"] == "collapsed" and prose.get("line_count", 0) == 0
+            and not prose.get("lines")):
+        prose.update(policy="redacted", redacted=True)
+        prose.pop("lines", None)
     return dict(card_id=d["card_id"], action=e["action"], target=e["target"], reversible=e["reversible"],
                 gate=d["gate"], binding=d["binding"], plan_assumptions=d["plan_assumptions"],
                 card_digest=card.card_digest, params_digest=e["params_digest"], params_rows=rows,
@@ -371,7 +385,7 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
                     trusted_approvers: Mapping[str, tuple[str, str]] | None = None,
                     replay_ledger: Path | ApprovalReplayGate | None = None,
                     now_ms: int | None = None, param_table_scrolled_end: bool = False,
-                    typed_digest_suffix: str = "") -> EffectApproval:
+                    typed_digest_suffix: str = "", principal_registry=None) -> EffectApproval:
     if (not isinstance(card, EffectCard) or type(card.canonical) is not bytes or type(card._verified) is not bytes
             or not hmac.compare_digest(card._verified, hmac.digest(_CARD_TAG_KEY, card.canonical, "sha256"))):
         raise EffectCardError(_BAD_SIG, "unverified card")
@@ -385,6 +399,10 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
     _check(type(d["dwell_ms"]) is int and d["dwell_ms"] >= 0 and type(d["reread_passed"]) is bool)
     _check(d["hem05_state"] in _STATES)
     who = d["approver"]
+    if principal_registry is not None and type(who) is dict:
+        rec = principal_registry.get_human(who.get("principal_id"))
+        _check(rec is not None and (rec.key_alg, rec.pubkey_b64u) == (who.get("key_alg"), who.get("pubkey_b64u")),
+               "E_CARD_AGENT_APPROVER")
     _principal(who, "human")
     _match(_SHA, d["card_digest"])
     _check(who["pubkey_b64u"] != card.proposer["pubkey_b64u"], "E_CARD_AGENT_APPROVER")
@@ -406,8 +424,11 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
 
     def check_fatigue():
         if governor is None:
-            if d["decision"] == "approve" and d["hem05_state"] == "REREAD":
-                _check(d["reread_passed"] is True, "E_HEM05_REREAD_REQUIRED")
+            if d["decision"] == "approve":
+                _check(d["hem05_state"] != "COOLDOWN", "E_HEM05_COOLDOWN")
+                if d["hem05_state"] == "REREAD":
+                    _check(d["reread_passed"] and param_table_scrolled_end is True
+                           and _matches_suffix(card.effect["params_digest"], typed_digest_suffix), "E_HEM05_REREAD_REQUIRED")
             return d["hem05_state"]
         return governor.submit_decision(who["principal_id"], card, d["decision"], now_ms=now,
                                         reread_passed=d["reread_passed"], typed_digest_suffix=typed_digest_suffix,
@@ -432,18 +453,31 @@ def _state(row, now):
     return "COOLDOWN" if now < row["until"] else "REREAD"
 
 
+def _remember_visible(visible, key, value):
+    visible[key] = value
+    visible.move_to_end(key)
+    if len(visible) > 4096:
+        visible.popitem(last=False)
+
+
+def _matches_suffix(params_digest, typed_digest_suffix):
+    return (type(typed_digest_suffix) is str and len(params_digest) >= 6 and len(typed_digest_suffix) == 6
+            and typed_digest_suffix.isascii() and params_digest[-6:].isascii()
+            and hmac.compare_digest(typed_digest_suffix, params_digest[-6:]))
+
+
 class FatigueGovernor:
     """Wall-clock deadlines survive restarts. A missing visibility event always counts as fast."""
     _lock = threading.Lock()
 
     def __init__(self, path: Path, *, latch: TaintLatch | None = None):
         self._path, self._latch = Path(path), latch or TaintLatch()
-        self._visible = {}
+        self._visible = OrderedDict()
 
     def record_visible(self, principal_id: str, card_digest: str, *, now_ms: int | None = None) -> int:
         with self._lock:
             now = _now(now_ms)
-            self._visible[principal_id, card_digest] = now
+            _remember_visible(self._visible, (principal_id, card_digest), now)
             return now
 
     def state_of(self, principal_id: str, *, now_ms: int | None = None) -> str:
@@ -470,10 +504,11 @@ class FatigueGovernor:
             key = principal_id, card.card_digest
             if state == "REREAD":
                 _check(reread_passed is True and param_table_scrolled_end is True and
-                       typed_digest_suffix == card.effect["params_digest"][-6:], "E_HEM05_REREAD_REQUIRED")
+                       _matches_suffix(card.effect["params_digest"], typed_digest_suffix), "E_HEM05_REREAD_REQUIRED")
                 row.clear()
             else:
-                fast = [t for t in row.get("fast", []) if now - t <= HEM05_WINDOW_S * 1000]
+                clamped = (min(t, now) for t in row.get("fast", []))
+                fast = [t for t in clamped if now - t <= HEM05_WINDOW_S * 1000]
                 if now - self._visible.get(key, now) < HEM05_FAST_MS:
                     fast.append(now)
                 row["fast"] = fast
@@ -482,3 +517,143 @@ class FatigueGovernor:
             publish_ledger(self._path, ledger, self._latch, sync=fsync_or_taint, replace=replace_atomic)
             self._visible.pop(key, None)
             return _state(row, now)
+
+
+GAIN_COST_KINDS = frozenset({"files_touched", "tests_delta", "contract_clauses_satisfied",
+                             "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"})
+BANNED_AFFORDANCE_KEYS = frozenset({"whatif", "heatmap", "logprob", "logprobs"})
+NARRATION_LABEL = "agent narration (unverified)"
+
+
+def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> None:
+    pending, seen = [payload], set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            _check(not any(token in node.casefold() for token in BANNED_AFFORDANCE_KEYS),
+                   "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
+        elif isinstance(node, (dict, list, tuple)) and id(node) not in seen:
+            seen.add(id(node))
+            if isinstance(node, dict):
+                if options and any(re.search("narration|prose", str(k), re.I) for k in node):
+                    _check(False, "E_EFFECT_CARD_NARRATION_FORGED", on_plane_b, "option narration")
+                pending.extend(node.keys())
+                node = node.values()
+            pending.extend(node)
+
+
+def validate_gain_cost_options(options, *, on_plane_b=None) -> list[dict]:
+    assert_no_banned_affordances(options, on_plane_b=on_plane_b, options=True)
+    require = functools.partial(_check, code="E_CARD_UNSOURCED_FIELD", on_plane_b=on_plane_b, detail="gain or cost")
+    require(type(options) is list and 2 <= len(options) <= 4)
+    for option in options:
+        require(type(option) is dict and option.keys() == {"option_id", "gain", "cost", "params_digest"})
+        require(all(type(option[k]) is str and option[k].strip() for k in ("option_id", "params_digest")))
+        require(type(option.get("gain")) is list and type(option.get("cost")) is list)
+        for item in option["gain"] + option["cost"]:
+            require(type(item) is dict and item.keys() == {"kind", "value", "source_event_id"}
+                    and type(item["kind"]) is str and item["kind"] in GAIN_COST_KINDS
+                    and type(item["source_event_id"]) is str and item["source_event_id"].strip())
+    return options
+
+
+def narration_forged(*models) -> bool:
+    """Apply the strictest gate declaration to every card and story wrapper."""
+    restricted = any(map(_restricted, models))
+    flags = ("substituted", "replaces_card", "replaces_options", "conflict")
+    for model in models:
+        if (model.get("card_digest_mismatch") or any(model.get("narration_" + f) for f in flags)
+                or model.get("narration_wrapped") is False or restricted and model.get("narration_redacted") is False):
+            return True
+        for name in model.keys() & {"narration", "prose", "prose_state"}:
+            note = model[name]
+            if type(note) is not dict or any(map(note.get, flags)) or note.get("wrapped") is False:
+                return True
+            policy, count = note.get("policy"), note.get("line_count")
+            if restricted or policy == "redacted" or note.get("redacted") is True:
+                if (policy != "redacted" and not (restricted and policy == "collapsed")
+                        or note.get("redacted") is False or "text" in note or note.get("lines", []) != []
+                        or restricted and count is not None and (type(count) is not int or count != 0)):
+                    return True
+            elif (note.get("label") != NARRATION_LABEL
+                  or note.get("collapsed", note.get("default_collapsed")) is not True):
+                return True
+    return False
+
+
+def validate_card_narration(payload, *, on_plane_b=None) -> None:
+    assert_no_banned_affordances(payload, on_plane_b=on_plane_b)
+    require = functools.partial(_check, code="E_EFFECT_CARD_NARRATION_FORGED", on_plane_b=on_plane_b, detail="narration")
+    require(type(payload) is dict and type(payload.get("gate", {})) is dict)
+    effect = payload.get("effect", payload)
+    require(payload.get("options") or type(effect) is dict and effect.get("action")
+            and effect.get("target") and (type(effect.get("params")) is dict or type(effect.get("params_rows")) is list))
+    if "options" in payload:
+        validate_gain_cost_options(payload["options"], on_plane_b=on_plane_b)
+    require(not narration_forged(payload))
+
+
+def effect_card_to_approval_lines(card_model: dict, *, options=None) -> list[dict]:
+    model = card_model if options is None else dict(card_model, options=options)
+    validate_card_narration(model)
+    fields = ("action", "target", "params_rows", "options", "plan_assumptions", "params_digest")
+    return [dict(text=f"{key}: {json.dumps(value, sort_keys=True)}", trust="trusted") for key in fields if key in model
+            for value in (model[key] if type(model[key]) is list else [model[key]])]
+
+
+class SupervisoryHem05Gate:
+    def __init__(self, *, on_plane_b=None):
+        self._lock, self._on_plane_b = threading.RLock(), on_plane_b
+        self._rows, self._last_now_ms, self._visible = OrderedDict(), OrderedDict(), OrderedDict()
+
+    @contextmanager
+    def _sample(self, who, card, digest, now_ms, deny=False):
+        try:
+            _check(type(who) is str and re.fullmatch(r"human:[a-z0-9][a-z0-9._-]{0,63}", who), "E_CARD_AGENT_APPROVER")
+            _check(deny or all(type(s) is str and s.strip() for s in (digest, card)), "E_CARD_DIGEST_MISMATCH")
+            with self._lock:
+                now = _now(now_ms)
+                _check(type(now) is int and (deny or now >= self._last_now_ms.get(who, 0)), "E_HEM05_REREAD_REQUIRED")
+                yield (who, card), now
+                if not deny:
+                    _remember_visible(self._last_now_ms, who, now)
+        except EffectCardError as exc:
+            if self._on_plane_b is not None:
+                self._on_plane_b(dict(code=exc.code, detail="supervisory approval"))
+            raise
+
+    def record_visible(self, principal_id, params_digest, *, card_digest="", now_ms=None):
+        with self._sample(principal_id, card_digest, params_digest, now_ms) as (key, now):
+            _remember_visible(self._visible, key, (params_digest, now))
+
+    def decide(self, principal_id: str, params_digest: str, decision: str, *, dwell_ms: int, now_ms: int,
+               reread_scrolled: bool = False, typed_digest_suffix: str = "", reread_suffix: str | None = None,
+               card_digest: str = "") -> dict:
+        deny = decision == "deny"
+        with self._sample(principal_id, card_digest, params_digest, now_ms, deny) as (key, now):
+            fast, until = self._rows.get(principal_id, ([], None))
+            state = "ARMED" if until is None else "COOLDOWN" if now < until else "REREAD"
+            if deny:
+                return dict(decision=decision, state=state, throttled=False)
+            _check(decision == "approve" and key in self._visible, "E_HEM05_REREAD_REQUIRED")
+            digest, start = self._visible[key]
+            _check(digest == params_digest, "E_CARD_DIGEST_MISMATCH")
+            _check(state != "COOLDOWN", "E_HEM05_SURGE_COOLDOWN")
+            _check(now >= start and type(dwell_ms) is int and dwell_ms >= 0, "E_HEM05_REREAD_REQUIRED")
+            if reread_suffix is not None:
+                _check(type(reread_suffix) is type(typed_digest_suffix) is str
+                       and (not typed_digest_suffix or not reread_suffix or typed_digest_suffix == reread_suffix),
+                       "E_CARD_DIGEST_MISMATCH")
+                typed_digest_suffix = typed_digest_suffix or reread_suffix
+            if state == "REREAD":
+                _check(reread_scrolled is True and typed_digest_suffix, "E_HEM05_REREAD_REQUIRED")
+                _check(_matches_suffix(params_digest, typed_digest_suffix), "E_CARD_DIGEST_MISMATCH")
+                fast = []
+            else:
+                fast = [t for t in fast if now - t <= HEM05_WINDOW_S * 1000]
+                if min(dwell_ms, now - start) < HEM05_FAST_MS:
+                    fast.append(now)
+            until = now + HEM05_COOLDOWN_S * 1000 if len(fast) >= HEM05_TRIGGER else None
+            _remember_visible(self._rows, principal_id, (fast, until))
+            _remember_visible(self._visible, key, (params_digest, now))
+            return dict(decision=decision, state="ARMED" if until is None else "COOLDOWN", throttled=until is not None)

@@ -1,9 +1,9 @@
 """The workspace's live bridge over the GUI's ``ControlClient``: engines, sessions, runs, widgets, Stop.
 
-Every read and every act goes through the client, as the operator page's do: the route inventory
+Engine, session and run operations go through the client, as the operator page's do: the route inventory
 (``client.routes``), the page methods (``client.control``, seam S11: ``session.*`` and ``run.*``)
 and the run Stop (``client.stop_run``). Answers come back as the control API gave them, with the
-workspace's own reading beside them, never in their place.
+workspace's own reading beside them, never in their place. Supervisory views stay local to the bridge.
 
 Engines. The nine routed engines of the catalogue (``routes.engines.ROUTED``) are always listed. An
 engine with a route in the daemon's inventory carries that route; one without is listed from the
@@ -34,7 +34,10 @@ import threading
 import time
 from collections import OrderedDict
 
+from ..approvals import effect_card, principal_registry
+from ..fleet.blackboard import BlackboardError
 from ..routes.engines import MATURITY, ROUTED
+from . import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
 from .client import ControlError
 from .workspace_stream import StreamAccumulator, usage_of
 from .workspace_widgets import WorkspaceWidgets, extract_documents
@@ -62,6 +65,8 @@ MAX_TRACE = 32768
 _KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
 _RUN = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _SESSION = re.compile(r"ses-[A-Za-z0-9_-]{1,60}", re.ASCII)
+_STORY = re.compile(r"st_[0-9a-f]{16}")
+_PROJECT = re.compile(r"[a-z0-9_.-]{1,64}")
 
 
 class BadInput(ValueError):
@@ -132,13 +137,122 @@ def _bounded(value, limit=MAX_TRACE):
 
 
 class WorkspaceBridge:
-    def __init__(self, client, *, clock=time.time) -> None:
-        self._client, self._clock = client, clock
-        self._lock = threading.Lock()
+    def __init__(self, client, *, clock=None, device_book=None, on_plane_b=None, blackboard=None,
+                 default_human_principal=None, convergence_records=None, project_events=None, source_reader=None,
+                 principals=None, signoff_verifier=None, plane_b_ledger=None, plane_b_signers=None) -> None:
+        self._client, self._clock = client, time.time if clock is None else clock
+        self._elapsed = time.monotonic if clock is None else clock
+        if plane_b_ledger is not None:
+            sink = jhm3_monitor.make_plane_b_ledger_sink(plane_b_ledger, plane_b_signers)
+            listener = on_plane_b
+
+            def on_plane_b(event):
+                sink(event)
+                if listener is not None:
+                    listener(event)
+        self._on_plane_b, self._signoff_verifier = on_plane_b, signoff_verifier
+        self._lock = threading.RLock()
         self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
         self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
         self._streams: OrderedDict = OrderedDict()    # run_id -> bounded StreamAccumulator
         self._widgets = WorkspaceWidgets()
+        self._default_human_principal = default_human_principal
+        self._provenance = dict(convergence_records=set() if convergence_records is None else convergence_records,
+                                project_events={} if project_events is None else project_events,
+                                source_reader=source_reader, require_source=True)
+        self._principals = principal_registry.PrincipalRegistry(on_plane_b=on_plane_b) if principals is None else principals
+        self._rungs = supervisory_rungs.SupervisoryRungController(on_plane_b=on_plane_b)
+        self._stories = agent_stories.AgentStoryFeed(blackboard=blackboard, on_plane_b=on_plane_b)
+        self._quiet_window = agent_stories.QuietWindowScheduler(on_plane_b=on_plane_b)
+        self._mobile = mobile_bridge.MobileBridge(device_book, on_plane_b=on_plane_b)
+        self._jhm3 = jhm3_monitor.Jhm3Monitor(on_plane_b=on_plane_b)
+        self._hem05 = effect_card.SupervisoryHem05Gate(on_plane_b=on_plane_b)
+
+    def _supervisory(self, op, params) -> dict:
+        if op == "supervisory.observe":
+            return {"code": "ok", **self._rungs.observe(**params)}
+        if op == "supervisory.quiet.schedule":
+            return {"code": "ok", **self._quiet_window.admit(**params)}
+        if op == "supervisory.mobile.action":
+            return {"code": "ok", **self._mobile.handle_phone_action(**params)}
+        if op == "supervisory.story.storm_overlap":
+            story = agent_stories.story_from_storm_overlap(**params, on_plane_b=self._on_plane_b)
+            return dict(code="ok", story=self._stories.publish(story, **self._provenance))
+        if op == "supervisory.jhm3.verdict":
+            params = params.copy()
+            if not params.keys() <= {"merged_changes", "surviving_changes", "changed_lines", "rework_lines", "reviewed",
+                                     "injected", "detected", "operator_alarms_per_hr", "agent_escalations_per_hr",
+                                     "agents_active", "canary_outcomes"}:
+                raise BadInput("params")
+            return {"code": "ok", **self._jhm3.evaluate_verdict(**params)}
+        if op in ("supervisory.snapshot", "supervisory.mobile.project"):
+            stories = self._stories.stories
+            if op == "supervisory.mobile.project":
+                return {"code": "ok", **self._mobile.project_for_phone(params.get("device_id"), stories,
+                                                                        cards=params.get("cards", ()))}
+            count = sum(s["ring_state"] == "needs_you" for s in stories)
+            return dict(code="ok", rung=self._rungs.snapshot(), header=agent_stories.calm_exception_header(count),
+                        stories=stories, exception_header_visible=True)
+        if op == "supervisory.pin":
+            rung = self._rungs.unpin() if params.get("rung") is None else self._rungs.pin(params["rung"])
+            return dict(code="ok", rung=rung, exception_header_visible=True)
+        if op == "supervisory.story.publish":
+            if "story" not in params:
+                raise BadInput("story")
+            return dict(code="ok", story=self._stories.publish(params["story"], **self._provenance))
+        if op in ("supervisory.story.open", "supervisory.story.pin", "supervisory.feed.save"):
+            sid = _ident(params, "story_id", _STORY)
+            if op == "supervisory.feed.save":
+                self._stories.bookmark(sid)
+                return dict(code="ok", story_id=sid, saved=True)
+            if op == "supervisory.story.open":
+                return dict(code="ok", story_id=sid, story=self._stories.get(sid))
+            pinned = params.get("pinned")
+            if type(pinned) is not bool:
+                raise BadInput("pinned")
+            return dict(code="ok", story_id=sid, pinned=pinned, updated=self._stories.pin(sid, pinned))
+        if op == "supervisory.story.reply":
+            author = params.get("author_principal", self._default_human_principal)
+            if not (author and author == self._default_human_principal or self._principals.get_human(author)
+                    or self._principals.get_agent(author)):
+                raise BadInput("E_CARD_AGENT_APPROVER")
+            return {"code": "ok", **self._stories.reply(params.get("story_id"), params.get("text"), author)}
+        if op == "supervisory.feed.post":
+            pid = _ident(params, "project_id", _PROJECT)
+            if type(params.get("body")) is not dict:
+                raise BadInput("body")
+            self._stories.post_to_blackboard(params["body"], lease=params.get("lease"), author=params.get("author"),
+                                             entry_type=params.get("entry_type", "fact"))
+            return dict(code="ok", project_id=pid, posted=True)
+        if op in ("supervisory.card.visible", "supervisory.card.decide"):
+            visible = op == "supervisory.card.visible"
+            pid, decision = params.get("principal_id"), params.get("decision")
+            rec = self._principals.get_human(pid)
+            if rec is None and not ((visible or decision == "deny") and self._default_human_principal is not None
+                                    and pid == self._default_human_principal):
+                self._principals.refuse("E_CARD_AGENT_APPROVER", "registered human required")
+            binding = dict(principal_id=pid, card_digest=params.get("card_digest"), params_digest=params.get("params_digest"))
+            if any(type(d) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", d)
+                   for d in (binding["card_digest"], binding["params_digest"])):
+                self._principals.refuse("E_CARD_DIGEST_MISMATCH", "invalid card or parameter digest")
+            now_ms = int(self._elapsed() * 1000)
+            if visible:
+                self._hem05.record_visible(**binding, now_ms=now_ms)
+                return {"code": "ok"}
+            if decision == "approve":
+                signed = params.get("signoff", params)
+                if type(signed) is not dict:
+                    self._principals.refuse("E_CARD_AGENT_APPROVER", "invalid sign-off")
+                fields = ("sig_b64u", "nonce", "user_presence_attested", "issued_at_ms", "ttl_ms", "message")
+                self._principals.verify_human_signoff(
+                    **binding, decision=decision, now_ms=int(self._clock() * 1000), verifier=self._signoff_verifier,
+                    **{k: signed[k] for k in fields if k in signed})
+            result = self._hem05.decide(
+                **binding, decision=decision, now_ms=now_ms, dwell_ms=params.get("dwell_ms"),
+                reread_scrolled=params.get("reread_scrolled", False), reread_suffix=params.get("reread_suffix"),
+                typed_digest_suffix=params.get("typed_digest_suffix", ""))
+            return {"code": "ok", **result}
+        raise BadInput("op")
 
     # -- the control API ---------------------------------------------------------------------
     def _control(self, method, params) -> dict:
@@ -458,6 +572,17 @@ class WorkspaceBridge:
     def dispatch(self, op, params) -> dict:
         if type(params) is not dict:
             raise BadInput("params")
+        if type(op) is str and op.startswith("supervisory."):
+            try:
+                return self._supervisory(op, params)
+            except principal_registry.PrincipalRegistryError as exc:
+                if self._on_plane_b is not None and self._on_plane_b != getattr(self._principals, "on_plane_b", None):
+                    self._on_plane_b(dict(code=exc.code, detail=exc.detail))
+                raise BadInput(exc.code) from exc
+            except (supervisory_rungs.SupervisoryError, BlackboardError, effect_card.EffectCardError) as exc:
+                raise BadInput(exc.code) from exc
+            except TypeError as exc:
+                raise BadInput("params") from exc
         if op == "run.stop":
             if params.get("confirm") != "explicit":
                 raise BadInput("confirm")

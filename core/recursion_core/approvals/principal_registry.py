@@ -1,0 +1,265 @@
+"""Principal pins and expiring, single-use human sign-offs."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections import OrderedDict
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+
+from recursion_core.approvals.effect_card import (
+    APPROVAL_SIGN_PREFIX, EffectCardError, _decode, _encode, _now, parse_strict_jcs,
+)
+from recursion_core.workspace._durable_io import TaintLatch, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic
+from recursion_core.plugin_security import signing
+from recursion_core.plugin_security.errors import Refused
+
+E_PRINCIPAL_KEYSTORE_OVERLAP = "E_PRINCIPAL_KEYSTORE_OVERLAP"
+E_CARD_AGENT_APPROVER = "E_CARD_AGENT_APPROVER"
+AGENT_TRAILER, HUMAN_TRAILER = "Agent-Principal:", "Approved-By:"
+_SIGNOFF = b"csl.human-signoff.v1\x00"
+_TTL, _CAP = 300_000, 16_384
+_PRINCIPAL = re.compile(r"(agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+
+
+class PrincipalRegistryError(RuntimeError):
+    def __init__(self, code: str, detail: str = ""):
+        self.code, self.detail = code, detail
+        super().__init__(code + (": " + detail if detail else ""))
+
+
+@dataclass(frozen=True)
+class PrincipalRecord:
+    principal_id: str
+    principal_kind: str
+    key_alg: str
+    pubkey_b64u: str
+    key_id: str
+    hardware_backed: bool = False
+    multisig_group: str | None = None
+
+
+def _kind(principal_id):
+    match = type(principal_id) is str and _PRINCIPAL.fullmatch(principal_id)
+    return match.group(1) if match else None
+
+
+class PrincipalRegistry:
+    """Private keys stay with the caller. Registration never silently replaces a pin."""
+
+    def __init__(self, *, on_plane_b=None, replay_path: Path | None = None):
+        self._lock, self.on_plane_b, self.plane_b_events = threading.Lock(), on_plane_b, []
+        self._agent_keys, self._human_keys, self._key_ids, self._pubkeys = {}, {}, {}, {}
+        self._consumed_signoffs, self._watermark = OrderedDict(), 0
+        self._path, self._latch = replay_path, TaintLatch()
+
+    def _emit_plane_b(self, code, detail, **extra):
+        event = dict(code=code, detail=detail, **extra)
+        with self._lock:
+            self.plane_b_events.append(event)
+            del self.plane_b_events[:-512]
+        if self.on_plane_b is not None:
+            self.on_plane_b(event.copy())
+
+    def refuse(self, code, detail):
+        self._emit_plane_b(code, detail)
+        raise PrincipalRegistryError(code, detail)
+
+    def generate_keypair(self, principal_id: str, *, hardware_backed: bool = False,
+                         multisig_group: str | None = None) -> tuple[PrincipalRecord, bytes]:
+        kind = _kind(principal_id)
+        if kind is None:
+            self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid principal")
+        try:
+            private_type, _ = signing.signing_backend()
+            private_key = private_type.generate()
+            pubkey = _encode(private_key.public_key().public_bytes_raw())
+            secret = private_key.private_bytes_raw()
+        except (Refused, TypeError, ValueError, AttributeError):
+            self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key generation failed")
+        return self._register(kind, principal_id, pubkey, "ed25519", None, hardware_backed, multisig_group), secret
+
+    def register_agent(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519",
+                       key_id_override: str | None = None) -> PrincipalRecord:
+        return self._register("agent", principal_id, pubkey_b64u, key_alg, key_id_override)
+
+    def register_human(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519",
+                       hardware_backed: bool = False, multisig_group: str | None = None,
+                       key_id_override: str | None = None) -> PrincipalRecord:
+        return self._register("human", principal_id, pubkey_b64u, key_alg, key_id_override,
+                              hardware_backed, multisig_group)
+
+    def _register(self, kind, principal_id, pubkey_b64u, key_alg, override,
+                  hardware_backed=False, multisig_group=None):
+        if (_kind(principal_id) != kind or key_alg != "ed25519" or type(hardware_backed) is not bool
+                or multisig_group is not None and type(multisig_group) is not str
+                or override is not None and (type(override) is not str or not override.strip())):
+            self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid principal or key metadata")
+        try:
+            if type(pubkey_b64u) is not str or len(pubkey_b64u) != 43:
+                raise ValueError
+            raw = _decode(pubkey_b64u)
+            kid = signing.key_id(raw.hex()) if override is None else override
+        except (ValueError, EffectCardError, Refused):
+            self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid public key")
+        record = PrincipalRecord(principal_id, kind, key_alg, pubkey_b64u, kid, hardware_backed, multisig_group)
+        store = self._agent_keys if kind == "agent" else self._human_keys
+        with self._lock:
+            # Index the bytes separately so an overridden key id cannot hide a shared key.
+            if (self._key_ids.get(kid, principal_id) == principal_id
+                    and self._pubkeys.get(pubkey_b64u, principal_id) == principal_id
+                    and store.get(principal_id, record) == record):
+                store[principal_id] = record
+                self._key_ids[kid] = self._pubkeys[pubkey_b64u] = principal_id
+                return record
+        self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key or principal already pinned")
+
+    def get_agent(self, principal_id) -> PrincipalRecord | None:
+        with self._lock:
+            return self._agent_keys.get(principal_id) if _kind(principal_id) == "agent" else None
+
+    def get_human(self, principal_id) -> PrincipalRecord | None:
+        with self._lock:
+            return self._human_keys.get(principal_id) if _kind(principal_id) == "human" else None
+
+    def trusted_proposers(self) -> dict[str, tuple[str, str]]:
+        with self._lock:
+            return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._agent_keys.items()}
+
+    def trusted_approvers(self) -> dict[str, tuple[str, str]]:
+        with self._lock:
+            return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._human_keys.items()}
+
+    def format_trailer(self, principal_id: str) -> str:
+        kind = _kind(principal_id)
+        if kind is None:
+            self.refuse(E_CARD_AGENT_APPROVER, "invalid trailer principal")
+        prefix = AGENT_TRAILER if kind == "agent" else HUMAN_TRAILER
+        return f"{prefix} {principal_id}"
+
+    def verify_approval_trailer(self, trailer: str) -> str:
+        if type(trailer) is str and trailer.startswith(HUMAN_TRAILER):
+            principal_id = trailer[len(HUMAN_TRAILER):].lstrip(" \t")
+            if self.get_human(principal_id) is not None:
+                return principal_id
+        self.refuse(E_CARD_AGENT_APPROVER, "registered human approval trailer required")
+
+    def sign_bytes(self, private_key_or_bytes, message: bytes) -> str:
+        try:
+            key = private_key_or_bytes
+            if type(message) is not bytes:
+                raise TypeError
+            if not callable(key):
+                private_type, _ = signing.signing_backend()
+                if isinstance(key, bytes):
+                    key = private_type.from_private_bytes(key)
+                if not isinstance(key, private_type):
+                    raise TypeError
+                key = key.sign
+            raw = key(message)
+            if type(raw) is not bytes or not raw:
+                raise ValueError
+            return _encode(raw)
+        except Exception:
+            self.refuse(E_CARD_AGENT_APPROVER, "signing failed")
+
+    @staticmethod
+    def _valid_signature(record, sig_b64u, message, verifier):
+        if record is None or type(message) is not bytes or type(sig_b64u) is not str or len(sig_b64u) != 86:
+            return False
+        try:
+            check = signing.verify if verifier is None else verifier
+            return check(_decode(record.pubkey_b64u).hex(), _decode(sig_b64u).hex(), message) is True
+        except Exception:
+            return False
+
+    def verify_bytes(self, principal_id: str, sig_b64u: str, message: bytes, *, verifier=None) -> bool:
+        record = self.get_agent(principal_id) or self.get_human(principal_id)
+        if self._valid_signature(record, sig_b64u, message, verifier):
+            return True
+        self._emit_plane_b(E_CARD_AGENT_APPROVER, "signature verification failed")
+        return False
+
+    @staticmethod
+    def signoff_message(principal_id, card_digest, decision, nonce, *, issued_at_ms=None, ttl_ms=_TTL,
+                        user_presence_attested=True, params_digest=None) -> bytes:
+        body = dict(principal_id=principal_id, card_digest=card_digest, decision=decision, nonce=nonce,
+                    issued_at_ms=_now(issued_at_ms), ttl_ms=ttl_ms, user_presence_attested=user_presence_attested)
+        if params_digest is not None:
+            body["params_digest"] = params_digest
+        return _SIGNOFF + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+    def _consume(self, key, now, expiry):
+        # Never evict live nonces. Persist the high-water mark with any pruning.
+        path = self._path
+        with self._lock, (locked_ledger(path, self._latch) if path else nullcontext(None)) as disk:
+            entries, watermark = self._consumed_signoffs, self._watermark
+            if disk is not None and (disk or path.exists()):
+                if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
+                        or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
+                        or any(type(t) is not int for t in disk["entries"].values())):
+                    raise ValueError
+                entries, watermark = OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
+            elif path:
+                entries = entries.copy()
+            watermark = max(now, watermark)
+            if expiry < watermark or key in entries:
+                return False
+            if len(entries) >= _CAP:
+                entries = OrderedDict((k, t) for k, t in entries.items() if t >= watermark)
+                if len(entries) >= _CAP:
+                    return False
+            entries[key] = expiry
+            if path:
+                publish_ledger(path, dict(watermark=watermark, entries=entries), self._latch,
+                               sync=fsync_or_taint, replace=replace_atomic)
+            self._consumed_signoffs, self._watermark = entries, watermark
+            return True
+
+    def verify_human_signoff(self, *, principal_id, card_digest, decision, sig_b64u=None, nonce=None,
+                             user_presence_attested=False, message=None, issued_at_ms=None, ttl_ms=_TTL,
+                             params_digest=None, now_ms=None, verifier=None) -> dict:
+        rec, now = self.get_human(principal_id), _now(now_ms)
+        if (rec is None or user_presence_attested is not True or type(nonce) is not str
+                or not re.fullmatch(r"[!-~]{1,128}", nonce) or decision not in ("approve", "deny")
+                or type(card_digest) is not str or not card_digest.strip()
+                or params_digest is not None and (type(params_digest) is not str or not params_digest.strip())):
+            self.refuse(E_CARD_AGENT_APPROVER, "invalid sign-off fields")
+        try:
+            if type(message) is str:
+                message = message.encode()
+            if message is not None:
+                if type(message) is not bytes or not message.startswith((_SIGNOFF, APPROVAL_SIGN_PREFIX)):
+                    raise ValueError
+                body = parse_strict_jcs(message.split(b"\x00", 1)[1])
+                if issued_at_ms is None:
+                    issued_at_ms = body["issued_at_ms"]
+            issued = now if issued_at_ms is None else issued_at_ms
+            if (type(now) is not int or now < 0 or type(issued) is not int
+                    or type(ttl_ms) is not int or not 1 <= ttl_ms <= 3_600_000
+                    or not 0 <= issued <= now + 30_000 or now > issued + ttl_ms):
+                raise ValueError
+            fields = principal_id, card_digest, decision, nonce
+            expected = self.signoff_message(*fields, issued_at_ms=issued, ttl_ms=ttl_ms, params_digest=params_digest)
+            if message is None:
+                message = expected
+            elif message != expected:
+                if not message.startswith(APPROVAL_SIGN_PREFIX):
+                    raise ValueError
+                body["principal_id"] = body["approver"]["principal_id"]
+                signed = json.loads(expected[len(_SIGNOFF):])
+                if any(type(body[k]) is not type(v) or body[k] != v for k, v in signed.items()):
+                    raise ValueError
+            key = json.dumps([principal_id, card_digest, nonce])
+            with self._lock:
+                if key in self._consumed_signoffs:
+                    raise ValueError
+            if self._valid_signature(rec, sig_b64u, message, verifier) and self._consume(key, now, issued + ttl_ms):
+                return dict(principal_id=principal_id, card_digest=card_digest, decision=decision,
+                            trailer=f"{HUMAN_TRAILER} {principal_id}", hardware_backed=rec.hardware_backed)
+        except (ValueError, KeyError, TypeError, EffectCardError, OSError):
+            pass
+        self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")

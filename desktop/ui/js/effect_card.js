@@ -1,4 +1,5 @@
 import { sanitize } from "./sanitize.js";
+import { assertNoBannedCardFields, NARRATION_LABEL, renderGainCostOptions, validateGainCostOptions } from "./supervisory.js";
 
 function element(parent, tag, text) {
   const node = document.createElement(tag);
@@ -22,7 +23,7 @@ function table(parent, title, columns, rows) {
   const body = element(grid, "tbody");
   for (const row of rows) {
     const tr = element(body, "tr");
-    for (const value of row) element(tr, "td", value).className = "text";
+    for (const value of row) element(tr, "td", value).setAttribute("class", "text");
   }
 }
 
@@ -30,25 +31,59 @@ function metadata(parent, pairs) {
   const list = element(parent, "dl");
   for (const [label, value] of pairs) {
     element(list, "dt", label);
-    element(list, "dd", value).className = "text";
+    element(list, "dd", value).setAttribute("class", "text");
   }
 }
 
 const nowMs = () => Date.now();
 
+function invalidNarration(model, restricted) {
+  if (model.card_digest_mismatch || model.narration_substituted || model.narration_replaces_card || model.narration_replaces_options ||
+      model.narration_wrapped === false || model.narration_conflict || (restricted && model.narration_redacted === false)) return true;
+  return ["narration", "prose", "prose_state"].some((key) => {
+    if (!Object.hasOwn(model, key)) return false;
+    const entry = model[key];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || entry.substituted ||
+        entry.replaces_card || entry.replaces_options || entry.wrapped === false || entry.conflict) return true;
+    if (entry.lines !== undefined && !Array.isArray(entry.lines)) return true;
+    if (restricted || entry.policy === "redacted" || entry.redacted === true) {
+      const collapsed = restricted && entry.policy === "collapsed";
+      return (entry.policy !== "redacted" && !collapsed) || entry.redacted === false ||
+        (restricted && entry.line_count != null && entry.line_count !== 0) ||
+        Object.hasOwn(entry, "text") || Boolean(entry.lines?.length);
+    }
+    return false;
+  });
+}
+
 export function renderEffectCard(model, rootEl, callbacks = {}) {
-  while (rootEl.firstChild) rootEl.removeChild(rootEl.firstChild);
-  const { gate, target, binding } = model;
-  const prose = model.prose || model.prose_state;
+  if (typeof rootEl.replaceChildren === "function") rootEl.replaceChildren();
+  else while (rootEl.firstChild) rootEl.removeChild(rootEl.firstChild);
+  assertNoBannedCardFields(model, callbacks.onPlaneB);
+  const { options = [] } = model;
+  if (!Array.isArray(options) || options.length) validateGainCostOptions(options, callbacks.onPlaneB);
+  const { gate, target, binding, card_digest } = model;
+  const kind = typeof gate === "string" ? gate : gate?.kind;
+  const restricted = [kind, model.gate_kind].map((value) => typeof value === "string" && value.trim().toLowerCase())
+    .find((value) => value === "security" || value === "merge");
+  const prose = model.prose ?? model.prose_state ?? model.narration;
+  const forged = invalidNarration(model, restricted);
+  if (forged) callbacks.onPlaneB?.({ code: "E_EFFECT_CARD_NARRATION_FORGED", card_digest });
   const hem05State = model.hem05_state || "READY";
   let visibleAtMs;
-  let rereadScrolled = false;
-  let rereadSuffix = "";
+  let rereadScrolled = false, rereadSuffix = "";
+  const digests = { card_digest: String(card_digest || ""), params_digest: String(model.params_digest || "") };
+  const suffix = digests.params_digest.slice(-6);
+  const blocked = forged || hem05State === "COOLDOWN";
+  function updateApproval() {
+    approve.disabled = blocked || (hem05State === "REREAD" &&
+      !(rereadScrolled && /^[0-9a-f]{6}$/.test(rereadSuffix) && rereadSuffix === suffix));
+  }
 
-  const card = element(rootEl, "article");
+  const card = document.createElement("article");
   const header = element(card, "header");
   element(header, "h2", model.action);
-  element(header, "p", gate.kind + " / " + gate.risk + " risk / " +
+  element(header, "p", (restricted ?? kind ?? model.gate_kind) + " / " + (gate?.risk ?? "unknown") + " risk / " +
     (model.reversible ? "Reversible" : "Irreversible"));
   metadata(header, [
     ["Card", model.card_id],
@@ -63,10 +98,13 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   params.style.maxHeight = "16rem";
   table(params, "Parameters", ["Name", "Canonical value"], model.params_rows);
   metadata(card, [["Parameter digest", model.params_digest]]);
+  if (options.length) renderGainCostOptions(document, card, options);
 
   if (hem05State === "REREAD") {
     const markEnd = () => {
-      if (params.scrollTop + params.clientHeight >= params.scrollHeight - 1) rereadScrolled = true;
+      if (params.clientHeight > 0 && params.scrollHeight > 0 &&
+          params.scrollTop + params.clientHeight >= params.scrollHeight - 1) rereadScrolled = true;
+      updateApproval();
     };
     params.addEventListener("scroll", markEnd);
     // A short table can be fully visible without generating a scroll event.
@@ -74,37 +112,36 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
     const label = element(card, "label",
       "Review the parameters to the end, then type the last six characters of their digest.");
     const input = element(label, "input");
-    input.type = "text";
-    input.autocomplete = "off";
-    input.maxLength = 6;
-    input.pattern = "[0-9a-f]{6}";
+    Object.assign(input, { type: "text", autocomplete: "off", maxLength: 6, pattern: "[0-9a-f]{6}" });
     input.addEventListener("input", () => {
       rereadSuffix = input.value;
+      updateApproval();
     });
   }
 
   const fields = ["id", "code", "subject", "expected", "check_id", "status"];
   table(card, "Plan assumptions", ["ID", "Code", "Subject", "Expected", "Check", "Status"],
-    model.plan_assumptions.map(item => fields.map(key =>
+    (model.plan_assumptions ?? []).map(item => fields.map(key =>
       key === "expected" ? JSON.stringify(item[key]) : item[key])));
   metadata(card, [
     ["Session", binding.session_id],
     ["Branch", binding.branch_id],
     ["Epoch", binding.epoch_id],
     ["Verdict binding", binding.verdict_binding_digest],
-    ["Card digest", model.card_digest]
+    ["Card digest", card_digest]
   ]);
 
-  if (prose && prose.policy !== "redacted") {
+  if (!forged && !restricted && prose && prose.policy !== "redacted") {
     const section = element(card, "section");
-    section.dataset.trust = "untrusted";
-    const toggle = button(section, "Show agent text", () => {
+    section.setAttribute("data-trust", "untrusted");
+    section.setAttribute("aria-label", NARRATION_LABEL);
+    const toggle = button(section, "Show " + NARRATION_LABEL, () => {
       lines.hidden = !lines.hidden;
-      toggle.textContent = lines.hidden ? "Show agent text" : "Hide agent text";
+      toggle.textContent = (lines.hidden ? "Show " : "Hide ") + NARRATION_LABEL;
       toggle.setAttribute("aria-expanded", String(!lines.hidden));
       if (!lines.hidden) {
         visibleAtMs = nowMs();
-        if (typeof callbacks.onProseExpand === "function") callbacks.onProseExpand(model.card_digest);
+        if (typeof callbacks.onProseExpand === "function") callbacks.onProseExpand(card_digest);
       }
     });
     toggle.setAttribute("aria-expanded", "false");
@@ -113,15 +150,17 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
     for (const line of prose.lines || []) element(lines, "p", line);
   }
 
+  if (forged) element(card, "p", "Unexpected narration for this gate. Approval is disabled.");
   if (model.narration_conflict) element(card, "p", "Agent text conflicts with the requested action.");
   if (hem05State === "COOLDOWN") element(card, "p", "Approval is paused. You can still deny this request.");
 
   function decide(decision) {
     if (typeof callbacks.onDecision === "function") {
+      const elapsed = nowMs() - visibleAtMs;
       callbacks.onDecision({
-        card_digest: String(model.card_digest || ""),
+        ...digests,
         decision,
-        dwell_ms: Math.max(0, nowMs() - visibleAtMs),
+        dwell_ms: Number.isFinite(elapsed) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(elapsed))) : 0,
         reread_scrolled: rereadScrolled,
         reread_suffix: rereadSuffix
       });
@@ -133,9 +172,8 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   const approve = button(actions, "Approve", () => {
     if (!approve.disabled) decide("approve");
   });
-  approve.disabled = hem05State === "COOLDOWN" || Boolean(model.narration_conflict);
+  updateApproval();
+  rootEl.appendChild(card);
   visibleAtMs = nowMs();
-  if (typeof callbacks.onVisible === "function") {
-    callbacks.onVisible({ card_digest: model.card_digest, visible_at_ms: visibleAtMs });
-  }
+  callbacks.onVisible?.({ ...digests, visible_at_ms: visibleAtMs });
 }

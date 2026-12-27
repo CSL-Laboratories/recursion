@@ -65,10 +65,20 @@ class CombinedCancel:
     def wait(self, timeout: float | None = None) -> bool:
         if self.is_set():
             return True
+        if timeout is not None:
+            try:
+                tval = float(timeout)
+            except OverflowError:
+                tval = math.inf
+            if math.isnan(tval) or tval <= 0:
+                return self.is_set()
+            timeout = None if (math.isinf(tval) or tval > threading.TIMEOUT_MAX) else tval
+        if not self._events:
+            if timeout is not None:
+                threading.Event().wait(timeout)
+            return False
         if len(self._events) == 1:
             return bool(self._events[0].wait(timeout))
-        if timeout is not None and timeout <= 0:
-            return self.is_set()
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             if self.is_set():
@@ -80,7 +90,7 @@ class CombinedCancel:
                 if rem <= 0:
                     return self.is_set()
                 step = min(0.005, rem)
-            if self._events and self._events[0].wait(step):
+            if self._events[0].wait(step):
                 return True
 
 
@@ -135,11 +145,15 @@ def compact_history_records(history: Sequence[Mapping[str, Any]], *, keep_recent
     older = [msg for grp in older_groups for msg in grp]
     tail = [msg for grp in tail_groups for msg in grp]
     # Guard against pre-existing orphan tool records at the start of the preserved tail.
-    while tail and tail[0].get("role") == "tool":
-        older.append(tail.pop(0))
+    cut = 0
+    while cut < len(tail) and tail[cut].get("role") == "tool":
+        cut += 1
+    if cut:
+        older.extend(tail[:cut])
+        del tail[:cut]
     summary = f"Compacted {len(older)} prior messages."
     if older and len(older) <= 4:
-        brief = "; ".join(f"{e.get('role', 'msg')}:{(e.get('content') or '')[:32]}" for e in older)[:100]
+        brief = "; ".join(f"{e.get('role', 'msg')}:{str(e.get('content') or '')[:32]}" for e in older)[:100]
         summary = f"{summary} ({brief})"
     return [{"role": "assistant", "content": summary, "compacted_count": len(older)}, *tail]
 
@@ -207,38 +221,51 @@ def run_tool_cancellable(
             box["cancelled"] = True
         except Exception as exc:  # noqa: BLE001 - tool exceptions become structured error payloads
             box["error"] = type(exc).__name__
+        except BaseException as exc:  # noqa: BLE001 - worker termination must never look like None
+            box["error"] = type(exc).__name__
         finally:
-            done.set()
-            if on_worker_done is not None:
-                on_worker_done(threading.current_thread())
+            if not any(k in box for k in ("output", "cancelled", "expired", "error")):
+                box["error"] = "WorkerTerminated"
+            try:
+                if on_worker_done is not None:
+                    on_worker_done(threading.current_thread())
+            finally:
+                done.set()
 
     worker = threading.Thread(target=_worker, name=f"recursion-tool-{name[:24]}", daemon=True)
-    if on_worker is not None:
-        on_worker(worker)
+    registered = False
     try:
+        if on_worker is not None:
+            on_worker(worker)
+            registered = True
         worker.start()
     except BaseException:
+        tool_cancel.set()
         should_rollback = False
         with state_lock:
             if not worker_entered:
                 aborted = True
-                should_rollback = True
+                should_rollback = registered
         if should_rollback and on_worker_done is not None:
             on_worker_done(worker)
         raise
 
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            tool_cancel.set()
-            done.wait(_CANCEL_GRACE_S)
-            raise StreamCancelled("cancelled during tool call")
-        rem = deadline_at - clock()
-        if rem <= 0:
-            tool_cancel.set()
-            done.wait(_CANCEL_GRACE_S)
-            raise StreamTimeout("deadline exceeded during tool call")
-        if done.wait(min(_TOOL_POLL_S, rem)):
-            break
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                tool_cancel.set()
+                done.wait(_CANCEL_GRACE_S)
+                raise StreamCancelled("cancelled during tool call")
+            rem = deadline_at - clock()
+            if rem <= 0:
+                tool_cancel.set()
+                done.wait(_CANCEL_GRACE_S)
+                raise StreamTimeout("deadline exceeded during tool call")
+            if done.wait(min(_TOOL_POLL_S, rem)):
+                break
+    except BaseException:
+        tool_cancel.set()
+        raise
 
     if cancel_event is not None and cancel_event.is_set():
         tool_cancel.set()
@@ -280,12 +307,13 @@ class TurnUsageAccumulator:
     """Aggregate per-call usage across tool rounds and publish one cumulative ``turn`` total."""
 
     __slots__ = ("_engine", "_conn", "_model", "_profile", "_totals",
-                 "_key_rounds", "_rounds", "_pending_call", "_emitted")
+                 "_key_rounds", "_saturated", "_rounds", "_pending_call", "_emitted")
 
     def __init__(self, engine: str, connection_id: str, model: str, profile: sp.Profile) -> None:
         self._engine, self._conn, self._model, self._profile = engine, connection_id, model, profile
         self._totals: dict[str, int] = {}
         self._key_rounds: dict[str, int] = {}
+        self._saturated: set[str] = set()
         self._rounds = 0
         self._pending_call: dict[str, int] | None = None
         self._emitted = False
@@ -302,7 +330,12 @@ class TurnUsageAccumulator:
             self._pending_call = None
             return
         for key, val in clean.items():
-            self._totals[key] = min(u.MAX_EXACT, self._totals.get(key, 0) + val)
+            total = self._totals.get(key, 0) + val
+            if total > u.MAX_EXACT:
+                self._totals[key] = u.MAX_EXACT
+                self._saturated.add(key)
+            else:
+                self._totals[key] = total
             self._key_rounds[key] = self._key_rounds.get(key, 0) + 1
         self._pending_call = clean
 
@@ -321,7 +354,7 @@ class TurnUsageAccumulator:
         if self._emitted:
             return
         if self._totals:
-            partial = frozenset(k for k, cnt in self._key_rounds.items() if cnt < self._rounds)
+            partial = frozenset(k for k, cnt in self._key_rounds.items() if cnt < self._rounds) | self._saturated
             ev, reuse = usage_event(
                 self._engine, self._totals, self._conn, self._model, self._profile,
                 span="turn", call_usage=self._pending_call, partial_keys=partial,
@@ -395,7 +428,9 @@ def _finite_number(text: str) -> float:
     return value
 
 
-def tool_arguments(raw: str) -> Mapping[str, Any] | None:
+def tool_arguments(raw: object) -> Mapping[str, Any] | None:
+    if not isinstance(raw, str):
+        return None
     try:
         parsed = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number) if raw.strip() else {}
     except (ValueError, RecursionError):

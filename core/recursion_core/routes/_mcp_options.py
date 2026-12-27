@@ -1,12 +1,13 @@
 """Socket validation and direct-loop MCP admission without importing bridge dependencies."""
 
+from collections.abc import Mapping
 import re
 
 from recursion_core.routes import contract as c
 
 MAX_SOCKET_PATH_LEN = 4096
 _CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f" + chr(0xD800) + "-" + chr(0xDFFF) + r"]")
-_WIN_PIPE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_WIN_PIPE_NAME = re.compile(r"^(?!\.+$)[A-Za-z0-9_.-]{0,127}[A-Za-z0-9_-]$")
 
 
 class McpInjectionError(c.RouteError):
@@ -29,7 +30,7 @@ def validate_socket_path(socket_path: object) -> str:
     if _has_bad_chars(socket_path) or socket_path.startswith("-"):
         raise McpInjectionError("mcp_socket_invalid")
     if socket_path.startswith("/"):
-        if socket_path.endswith("/") or "\\" in socket_path:
+        if socket_path.endswith(("/", "/.")) or "\\" in socket_path:
             raise McpInjectionError("mcp_socket_invalid")
         parts = [part for part in socket_path.split("/") if part]
         if not parts or any(part == ".." for part in parts):
@@ -53,7 +54,14 @@ def validate_socket_path(socket_path: object) -> str:
 
 def prepare_direct_loop_mcp(request, env, api, socket, fallback):
     """Return a prepared bridge or a worker resolver. Overrides must fail before launch."""
-    route = request["route"]
+    # Snapshot before inspecting so concurrent mutations cannot introduce overrides after validation.
+    if isinstance(env, Mapping):
+        env = dict(env)
+    if type(request) is dict and type(request.get("route")) is dict:
+        route = dict(request["route"])
+        request = dict(request, route=route)
+    else:
+        route = request["route"]
     flag = route.get("inject_mcp", request.get("inject_mcp"))
     if flag is False:
         return None, False
@@ -89,6 +97,4 @@ def prepare_direct_loop_mcp(request, env, api, socket, fallback):
     if api is None or not callable(getattr(api, "call", None)):
         return resolve(), False
 
-    # Snapshot the admitted options so callers cannot introduce a new override after launch.
-    request = dict(request, route=dict(route))
     return None, resolve

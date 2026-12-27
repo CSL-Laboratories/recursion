@@ -130,17 +130,47 @@ def check_daemon_config(config: object) -> None:
         raise c.RouteError(c.LAUNCH_REFUSED, "codex daemon config must set updater.autoUpdateEnabled=false")
 
 
+def _finite_scalar(value: object) -> object:
+    out = scalar(value)
+    if type(out) is float and not math.isfinite(out):
+        return None
+    return out
+
+
+_MAX_EARLY_EVENTS = 4096
+
+
+def _exe_stem(token: str) -> str:
+    base = token.replace("\\", "/").rsplit("/", 1)[-1].lower().rstrip(". ")
+    for ext in (".exe", ".cmd", ".bat", ".ps1", ".com"):
+        if base.endswith(ext):
+            return base[:-len(ext)].rstrip(". ")
+    return base
+
+
 class CodexAdapter(RouteAdapter):
     engine = "codex"
 
     def __init__(self, *args, binary: str = "codex", daemon: dict | None = None, mode: str | None = None,
                  admission=None, require_admission: bool = False, serving_guard=None, blackboard=None,
                  arbitration=None, **kwargs) -> None:
-        name = binary.replace("\\", "/").rsplit("/", 1)[-1].lower() if isinstance(binary, str) else ""
-        if (mode == "mcp-server" or isinstance(binary, str) and "mcp-server" in binary.split()
-                or name.removesuffix(".exe") == "codex-mcp-server"):
+        raw_bin = binary if type(binary) is str else ""
+        tokens = raw_bin.split()
+        first_stem = _exe_stem(tokens[0]) if tokens else ""
+        last_base = raw_bin.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        last_stem = _exe_stem(last_base)
+        removed_cmd = (
+            last_stem == "codex-mcp-server"
+            or first_stem == "codex-mcp-server"
+            or ("mcp-server" in tokens[1:] and (first_stem == "codex" or " " in last_base or "\t" in last_base))
+        )
+        if mode == "mcp-server" or removed_cmd:
             from recursion_core.fleet.wire_admission import WireAdmissionError, E_WIRE_REMOVED_SURFACE
             raise WireAdmissionError(E_WIRE_REMOVED_SURFACE, "codex mcp-server is removed")
+        from recursion_core.routes import _fleet_drivers as fleet
+        if type(binary) is not str:
+            raise ValueError("binary must be a non-empty string without control bytes")
+        binary = fleet.validate_binary(binary, "")
         super().__init__(*args, **kwargs)
         self._admission, self._require_admission = admission, require_admission
         self._serving_guard, self._blackboard, self._arbitration = serving_guard, blackboard, arbitration
@@ -256,9 +286,11 @@ class CodexAdapter(RouteAdapter):
             thread_id = thread_info.get("id") if isinstance(thread_info, dict) else None
             if not isinstance(thread_id, str):
                 raise _Protocol("thread/start returned no thread id")
+            rpc.thread_id = thread_id
             turn = rpc.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": request["prompt"]}]})
+            rpc.turn_id = _turn_id(turn)
             rpc.turn_started = True
-            return rpc.until_turn_completed(rid, turn_id=_turn_id(turn))
+            return rpc.until_turn_completed(rid, turn_id=rpc.turn_id)
         except _RpcError as err:
             rpc.end_usage()
             return _classify_error(rid, err.error, rpc.limit, events, model)
@@ -282,6 +314,11 @@ def _turn_id(container: object) -> str | None:
     return tid if isinstance(tid, str) and tid else None
 
 
+def _param_id(params: object, key: str) -> str | None:
+    val = params.get(key) if isinstance(params, dict) else None
+    return val if isinstance(val, str) and val else None
+
+
 def _matches_turn(turn_id: str | None, msg_turn_id: str | None) -> bool:
     return turn_id is None or msg_turn_id is None or msg_turn_id == turn_id
 
@@ -292,8 +329,17 @@ class _Rpc:
         self.adapter, self.process, self.deadline_at = adapter, process, deadline_at
         self.events, self.model, self.connection_id = events, model, connection_id
         self.next_id, self.limit, self.text = 1, None, []
+        self.thread_id: str | None = None
+        self.turn_id: str | None = None
         self.turn_started = self.usage_seen = self.usage_ended = False
-        self._early_completions: dict[str | None, dict] = {}
+        self._early_events: list[dict] = []
+
+    def _matches_scope(self, params: object, msg_turn_id: str | None = None) -> bool:
+        th = _param_id(params, "threadId")
+        if self.thread_id is not None and th is not None and th != self.thread_id:
+            return False
+        tu = msg_turn_id if msg_turn_id is not None else _param_id(params, "turnId")
+        return _matches_turn(self.turn_id, tu)
 
     def end_usage(self) -> None:
         """Once, after a turn started: a turn that gave no token update leaves its figures ``unknown``."""
@@ -309,39 +355,52 @@ class _Rpc:
     def call(self, method: str, params: dict) -> object:
         rid, self.next_id = self.next_id, self.next_id + 1
         self.process.send(json.dumps({"id": rid, "method": method, "params": params}))
-        while True:
-            msg = self._next()
-            msg_id = msg.get("id")
-            if type(msg_id) is type(rid) and msg_id == rid and "method" not in msg:
-                if "error" in msg:
-                    if not isinstance(msg["error"], dict):
-                        raise _Protocol("JSON-RPC error must be an object")
-                    raise _RpcError(msg["error"])
-                return msg.get("result")
-            if method == "turn/start" and msg.get("method") == "turn/completed" and "id" not in msg:
-                self._early_completions.setdefault(_turn_id(msg.get("params")), msg)
-            else:
-                self._notification(msg)
-
-    def _take_early_completion(self, turn_id: str | None) -> dict | None:
-        early, self._early_completions = self._early_completions, {}
-        for msg_turn_id, msg in early.items():
-            if _matches_turn(turn_id, msg_turn_id):
-                return msg
-        return None
+        try:
+            while True:
+                msg = self._next()
+                msg_id = msg.get("id")
+                if type(msg_id) is type(rid) and msg_id == rid and "method" not in msg:
+                    if "error" in msg:
+                        if not isinstance(msg["error"], dict):
+                            raise _Protocol("JSON-RPC error must be an object")
+                        raise _RpcError(msg["error"])
+                    return msg.get("result")
+                if (method == "turn/start" and "id" not in msg
+                        and msg.get("method") in ("turn/completed", "item/completed", TOKEN_USAGE_METHOD)):
+                    if len(self._early_events) >= _MAX_EARLY_EVENTS:
+                        raise _Protocol("too many notifications before turn/start reply")
+                    self._early_events.append(msg)
+                else:
+                    self._notification(msg)
+        except _RpcError:
+            if method == "turn/start" and self._early_events:
+                early, self._early_events = self._early_events, []
+                for ev in early:
+                    if ev.get("method") == TOKEN_USAGE_METHOD and _param_id(ev.get("params"), "turnId") is None:
+                        self._notification(ev)
+            raise
 
     def until_turn_completed(self, rid: str, turn_id: str | None = None) -> dict:
-        pending = self._take_early_completion(turn_id)
+        if turn_id is not None:
+            self.turn_id = turn_id
+        early, self._early_events = self._early_events, []
+        idx = 0
         while True:
-            if pending is not None:
-                msg, pending = pending, None
+            if idx < len(early):
+                msg = early[idx]
+                idx += 1
             else:
                 msg = self._next()
             if "id" not in msg and msg.get("method") == "turn/completed":
-                if not _matches_turn(turn_id, _turn_id(msg.get("params"))):
-                    continue
-                self.end_usage()
                 params = msg.get("params")
+                if not self._matches_scope(params, _turn_id(params)):
+                    continue
+                while idx < len(early):
+                    rem = early[idx]
+                    idx += 1
+                    if rem.get("method") == TOKEN_USAGE_METHOD:
+                        self._notification(rem)
+                self.end_usage()
                 turn = params.get("turn") if isinstance(params, dict) else None
                 turn = turn if isinstance(turn, dict) else {}
                 if turn.get("status") == "completed":
@@ -360,15 +419,22 @@ class _Rpc:
         method, params = msg.get("method"), msg.get("params")
         params = params if isinstance(params, dict) else {}
         if "id" in msg and isinstance(method, str):  # a server request (e.g. an approval): not supported here
-            self.process.send(json.dumps(dict(id=msg["id"], error=dict(code=-32601, message="unsupported"))))
+            raw_id = msg["id"]
+            reply_id = raw_id if (type(raw_id) in (str, int) or (type(raw_id) is float and math.isfinite(raw_id))) else None
+            self.process.send(json.dumps(dict(id=reply_id, error=dict(code=-32601, message="unsupported")),
+                                         allow_nan=False))
             self.events.append(c.event("server_request_refused", "codex.jsonrpc", {"method": method}))
         elif method == "account/rateLimits/updated":
             self.limit = _exhausted(params.get("rateLimits"), "codex.account/rateLimits/updated",
                                     self.events, self.adapter.vendor_reset) or self.limit
         elif method == TOKEN_USAGE_METHOD:
+            if self.thread_id is None or not self._matches_scope(params):
+                return
             self.usage_seen = True
             self.events.append(token_usage_event(params, self.connection_id, self.model))
         elif method == "item/completed":
+            if self.thread_id is None or not self._matches_scope(params):
+                return
             item = params.get("item")
             item = item if isinstance(item, dict) else {}
             if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
@@ -381,10 +447,17 @@ def _exhausted(snapshot: object, source: str, events: list, translate) -> dict |
     windows = {name: snapshot.get(name) for name in ("primary", "secondary") if isinstance(snapshot.get(name), dict)}
     limit_id = snapshot.get("limitId")
     events.append(c.event("usage", source, {
-        "limitId": scalar(limit_id),
-        **{f"{name}.usedPercent": scalar(w.get("usedPercent")) for name, w in windows.items()},
+        "limitId": _finite_scalar(limit_id),
+        **{f"{name}.usedPercent": _finite_scalar(w.get("usedPercent")) for name, w in windows.items()},
     }))
-    hit = [w for w in windows.values() if isinstance(w.get("usedPercent"), (int, float)) and w["usedPercent"] >= 100]
+    hit = []
+    for window in windows.values():
+        pct = window.get("usedPercent")
+        try:
+            if type(pct) in (int, float) and math.isfinite(pct) and pct >= 100:
+                hit.append(window)
+        except OverflowError:
+            continue
     if not hit:
         return None
     resets = []
@@ -395,7 +468,10 @@ def _exhausted(snapshot: object, source: str, events: list, translate) -> dict |
                 resets.append(epoch)
         except OverflowError:
             continue
-    reset_at = translate(max(resets)) if resets else None
+    try:
+        reset_at = translate(max(resets)) if resets else None
+    except OverflowError:
+        reset_at = None
     if isinstance(limit_id, str) and limit_id and limit_id != DEFAULT_LIMIT_ID:
         return c.limit_signal("model", source, model=limit_id, reset_at=reset_at)
     return c.limit_signal("connection", source, reset_at=reset_at)

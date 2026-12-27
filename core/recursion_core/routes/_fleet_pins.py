@@ -39,21 +39,46 @@ def _pin_valid(engine: str, pin: object) -> bool:
     )
 
 
+def _is_drive_qualified(value: str) -> bool:
+    return len(value) >= 2 and value[0].isascii() and value[0].isalpha() and value[1] == ":"
+
+
 def _check_abs_path(value: object) -> str:
-    if (not isinstance(value, str) or not value or fleet._CONTROL.search(value)
-            or fleet._SURROGATE.search(value) or not os.path.isabs(value)):
+    if (type(value) is not str or not value or value.startswith("-")
+            or fleet._CONTROL.search(value) or fleet._SURROGATE.search(value)):
+        raise ValueError("wrapper_pin_malformed")
+    if os.path.__name__ == "ntpath":
+        if value[:8].lower() == "\\\\?\\unc\\":
+            parts = [p for p in value[8:].replace("/", "\\").split("\\") if p]
+            if len(parts) < 2 or any(p == ".." for p in parts):
+                raise ValueError("wrapper_pin_malformed")
+            return value
+        body = value[4:] if value.startswith("\\\\?\\") else value
+        if body.startswith("\\\\"):
+            parts = [p for p in body[2:].replace("/", "\\").split("\\") if p]
+            if len(parts) < 2 or any(p == ".." for p in parts):
+                raise ValueError("wrapper_pin_malformed")
+            return value
+        if len(body) >= 3 and _is_drive_qualified(body) and body[2] in ("\\", "/"):
+            parts = [p for p in body[3:].replace("/", "\\").split("\\") if p]
+            if any(p == ".." for p in parts):
+                raise ValueError("wrapper_pin_malformed")
+            return value
+        raise ValueError("wrapper_pin_malformed")
+    if not value.startswith("/") or any(p == ".." for p in value.split("/")):
         raise ValueError("wrapper_pin_malformed")
     return value
 
 
 def _check_hex64(value: object) -> str:
-    if not isinstance(value, str) or len(value) != 64 or any(ch not in _HEX64 for ch in value):
+    if type(value) is not str or len(value) != 64 or any(ch not in _HEX64 for ch in value):
         raise ValueError("wrapper_pin_malformed")
     return value
 
 
 def _check_rel_path(value: object) -> str:
-    if (not isinstance(value, str) or not value or value.startswith("/") or "\\" in value
+    if (type(value) is not str or not value or value.startswith("/") or "\\" in value
+            or _is_drive_qualified(value)
             or fleet._CONTROL.search(value) or fleet._SURROGATE.search(value)):
         raise ValueError("wrapper_pin_malformed")
     if any(part in ("", ".", "..") for part in value.split("/")):
@@ -61,12 +86,37 @@ def _check_rel_path(value: object) -> str:
     return value
 
 
+def _check_version_str(value: object) -> str:
+    if (type(value) is not str or not value.strip()
+            or fleet._CONTROL.search(value) or fleet._SURROGATE.search(value)):
+        raise ValueError("wrapper_pin_malformed")
+    return value.strip()
+
+
+def _validate_wrapper_install(raw: WrapperInstall) -> WrapperInstall:
+    if not isinstance(raw.pin, PackagePin):
+        raise ValueError("wrapper_pin_malformed")
+    _check_abs_path(raw.launcher_path)
+    _check_abs_path(raw.install_root)
+    _check_hex64(raw.pin.launcher_sha256)
+    if not isinstance(raw.pin.package_files, (list, tuple)):
+        raise ValueError("wrapper_pin_malformed")
+    seen: set[str] = set()
+    for item in raw.pin.package_files:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("wrapper_pin_malformed")
+        rel = _check_rel_path(item[0])
+        _check_hex64(item[1])
+        if rel in seen:
+            raise ValueError("wrapper_pin_malformed")
+        seen.add(rel)
+    return raw
+
+
 def parse_wrapper_pin(raw: object) -> WrapperInstall:
     """Strictly parse a ``WrapperInstall`` or JSON wrapper-pin mapping; refuse any malformed shape."""
     if isinstance(raw, WrapperInstall):
-        if not isinstance(raw.pin, PackagePin):
-            raise ValueError("wrapper_pin_malformed")
-        return raw
+        return _validate_wrapper_install(raw)
     if not isinstance(raw, Mapping):
         raise ValueError("wrapper_pin_malformed")
     keys = set(raw)
@@ -101,6 +151,16 @@ def parse_antigravity_pin(raw: object) -> tuple[str, str, str, AntigravityPin]:
     """Strictly parse an Antigravity pin 4-tuple or JSON mapping; refuse any malformed shape."""
     if _pin_valid("antigravity", raw):
         assert isinstance(raw, tuple)
+        version = _check_version_str(raw[0])
+        if raw[0] != version:
+            raise ValueError("wrapper_pin_malformed")
+        _check_abs_path(raw[1])
+        _check_abs_path(raw[2])
+        pin_obj = raw[3]
+        if _check_version_str(pin_obj.version) != version or pin_obj.version != version:
+            raise ValueError("wrapper_pin_malformed")
+        _check_hex64(pin_obj.binary_sha256)
+        _check_hex64(pin_obj.launcher_sha256)
         return raw
     if not isinstance(raw, Mapping):
         raise ValueError("wrapper_pin_malformed")
@@ -116,12 +176,8 @@ def parse_antigravity_pin(raw: object) -> tuple[str, str, str, AntigravityPin]:
         inner_ver = inner.get("version")
     else:
         raise ValueError("wrapper_pin_malformed")
-    raw_ver = raw["version"]
-    if (not isinstance(raw_ver, str) or not raw_ver.strip()
-            or fleet._CONTROL.search(raw_ver) or fleet._SURROGATE.search(raw_ver)):
-        raise ValueError("wrapper_pin_malformed")
-    version = raw_ver.strip()
-    if inner_ver is not None and (not isinstance(inner_ver, str) or inner_ver.strip() != version):
+    version = _check_version_str(raw["version"])
+    if inner_ver is not None and _check_version_str(inner_ver) != version:
         raise ValueError("wrapper_pin_malformed")
     binary_path = _check_abs_path(raw["binary_path"])
     launcher_path = _check_abs_path(raw["launcher_path"])
@@ -142,11 +198,11 @@ class PinnedProfileRouteAdapter(ProfileRouteAdapter):
             return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail=self._invalid_wrapper_detail)
         if self._wrapper is None and "wrapper" in route and route["wrapper"] is not None:
             raw = route["wrapper"]
-            if not isinstance(raw, WrapperInstall):
-                try:
-                    parsed = parse_wrapper_pin(raw)
-                except ValueError:
-                    return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail="wrapper_pin_malformed")
+            try:
+                parsed = parse_wrapper_pin(raw)
+            except ValueError:
+                return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail="wrapper_pin_malformed")
+            if parsed is not raw:
                 updated_route = dict(route)
                 updated_route["wrapper"] = parsed
                 return super().run({**request, "route": updated_route}, deadline_at)

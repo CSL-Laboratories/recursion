@@ -37,11 +37,24 @@ DEVIN_SCRUB = ("DEVIN_API_KEY", "DEVIN_HOME", "DEVIN_BASE_URL", "DEVIN_AUTH_TOKE
 DEVIN_API_KEY_ENV = ("DEVIN_API_KEY",)
 
 
+def _finite_scalar(value: object) -> object:
+    out = scalar(value)
+    if type(out) is float and not math.isfinite(out):
+        return None
+    return out
+
+
 def validate_binary(binary: object, default: str) -> str:
-    """Validate an optional executable override; refuse empty or control-byte values."""
+    """Validate an optional executable override; refuse empty, leading-dash, or control-byte values."""
     if binary is None:
         return default
-    if not isinstance(binary, str) or not binary or _CONTROL.search(binary) or _SURROGATE.search(binary):
+    if (
+        type(binary) is not str
+        or not binary.strip()
+        or binary.startswith("-")
+        or _CONTROL.search(binary)
+        or _SURROGATE.search(binary)
+    ):
         raise ValueError("binary must be a non-empty string without control bytes")
     return binary
 
@@ -171,9 +184,16 @@ def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
         reset_epoch = _first_present(msg, "resets_at", "resetsAt")
     retry_after = src.get("retry_after_s") if "retry_after_s" in src else msg.get("retry_after_s")
     if reset_epoch is not None:
-        reset_at = c.vendor_reset(reset_epoch, clock, wall)
-    elif type(retry_after) in (int, float) and math.isfinite(retry_after) and retry_after > 0:
-        reset_at = clock() + float(retry_after)
+        try:
+            reset_at = c.vendor_reset(reset_epoch, clock, wall)
+        except OverflowError:
+            reset_at = None
+    elif type(retry_after) in (int, float):
+        try:
+            delay = float(retry_after)
+            reset_at = clock() + delay if math.isfinite(delay) and delay > 0 else None
+        except OverflowError:
+            reset_at = None
     else:
         reset_at = None
     scope = src.get("scope") if "scope" in src else msg.get("scope")
@@ -269,8 +289,23 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     msg_delta_seen = False
     turn_msg_seen = False
     text_parts: list[str] = []
+    text_len = 0
     limit: dict | None = None
     last_error: dict | None = None
+
+    def _add_text(piece: str) -> None:
+        nonlocal text_len
+        if piece:
+            text_parts.append(piece)
+            text_len += len(piece)
+
+    def _add_chunks(pieces: list[str]) -> None:
+        nonlocal text_len
+        for piece in pieces:
+            if piece:
+                text_parts.append(piece)
+                text_len += len(piece)
+
     try:
         process.close_stdin()
         while True:
@@ -287,39 +322,41 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             if kind in ("text", "delta"):
                 chunk = msg.get("text")
                 if isinstance(chunk, str):
-                    text_parts.append(chunk)
+                    _add_text(chunk)
             elif kind == "message":
                 if msg.get("role") == "assistant":
                     chunks = _extract_content_text(msg.get("content"))
                     if msg.get("delta") is True:
-                        text_parts.extend(chunks)
+                        _add_chunks(chunks)
                     else:
                         joined = "".join(chunks)
-                        if joined and "".join(text_parts) != joined:
-                            text_parts.append(joined)
+                        if joined and (len(joined) != text_len or "".join(text_parts) != joined):
+                            _add_text(joined)
             elif kind == "item.completed":
                 item = msg.get("item")
                 if isinstance(item, Mapping) and item.get("type") in ("agent_message", "agentMessage", "message"):
                     if isinstance(item.get("text"), str):
-                        text_parts.append(item["text"])
+                        _add_text(item["text"])
                     else:
-                        text_parts.extend(_extract_content_text(item.get("content")))
+                        _add_chunks(_extract_content_text(item.get("content")))
             elif kind == "message_start":
                 msg_delta_seen = False
             elif kind == "message_update":
                 ev = msg.get("assistantMessageEvent")
                 if isinstance(ev, Mapping):
                     if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
-                        text_parts.append(ev["delta"])
+                        _add_text(ev["delta"])
                         msg_delta_seen = True
                     elif ev.get("type") == "error":
                         last_error = dict(ev)
                         limit = _typed_limit_from_msg(engine, ev, f"{engine}.error", clock, wall_clock) or limit
             elif kind == "message_end":
+                before = len(text_parts)
                 got_u, err_f = _consume_pi_message(
                     engine, msg.get("message"), conn_id, model, text_parts, events,
                     collect_text=not msg_delta_seen, record_usage=True,
                 )
+                text_len += sum(len(p) for p in text_parts[before:])
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
@@ -328,10 +365,12 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
             elif kind == "turn_end":
                 if not turn_msg_seen:
+                    before = len(text_parts)
                     got_u, err_f = _consume_pi_message(
                         engine, msg.get("message"), conn_id, model, text_parts, events,
                         collect_text=not msg_delta_seen, record_usage=True,
                     )
+                    text_len += sum(len(p) for p in text_parts[before:])
                     usage_seen = usage_seen or got_u
                     if err_f is not None:
                         last_error = err_f
@@ -342,11 +381,15 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 if isinstance(messages, list):
+                    fallback_text = not text_parts
+                    fallback_usage = not usage_seen
                     for entry in messages:
+                        before = len(text_parts)
                         got_u, err_f = _consume_pi_message(
                             engine, entry, conn_id, model, text_parts, events,
-                            collect_text=not text_parts, record_usage=not usage_seen,
+                            collect_text=fallback_text, record_usage=fallback_usage,
                         )
+                        text_len += sum(len(p) for p in text_parts[before:])
                         usage_seen = usage_seen or got_u
                         if err_f is not None:
                             last_error = err_f
@@ -370,8 +413,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     events.append(ev)
             elif kind in ("rate_limit", "limit"):
                 events.append(c.event("limit", f"{engine}.{kind}", {
-                    "status": scalar(msg.get("status")),
-                    "scope": scalar(msg.get("scope")),
+                    "status": _finite_scalar(msg.get("status")),
+                    "scope": _finite_scalar(msg.get("scope")),
                 }))
                 limit = _typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock) or limit
             elif kind == "error":

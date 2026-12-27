@@ -149,8 +149,17 @@ NOT_SIGNED_IN = ("Claude Code is not signed in on this machine. Sign in to Claud
                  "then start the run again.")
 
 
-def _method_var_missing(name: str, value: str | None) -> bool:
-    value = (value or "").strip()
+def _finite_scalar(value: object) -> object:
+    out = scalar(value)
+    if type(out) is float and not math.isfinite(out):
+        return None
+    return out
+
+
+def _method_var_missing(name: str, value: object) -> bool:
+    if type(value) is not str:
+        return True
+    value = value.strip()
     if name.startswith("CLAUDE_CODE_USE_"):
         return value.lower() not in _SWITCH_ON
     return value.lower() in ("", "0", "false")  # a gateway URL or token: set, and not a placeholder off value
@@ -166,10 +175,18 @@ class ClaudeCodeAdapter(RouteAdapter):
         self._serving_guard, self._quota_broker, self._airlock = serving_guard, quota_broker, airlock
         # Anthropic's own binary, unmodified: no wrapper name here. Its exact path, hash and version are
         # the R2a launch check's job (CSL-732), not this adapter's.
-        if not isinstance(binary, str) or not (
-            binary.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("claude", "claude.exe")
-            if sys.platform == "win32"
-            else binary.rsplit("/", 1)[-1] == "claude"
+        from recursion_core.routes import _fleet_drivers as fleet
+        if (
+            type(binary) is not str
+            or not binary.strip()
+            or binary.startswith("-")
+            or fleet._CONTROL.search(binary)
+            or fleet._SURROGATE.search(binary)
+            or not (
+                binary.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("claude", "claude.exe")
+                if sys.platform == "win32"
+                else binary.rsplit("/", 1)[-1] == "claude"
+            )
         ):
             raise ValueError("Claude Code routes launch the claude binary itself")
         self._binary = binary
@@ -249,9 +266,11 @@ class ClaudeCodeAdapter(RouteAdapter):
             raise c.RouteError(c.LAUNCH_REFUSED, "--bare ignores the sign-in: not on the subscription route")
         if kind == "subscription":
             self._check_api_key_helper(route)
+        from recursion_core.routes import _fleet_drivers as fleet
+        model = fleet.validate_model(route["model"])
         # --verbose: stream-json output in print mode is documented to need it (unverified on this box).
         return [self._binary, *(["--bare"] if bare else []), "-p", "--input-format", "stream-json",
-                "--output-format", "stream-json", "--verbose", "--model", route["model"]]
+                "--output-format", "stream-json", "--verbose", "--model", model]
 
     def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
         if not mcp_inj.active or mcp_inj.config_path is None:
@@ -285,11 +304,14 @@ class ClaudeCodeAdapter(RouteAdapter):
             if missing:
                 raise c.RouteError(c.LAUNCH_REFUSED, f"passthrough method {method} needs {', '.join(missing)} "
                                    "set; without it the run would use the sign-in instead")
+            safe_parent = {k: v for k, v in self._parent_env.items() if type(k) is str}
             prefixes = PASSTHROUGH_METHOD_PREFIX.get(method, ())
-            names += tuple(sorted(n for n in self._parent_env if prefixes and n.startswith(prefixes)))
-            env = child_env(self._parent_env, extra_names=USER_KEEP_ENV + names)
+            names += tuple(sorted(
+                n for n in safe_parent if prefixes and n.startswith(prefixes)
+            ))
+            env = child_env(safe_parent, extra_names=USER_KEEP_ENV + names)
             for name in list(env):
-                if name.startswith("CLAUDE_CODE_USE_"):
+                if name.startswith("CLAUDE_CODE_USE_") and type(env[name]) is str:
                     env[name] = env[name].strip().lower()
             return env
         raise c.RouteError(c.LAUNCH_REFUSED, f"connection kind {kind} not supported for claude_code")
@@ -370,7 +392,7 @@ class ClaudeCodeAdapter(RouteAdapter):
                 seen["not_signed_in"] = True  # see the module text, "Not signed in"
             if kind == "system" and sub == "api_retry":
                 events.append(c.event("retry", "claude.system.api_retry", {
-                    k: scalar(msg.get(k)) for k in ("attempt", "max_retries", "retry_delay_ms", "error_status", "error")}))
+                    k: _finite_scalar(msg.get(k)) for k in ("attempt", "max_retries", "retry_delay_ms", "error_status", "error")}))
                 # Not booked. A retry Claude is still attempting is not a rejected plan limit, even when
                 # the envelope carries rate_limit_info (11.2: a throttle is not a connection-wide limit).
             elif kind == "rate_limit_event":
@@ -432,14 +454,18 @@ def _not_signed_in(msg: dict) -> bool:
 def _info_fields(info: object) -> dict:
     if not isinstance(info, dict):
         return {}
-    return {k: scalar(info.get(k)) for k in ("status", "resetsAt", "rateLimitType")}
+    return {k: _finite_scalar(info.get(k)) for k in ("status", "resetsAt", "rateLimitType")}
 
 
 def _rejected(info: object, source: str, translate) -> dict | None:
     if not isinstance(info, dict) or info.get("status") != "rejected":
         return None
-    reset = translate(info.get("resetsAt"))
-    family = _MODEL_FAMILY.get(info.get("rateLimitType"))
+    try:
+        reset = translate(info.get("resetsAt"))
+    except OverflowError:
+        reset = None
+    rl_type = info.get("rateLimitType")
+    family = _MODEL_FAMILY.get(rl_type) if type(rl_type) is str else None
     if isinstance(family, str):
         # The family token, not the requested model id: a later Opus id shares the Opus window.
         return c.limit_signal("model", source, model=family, reset_at=reset)

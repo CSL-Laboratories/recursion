@@ -34,6 +34,7 @@ platform with stand-ins, and against the real transport where AF_UNIX is present
 from __future__ import annotations
 
 import errno
+import math
 import os
 import socket
 import threading
@@ -52,6 +53,7 @@ __all__ = ["DEFAULT_TIMEOUT_S", "FRAME_LIMIT", "ResidentAPI", "socket_epoch"]
 
 # The one frame limit, both ways. It is never above the transport's own.
 FRAME_LIMIT = MAX_FRAME_BYTES
+_MAX_TIMEOUT_S = min(86400.0, float(threading.TIMEOUT_MAX))
 # The only errors a reconnect may follow, and then only before any byte of the request was written.
 RECONNECT_ERRNOS = frozenset({errno.EPIPE, errno.ECONNRESET})
 
@@ -79,6 +81,16 @@ def connect_unix(path: str, *, timeout_s: float) -> socket.socket:
         sock.close()
         raise
     return sock
+
+
+def _valid_timeout(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and 0 < seconds <= _MAX_TIMEOUT_S else None
 
 
 def _unavailable(delivered, detail: str) -> dict:
@@ -122,6 +134,8 @@ class ResidentAPI:
             return _unavailable(False, self._unavailable)
         if params is not None and not isinstance(params, Mapping):
             return _unavailable(False, "not_sent:params_not_object")
+        if _valid_timeout(self._timeout_s) is None:
+            return _unavailable(False, "not_sent:invalid_timeout")
         with self._lock:
             if self._is_aborted():
                 self._drop()
@@ -136,10 +150,16 @@ class ResidentAPI:
                 return _unavailable(False, "not_sent:frame_not_json")
             self._next_id = request_id
             try:
-                return self._exchange(frame, request_id)
+                result = self._exchange(frame, request_id)
             finally:
                 if self._is_aborted():
                     self._drop()
+        if self._is_aborted() and self._lock.acquire(blocking=False):
+            try:
+                self._drop()
+            finally:
+                self._lock.release()
+        return result
 
     def _is_aborted(self) -> bool:
         with self._state_lock:

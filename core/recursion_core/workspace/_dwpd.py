@@ -127,11 +127,19 @@ def validate_dwpd_budget(
     if not (type(max_ram_bytes) is int and max_ram_bytes >= 512
             and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
         raise ValueError("max_ram_bytes >= 512 and ssd_capacity_bytes > 0 required")
-    if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
-            or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
-        raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
+    dwpd_error = "max_dwpd must satisfy 0 < max_dwpd < 0.01"
+    if isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float)):
+        raise ValueError(dwpd_error)
+    try:
+        dwpd_float = float(max_dwpd)
+    except OverflowError:
+        raise ValueError(dwpd_error) from None
+    if not (math.isfinite(dwpd_float) and 0.0 < dwpd_float < MAX_ALLOWED_DWPD):
+        raise ValueError(dwpd_error)
     if max_ssd_bytes_per_day is None:
-        derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
+        num, den = dwpd_float.as_integer_ratio()
+        scaled = (ssd_capacity_bytes * num) // den
+        derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, scaled)
         if derived <= 0 or derived * 100 >= ssd_capacity_bytes:
             raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates < 0.01 DWPD cap")
         return derived
@@ -439,7 +447,10 @@ def save_dwpd_ledger(
     try:
         view = memoryview(payload)
         while view:
-            view = view[os.write(fd, view):]
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("dwpd ledger write made no progress")
+            view = view[written:]
         os.fsync(fd)
     except BaseException:
         os.close(fd)
@@ -449,7 +460,14 @@ def save_dwpd_ledger(
             pass
         raise
     os.close(fd)
-    os.replace(str(tmp_name), str(sidecar))
+    try:
+        os.replace(str(tmp_name), str(sidecar))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return len(payload)
 
 
@@ -461,6 +479,8 @@ def _validate_wal_dict(wal_dict) -> None:
         val = wal_dict.get(key, 0)
         if type(val) is not int or val < 0:
             raise ValueError(f"dwpd ledger wal field invalid: {key}")
+    if wal_dict.get("valid_frames", 0) < wal_dict.get("committed_frames", 0):
+        raise ValueError("dwpd ledger valid_frames < committed_frames")
     raw_ck = wal_dict.get("last_valid_cksum")
     if raw_ck is not None and (
         not isinstance(raw_ck, list) or len(raw_ck) != 2 or any(type(x) is not int or x < 0 for x in raw_ck)
@@ -481,14 +501,20 @@ def _validate_wal_dict(wal_dict) -> None:
         raise ValueError("dwpd ledger tail_frame_hashes invalid")
 
 
-def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes, reconciling actual WAL/SHM/DB/mid-checkpoint progress without double-charging."""
+def _valid_pgno_key(raw: object) -> bool:
+    if type(raw) is not str or not raw.isascii() or not raw.isdigit() or len(raw) > 10 or raw.startswith("0"):
+        return False
+    return 1 <= int(raw) <= 0xFFFFFFFE
+
+
+def _load_dwpd_reconciled(turnlog_path: str | Path, day_ordinal: int) -> tuple[int, WalState]:
+    """Load daily SSD bytes and reconciled ``WalState`` in one recovery pass."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     if not sidecar.is_file():
-        return 0
+        return 0, read_wal_state(turnlog_path)
     try:
         data = json.loads(sidecar.read_bytes().decode("ascii"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"dwpd ledger unreadable: {type(exc).__name__}") from exc
     if (not isinstance(data, dict) or data.get("schema") != DWPD_LEDGER_SCHEMA
             or type(data.get("day_ordinal")) is not int
@@ -516,11 +542,11 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
         _validate_wal_dict(last_wal)
     if pending_hashes is not None and (
         not isinstance(pending_hashes, dict)
-        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in pending_hashes.items())
+        or any(not _valid_pgno_key(k) or type(v) is not str for k, v in pending_hashes.items())
     ):
         raise ValueError("dwpd ledger pending_page_hashes invalid")
     if data["day_ordinal"] != int(day_ordinal):
-        return 0
+        return 0, read_wal_state(turnlog_path)
 
     cur_files = physical_turnlog_sizes(turnlog_path)
     cur_phys = sum(cur_files.values())
@@ -599,23 +625,15 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
             last_observed_files=cur_files,
             last_observed_wal=cur_wal,
         )
+    return total, cur_wal
+
+
+def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
+    """Load daily SSD bytes, reconciling actual WAL/SHM/DB/mid-checkpoint progress without double-charging."""
+    total, _wal = _load_dwpd_reconciled(turnlog_path, day_ordinal)
     return total
 
 
 def load_dwpd_state(turnlog_path: str | Path, day_ordinal: int) -> tuple[int, WalState]:
-    """Load daily SSD bytes AND reconciled ``WalState`` (preserving ``mid_ckpt_charged``)."""
-    spent = load_dwpd_ledger(turnlog_path, day_ordinal)
-    cur_wal = read_wal_state(turnlog_path)
-    sidecar = dwpd_sidecar_path(turnlog_path)
-    if sidecar.is_file():
-        try:
-            data = json.loads(sidecar.read_bytes().decode("ascii"))
-            lw = data.get("last_observed_wal")
-            if (isinstance(lw, dict) and data.get("day_ordinal") == int(day_ordinal)
-                    and cur_wal.page_size > 0 and cur_wal.page_size == int(lw.get("page_size", 0))
-                    and cur_wal.salt1 == int(lw.get("salt1", 0)) and cur_wal.salt2 == int(lw.get("salt2", 0))):
-                charged = tuple(sorted((int(p[0]), int(p[1])) for p in lw.get("mid_ckpt_charged", ())))
-                cur_wal = cur_wal._replace(mid_ckpt_charged=charged)
-        except (OSError, UnicodeDecodeError, ValueError):
-            pass
-    return spent, cur_wal
+    """Load daily SSD bytes AND reconciled ``WalState`` from one atomic recovery pass."""
+    return _load_dwpd_reconciled(turnlog_path, day_ordinal)

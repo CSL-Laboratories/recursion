@@ -55,6 +55,9 @@ def codex_operator_snippet(server_id: str, command: str, args: list[str] | None 
 
     if type(server_id) is not str or _BARE_KEY.fullmatch(server_id) is None:
         raise ValueError("server_id must be a bare TOML key")
+    if args is not None and not isinstance(args, (list, tuple)):
+        raise TypeError("args must be a list or tuple of str, or None")
+    arg_items = [] if args is None else args
     lines = [
         "# Recursion Control MCP (PRODUCT.md 055cc7a5, O41).",
         "# stop is marked destructiveHint: true, openWorldHint: false. The per-tool approval_mode below",
@@ -63,7 +66,7 @@ def codex_operator_snippet(server_id: str, command: str, args: list[str] | None 
         "# `codex exec`. start is not auto-approved here.",
         f"[mcp_servers.{server_id}]",
         f"command = {toml_string(command)}",
-        f"args = [{', '.join(toml_string(a) for a in args or [])}]",
+        f"args = [{', '.join(toml_string(a) for a in arg_items)}]",
         "",
         f"[mcp_servers.{server_id}.tools.{STOP_TOOL}]",
         'approval_mode = "approve"',

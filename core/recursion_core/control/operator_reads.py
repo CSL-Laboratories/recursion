@@ -128,7 +128,17 @@ class _NotPlain(Exception):
 
 def _plain_profile(value, depth: int):
     kind = type(value)
-    if kind is str or kind is float or kind is bool or value is None:
+    if kind is str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _NotPlain from None
+        return value
+    if kind is float:
+        if not math.isfinite(value):
+            raise _NotPlain
+        return value
+    if kind is bool or value is None:
         return value
     if kind is int and value.bit_length() <= _PROFILE_INT_BITS:
         return value
@@ -146,13 +156,50 @@ def _plain_profile(value, depth: int):
     raise _NotPlain
 
 
+def _json_key(key: object) -> str:
+    if type(key) is str:
+        return key
+    if type(key) is bool:
+        return "true" if key else "false"
+    if type(key) is int:
+        return str(key)
+    if type(key) is float:
+        if not math.isfinite(key):
+            raise ValueError("non_finite_key")
+        return json.dumps(key, allow_nan=False)
+    if key is None:
+        return "null"
+    raise TypeError("object key must be a JSON scalar")
+
+
+def _check_json_keys(value: object) -> None:
+    if isinstance(value, Mapping):
+        seen: set[str] = set()
+        for key, item in value.items():
+            name = _json_key(key)
+            if name in seen:
+                raise ValueError("duplicate object key after string coercion")
+            seen.add(name)
+            _check_json_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_json_keys(item)
+
+
+def _strict_json_roundtrip(value: object):
+    _check_json_keys(value)
+    raw = json.dumps(value, allow_nan=False, ensure_ascii=False)
+    raw.encode("utf-8")
+    return json.loads(raw)
+
+
 def _profile_copy(profile):
     """``json.loads(json.dumps(profile))`` without the text in between, for a profile of plain JSON values (what
     ``OperatorReads`` keeps after its own round trip). Any other profile takes the round trip as before."""
     try:
         return _plain_profile(profile, 0)
     except _NotPlain:
-        return json.loads(json.dumps(profile))
+        return _strict_json_roundtrip(profile)
 
 
 def _envelope(command, code: str, profile: Mapping, *, result=None, detail=None, stale=False,
@@ -201,6 +248,16 @@ def _row(index: int, row: object, venue: str) -> dict:
             raise _Refused(ROW_INVALID, f"row {index}: value_type")
         if type(value) is float and not math.isfinite(value):
             raise _Refused(ROW_INVALID, f"row {index}: non_finite")
+        if type(value) is str:
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise _Refused(ROW_INVALID, f"row {index}: surrogate") from None
+        elif type(value) is int and value.bit_length() > 128:
+            try:
+                str(value)
+            except ValueError:
+                raise _Refused(ROW_INVALID, f"row {index}: int_too_large") from None
         out[key] = value
     if "venue" in out and out["venue"] != venue:
         raise _Refused(VENUE_REFUSED, f"row {index}: venue")
@@ -217,8 +274,8 @@ def _flag(answer: Mapping, name: str) -> bool:
 
 def _json_copy(value: object, what: str):
     try:
-        return json.loads(json.dumps(value, allow_nan=False))
-    except (TypeError, ValueError, RecursionError):
+        return _strict_json_roundtrip(value)
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
         raise _Refused(SOURCE_INVALID, what) from None
 
 
@@ -239,8 +296,8 @@ class OperatorReads:
         elif not isinstance(profile, Mapping):
             raise TypeError("profile must be a mapping")
         try:
-            self._profile = json.loads(json.dumps(dict(profile), allow_nan=False))
-        except (TypeError, ValueError, RecursionError):
+            self._profile = _strict_json_roundtrip(dict(profile))
+        except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
             raise ValueError("profile must be plain JSON") from None
         self._sources, self._clock = sources, clock
 
@@ -262,9 +319,12 @@ class OperatorReads:
     def _now(self) -> float | None:
         try:
             now = self._clock()
+            if type(now) not in (int, float):
+                return None
+            val = float(now)
+            return val if math.isfinite(val) else None
         except Exception:  # noqa: BLE001
             return None
-        return float(now) if type(now) in (int, float) and math.isfinite(now) else None
 
     def _call(self, method: object, params: object) -> dict:
         read = METHODS.get(method) if type(method) is str else None

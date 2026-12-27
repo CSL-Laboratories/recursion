@@ -160,6 +160,8 @@ class ConsumeOnceResumeGate:
 
 
 def classify_terminal_status(exit_code: int, terminal_event_seen: bool, *, strict: bool = False) -> str:
+    if type(exit_code) is not int or type(terminal_event_seen) is not bool:
+        raise DurableIOError("invalid terminal status input", code="E_REPLAY_UNTERMINATED")
     if exit_code != 0:
         return "FAILED"
     if terminal_event_seen:
@@ -308,9 +310,22 @@ def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_
                                  span_id=act.span_id, parent_span_id=act.parent_span_id)
         elif act.tool == "vfs.write":
             if args.get("is_binary") or "content_b64" in args:
-                content: bytes | str = base64.b64decode(str(args["content_b64"]).encode("ascii"))
+                raw_b64 = args.get("content_b64")
+                if type(raw_b64) is not str:
+                    raise ValueError("vfs.write content_b64 must be a str")
+                content: bytes | str = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            elif "content_utf8" in args:
+                raw_utf8 = args["content_utf8"]
+                if type(raw_utf8) is not str:
+                    raise ValueError("vfs.write content_utf8 must be a str")
+                content = raw_utf8
+            elif "content" in args:
+                raw_text = args["content"]
+                if type(raw_text) is not str:
+                    raise ValueError("vfs.write content must be a str")
+                content = raw_text
             else:
-                content = args["content_utf8"] if "content_utf8" in args else args.get("content", "")
+                content = ""
             session.write_file(target_path, content, span_id=act.span_id, parent_span_id=act.parent_span_id)
         elif act.tool == "vfs.delete":
             session.delete_file(target_path, span_id=act.span_id, parent_span_id=act.parent_span_id)
@@ -353,21 +368,21 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
         active_recorder = recorder
     partial_dirs = dict(source_provenance.known_dirs) if (partial_workspace and source_provenance is not None) else None
     try:
-        session = active_recorder.start_session(
+        with active_recorder.start_session(
             run_id, mount, branch, ambient_boundary=ambient_boundary, partial_dir_listings=partial_dirs,
             partial_workspace=partial_workspace, evidence_provenance=(source_provenance if partial_workspace else None),
-        )
-        for act in action_seq:
-            args = dict(act.args or {})
-            if act.tool in _VFS_TOOLS:
-                _dispatch_vfs_action(session, act, args, partial_workspace=partial_workspace)
-            else:
-                session.record_tool_output(act.tool, act.output, path=act.path, args=args, exit_code=act.exit_code,
-                                           span_id=act.span_id, parent_span_id=act.parent_span_id)
-        replayed_bundle, _receipt = session.finish(
-            failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
-        )
-        return replayed_bundle
+        ) as session:
+            for act in action_seq:
+                args = dict(act.args or {})
+                if act.tool in _VFS_TOOLS:
+                    _dispatch_vfs_action(session, act, args, partial_workspace=partial_workspace)
+                else:
+                    session.record_tool_output(act.tool, act.output, path=act.path, args=args, exit_code=act.exit_code,
+                                               span_id=act.span_id, parent_span_id=act.parent_span_id)
+            replayed_bundle, _receipt = session.finish(
+                failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
+            )
+            return replayed_bundle
     finally:
         if owns_recorder:
             active_recorder.shutdown()

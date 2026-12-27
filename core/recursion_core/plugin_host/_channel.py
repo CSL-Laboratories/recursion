@@ -82,6 +82,8 @@ class _Channel:
             # Consume this frame so the next header is still at a frame boundary.
             while length:
                 chunk = self._reader.read(min(length, io.DEFAULT_BUFFER_SIZE))
+                if chunk is None:
+                    raise BlockingIOError("frame input would block")
                 if not chunk:
                     break
                 length -= len(chunk)
@@ -97,6 +99,8 @@ class _Channel:
         pending = memoryview(frame)
         while pending:
             written = self._writer.write(pending)
+            if written is None:
+                raise BlockingIOError("frame output would block")
             if not written:
                 raise OSError("frame output made no progress")
             pending = pending[written:]

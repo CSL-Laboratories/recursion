@@ -596,7 +596,7 @@ class WorkspaceFlightService:
 
         mount = self.get_mount(mount_id)
         base_view = mount.branch(base_branch_id).view()
-        target_view = mount.branch(target_branch_id).view()
+        target_view = base_view if base_branch_id == target_branch_id else mount.branch(target_branch_id).view()
         base_map = dict(base_view.items())
         target_map = dict(target_view.items())
         changes = []

@@ -106,7 +106,9 @@ def call_tool(api: ControlAPI, name: str, arguments: dict | None) -> dict:
 
     tool = next((t for t in TOOLS if t["name"] == name), None)
     if tool is None:
-        return {"content": [{"type": "text", "text": json.dumps({"code": "method_unknown", "detail": name})}],
+        detail = name if type(name) is str else repr(name)
+        return {"content": [{"type": "text", "text": json.dumps({"code": "method_unknown", "detail": detail},
+                                                                allow_nan=False)}],
                 "isError": True}
     try:  # the advertised inputSchema is enforced here, before the API is called at all
         arguments = control_params(tool["method"], arguments)

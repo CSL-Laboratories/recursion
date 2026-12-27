@@ -29,6 +29,7 @@ for every message; the pre-checks refuse it on every backend, so the verdicts ag
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sys
 import threading
@@ -83,6 +84,8 @@ class _Resolved:
 
 
 _lock = threading.Lock()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_lock._at_fork_reinit)
 _building = threading.local()
 _chosen = AUTO
 _resolved: _Resolved | None = None
@@ -192,10 +195,14 @@ def _oracle(ml):
 def _native_verifier(nd, operation, fallback):
     def verify_native(raw_key, raw_sig, message):
         if operation == "ed25519_verify_strict" and not _strict_ok(raw_key, raw_sig): return False
-        mode = nd.MODE_PY if nd.dispatch_mode() != "1" and getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL else nd.active_mode()
+        raw, mode = nd._raw_and_mode()
+        if mode == "0" or (mode != "1" and getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL):
+            return fallback(raw_key, raw_sig, message)
         # The public pyca backend also accepts messages larger than the native input cap.
-        if mode == nd.MODE_PY or (mode == nd.MODE_NATIVE_ACCEL and len(message) > nd._FRAME + 64): return fallback(raw_key, raw_sig, message)
-        try: return nd.impl(operation)(raw_key, message, raw_sig)
+        if mode == "auto" and len(message) > nd._FRAME + 64: return fallback(raw_key, raw_sig, message)
+        fn = nd._native_or_none(operation, mode, raw)
+        if fn is None: return fallback(raw_key, raw_sig, message)
+        try: return fn(raw_key, message, raw_sig)
         except nd.NativeDispatchError: raise
         except Exception as exc:
             if str(getattr(exc, "code", "")).startswith("E_SIG_"): return False
@@ -232,7 +239,7 @@ def _build(name: str) -> _Resolved:
         mldsa65, reason = None, SELF_TEST_FAILED
     detail = f"cryptography {version}"
     from . import _native_dispatch as nd
-    sel = nd.MODE_PY if nd.dispatch_mode() != "1" and getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL else nd.active_mode()
+    sel = nd.MODE_PY if getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL and nd.dispatch_mode() != "1" else nd.active_mode()
     if sel in (nd.MODE_NATIVE_ACCEL, nd.MODE_NATIVE_STRICT):
         module = nd._probe_checked()
         oracle = check, mldsa65
@@ -246,10 +253,13 @@ def _build(name: str) -> _Resolved:
             detail = f"cryptography {version} (+native csl_recursion_native {native_ver})"
         elif sel == nd.MODE_NATIVE_STRICT and nd._is_lockstep_module(module):
             raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "ed25519_verify_strict")
-        if mldsa65 is not None and nd._has_static(module, "mldsa65_verify"):
-            native_mldsa = _native_verifier(nd, "mldsa65_verify", mldsa65)
-            if _run_native_self_test(oracle, native_mldsa, _mldsa65_self_test, nd.NativeDispatchError): mldsa65 = native_mldsa
-            else: mldsa65, reason = None, SELF_TEST_FAILED
+        if mldsa65 is not None:
+            if nd._has_static(module, "mldsa65_verify"):
+                native_mldsa = _native_verifier(nd, "mldsa65_verify", mldsa65)
+                if _run_native_self_test(oracle, native_mldsa, _mldsa65_self_test, nd.NativeDispatchError): mldsa65 = native_mldsa
+                else: mldsa65, reason = None, SELF_TEST_FAILED
+            elif sel == nd.MODE_NATIVE_STRICT and nd._is_lockstep_module(module):
+                raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "mldsa65_verify")
     return _Resolved(name, check, None, detail, signing, None, mldsa65, reason, version)
 
 
@@ -336,13 +346,13 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
     on every backend: never a verdict on a non-message.
     """
     raw_key = parse_public_key(hex_key)
+    if not isinstance(message, (bytes, bytearray, memoryview)):
+        raise TypeError("message must be bytes")
     if type(hex_signature) is not str or not _HEX128.fullmatch(hex_signature):
         return False
     found = _resolve()
     if found.verify is None:
         raise Refused(found.refusal)
-    if not isinstance(message, (bytes, bytearray, memoryview)):
-        raise TypeError("message must be bytes")
     raw_sig = bytes.fromhex(hex_signature)
     if not _strict_ok(raw_key, raw_sig):
         return False

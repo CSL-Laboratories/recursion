@@ -29,14 +29,16 @@ class FdReader:
         self._eof = False
 
     def readline(self, limit: int = -1) -> bytes:
+        scanned = 0
         while True:
-            end = self._buffer.find(b"\n")
-            if end >= 0 and (limit < 0 or end < limit):
+            end = self._buffer.find(b"\n", scanned, None if limit < 0 else limit)
+            if end >= 0:
                 return self._take(end + 1)
             if 0 <= limit <= len(self._buffer):
                 return self._take(limit)
             if self._eof:
                 return self._take(len(self._buffer))
+            scanned = len(self._buffer)
             chunk = os.read(self._fd, _CHUNK)
             if chunk:
                 self._buffer += chunk
@@ -44,7 +46,7 @@ class FdReader:
                 self._eof = True
 
     def _take(self, count: int) -> bytes:
-        data = bytes(self._buffer[:count])
+        data = bytes(self._buffer) if count == len(self._buffer) else bytes(self._buffer[:count])
         del self._buffer[:count]
         return data
 

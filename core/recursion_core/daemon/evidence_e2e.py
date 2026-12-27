@@ -22,6 +22,7 @@ written down as failed: the harness exits 1 if any check fails.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import datetime
 import hashlib
 import http.client
@@ -33,7 +34,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+
+_REPORT_LOCK = threading.Lock()
+
 
 def _safe_git_argv(repo: Path | str, *args: str) -> list[str]:
     return [
@@ -75,7 +81,8 @@ def operator(command):
 class Harness:
     def __init__(self, out, python, linger_stubbed, exec_dir=None):
         self.out = Path(out)
-        self.work = self.out / ('work-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        self.work = self.out / f'work-{stamp}-{os.urandom(8).hex()}'
         # Where the stand-in engine and the loginctl stub are installed. The output directory may sit on
         # a noexec mount (/dev/shm here), so the wrapper names a private directory that allows exec.
         self.exec_dir = Path(exec_dir) if exec_dir else self.work
@@ -191,11 +198,11 @@ class Harness:
         return state not in ('Z', 'X')
 
     def start_daemon(self):
-        log = open(self.work / 'daemon.log', 'ab')
-        self.daemon = subprocess.Popen(
-            [self.python, '-X', 'gil=0', '-B', '-m', 'recursion_core.daemon', '--gui-port', str(self.port),
-             '--sweep-seconds', '1'], env=self.env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-            start_new_session=True)
+        with open(self.work / 'daemon.log', 'ab') as log:
+            self.daemon = subprocess.Popen(
+                [self.python, '-X', 'gil=0', '-B', '-m', 'recursion_core.daemon', '--gui-port', str(self.port),
+                 '--sweep-seconds', '1'], env=self.env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                start_new_session=True)
         sock = Path(self.env['XDG_RUNTIME_DIR']) / 'recursion' / 'control.sock'
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -639,7 +646,6 @@ class Harness:
                   'spec': 'PRODUCT.md d84cdd26 (CSLR-D-012)', 'passed': len(self.checks) - len(failed),
                   'failed': len(failed), 'checks': self.checks, 'steps': self.steps,
                   'work_dir': str(self.work)}
-        (self.out / 'evidence.json').write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
         lines = ['# Evidence: composed daemon, end to end (S12 steps 1 and 2, S34 steps 3 and 4)', '',
                  f'- commit: `{head}`' + (' (worktree dirty)' if dirty else ''),
                  '- spec: PRODUCT.md d84cdd26 (CSLR-D-012)',
@@ -656,7 +662,27 @@ class Harness:
             body = {k: v for k, v in entry.items() if k not in ('step', 'at')}
             lines += [f'### {entry["step"]} ({entry["at"]})', '', '```json',
                       json.dumps(body, indent=2, sort_keys=True, default=str)[:6000], '```', '']
-        (self.out / 'evidence.md').write_text('\n'.join(lines) + '\n')
+        json_path, md_path = self.out / 'evidence.json', self.out / 'evidence.md'
+        with _REPORT_LOCK, ExitStack() as cleanup:
+            def stage(content):
+                with tempfile.NamedTemporaryFile(dir=self.out, suffix='.tmp', delete=False) as tmp:
+                    cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
+                    tmp.write(content)
+                return tmp.name
+
+            new_json = stage(json.dumps(report, indent=2, sort_keys=True, default=str).encode('utf-8'))
+            new_md = stage(('\n'.join(lines) + '\n').encode('utf-8'))
+            previous = json_path.read_bytes() if json_path.exists() else None
+            os.replace(new_json, json_path)
+            try:
+                os.replace(new_md, md_path)
+            except OSError:
+                # Two names require two renames. Restore the prior pair if the second fails.
+                if previous is None:
+                    json_path.unlink(missing_ok=True)
+                else:
+                    os.replace(stage(previous), json_path)
+                raise
         print(f'evidence: {self.out}/evidence.md  checks passed={len(self.checks) - len(failed)} failed={len(failed)}')
         return 1 if failed or not self.checks else 0
 

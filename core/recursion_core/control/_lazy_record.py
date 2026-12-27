@@ -31,10 +31,22 @@ class _Fields:
             if vars(cls)["__dataclass_fields__"] is self:
                 import dataclasses as dc
 
-                # Let the running Python version supply Field and _DataclassParams internals.
-                ns = {k: dc.field(**opts) for k, opts in cls._record_fields.items()}
-                ns.update(__annotations__=cls.__annotations__, __module__=cls.__module__)
-                schema = dc.dataclass(frozen=self.frozen, slots=self.slots)(type(cls.__name__, (), ns))
+                def build_schema():
+                    ns = {k: dc.field(**opts) for k, opts in cls._record_fields.items()}
+                    ns.update(__annotations__=cls.__annotations__, __module__=cls.__module__)
+                    return dc.dataclass(frozen=self.frozen, slots=self.slots)(type(cls.__name__, (), ns))
+
+                # dataclasses consults sys.modules directly. Wait for an in-flight
+                # import, but keep typing off the cold path when it is absent.
+                if "typing" in sys.modules:
+                    import typing
+                try:
+                    schema = build_schema()
+                except AttributeError:
+                    if "typing" not in sys.modules:
+                        raise
+                    import typing  # The import may have started during class processing.
+                    schema = build_schema()
                 cls.__dataclass_params__ = schema.__dataclass_params__
                 cls.__dataclass_fields__ = schema.__dataclass_fields__
             return vars(cls)["__dataclass_fields__"]
@@ -43,9 +55,10 @@ class _Fields:
 def replace_record(obj, /, **changes):
     fields = vars(type(obj)).get("_record_fields")
     if fields is None:
-        if "dataclasses" not in sys.modules:
+        replace_fn = getattr(sys.modules.get("dataclasses"), "replace", None)
+        if replace_fn is None:
             raise TypeError("replace() should be called on dataclass instances")
-        return sys.modules["dataclasses"].replace(obj, **changes)
+        return replace_fn(obj, **changes)
     for key, opts in fields.items():
         if not opts["init"]:
             if key in changes:

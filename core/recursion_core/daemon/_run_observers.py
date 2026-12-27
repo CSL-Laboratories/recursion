@@ -21,19 +21,41 @@ class RunObserverRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._observers: list = []
+        self._version = 0
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._observers)
 
-    def add(self, observer) -> None:
+    def _snapshot(self) -> tuple[tuple, int]:
+        # Assign the new snapshot in the caller, so even a retry drops old
+        # references (and may run destructors) only after releasing the lock.
         with self._lock:
-            if observer not in self._observers:
-                self._observers.append(observer)
+            return tuple(self._observers), self._version
+
+    def add(self, observer) -> None:
+        while True:
+            observers, version = self._snapshot()
+            present = observer in observers
+            with self._lock:
+                if self._version != version:
+                    continue
+                if not present:
+                    self._observers.append(observer)
+                    self._version += 1
+                return
 
     def remove(self, observer) -> None:
-        with self._lock:
-            self._observers = [item for item in self._observers if item != observer]
+        while True:
+            observers, version = self._snapshot()
+            remaining = [item for item in observers if item != observer]
+            with self._lock:
+                if self._version != version:
+                    continue
+                if len(remaining) != len(observers):
+                    self._observers = remaining
+                    self._version += 1
+                return
 
     def notify(self, method: str, params, answer) -> None:
         with self._lock:

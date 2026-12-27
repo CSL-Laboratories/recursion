@@ -45,6 +45,7 @@ class RunContext:
             if self.cgroup is not None:
                 return False
             self.cancelled = True
+            self.changed.notify_all()
             return True
 
     def finished(self, result):
@@ -56,7 +57,7 @@ class RunContext:
         """True when the launch is recorded, False when the request ended or the wait ran out first."""
         deadline = time.monotonic() + timeout_s
         with self.changed:
-            while self.cgroup is None and self.result is None:
+            while self.cgroup is None and self.result is None and not self.cancelled:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break

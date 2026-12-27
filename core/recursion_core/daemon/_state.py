@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 import sysconfig
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +93,7 @@ class UserLock:
     """A kernel lease, not a stale PID/token-file check. Never unlink the inode."""
     def __init__(self, runtime: Path):
         self.path = runtime / 'recursion-daemon.lock'
+        self._lock = threading.Lock()
         self.fd = None
 
     def __enter__(self):
@@ -111,12 +113,15 @@ class UserLock:
             if isinstance(exc, BlockingIOError):
                 raise AlreadyRunning('One daemon per user per machine') from exc
             raise
-        self.fd = fd
+        with self._lock:
+            self.fd = fd
         return self
 
     def __exit__(self, *args):
-        os.close(self.fd)
-        self.fd = None
+        with self._lock:
+            fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
 
 
 @dataclass(frozen=True)

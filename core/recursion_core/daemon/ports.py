@@ -18,11 +18,11 @@ What each port promises:
 The adapters here open no socket, start no process, read no wall clock and never use the module ``random``.
 ``InMemoryDurablePort`` keeps its records in memory: it is the store's contract, not a crash-durable store.
 
-Lock order (G9). Every port owns exactly one lock. ``GuardedEffectSinkPort`` holds its fence lock while it reads
-approvals from its durable port, so the fence lock comes before the durable lock, never after. The durable, wire,
-clock and generator locks are leaves: nothing is called out while one is held. A fault-injecting wrapper may hold
-its own lock while it calls its inner port, so a wrapper's lock comes before its inner port's lock.
-``DaemonPortController`` holds its own lock only to append to its event log, never across a port call.
+Lock order (G9). Every port owns one lock. ``DaemonPortController._pump_lock`` serializes dequeue through
+dispatch and precedes the wire, sink (fence), durable and clock locks and the controller's event log lock.
+A fault-injecting wrapper takes its lock before its inner port's lock. ``GuardedEffectSinkPort`` takes its
+fence before reading durable approvals. The durable, wire, clock and generator locks are leaves.
+The event log lock is also a leaf, never held across a port call.
 The daemon's own lock is never taken here.
 """
 from __future__ import annotations
@@ -123,7 +123,7 @@ def canonical(value: Any) -> str:
 
 
 def _name(value: Any, what: str) -> str:
-    if not isinstance(value, str) or not value or len(value) > NAME_MAX:
+    if type(value) is not str or not value or len(value) > NAME_MAX:
         raise PortError(f'{what} must be a non-empty str of at most {NAME_MAX} characters')
     return value
 
@@ -156,20 +156,15 @@ def _threshold(rate: Any, what: str) -> int:
 @runtime_checkable
 class ClockPort(Protocol):
     def now_ns(self) -> int: ...
-
     def monotonic(self) -> float: ...
 
 
 @runtime_checkable
 class DurablePort(Protocol):
     def append_intent(self, intent_id: str, kind: str, payload: dict) -> int: ...
-
     def record_approval(self, effect_id: str, stop_epoch: int, approved: bool) -> int: ...
-
     def durable_seq(self) -> int: ...
-
     def snapshot_state(self) -> dict: ...
-
     def verify_chain(self) -> int: ...
 
 
@@ -177,11 +172,8 @@ class DurablePort(Protocol):
 class WirePort(Protocol):
     @property
     def closed(self) -> bool: ...
-
     def send(self, frame: bytes) -> bool: ...
-
     def recv(self) -> bytes | None: ...
-
     def is_stop_frame(self, frame: bytes) -> bool: ...
 
 
@@ -189,9 +181,7 @@ class WirePort(Protocol):
 class EffectSinkPort(Protocol):
     @property
     def stop_epoch(self) -> int: ...
-
     def dispatch(self, effect_id: str, stop_epoch: int, payload: dict) -> dict: ...
-
     def stop(self) -> int: ...
 
 
@@ -827,6 +817,8 @@ class DaemonPortController:
     def __init__(self, ports: DaemonPorts):
         self._ports = validate_ports(ports)
         self._lock = threading.Lock()
+        self._pump_lock = threading.RLock()
+        self._pump_thread: int | None = None
         self._events: list[dict] = []
 
     @property
@@ -862,26 +854,35 @@ class DaemonPortController:
         return epoch
 
     def pump(self, limit: int = DEFAULT_WIRE_CAPACITY) -> list[dict]:
+        n = _positive(limit, 'limit')
         outcomes = []
-        for _ in range(_positive(limit, 'limit')):
-            frame = self._ports.wire.recv()
-            if frame is None:
-                break
-            if self._ports.wire.is_stop_frame(frame):
-                epoch = self._ports.sink.stop()
-                self._log('stop_frame', frame=_frame_tag(frame), stop_epoch=epoch)
-                outcomes.append({'status': 'stopped', 'stop_epoch': epoch})
-                continue
+        with self._pump_lock:
+            tid = threading.get_ident()
+            if self._pump_thread == tid:
+                raise PortError('reentrant_pump')
+            self._pump_thread = tid
             try:
-                message = decode_effect_frame(frame)
-            except PortError:
-                self._log('bad_frame', frame=_frame_tag(frame))
-                outcomes.append({'status': 'refused', 'reason': 'bad_frame'})
-                continue
-            outcome = self._ports.sink.dispatch(message['effect_id'], message['stop_epoch'], message['payload'])
-            self._log('dispatch', frame=_frame_tag(frame), effect_id=message['effect_id'],
-                      status=outcome['status'], reason=outcome.get('reason'))
-            outcomes.append(outcome)
+                for _ in range(n):
+                    frame = self._ports.wire.recv()
+                    if frame is None:
+                        break
+                    if self._ports.wire.is_stop_frame(frame):
+                        epoch = self._ports.sink.stop()
+                        self._log('stop_frame', frame=_frame_tag(frame), stop_epoch=epoch)
+                        outcomes.append({'status': 'stopped', 'stop_epoch': epoch})
+                        continue
+                    try:
+                        message = decode_effect_frame(frame)
+                    except PortError:
+                        self._log('bad_frame', frame=_frame_tag(frame))
+                        outcomes.append({'status': 'refused', 'reason': 'bad_frame'})
+                        continue
+                    outcome = self._ports.sink.dispatch(message['effect_id'], message['stop_epoch'], message['payload'])
+                    self._log('dispatch', frame=_frame_tag(frame), effect_id=message['effect_id'],
+                              status=outcome['status'], reason=outcome.get('reason'))
+                    outcomes.append(outcome)
+            finally:
+                self._pump_thread = None
         return outcomes
 
     def events(self) -> list[dict]:
@@ -898,6 +899,5 @@ __all__ = [
     'DurablePort', 'EffectSinkPort', 'FaultInjectingDurablePort', 'FaultInjectingWirePort', 'FrameTooLarge',
     'GuardedEffectSinkPort', 'InMemoryDurablePort', 'LoopbackQueueWirePort', 'MAX_PORT_FRAME_BYTES', 'PortError',
     'STOP_FRAME_PREFIX', 'SeededRng', 'SimClockPort', 'SimulatedCrash', 'SystemClockPort', 'WirePort',
-    'canonical', 'decode_effect_frame', 'default_ports', 'encode_effect_frame', 'make_stop_frame',
-    'validate_ports',
+    'canonical', 'decode_effect_frame', 'default_ports', 'encode_effect_frame', 'make_stop_frame', 'validate_ports',
 ]

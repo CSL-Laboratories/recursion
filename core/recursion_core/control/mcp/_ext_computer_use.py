@@ -18,7 +18,7 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from recursion_core.control.mcp._ext_host_config import (
@@ -109,6 +109,9 @@ class ComputerUseBridge:
         max_steps: int = 200, max_actions_per_minute: int = 60, clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._lock, self._budget_gate_lock, self._action_lock = threading.RLock(), threading.Lock(), threading.Lock()
+        self._local = threading.local()
+        self._observations_done = threading.Condition(self._lock)
+        self._active_observations: set[object] = set()
         self._clock = clock
         self._health = CoreHealth() if health is None else health
         self._health_bound = health is not None
@@ -135,6 +138,29 @@ class ComputerUseBridge:
     def health(self) -> CoreHealth:
         with self._lock: return self._health
 
+    @contextlib.contextmanager
+    def _operation(self) -> Iterator[None]:
+        # A backend or clock callback cannot wait for its own action or read.
+        if getattr(self._local, "active", False):
+            raise ComputerUseError("engine_error", "computer_use_error", "reentrant computer-use operation")
+        self._local.active = True
+        try:
+            yield
+        finally:
+            self._local.active = False
+
+    @contextlib.contextmanager
+    def _reconfigure(self) -> Iterator[None]:
+        with self._operation(), self._action_lock, self._budget_gate_lock, self._lock:
+            yield
+            if self._driver.allow_observe:
+                return
+            pending = self._active_observations.copy()
+        # Publish the disable before draining. A later enable can admit new
+        # reads without prolonging this wait or blocking an old read's exit.
+        with self._observations_done:
+            self._observations_done.wait_for(lambda: pending.isdisjoint(self._active_observations))
+
     def configure(
         self, *, backend: ComputerUseBackend | None = None, allow_observe: bool | None = None,
         health: CoreHealth | None = None, gate: ApprovalGate | None = None,
@@ -143,7 +169,7 @@ class ComputerUseBridge:
     ) -> None:
         if connection is not None:
             validate_connection_id(connection)
-        with self._action_lock, self._lock:
+        with self._reconfigure():
             if health is not None:
                 self._health, self._health_bound = health, True
             if gate is not None:
@@ -183,7 +209,7 @@ class ComputerUseBridge:
                     candidate_backend = HostDesktopBackend(timeout_s=cfg.timeout_s, native_desktop=True)
                     with contextlib.suppress(ComputerUseError):
                         candidate_backend.query_screen_size()
-        with self._action_lock, self._lock:
+        with self._reconfigure():
             if not cfg.enabled:
                 self._driver = ComputerUseDriver(self._driver.backend, allow_observe=False, budget=self._driver.budget)
                 self._configured = False
@@ -308,9 +334,12 @@ class ComputerUseBridge:
         self, driver: ComputerUseDriver, gate: ApprovalGate, action: str,
         approval_id: str, effect: Mapping[str, Any],
     ) -> tuple[str | None, dict[str, int] | None, dict[str, Any] | None]:
+        driver.preflight(action)
         with self._budget_gate_lock:
             try:
-                driver.preflight(action)
+                # An observation could have taken the last slot during the
+                # backend probe. Recheck before spending a one-shot approval.
+                driver.budget.check()
             except ComputerUseError as exc:
                 return None, None, _map_driver_error(exc)
             try:
@@ -324,6 +353,26 @@ class ComputerUseBridge:
             except ComputerUseError as exc:
                 return None, None, _map_driver_error(exc)
             return digest, budget_state, None
+
+    @contextlib.contextmanager
+    def _admit_observation(self, driver: ComputerUseDriver) -> Iterator[dict[str, int]]:
+        # Configuration takes the budget gate too, so the driver stays current
+        # through reservation and registration without running the clock under _lock.
+        with self._operation():
+            token = object()
+            with self._budget_gate_lock:
+                with self._lock:
+                    if self._driver is not driver or not self._driver.allow_observe:
+                        raise ComputerUseError("scope_refused", "observe_disabled", "observation disabled during call")
+                budget_state = driver.consume_budget()
+                with self._lock:
+                    self._active_observations.add(token)
+            try:
+                yield budget_state
+            finally:
+                with self._observations_done:
+                    self._active_observations.remove(token)
+                    self._observations_done.notify_all()
 
     def _check_health(self) -> dict[str, Any] | None:
         try:
@@ -370,16 +419,12 @@ class ComputerUseBridge:
             return breaker_denied
 
         if action in OBSERVE_ACTIONS:
-            with self._budget_gate_lock:
-                try:
-                    budget_state = driver.reserve_observe_budget(action)
-                except ComputerUseError as exc:
-                    return _map_driver_error(exc)
-            with self._lock:
-                if self._driver is not driver or not self._driver.allow_observe:
-                    return _scope_deny("observe_disabled", "observation disabled during call")
+            if not driver.allow_observe:
+                return _scope_deny("observe_disabled", "desktop observation requires explicit allow_observe=True")
             try:
-                result = driver.run_observe_unlocked(action, normalized)
+                driver.preflight(action)
+                with self._admit_observation(driver) as budget_state:
+                    result = driver.run_observe_unlocked(action, normalized)
             except ComputerUseError as exc:
                 return _map_driver_error(exc)
             return self._check_json_size({
@@ -393,7 +438,7 @@ class ComputerUseBridge:
         if envelope_denied is not None or gate is None or approval_id is None or effect is None:
             return envelope_denied if envelope_denied is not None else _scope_deny("approval_required", "approval required")
         try:
-            with self._action_lock:
+            with self._operation(), self._action_lock:
                 health_denied = self._check_health()
                 if health_denied is not None:
                     return health_denied

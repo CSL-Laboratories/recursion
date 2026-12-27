@@ -1105,8 +1105,7 @@ class HostEnd(_Order):
     above this end takes them. The channel's order (``bye``, a second ``hello``) and the one lock are as
     the module header says; a handler runs outside the lock. A plugin's functions may not offer a held call
     name: ``handlers`` naming one is refused ``call_reserved`` with the reserved words before the end is made
-    (``ChannelRefusal``), so no plugin takes a name the core holds.
-    """
+    (``ChannelRefusal``), so no plugin takes a name the core holds."""
 
     def __init__(self, handlers: Mapping[str, Callable[..., Any]]) -> None:
         _refuse_held(handlers)
@@ -1116,9 +1115,10 @@ class HostEnd(_Order):
 
     @property
     def answers(self) -> dict[int, dict]:
-        """What each open call got back (its ``result`` or ``refusal``), under its id. The end's own dict: read
-        it, never replace it (only the end writes it, under its lock)."""
-        return self._answers
+        """A shallow snapshot of each call's ``result`` or ``refusal``, keyed by id."""
+        lock, answers = self._lock, self._answers
+        with lock:
+            return dict(answers)
 
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict:
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past

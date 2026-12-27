@@ -23,6 +23,10 @@ if TYPE_CHECKING:
 
 __all__ = ["CrossOSPluginLoaderHost", "harden_crossos_revocation_sidecars", "open_crossos_revocation_store"]
 
+# Hold through publication and removal of the temporary hard link. A second
+# opener must never see an otherwise valid store while it still has two names.
+_store_lock = threading.Lock()
+
 STORE_DIR = "plugin-security"  # matches daemon.breaker.STORE_DIR
 REVOCATION_FILE = "revoked.sqlite3"  # matches daemon.plugins.REVOCATION_FILE
 GENERATIONS_DIR = "plugin-generations"  # matches daemon.plugins.GENERATIONS_DIR
@@ -191,7 +195,10 @@ def _ensure_store_dir(state_abs: Path, store_dir: Path) -> None:
         if not os.path.lexists(state_abs):
             os.makedirs(state_abs, mode=0o700, exist_ok=True)
         if not os.path.lexists(store_dir):
-            os.mkdir(store_dir, 0o700)
+            try:
+                os.mkdir(store_dir, 0o700)
+            except FileExistsError:
+                pass  # Verify the winner below, as for an existing directory.
         info = os.lstat(store_dir)
     except OSError as exc:
         raise SecurityRefused("revocation_store_untrusted", f"{store_dir}: {type(exc).__name__}") from None
@@ -274,26 +281,30 @@ def open_crossos_revocation_store(
     cfg_abs = Path(os.path.abspath(os.fspath(config_dir)))
     store_dir = state_abs / STORE_DIR
     rev_path = store_dir / REVOCATION_FILE
-    if is_native_win32():
-        return _open_store_win32(state_abs, cfg_abs, store_dir, rev_path)
-    _ensure_store_dir(state_abs, store_dir)
-    try:
-        os.lstat(rev_path)
+    native = is_native_win32()
+    if not native:
+        _ensure_store_dir(state_abs, store_dir)
+    with _store_lock:
+        if native:
+            # Serialize both verified directory creates with the file check.
+            return _open_store_win32(state_abs, cfg_abs, store_dir, rev_path)
+        try:
+            os.lstat(rev_path)
+            return str(rev_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
+        if _store_was_made(rev_path, cfg_abs):
+            raise SecurityRefused("revocation_store_missing", str(rev_path))
+        try:
+            if hasattr(os, "O_DIRECTORY"):
+                stores.create_revocation_store(str(rev_path))
+            else:
+                _create_store_without_dirfd(str(store_dir), str(rev_path))
+        except (OSError, sqlite3.Error) as exc:
+            raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
         return str(rev_path)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
-    if _store_was_made(rev_path, cfg_abs):
-        raise SecurityRefused("revocation_store_missing", str(rev_path))
-    try:
-        if hasattr(os, "O_DIRECTORY"):
-            stores.create_revocation_store(str(rev_path))
-        else:
-            _create_store_without_dirfd(str(store_dir), str(rev_path))
-    except (OSError, sqlite3.Error) as exc:
-        raise SecurityRefused("revocation_store_invalid", type(exc).__name__) from None
-    return str(rev_path)
 
 
 class CrossOSPluginLoaderHost:
@@ -308,8 +319,11 @@ class CrossOSPluginLoaderHost:
         self._gil = gil_probe
         self.gate = gate
         self.core = None
-        self._call_lock = threading.Lock()
+        self._call_lock = threading.RLock()
         self._close_lock = threading.Lock()
+        self._close_done = threading.Condition(self._close_lock)
+        self._closing = self._closed = False
+        self._closing_tid: int | None = None
         self.records: tuple[dict[str, Any], ...] = tuple(dict(r) for r in records)
         self.registries: tuple[Any, ...] = ()
         self.verification = verification
@@ -319,13 +333,29 @@ class CrossOSPluginLoaderHost:
 
     def close(self) -> None:
         """Idempotent: release the revocation store's SQLite handle (Windows cannot delete an open file)."""
-        with self._close_lock:
+        tid = threading.get_ident()
+        with self._close_done:
+            if self._closing_tid == tid:
+                return
+            while self._closing:
+                self._close_done.wait()
+            if self._closed:
+                return
+            self._closing = True
+            self._closing_tid = tid
             finalizer, self._finalizer = self._finalizer, None
             trust, self._trust = self._trust, None
-        if finalizer is not None:
-            finalizer.detach()
-        if trust is not None:
-            trust.close()
+        try:
+            if finalizer is not None:
+                finalizer.detach()
+            if trust is not None:
+                trust.close()
+        finally:
+            with self._close_done:
+                self._closed = True
+                self._closing = False
+                self._closing_tid = None
+                self._close_done.notify_all()
 
     def _guarded(self, fn: Any, *args: Any) -> Any:
         with self._call_lock:

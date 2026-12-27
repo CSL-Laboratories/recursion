@@ -593,6 +593,10 @@ def win32_read_verified_file_in_dir(
         wapi._release(file_h)
 
 
+_MAX_DIR_ENTRIES = 16384
+_MAX_DIR_NAME_BYTES = 4 * 1024 * 1024
+
+
 def win32_list_verified_dir(
     dir_h: object, *, fallback_path: str | None = None,
 ) -> list[tuple[str, bool, bool]]:
@@ -602,6 +606,15 @@ def win32_list_verified_dir(
     buf = tls.dir_buf
     iosb = tls.iosb
     entries: list[tuple[str, bool, bool]] = []
+    name_bytes = 0
+
+    def add(name, size, is_dir, is_reparse):
+        nonlocal name_bytes
+        name_bytes += size
+        if len(entries) >= _MAX_DIR_ENTRIES or name_bytes > _MAX_DIR_NAME_BYTES:
+            raise OSError("directory listing exceeds limit")
+        entries.append((name, is_dir, is_reparse))
+
     restart = 1
     qdir = wapi._ntdll.NtQueryDirectoryFile
     byref = ct.byref
@@ -614,28 +627,44 @@ def win32_list_verified_dir(
         if st == _STATUS_NO_MORE_FILES:
             break
         if st == _STATUS_ACCESS_DENIED and fallback_path is not None:
+            entries.clear()
+            name_bytes = 0
             with os.scandir(fallback_path) as it:
-                out: list[tuple[str, bool, bool]] = []
                 for e in it:
                     is_rep = e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction())
                     is_d = (not is_rep) and e.is_dir(follow_symlinks=False)
-                    out.append((e.name, is_d, is_rep))
-            out.sort(key=lambda item: item[0])
-            return out
+                    try:
+                        size = len(e.name.encode("utf-16-le"))
+                    except UnicodeEncodeError as exc:
+                        raise OSError("invalid directory filename") from exc
+                    add(e.name, size, is_d, is_rep)
+            break
         if st != 0:
             raise wapi._status_error(st, "NtQueryDirectoryFile")
-        raw = buf.raw[: iosb.Information]
+        raw, n_bytes = buf.raw, iosb.Information
+        if type(n_bytes) is not int or not 0 < n_bytes <= min(4096, len(raw)):
+            raise OSError("invalid directory buffer length")
         off = 0
         while True:
+            if off + 68 > n_bytes:
+                raise OSError("truncated directory record")
             nxt = unpack("<I", raw, off)[0]
             attrs, nlen, ea_size = unpack("<III", raw, off + 56)
-            name = raw[off + 68 : off + 68 + nlen].decode("utf-16-le")
+            if nxt and (nxt % 8 or off + nxt + 68 > n_bytes):
+                raise OSError("invalid directory record offset")
+            end = off + 68 + nlen
+            if not nlen or nlen % 2 or end > (off + nxt if nxt else n_bytes):
+                raise OSError("invalid directory filename length")
+            try:
+                name = raw[off + 68 : end].decode("utf-16-le")
+            except UnicodeDecodeError as exc:
+                raise OSError("invalid directory filename") from exc
             if name not in (".", ".."):
                 is_rep_raw = bool(attrs & rep_flag)
                 has_dir = bool(attrs & dir_flag)
                 is_rep = is_rep_raw and (has_dir or bool(ea_size & _REPARSE_TAG_NAME_SURROGATE))
                 is_d = has_dir and not is_rep_raw
-                entries.append((name, is_d, is_rep))
+                add(name, nlen, is_d, is_rep)
             if nxt == 0:
                 break
             off += nxt

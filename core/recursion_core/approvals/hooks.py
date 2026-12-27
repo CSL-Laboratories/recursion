@@ -22,7 +22,7 @@ from recursion_core.control.methods.approval import handlers
 __all__ = ["install", "install_tenant", "queue_of", "register"]
 
 # The queue each composition registered, so that a driver composed with the same hooks reaches THAT queue
-# (``queue_of(hooks)``) and never builds a second one. Weak: a composition that is gone frees its queue.
+# (``queue_of(hooks)``) and never builds a second one. A subscriber may refer back to the composition.
 _QUEUES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
@@ -59,14 +59,17 @@ def install(hooks, queue: ApprovalQueue) -> ApprovalQueue:
     for name, handler in handlers(queue).items():
         hooks.methods.register(name, handler, tenant=None if name == "approval.list" else install_tenant)
     hooks.commands.register(NAMES, _approval_parser, _approval_dispatch)
-    _QUEUES[hooks] = queue
+    _QUEUES[hooks] = weakref.ref(queue)  # hooks.service owns the queue
     return queue
 
 
 def queue_of(hooks) -> ApprovalQueue:
     """The approval queue registered into this composition: drivers call ``ask(effect, binding)``, ``wait``,
     ``consume`` and ``subscribe_answered`` on it. ``KeyError`` when the composition has none."""
-    return _QUEUES[hooks]
+    queue = _QUEUES[hooks]()
+    if queue is None:
+        raise KeyError(hooks)
+    return queue
 
 
 def register(hooks) -> None:

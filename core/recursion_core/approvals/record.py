@@ -10,10 +10,11 @@ real instant or refuses it.
 from __future__ import annotations
 
 import datetime
+import math
 import re
 
 __all__ = ["APPROVAL_DEADLINE_SECONDS", "APPROVER_KINDS", "STATES", "SURFACES", "TimestampRefused",
-           "approver_problem", "binding_problem", "effect_problem", "milliseconds", "shape_problem",
+           "approver_problem", "binding_problem", "bounded_json", "effect_problem", "milliseconds", "shape_problem",
            "summary_of", "summary_problem"]
 
 APPROVAL_DEADLINE_SECONDS = 300  # Shared by the queue and the plugin gate for plugin effects.
@@ -33,6 +34,7 @@ _TIMESTAMP = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01
 _KIND = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
 _PLUGIN_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 RECORD_FIELDS = ("approval_id", "session_id", "run_id", "turn_id", "source", "effect", "digest_form", "digest",
                  "display", "rendered_form", "rendered", "requested_at", "expires_at", "state", "opened_by",
@@ -53,8 +55,10 @@ def milliseconds(timestamp: object) -> int:
     Exactly ``YYYY-MM-DDTHH:MM:SS.mmmZ`` in ASCII digits; a date that does not exist, an hour past 23 and
     a minute or second past 59 are refused (the profile has no leap second).
     """
-    if type(timestamp) is not str or len(timestamp) != 24 or not _TIMESTAMP.fullmatch(timestamp):
-        raise TimestampRefused(str(timestamp)[:40])
+    if type(timestamp) is not str:
+        raise TimestampRefused(type(timestamp).__name__)
+    if len(timestamp) != 24 or not _TIMESTAMP.fullmatch(timestamp):
+        raise TimestampRefused(timestamp[:40])
     if not timestamp.isascii():
         raise TimestampRefused(timestamp)
     try:
@@ -67,8 +71,12 @@ def milliseconds(timestamp: object) -> int:
     return ((days * 24 + hour) * 60 + minute) * 60000 + second * 1000 + milli
 
 
+def _scalar_text(value) -> bool:
+    return type(value) is str and (value.isascii() or not _SURROGATE.search(value))
+
+
 def _no_line_break(value) -> bool:
-    return type(value) is str and "\r" not in value and "\n" not in value
+    return _scalar_text(value) and "\r" not in value and "\n" not in value
 
 
 def _id(value, pattern) -> bool:
@@ -104,6 +112,27 @@ def approver_problem(value: object):
     return _approver_problem(value, "principal")
 
 
+def bounded_json(value, *, max_depth: int) -> bool:
+    """Check a JSON tree before recursive copying or normalisation. The root has depth zero."""
+    pending = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if depth > max_depth:
+            return False
+        if type(item) is dict:
+            if not all(_scalar_text(key) for key in item):
+                return False
+            pending.extend((child, depth + 1) for child in item.values())
+        elif type(item) is list:
+            pending.extend((child, depth + 1) for child in item)
+        elif type(item) is float:
+            if not math.isfinite(item):
+                return False
+        elif item is not None and type(item) not in (int, bool) and not _scalar_text(item):
+            return False
+    return True
+
+
 def _engine_effect_problem(effect):
     if type(effect) is not dict or set(effect) != {"kind", "engine", "session_id", "run_id", "tool", "cwd", "input"}:
         return "effect"
@@ -119,7 +148,8 @@ def _engine_effect_problem(effect):
         return "effect.tool"
     if not (effect["cwd"] is None or (type(effect["cwd"]) is str and len(effect["cwd"]) >= 1)):
         return "effect.cwd"
-    if type(effect["input"]) is not dict:
+    # The input is one level inside the engine effect (effects.MAX_DEPTH is 64).
+    if type(effect["input"]) is not dict or not bounded_json(effect["input"], max_depth=63):
         return "effect.input"
     return None
 
@@ -171,9 +201,9 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
         if item["trust"] not in _TRUST:
             return at + ".trust"
         if label:
-            if type(item["label"]) is not str or not 1 <= len(item["label"]) <= 64:
+            if not _scalar_text(item["label"]) or not 1 <= len(item["label"]) <= 64:
                 return at + ".label"
-            if type(item["value"]) is not str or len(item["value"]) > 4096:
+            if not _scalar_text(item["value"]) or len(item["value"]) > 4096:
                 return at + ".value"
         elif not _no_line_break(item["text"]) or len(item["text"]) > 4096:
             return at + ".text"

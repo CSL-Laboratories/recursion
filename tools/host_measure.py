@@ -29,12 +29,14 @@ STOP_TIMEOUT_S = 5.0
 # stopped, and the longest single wait of the reader for the pipe to be readable (the most
 # it takes the reader to see the stop mark).
 DRAIN_CHUNK_BYTES = 65536
+DRAIN_CHUNK_MAX_BYTES = 1024 * 1024
 READER_JOIN_S = 0.5
 READER_WAIT_S = 0.05
 # The least reader_wait_s the check takes (a first value, a guess): a wait of 0 returns at once,
 # so the reader would look at the pipe without pause while the host is quiet and keep a
 # processor busy; on Linux poll waits at least one millisecond for any wait above 0.
 READER_WAIT_FLOOR_S = 0.001
+READER_WAIT_CEILING_S = 2_147_483  # poll takes signed 32-bit milliseconds
 # The most bytes the reader keeps before the ready line is seen, its newline included (a first
 # value, a guess, not a measured budget: one default read of the host's output, far above the 6
 # bytes the built-in host prints). A host that writes this many bytes with no newline is said to
@@ -75,6 +77,8 @@ def parse_status(text: str) -> tuple[int, int]:
         key, separator, raw = line.partition(":")
         fields = raw.split()
         if separator and key in ("VmRSS", "VmHWM") and len(fields) == 2 and fields[1] == "kB":
+            if not (fields[0].isascii() and fields[0].isdigit()):
+                continue
             try:
                 values[key] = int(fields[0])
             except ValueError:
@@ -115,7 +119,7 @@ def stop_host(process: subprocess.Popen[bytes]) -> None:
             process.kill()
         except OSError:
             pass
-        process.wait()
+        process.wait(timeout=STOP_TIMEOUT_S)
 
 
 def drain_output(stream, chunk_bytes: int, should_stop=lambda: False, counted: int = 0) -> int:
@@ -162,6 +166,8 @@ class PipeOutput:
         self.poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
 
     def readable(self) -> bool:
+        if not READER_WAIT_FLOOR_S <= self.wait_s <= READER_WAIT_CEILING_S:
+            raise ValueError("reader_wait_s is outside the supported poll range")
         return bool(self.poller.poll(self.wait_s * 1000.0))
 
     def read1(self, size: int) -> bytes:
@@ -244,7 +250,8 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
     The rules then judge the two exact values with
     the interpreter's own comparisons: a pair in which either is not finite, reader_wait_s is
     below 0 (poll would then wait without a bound) or below READER_WAIT_FLOOR_S (the reader would
-    look at the pipe without pause), reader_join_s is above threading.TIMEOUT_MAX (the join would
+    look at the pipe without pause) or above READER_WAIT_CEILING_S (poll would overflow),
+    reader_join_s is above threading.TIMEOUT_MAX (the join would
     raise OverflowError and leave the reader and the read end behind) or reader_join_s is not
     greater than reader_wait_s is refused with ValueError, before anything is started. Otherwise
     the two are returned as plain floats (each is at most the limit, so the float is the value
@@ -274,6 +281,8 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
             "would look at the pipe without pause while the host is quiet and keep a processor "
             "busy."
         )
+    elif reader_wait_s > READER_WAIT_CEILING_S:
+        cause = f"reader_wait_s is above {READER_WAIT_CEILING_S} seconds, so poll would overflow."
     elif reader_join_s > join_limit_s:
         cause = (
             f"reader_join_s is above {join_limit_s:.15g} seconds, the longest wait for a thread "
@@ -293,7 +302,8 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
         "reader_wait_s at a time for the host's output and the run waits up to reader_join_s "
         "for the reader to end, so both must be floats or ints exactly (not a bool, not a "
         f"subclass, not another number type), finite, reader_wait_s not below {floor_s:g} "
-        "seconds and reader_join_s greater than reader_wait_s and not above "
+        f"seconds or above {READER_WAIT_CEILING_S} seconds and reader_join_s greater than "
+        "reader_wait_s and not above "
         f"{join_limit_s:.15g} seconds; with this pair the reader and the read end could be left "
         "behind. Nothing was started. Pass measure_once or measure_runs a reader_join_s above "
         f"reader_wait_s and not above {join_limit_s:.15g} seconds (the defaults are "
@@ -311,8 +321,9 @@ def check_figures(
     drain_chunk_bytes, ready_line_max_bytes, reader_join_s and reader_wait_s. Each is first
     judged by its exact type alone (_type_cause: the three counts, runs, drain_chunk_bytes and
     ready_line_max_bytes, an int exactly; the others a float or an int exactly), so no method of
-    a given value or of its type is called; then by the interpreter's own comparisons: runs and
-    drain_chunk_bytes not below 1; ready_line_max_bytes not below READY_LINE_MAX_FLOOR_BYTES and
+    a given value or of its type is called; then by the interpreter's own comparisons: runs at
+    least 1; drain_chunk_bytes from 1 to DRAIN_CHUNK_MAX_BYTES;
+    ready_line_max_bytes not below READY_LINE_MAX_FLOOR_BYTES and
     not above READY_LINE_MAX_CEILING_BYTES (both read each time the check runs); idle_s finite and
     not below 0; ready_timeout_s finite, above 0 and not above threading.TIMEOUT_MAX; the two
     waits as check_reader_waits says. The first figure that does not fit is refused with
@@ -364,11 +375,13 @@ def check_figures(
             "drain_chunk_bytes is below 1, so a read of the host's output would bring nothing "
             "and look like its end."
         )
+    elif cause is None and drain_chunk_bytes > DRAIN_CHUNK_MAX_BYTES:
+        cause = f"drain_chunk_bytes is above {DRAIN_CHUNK_MAX_BYTES}, the maximum read size."
     if cause:
         refuse(
             "drain_chunk_bytes", drain_chunk_bytes, "bytes", cause,
-            f"Pass measure_once or measure_runs a drain_chunk_bytes of 1 or more (the default "
-            f"is {DRAIN_CHUNK_BYTES}).", True,
+            f"Pass measure_once or measure_runs a drain_chunk_bytes from 1 to "
+            f"{DRAIN_CHUNK_MAX_BYTES} (the default is {DRAIN_CHUNK_BYTES}).", True,
         )
     floor_bytes = READY_LINE_MAX_FLOOR_BYTES
     ceiling_bytes = READY_LINE_MAX_CEILING_BYTES
@@ -454,37 +467,6 @@ def measure_once(
     if not platform_supported():
         return None, None, None, unsupported_platform_reason()
     proc_root = check_proc_root(proc_root)
-    started = time.monotonic()
-    try:
-        process = start_host(command)
-    except OSError as exc:
-        reason = f"cannot start child: {exc}"
-        return None, None, None, reason
-    ready_lines: queue.Queue = queue.Queue(maxsize=1)
-    # The reader never waits without a bound, so it can always be ended: it waits for the
-    # pipe to be readable for at most reader_wait_s at a time, looks at the stop mark between
-    # waits and reads only what is there. Only the main path closes the read end: in every
-    # outcome it stops the host, sets the stop mark, joins the reader within reader_join_s
-    # and then closes the read end itself, once, after the reader has ended, so the close
-    # never races a read (on the free-threaded build such a race can raise or block). The
-    # reader is started inside the guarded part: a reader that cannot be started ends the
-    # run with the host stopped and the read end shut. After a run the tool holds the
-    # threads and the descriptors it held before it. check_figures takes only exact floats
-    # and ints and refuses at entry a reader_join_s that is not greater than reader_wait_s or
-    # is above threading.TIMEOUT_MAX, and hands back the two waits as plain floats; only
-    # those are used here, so the join outlasts the reader's last wait and never overflows,
-    # and no method of a figure the caller gave is called; should the reader
-    # still not have ended (the system did not schedule it, or other threads of the
-    # measuring process held the interpreter lock, for the difference between the two
-    # figures), the main path does not shut the read end under it; the reader holds the file
-    # object, which is released when the reader ends.
-    stop = threading.Event()
-    try:
-        output = PipeOutput(process.stdout, reader_wait_s, stop)
-    except Exception as exc:
-        stop_host(process)
-        process.stdout.close()
-        return None, None, None, f"cannot read ready line: {exc}"
 
     def read_ready() -> None:
         pending = bytearray()  # the ready line while it is gathered, never a byte after it
@@ -518,15 +500,12 @@ def measure_once(
             drain_output(output, drain_chunk_bytes, stop.is_set, len(chunk) - newline - 1)
             return
 
-    reader = threading.Thread(target=read_ready, daemon=True)
-    try:
+    def collect_measurement() -> tuple[float | None, int | None, int | None, str | None]:
         try:
-            reader.start()
-        except Exception as exc:  # such as "can't start new thread" when threads run out
-            return None, None, None, f"cannot start the reader of the host's output: {exc}"
-        try:
-            remaining = max(0.0, started + ready_timeout_s - time.monotonic())
-            line, printed_at = ready_lines.get(timeout=remaining)
+            remaining = max(0.0, deadline - time.monotonic())
+            line, arrived = ready_lines.get(timeout=remaining)
+            if arrived > deadline:  # get can return an already queued, late line
+                raise queue.Empty
         except queue.Empty:
             return None, None, None, f"no ready line within {ready_timeout_s:g} seconds"
         if isinstance(line, Exception):
@@ -544,7 +523,7 @@ def measure_once(
             return None, None, None, (
                 "child ended its output after an unterminated fragment, not a ready line"
             )
-        start_ms = (printed_at - started) * 1000.0
+        start_ms = (arrived - started) * 1000.0
         try:
             time.sleep(idle_s)
         except (OverflowError, OSError) as exc:  # an idle longer than the system can sleep
@@ -554,16 +533,50 @@ def measure_once(
         except (OSError, ValueError) as exc:
             return start_ms, None, None, str(exc)
         return start_ms, rss_kib, peak_kib, None
-    finally:
-        stop_host(process)
-        stop.set()
-        if reader.is_alive():
-            reader.join(timeout=reader_join_s)
-        if not reader.is_alive():
+
+    reader = stop = None
+    stop_error = None
+    started = time.monotonic()
+    deadline = started + ready_timeout_s
+    try:
+        process = start_host(command)
+    except OSError as exc:
+        return None, None, None, f"cannot start child: {exc}"
+    try:
+        try:
+            ready_lines: queue.Queue = queue.Queue(maxsize=1)
+            stop = threading.Event()
+            output = PipeOutput(process.stdout, reader_wait_s, stop)
+        except Exception as exc:
+            result = (None, None, None, f"cannot read ready line: {exc}")
+        else:
             try:
-                process.stdout.close()
-            except Exception:
-                pass
+                reader = threading.Thread(target=read_ready, daemon=True)
+                reader.start()
+            except Exception as exc:
+                result = (None, None, None, f"cannot start the reader of the host's output: {exc}")
+            else:
+                result = collect_measurement()
+    finally:
+        try:
+            stop_host(process)
+        except subprocess.TimeoutExpired:
+            stop_error = f"child did not exit within {STOP_TIMEOUT_S:g} seconds after kill"
+        finally:
+            if stop is not None:
+                stop.set()
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=reader_join_s)
+            # Never race a read with close. A delayed reader retains the stream until it ends.
+            if reader is None or not reader.is_alive():
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
+    if stop_error:
+        start_ms, rss_kib, peak_kib, error = result
+        return start_ms, rss_kib, peak_kib, f"{error}; {stop_error}" if error else stop_error
+    return result
 
 
 def measure_runs(
@@ -634,6 +647,8 @@ def main(argv: list[str] | None = None, *, proc_root: str | Path = "/proc") -> i
         parser.error("--idle-s must be finite and non-negative")
     if not math.isfinite(args.ready_timeout_s) or args.ready_timeout_s <= 0:
         parser.error("--ready-timeout-s must be finite and positive")
+    if args.ready_timeout_s > threading.TIMEOUT_MAX:
+        parser.error(f"--ready-timeout-s must not exceed {threading.TIMEOUT_MAX:.15g} seconds")
     if not READY_LINE_MAX_FLOOR_BYTES <= args.ready_line_max_bytes <= READY_LINE_MAX_CEILING_BYTES:
         parser.error(
             f"--ready-line-max-bytes must be from {READY_LINE_MAX_FLOOR_BYTES} to "

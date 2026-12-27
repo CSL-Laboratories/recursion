@@ -31,6 +31,7 @@ a gate's shorter end is still taken, and the record is then refused by both cons
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import weakref
@@ -38,7 +39,7 @@ import weakref
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals.model import ApprovalRefused, restored
-from recursion_core.approvals.record import milliseconds, shape_problem, summary_of
+from recursion_core.approvals.record import binding_problem, bounded_json, milliseconds, shape_problem, summary_of
 
 log = lazy_logger(__name__)
 
@@ -78,13 +79,14 @@ def _envelope(record: dict, kind: str, payload: dict) -> dict:
 
 
 def requested_event(record: dict) -> dict:
-    return _envelope(record, "approval.requested", restored(record))
+    held = restored(record)
+    return _envelope(held, "approval.requested", held)
 
 
 def answered_event(record: dict) -> dict:
     return _envelope(record, "approval.answered", {
-        "approval_id": record["approval_id"], "answer": record["answer"], "answered_by": record["answered_by"],
-        "revision": record["revision"], "state": record["state"]})
+        "approval_id": record["approval_id"], "answer": record["answer"],
+        "answered_by": copy.deepcopy(record["answered_by"]), "revision": record["revision"], "state": record["state"]})
 
 
 # An insert by any writer (including the plugin gate) invalidates an empty backlog
@@ -96,29 +98,64 @@ def insert(tx, record: dict, binding: dict | None) -> None:
     """A new request: its row, its private binding (an engine's), and ``approval.requested``, together."""
     from recursion_core.approvals.effects import text_of
     global insert_generation
+    event = requested_event(record)
+    record = event["payload"]
     insert_generation = object()
     tx.execute("INSERT INTO approvals_records VALUES (?, ?, ?, ?, ?, ?, ?)",
                (record["approval_id"], record["state"], milliseconds(record["expires_at"]), log_of(record),
                 record["source"], 0, text_of(record)))
     if binding is not None:
         tx.execute("INSERT INTO approvals_bindings VALUES (?, ?)", (record["approval_id"], text_of(binding)))
-    tx.append(requested_event(record))
+    tx.append(event)
+
+
+_SELECT = "SELECT approval_id, state, expires_ms, log_id, source, record FROM approvals_records"
+
+
+def _unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate key")
+    return value
+
+
+def _invalid_constant(token):
+    raise ValueError("non-finite constant")
+
+
+def _decode_object(text) -> dict | None:
+    """Read a stored object, including a check for floats that overflowed during parsing."""
+    try:
+        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        # Allow one record envelope outside the effect's 64 levels.
+        if type(value) is dict and bounded_json(value, max_depth=65):
+            return value
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return None
+
+
+def _read_row(row):
+    approval_id, state, expires_ms, log_id, source, text = row
+    if state == "unreadable":
+        raise ApprovalRefused("record_invalid")
+    held = _decode_object(text)
+    if (held is None or shape_problem(held) is not None or held["approval_id"] != approval_id
+            or held["state"] != state or milliseconds(held["expires_at"]) != expires_ms
+            or log_of(held) != log_id or held["source"] != source):
+        raise ApprovalRefused("record_invalid")
+    try:
+        return restored(held)
+    except RecursionError:
+        raise ApprovalRefused("record_invalid") from None
 
 
 def load(tx, approval_id: str):
     """The record as the core holds it (``restored``), or ``None`` when there is no such row. A row that is
     there but is not a JSON object of approval.v1's shape is ``record_invalid``: it is not an unknown
     approval, and nothing (the deadline worker included) reads its members."""
-    rows = tx.execute("SELECT record FROM approvals_records WHERE approval_id = ?", (approval_id,))
-    if not rows:
-        return None
-    try:
-        held = json.loads(rows[0][0])
-    except (ValueError, TypeError):
-        raise ApprovalRefused("record_invalid") from None
-    if type(held) is not dict or shape_problem(held) is not None:
-        raise ApprovalRefused("record_invalid")
-    return restored(held)
+    rows = tx.execute(_SELECT + " WHERE approval_id = ?", (approval_id,))
+    return _read_row(rows[0]) if rows else None
 
 
 def set_aside(tx, approval_id: str) -> None:
@@ -141,17 +178,21 @@ def binding_of(tx, approval_id: str):
     rows = tx.execute("SELECT binding FROM approvals_bindings WHERE approval_id = ?", (approval_id,))
     if not rows:
         return None
-    try:
-        return json.loads(rows[0][0])
-    except ValueError:
-        return None
+    binding = _decode_object(rows[0][0])
+    if binding is not None and binding_problem(binding) is None and binding["approval_id"] == approval_id:
+        return binding
+    return None
 
 
 def save(tx, record: dict, *, answered: bool = False) -> None:
     """Write a changed record back; with ``answered``, append ``approval.answered`` in the same transaction."""
     from recursion_core.approvals.effects import text_of
-    tx.execute("UPDATE approvals_records SET state = ?, expires_ms = ?, record = ? WHERE approval_id = ?",
-               (record["state"], milliseconds(record["expires_at"]), text_of(record), record["approval_id"]))
+    record = copy.deepcopy(record)
+    updated = tx.execute("UPDATE approvals_records SET state = ?, expires_ms = ?, record = ? "
+                         "WHERE approval_id = ? AND state NOT IN ('unreadable', 'consumed') RETURNING approval_id",
+                         (record["state"], milliseconds(record["expires_at"]), text_of(record), record["approval_id"]))
+    if not updated:
+        raise ApprovalRefused("record_invalid")
     if answered:
         tx.append(answered_event(record))
 
@@ -160,13 +201,10 @@ def vetoed(tx, digest: str) -> bool:
     """Whether the store holds a refused plugin approval for this digest: vetoed through a gate on the store, or
     denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction."""
     found = tx.execute("SELECT record FROM approvals_records WHERE source = 'plugin_effect' "
-                       "AND state IN ('vetoed', 'denied') AND record LIKE ?", ('%"digest":"' + digest + '"%',))
+                       "AND state IN ('vetoed', 'denied') AND instr(record, ?) > 0", (digest,))
     for (text,) in found:
-        try:
-            held = json.loads(text)
-        except (ValueError, TypeError):
-            continue
-        if type(held) is dict and held.get("digest") == digest:
+        held = _decode_object(text)
+        if held is not None and held.get("digest") == digest:
             return True
     return False
 
@@ -174,16 +212,24 @@ def vetoed(tx, digest: str) -> bool:
 # The ends declared on each store in this process. A plugin gate given an event store declares here, for as long
 # as it lives, the figure after which it ends a record of its source: the earlier of its deadline and its stall
 # time. Held per process, because an event store has one writer process (EVENTS takes a file lock on it).
-_ENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # the declaring gate -> (store, source, seconds)
-_ENDS_LOCK = threading.Lock()
+_ENDS: dict = {}  # id(reader) -> (weak reference, store, source, seconds)
+_ENDS_LOCK = threading.RLock()
 
 
 def declare_end(store, reader, source: str, seconds: int) -> None:
     """``reader``, the declaring gate, ends every record of ``source`` on ``store`` at its request time plus
     ``seconds``, for as long as it lives. The shortest end declared on a store is the one every gate and every
     consumer of it enforces (``end_of``); the queue's answer path reads the record's stored ``expires_at``."""
+    key = id(reader)
+
+    def forget(ref):
+        with _ENDS_LOCK:
+            entry = _ENDS.get(key)
+            if entry is not None and entry[0] is ref:  # the id may have been reused
+                del _ENDS[key]
+
     with _ENDS_LOCK:
-        _ENDS[reader] = (store, source, seconds)
+        _ENDS[key] = (weakref.ref(reader, forget), store, source, seconds)
 
 
 def end_of(store, record: dict) -> int:
@@ -194,8 +240,8 @@ def end_of(store, record: dict) -> int:
     longer figure declared later brings nothing back."""
     end = milliseconds(record["expires_at"])
     with _ENDS_LOCK:
-        figures = [seconds for held, source, seconds in list(_ENDS.values())
-                   if held is store and source == record["source"]]
+        figures = [seconds for ref, held, source, seconds in list(_ENDS.values())
+                   if held is store and source == record["source"] and ref() is not None]
     if figures:
         end = min(end, milliseconds(record["requested_at"]) + min(figures) * 1000)
     return end
@@ -223,6 +269,11 @@ def consume_in(tx, record: dict, kept, revision, digest, binding, now_ms: int, *
 
     Returns ``(None, the consumed record)``, or ``(code, the record as it now stands)``: the caller raises the
     refusal only once its transaction has ended, so an expiry that was due is kept."""
+    if shape_problem(record) is not None:
+        raise ApprovalRefused("record_invalid")
+    record = load(tx, record["approval_id"])
+    if record is None:
+        raise ApprovalRefused("approval_unknown")
     if past_deadline(store, record, now_ms):
         ended = dict(record, state="expired", answered_by=None, answer=None, answered_at=None)
         save(tx, ended, answered=True)
@@ -230,6 +281,8 @@ def consume_in(tx, record: dict, kept, revision, digest, binding, now_ms: int, *
     if record["state"] == "approved" and vetoed(tx, record["digest"]):
         return "approval_vetoed", record
     consumed = model.consume(record, kept, revision, digest, binding)
+    if record["source"] == "engine_tool" and kept != binding_of(tx, record["approval_id"]):
+        raise ApprovalRefused("binding_mismatch")
     save(tx, consumed)
     return None, consumed
 
@@ -245,6 +298,11 @@ def pending(tx) -> list:
 
 def due(tx, now_ms: int) -> list:
     """Pending requests whose deadline has come (``expires_at`` at or before now)."""
+    if type(now_ms) is not int:
+        raise ApprovalRefused("timestamp")
+    if now_ms < -(2**63):
+        return []
+    now_ms = min(now_ms, 2**63 - 1)
     return [row[0] for row in tx.execute("SELECT approval_id FROM approvals_records WHERE state = 'pending' "
                                          "AND expires_ms <= ? ORDER BY expires_ms, approval_id", (now_ms,))]
 
@@ -262,28 +320,32 @@ def unshown(tx) -> list:
 
 def list_summaries(tx, *, session_id=None, state=None, limit: int = 100, after: str | None = None) -> tuple:
     """Summaries (never a whole record, never a binding), in approval-id order, from just after ``after``."""
-    clauses, params = [], []
+    clauses, params = ["state != 'unreadable'", "approval_id IS NOT NULL"], []
     if session_id is not None:
         clauses.append("log_id = ?")
         params.append(session_id)
     if state is not None:
         clauses.append("state = ?")
         params.append(state)
-    if after is not None:
-        clauses.append("approval_id > ?")
-        params.append(after)
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = tx.execute("SELECT approval_id, record FROM approvals_records" + where
-                      + (" AND " if where else " WHERE ") + "state != 'unreadable' ORDER BY approval_id LIMIT ?",
-                      (*params, limit + 1))
+    # Unreadable records still occupy a page slot if their key is a usable cursor.
+    # Pass malformed keys internally until we have a full page and one lookahead.
+    query = _SELECT + " WHERE " + " AND ".join(clauses)
+    rows = []
+    while len(rows) <= limit:
+        sql, args = query, params
+        if after is not None:
+            sql += " AND approval_id > ?"
+            args = [*params, after]
+        batch = tx.execute(sql + " ORDER BY approval_id LIMIT ?", (*args, limit + 1))
+        rows.extend(row for row in batch if model.list_params_refusal({"after": row[0]}) is None)
+        if len(batch) <= limit:
+            break
+        after = batch[-1][0]
     summaries = []
-    for approval_id, text in rows[:limit]:
+    for row in rows[:limit]:
         try:
-            record = json.loads(text)
-            if shape_problem(record) is not None:
-                raise ValueError("record_invalid")
-            summaries.append(summary_of(record))
-        except (ValueError, TypeError, KeyError):  # an unreadable row cannot be shown or answered
-            log.error("approval %s cannot be read; left out of the list", approval_id)
+            summaries.append(summary_of(_read_row(row)))
+        except ApprovalRefused:
+            log.error("approval %s cannot be read; left out of the list", row[0])
     more = len(rows) > limit
     return summaries, (rows[limit - 1][0] if more and rows[:limit] else None)

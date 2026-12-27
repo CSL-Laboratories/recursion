@@ -60,7 +60,7 @@ def read_held_cgroup(parent_fd, name, identity):
         entered = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         return 'absent' if exc.errno == errno.ENOENT else None
-    except (ValueError, TypeError, NotImplementedError):
+    except (ValueError, TypeError, OverflowError, NotImplementedError):
         return None
     # One frame per level the walk stands in: its descriptor, its depth, and the names of
     # the level not visited yet. ``entered`` is a directory opened but not yet read.
@@ -117,13 +117,16 @@ def read_held_cgroup(parent_fd, name, identity):
                 return None
             depth = level + 1
             entered = os.open(entry, flags, dir_fd=fd)
-    except (OSError, ValueError, TypeError, NotImplementedError):
+    except (OSError, ValueError, TypeError, OverflowError, NotImplementedError):
         return None
     finally:
-        if entered is not None:
-            os.close(entered)
-        for fd, _, _ in frames:
-            os.close(fd)
+        while entered is not None or frames:
+            fd = entered if entered is not None else frames.pop()[0]
+            entered = None
+            try:
+                os.close(fd)
+            except (OSError, OverflowError):
+                pass
 
 
 def held_leaf_gone(parent_fd, name):
@@ -132,7 +135,7 @@ def held_leaf_gone(parent_fd, name):
         os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except OSError as exc:
         return exc.errno == errno.ENOENT
-    except (ValueError, TypeError, NotImplementedError):
+    except (ValueError, TypeError, OverflowError, NotImplementedError):
         return False
     return False
 

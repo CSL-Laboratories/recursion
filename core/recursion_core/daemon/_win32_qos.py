@@ -50,6 +50,9 @@ _GIL_SAVED_INTERVAL: float | None = None
 _GIL_MODIFIED = False
 _DAEMON_GIL_SWITCH_INTERVAL = 0.001
 
+_TUNING_LOCK = threading.Lock()
+_TUNING_TOKENS: list[tuple[bool, bool]] = []
+
 _TIMER_LOCK = threading.Lock()
 _TIMER_ACTIVE = 0
 _TIMER_WINMM = None
@@ -299,33 +302,45 @@ def leave_daemon_gil_tuning() -> None:
 
 def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
     """Acquire daemon GC and GIL runtime settings as one lifetime token."""
-    gc_tuned = enter_daemon_gc_tuning()
-    try:
-        gil_tuned = enter_daemon_gil_tuning()
-    except BaseException:
-        if gc_tuned:
-            leave_daemon_gc_tuning()
-        raise
-    return (gc_tuned, gil_tuned)
+    with _TUNING_LOCK:
+        gc_tuned = enter_daemon_gc_tuning()
+        try:
+            token = (gc_tuned, enter_daemon_gil_tuning())
+        except BaseException:
+            if gc_tuned:
+                leave_daemon_gc_tuning()
+            raise
+        _TUNING_TOKENS.append(token)
+        return token
 
 
 def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -> None:
     """Release only the runtime tuning references acquired by ``token``."""
-    if isinstance(token, tuple):
-        gc_tuned, gil_tuned = bool(token[0]), bool(token[1])
-    elif token is False or (isinstance(token, int) and not token):
-        return
-    else:
-        # Legacy callers may own only GC tuning if the GIL changed between entries.
-        with _GC_LOCK, _GIL_LOCK:
-            gc_active, gil_active = _GC_ACTIVE, _GIL_ACTIVE
-        if gc_active <= 0:
+    if token is not None and token is not True:
+        if type(token) is not tuple or len(token) != 2 or any(type(flag) is not bool for flag in token):
             return
-        gc_tuned = True
-        gil_tuned = _gil_tuning_eligible() and gil_active >= gc_active
-    try:
-        if gil_tuned:
-            leave_daemon_gil_tuning()
-    finally:
-        if gc_tuned:
-            leave_daemon_gc_tuning()
+    with _TUNING_LOCK:
+        if type(token) is tuple:
+            # Prefer the actual token when equal pairs straddle a change in GIL eligibility.
+            index = next((i for i, active in enumerate(_TUNING_TOKENS) if active is token), None)
+            if index is None:
+                try:
+                    index = _TUNING_TOKENS.index(token)
+                except ValueError:
+                    return
+            gc_tuned, gil_tuned = _TUNING_TOKENS.pop(index)
+        else:
+            # A legacy release belongs to a GC-only owner first, if one exists.
+            tokenized_gc = sum(1 for gc_t, _ in _TUNING_TOKENS if gc_t)
+            with _GC_LOCK:
+                gc_active = _GC_ACTIVE
+            if gc_active > tokenized_gc or not _TUNING_TOKENS:
+                gc_tuned, gil_tuned = True, False
+            else:
+                gc_tuned, gil_tuned = _TUNING_TOKENS.pop()
+        try:
+            if gil_tuned:
+                leave_daemon_gil_tuning()
+        finally:
+            if gc_tuned:
+                leave_daemon_gc_tuning()

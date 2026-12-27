@@ -19,13 +19,31 @@ PUBLIC_CORE = {"ubuntu-latest", "ubuntu-24.04", "windows-2025", "macos-latest"} 
 REPOSITORIES = {
     "CSL-Laboratories/recursion",
 }
+MAX_LEDGER_BYTES = 16 * 1024 * 1024
+_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII,
+)
 
 
 def timestamp(value: str) -> datetime:
-    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if result.tzinfo is None:
-        raise ValueError("timestamps must include a timezone")
+    # Reject offsets that fromisoformat normalizes and fractions it would truncate.
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        raise ValueError("expected an ISO timestamp with timezone and at most six fractional digits")
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
     return result
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number: {value}")
 
 
 def estimate(records: list[dict]) -> dict:
@@ -74,11 +92,14 @@ def estimate(records: list[dict]) -> dict:
             raise TypeError("steps must be the exported job step list")
         # job_id is globally unique within the repository, including reruns.
         key = (repo, record["job_id"])
+        # A sorted JSON encoding distinguishes true, 1 and 1.0 regardless of key order.
+        # It also checks finiteness recursively, including overflowed literals like 1e400.
+        evidence = json.dumps(record, sort_keys=True, allow_nan=False)
         if key in seen:
-            if seen[key] != record:
+            if seen[key] != evidence:
                 raise ValueError(f"conflicting duplicate job: {key}")
             continue
-        seen[key] = record
+        seen[key] = evidence
         row = dict(record)
         row["url"] = (f"https://github.com/{repo}/actions/runs/"
                       f"{record['run_id']}/attempts/{record['run_attempt']}")
@@ -128,13 +149,18 @@ def main() -> int:
     parser.add_argument("ledger", type=Path)
     args = parser.parse_args()
     try:
-        raw = args.ledger.read_bytes()
-        result = estimate(json.loads(raw))
+        with args.ledger.open("rb") as ledger:
+            raw = ledger.read(MAX_LEDGER_BYTES + 1)
+        if len(raw) > MAX_LEDGER_BYTES:
+            raise ValueError(f"ledger exceeds {MAX_LEDGER_BYTES} bytes")
+        records = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        result = estimate(records)
         result["input_sha256"] = hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        report = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         print(f"Invalid cost evidence: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(result, indent=2))
+    print(report)
     return 1 if result["unknown_jobs"] else 0
 
 

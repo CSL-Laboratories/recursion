@@ -46,7 +46,8 @@ def _clean_ascii_tree(value):
 def _frame_scalar(value, *, surrogate=_SURROGATE):
     """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
 
-    A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
+    A lone surrogate code point becomes one U+FFFD. Non-finite floats become None
+    as values and use their text spelling as object keys.
     A list, a tuple or an object is walked. When nothing needs that, ``value`` is returned
     as it stands, so a clean result stays the same object.
 
@@ -87,6 +88,13 @@ def _rewrite_frame_scalar(value, surrogate):
     if not isinstance(value, (dict, list, tuple)):
         return value
 
+    def frame_key(key):
+        if isinstance(key, str):
+            return framed[id(key)]
+        if isinstance(key, float) and not math.isfinite(key):
+            return float.__repr__(key)
+        return key
+
     # ``pending`` stops a cyclic object from walking forever. A repeated object is left as it is.
     framed = {}
     pending = set()
@@ -124,7 +132,7 @@ def _rewrite_frame_scalar(value, surrogate):
             pending.discard(id(node))
             changed = False
             for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
+                new_key = frame_key(key)
                 new_item = framed[id(item)]
                 if new_key is not key or new_item is not item:
                     changed = True
@@ -134,10 +142,10 @@ def _rewrite_frame_scalar(value, surrogate):
                 continue
             out = {}
             kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
-            # Plain string names only grow. Other key types retain the original comparison behavior.
-            suffixes = {} if type(node) is dict and all(type(key) is str for key in node) else None
+            # Plain string names only grow. Float keys cannot compare equal to a string.
+            suffixes = {} if type(node) is dict and all(type(key) in (str, float) for key in node) else None
             for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
+                new_key = frame_key(key)
                 if new_key is not key:
                     base = new_key
                     count = suffixes.get(base, 1) if suffixes is not None else 1
@@ -159,5 +167,12 @@ def _rewrite_frame_scalar(value, surrogate):
                 if new_item is not item:
                     changed = True
                 built.append(new_item)
-            framed[id(node)] = node if not changed else type(node)(built)
+            cls = type(node)
+            if changed and isinstance(node, tuple) and cls is not tuple:
+                try:
+                    framed[id(node)] = cls._make(built) if hasattr(cls, '_make') else cls(built)
+                except TypeError:
+                    framed[id(node)] = tuple(built)
+            else:
+                framed[id(node)] = cls(built) if changed else node
     return framed[id(value)]

@@ -22,7 +22,7 @@ from recursion_core.control_transport import UnixControlServer, with_ping_health
 from recursion_core.routes import contract as route_contract
 
 from . import RUN_ID
-from ._flight_bridge import _find_retained_start
+from ._flight_bridge import _StartUnavailable, _find_retained_start
 
 __all__ = [
     "ENGINE_MCP_ALLOWED_METHODS", "ENGINE_MCP_SOCKET_NAME", "EngineMcpHandler", "MAX_LINEAGE_DEPTH",
@@ -76,8 +76,14 @@ def _wire_size(value: Any) -> int:
     return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8", "surrogatepass"))
 
 
+def _check_pid(pid: Any) -> None:
+    if type(pid) is not int or not 0 < pid <= 0x7FFFFFFF:
+        raise PeerCgroupUnreadable("invalid_pid")
+
+
 def _read_proc_cgroup(pid: int) -> str:
     """Read ``/proc/<pid>/cgroup`` with bounded size, raising ``PeerCgroupUnreadable`` on error."""
+    _check_pid(pid)
     try:
         fd = os.open(f"/proc/{pid}/cgroup", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError as exc:
@@ -105,8 +111,7 @@ def _read_proc_cgroup(pid: int) -> str:
 
 def peer_run_id(pid: Any) -> str | None:
     """Extract kernel-verified ``run_id`` from ``/proc/<pid>/cgroup``, or ``None`` if outside run units."""
-    if type(pid) is not int or pid <= 0:
-        raise PeerCgroupUnreadable("invalid_pid")
+    _check_pid(pid)
     found: set[str] = set()
     for line in _read_proc_cgroup(pid).splitlines():
         if not line:
@@ -156,6 +161,7 @@ class RunLineageStore:
         del state_dir  # intentionally unused: never trust engine-writable disk files for lineage
         self._lock = threading.RLock()
         self._parent_by_child: dict[str, str] = {}
+        self._height: dict[str, int] = {}  # Longest path below a node, for children recorded before parents.
         self._grants = grants
 
     @property
@@ -189,27 +195,32 @@ class RunLineageStore:
                 return cached
         return self._session_store_parent(control, run_id) if control is not None else None
 
-    def _walk_ancestors(self, run_id: str, *, control: Any = None) -> list[str]:
+    def _walk_ancestors(self, run_id: str, *, control: Any = None) -> list[str] | None:
+        """Return only complete paths to a root. Cycles and overlong paths prove no lineage."""
         if type(run_id) is not str or not run_id:
             return []
         out: list[str] = []
         cur, seen = run_id, {run_id}
-        for _ in range(MAX_LINEAGE_DEPTH + 4):
+        for _ in range(MAX_LINEAGE_DEPTH + 1):
             parent = self.parent_of(cur, control=control)
-            if parent is None or parent in seen:
-                break
+            if parent is None:
+                return out
+            if parent in seen:
+                return None
             out.append(parent)
             seen.add(parent)
             cur = parent
-        return out
+        return None
 
     def is_descendant(self, ancestor: str, descendant: str, *, control: Any = None) -> bool:
         if type(ancestor) is not str or type(descendant) is not str or not ancestor or not descendant or ancestor == descendant:
             return False
-        return ancestor in self._walk_ancestors(descendant, control=control)
+        ancestors = self._walk_ancestors(descendant, control=control)
+        return ancestors is not None and ancestor in ancestors
 
     def depth_of(self, run_id: str, *, control: Any = None) -> int:
-        return len(self._walk_ancestors(run_id, control=control))
+        ancestors = self._walk_ancestors(run_id, control=control)
+        return MAX_LINEAGE_DEPTH if ancestors is None else len(ancestors)
 
     def record_child(self, parent_run_id: str, child_run_id: str) -> bool:
         if (
@@ -222,9 +233,18 @@ class RunLineageStore:
             existing = self._parent_by_child.get(child_run_id)
             if existing is not None:
                 return existing == parent_run_id
-            if self.is_descendant(child_run_id, parent_run_id):
+            ancestors = self._walk_ancestors(parent_run_id)
+            if ancestors is None or child_run_id in ancestors:
+                return False
+            height = self._height.get(child_run_id, 0) + 1
+            if len(ancestors) + height > MAX_LINEAGE_DEPTH:
                 return False
             self._parent_by_child[child_run_id] = parent_run_id
+            for node in (parent_run_id, *ancestors):
+                if self._height.get(node, 0) >= height:
+                    break
+                self._height[node] = height
+                height += 1
         return True
 
 
@@ -308,7 +328,10 @@ class EngineMcpHandler:
             tenant, client_key = effective.get("tenant"), effective.get("client_key")
             pre_existing_id: str | None = None
             if type(tenant) is str and type(client_key) is str:
-                prior = _find_retained_start(self._control, tenant, client_key)
+                try:
+                    prior = _find_retained_start(self._control, tenant, client_key)
+                except _StartUnavailable as exc:
+                    return {"ok": True, "result": {"code": "registry_unavailable", "detail": str(exc)}}
                 if prior is not None:
                     pre_existing_id = str(prior["run_id"])
                     if not self._lineage.is_descendant(caller_run_id, pre_existing_id, control=self._control):
@@ -326,7 +349,7 @@ class EngineMcpHandler:
                         and not self._lineage.is_descendant(caller_run_id, child_id, control=self._control)
                     ):
                         return _scope_result("client_key_outside_caller_lineage")
-                    if pre_existing_id is None or pre_existing_id == child_id:
+                    if result.get("code") != "start_failed" and pre_existing_id in (None, child_id):
                         self._lineage.record_child(caller_run_id, child_id)
                     if self._lineage.is_descendant(caller_run_id, child_id, control=self._control):
                         result = {**result, "parent_run_id": caller_run_id}
@@ -393,13 +416,21 @@ def prepare_route_mcp_request(
     lineage: RunLineageStore | None = None,
 ) -> tuple[str, str] | None:
     """Route daemon-launched MCP injection onto ``<runtime_dir>/mcp.sock`` and bind lineage."""
+    refusal = _prepare_mcp_socket(request, run_id, engine_mcp_socket, control_socket, environ, lineage)
+    if refusal is not None:
+        return refusal
     if lineage is not None:
         caller = current_caller_run_id()
         if caller is not None and caller != run_id:
-            lineage.record_child(caller, run_id)
+            if not lineage.record_child(caller, run_id):
+                return (route_contract.LAUNCH_REFUSED, "invalid_run_lineage")
             launched = getattr(_CALLER_CTX, "launched_ids", None)
             if isinstance(launched, list):
                 launched.append(run_id)
+    return None
+
+
+def _prepare_mcp_socket(request, run_id, engine_mcp_socket, control_socket, environ, lineage):
     route = request.get("route")
     if not isinstance(route, dict):
         return None

@@ -55,8 +55,12 @@ def main(argv):
         os.execve(argv[3], argv[3:], env)
     except BaseException as exc:  # noqa: BLE001 - nothing may fall through to a half-built launch
         # The class only: an exception message could quote a value.
-        sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
-        os._exit(127)
+        try:
+            sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
+        except Exception:
+            pass
+        finally:
+            os._exit(127)
 
 
 if __name__ == '__main__':

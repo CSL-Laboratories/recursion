@@ -59,8 +59,8 @@ def refuse_session_launch(argv):
 
     For the later cross-uid engine spawn (B7, CSL-734), not for same-uid operator runs.
     """
-    if not argv or not all(isinstance(a, str) for a in argv):
-        raise SessionLaunchRefused('argv must be a non-empty list of strings')
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) for a in argv):
+        raise SessionLaunchRefused('argv must be a non-empty list or tuple of strings')
     name = os.path.basename(argv[0])
     if name in SESSION_LAUNCHERS:
         raise SessionLaunchRefused(f'{name} opens a PAM/logind session; refused')
@@ -112,12 +112,18 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
                                    f'out={out[:40]!r})')
 
     state = (active.stdout or '').strip()
-    if state != 'inactive' or active.returncode == 0:
-        raise EngineManagerPresent(f'user@{uid}.service is {state[:40]!r}, not inactive')
+    if state != 'inactive' or active.returncode not in (3, 4):
+        raise EngineManagerPresent(f'user@{uid}.service inactivity unconfirmed (rc={active.returncode}, state={state[:40]!r})')
     evidence['user_manager'] = 'inactive'
 
     socket = Path(runtime_root) / str(uid) / 'systemd' / 'private'
-    if os.path.lexists(socket):
+    try:
+        os.lstat(socket)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        raise EngineManagerPresent(f'could not check {socket}: {type(exc).__name__}') from exc
+    else:
         raise EngineManagerPresent(f'{socket} exists: an engine user manager is listening')
     evidence['manager_socket'] = 'absent'
     return evidence

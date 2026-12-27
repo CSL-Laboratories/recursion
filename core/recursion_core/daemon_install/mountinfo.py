@@ -49,7 +49,7 @@ def mount_lines(raw: bytes) -> Iterator[MountLine]:
             separator = fields.index(b"-", 6)
         except ValueError:
             continue
-        if len(fields) > separator + 1:
+        if len(fields) > separator + 1 and fields[separator + 1]:
             yield MountLine(fields[0], fields[1], fields[2], fields[3], fields[4], fields[separator + 1])
 
 

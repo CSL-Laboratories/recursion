@@ -176,7 +176,7 @@ def check_layout_probe(probe) -> tuple:
 def _byte_view(buffer, *, writable: bool) -> memoryview:
     try:
         view = memoryview(buffer)
-    except TypeError:
+    except (TypeError, ValueError):
         raise Refused("bad_buffer", "the buffer does not export bytes") from None
     if (view.ndim != 1 or view.itemsize != 1 or view.format != "B" or not view.c_contiguous
             or (writable and view.readonly)):

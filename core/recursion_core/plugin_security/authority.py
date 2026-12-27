@@ -101,19 +101,21 @@ def create_ledger(path: str, anchor_public_key: str) -> None:
     parse_public_key(anchor_public_key)
     refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    db = sqlite3.connect(path, isolation_level=None)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        db.execute("CREATE TABLE profiles (profile_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
-        db.execute("CREATE TABLE charges (idempotency_key TEXT PRIMARY KEY, profile_id TEXT NOT NULL,"
-                   " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0))")
-        db.execute(_CHARGES_INDEX)
-        db.execute("INSERT INTO meta VALUES ('magic', ?), ('anchor', ?)",
-                   (_LEDGER_MAGIC, key_id(anchor_public_key)))
-    finally:
-        db.close()
+        os.close(fd)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            db.execute("CREATE TABLE profiles (profile_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+            db.execute("CREATE TABLE charges (idempotency_key TEXT PRIMARY KEY, profile_id TEXT NOT NULL,"
+                       " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0))")
+            db.execute(_CHARGES_INDEX)
+            db.execute("INSERT INTO meta VALUES ('magic', ?), ('anchor', ?)",
+                       (_LEDGER_MAGIC, key_id(anchor_public_key)))
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        raise
 
 
 class Authority:

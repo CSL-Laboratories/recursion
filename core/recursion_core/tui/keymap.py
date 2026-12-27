@@ -43,9 +43,12 @@ from __future__ import annotations
 
 import copy
 import re
+import threading
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+
+from recursion_core.tui.sanitize import visible
 
 LEADER = "ctrl+x"
 CONTEXTS = ("global", "runs", "output", "command", "help")
@@ -172,7 +175,7 @@ def key_name(token: str) -> str | None:
         return None
     token = " " if token == "space" else ALIASES.get(token, token)
     if len(token) == 1:
-        return token if token.isprintable() else None
+        return token if visible(token) else None
     if token in _CTRL or token in _SINGLE or token in _NAMED or token == "shift+tab":
         return token
     if any(token.startswith(mods) and token[len(mods):] in _NAMED for mods in _MODIFIER_SETS):
@@ -180,7 +183,7 @@ def key_name(token: str) -> str | None:
     if token.startswith("ctrl+alt+") and "ctrl+" + token[9:] in _CTRL:
         return token
     rest = token[4:] if token.startswith("alt+") else ""
-    return token if len(rest) == 1 and rest.isprintable() or rest in _SINGLE[:3] else None
+    return token if len(rest) == 1 and visible(rest) or rest in _SINGLE[:3] else None
 
 
 def is_key_name(token: str) -> bool:
@@ -250,6 +253,7 @@ class Keymap:
     notes: list[str] = field(default_factory=list)  # why a binding or the file was not used
     pending: tuple[str, ...] = ()
     last: tuple[str, ...] = ()  # the sequence that chose the last action ``feed`` returned
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         # However a consumer spelled them (review 3 of #404, DeepSeek F4; review 4, N2 for the leader).
@@ -269,7 +273,17 @@ class Keymap:
     def for_client(self) -> Keymap:
         """The same bindings (shared, not copied) with matching state of their own (review 1 of #404, M1)."""
 
-        return replace(self, pending=(), last=())
+        with self._lock:
+            return replace(self, pending=(), last=())  # share the lock along with the tables
+
+    def __deepcopy__(self, memo: dict) -> Keymap:
+        with self._lock:
+            # Clients copied together still share one lock for their copied tables.
+            memo.setdefault(id(self._lock), threading.RLock())
+            copied = type(self).__new__(type(self))
+            memo[id(self)] = copied
+            copied.__dict__.update(copy.deepcopy(self.__dict__, memo))
+            return copied
 
     # -- building --------------------------------------------------------------------------------
     def bind(self, context: str, seq_text: str, action: str) -> str | None:
@@ -286,21 +300,27 @@ class Keymap:
             return str(exc)
         return self._bind(context, seq, action)
 
+    def unbind(self, context: str, seq_text: str) -> str | None:
+        return self.bind(context, seq_text, NONE)
+
     def _bind(self, context: str, seq: tuple[str, ...], action: str) -> str | None:
-        table = self.bindings.setdefault(context, {})
-        if action == NONE:
-            if seq == ("esc",) and context in ESC_CANCELS:
-                return "Esc always cancels here; it cannot be removed"
-            table.pop(seq, None)
+        with self._lock:
+            table = self.bindings.setdefault(context, {})
+            if action == NONE:
+                if seq == ("esc",) and context in ESC_CANCELS:
+                    return "Esc always cancels here; it cannot be removed"
+                table.pop(seq, None)
+                return None
+            problem = self._refusal(context, seq, action)
+            if problem:
+                return problem
+            clash = next((other for other in table.copy() if other != seq
+                          and (other[:len(seq)] == seq or seq[:len(other)] == other)), None)
+            if clash is not None:
+                return (f"overlaps {show_sequence(clash, self.leader)} in {context} "
+                        "(no binding may be a prefix of another)")
+            table[seq] = action
             return None
-        problem = self._refusal(context, seq, action)
-        if problem:
-            return problem
-        clash = next((other for other in table.copy() if other != seq and (other[:len(seq)] == seq or seq[:len(other)] == other)), None)
-        if clash is not None:
-            return f"overlaps {show_sequence(clash, self.leader)} in {context} (no binding may be a prefix of another)"
-        table[seq] = action
-        return None
 
     def _refusal(self, context: str, seq: tuple[str, ...], action: str) -> str | None:
         if seq == (self.leader,) and context in LEADER_CONTEXTS:  # alone it would shadow the leader (#404, M3)
@@ -345,11 +365,12 @@ class Keymap:
         a binding another client adds meanwhile cannot break it (review 2 of #404, DeepSeek L5)."""
 
         merged: dict[tuple[str, ...], str] = {}
-        for context in VIEWS.get(focus, (focus,)):
-            for seq, action in self.bindings.get(context, {}).copy().items():
-                if any(seq[:len(s)] == s or s[:len(seq)] == seq for s in merged):
-                    continue  # shadowed by the focused context
-                merged[seq] = action
+        with self._lock:
+            for context in VIEWS.get(focus, (focus,)):
+                for seq, action in self.bindings.get(context, {}).copy().items():
+                    if any(seq[:len(s)] == s or s[:len(seq)] == seq for s in merged):
+                        continue  # shadowed by the focused context
+                    merged[seq] = action
         return merged
 
     def feed(self, key: str, focus: str) -> str | Pending | Unbound | None:

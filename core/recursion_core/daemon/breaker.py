@@ -123,9 +123,12 @@ class DurableRouteBreaker:
 
     def __init__(self, inner, stored):
         self._inner, self._stored = inner, stored
-        self._lock = threading.Lock()
+        # A transition includes both the route decision and its store update. Admission
+        # also takes this lock in _restore, before asking the route breaker for a probe.
+        self._lock = threading.RLock()
         self._restored = set()  # connections whose stored trip this process has already taken over
-        self._leases = {}       # route probe token -> the store's probe lease
+        self._generations = {}  # connection -> current trip generation
+        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease)
 
     # -- the store, with its refusals and errors kept out of a route request -------------------
     def tripped(self, connection):
@@ -179,6 +182,10 @@ class DurableRouteBreaker:
 
     # -- routes.ConnectionBreaker interface ---------------------------------------------------------
     def admit(self, connection, model, tenant, *, deadline_s=None):
+        with self._lock:
+            return self._admit_locked(connection, model, tenant, deadline_s)
+
+    def _admit_locked(self, connection, model, tenant, deadline_s):
         if not self._restore(connection, model, tenant):
             # The store could not say whether an earlier daemon tripped this connection. Fail closed
             # as tripped; the next request reads the store again (ADV2-1).
@@ -189,27 +196,35 @@ class DurableRouteBreaker:
             if ctx is not None:
                 ctx.admitted = (connection, str(model))
         probe = answer.get('probe')
-        if answer.get('admitted') and probe is not None and self.tripped(connection):
-            try:
-                lease = self._stored.begin_probe(connection)
-            except (Refused, sqlite3.Error) as exc:
-                log.error('no probe lease from the breaker store: %s', _code(exc))
-            else:
-                with self._lock:
-                    self._leases[probe] = lease
+        if answer.get('admitted') and probe is not None:
+            scope = 'connection' if answer.get('key') == connection else 'model'
+            generation = self._generations.get(connection, 0)
+            lease = None
+            if scope == 'connection' and self.tripped(connection):
+                try:
+                    lease = self._stored.begin_probe(connection)
+                except (Refused, sqlite3.Error) as exc:
+                    log.error('no probe lease from the breaker store: %s', _code(exc))
+            self._probes[connection, probe] = scope, generation, lease
         return answer
 
     def record(self, connection, model, tenant, outcome, probe=None):
-        effect = self._inner.record(connection, model, tenant, outcome, probe)
         with self._lock:
-            lease = self._leases.pop(probe, None) if probe is not None else None
+            return self._record_locked(connection, model, tenant, outcome, probe)
+
+    def _record_locked(self, connection, model, tenant, outcome, probe):
+        scope, generation, lease = self._probes.pop((connection, probe), (None, None, None))
+        effect = self._inner.record(connection, model, tenant, outcome, probe)
         try:
             if effect == 'opened':
                 limit = outcome.get('limit')
                 if isinstance(limit, dict) and limit.get('scope') == 'connection':
+                    self._generations[connection] = self._generations.get(connection, 0) + 1
                     self._stored.report(connection, c.PLAN_LIMIT)  # also drops any lease the store held
-            elif effect == 'closed':
-                if self._stored.tripped(connection) and not self._clear_stored_trip(connection, lease):
+            elif effect == 'closed' and scope == 'connection':
+                if self._stored.tripped(connection) and not self._clear_stored_trip(connection, generation, lease):
+                    if generation != self._generations.get(connection, 0):
+                        return 'none'  # a newer trip already owns the cooldown and any new probe
                     # The store still calls the connection tripped: do not show it closed (ADV2-2).
                     log.error('a successful probe could not clear the trip in the breaker store; the '
                               'connection is fenced again for the cooldown')
@@ -222,20 +237,23 @@ class DurableRouteBreaker:
             # The in-memory breaker already holds the outcome; what did not reach the store is said.
             log.error('breaker store was not updated (%s after %s): the change is not durable', _code(exc), effect)
             if effect == 'closed':
-                with self._lock:
-                    self._restored.discard(connection)  # the next request reads the store again first
+                self._restored.discard(connection)  # the next request reads the store again first
         return effect
 
-    def _clear_stored_trip(self, connection, lease):
+    def _clear_stored_trip(self, connection, generation, lease):
         """Clear the stored trip after the route breaker closed on a successful probe. True when cleared.
 
         The route breaker closes only for its own live probe (leased for the run's deadline plus
         grace). The store's lease is one length for every probe; when it ran out first, or was never
-        taken, the trip is cleared under a fresh store lease, and that is logged.
+        taken, a fresh lease is valid only for the trip this probe was admitted against.
         """
+        if generation != self._generations.get(connection, 0):
+            return False
         try:
             if lease is not None and self._stored.reset_after_probe(connection, lease, True):
                 return True
+            if generation != self._generations.get(connection, 0):
+                return False
             if lease is not None:
                 log.warning("the breaker store's probe lease ended before the probe did; leasing again to clear the trip")
             return self._stored.reset_after_probe(connection, self._stored.begin_probe(connection), True)
@@ -260,6 +278,7 @@ class DurableRouteBreaker:
                 return False
             self._restored.add(connection)
             if tripped and self._inner.state(connection) == 'closed':
+                self._generations[connection] = self._generations.get(connection, 0) + 1
                 log.warning('connection is tripped in the breaker store from an earlier daemon; it stays '
                             'fenced for the cooldown, then one probe is admitted')
                 self._inner.record(connection, model, tenant, {

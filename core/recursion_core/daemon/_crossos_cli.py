@@ -247,6 +247,8 @@ def doctor_transport(
 
 def configure_local_doctor_parser(parser: Any) -> None:
     parser.add_argument("--json", action="store_true", help="print one JSON doctor report")
+    parser.add_argument("--show-native", action="store_true",
+                        help="also report optional native accelerator probe status and ABI tag")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="optional state directory to inspect")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="optional runtime directory to inspect")
 
@@ -287,6 +289,22 @@ def run_local_doctor_cli(
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
 
     report = run_crossos_doctor(args.state_dir, args.runtime_dir, environ=environ)
+    if args.show_native:
+        import recursion_core._native as native_probe
+
+        loaded = native_probe.probe() is not None
+        native = {
+            "build_tag": native_probe.build_tag(),
+            "disabled": os.environ.get(native_probe.SWITCH) == "0",
+            "free_threaded_build": native_probe.free_threaded_build(),
+            "loaded": loaded,
+            "module": native_probe.MODULE,
+        }
+        report["native"] = native
+        report["checks"].append(check_row(
+            "native.accelerator", "ok" if native["loaded"] else "fallback",
+            f"module={native['module']} build_tag={native['build_tag']}", native,
+        ))
     if args.json:
         out.write(json.dumps(report, sort_keys=True) + "\n")
     else:

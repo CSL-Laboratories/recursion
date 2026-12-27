@@ -232,9 +232,15 @@ class FrameWriter:
         """Under the lock: every byte of ``data``, in as many writes as the stream needs; ``False`` when a
         write takes nothing or reports a negative count."""
 
-        while data:
-            taken = self._stream.write(data)
+        remaining: bytes | memoryview = data
+        while remaining:
+            taken = self._stream.write(remaining)
             if not taken or taken < 0:  # 0, None (a raw stream that would block) or a negative count: no progress
                 return False
-            data = data[taken:]
+            if taken == len(remaining):
+                break
+            # Only a short write needs a view. Never copy the rest of a large frame per write.
+            if remaining is data:
+                remaining = memoryview(data)
+            remaining = remaining[taken:]
         return True

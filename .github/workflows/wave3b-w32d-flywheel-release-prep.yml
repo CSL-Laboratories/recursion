@@ -397,10 +397,22 @@ jobs:
           python -m unittest eval/tests/tests_flywheel_stage_controller.py \
             eval/tests/tests_flywheel_quarantine_and_zdr.py eval/tests/tests_frozen.py \
             recursion_core.events.tests.test_compliance_export tools/test_signing_prep.py
-          if ! command -v sha256sum >/dev/null; then
-            sha256sum() { gsha256sum "$@"; }
-          fi
-          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+          python - <<'PY'
+          import hashlib, pathlib, re
+          root = pathlib.Path("eval").resolve()
+          seen = set()
+          for line in (root / "FROZEN.sha256").read_text(encoding="ascii").splitlines():
+              if not line.strip() or line.startswith("#"):
+                  continue
+              m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+              assert m, f"malformed FROZEN.sha256 line: {line!r}"
+              digest, name = m.groups()
+              target = (root / name).resolve()
+              assert target.parent == root and target.is_file() and name not in seen, name
+              assert hashlib.sha256(target.read_bytes()).hexdigest() == digest, name
+              seen.add(name)
+          assert len(seen) >= 3, seen
+          PY
       - name: G-REACH and G-BAN59
         if: matrix.lane == 'U24t' || matrix.lane == 'U24'
         shell: bash

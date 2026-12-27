@@ -26,7 +26,8 @@ from recursion_core.control._lazy_record import lazy_dataclass
 
 STATE_NAME = "Recursion"
 _SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
-_ACE = re.compile(r"^\([^()]+\)\Z")
+# MCP reads group 1 at successive offsets. user_only_dacl uses fullmatch for the entire DACL body.
+_ACE = re.compile(r"\(([^()]+)\)")
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
 _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
 # FILE_ALL_ACCESS, the rights of the one ACE: its SDDL code, and the number an SDDL string may spell instead.

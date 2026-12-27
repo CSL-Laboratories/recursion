@@ -48,7 +48,7 @@ DEFAULT_ALLOWED_HEADERS = frozenset({
     "anthropic-version", "anthropic-beta", "openai-beta", "idempotency-key", "x-request-id",
 })
 
-_VENDOR_MARKS_RE = re.compile("|".join(re.escape(m) for m in VENDOR_CLIENT_MARKS), re.ASCII)
+_VENDOR_MARKS_RE = re.compile("|".join(sorted({re.escape(x) for m in VENDOR_CLIENT_MARKS for x in (m, m.replace("_", "-"), m.replace("-", "_"))})), re.ASCII)
 _SUBSCRIPTION_MARKS_RE = re.compile("|".join(re.escape(m) for m in SUBSCRIPTION_MARKS), re.ASCII)
 _HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]*", re.ASCII)
@@ -132,11 +132,11 @@ def check_settings(settings: PlanSettings) -> PlanSettings:
             for name in s.allowed_headers):
         raise ValueError("allowed_headers is a frozenset of lower-case header names")
     for name in s.allowed_headers:
-        if name in IDENTITY_HEADERS or name.startswith(IDENTITY_HEADER_STARTS):
+        if name in IDENTITY_HEADERS or name.startswith(IDENTITY_HEADER_STARTS) or _VENDOR_MARKS_RE.search(name):
             raise ValueError(f"allowed_headers may not name the identity header {name!r}")
     if type(s.client_name) is not str or not _CLIENT_NAME.fullmatch(s.client_name):
         raise ValueError("client_name is a lower-case token")
-    if any(mark in s.client_name for mark in VENDOR_CLIENT_MARKS):
+    if _VENDOR_MARKS_RE.search(s.client_name):
         raise ValueError("client_name may not name another vendor's client")
     if type(s.sort_required) is not bool or type(s.refuse_head_clock) is not bool:
         raise ValueError("sort_required and refuse_head_clock are True or False")
@@ -193,7 +193,7 @@ def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_
             raise ValueError("a header is a (name, value) pair")
         raw, value = pair
         loose = raw.lower().replace("_", "-") if type(raw) is str and raw.isascii() and len(raw) <= 64 else ""
-        if loose in IDENTITY_HEADERS or loose.startswith(IDENTITY_HEADER_STARTS):
+        if loose in IDENTITY_HEADERS or loose.startswith(IDENTITY_HEADER_STARTS) or _VENDOR_MARKS_RE.search(loose):
             raise HeaderRefused(SPOOFED_CLIENT_HEADER_REFUSED, loose)
         if type(raw) is not str or not _HEADER_NAME.fullmatch(raw):
             raise HeaderRefused(HEADER_VALUE_REFUSED, str(raw)[:64])

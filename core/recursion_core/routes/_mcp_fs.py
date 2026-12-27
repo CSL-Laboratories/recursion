@@ -71,6 +71,19 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _read_bounded(fd: int, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, (limit + 1) - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise _err("mcp_config_untrusted")
+        chunks.append(chunk)
+
+
 def _is_native_win32() -> bool:
     return (
         sys.platform == "win32"
@@ -419,11 +432,9 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_VERIFY_BYTES:
                     raise _err("mcp_config_untrusted")
-                data = os.read(fd, _MAX_VERIFY_BYTES + 1)
+                data = _read_bounded(fd, _MAX_VERIFY_BYTES)
             finally:
                 os.close(fd)
-            if len(data) > _MAX_VERIFY_BYTES:
-                raise _err("mcp_config_untrusted")
             return data
         except c.RouteError:
             raise
@@ -455,11 +466,9 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
                 or st.st_size > _MAX_VERIFY_BYTES
             ):
                 raise _err("mcp_config_untrusted")
-            data = os.read(file_fd, _MAX_VERIFY_BYTES + 1)
+            data = _read_bounded(file_fd, _MAX_VERIFY_BYTES)
         finally:
             os.close(file_fd)
-        if len(data) > _MAX_VERIFY_BYTES:
-            raise _err("mcp_config_untrusted")
         return data
     except c.RouteError:
         raise

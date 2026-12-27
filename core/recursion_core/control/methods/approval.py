@@ -26,17 +26,18 @@ __all__ = ["handlers"]
 
 def _approver(ctx):
     """The caller as an approval names it, ``{"kind", "id"}``, or ``None`` when it may not answer."""
-    principal = ctx.principal
+    principal = getattr(ctx, "principal", None)
     if principal is None:
         return None
     try:
         in_run_unit = (principal.get("in_run_unit", False) if isinstance(principal, dict)
                        else getattr(principal, "in_run_unit", True))
+        if in_run_unit is not False:
+            return None
+        public_fn = getattr(principal, "public", None)
+        public = public_fn() if callable(public_fn) else principal
     except Exception:
         return None
-    if in_run_unit is not False:
-        return None
-    public = principal.public() if hasattr(principal, "public") else principal
     return None if model.principal_refusal(public) is not None else dict(public)
 
 
@@ -46,6 +47,8 @@ def handlers(queue) -> dict:
     def approval_list(ctx, params: dict) -> dict:
         if queue.store is None:
             return {"code": "unavailable", "detail": "store_absent"}
+        if type(params) is dict and any(type(key) is not str for key in params):
+            return {"code": "request_invalid", "detail": "params"}
         refusal = model.list_params_refusal(params)
         if refusal is not None:
             return refusal
@@ -55,6 +58,8 @@ def handlers(queue) -> dict:
         approver = _approver(ctx)
         if approver is None:
             raise NotAccepted({"code": "scope_refused", "detail": "approve"})
+        if type(params) is dict and any(type(key) is not str for key in params):
+            raise NotAccepted({"code": "request_invalid", "detail": "params"})
         refusal = model.params_refusal(method, params)
         if refusal is not None:
             raise NotAccepted(refusal)

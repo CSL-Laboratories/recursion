@@ -58,7 +58,10 @@ class FdWriter:
     def write(self, data: bytes) -> int:
         view = memoryview(data)
         while view:
-            view = view[os.write(self._fd, view):]
+            written = os.write(self._fd, view)
+            if written <= 0:
+                raise BrokenPipeError("short write on stdio fd")
+            view = view[written:]
         return len(data)
 
     def flush(self) -> None:

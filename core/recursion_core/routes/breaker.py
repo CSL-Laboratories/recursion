@@ -22,8 +22,8 @@ This breaker is the other way round (PRODUCT.md 055cc7a5, CSLR-D-011: 3.4 S3 and
   ``resetsAt`` first (``contract.vendor_reset``). After it, exactly one leased half-open probe is
   admitted at a time. The
   lease is bounded at the probe run's own deadline plus ``probe_grace_s`` (PRODUCT.md 11.2, C1-18),
-  or ``probe_lease_s`` when the caller gives no deadline: a probe that never reports cannot hold it
-  forever, and a probe still inside its deadline is never joined by a second one.
+  or ``min(probe_lease_s, max_open_s)`` when the caller gives no deadline: a probe that never reports
+  cannot hold it forever, and a probe still inside its deadline is never joined by a second one.
   Probe success closes; a probe that hits a limit reopens with backoff (the key the limit names);
   its lease is freed on whichever key held it; ``reset`` closes at once.
 
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import sys
 import threading
 from collections.abc import Callable
 
@@ -54,6 +55,33 @@ def _valid_reset_at(value: object) -> float | None:
     return reset if math.isfinite(reset) else None
 
 
+def _valid_positive(value: object, *, allow_zero: bool = False) -> float:
+    if type(value) not in (int, float):
+        raise ValueError("duration must be a finite number")
+    try:
+        out = float(value)
+    except OverflowError:
+        raise ValueError("duration must be a finite number") from None
+    if not math.isfinite(out) or (out < 0 if allow_zero else out <= 0):
+        raise ValueError("duration must be non-negative" if allow_zero else "duration must be positive")
+    return out
+
+
+def _add_finite(base: float, delta: float) -> float:
+    out = base + delta
+    return out if math.isfinite(out) else sys.float_info.max
+
+
+def _advance_deadline(now: float, delta: float) -> float:
+    """Strictly advance ``now`` by positive ``delta``; stays finite while ``now < sys.float_info.max``."""
+    out = _add_finite(now, delta)
+    return out if out > now else math.nextafter(now, math.inf)
+
+
+def _finite_retry_at(ts: float) -> float:
+    return ts if math.isfinite(ts) else sys.float_info.max
+
+
 class ConnectionBreaker:
     def __init__(
         self,
@@ -67,8 +95,12 @@ class ConnectionBreaker:
         probe_grace_s: float = 30.0,
     ) -> None:
         self._clock = clock
-        self._cooldown_s, self._max_cooldown_s, self._max_open_s = cooldown_s, max_cooldown_s, max_open_s
-        self._lease_s, self._short_s, self._grace_s = probe_lease_s, short_fault_s, probe_grace_s
+        self._cooldown_s = _valid_positive(cooldown_s)
+        self._max_cooldown_s = _valid_positive(max_cooldown_s)
+        self._max_open_s = _valid_positive(max_open_s)
+        self._lease_s = _valid_positive(probe_lease_s)
+        self._short_s = _valid_positive(short_fault_s)
+        self._grace_s = _valid_positive(probe_grace_s, allow_zero=True)
         self._lock = threading.Lock()
         # Slot is (connection,) or (connection, model). A string key would let a connection id that
         # contains "#model:" collide with another connection's model bucket.
@@ -103,9 +135,14 @@ class ConnectionBreaker:
 
     # -- admission ----------------------------------------------------------------------------
     def probe_lease_s(self, deadline_s: float | None = None) -> float:
-        """How long a probe with this run deadline holds its lease: the deadline plus grace."""
+        """How long a probe with this run deadline holds its lease: the deadline plus grace, or
+        ``min(probe_lease_s, max_open_s)`` when no deadline is given."""
 
-        return self._lease_s if deadline_s is None else float(deadline_s) + self._grace_s
+        if deadline_s is None:
+            return min(self._lease_s, self._max_open_s)
+        if type(deadline_s) in (int, float) and deadline_s == math.inf:
+            return sys.float_info.max
+        return _add_finite(_valid_positive(deadline_s), self._grace_s)
 
     def admit(self, connection: str, model: str, tenant: str, *, deadline_s: float | None = None) -> dict:
         """Decide whether one request may launch. Returns ``{"admitted", "code", "probe", "retry_at", "key"}``.
@@ -124,7 +161,7 @@ class ConnectionBreaker:
                     continue
                 if rec["state"] == OPEN and now < rec["open_until"]:
                     return _refused(c.BREAKER_OPEN, rec["open_until"], self._display(key))
-                if rec["state"] == HALF_OPEN and rec["lease_until"] is not None and now < rec["lease_until"]:
+                if rec["lease_until"] is not None and now < rec["lease_until"]:
                     return _refused(c.PROBE_IN_FLIGHT, rec["lease_until"], self._display(key))
                 probe_key = probe_key or key  # cooldown over, or the last probe's lease expired
             until = self._short.get((connection, model, tenant))
@@ -136,7 +173,7 @@ class ConnectionBreaker:
                 return {"admitted": True, "code": None, "probe": None, "retry_at": None, "key": None}
             rec = self._keys[probe_key]
             token = f"probe-{next(self._tokens)}"
-            rec.update(state=HALF_OPEN, probe=token, lease_until=now + self.probe_lease_s(deadline_s))
+            rec.update(state=HALF_OPEN, probe=token, lease_until=_advance_deadline(now, self.probe_lease_s(deadline_s)))
             return {"admitted": True, "code": None, "probe": token, "retry_at": None, "key": self._display(probe_key)}
 
     # -- outcomes -----------------------------------------------------------------------------
@@ -151,13 +188,13 @@ class ConnectionBreaker:
                 limit = outcome["limit"]
                 until = self._open(connection, limit, now, probe)
                 if until != _valid_reset_at(limit.get("reset_at")):
-                    outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
+                    outcome["retry_at"] = _finite_retry_at(until)  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
                 if now >= self._next_sweep:
                     self._short = {k: end for k, end in self._short.items() if end > now}
-                    self._next_sweep = now + self._short_s
-                self._short[(connection, model, tenant)] = now + self._short_s
+                    self._next_sweep = _advance_deadline(now, self._short_s)
+                self._short[(connection, model, tenant)] = _advance_deadline(now, self._short_s)
                 return self._release(probe, now) or "short_fault"
             if code is None:
                 return self._close_probe(probe) or "none"
@@ -173,13 +210,18 @@ class ConnectionBreaker:
         # it held does not refuse with PROBE_IN_FLIGHT while no probe runs.
         self._release(probe, now)
         rec = self._keys.setdefault(slot, {"state": CLOSED, "failures": 0, "probe": None, "lease_until": None})
+        keep_probe = rec["probe"] is not None and rec["lease_until"] is not None and now < rec["lease_until"]
         rec["failures"] += 1
         shift = min(rec["failures"] - 1, 1000)  # 2**1000 is a float; 2**1024 is not (OverflowError from 1025 on)
         backoff = min(self._cooldown_s * 2 ** shift, self._max_cooldown_s)
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.
-        until = min(reset_at, now + self._max_open_s) if reset_at is not None and reset_at > now else now + backoff
-        rec.update(state=OPEN, open_until=until, probe=None, lease_until=None, source=signal["source"])
+        until = min(reset_at, _advance_deadline(now, self._max_open_s)) if reset_at is not None and reset_at > now else _advance_deadline(now, backoff)
+        rec.update(
+            state=OPEN, open_until=until, source=signal["source"],
+            probe=rec["probe"] if keep_probe else None,
+            lease_until=rec["lease_until"] if keep_probe else None,
+        )
         return until
 
     def _find_probe(self, probe: str | None) -> dict | None:
@@ -191,6 +233,9 @@ class ConnectionBreaker:
         rec = self._find_probe(probe)
         if rec is None:
             return None
+        if rec["state"] != HALF_OPEN:
+            rec.update(probe=None, lease_until=None)
+            return "probe_released"
         rec.update(state=CLOSED, failures=0, probe=None, lease_until=None)
         return "closed"
 
@@ -198,7 +243,7 @@ class ConnectionBreaker:
         rec = self._find_probe(probe)
         if rec is None:
             return None
-        rec.update(probe=None, lease_until=None)  # stays half-open; next admit leases a new probe
+        rec.update(probe=None, lease_until=None)  # keeps current state (half-open or newer open); next eligible admit probes
         return "probe_released"
 
     # -- operator -----------------------------------------------------------------------------
@@ -236,4 +281,4 @@ def _is_signal(value: object) -> bool:
 
 
 def _refused(code: str, retry_at: float, key: str) -> dict:
-    return {"admitted": False, "code": code, "probe": None, "retry_at": retry_at, "key": key}
+    return {"admitted": False, "code": code, "probe": None, "retry_at": _finite_retry_at(retry_at), "key": key}

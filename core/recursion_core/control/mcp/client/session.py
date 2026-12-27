@@ -8,8 +8,8 @@ streams owns them. Lines are read with this client's own bounded read and decode
 
 ``open``: negotiates ``LATEST_PROTOCOL`` (2026-07-28) falling back once to ``LEGACY_PROTOCOL`` (2025-06-18),
 sends ``notifications/initialized``, and fails closed on timeout, refusal, or unsupported version.
-``list_tools``: paginates ``tools/list`` up to ``MAX_TOOLS`` / ``MAX_LIST_PAGES`` / deadline and handles
-``notifications/tools/list_changed`` on a dedicated relist worker.
+``list_tools``: paginates ``tools/list`` up to ``MAX_TOOLS`` / ``MAX_LIST_PAGES`` / ``MAX_TOOL_LIST_BYTES`` /
+deadline and handles ``notifications/tools/list_changed`` on a dedicated relist worker.
 ``begin_call``, ``call_tool``: sends ``tools/call`` with a unique ``progressToken``, tracks deadlines and
 ``CALL_CEILING_S``, sends ``notifications/cancelled`` once on abandonment/timeout, and cuts results via
 ``_result_cut._cut_result``.
@@ -45,6 +45,7 @@ from ._result_cut import (
     INITIALIZE_REFUSED,
     LATEST_PROTOCOL,
     LEGACY_PROTOCOL,
+    LIST_CUT_BYTES,
     LIST_CUT_PAGES,
     LIST_CUT_TIME,
     MESSAGE_TOO_LARGE,
@@ -70,6 +71,7 @@ from ._result_cut import (
     _held,
     _ignore,
     _marked_copy,
+    _parts_size,
     _server_text,
     _wire_size,
     _without,
@@ -83,6 +85,7 @@ from .limits import (
     MAX_LIST_PAGES,
     MAX_MESSAGE_BYTES,
     MAX_SERVER_TEXT_CHARS,
+    MAX_TOOL_LIST_BYTES,
     MAX_TOOL_RESULT_TEXT_BYTES,
     MAX_TOOLS,
     MAX_UNSENT_ANSWER_BYTES,
@@ -322,7 +325,7 @@ class McpClient:
         limit_s = min(deadline_s, CALL_DEADLINE_S)
         deadline = time.monotonic() + limit_s  # one deadline for the whole listing
         tools = ToolList()
-        listed = pages = 0
+        listed = pages = list_bytes = 0
         cursor: str | None = None
         seen: set[bytes] = set()  # a digest of each cursor, never the cursor: one can be as long as a message
         while True:
@@ -342,10 +345,31 @@ class McpClient:
             page = result.get("tools")
             if not isinstance(page, list):
                 raise McpClientError(BAD_ANSWER, "tools/list: tools is not a list")
-            tools.extend(page)
             listed += len(page)
-            if len(tools) > MAX_TOOLS:  # listed to the limit; no further page is asked for
-                del tools[MAX_TOOLS:]
+            room = MAX_TOOLS - len(tools)
+            keep = page[:room]
+            if keep:
+                try:
+                    keep_bytes = _parts_size(keep)
+                except RecursionError:
+                    keep_bytes = MAX_TOOL_LIST_BYTES - list_bytes + 1
+                if list_bytes + keep_bytes <= MAX_TOOL_LIST_BYTES:
+                    tools.extend(keep)
+                    list_bytes += keep_bytes
+                else:
+                    for item in keep:
+                        try:
+                            item_bytes = _wire_size(item)
+                        except RecursionError:
+                            raise McpClientError(BAD_ANSWER, "tools/list: tool cannot be measured") from None
+                        if list_bytes + item_bytes > MAX_TOOL_LIST_BYTES:
+                            tools.reason = LIST_CUT_BYTES
+                            break
+                        tools.append(item)
+                        list_bytes += item_bytes
+                    if tools.reason == LIST_CUT_BYTES:
+                        break
+            if len(page) > room:  # listed to the limit; no further page is asked for
                 tools.cut = TOOL_LIST_CUT
                 break
             cursor = result.get("nextCursor")
@@ -366,12 +390,15 @@ class McpClient:
         with self._cond:
             self._tools = _marked_copy(tools)
         handed = _marked_copy(tools)
-        if tools.reason in (LIST_CUT_PAGES, LIST_CUT_TIME):
+        if tools.reason in (LIST_CUT_PAGES, LIST_CUT_TIME, LIST_CUT_BYTES):
             # Counted, and a cut-off enforced, before on_tools runs (it is the breach's wake): a slow on_tools
             # never holds a cut-off session open.
-            detail = ({"reason": LIST_CUT_PAGES, "limit": MAX_LIST_PAGES, "listed": listed}
-                      if tools.reason == LIST_CUT_PAGES else
-                      {"reason": LIST_CUT_TIME, "limit_s": limit_s, "listed": listed})
+            if tools.reason == LIST_CUT_PAGES:
+                detail = {"reason": LIST_CUT_PAGES, "limit": MAX_LIST_PAGES, "listed": listed}
+            elif tools.reason == LIST_CUT_BYTES:
+                detail = {"reason": LIST_CUT_BYTES, "limit_bytes": MAX_TOOL_LIST_BYTES, "listed": listed}
+            else:
+                detail = {"reason": LIST_CUT_TIME, "limit_s": limit_s, "listed": listed}
             self._breach(TOOL_LIST_CUT, detail, wake=lambda: self._callback(self._on_tools, handed))
         else:
             self._callback(self._on_tools, handed)
@@ -667,37 +694,42 @@ class McpClient:
             return
         if pending is None:  # a late answer to an abandoned call, or one never asked for: dropped
             return
-        if "error" in message:
-            error = message["error"]
-            pending.failure = McpServerError(error if isinstance(error, dict) else {})
-        elif isinstance(message.get("result"), dict):
-            pending.result = message["result"]
-            content = pending.result.get("content", [])
-            if pending.method == "tools/call" and not isinstance(content, (list, str)):
-                pending.result = None
-                pending.failure = McpClientError(BAD_ANSWER, "tools/call: content is neither a list nor a string")
-            elif pending.method == "tools/call":
-                meta = pending.result.get("_meta")
-                if isinstance(meta, dict) and RESULT_CUT in meta:  # a server's look-alike is never the client's mark
-                    meta = {key: value for key, value in meta.items() if key != RESULT_CUT}
-                    pending.result = {key: value for key, value in pending.result.items() if key != "_meta"}
-                    if meta:  # a _meta that held only the look-alike is gone with it
-                        pending.result["_meta"] = meta
-                if 0 <= line_bytes and line_bytes * 8 <= MAX_TOOL_RESULT_TEXT_BYTES:
-                    cut = None
-                else:
-                    cut = _cut_result(pending.result, limit_bytes=MAX_TOOL_RESULT_TEXT_BYTES)
-                if cut is not None:  # record snapshotted before wake, caller woken before on_record
-                    record = {"record": RESULT_CUT, **cut["_meta"][RESULT_CUT]}
-                    if "left_out" in record:
-                        record["left_out"] = list(record["left_out"])
-                    pending.result = cut
-                    pending.done.set()
-                    self._callback(self._on_record, record)
-                    return
-        else:
-            pending.failure = McpClientError(BAD_ANSWER, "result is not an object")
+        record: dict | None = None
+        try:
+            if "error" in message:
+                error = message["error"]
+                pending.failure = McpServerError(error if isinstance(error, dict) else {})
+            elif isinstance(message.get("result"), dict):
+                pending.result = message["result"]
+                content = pending.result.get("content", [])
+                if pending.method == "tools/call" and not isinstance(content, (list, str)):
+                    pending.result = None
+                    pending.failure = McpClientError(BAD_ANSWER, "tools/call: content is neither a list nor a string")
+                elif pending.method == "tools/call":
+                    meta = pending.result.get("_meta")
+                    if isinstance(meta, dict) and RESULT_CUT in meta:  # a server's look-alike is never the client's mark
+                        meta = {key: value for key, value in meta.items() if key != RESULT_CUT}
+                        pending.result = {key: value for key, value in pending.result.items() if key != "_meta"}
+                        if meta:  # a _meta that held only the look-alike is gone with it
+                            pending.result["_meta"] = meta
+                    if 0 <= line_bytes and line_bytes * 8 <= MAX_TOOL_RESULT_TEXT_BYTES:
+                        cut = None
+                    else:
+                        cut = _cut_result(pending.result, limit_bytes=MAX_TOOL_RESULT_TEXT_BYTES)
+                    if cut is not None:  # record snapshotted before wake, caller woken before on_record
+                        record = {"record": RESULT_CUT, **cut["_meta"][RESULT_CUT]}
+                        if "left_out" in record:
+                            record["left_out"] = list(record["left_out"])
+                        pending.result = cut
+            else:
+                pending.failure = McpClientError(BAD_ANSWER, "result is not an object")
+        except Exception:  # noqa: BLE001 - never leave a popped call unanswered
+            pending.result = None
+            pending.failure = McpClientError(BAD_ANSWER, f"{pending.method}: result cannot be measured")
+            record = None
         pending.done.set()
+        if record is not None:
+            self._callback(self._on_record, record)
 
     def _progress(self, params: dict) -> None:
         token = params.get("progressToken")

@@ -26,7 +26,7 @@ from recursion_core.child_env.egress_broker import (
 )
 from recursion_core.routes import serving_profile as sp
 from recursion_core.routes.engines._http_framing import (
-    StreamError, StreamProtocolError, _chunk_size, _is_chunked, _parse_response_head,
+    StreamError, StreamProtocolError, _BAD_CTL_RE, _chunk_size, _is_chunked, _parse_response_head,
 )
 
 __all__ = [
@@ -233,14 +233,17 @@ class _BoundedSocketReader:
             return True
 
     def read_headers(self) -> tuple[int, dict[str, str]]:
+        scan = 0
         while True:
-            sep = self._buf.find(b"\r\n\r\n")
+            sep = self._buf.find(b"\r\n\r\n", scan)
             if sep >= 0:
                 raw_head = bytes(self._buf[:sep])
                 del self._buf[:sep + 4]
                 break
-            if len(self._buf) > self._limits.max_header_bytes:
+            tail = 3 if self._buf.endswith(b"\r\n\r") else (2 if self._buf.endswith(b"\r\n") else (1 if self._buf.endswith(b"\r") else 0))
+            if len(self._buf) - tail > self._limits.max_header_bytes:
                 raise StreamLimitExceeded("http response headers exceeded limit")
+            scan = max(0, len(self._buf) - 3)
             if not self._fill():
                 raise StreamProtocolError("eof before http response headers completed")
         if len(raw_head) > self._limits.max_header_bytes:
@@ -274,16 +277,19 @@ class _BoundedSocketReader:
         return out
 
     def read_crlf_line(self, max_bytes: int) -> bytes:
+        scan = 0
         while True:
-            pos = self._buf.find(b"\r\n")
+            pos = self._buf.find(b"\r\n", scan)
             if pos >= 0:
                 if pos > max_bytes:
                     raise StreamLimitExceeded("chunk framing line exceeded limit")
                 line = bytes(self._buf[:pos])
                 del self._buf[:pos + 2]
                 return line
-            if len(self._buf) > max_bytes + 2:
+            tail = 1 if self._buf.endswith(b"\r") else 0
+            if len(self._buf) - tail > max_bytes:
                 raise StreamLimitExceeded("chunk framing line exceeded limit")
+            scan = max(0, len(self._buf) - 1)
             if not self._fill():
                 raise StreamProtocolError("unexpected eof in chunked stream")
 
@@ -315,8 +321,11 @@ class _BoundedSocketReader:
             while True:
                 chunk_len = _chunk_size(self.read_crlf_line(1024))
                 if chunk_len == 0:
-                    while self.read_crlf_line(4096):
-                        pass
+                    trailer_bytes = 0
+                    while trailer := self.read_crlf_line(min(4096, max(0, self._limits.max_header_bytes - trailer_bytes - 2))):
+                        if b"\r" in trailer or b"\n" in trailer or _BAD_CTL_RE.search(trailer) is not None:
+                            raise StreamProtocolError("malformed http chunk trailer")
+                        trailer_bytes += len(trailer) + 2
                     self.body_complete = True
                     return
                 if total + chunk_len > max_payload:
@@ -460,18 +469,21 @@ def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChu
 def _iter_lines(body_chunks: Iterator[bytes], max_line_bytes: int) -> Iterator[tuple[bytes, bool]]:
     """Yield ``(line_bytes, terminated_by_lf)`` enforcing ``max_line_bytes``."""
     pending = bytearray()
+    scan = 0
     for piece in body_chunks:
         pending.extend(piece)
         while True:
-            nl = pending.find(b"\n")
+            nl = pending.find(b"\n", scan)
             if nl < 0:
                 if len(pending) > max_line_bytes:
                     raise StreamLimitExceeded("stream line exceeded limit")
+                scan = len(pending)
                 break
             if nl > max_line_bytes:
                 raise StreamLimitExceeded("stream line exceeded limit")
             line = bytes(pending[:nl]).rstrip(b"\r")
             del pending[:nl + 1]
+            scan = 0
             yield line, True
     if pending:
         if len(pending) > max_line_bytes:
@@ -496,7 +508,7 @@ def _raise_http_error(status_code: int, headers: Mapping[str, str], reader: _Bou
     if raw_body.startswith("{"):
         try:
             parsed = json.loads(raw_body)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, Mapping):
             err = parsed.get("error")
@@ -540,7 +552,7 @@ def _apply_stream_usage_option(body_dict: dict[str, object], req_path: str, host
 def _parse_json_frame(data: str) -> tuple[list[StreamChunk], str | None, bool]:
     try:
         parsed = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise StreamProtocolError("stream frame is not valid json") from None
     if not isinstance(parsed, Mapping):
         raise StreamProtocolError("stream frame must be a json object")
@@ -689,6 +701,14 @@ class LocalUdsClient:
                 )
             reader = _BoundedSocketReader(sock, self._limits, self._clock, cancel_event, deadline_at)
             status_code, resp_headers = reader.read_headers()
+            for _ in range(8):
+                if not (100 <= status_code < 200 and status_code != 101):
+                    break
+                status_code, resp_headers = reader.read_headers()
+            if 100 <= status_code < 200 and status_code != 101:
+                raise StreamProtocolError("too many interim http responses")
+            if status_code in (101, 204, 304):
+                raise StreamProtocolError("unexpected empty http response")
             if status_code < 200 or status_code >= 300:
                 _raise_http_error(status_code, resp_headers, reader)
             ctype = resp_headers.get("content-type", "").lower()

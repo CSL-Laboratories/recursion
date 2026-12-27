@@ -51,6 +51,7 @@ RESULT_CUT = "mcp_result_cut"
 TOOL_LIST_CUT = "mcp_tool_list_cut"
 LIST_CUT_PAGES = "pages"
 LIST_CUT_TIME = "time"
+LIST_CUT_BYTES = "bytes"
 CALL_CUT_CEILING = "ceiling"
 ANSWERS_DROPPED = "mcp_answers_dropped"
 
@@ -95,7 +96,8 @@ def _ignore(_value: Any) -> None:
 
 class ToolList(list):
     """The tools ``list_tools`` read; ``cut`` is ``TOOL_LIST_CUT`` when the list was listed to ``MAX_TOOLS`` or
-    the listing was ended by one of its bounds, which ``reason`` then names (``LIST_CUT_PAGES``, ``LIST_CUT_TIME``)."""
+    the listing was ended by one of its bounds, which ``reason`` then names (``LIST_CUT_PAGES``, ``LIST_CUT_TIME``,
+    ``LIST_CUT_BYTES``)."""
 
     cut: str | None = None
     reason: str | None = None
@@ -228,7 +230,7 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
     bare string, or a ``content`` that is one string; then ``structuredContent``, the annotations and the ``_meta``
     of the result, its items and their resources, each left out whole when the rest does not hold it."""
 
-    limit = MAX_TOOL_RESULT_TEXT_BYTES if limit_bytes is None else limit_bytes
+    limit = MAX_TOOL_RESULT_TEXT_BYTES if limit_bytes is None else max(0, limit_bytes)
     content = result.get("content")
     budget, total, cut = limit, 0, False
     if isinstance(content, str):
@@ -296,7 +298,11 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
     left_out = []
     for name, present, size in parts:
         if present:
-            needed = size()
+            try:
+                needed = size()
+            except RecursionError:  # too deep to measure: left out whole, never handed over uncut
+                left_out.append(name)
+                continue
             if needed <= budget:
                 budget -= needed
             else:  # left out whole: a part cut in the middle would not stay valid

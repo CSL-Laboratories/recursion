@@ -239,10 +239,14 @@ class FailedAuthLimit:
 
     def __init__(self, *, max_failures: int = 10, window_s: float = 60.0, max_peers: int = 1024,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if max_failures < 1 or not window_s > 0 or max_peers < 1:
+        try:
+            win = float(window_s) if type(window_s) in (int, float) else -1.0
+        except OverflowError:
+            win = float("inf")
+        if type(max_failures) is not int or max_failures < 1 or type(max_peers) is not int or max_peers < 1 or not 0 < win < float("inf"):
             raise ValueError("max_failures, window_s and max_peers must be positive")
-        self._max, self._window = int(max_failures), float(window_s)
-        self._max_peers, self._clock = int(max_peers), clock
+        self._max, self._window = max_failures, win
+        self._max_peers, self._clock = max_peers, clock
         self._lock = threading.Lock()
         self._failures: collections.OrderedDict[Hashable, collections.deque] = collections.OrderedDict()
 
@@ -693,21 +697,22 @@ class CredentialStore:
     def verify(self, token: object, *, peer: Hashable) -> Credential:
         """The live grant ``token`` names, or ``CredentialRefused``. Failed checks count against ``peer``."""
 
-        _peer_key(peer)   # failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise)
-        if self._limit.blocked(peer):
-            log.warning("credential check refused for peer %r: too many failed checks", peer)
+        peer_key = _peer_key(peer)   # failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise)
+        if self._limit.blocked(peer_key):
+            log.warning("credential check refused for peer %r: too many failed checks", peer_key)
             raise CredentialRefused("auth_rate_limited")
         reason = None
-        if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
+        token_text = _text(token)
+        if token_text is None or _TOKEN.fullmatch(token_text) is None:
             reason = "token_malformed"
         else:
             with self._lock:
                 try:
                     self._refresh()
                 except CredentialStoreError as exc:   # not the peer's failure: not counted against it
-                    log.error("credential check refused for peer %r: %s", peer, exc)
+                    log.error("credential check refused for peer %r: %s", peer_key, exc)
                     raise CredentialRefused("store_unavailable") from None
-                token_id = self._by_digest.get(_digest(token))
+                token_id = self._by_digest.get(_digest(token_text))
                 record = self._grants.get(token_id) if token_id is not None else None
                 if record is None:
                     reason = "token_unknown"
@@ -717,13 +722,13 @@ class CredentialStore:
                     try:
                         expired = record["expires_at"] is not None and self._now() >= record["expires_at"]
                     except CredentialStoreError as exc:   # the clock, not the peer: not counted against it
-                        log.error("credential check refused for peer %r: %s", peer, exc)
+                        log.error("credential check refused for peer %r: %s", peer_key, exc)
                         raise CredentialRefused("store_unavailable") from None
                     if not expired:
                         return self._credential(record)
                     reason = "token_expired"
-        now_limited = self._limit.failed(peer)
-        log.warning("credential check failed for peer %r: %s%s", peer, reason,
+        now_limited = self._limit.failed(peer_key)
+        log.warning("credential check failed for peer %r: %s%s", peer_key, reason,
                     "; the peer is now refused for a while" if now_limited else "")
         raise CredentialRefused(reason)
 

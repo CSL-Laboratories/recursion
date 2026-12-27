@@ -38,19 +38,23 @@ _ROUTE_KEYS = {"engine", "model", "connection", "profile", "home", "bare", "api_
 def validate_limits(limits: object, *, allowed_engines: Collection[str] | None = None) -> dict:
     """Return a normalised copy or raise ``RouteError(REQUEST_INVALID)``."""
 
-    if not isinstance(limits, Mapping) or set(limits) - {"on_limit", "fallback"}:
+    if (not isinstance(limits, Mapping)
+            or any(type(k) is not str for k in limits)
+            or set(limits) - {"on_limit", "fallback"}):
         raise c.RouteError(c.REQUEST_INVALID, "route.limits")
     on_limit = limits.get("on_limit", "ask")
     fallback = limits.get("fallback", [])
-    if on_limit not in ON_LIMIT:
+    if type(on_limit) is not str or on_limit not in ON_LIMIT:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.on_limit")
-    if not isinstance(fallback, list) or len(fallback) > MAX_FALLBACK:
+    if type(fallback) is not list or len(fallback) > MAX_FALLBACK:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback")
     if on_limit == "fallback" and not fallback:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback is empty: nothing the user chose to switch to")
     routes = []
     for entry in fallback:
-        if not isinstance(entry, Mapping) or set(entry) - _ROUTE_KEYS:
+        if (not isinstance(entry, Mapping)
+                or any(type(k) is not str for k in entry)
+                or set(entry) - _ROUTE_KEYS):
             raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback entry")
         probe = {"contract": c.CONTRACT_VERSION, "request_id": "limits", "tenant": "limits", "prompt": "-",
                  "deadline_s": 1.0, "route": dict(entry)}

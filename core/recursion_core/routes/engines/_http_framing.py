@@ -12,13 +12,21 @@ class StreamProtocolError(StreamError):
     """Malformed HTTP response, chunked transfer framing, truncation, or JSON payload."""
 
 
+_HTTP_VER_RE = re.compile(rb"HTTP/1\.[0-9]")
+_STATUS_CODE_RE = re.compile(rb"[0-9]{3}")
+_HEADER_NAME_RE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,16}")
+_BAD_CTL_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+
+
 def _parse_response_head(raw_head: bytes) -> tuple[str, int, dict[str, str]]:
     lines = raw_head.split(b"\r\n")
     status = lines[0]
     parts = status.split(b" ", 2)
     if (b"\r" in status or b"\n" in status or len(parts) < 2
-            or not re.fullmatch(rb"HTTP/1\.[0-9]", parts[0])
-            or not re.fullmatch(rb"[0-9]{3}", parts[1])):
+            or _HTTP_VER_RE.fullmatch(parts[0]) is None
+            or _STATUS_CODE_RE.fullmatch(parts[1]) is None
+            or (len(parts) == 3 and _BAD_CTL_RE.search(parts[2]) is not None)):
         raise StreamProtocolError("malformed http status line")
 
     headers: dict[str, str] = {}
@@ -26,7 +34,7 @@ def _parse_response_head(raw_head: bytes) -> tuple[str, int, dict[str, str]]:
         if line.startswith((b" ", b"\t")) or b"\r" in line or b"\n" in line:
             raise StreamProtocolError("malformed http response header")
         name, sep, value = line.partition(b":")
-        if not sep or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+        if not sep or _HEADER_NAME_RE.fullmatch(name) is None or _BAD_CTL_RE.search(value) is not None:
             raise StreamProtocolError("malformed http response header")
         key = name.decode("ascii").lower()
         val = value.decode("latin-1").strip(" \t")
@@ -44,9 +52,9 @@ def _is_chunked(headers: Mapping[str, str]) -> bool:
 
 
 def _chunk_size(line: bytes) -> int:
-    if b"\r" in line or b"\n" in line:
+    if b"\r" in line or b"\n" in line or _BAD_CTL_RE.search(line) is not None:
         raise StreamProtocolError("invalid chunk size")
     size_line = line.partition(b";")[0].rstrip(b" \t")
-    if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_line):
+    if _CHUNK_SIZE_RE.fullmatch(size_line) is None:
         raise StreamProtocolError("invalid chunk size")
     return int(size_line, 16)

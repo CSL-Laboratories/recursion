@@ -103,10 +103,11 @@ class DirectLoopConfig:
         stream_limits: _rt.StreamLimits = None, max_turns: int = 8,
         constraint_ledger: _rt.cg.ConstraintLedger | None = None, keep_recent_history: int = 2,
     ) -> None:
-        if type(max_turns) is not int or not 1 <= max_turns <= _MAX_TURNS_CEILING:
-            raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
-        if type(keep_recent_history) is not int or keep_recent_history < 0:
-            raise ValueError("keep_recent_history must be a non-negative integer")
+        if type(max_turns) is not int or not 1 <= max_turns <= _MAX_TURNS_CEILING: raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
+        if type(keep_recent_history) is not int or keep_recent_history < 0: raise ValueError("keep_recent_history must be a non-negative integer")
+        if not isinstance(tools, (list, tuple, set, frozenset)) or any(not isinstance(t, Mapping) or ("parameters" in t and not isinstance(t["parameters"], Mapping)) for t in tools): raise ValueError("invalid tools")
+        if not isinstance(rules, (list, tuple, set, frozenset)) or any(type(r) is not str for r in rules): raise ValueError("invalid rules")
+        tools, rules = tuple(tools), tuple(rules)
         if watermarks is None: watermarks = _rt.DEFAULT_WATERMARKS
         if plan_settings is None: plan_settings = _rt.pcp.DEFAULT_SETTINGS
         if egress_policy is None: egress_policy = _rt.DEFAULT_POLICY
@@ -704,8 +705,8 @@ class RecursionLoopAdapter(RouteAdapter):
         if not isinstance(model, str) or not model or model.startswith("-") or any(ch.isspace() for ch in model):
             return c.result(rid, c.LAUNCH_REFUSED, detail="model"), None, None
         endpoint = route.get("endpoint") or route.get("base_url") or self._endpoint
-        if not isinstance(endpoint, str) or not endpoint:
-            return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing"), None, None
+        if not isinstance(endpoint, str) or not endpoint or (route["connection"]["kind"] == "api_key" and self._endpoint and endpoint != self._endpoint):
+            return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_not_bound" if isinstance(endpoint, str) and endpoint else "endpoint_missing"), None, None
         try:
             auth_provider = self._auth_provider_for(request)
             for_run = getattr(self._mcp_api, "for_run", None)
@@ -742,16 +743,15 @@ class RecursionLoopAdapter(RouteAdapter):
                 mark_done = getattr(handle, "mark_completed", None)
                 bridge = defer_mcp() if defer_mcp else mcp_bridge
                 cancel_event = _rt.combine_cancel(request.get("cancel_event"), getattr(handle, "cancel_event", None))
-                cfg = DirectLoopConfig(
-                    endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
-                    serving_profile=route.get("serving_profile") or self._serving_profile,
-                    system_prompt=str(route.get("system_prompt") or self._system_prompt),
-                    tools=tuple(route.get("tools", self._tools)), rules=tuple(route.get("rules", self._rules)),
-                    facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
-                    watermarks=self._watermarks, plan_settings=self._plan_settings,
-                    egress_policy=self._egress_policy, stream_limits=self._stream_limits,
-                    max_turns=int(route.get("max_turns", self._max_turns)),
-                )
+                try:
+                    cfg = DirectLoopConfig(
+                        endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
+                        serving_profile=route.get("serving_profile") or self._serving_profile,
+                        system_prompt=str(route.get("system_prompt") or self._system_prompt), tools=route.get("tools", self._tools), rules=route.get("rules", self._rules),
+                        facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
+                        watermarks=self._watermarks, plan_settings=self._plan_settings, egress_policy=self._egress_policy, stream_limits=self._stream_limits, max_turns=route.get("max_turns", self._max_turns),
+                    )
+                except TypeError as exc: raise ValueError(str(exc)) from None
                 session = DirectLoopSession(
                     endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
                     tool_executor=self._tool_executor, clock=self._clock, wall_clock=self._wall,

@@ -68,3 +68,8 @@ MAX_UNSENT_ANSWER_BYTES = 1024 * 1024
 # the listing ends, cut (``session.TOOL_LIST_CUT``, reason ``session.LIST_CUT_PAGES``). A first value, not
 # measured.
 MAX_LIST_PAGES = 64
+
+# All tool descriptors kept from one ``tools/list`` listing share this many serialized UTF-8 JSON bytes; past
+# it the listing ends, cut (``session.TOOL_LIST_CUT``, reason ``session.LIST_CUT_BYTES``). A first value, not
+# measured.
+MAX_TOOL_LIST_BYTES = 2 * 1024 * 1024

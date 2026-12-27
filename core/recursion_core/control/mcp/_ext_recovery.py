@@ -11,6 +11,50 @@ from __future__ import annotations
 __all__ = ["ext_errors"]
 
 _ENTRIES: dict[str, tuple[str, str]] = {
+    "request_invalid": (
+        "The extension request contains invalid fields or exceeds the control frame limits.",
+        "Check the tool schema, use finite JSON values and reduce the size or nesting of the arguments.",
+    ),
+    "method_unknown": (
+        "The requested extension method is unavailable.",
+        "Use tools/list to check the methods advertised by this daemon.",
+    ),
+    "effect_context_mismatch": (
+        "The approval names a different run or connection.",
+        "Use the run and connection shown in the approved effect or request a new approval.",
+    ),
+    "connection_tripped": (
+        "The connection breaker has stopped tool calls.",
+        "Check the connection status and resolve the cause of the trip before retrying.",
+    ),
+    "undeclared_capability": (
+        "The tool requested a capability outside its declaration.",
+        "Use only capabilities declared and granted to this tool.",
+    ),
+    "core_poisoned_restart_required": (
+        "The runtime has stopped accepting tool calls after a health check failed.",
+        "Inspect daemon diagnostics, correct the cause and restart the daemon.",
+    ),
+    "core_poisoned_gil_enabled": (
+        "Plugin execution requires a free-threaded runtime.",
+        "Start the daemon with free-threaded Python and -X gil=0.",
+    ),
+    "call_timeout": (
+        "The external MCP call exceeded its deadline.",
+        "Check the server's responsiveness and the configured deadline before retrying.",
+    ),
+    "transport_failed": (
+        "The external MCP transport could not complete the request.",
+        "Check the configured command and the server's input and output streams.",
+    ),
+    "host_persistence_error": (
+        "The host could not report its persistence configuration.",
+        "Check daemon diagnostics and the service settings for this platform.",
+    ),
+    "platform_invalid": (
+        "The platform name is invalid.",
+        "Use linux, darwin or win32.",
+    ),
     "codemode_refused": (
         "The Code-Mode cell was refused by the lint, capability grant, step, payload, or deadline guard.",
         "Check refused in the answer and keep the cell within the allowed subset, explicit non-S0 grants, "
@@ -30,7 +74,7 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "Verify the plugin is loaded with its grant and that the tool name appears in tools/list.",
     ),
     "approval_gate_unconfigured": (
-        "This plugin tool requires an operator approval gate and none is configured on this runtime.",
+        "This action requires an operator approval gate and none is configured on this runtime.",
         "Run the tool on a daemon composition with an active ApprovalGate before retrying.",
     ),
     "effect_plugin_mismatch": (
@@ -42,8 +86,8 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "Request a fresh approval matching the tool's declared effect kind.",
     ),
     "effect_arguments_mismatch": (
-        "The approval effect payload does not match the tool name and canonical arguments_sha256.",
-        "Request a fresh approval bound to the exact tool name and canonical arguments_sha256.",
+        "The approval payload does not match the tool or action and its arguments.",
+        "Request a fresh approval bound to the exact tool or action and canonical arguments_sha256.",
     ),
     "plugin_fatal_exit": (
         "A plugin tool raised a process-exit or interrupt signal inside the daemon and was contained.",
@@ -104,6 +148,10 @@ _ENTRIES: dict[str, tuple[str, str]] = {
     "approval_not_granted": (
         "The supplied approval is still pending or was denied, so no mutating action ran.",
         "Wait for an operator approval decision on the drawn effect before retrying.",
+    ),
+    "approval_unknown": (
+        "This daemon has no record of the supplied approval.",
+        "Request approval for this action and use the returned approval ID on the same daemon.",
     ),
     "approval_replayed": (
         "The supplied approval was already consumed once and cannot be reused.",
@@ -183,9 +231,56 @@ _ENTRIES: dict[str, tuple[str, str]] = {
     ),
 }
 
+for _reason in ("mcp_message_too_large", "mcp_server_gone", "mcp_output_failed", "mcp_client_shut",
+                "mcp_protocol_unsupported", "mcp_initialize_refused", "mcp_server_cut_off",
+                "mcp_call_abandoned", "mcp_bad_answer", "mcp_session_not_open", "protocol_error"):
+    _ENTRIES[_reason] = _ENTRIES["mcp_client_error"]
+_ENTRIES["mcp_call_timeout"] = _ENTRIES["mcp_server_start_timeout"] = _ENTRIES["call_timeout"]
+_ENTRIES["invalid_argument"] = _ENTRIES["action"] = _ENTRIES["request_invalid"]
+_ENTRIES["address_refused"] = _ENTRIES["mcp_client_refused"]
+for _reason in ("run_unknown", "run_not_owned", "run_connection_mismatch", "run_binding_mismatch"):
+    _ENTRIES[_reason] = (
+        "The daemon could not match this run to the requested plugin and connection.",
+        "Check the active run ID and use the plugin and connection bound to that run.",
+    )
+_ENTRIES["run_faulted"] = (
+    "The connection breaker has stopped this run.",
+    "Review the run failure before starting another run.",
+)
+for _reason in ("host_only", "not_granted", "reserved_capability", "undeclared_failure"):
+    _ENTRIES[_reason] = _ENTRIES["undeclared_capability"]
+for _reason in ("control_char_refused", "disallowed_button", "disallowed_modifier", "disallowed_key",
+                "unexpected_argument"):
+    _ENTRIES[_reason] = _ENTRIES["computer_use_invalid"]
+for _reason in ("host_desktop_failed", "screenshot_invalid", "invalid_screenshot_png"):
+    _ENTRIES[_reason] = _ENTRIES["computer_use_error"]
+for _reason in ("posix_platform_required", "state_dir_missing", "path_refused", "lock_failed", "not_regular",
+                "not_a_directory", "path_mismatch", "flock_unavailable", "state_dir_unavailable"):
+    _ENTRIES[_reason] = _ENTRIES["host_persistence_refused"]
+for _reason in ("effect_amount", "effect_currency", "effect_fields", "effect_kind", "effect_noncanonical",
+                "effect_payload", "effect_scope"):
+    _ENTRIES[_reason] = (
+        "The approval effect does not match the required schema.",
+        "Check all effect fields, including the run, connection, scope, currency, amount and payload.",
+    )
+_ENTRIES["unavailable"] = (
+    "The requested extension service is unavailable.",
+    "Check the reported reason and the service status on this host.",
+)
+_ENTRIES["scope_refused"] = (
+    "The requested extension action was refused.",
+    "Check the refusal reason and the permissions required by this action.",
+)
+_ENTRIES["engine_error"] = (
+    "The extension could not complete the operation.",
+    "Inspect the reported reason and daemon diagnostics before retrying.",
+)
+
 
 def ext_errors(kind: str, reason: str = "") -> list[dict[str, str]]:
     """Return one producer-owned ``errors`` entry for ``control.recovery.render_answer``."""
 
-    entry = _ENTRIES.get(reason) or _ENTRIES.get(kind) or _ENTRIES["plugin_refused"]
+    entry = _ENTRIES.get(reason) if type(reason) is str else None
+    if entry is None:
+        entry = _ENTRIES.get(kind if type(kind) is str else "", _ENTRIES["plugin_refused"])
     return [{"message": entry[0], "recovery": entry[1]}]

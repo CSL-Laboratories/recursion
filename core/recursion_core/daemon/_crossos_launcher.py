@@ -12,6 +12,7 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from recursion_core.child_env import EnvRefused, profile_for
@@ -21,7 +22,7 @@ from recursion_core.hostos.persistence import PersistenceRefused, is_native_win3
 from ._local_endpoint import win32_open_verified_dir
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
 from ._crossos_killtree import TrackedRun, _terminate_tree, spawn_isolated_process
-from ._crossos_proc import close_win32_job
+from ._crossos_proc import close_proc_pipes, close_win32_job
 from ._fleet_launcher import guarded_environment, production_child_environment
 from ._in_process_launcher import _prepare_in_process_context
 from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SEND_TIMEOUT_S, _current, refused
@@ -54,7 +55,15 @@ def private_directory(path: Path) -> Path:
 
 def _output_file(path: Path):
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    return os.fdopen(os.open(path, flags, 0o600), "wb", buffering=0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "wb", buffering=0)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
 
 
 class CrossOSEngineProcess:
@@ -76,23 +85,23 @@ class CrossOSEngineProcess:
         self._stdin_lock = threading.Lock()
         self._stdin_serialize = threading.Lock()
         self._stdin_fd: int | None = None
-        raw_stdin = getattr(process, "stdin", None)
-        if raw_stdin is not None and not getattr(raw_stdin, "closed", True):
-            dup_fd = os.dup(raw_stdin.fileno())
-            with contextlib.suppress(OSError):
-                os.set_inheritable(dup_fd, False)
-            if not is_native_win32() and hasattr(os, "set_blocking"):
-                with contextlib.suppress(OSError, ValueError):
-                    os.set_blocking(dup_fd, False)
-            with contextlib.suppress(OSError, ValueError):
-                raw_stdin.close()
-            self._stdin_fd = dup_fd
         self._stdin_active = 0
         self._win_writer_handle = None
         self._limit = None
         self.fenced = []
         self._reader = threading.Thread(target=self._read, name=f"crossos-stdout-{run_id}", daemon=True)
-        self._reader.start()
+        try:
+            raw_stdin = getattr(process, "stdin", None)
+            if raw_stdin is not None and not getattr(raw_stdin, "closed", True):
+                self._stdin_fd = os.dup(raw_stdin.fileno())
+                if not is_native_win32() and hasattr(os, "set_blocking"):
+                    os.set_blocking(self._stdin_fd, False)
+                raw_stdin.close()
+            self._reader.start()
+        except BaseException:
+            self._closed.set()
+            self.close_stdin()
+            raise
 
     def _put(self, line):
         while not self._closed.is_set():
@@ -130,7 +139,8 @@ class CrossOSEngineProcess:
                 self._lines.put_nowait(_EOF)
             except queue.Full:
                 self._put(_EOF)
-            self._stdout_file.close()
+            with contextlib.suppress(OSError):
+                self._stdout_file.close()
             with contextlib.suppress(OSError):
                 self._process.stdout.close()
 
@@ -232,20 +242,25 @@ class CrossOSEngineProcess:
 
     def _write_win32(self, fd: int, payload: bytes, deadline: float) -> None:
         """Write to a Windows pipe on a worker that owns both its thread handle and the stdin refcount."""
-        import ctypes
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetCurrentThreadId.restype = wintypes.DWORD
-        k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        k32.OpenThread.restype = wintypes.HANDLE
-        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        k32.CloseHandle.restype = wintypes.BOOL
         done = threading.Event()
         err_box: list[BaseException] = []
+        admitted = False
 
         def _worker() -> None:
-            h_thr = k32.OpenThread(0x00100001, False, k32.GetCurrentThreadId()) or None
+            with self._stdin_lock:
+                if not admitted:  # start() raised after spawning but before the handoff.
+                    return
+            h_thr = None
             try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.GetCurrentThreadId.restype = wintypes.DWORD
+                k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                k32.OpenThread.restype = wintypes.HANDLE
+                k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                k32.CloseHandle.restype = wintypes.BOOL
+                h_thr = k32.OpenThread(0x00100001, False, k32.GetCurrentThreadId()) or None
                 with self._stdin_lock:
                     if self._closed.is_set() or self._stdin_closed.is_set():
                         err_box.append(BrokenPipeError(errno.EPIPE, "engine stdin is closed"))
@@ -273,11 +288,14 @@ class CrossOSEngineProcess:
                 self._release_stdin_user()
                 done.set()
 
-        t = threading.Thread(target=_worker, name=f"crossos-stdin-{self.run_id}", daemon=True)
         try:
-            t.start()
+            t = threading.Thread(target=_worker, name=f"crossos-stdin-{self.run_id}", daemon=True)
+            with self._stdin_lock:
+                t.start()
+                admitted = True
         except BaseException:
-            self._release_stdin_user()
+            if not admitted:
+                self._release_stdin_user()
             raise
         timed_out = False
         cancelled = False
@@ -412,8 +430,15 @@ class CrossOSProcessLauncher:
     def __call__(self, argv, *, env, shell=False, **options):
         if shell is not False or options:
             raise refused("launch_option_denied")
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
+        argv = list(argv) if isinstance(argv, list) else None
+        if not argv or not all(type(a) is str and "\0" not in a for a in argv) or not argv[0]:
             raise refused("argv_malformed")
+        if not isinstance(env, Mapping):
+            raise refused("env_malformed")
+        env = dict(env)
+        if any(type(k) is not str or not k or "=" in k or "\0" in k or type(v) is not str or "\0" in v
+               for k, v in env.items()):
+            raise refused("env_malformed")
         ctx = getattr(_current, "ctx", None)
         if ctx is None:
             raise refused("run_context_missing")
@@ -425,25 +450,37 @@ class CrossOSProcessLauncher:
             child_env = self._environment(env)
             exe = self._executable(argv[0], child_env)
             folder = private_directory(self._state / "runs" / ctx.run_id)
-            stdout_file, stderr_file = _output_file(folder / "stdout.jsonl"), _output_file(folder / "stderr.log")
+            stdout_file = _output_file(folder / "stdout.jsonl")
+            stderr_file = _output_file(folder / "stderr.log")
             if ctx.cancelled or self._daemon.closed:
                 raise refused("start_abandoned")
             iso = spawn_isolated_process([exe, *argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=stderr_file, cwd=ctx.working_directory, env=child_env)
-            proc, job, pgid = iso.claim()
-            entry = TrackedRun(run_id=ctx.run_id, cgroup=group, process=proc, job_handle=job,
-                               pgid=pgid, create_time=iso.create_time, job_name=iso.job_name,
-                               capture_stdout=False, on_exit=lambda p=proc.pid: self._starter.release_pid(p))
+            pending = TrackedRun(run_id=ctx.run_id, cgroup=group, create_time=iso.create_time,
+                                 job_name=iso.job_name, capture_stdout=False)
+            proc, pending.job_handle, pgid = iso.claim()
+            entry = pending
+            entry.process, entry.pgid = proc, pgid
+            pid_lock = threading.Lock()
+            tracked_pid = proc.pid
+
+            def release_once():
+                nonlocal tracked_pid
+                with pid_lock:
+                    pid, tracked_pid = tracked_pid, None
+                if pid is not None:
+                    self._starter.release_pid(pid)
+
+            entry.on_exit = release_once
+            self._starter.track_active_pid(proc.pid)
             self._kill_tree.register(entry)
             registered = True
-            self._starter.track_active_pid(proc.pid)
             self._reconciler.record_launch(ctx.run_id, pid=proc.pid, create_time=iso.create_time,
                                            pgid=pgid, cgroup=group, job_name=iso.job_name)
             recorded = True
             process = CrossOSEngineProcess(proc, daemon=self._daemon, run_id=ctx.run_id, cgroup=group,
                                             stdout_file=stdout_file, stderr_file=stderr_file,
                                             max_line_bytes=self._max_line, max_output_bytes=self._max_output)
-            ctx.launches += 1
             if not ctx.launched(group, process):
                 raise refused("start_abandoned")
             return process
@@ -454,11 +491,24 @@ class CrossOSProcessLauncher:
                 if registered:
                     with contextlib.suppress(Exception):
                         self._kill_tree.confirm(group, 1.0)
-                    self._kill_tree.unregister(group, run_id=ctx.run_id)
-                close_win32_job(entry.job_handle)
-                self._starter.release_pid(entry.process.pid if entry.process is not None else iso.process.pid)
+                    with contextlib.suppress(Exception):
+                        self._kill_tree.unregister(group, run_id=ctx.run_id)
+                with entry.io_lock:
+                    job, entry.job_handle = entry.job_handle, None
+                with contextlib.suppress(OSError):
+                    close_win32_job(job)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+                on_exit = entry.on_exit
+                if on_exit is not None:
+                    with contextlib.suppress(Exception):
+                        on_exit()
+                if process is None:
+                    close_proc_pipes(proc)
             elif iso is not None:
                 iso.terminate_and_close()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    iso.process.wait(timeout=1.0)
             if recorded:
                 with contextlib.suppress(Exception):
                     self._reconciler._registry.save_observation(
@@ -469,9 +519,13 @@ class CrossOSProcessLauncher:
             if process is not None:
                 process.close()
             else:
-                for stream in (stdout_file, stderr_file):
+                for stream, name in ((stdout_file, "stdout.jsonl"), (stderr_file, "stderr.log")):
                     if stream is not None:
-                        stream.close()
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                        if iso is None:
+                            with contextlib.suppress(OSError):
+                                (folder / name).unlink()
             if isinstance(exc, (OSError, ValueError, EnvRefused, PersistenceRefused, TransportRefused)):
                 raise refused(f"launch_failed:{exc}") from None
             raise

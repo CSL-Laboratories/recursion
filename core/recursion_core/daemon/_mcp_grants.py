@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import sys
 import threading
 
@@ -32,6 +33,7 @@ LINEAGE_GRANT_FILENAME = "lineage.grant"
 LINEAGE_ARG_FLAG = "--lineage-file"
 GRANT_HEX_LEN = 64
 _LOWER_HEX = frozenset("0123456789abcdef")
+_MAX_ACTIVE_GRANTS = 4096  # Match the local process tracker. Never evict a running caller.
 
 
 def is_valid_grant(value: object) -> bool:
@@ -54,6 +56,10 @@ class RunCallerGrantStore:
         grant = os.urandom(32).hex()
         digest = hashlib.sha256(grant.encode("ascii")).digest()
         with self._lock:
+            if run_id not in self._run_to_digest and len(self._run_to_digest) >= _MAX_ACTIVE_GRANTS:
+                raise ValueError("active_grant_limit")
+            if digest in self._digest_to_run:
+                raise ValueError("duplicate_grant")
             previous = self._run_to_digest.pop(run_id, None)
             if previous is not None:
                 self._digest_to_run.pop(previous, None)
@@ -104,21 +110,57 @@ class RunCallerGrantStore:
             self._digest_to_run.clear()
 
 
-def _norm_compare_path(raw: str) -> str:
-    body = raw[4:] if raw.startswith("\\\\?\\") else raw
-    if (
-        len(body) >= 3
-        and body[0].isascii()
-        and body[0].isalpha()
-        and body[1] == ":"
-        and body[2] in ("\\", "/")
-    ):
-        segs = [p for p in body[3:].replace("\\", "/").split("/") if p and p != "."]
-        norm = f"{body[0].upper()}:/" + "/".join(segs)
-    else:
-        segs = [p for p in body.split("/") if p and p != "."]
-        norm = "/" + "/".join(segs)
-    return norm.casefold() if (os.name == "nt" or sys.platform == "win32") else norm
+def _lineage_parts(raw: str) -> list[str]:
+    from recursion_core.routes._mcp_inject import McpInjectionError
+
+    body = raw.removeprefix("\\\\?\\")
+    windows = not body.startswith("/")
+    parts = body.replace("\\", "/").split("/")
+    if (("\\" in body and "/" in body) or (body != raw and "/" in body)
+            or any(p in ("", ".", "..") for p in parts[1:])):
+        raise McpInjectionError("mcp_lineage_untrusted_path")
+    if windows:
+        parts[0] = parts[0].upper()
+        if os.name == "nt" or sys.platform == "win32":
+            parts = [part.lower() for part in parts]
+    return parts
+
+
+def _check_local_components(path: str) -> None:
+    """Allow trusted POSIX aliases only above the ephemeral directory."""
+    from recursion_core.routes._mcp_inject import McpInjectionError
+
+    if path.startswith("/") != (os.sep == "/"):
+        return  # Foreign path syntax is also checked when constructing launch plans.
+    from pathlib import Path
+
+    leaf = Path(path)
+    bundle = leaf.parent
+    try:
+        for part in (*reversed(leaf.parents), leaf):
+            try:
+                info = part.lstat()
+            except FileNotFoundError:
+                return  # Launch plans can name paths that do not exist yet.
+            if part == leaf or part == bundle or os.name == "nt":
+                expected = stat.S_ISREG if part == leaf else stat.S_ISDIR
+                if not expected(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                    raise McpInjectionError("mcp_lineage_untrusted_path")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            owners = (0, os.geteuid())
+            if not stat.S_ISLNK(info.st_mode) or info.st_uid not in owners:
+                raise McpInjectionError("mcp_lineage_untrusted_path")
+            if sys.platform == "darwin" and str(part) in ("/tmp", "/var") and info.st_uid != 0:
+                raise McpInjectionError("mcp_lineage_untrusted_path")
+            # Follow an already checked parent alias to inspect the directory holding this link.
+            parent_info = part.parent.stat()
+            if (parent_info.st_uid not in owners or parent_info.st_mode & 0o022
+                    or not stat.S_ISDIR(part.stat().st_mode)):
+                raise McpInjectionError("mcp_lineage_untrusted_path")
+    except OSError:
+        raise McpInjectionError("mcp_lineage_untrusted_path") from None
 
 
 def validate_ephemeral_lineage_path(path: object, *, expected_dir: str | None = None) -> str:
@@ -135,22 +177,22 @@ def validate_ephemeral_lineage_path(path: object, *, expected_dir: str | None = 
         raise McpInjectionError("mcp_lineage_untrusted_path") from None
     if checked.startswith("\\\\.\\pipe\\"):
         raise McpInjectionError("mcp_lineage_untrusted_path")
-    parts = [p for p in checked.replace("\\", "/").split("/") if p]
-    if len(parts) < 2 or parts[-1] != LINEAGE_GRANT_FILENAME or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
+    parts = _lineage_parts(checked)
+    raw_parts = checked.replace("\\", "/").split("/")
+    if len(parts) < 3 or raw_parts[-1] != LINEAGE_GRANT_FILENAME or not _EPHEMERAL_DIR_NAME.fullmatch(raw_parts[-2]):
         raise McpInjectionError("mcp_lineage_untrusted_path")
     if expected_dir is not None:
         if type(expected_dir) is not str or not expected_dir:
             raise McpInjectionError("mcp_lineage_untrusted_path")
-        exp_clean = expected_dir.rstrip("/\\")
         try:
-            checked_dir = validate_socket_path(exp_clean)
+            checked_dir = validate_socket_path(expected_dir)
         except McpInjectionError:
             raise McpInjectionError("mcp_lineage_untrusted_path") from None
         if checked_dir.startswith("\\\\.\\pipe\\"):
             raise McpInjectionError("mcp_lineage_untrusted_path")
-        parent_norm = _norm_compare_path(checked).rsplit("/", 1)[0]
-        if parent_norm != _norm_compare_path(checked_dir):
+        if parts[:-1] != _lineage_parts(checked_dir):
             raise McpInjectionError("mcp_lineage_untrusted_path")
+    _check_local_components(checked)
     return checked
 
 
@@ -160,9 +202,13 @@ def read_verified_lineage_grant(path: object) -> str:
     from recursion_core.routes._mcp_inject import McpInjectionError
 
     checked = validate_ephemeral_lineage_path(path)
+    if checked.startswith("/") != (os.sep == "/"):
+        raise McpInjectionError("mcp_lineage_untrusted_path")
     raw = read_verified_ephemeral_file(checked)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1].removesuffix(b"\r")
     try:
-        text = raw.decode("ascii").rstrip("\r\n")
+        text = raw.decode("ascii")
     except UnicodeDecodeError:
         raise McpInjectionError("mcp_lineage_grant_invalid") from None
     if not is_valid_grant(text):

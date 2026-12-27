@@ -15,13 +15,14 @@ Provides thread-safe executors consumed by ``extension_tools.py`` and ``control/
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, BinaryIO
 
 from recursion_core.control.mcp._ext_computer_use import (
@@ -39,6 +40,7 @@ from recursion_core.control.mcp.client import (
     CALL_DEADLINE_S, McpClient, McpClientError, McpServerError, McpSessionEnded,
 )
 from recursion_core.gui import codemode, codemode_bridge, codemode_worker, surface_ir
+from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.plugin_host import polyglot_abi
 
 __all__ = [
@@ -64,6 +66,92 @@ _CHILD_ENV_ALLOW = frozenset({
     "PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP", "TMPDIR",
     "PATHEXT", "LANG", "LC_ALL", "TZ", "PYTHONPATH", "HOME", "USERPROFILE",
 })
+
+
+def _identifier(value: object, limit: int = 128) -> bool:
+    return type(value) is str and 0 < len(value) <= limit and value.isprintable() and bool(value.strip())
+
+
+def _snapshot(params: Any) -> dict[str, Any] | None:
+    """Copy bounded JSON before dispatch. Charge every visit, including repeated containers."""
+    if not isinstance(params, Mapping) or len(params) > MAX_FRAME_BYTES // 4:
+        return None
+    remaining = MAX_FRAME_BYTES
+
+    def visit(value: Any, depth: int) -> Any:
+        nonlocal remaining
+        if depth > 64 or remaining < 1:
+            raise ValueError
+        kind = type(value)
+        if kind is str:
+            if len(value) > remaining:
+                raise ValueError
+            remaining -= len(value.encode("utf-8")) + 2
+            if not value.isprintable() or '"' in value or "\\" in value:
+                remaining -= sum(5 if ord(c) < 32 and c not in "\b\f\n\r\t" else 1
+                                 for c in value if c in '"\\' or ord(c) < 32)
+        elif kind in (dict, list, tuple):
+            if len(value) > remaining:
+                raise ValueError
+            remaining -= max(1, len(value)) + 1
+            if kind is dict:
+                remaining -= len(value)
+                out = {}
+                for key, item in value.items():
+                    if type(key) is not str:
+                        raise ValueError
+                    out[visit(key, depth + 1)] = visit(item, depth + 1)
+                return out
+            return [visit(item, depth + 1) for item in value]
+        elif value is None or kind is bool:
+            remaining -= 5 if value is False else 4
+        elif (kind is int and value.bit_length() <= 14300) or (kind is float and math.isfinite(value)):
+            remaining -= len(str(value))
+        else:
+            raise ValueError
+        return value
+
+    try:
+        data = visit(params if type(params) is dict else dict(params), 0)
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    for key in ("action", "service_action", "plugin_id", "tool_name", "mcp_name", "approval_id",
+                "run_id", "connection", "human"):
+        if key in data and not _identifier(data[key]):
+            return None
+    for key in ("grants", "requested_capabilities"):
+        raw = data.get(key)
+        if type(raw) is str and (len(raw) > 4096 or re.match(r"\s*\[\s*\[", raw)):
+            return None
+    return data if remaining >= 0 else None
+
+
+def _invalid() -> dict[str, Any]:
+    return {"code": "request_invalid", "detail": "expected a bounded JSON object with valid identifiers",
+            "errors": ext_errors("request_invalid")}
+
+
+def _check_binding(data: dict[str, Any]) -> dict[str, Any] | None:
+    effect = data.get("effect")
+    if effect is None:
+        return None
+    if type(effect) is not dict:
+        return _invalid()
+    for key in ("run_id", "connection", "plugin_id"):
+        if key in effect and not _identifier(effect[key]):
+            return _invalid()
+        if key in data and data[key] != effect.get(key):
+            reason = "effect_plugin_mismatch" if key == "plugin_id" else "effect_context_mismatch"
+            return {"code": "scope_refused", "reason": reason, "errors": ext_errors(reason)}
+    payload = effect.get("payload")
+    if type(payload) is dict and "arguments_sha256" in payload:
+        digest = payload["arguments_sha256"]
+        if type(digest) is not str or not re.fullmatch("[0-9a-f]{64}", digest):
+            return {"code": "scope_refused", "reason": "effect_arguments_mismatch",
+                    "errors": ext_errors("effect_arguments_mismatch")}
+    if "amount_minor" in effect and type(effect["amount_minor"]) is not int:
+        return _invalid()
+    return None
 
 
 def _clean_stream(stream: Any) -> None:
@@ -108,6 +196,8 @@ class CodeModeExecutor:
         )
         self._bridge = codemode_bridge.WidgetBridge(self._authority)
         self._host_tools: dict[str, Callable[[dict[str, Any]], Any]] = dict(host_tools or {})
+        if type(max_worker_deadline_s) not in (float, int) or not 0 < max_worker_deadline_s <= threading.TIMEOUT_MAX:
+            raise ValueError("invalid worker deadline")
         self._max_worker_deadline_s = float(max_worker_deadline_s)
         self._allow_worker = bool(allow_worker)
         self._worker: codemode_worker.CodeModeWorker | None = None
@@ -125,7 +215,7 @@ class CodeModeExecutor:
         return self._bridge
 
     def register_host_tool(self, name: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        if type(name) is not str or not name or not callable(handler):
+        if not _identifier(name) or not callable(handler):
             raise ValueError("host tool requires a non-empty name and callable handler")
         if polyglot_abi.is_reserved(name):
             raise polyglot_abi.Refused("host_only", f"{name} is reserved")
@@ -148,10 +238,11 @@ class CodeModeExecutor:
             worker.close()
 
     def run(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
-            return {"code": "request_invalid", "detail": "params must be an object"}
+        params = _snapshot(params)
+        if params is None:
+            return _invalid()
         source = params.get("source")
-        if type(source) is not str or not source:
+        if type(source) is not str or not source or len(source) > codemode.MAX_SOURCE_CHARS:
             return {"code": "request_invalid", "detail": "source must be a non-empty string"}
         inputs = params.get("inputs")
         if inputs is None:
@@ -203,12 +294,8 @@ class CodeModeExecutor:
         run_id = params.get("run_id", "mcp-codemode")
         human = params.get("human", "operator")
         expected_reuse = params.get("expected_reuse", 2)
-        if type(run_id) is not str or not run_id:
-            return {"code": "request_invalid", "detail": "run_id must be a non-empty string"}
-        if type(human) is not str or not human:
-            return {"code": "request_invalid", "detail": "human must be a non-empty string"}
-        if type(expected_reuse) is not int or expected_reuse < 1:
-            return {"code": "request_invalid", "detail": "expected_reuse must be an int >= 1"}
+        if type(expected_reuse) is not int or not 1 <= expected_reuse <= 1000:
+            return {"code": "request_invalid", "detail": "expected_reuse must be an int in [1, 1000]"}
 
         if mode == "worker":
             worker = self._get_worker()
@@ -263,8 +350,16 @@ def validate_server_target(target: AllowlistedMcpServer) -> None:
         raise ValueError("server_id must be a safe ASCII identifier")
     if target.transport not in ("pipe", "stdio"):
         raise ValueError(f"unsafe_transport: unsupported transport {target.transport!r}")
-    if target.max_deadline_s <= 0 or target.max_deadline_s > CALL_DEADLINE_S:
+    if type(target.max_deadline_s) not in (int, float) or not 0 < target.max_deadline_s <= CALL_DEADLINE_S:
         raise ValueError(f"max_deadline_s must be in (0, {CALL_DEADLINE_S}]")
+    if target.allowed_tools is not None and (not isinstance(target.allowed_tools, frozenset)
+                                              or not all(_identifier(t) for t in target.allowed_tools)):
+        raise ValueError("invalid allowed_tools")
+    if target.env_overrides is not None and (not isinstance(target.env_overrides, Mapping) or any(
+        not _identifier(k, 32767) or "=" in k or k.upper() in _DANGEROUS_ENV_KEYS
+        or type(v) is not str or "\0" in v for k, v in target.env_overrides.items()
+    )):
+        raise ValueError("unsafe_transport: invalid environment")
     if target.transport == "pipe":
         if not callable(target.stream_factory):
             raise ValueError("unsafe_transport: pipe transport requires a callable stream_factory")
@@ -290,6 +385,8 @@ class ExternalMcpBridge:
             self.register_server(target)
 
     def register_server(self, target: AllowlistedMcpServer) -> None:
+        if isinstance(target, AllowlistedMcpServer) and isinstance(target.env_overrides, Mapping):
+            target = replace(target, env_overrides=dict(target.env_overrides))
         validate_server_target(target)
         with self._lock:
             self._servers[target.server_id] = target
@@ -347,18 +444,13 @@ class ExternalMcpBridge:
                 if type(env_raw) is not dict:
                     raise ValueError("mcp_config_invalid: env must be an object of strings")
                 env_overrides = {}
-                for ek, ev in env_raw.items():
-                    if type(ek) is not str or type(ev) is not str or not ek or "\x00" in ek or "\x00" in ev:
-                        raise ValueError("mcp_config_invalid: env entries must be NUL-free strings")
-                    if ek.upper() in _DANGEROUS_ENV_KEYS:
-                        raise ValueError(f"unsafe_transport: env key {ek!r} is refused")
-                    env_overrides[ek] = ev
+                env_overrides.update(env_raw)
             target = AllowlistedMcpServer(
                 server_id=item.get("server_id", ""),
                 transport="stdio",
                 command=tuple(cmd),
                 allowed_tools=allowed_tools,
-                max_deadline_s=float(deadline),
+                max_deadline_s=deadline,
                 env_overrides=env_overrides,
             )
             validate_server_target(target)
@@ -390,9 +482,7 @@ class ExternalMcpBridge:
             return instream, outstream, None, (closer if callable(closer) else (lambda: None))
         env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV_ALLOW}
         if target.env_overrides:
-            for key, value in target.env_overrides.items():
-                if type(key) is str and type(value) is str and "\x00" not in key and "\x00" not in value:
-                    env[key] = value
+            env.update(target.env_overrides)
         proc = subprocess.Popen(
             list(target.command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=env, shell=False,
@@ -421,8 +511,9 @@ class ExternalMcpBridge:
         return proc.stdout, proc.stdin, terminate_before_close, tear_down
 
     def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
-            return {"code": "request_invalid", "detail": "params must be an object"}
+        params = _snapshot(params)
+        if params is None:
+            return _invalid()
         if "command" in params or "transport" in params or "url" in params:
             return {
                 "code": "address_refused", "reason": "unsafe_transport",
@@ -430,7 +521,7 @@ class ExternalMcpBridge:
                 "errors": ext_errors("mcp_client_refused", "unsafe_transport"),
             }
         server_id = params.get("server_id")
-        if type(server_id) is not str or not server_id:
+        if type(server_id) is not str or not _ID_RE.fullmatch(server_id):
             return {"code": "request_invalid", "detail": "server_id must be a non-empty string"}
         action = params.get("action", "call_tool")
         if action not in ("call_tool", "list_tools"):
@@ -495,7 +586,7 @@ class ExternalMcpBridge:
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": "call_timeout",
                 "detail": f"external MCP call exceeded absolute deadline ({deadline_s:.3f}s)",
-                "records": list(records), "errors": ext_errors("mcp_client_error"),
+                "records": list(records), "errors": ext_errors("call_timeout"),
             }
 
         def _deadline_reached(exc_code: str = "") -> bool:
@@ -581,15 +672,15 @@ class ExternalMcpBridge:
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": exc.code,
                 "detail": exc.detail or str(exc), "records": list(records),
-                "errors": ext_errors("mcp_client_error"),
+                "errors": ext_errors("mcp_client_error", exc.code),
             }
-        except OSError as exc:
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
             if _deadline_reached():
                 return _timeout_reply()
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": "transport_failed",
                 "detail": f"{type(exc).__name__}: {exc}", "records": list(records),
-                "errors": ext_errors("mcp_client_error"),
+                "errors": ext_errors("transport_failed"),
             }
         finally:
             with deadline_lock:
@@ -669,16 +760,24 @@ class ExtensionRuntime:
                 self.bind_host_persistence(ctrl_hp)
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if not _identifier(method):
+            return _invalid()
         payload: Mapping[str, Any] = {} if params is None else params
         if method == "ext.codemode.run":
             return self.codemode.run(payload)
-        if method == "ext.plugin.call":
-            return self.plugins.call(payload)
         if method == "ext.mcp.call":
             return self.mcp_client.call(payload)
-        if method == "ext.computer_use":
-            return self.computer_use.call(payload)
+        payload = _snapshot(payload)
+        if payload is None:
+            return _invalid()
+        if method in ("ext.plugin.call", "ext.computer_use"):
+            denial = _check_binding(payload)
+            if denial is not None:
+                return denial
+            return (self.plugins if method == "ext.plugin.call" else self.computer_use).call(payload)
         if method == "ext.host.persistence":
+            if "uid" in payload and (type(payload["uid"]) is not int or payload["uid"] < 0):
+                return _invalid()
             return dispatch_host_persistence(payload, status_provider=self._host_persistence_status)
         if method == "ext.tools.list":
             host_tools = ["recursion_ext_computer_use", "recursion_ext_host_persistence"] if self.host_tools_enabled else []

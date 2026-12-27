@@ -19,7 +19,51 @@ from ._state import (
 )
 
 
-_TEMP_NAME = re.compile(r'^\.runs\.sqlite3\.tmp-(\d+)-\d+(?:-wal|-shm|-journal)?$')
+_TEMP_NAME = re.compile(r'\.runs\.sqlite3\.tmp-([1-9][0-9]*)-[0-9]+(?:-wal|-shm|-journal)?')
+# Leave room for escaped non-ASCII text from a 1 MiB control frame plus registry fields.
+_MAX_RECORD_BYTES = 8 * 1024 * 1024
+_BOUNDED_RECORD = (f"CASE WHEN typeof(record)='text' AND length(CAST(record AS BLOB)) "
+                   f"<= {_MAX_RECORD_BYTES} THEN record END")
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate control record field")
+    return obj
+
+
+def _finite_number(text):
+    number = float(text)
+    if not -float("inf") < number < float("inf"):
+        raise ValueError("non-finite control record number")
+    return number
+
+
+def _decode_record(text):
+    if type(text) is not str or len(text) > _MAX_RECORD_BYTES:
+        raise ValueError("invalid or oversized control record")
+    codec = _override("json", json)
+    try:
+        if codec is not json:  # Alternate package codecs have only the loads(text) contract.
+            return codec.loads(text)
+        value = json.loads(text, object_pairs_hook=_unique_object,
+                           parse_float=_finite_number, parse_constant=_finite_number)
+        # Decoder recursion limits differ across Python builds. Use the same depth
+        # bound everywhere and never put all children of a wide array on the stack.
+        stack = [iter((value,))]
+        while stack:
+            for child in stack[-1]:
+                if isinstance(child, (list, dict)):
+                    if len(stack) > 64:
+                        raise ValueError("control record nesting too deep")
+                    stack.append(iter(child.values() if isinstance(child, dict) else child))
+                    break
+            else:
+                stack.pop()
+        return value
+    except RecursionError as exc:
+        raise ValueError("control record nesting too deep") from exc
 
 
 _RUNS_TABLE = (
@@ -79,11 +123,16 @@ class Registry:
         return self.directory / f'.runs.sqlite3.tmp-{os.getpid()}-{threading.get_ident()}'
 
     def _discard(self, tmp: Path):
+        error = None
         for suffix in ('', '-journal', '-wal', '-shm'):
             try:
                 os.unlink(f'{tmp}{suffix}')
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                error = exc
+        if error is not None:
+            raise error
 
     def _sweep_stale_temps(self):
         """Remove temp copies left by a process that no longer exists.
@@ -105,7 +154,7 @@ class Registry:
                 if pid == own or not _override("_pid_is_gone", _pid_is_gone)(pid):
                     continue
                 info = entry.lstat()
-            except (FileNotFoundError, OverflowError):
+            except (OSError, OverflowError):
                 # A malformed temp name may not fit in the OS pid type.
                 continue
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -119,8 +168,7 @@ class Registry:
 
     def _check_file(self, info, *, sidecar=False):
         # A hard link could make sealing or recovery modify another private file.
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or ((self._wal_mode or sidecar) and info.st_nlink != 1)):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise RegistryIntegrityError('torn or partial registry')
 
     def _seal_file(self, entry, info, *, strict=False, sidecar=False):
@@ -174,9 +222,9 @@ class Registry:
     def _open_temp(self):
         tmp = self._temp_path()
         self._discard(tmp)
-        _override("_create_private_file", _create_private_file)(tmp)
         with ExitStack() as cleanup:
             cleanup.callback(self._discard, tmp)
+            _override("_create_private_file", _create_private_file)(tmp)
             dest = _override("sqlite3", sqlite3).connect(tmp, check_same_thread=False, isolation_level=None)
             cleanup.enter_context(closing(dest))
             dest.execute('PRAGMA synchronous=FULL')
@@ -341,8 +389,8 @@ class Registry:
     def _reopen(self, drop_sidecars=False):
         previous = self.db
         if previous is not None:
-            previous.close()
             self.db = None
+            previous.close()
         if drop_sidecars:
             self._drop_live_sidecars()
         sql = _override("sqlite3", sqlite3)
@@ -394,6 +442,8 @@ class Registry:
             if self._wal_mode:
                 self._reopen_wal()
             else:
+                self._check_file(self.path.lstat())
+                self._seal_sidecars(self.path)
                 self._reopen()
                 self._seal_files()
         except BaseException as exc:
@@ -408,8 +458,7 @@ class Registry:
             raise RuntimeError('Registry closed')
         if self.db is None:
             self._require_dir_durable()
-            if self._wal_mode:
-                self._assert_sound(self.path)
+            self._assert_sound(self.path)
             self._open_reader()
         elif self._wal_mode:
             self._sync_wal()
@@ -509,10 +558,12 @@ class Registry:
                 self._require_dir_durable()
                 self._open_reader()
             except BaseException:
-                if dest is not None:
-                    dest.close()
-                if not published:
-                    self._discard(tmp)
+                try:
+                    if dest is not None:
+                        dest.close()
+                finally:
+                    if not published:
+                        self._discard(tmp)
                 raise
 
     def add(self, run_id, boot_id):
@@ -577,8 +628,9 @@ class Registry:
     def control_put(self, run_id, document):
         if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
-        if not isinstance(document, str):
-            raise ValueError('control record must be a JSON string')
+        if (type(document) is not str or len(document) > _MAX_RECORD_BYTES
+                or len(document.encode("utf-8")) > _MAX_RECORD_BYTES):
+            raise ValueError('control record must be a bounded JSON string')
         with self.lock:
             with self._write() as db:
                 if not self._control_table_ready:
@@ -593,7 +645,10 @@ class Registry:
             self._ensure_open()
             if not self._has_control_table():
                 return []
-            return self.db.execute('SELECT run_id, record FROM control_runs ORDER BY run_id').fetchall()
+            rows = self.db.execute(f'SELECT run_id, {_BOUNDED_RECORD} FROM control_runs ORDER BY run_id').fetchall()
+        for _, text in rows:
+            _decode_record(text)  # The adapter checks row identity and Stop attestation.
+        return rows
 
     def control_identity(self, run_id):
         """``(recorded, cgroup)`` for ``run_id``, from one read: whether a control record exists at
@@ -601,18 +656,13 @@ class Registry:
 
         A record that cannot be read as one raises ValueError: that is not "no cgroup".
         """
-        with self.lock:
-            self._ensure_open()
-            if not self._has_control_table():
-                return False, None
-            row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
-        if row is None:
+        record = self.control_document(run_id)
+        if record is None:
             return False, None
-        record = _override("json", json).loads(row[0])
-        group = record.get('cgroup') if isinstance(record, dict) else False
+        group = record.get('cgroup')
         if group is None or group == '':
             return True, None
-        if not isinstance(group, str):
+        if not isinstance(group, str) or not group.isprintable() or '..' in group.replace('\\', '/').split('/'):
             raise ValueError('control record carries no readable cgroup')
         return True, group
 
@@ -632,10 +682,10 @@ class Registry:
             self._ensure_open()
             if not self._has_control_table():
                 return None
-            row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
+            row = self.db.execute(f'SELECT {_BOUNDED_RECORD} FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             return None
-        record = _override("json", json).loads(row[0])
+        record = _decode_record(row[0])
         if not isinstance(record, dict):
             raise ValueError('control record is not an object')
         return record

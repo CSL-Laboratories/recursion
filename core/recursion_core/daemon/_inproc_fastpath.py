@@ -67,11 +67,15 @@ class _DeferredStdoutBuffer:
             self._chunks.append(raw)
             self.pending_bytes += len(raw)
             tail = self._tail
-            tail += raw
-            excess = len(tail) - self._tail_cap
-            if excess > 0:
-                self._tail_aligned_start = tail[excess - 1] == 0x0A
-                del tail[:excess]
+            if len(raw) > self._tail_cap:
+                self._tail_aligned_start = raw[-self._tail_cap - 1] == 0x0A
+                tail[:] = raw[-self._tail_cap:]
+            else:
+                excess = len(tail) + len(raw) - self._tail_cap
+                if excess > 0:
+                    self._tail_aligned_start = tail[excess - 1] == 0x0A
+                    del tail[:excess]
+                tail += raw
             self.written += len(raw)
             return True
 
@@ -187,7 +191,10 @@ def _posix_write_stdout(run_dir_str: str, payload: bytes) -> bool:
             return False  # foreign owner or group/other access: refuse before writing
         if os.name != "nt" and hasattr(os, "set_blocking"): os.set_blocking(fd, True)
         view = memoryview(payload)
-        while view: view = view[os.write(fd, view):]
+        while view:
+            written = os.write(fd, view)
+            if written <= 0: return False
+            view = view[written:]
         return True
     finally: os.close(fd)
 
@@ -310,13 +317,21 @@ class _CoalescedStdoutFlusher:
         """Append each run's bytes; the caller holds ``_write_lock`` and counted ``batch`` in flight."""
         results: list[tuple[str, bool]] = []
         try:
-            for key, entry in batch.items():
-                results.append((key, self._write_one(key, bytes(entry[0]), retired=False)))
-            with self._cond:  # out of flight before its callback: finalize_run pins after it or not at all
-                for key in batch: self._in_flight_keys.pop(key, None)
-                done = [(key, ok and not self._is_failed_locked(key), batch[key][2])  # once its last bytes land
-                        for key, ok in results if not ok or key not in self._pending]
-            self._notify_flushed(done)
+            try:
+                for key, entry in batch.items():
+                    results.append((key, self._write_one(key, bytes(entry[0]), retired=False)))
+            finally:
+                # An interrupted batch is no longer queued. Account for every unwritten
+                # key before advancing the drain barrier, including the interrupted write.
+                with self._cond:
+                    if len(results) < len(batch):
+                        for key in itertools.islice(batch, len(results), None):
+                            self._mark_failed_locked(key)
+                            results.append((key, False))
+                    for key in batch: self._in_flight_keys.pop(key, None)
+                    done = [(key, ok and not self._is_failed_locked(key), batch[key][2])
+                            for key, ok in results if not ok or key not in self._pending]
+                self._notify_flushed(done)
         finally:
             with self._cond:  # _done_seq moves only after on_flushed: drain() also covers the cache
                 for key, ok in results:  # finalized mid-write: retired only once on_flushed invalidated its tail
@@ -368,9 +383,10 @@ class _CoalescedStdoutFlusher:
 
     def _ensure_worker_locked(self) -> bool:
         if self._thread is None:
-            worker = threading.Thread(target=self._run, name="inproc-stdout-flush", daemon=True)
-            try: worker.start()
-            except RuntimeError: return False
+            try:
+                worker = threading.Thread(target=self._run, name="inproc-stdout-flush", daemon=True)
+                worker.start()
+            except (RuntimeError, OSError): return False
             self._thread = worker
         return True
 
@@ -382,6 +398,15 @@ class _CoalescedStdoutFlusher:
                     or now >= self._next_deadline_locked())
 
     def _run(self) -> None:
+        try:
+            self._run_batches()
+        finally:
+            with self._cond:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    self._cond.notify_all()
+
+    def _run_batches(self) -> None:
         try:
             from ._win32_qos import apply_win32_worker_qos
             apply_win32_worker_qos(elevate_priority=False)

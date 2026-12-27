@@ -448,6 +448,7 @@ jobs:
                  "blake3": lambda: ext.blake3_hash(buf), "ed25519": lambda: ext.ed25519_verify_strict(KEY, b"", SIG),
                  "ring_rt": lambda: (ring.push(2, raw), ring.pop())}
           if hasattr(ext, "jcs_verify_and_hash"): ops["jcs_verify_and_hash"] = lambda: ext.jcs_verify_and_hash(raw)
+          ITERS = {"card": 20000, "crc32c": 120000, "blake3": 25000, "ed25519": 8000, "ring_rt": 150000, "jcs_verify_and_hash": 120000}
           def hot():
               assert canonical(parse(raw)) == raw and wire.crc32c_masked(raw) > 0
               ring.push(2, raw); assert ring.pop().payload == raw
@@ -459,13 +460,13 @@ jobs:
               return int(next(line.split()[1] for line in out.read_text().splitlines() if line.startswith("summary:")))
           def test_hot(benchmark):
               assert benchmark(hot) == raw
-              counts = {name: ir(name, {"card": 2000, "crc32c": 10000, "blake3": 2000, "ed25519": 1600, "ring_rt": 12000, "jcs_verify_and_hash": 10000}.get(name, 200)) - ir(name, 0) for name in ops}
+              counts = {name: ir(name, ITERS.get(name, 200)) - ir(name, 0) for name in ops}
               assert all(delta_ir > 0 for delta_ir in counts.values()), counts
               Path("ops.json").write_text(json.dumps(counts))
           if __name__ == "__main__" and len(sys.argv) == 3:
-              fn = ops[sys.argv[1]]
-              fn()  # Warm both processes once before subtracting the zero-iteration baseline.
-              for _ in range(int(sys.argv[2])): fn()
+              op, n = sys.argv[1], int(sys.argv[2]); fn = ops[op]; warm = fn()
+              for _ in range(n): fn()
+              if op == "ring_rt": s, f = fn(); assert isinstance(s, int) and s >= warm[0] + n + 1 and f is not None and f.seq == s and f.payload == raw
           elif __name__ == "__main__":
               assert hot() == raw; signal.alarm(30); os.write(1, b"ready\n")
               while not os.path.exists(sys.argv[1]): time.sleep(0.01)

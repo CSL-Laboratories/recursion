@@ -128,19 +128,15 @@ jobs:
           import ast, hashlib, os, re, subprocess, sys
           from collections import Counter
           from pathlib import Path
-
           def git(*args):
               return subprocess.check_output(["git", "-c", "core.longpaths=true", *args])
-
           def emit(active):
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
                   print("wave3b_active=" + active, file=out)
-
           def skip():
               print("SKIP_NON_WAVE3B")
               emit("false")
               sys.exit(0)
-
           # 0. N4 keeps unrelated requests and queue entries out of the gates.
           event = os.environ["GITHUB_EVENT_NAME"]
           ref = os.environ["WAVE3B_PR_REF"]
@@ -149,9 +145,12 @@ jobs:
           temp = Path(os.environ["RUNNER_TEMP"])
           anchor = os.environ["WAVE3B_ANCHOR"]
           base = os.environ["WAVE3B_DIFF_BASE"]
+          if event == "pull_request" and subprocess.run(
+              ["git", "rev-parse", "--verify", "-q", "HEAD^2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          ).returncode == 0:
+              base = git("rev-parse", "HEAD^1").decode().strip()
           raw = (temp / "wave3b.manifest").read_bytes()
           diff = set(git("diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD").decode().split("\0")[:-1])
-
           # 1. Authenticate the complete, disjoint ownership table.
           git("merge-base", "--is-ancestor", anchor, "HEAD")
           assert hashlib.sha256(raw).hexdigest() == os.environ["WAVE3B_MANIFEST_SHA256"]
@@ -161,7 +160,6 @@ jobs:
           assert len(rows) == len({p for _, _, p in rows}) == 79
           assert Counter(pr for pr, _, _ in rows) == counts
           assert all(op in ("A", "M", "M?") for _, op, _ in rows)
-
           # 2. Accept dotted or compact wave branch names. Queue refs carry no PR name.
           owned = {pr: {p for lane, _, p in rows if lane == pr} for pr in counts}
           if ref:
@@ -318,7 +316,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$PY_VERSION" == 3.14t ]]; then unset PYTHON_GIL; python -B -c 'import sys; assert sys._is_gil_enabled() is False'; fi
-          git diff --quiet "$WAVE3B_DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
+          DIFF_BASE="$WAVE3B_DIFF_BASE"
+          if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          git diff --quiet "$DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
       - name: AT-W32C-01..12 and existing regression suites
         env:
           PYTHONPATH: core

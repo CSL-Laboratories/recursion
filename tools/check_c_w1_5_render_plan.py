@@ -251,7 +251,7 @@ def self_test() -> bool:
 
 
 def interpreter_flags() -> list:
-    flags = ["-B", "-W", "error::ResourceWarning"]
+    flags = ["-B", "-X", "utf8", "-W", "error::ResourceWarning"]
     if sysconfig.get_config_var("Py_GIL_DISABLED") and hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
         flags += ["-X", "gil=0"]
     return flags
@@ -261,12 +261,11 @@ def run_tests(copy_core: pathlib.Path, tests: tuple) -> tuple:
     import subprocess  # only the runner starts children
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
-    env["PYTHONPATH"] = str(copy_core)
-    env["NO_COLOR"] = "1"
+    env.update(PYTHONPATH=str(copy_core), PYTHONIOENCODING="utf-8", PYTHON_COLORS="0", NO_COLOR="1")
     done = subprocess.run([sys.executable, *interpreter_flags(), "-m", "unittest", "-v", *tests],
-                          capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core),
-                          check=False)
-    return done.returncode, done.stdout + done.stderr
+                          capture_output=True, text=True, encoding="utf-8", errors="strict",
+                          timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core), check=False)
+    return done.returncode, done.stdout, done.stderr
 
 
 def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple:
@@ -278,11 +277,13 @@ def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple:
         target.write_bytes(mutate(original.decode("utf-8"), old, new).encode("utf-8"))
         for cache in target.parent.glob("__pycache__"):
             shutil.rmtree(cache, ignore_errors=True)
-        returncode, report = run_tests(copy_core, tests)
+        returncode, stdout, report = run_tests(copy_core, tests)
     finally:
         target.write_bytes(original)
     if target.read_bytes() != original:
         raise SystemExit(f"CW15: {ident}: the copy of {PLAN} was not restored")
+    if stdout:
+        return "INVALID", "unexpected stdout"
     return classify(returncode, report, tests)
 
 
@@ -310,7 +311,7 @@ def main(argv) -> int:
             target = "all eight named tests" if mutant is CONTROL else mutant[3].rsplit(".", 1)[1]
             print(f"{mutant[0]:<9} {verdict:<9} {mutant[4]} -> {target}: {reason}")
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch)
     after = tree_digest()
     killed = sum(1 for mutant in MUTANTS if results.get(mutant[0]) == "KILLED")
     control_ok = results.get(CONTROL[0]) == "SURVIVED"

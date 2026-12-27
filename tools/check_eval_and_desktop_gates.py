@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Standalone repository checks. Run with --all, or select one or more gates.
+
+Both manifests name paths relative to eval/. The frozen gate checks LF content
+and reports raw drift separately. The eval gate still runs tests_frozen.py
+with its original raw-byte assertion. Filters only affect eval file selection.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import py_compile
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+if os.name == "nt":
+    import ctypes
+    from ctypes.wintypes import DWORD, HANDLE
+
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    JobObjectExtendedLimitInformation = 9
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", DWORD),
+            ("SchedulingClass", DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    # Configure these once, before any desktop worker threads start.
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.restype = HANDLE
+    kernel32.SetInformationJobObject.argtypes = (HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD)
+    kernel32.AssignProcessToJobObject.argtypes = (HANDLE, HANDLE)
+    kernel32.TerminateJobObject.argtypes = (HANDLE, ctypes.c_uint)
+    kernel32.CloseHandle.argtypes = (HANDLE,)
+
+ROOT = Path(__file__).resolve().parents[1]
+MAX_OUTPUT_BYTES = 262_144
+# Pin membership independently of the digests. A truncated manifest must fail.
+MANIFESTS = {
+    "eval/FROZEN.sha256": ("PROTOCOL.md", "analyze.py", "passk.py"),
+    "eval/competition/FROZEN.sha256": (
+        "competition/COMPETITION-PROTOCOL.md",
+        "competition/attribution.py",
+        "competition/receipt.py",
+        "competition/supervisor.py",
+        "scorecard/stats.py",
+    ),
+}
+PATTERNS = {
+    "compile": ("eval/**/*.py", "desktop/tests/*.py"),
+    "desktop": ("desktop/tests/check_*.py",),
+    "eval": ("eval/tests/tests_*.py",),
+    "check-c": ("tools/check_c_*.py",),
+}
+
+
+def gil_enabled() -> bool:
+    # CPython before 3.13 has no runtime switch.
+    probe = getattr(sys, "_is_gil_enabled", None)
+    return probe() if probe is not None else True
+
+
+def python_command() -> list[str]:
+    flags = [] if gil_enabled() else ["-X", "gil=0"]
+    return [sys.executable, *flags, "-X", "utf8", "-B"]
+
+
+def discover(root: Path, gate: str) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for pattern in PATTERNS[gate]
+                  for p in root.glob(pattern) if p.is_file())
+
+
+def result(path, status, start=None, **details):
+    duration = 0.0 if start is None else round(time.perf_counter() - start, 6)
+    return dict(path=path, status=status, duration_s=duration, **details)
+
+
+def verify_file(root, manifest, name, expected, strict):
+    start = time.perf_counter()
+    rel = "eval/" + name
+    path = root / rel
+    try:
+        if not path.resolve().is_relative_to((root / "eval").resolve()):
+            raise ValueError("path outside eval")
+        raw = path.read_bytes()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return result(rel, "failed", start, manifest=manifest, reason=str(exc))
+    raw_hash = hashlib.sha256(raw).hexdigest()
+    lf_hash = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    drift = raw_hash != lf_hash
+    reason = ""
+    if lf_hash != expected:
+        reason = f"LF SHA-256 mismatch: expected {expected}, got {lf_hash}"
+    elif strict and drift:
+        reason = "raw bytes contain CRLF"
+    return result(rel, "failed" if reason else "passed", start, manifest=manifest,
+                  raw_sha256=raw_hash, lf_sha256=lf_hash, expected_sha256=expected,
+                  crlf_drift=drift, reason=reason)
+
+
+def verify_frozen(root: Path, strict: bool = False) -> list[dict]:
+    rows = []
+    for manifest, required in MANIFESTS.items():
+        try:
+            lines = (root / manifest).read_bytes().decode("ascii").splitlines()
+        except (OSError, UnicodeError) as exc:
+            rows.append(result(manifest, "failed", reason=str(exc)))
+            continue
+        seen = set()
+        for number, line in enumerate(lines, 1):
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"([0-9a-f]{64})  ([^\s\\:]+)", line)
+            if not match:
+                rows.append(result(manifest, "failed", reason=f"invalid entry on line {number}"))
+                continue
+            digest, name = match.groups()
+            if name not in required:
+                rows.append(result(manifest, "failed", reason=f"unexpected entry: {name}"))
+                continue
+            if name in seen:
+                rows.append(result(manifest, "failed", reason=f"duplicate entry: {name}"))
+                continue
+            seen.add(name)
+            rows.append(verify_file(root, manifest, name, digest, strict))
+        for name in sorted(set(required) - seen):
+            rows.append(result("eval/" + name, "failed", manifest=manifest,
+                               reason=f"missing entry in {manifest}"))
+    return rows
+
+
+def compile_files(root, paths):
+    rows = []
+    # -B alone does not stop py_compile from writing into the checkout.
+    with tempfile.TemporaryDirectory() as scratch:
+        for i, path in enumerate(paths):
+            start = time.perf_counter()
+            try:
+                py_compile.compile(str(root / path), cfile=str(Path(scratch) / f"{i}.pyc"),
+                                   dfile=path, doraise=True)
+            except (py_compile.PyCompileError, OSError, ValueError) as exc:
+                rows.append(result(path, "failed", start, reason=str(exc)))
+            else:
+                rows.append(result(path, "passed", start))
+    return rows
+
+
+def windows_job(proc):
+    """Close the job to reap any descendants that outlive the test process."""
+    if os.name != "nt":
+        return None
+    job = kernel32.CreateJobObjectW(None, None)
+    if job:
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        configured = kernel32.SetInformationJobObject(
+            job, JobObjectExtendedLimitInformation, ctypes.byref(limits), ctypes.sizeof(limits))
+        # CPython owns the process handle. Only the job handle belongs to us.
+        if configured and kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            return job
+        kernel32.CloseHandle(job)
+    # An enclosing Windows job can disallow nested jobs.
+    return None
+
+
+_PROC_ROOT = "/proc"
+_DEAD_PROC_STATES = frozenset({"Z", "X", "x"})
+
+
+def _proc_stat(path):
+    """Parse (state, pgrp, num_threads) from Linux /proc/<pid>/stat, or None."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    end = raw.rfind(b")")
+    if end < 0:
+        return None
+    fields = raw[end + 1:].split()
+    if len(fields) < 3:
+        return None
+    try:
+        state = fields[0].decode("ascii")
+        pgrp = int(fields[2])
+        threads = int(fields[17]) if len(fields) > 17 else 1
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return state, pgrp, threads
+
+
+def _pid_could_be_in_group(pid, pgid, *, use_getpgid):
+    if not use_getpgid:
+        return True
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return True
+    try:
+        member_pgid = getpgid(pid)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return type(member_pgid) is not int or member_pgid == pgid
+
+
+def _group_has_live_members(pgid, proc_root=None):
+    """Return whether POSIX process group pgid still has a non-zombie member."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    root = _PROC_ROOT if proc_root is None else proc_root
+    use_getpgid = proc_root is None
+    try:
+        with os.scandir(root) as entries:
+            saw_member = False
+            for entry in entries:
+                if not (entry.name.isascii() and entry.name.isdigit()):
+                    continue
+                parsed = _proc_stat(Path(entry.path, "stat"))
+                if parsed is None:
+                    if _pid_could_be_in_group(int(entry.name), pgid, use_getpgid=use_getpgid):
+                        return True
+                    continue
+                state, member_pgid, threads = parsed
+                if member_pgid != pgid:
+                    continue
+                saw_member = True
+                if state not in _DEAD_PROC_STATES or threads > 1:
+                    return True
+    except OSError:
+        return True
+    return not saw_member
+
+
+def _wait_for_group_exit(pgid, deadline, *, allow_zombies=False):
+    """Return whether POSIX process group pgid exited by deadline."""
+    while True:
+        if allow_zombies:
+            if not _group_has_live_members(pgid):
+                return True
+        else:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _stop_posix_group(proc):
+    deadline = time.monotonic() + 0.5
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.wait(timeout=5)
+        return
+
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        # Descendants can outlive the group leader and ignore SIGTERM.
+        if _wait_for_group_exit(proc.pid, deadline):
+            return
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if proc.returncode is None:
+        proc.wait(timeout=5)
+    if not _wait_for_group_exit(proc.pid, time.monotonic() + 5, allow_zombies=True):
+        raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
+
+
+def stop_tree(proc, job=None):
+    """Stop the group, allowing POSIX tests a short grace period to exit."""
+    try:
+        if os.name != "nt":
+            return _stop_posix_group(proc)
+        if not job or not kernel32.TerminateJobObject(job, 1):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=5, check=True)
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        if os.name == "nt" or proc.returncode is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
+
+
+def child_args(root, gate, path):
+    if gate not in ("eval", "desktop"):
+        return [path]
+    # Without a script entry point (e.g. tests_run_boundaries.py), use discovery.
+    for node in ast.parse((root / path).read_bytes(), filename=path).body:
+        match node:
+            case ast.If(test=ast.Compare(left=ast.Name(id="__name__"), ops=[ast.Eq()],
+                                         comparators=[ast.Constant(value="__main__")])):
+                return [path]
+    return ["-m", "unittest", "discover", "-s", Path(path).parent.as_posix(), "-p", Path(path).name]
+
+
+def run_file(root, gate, path, timeout):
+    start = time.perf_counter()
+    spawn = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
+    proc = None
+    reason = cleanup_error = output = ""
+    truncated = False
+    try:
+        argv = python_command() + child_args(root, gate, path)
+        # Keep AF_UNIX socket paths short and collect even unremoved mkdtemp
+        # directories left by the desktop checks. Never mutate os.environ.
+        base = "/tmp" if sys.platform == "darwin" else None
+        with tempfile.TemporaryDirectory(prefix="g-", dir=base) as scratch:
+            env = dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
+                       PYTHONPATH="core" if gate == "desktop" else ".",
+                       PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+            # A grandchild inheriting a pipe must not hold communicate() open.
+            with tempfile.TemporaryFile(dir=scratch) as log:
+                proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT, **spawn)
+                job = None
+                try:
+                    job = windows_job(proc)
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    reason = f"timeout after {timeout:g}s"
+                finally:
+                    try:
+                        if proc.returncode is None:
+                            stop_tree(proc, job)
+                    except Exception as exc:
+                        # Preserve the original failure and the child's diagnostics.
+                        cleanup_error = str(exc) or type(exc).__name__
+                    finally:
+                        if job:
+                            kernel32.CloseHandle(job)
+                log.seek(0)
+                raw = log.read(MAX_OUTPUT_BYTES + 1)
+                truncated = len(raw) > MAX_OUTPUT_BYTES
+                output = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").replace("\r\n", "\n")
+    except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
+        if reason:
+            cleanup_error = f"{cleanup_error}; {exc}" if cleanup_error else str(exc)
+        else:
+            reason = str(exc)
+    returncode = proc.returncode if proc is not None else None
+    if returncode and not reason:
+        reason = f"exit {returncode}"
+    if gate in ("eval", "desktop") and not reason:
+        collected = re.search(r"(?m)^Ran [1-9]\d* tests? in ", output)
+        if not collected or re.search(r"(?m)^Ran 0 tests in ", output):
+            reason = "no tests collected"
+    return result(path, "failed" if reason or cleanup_error else "passed", start,
+                  returncode=returncode, output=output, truncated=truncated,
+                  reason=reason, cleanup_error=cleanup_error)
+
+
+def eval_skip(path, filters, platform_safe):
+    """Determine exclusions before launch. Never reclassify a failed process."""
+    name = Path(path).name
+    if filters and not any(f in name or fnmatch.fnmatchcase(name, f) for f in filters):
+        return "excluded by --eval-filter"
+    if platform_safe:
+        if sys.platform != "linux" and name in {"tests_runner.py", "tests_review_3.py"}:
+            return "--platform-safe: requires Linux /proc"
+        if os.name == "nt" and name in {
+            "tests_answer_431.py", "tests_devset.py", "tests_harvest.py",
+            "tests_heldout.py", "tests_review_1.py", "tests_review_2.py", "tests_review_4.py",
+            "tests_round_6.py", "tests_round_7.py", "tests_scratch.py", "tests_tracked_ignored.py",
+        }:
+            return "--platform-safe: requires POSIX scratch directories, links or signals"
+    return ""
+
+
+def run_gate(root, gate, args):
+    if gate == "frozen":
+        return verify_frozen(root, args.strict_raw_lf)
+    paths = discover(root, gate)
+    if gate == "compile":
+        return compile_files(root, paths)
+
+    def check(path):
+        if gate == "eval":
+            reason = eval_skip(path, args.eval_filter, args.platform_safe)
+            if reason:
+                return result(path, "skipped", reason=reason)
+        return run_file(root, gate, path, args.timeout)
+
+    if gate == "desktop":
+        # Independent fixtures. map preserves sorted discovery order.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            return list(pool.map(check, paths))
+    return [check(path) for path in paths]
+
+
+def summarize(rows):
+    counts = {status: sum(row["status"] == status for row in rows)
+              for status in ("passed", "failed", "skipped")}
+    error = ""
+    if not rows:
+        error = "no files discovered"
+    elif counts["skipped"] == len(rows):
+        error = "no files selected"
+    return dict(total=len(rows), **counts, files=rows, error=error)
+
+
+def report(root, args):
+    gates = {}
+    for name in ("frozen", *PATTERNS):
+        requested = getattr(args, name.replace("-", "_"))
+        if requested or (args.all and (name != "check-c" or args.include_check_c)):
+            try:
+                gates[name] = summarize(run_gate(root, name, args))
+            except OSError as exc:
+                gates[name] = summarize([])
+                gates[name]["error"] = str(exc)
+    drift = sorted(row["path"] for row in gates.get("frozen", {}).get("files", [])
+                   if row.get("crlf_drift"))
+    passed = all(not (g["failed"] or g["error"]) for g in gates.values())
+    return dict(python=platform.python_version(), gil_enabled=gil_enabled(), platform=sys.platform,
+                gates=gates, crlf_drift=drift, passed=passed)
+
+
+def format_report(summary):
+    yield f"Python {summary['python']} {summary['platform']} gil_enabled={summary['gil_enabled']}"
+    for name, gate in summary["gates"].items():
+        yield f"{name}: {gate['passed']} passed, {gate['failed']} failed, {gate['skipped']} skipped"
+        if gate["error"]:
+            yield gate["error"]
+        for row in gate["files"]:
+            line = f"  {row['status']} {row['path']} ({row['duration_s']:.3f}s)"
+            yield f"{line} {row.get('reason', '')}".rstrip()
+            if row.get("cleanup_error"):
+                yield f"    cleanup failed: {row['cleanup_error']}"
+            if row["status"] == "failed" and row.get("output"):
+                yield row["output"].rstrip()
+            if row.get("truncated"):
+                yield f"    output truncated at {MAX_OUTPUT_BYTES} bytes"
+    if "frozen" in summary["gates"]:
+        yield "crlf_drift: " + json.dumps(summary["crlf_drift"])
+    yield "PASS" if summary["passed"] else "FAIL"
+
+
+def main(argv=None, *, root=ROOT, stdout=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for name in ("frozen", *PATTERNS):
+        parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--all", action="store_true", help="frozen, compile, desktop and eval")
+    parser.add_argument("--include-check-c", action="store_true", help="add campaigns to --all")
+    parser.add_argument("--strict-raw-lf", action="store_true", help="fail frozen checks on CRLF")
+    parser.add_argument("--eval-filter", action="append", metavar="PATTERN",
+                        help="eval filename substring or shell glob, repeat for alternatives")
+    parser.add_argument("--platform-safe", action="store_true",
+                        help="list and skip incompatible eval files before launching")
+    parser.add_argument("--timeout", type=float, default=180, help="seconds per subprocess (default 180)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if not (args.all or args.frozen or args.compile or args.desktop or args.eval or args.check_c):
+        parser.error("select at least one gate or --all")
+    if args.include_check_c and not args.all:
+        parser.error("--include-check-c requires --all")
+    if (args.eval_filter or args.platform_safe) and not (args.eval or args.all):
+        parser.error("eval options require --eval or --all")
+    if args.strict_raw_lf and not (args.frozen or args.all):
+        parser.error("--strict-raw-lf requires --frozen or --all")
+    if not 0 < args.timeout <= 86400:
+        parser.error("--timeout must be positive and at most 86400 seconds")
+    summary = report(root, args)
+    output = json.dumps(summary, sort_keys=True) if args.json else "\n".join(format_report(summary))
+    print(output, file=stdout)
+    return 0 if summary["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

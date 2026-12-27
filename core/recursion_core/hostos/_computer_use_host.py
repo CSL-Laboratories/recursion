@@ -333,39 +333,37 @@ class HostDesktopBackend:
         cap = MAX_SCREENSHOT_BYTES if max_bytes is None else max(0, int(max_bytes))
         deadline = time.monotonic() + self._timeout_s
         timed_out = threading.Event()
-        try:
-            proc = subprocess.Popen(
-                argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-        except OSError as exc:
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            with contextlib.suppress(OSError, ValueError):
-                while proc.stderr.read(4096):
-                    pass
 
         def _on_timeout() -> None:
             timed_out.set()
             with contextlib.suppress(OSError):
                 proc.kill()
 
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-        timer = threading.Timer(self._timeout_s, _on_timeout)
-        timer.daemon = True
-        timer.start()
-        buf = bytearray()
+        timer = None
         try:
+            proc = subprocess.Popen(
+                argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except OSError as exc:
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
+        try:
+            timer = threading.Timer(self._timeout_s, _on_timeout)
+            timer.daemon = True
+            timer.start()
+            buf = bytearray()
             if proc.stdout is None:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop stdout pipe unavailable")
+            # A descendant can keep the pipe open even after the timer kills the direct child.
+            os.set_blocking(proc.stdout.fileno(), False)
             while True:
                 if timed_out.is_set() or time.monotonic() >= deadline:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop tool timed out")
                 want = min(_STREAM_CHUNK_BYTES, (cap + 1) - len(buf))
                 chunk = proc.stdout.read(want)
+                if chunk is None:  # no bytes yet on the unbuffered, nonblocking pipe
+                    timed_out.wait(min(0.01, max(0.0, deadline - time.monotonic())))
+                    continue
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -382,17 +380,16 @@ class HostDesktopBackend:
                 raise ComputerUseError("engine_error", "host_desktop_failed", f"tool exited {rc}")
             return bytes(buf)
         finally:
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.kill()
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=2.0)
-            err_thread.join(timeout=1.0)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
 
     @staticmethod
     def _build_xdotool_argv(xdotool: str, action: str, arguments: Mapping[str, Any]) -> list[str]:

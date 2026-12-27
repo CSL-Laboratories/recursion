@@ -409,10 +409,18 @@ def canonical_text(value, depth: int = 0) -> str:
     raise NoCanonicalText('type')
 
 
-# The command_id of SPINE's control records (``common.v1.json``, ``$defs/command_id``, in the schema drafts that
-# are not on master yet), and the grammar the event store checks for a receipt key (events/db.py): a test holds
-# the two copies equal. ASCII only and matched whole, so no line end, NUL or DEL passes.
+# Same whole-string receipt key as common.v1 and events/db.py.
 _COMMAND_ID = re.compile(r'[A-Za-z0-9._:-]{8,128}')
+
+
+def _snapshot(value):
+    if isinstance(value, Mapping):
+        return {key: _snapshot(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot(item) for item in value)
+    return value
 
 
 def payload_digest(params: dict) -> str:
@@ -563,12 +571,7 @@ class MethodTable:
 
     # -- dispatch --------------------------------------------------------------------------------
     def dispatch(self, method, params: dict, principal, call: Callable) -> dict:
-        """Answer a method that is not built in. ``call(method, params)`` is how ``ctx.call`` reaches the
-        other methods as the same principal; the caller already holds this dispatch's admission.
-
-        This is an already-authorized, already-admitted primitive, not an entry point (see ``control/hooks.py``).
-        A dispatch that is reached from inside another one, through that one's ``ctx.call``, is nested in it and
-        inherits its restrictions."""
+        """Dispatch an admitted, authorized request. Nested ctx.call inherits the principal and restrictions."""
         row = METHODS.get(method) if isinstance(method, str) else None
         if row is None or method in BUILT_IN: return {'code': 'method_unknown', 'detail': str(method)}
         if method == 'methods.list': return self.listing()
@@ -638,9 +641,7 @@ class MethodTable:
             if enclosing is None:
                 with scope.lock:
                     scope.sealed = True      # nothing joins this list from here on
-        # A read nested in a command registered its callbacks on that command's list (``owner``), where they wait
-        # for its commit; its own list is empty. A read with no command around it has no transaction of the
-        # dispatcher's to wait for: the handler returned, and its own list runs now.
+        # A nested read's callbacks wait on the enclosing command's list until it commits.
         if scope.callbacks:
             answer = copy.deepcopy(answer)   # what the caller gets is not what a callback still holds
         self._run_callbacks(method, scope)
@@ -650,11 +651,15 @@ class MethodTable:
         store = self.store
         if store is None: return {'code': 'unsupported', 'detail': 'store_absent'}
         if not isinstance(params, Mapping): return {'code': 'request_invalid', 'detail': 'params'}
-        command_id = params.get('command_id')
-        if not isinstance(command_id, str) or not _COMMAND_ID.fullmatch(command_id):
-            return {'code': 'request_invalid', 'detail': 'command_id'}
-        try: digest = payload_digest(params)
-        except ValueError: return {'code': 'request_invalid', 'detail': 'params'}
+        try:
+            params = dict(params)
+            command_id = params.get('command_id')
+            if not isinstance(command_id, str) or not _COMMAND_ID.fullmatch(command_id):
+                return {'code': 'request_invalid', 'detail': 'command_id'}
+            params = _snapshot(params)
+            digest = payload_digest(params)
+        except Exception:  # A broken mapping or recursive payload cannot supply a stable command.
+            return {'code': 'request_invalid', 'detail': 'params'}
         tenant = self._tenant[method]
         if tenant != INSTALL_TENANT:
             try:

@@ -48,6 +48,8 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 DEFAULT_EXCLUDE = (".git",)
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _TREE_TAG = b"lazy_vfs.tree.v1\n"
+_OS_DIR_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+              and os.listdir in os.supports_fd)
 
 
 class CaptureRefused(Exception):
@@ -128,19 +130,16 @@ class BaseSnapshot:
 def _freeze(root, identity, found: dict, exclude) -> BaseSnapshot:
     ordered = tuple(sorted(found))
     try:
-        names.check_case_unique(ordered)
+        case_index = names._case_index(ordered)
     except names.NameRefused as exc:
         raise CaptureRefused("case_conflict", exc.detail, exc.code) from None
-    case_index = {}
     for name in ordered:
-        ancestors = names.ancestors(name)
-        if name == names.ROOT or any(parent in found for parent in ancestors):
+        if name == names.ROOT or any(parent in found for parent in names.ancestors(name)):
             raise CaptureRefused("not_directory", "%s conflicts with a directory" % name)
-        for spelled in ancestors + (name,):
-            case_index.setdefault(spelled.lower(), spelled)
     files = MappingProxyType(found)
     return BaseSnapshot(root, identity, files, ordered, MappingProxyType(case_index),
-                        tree_digest(found.items()), tuple(exclude))
+                        tree_digest(((name, found[name]) for name in ordered), already_sorted=True),
+                        tuple(exclude))
 
 
 def snapshot_from_files(files, *, root=None) -> BaseSnapshot:
@@ -231,8 +230,7 @@ def _by_fd_supported() -> bool:
     for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"):
         if not hasattr(os, flag):
             return False
-    return (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
-            and os.listdir in os.supports_fd)
+    return _OS_DIR_FD
 
 
 def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
@@ -247,6 +245,7 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
     root_fd = os.open(root, dir_flags)
     stack = [(root_fd, names.ROOT, None)]
     found = {}
+    active_exc = False
     try:
         held = os.fstat(root_fd)
         if not _same(held, looked):
@@ -303,9 +302,19 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
                 found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
             finally:
                 os.close(fd)
+    except BaseException:
+        active_exc = True
+        raise
     finally:
+        close_err = None
         for dir_fd, _, _ in reversed(stack):
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except BaseException as exc:
+                if close_err is None or (isinstance(close_err, Exception) and not isinstance(exc, Exception)):
+                    close_err = exc
+        if close_err is not None and not active_exc:
+            raise close_err
     return identity, found
 
 
@@ -325,15 +334,25 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
     if not stat.S_ISDIR(looked.st_mode):
         raise CaptureRefused("not_directory", "the root is not a directory")
     identity = (looked.st_dev, looked.st_ino)
-    pending = [(root, names.ROOT, looked)]
     found = {}
-    while pending:
-        path, vdir, seen = pending.pop()
+    _LEAVE = object()
+    # Depth-first traversal: hold only active ancestor handles so verify_fd stays O(depth),
+    # while checking all sibling names in a directory before descending into any child directory.
+    stack = [(root, names.ROOT, looked)]
+    while stack:
+        frame = stack.pop()
+        if frame[0] is _LEAVE:
+            guard.unpin(frame[1])
+            continue
+        path, vdir, seen = frame
         guard.pin(path)
+        if path != root:
+            stack.append((_LEAVE, path))
         entries = sorted(os.listdir(path))
         again = os.lstat(path)
         if _is_link(again, path) or not _same(again, seen):
             raise CaptureRefused("changed", "%s moved while it was listed" % vdir)
+        subdirs = []
         for entry in entries:
             if vdir == names.ROOT and entry in exclude:
                 continue
@@ -344,8 +363,7 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
             if _is_link(info, child):
                 raise CaptureRefused("link", "%s is a link or a junction" % vname)
             if stat.S_ISDIR(info.st_mode):
-                guard.pin(child)
-                pending.append((child, vname, info))
+                subdirs.append((child, vname, info))
                 continue
             if not stat.S_ISREG(info.st_mode):
                 raise CaptureRefused("special", "%s is not a regular file" % vname)
@@ -364,6 +382,8 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
                 found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
             finally:
                 os.close(fd)
+        for sub in reversed(subdirs):
+            stack.append(sub)
     return identity, found
 
 
@@ -374,8 +394,10 @@ def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file
     ``by_fd`` forces the descriptor walk (True) or the path walk (False); by default the descriptor walk
     is taken wherever the platform offers it.
     """
-    if type(root) is not str or not os.path.isabs(root):
+    if type(root) is not str or "\0" in root or not os.path.isabs(root):
         raise CaptureRefused("not_directory", "the root must be an absolute str path")
+    if by_fd is not None and type(by_fd) is not bool:
+        raise TypeError("by_fd must be bool or None")
     exclude = tuple(exclude)
     for entry in exclude:
         if type(entry) is not str:
@@ -383,7 +405,9 @@ def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file
     root = os.path.abspath(root)
     budget = _Budget(max_files, max_file_bytes, max_total_bytes)
     table = BlobTable()
-    walk_by_fd = _by_fd_supported() if by_fd is None else bool(by_fd)
+    walk_by_fd = _by_fd_supported() if by_fd is None else by_fd
+    if walk_by_fd and not _by_fd_supported():
+        raise CaptureRefused("unreadable", "descriptor walk is not supported on this platform")
     try:
         if walk_by_fd:
             identity, found = _capture_by_fd(root, exclude, budget, table)

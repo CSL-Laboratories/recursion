@@ -49,7 +49,9 @@ class StaleGeneration(VfsError):
     """The branch head is not at the generation the batch was built for; nothing was written."""
 
     def __init__(self, expected, actual) -> None:
-        super().__init__("stale_generation", "expected generation %r, the head is at %d" % (expected, actual))
+        shown = (f"<int:{expected.bit_length()}-bits>"
+                 if type(expected) is int and expected.bit_length() > 256 else repr(expected))
+        super().__init__("stale_generation", "expected generation %s, the head is at %d" % (shown, actual))
         self.expected = expected
         self.actual = actual
 
@@ -303,6 +305,7 @@ class Branch:
             if head.generation != expected_generation:
                 raise StaleGeneration(expected_generation, head.generation)
             root, case_root = head.root, head.case_root
+            kind_cache: dict[str, object] = {}
             for name, data in items:
                 view = View(base, Head(root, case_root, head.generation))
                 if data is None:
@@ -310,10 +313,11 @@ class Branch:
                         raise VfsError("not_found", "%s is not a file in this branch" % name)
                     root = avl_insert(root, name, WHITEOUT)
                     continue
-                _check_place(view, name)
+                _check_place(view, name, kind_cache)
                 # Placement checks only need presence. Keep bytes private until the whole batch passes.
                 root = avl_insert(root, name, data)
                 for spelled in names.ancestors(name) + (name,):
+                    kind_cache.pop(spelled, None)
                     key = spelled.lower()
                     if avl_get(case_root, key) != spelled:
                         case_root = avl_insert(case_root, key, spelled)
@@ -328,7 +332,7 @@ class Branch:
         return "Branch(id=%d, generation=%d)" % (self.id, self.generation)
 
 
-def _check_place(view: View, name: str) -> None:
+def _check_place(view: View, name: str, kind_cache: dict | None = None) -> None:
     """Refuse a write at ``name`` that would clash with a visible file, directory or spelling."""
     for spelled in names.ancestors(name):
         if view.lookup(spelled) is not None:
@@ -338,8 +342,15 @@ def _check_place(view: View, name: str) -> None:
     for spelled in names.ancestors(name) + (name,):
         key = spelled.lower()
         for other in (view.base.case_index.get(key), avl_get(view.head.case_root, key)):
-            if other is not None and other != spelled and view.kind(other) is not None:
-                raise names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
+            if other is not None and other != spelled:
+                if kind_cache is not None and other in kind_cache:
+                    visible = kind_cache[other]
+                else:
+                    visible = view.kind(other)
+                    if kind_cache is not None:
+                        kind_cache[other] = visible
+                if visible is not None:
+                    raise names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
 
 
 class Mount:
@@ -395,8 +406,11 @@ class Mount:
             return child
 
     def branch(self, branch_id: int) -> Branch:
+        if type(branch_id) is not int or branch_id < 0:
+            raise VfsError("bad_branch", "invalid branch id")
         with self._id_lock:
             found = self._branches.get(branch_id)
         if found is None:
-            raise VfsError("bad_branch", "no branch %r on this mount" % (branch_id,))
+            shown = f"<int:{branch_id.bit_length()}-bits>" if branch_id.bit_length() > 256 else repr(branch_id)
+            raise VfsError("bad_branch", "no branch %s on this mount" % shown)
         return found

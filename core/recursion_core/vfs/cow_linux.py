@@ -61,7 +61,7 @@ def _run(argv):
     import subprocess
     try:
         return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
         raise CowRefused("E_COW_TIER_UNAVAILABLE", argv[0]) from exc
 
 
@@ -101,10 +101,12 @@ class LinuxOverlayUserxattrBackend:
         if not self.probe(src).available:
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
         lower = src.resolve(strict=True)
-        root = Path(tempfile.mkdtemp(dir=self._root)).resolve()
-        merged = root / "merged"
-        upper, work = root / "upper", root / "work"
+        raw_root = Path(tempfile.mkdtemp(dir=self._root))
+        merged = None
         try:
+            root = raw_root.resolve()
+            merged = root / "merged"
+            upper, work = root / "upper", root / "work"
             if (root.is_relative_to(lower) or not lower.is_dir()
                     or any(ch in str(p) for p in (root, lower) for ch in ",:\\\n")):
                 raise CowRefused("E_COW_ESCAPE")
@@ -112,15 +114,28 @@ class LinuxOverlayUserxattrBackend:
                 folder.mkdir(mode=0o700)
             opts = f"userxattr,lowerdir={lower},upperdir={upper},workdir={work}"
             self._run(["/bin/mount", "-i", "-t", "overlay", "overlay", "-o", opts, str(merged)])
-        except BaseException:
-            if not os.path.ismount(merged):
-                shutil.rmtree(root)
+        except BaseException as exc:
+            unmounted = True
+            if merged is not None and os.path.ismount(merged):
+                try:
+                    self._run(["/bin/umount", "-i", str(merged)])
+                except Exception as umount_err:
+                    unmounted = False
+                    exc.add_note(f"overlay cleanup umount failed: {umount_err}")
+            if unmounted:
+                try:
+                    shutil.rmtree(raw_root)
+                except OSError as rm_err:
+                    exc.add_note(f"overlay cleanup rmtree failed: {rm_err}")
             raise
         return CowHandle(self.tier, src, merged, Isolation.ADVERSARIAL, n_files,
-                         meta={"root": root, "lower": lower, "upper": upper, "work": work}, _backend=self)
+                         meta={"root": root, "lower": lower, "upper": upper, "work": work, "unmounted": False},
+                         _backend=self)
 
     def release(self, h):
-        self._run(["/bin/umount", "-i", str(h.workspace)])
+        if not h.meta.get("unmounted"):
+            self._run(["/bin/umount", "-i", str(h.workspace)])
+            h.meta["unmounted"] = True
         shutil.rmtree(h.meta["root"])
 
 
@@ -157,12 +172,25 @@ class LinuxBtrfsSnapshotBackend:
         workspace = root / "snapshot"
         try:
             self._run(["/usr/bin/btrfs", "subvolume", "snapshot", str(self._base(src)), str(workspace)])
-        except BaseException:
-            if not workspace.exists():
-                root.rmdir()
+        except BaseException as exc:
+            deleted = True
+            if workspace.exists():
+                try:
+                    self._run(["/usr/bin/btrfs", "subvolume", "delete", str(workspace)])
+                except Exception as del_err:
+                    deleted = False
+                    exc.add_note(f"btrfs snapshot cleanup failed: {del_err}")
+            if deleted:
+                try:
+                    root.rmdir()
+                except OSError as rm_err:
+                    exc.add_note(f"btrfs root cleanup failed: {rm_err}")
             raise
-        return CowHandle(self.tier, src, workspace, Isolation.ADVERSARIAL, n_files, _backend=self)
+        return CowHandle(self.tier, src, workspace, Isolation.ADVERSARIAL, n_files,
+                         meta={"deleted": False}, _backend=self)
 
     def release(self, h):
-        self._run(["/usr/bin/btrfs", "subvolume", "delete", str(h.workspace)])
+        if not h.meta.get("deleted"):
+            self._run(["/usr/bin/btrfs", "subvolume", "delete", str(h.workspace)])
+            h.meta["deleted"] = True
         h.workspace.parent.rmdir()

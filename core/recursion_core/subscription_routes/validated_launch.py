@@ -22,6 +22,8 @@ from recursion_core.child_env import ChildRoute, EnvRefused, ValidatedEnv, build
 
 __all__ = ["launch_env", "spawn_route_process"]
 
+_ChildEnv = Mapping[str, str] | tuple[tuple[str, str], ...]
+
 # Names a poisoned parent must not be able to place on a route child, even if a later edit adds
 # them to the route allowlist. The route credential is handled separately and is not in this set.
 _TOKEN_NAMES = frozenset({
@@ -45,8 +47,42 @@ def _blocked_secret(name: str) -> bool:
     return upper in _TOKEN_NAMES
 
 
+def _has_bad_credential_char(value: str) -> bool:
+    return any(
+        ch < " " or "\x7f" <= ch <= "\x9f" or ch in "\u2028\u2029" or "\ud800" <= ch <= "\udfff"
+        for ch in value
+    )
+
+
+def _snapshot_child_env(child_env: object) -> dict[str, str]:
+    if isinstance(child_env, Mapping):
+        pairs = dict(child_env).items()
+    elif isinstance(child_env, tuple):
+        pairs = child_env
+    else:
+        raise EnvRefused(None, "value_malformed")
+    checked: dict[str, str] = {}
+    seen_folds: set[str] = set()
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise EnvRefused(None, "value_malformed")
+        name, value = pair
+        if (type(name) is not str or type(value) is not str or not name or "=" in name
+                or "\0" in name or "\0" in value):
+            raise EnvRefused(None, "value_malformed")
+        if name in checked:
+            raise EnvRefused(name, "value_malformed")
+        if os.name == "nt":
+            fold = name.casefold()
+            if fold in seen_folds:
+                raise EnvRefused(fold.upper(), "env_name_ambiguous")
+            seen_folds.add(fold)
+        checked[name] = value
+    return checked
+
+
 def launch_env(
-    child_env: Mapping[str, str],
+    child_env: _ChildEnv,
     *,
     route_home: str,
     credential_env: str = "",
@@ -59,18 +95,25 @@ def launch_env(
     in the parent process is not in ``child_env`` and is not read from ``os.environ``.
     """
 
-    checked = dict(child_env)
-    if not isinstance(credential_env, str) or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+    checked = _snapshot_child_env(child_env)
+    if type(credential_env) is not str or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         raise EnvRefused(None, "route_key_malformed")
     credential = credential_env
     if credential:
         value = checked.get(credential)
-        if not isinstance(value, str) or not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        if type(value) is not str or not value or _has_bad_credential_char(value):
             raise EnvRefused(credential, "route_key_malformed")
-    parent = {
-        name: value for name, value in checked.items()
-        if name not in ("HOME", credential) and not _blocked_secret(name)
-    }
+    if os.name == "nt":
+        drop_folds = {"home"} | ({credential.casefold()} if credential else set())
+        parent = {
+            name: value for name, value in checked.items()
+            if name.casefold() not in drop_folds and not _blocked_secret(name)
+        }
+    else:
+        parent = {
+            name: value for name, value in checked.items()
+            if name not in ("HOME", credential) and not _blocked_secret(name)
+        }
     if credential == "ANTHROPIC_API_KEY":
         validated = build_child_env(
             "claude_code", home=route_home, auth_mode="api_key",
@@ -86,7 +129,7 @@ def launch_env(
 
 def spawn_route_process(
     argv: Sequence[str],
-    child_env: Mapping[str, str],
+    child_env: _ChildEnv,
     *,
     route_home: str,
     credential_env: str = "",

@@ -31,6 +31,7 @@ parent; the parent branch is never changed.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from types import MappingProxyType
 
 import json
@@ -49,6 +50,7 @@ ADAPTERS = (ADAPTER_WASM, ADAPTER_OS, ADAPTER_REMOTE)
 MAX_MOUNTS = 64
 MAX_WRITES = 4096
 MAX_RECORD_BYTES = 1 << 20
+MAX_GENERATION = (1 << 63) - 1
 WASI_CAPABILITIES = {
     "ls": "wasi.fs_readdir",
     "cat": "wasi.fs_read",
@@ -99,13 +101,15 @@ def validate_record(record) -> dict:
     """Return ``record`` when it is exactly a ``lazy_vfs.v1`` record; raise ``RecordRefused`` otherwise."""
     if type(record) is not dict:
         raise RecordRefused("bad_record", "a record is a dict")
-    extra = sorted(str(key) for key in record if key not in FIELDS)
+    if any(type(key) is not str for key in record):
+        raise RecordRefused("unknown_field", "record keys must be str")
+    extra = sorted(key for key in record if key not in FIELDS)
     if extra:
         raise RecordRefused("unknown_field", "the record holds %s" % ", ".join(extra))
     missing = [key for key in FIELDS if key not in record]
     if missing:
         raise RecordRefused("missing_field", "the record lacks %s" % ", ".join(missing))
-    if record["schema"] != SCHEMA or type(record["schema"]) is not str:
+    if type(record["schema"]) is not str or record["schema"] != SCHEMA:
         raise RecordRefused("bad_schema", "the schema is %s" % SCHEMA)
     plan = record["plan"]
     if classify.malformed(plan):
@@ -117,8 +121,8 @@ def validate_record(record) -> dict:
         raise RecordRefused("reason_mismatch", "the plan's reason is %s" % reason)
     if type(record["adapter"]) is not str or record["adapter"] != adapter_for(plan):
         raise RecordRefused("adapter_mismatch", "the plan's adapter is %s" % adapter_for(plan))
-    if type(record["generation"]) is not int or record["generation"] < 0:
-        raise RecordRefused("bad_generation", "generation is a non-negative int")
+    if type(record["generation"]) is not int or not 0 <= record["generation"] <= MAX_GENERATION:
+        raise RecordRefused("bad_generation", "generation is a bounded non-negative int")
     _hex(record["visible_tree_digest"], "visible_tree_digest")
     mounts = record["ro_mount_hashes"]
     if type(mounts) is not dict or not 1 <= len(mounts) <= MAX_MOUNTS:
@@ -154,6 +158,13 @@ def build_record(branch, plan, *, grants, expected_writes=(), ro_mounts=None) ->
     """The record for escalating ``plan`` from ``branch``'s current head."""
     if type(branch) is not Branch:
         raise RecordRefused("bad_branch", "build_record takes a Branch")
+    if not isinstance(grants, (list, tuple, set, frozenset)) or any(type(g) is not str for g in grants):
+        raise RecordRefused("bad_grants", "grants is a collection of verb names")
+    if not isinstance(expected_writes, (list, tuple, set, frozenset)) or any(
+            type(w) is not str for w in expected_writes):
+        raise RecordRefused("bad_writes", "expected_writes is a collection of virtual names")
+    if ro_mounts is not None and not isinstance(ro_mounts, Mapping):
+        raise RecordRefused("bad_mounts", "ro_mounts must be a mapping")
     view = branch.view()
     digest = view.tree_digest()
     mounts = {names.ROOT: digest} if ro_mounts is None else dict(ro_mounts)
@@ -271,7 +282,8 @@ def import_result(mount, parent_branch, result_files, *, record=None) -> Branch:
         if (record["generation"] != view.generation
                 or record["visible_tree_digest"] != view.tree_digest()):
             raise RecordRefused("stale_generation", "the parent moved on after the record was built")
+        expected = frozenset(record["expected_writes"])
         for name in result_files:
-            if name not in record["expected_writes"]:
+            if name not in expected:
                 raise RecordRefused("undeclared_write", "%r is not an expected write" % (name,))
     return mount._fork_with_changes(parent_branch, view.head, result_files)

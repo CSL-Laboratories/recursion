@@ -27,7 +27,9 @@ Bounds, each a refusal (``VfsError``) rather than a partial answer:
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
+from itertools import chain
 
 from recursion_core.vfs import names
 from recursion_core.vfs.overlay import Branch, StaleGeneration, View, VfsError
@@ -50,41 +52,30 @@ FAST_PATH_VERBS = ("ls", "cat", "stat", "glob", "search", "apply_patch")
 
 
 def _view(target) -> View:
-    if type(target) is View:
-        return target
-    if type(target) is Branch:
-        return target.view()
+    if type(target) is View: return target
+    if type(target) is Branch: return target.view()
     raise VfsError("bad_target", "a verb takes a Branch or a View")
 
 
 def _file(view: View, name: str):
     blob = view.lookup(name)
-    if blob is None:
-        raise VfsError("not_found", "%s is not a file in this view" % name)
+    if blob is None: raise VfsError("not_found", "%s is not a file in this view" % name)
     return blob
 
 
-# -- ls, cat, stat -----------------------------------------------------------------------------------------------
-
 @dataclass(frozen=True, slots=True)
 class Stat:
-    name: str
-    kind: str
-    size: int
-    sha256: object
+    name: str; kind: str; size: int; sha256: object
 
 
 def ls(target, path=names.ROOT) -> tuple:
     """The entries directly in directory ``path``: ``(component, "file" | "dir")`` in name order."""
-    view = _view(target)
-    path = names.canonical(path)
+    view, path = _view(target), names.canonical(path)
     if path != names.ROOT and view.lookup(path) is not None:
         raise VfsError("not_a_directory", "%s is a file" % path)
-    skip = 1 if path == names.ROOT else len(path) + 1
-    found = {}
+    skip, found = (1 if path == names.ROOT else len(path) + 1), {}
     for name, _ in view.iter_files(path):
-        rest = name[skip:]
-        head, sep, _ = rest.partition("/")
+        head, sep, _ = name[skip:].partition("/")
         found[head] = "dir" if sep else "file"
     if not found and path != names.ROOT:
         raise VfsError("not_found", "%s is not in this view" % path)
@@ -93,8 +84,7 @@ def ls(target, path=names.ROOT) -> tuple:
 
 def cat(target, path, *, max_bytes=CAT_MAX_BYTES) -> bytes:
     """The bytes of file ``path``."""
-    view = _view(target)
-    path = names.canonical(path)
+    view, path = _view(target), names.canonical(path)
     blob = _file(view, path)
     if type(max_bytes) is not int or not 0 <= max_bytes <= CAT_MAX_BYTES:
         raise VfsError("bad_bound", "max_bytes is an int from 0 to %d" % CAT_MAX_BYTES)
@@ -104,17 +94,12 @@ def cat(target, path, *, max_bytes=CAT_MAX_BYTES) -> bytes:
 
 
 def stat(target, path) -> Stat:
-    view = _view(target)
-    path = names.canonical(path)
+    view, path = _view(target), names.canonical(path)
     blob = view.lookup(path)
-    if blob is not None:
-        return Stat(path, "file", blob.size, blob.sha256)
-    if view.kind(path) == "dir":
-        return Stat(path, "dir", 0, None)
+    if blob is not None: return Stat(path, "file", blob.size, blob.sha256)
+    if view.kind(path) == "dir": return Stat(path, "dir", 0, None)
     raise VfsError("not_found", "%s is not in this view" % path)
 
-
-# -- glob ----------------------------------------------------------------------------------------------------
 
 _STAR = "*"
 
@@ -123,97 +108,73 @@ def _class_bits(text: str, i: int):
     """Parse a ``[...]`` class at ``text[i] == '['``; returns (bits, next index)."""
     j = i + 1
     negate = j < len(text) and text[j] in "!^"
-    if negate:
-        j += 1
-    bits = 0
-    first = True
+    if negate: j += 1
+    bits, first = 0, True
     while j < len(text) and (text[j] != "]" or first):
-        first = False
-        low = text[j]
-        if low == "\\":
-            raise VfsError("bad_pattern", "a class holds no backslash")
+        first, low = False, text[j]
+        if low == "\\": raise VfsError("bad_pattern", "a class holds no backslash")
         if j + 2 < len(text) and text[j + 1] == "-" and text[j + 2] != "]":
             high = text[j + 2]
-            if ord(high) < ord(low):
-                raise VfsError("bad_pattern", "a class range runs backwards")
-            for code in range(ord(low), ord(high) + 1):
-                bits |= 1 << code
+            if ord(high) < ord(low): raise VfsError("bad_pattern", "a class range runs backwards")
+            for code in range(ord(low), ord(high) + 1): bits |= 1 << code
             j += 3
         else:
-            bits |= 1 << ord(low)
-            j += 1
-    if j >= len(text):
-        raise VfsError("bad_pattern", "a class is not closed")
-    if negate:
-        bits = ((1 << 256) - 1) & ~bits
-    return bits, j + 1
+            bits |= 1 << ord(low); j += 1
+    if j >= len(text): raise VfsError("bad_pattern", "a class is not closed")
+    return (((1 << 256) - 1) & ~bits if negate else bits), j + 1
 
 
 def _glob_component(part: str):
-    if part == "**":
-        return part
-    tokens = []
-    i = 0
+    if part == "**": return part
+    tokens, i = [], 0
     while i < len(part):
         ch = part[i]
         if ch == "*":
-            if not tokens or tokens[-1] != _STAR:
-                tokens.append(_STAR)
+            if not tokens or tokens[-1] != _STAR: tokens.append(_STAR)
             i += 1
-        elif ch == "?":
-            tokens.append(((1 << 256) - 1) & ~(1 << ord("/")))
-            i += 1
-        elif ch == "[":
-            bits, i = _class_bits(part, i)
-            tokens.append(bits & ~(1 << ord("/")))
-        else:
-            tokens.append(1 << ord(ch))
-            i += 1
+        elif ch == "?": tokens.append(((1 << 256) - 1) & ~(1 << ord("/"))); i += 1
+        elif ch == "[": bits, i = _class_bits(part, i); tokens.append(bits & ~(1 << ord("/")))
+        else: tokens.append(1 << ord(ch)); i += 1
     return tuple(tokens)
 
 
 def _component_matches(tokens, text: str) -> bool:
-    # The two-pointer wildcard match with one remembered star: O(len(tokens) * len(text)), no recursion.
-    t = s = 0
+    t = s = mark = 0
     star = -1
-    mark = 0
     while s < len(text):
         if t < len(tokens) and tokens[t] != _STAR and (tokens[t] >> ord(text[s])) & 1:
-            t += 1
-            s += 1
+            t += 1; s += 1
         elif t < len(tokens) and tokens[t] == _STAR:
-            star, mark = t, s
-            t += 1
+            star, mark, t = t, s, t + 1
         elif star >= 0:
-            t = star + 1
-            mark += 1
-            s = mark
+            mark += 1; t, s = star + 1, mark
         else:
             return False
-    while t < len(tokens) and tokens[t] == _STAR:
-        t += 1
+    while t < len(tokens) and tokens[t] == _STAR: t += 1
     return t == len(tokens)
 
 
 def _glob_matches(parts, comps) -> bool:
-    # reach[j]: the first i components of the pattern can match the first j components of the name.
-    reach = [False] * (len(comps) + 1)
-    reach[0] = True
+    reach = [True] + [False] * len(comps)
     for part in parts:
         nxt = [False] * (len(comps) + 1)
         if part == "**":
             seen = False
-            for j in range(len(comps) + 1):
-                seen = seen or reach[j]
-                nxt[j] = seen
+            for j in range(len(comps) + 1): seen = seen or reach[j]; nxt[j] = seen
         else:
             for j in range(len(comps)):
-                if reach[j] and _component_matches(part, comps[j]):
-                    nxt[j + 1] = True
+                if reach[j] and _component_matches(part, comps[j]): nxt[j + 1] = True
         reach = nxt
-        if not any(reach):
-            return False
+        if not any(reach): return False
     return reach[len(comps)]
+
+
+def _glob_prefix(raw: list[str]) -> tuple[str, bool]:
+    """(longest literal directory prefix, is_exact_file_pattern)."""
+    for i, part in enumerate(raw):
+        if part == "**" or any(ch in part for ch in "*?["):
+            return ("/" + "/".join(raw[:i]) if i else names.ROOT), False
+    return "/" + "/".join(raw), True
 
 
 def glob(target, pattern) -> tuple:
@@ -227,8 +188,13 @@ def glob(target, pattern) -> tuple:
     if any(part == "" or part in (".", "..") for part in raw):
         raise VfsError("bad_pattern", "a glob has no empty, '.' or '..' component")
     parts = tuple(_glob_component(part) for part in raw)
+    prefix, exact = _glob_prefix(raw)
+    if exact:
+        return (prefix,) if view.lookup(prefix) is not None else ()
+    # A trailing ** can consume zero components. iter_files yields only descendants.
+    first = (prefix,) if prefix != names.ROOT and view.lookup(prefix) is not None else ()
     found = []
-    for name, _ in view.iter_files(names.ROOT):
+    for name in chain(first, (path for path, _ in view.iter_files(prefix))):
         if _glob_matches(parts, name[1:].split("/")):
             found.append(name)
             if len(found) > GLOB_MAX_MATCHES:
@@ -255,7 +221,7 @@ _SPACE = _bits(" \t\n\r\f\v")
 _CLASS_ESCAPES = {"d": _DIGIT, "D": _ALL & ~_DIGIT, "w": _WORD, "W": _ALL & ~_WORD, "s": _SPACE,
                   "S": _ALL & ~_SPACE}
 _CHAR_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}
-_QUANT = re.compile(r"\{([0-9]{1,3})(?:(,)([0-9]{0,3}))?\}")
+_QUANT = re.compile(r"\{([0-9]+)(?:(,)([0-9]*))?\}")
 
 
 def _fold(bits: int) -> int:
@@ -302,25 +268,28 @@ class _Parser:
 
     def repeat(self):
         node = self.atom()
-        while True:
-            ch = self.peek()
-            if ch in ("*", "+", "?"):
-                self.i += 1
-                low, high = {"*": (0, None), "+": (1, None), "?": (0, 1)}[ch]
-            elif ch == "{" and _QUANT.match(self.text, self.i):
-                found = _QUANT.match(self.text, self.i)
-                self.i = found.end()
-                low = int(found.group(1))
-                high = low if found.group(2) is None else (int(found.group(3)) if found.group(3) else None)
-                if low > SEARCH_MAX_REPEAT or (high is not None and (high > SEARCH_MAX_REPEAT or high < low)):
-                    self.refuse("a counted repeat is at most %d and never runs backwards" % SEARCH_MAX_REPEAT)
-            else:
-                return node
-            if self.peek() in ("?", "+"):
-                self.refuse("lazy and possessive quantifiers are not supported")
-            if node[0] in ("bol", "eol"):
-                self.refuse("an anchor is not repeated")
-            node = ("rep", node, low, high)
+        ch = self.peek()
+        if ch in ("*", "+", "?"):
+            self.i += 1
+            low, high = {"*": (0, None), "+": (1, None), "?": (0, 1)}[ch]
+        elif ch == "{" and (found := _QUANT.match(self.text, self.i)):
+            self.i = found.end()
+            g1, g2, g3 = found.group(1), found.group(2), found.group(3)
+            if len(g1) > 3 or (g3 and len(g3) > 3):
+                self.refuse("a counted repeat is at most %d" % SEARCH_MAX_REPEAT)
+            low = int(g1)
+            high = low if g2 is None else (int(g3) if g3 else None)
+            if low > SEARCH_MAX_REPEAT or (high is not None and (high > SEARCH_MAX_REPEAT or high < low)):
+                self.refuse("a counted repeat is at most %d and never runs backwards" % SEARCH_MAX_REPEAT)
+        else:
+            return node
+        if self.peek() in ("?", "+"):
+            self.refuse("lazy and possessive quantifiers are not supported")
+        if self.peek() == "*" or (self.peek() == "{" and _QUANT.match(self.text, self.i)):
+            self.refuse("stacked quantifiers require grouping")
+        if node[0] in ("bol", "eol"):
+            self.refuse("an anchor is not repeated")
+        return ("rep", node, low, high)
 
     def atom(self):
         ch = self.peek()
@@ -343,6 +312,8 @@ class _Parser:
             return node
         if ch in ("*", "+", "?"):
             self.refuse("nothing to repeat")
+        if ch == "{" and re.match(r",[0-9]*\}", self.text[self.i:]):
+            self.refuse("a counted repeat needs a lower bound")
         if ch == ".":
             return ("set", _ALL & ~_NEWLINE)
         if ch == "^":
@@ -372,12 +343,29 @@ class _Parser:
             self.refuse("back references and other letter escapes are not supported")
         return self.literal(ch)
 
+    def _class_atom(self) -> tuple[int, int | None]:
+        ch = self.peek()
+        self.i += 1
+        if ch != "\\":
+            return self.literal(ch), ord(ch)
+        esc = self.peek()
+        if esc == "":
+            self.refuse("a trailing backslash")
+        self.i += 1
+        if esc in _CLASS_ESCAPES:
+            return _CLASS_ESCAPES[esc], None
+        if esc in _CHAR_ESCAPES:
+            c = _CHAR_ESCAPES[esc]
+            return 1 << ord(c), ord(c)
+        if esc.isalnum():
+            self.refuse("back references and other letter escapes are not supported")
+        return self.literal(esc), ord(esc)
+
     def char_class(self) -> int:
         negate = self.peek() == "^"
         if negate:
             self.i += 1
-        bits = 0
-        first = True
+        bits, first = 0, True
         while True:
             ch = self.peek()
             if ch == "":
@@ -386,20 +374,18 @@ class _Parser:
                 self.i += 1
                 break
             first = False
-            self.i += 1
-            if ch == "\\":
-                low_bits = self.escape(in_class=True)
-                bits |= low_bits
-                continue
+            low_bits, low_ord = self._class_atom()
             if self.peek() == "-" and self.i + 1 < len(self.text) and self.text[self.i + 1] != "]":
-                high = self.text[self.i + 1]
-                if high == "\\" or ord(high) < ord(ch):
-                    self.refuse("a class range runs backwards or ends in an escape")
-                self.i += 2
-                for code in range(ord(ch), ord(high) + 1):
+                if low_ord is None:
+                    self.refuse("a class escape cannot start a range")
+                self.i += 1
+                _, high_ord = self._class_atom()
+                if high_ord is None or high_ord < low_ord:
+                    self.refuse("a class range runs backwards or uses a class escape")
+                for code in range(low_ord, high_ord + 1):
                     bits |= self.literal(chr(code))
-                continue
-            bits |= self.literal(ch)
+            else:
+                bits |= low_bits
         return _ALL & ~bits if negate else bits
 
 
@@ -422,30 +408,48 @@ def _simplify(node):
     return node
 
 
+class _DfaCache:
+    __slots__ = ("masks", "index", "rows", "accepting", "end_accepting", "start_line", "empty_accepting")
+
+    def __init__(self, matcher: "_Matcher") -> None:
+        self.masks: list[int] = []
+        self.index: dict[int, int] = {}
+        self.rows: list[list[int]] = []
+        self.accepting: list[bool] = []
+        self.end_accepting: list[bool | None] = []
+        self.start_line = self.state(matcher._close(1 << matcher.start, True, False), matcher.match_bit)
+        self.empty_accepting: bool | None = None
+
+    def state(self, mask: int, match_bit: int) -> int:
+        found = self.index.get(mask)
+        if found is None:
+            found = len(self.masks)
+            self.index[mask] = found
+            self.masks.append(mask)
+            self.rows.append([-1] * 256)
+            self.accepting.append(bool(mask & match_bit))
+            self.end_accepting.append(None)
+        return found
+
+
 class _Matcher:
-    """A Thompson NFA run as a lazily built DFA. Each scanned byte is one table step."""
+    """A Thompson NFA run as a lazily built per-thread DFA. Each scanned byte is one table step."""
 
     def __init__(self, pattern: str, ignore_case: bool) -> None:
         tree = _simplify(_Parser(pattern, ignore_case).parse())
         self.compile_steps = 0
-        self.kinds = []
-        self.sets = []
-        self.outs = []
+        self.kinds, self.sets, self.outs = [], [], []
         match = self._add(_MATCH, 0, None)
         self.match_bit = 1 << match
         self.start = self._compile(tree, match)
-        self.eol_states = 0
-        for index, kind in enumerate(self.kinds):
-            if kind == _EOL:
-                self.eol_states |= 1 << index
-        self._reset_dfa()
+        self.eol_states = sum(1 << i for i, kind in enumerate(self.kinds) if kind == _EOL)
+        self._local = threading.local()
+        self._cache()
 
     def _add(self, kind, bits, out) -> int:
         if len(self.kinds) >= SEARCH_MAX_STATES:
             raise VfsError("pattern_too_complex", "the pattern needs over %d states" % SEARCH_MAX_STATES)
-        self.kinds.append(kind)
-        self.sets.append(bits)
-        self.outs.append(out)
+        self.kinds.append(kind); self.sets.append(bits); self.outs.append(out)
         return len(self.kinds) - 1
 
     def _compile(self, node, nxt) -> int:
@@ -453,126 +457,103 @@ class _Matcher:
         if self.compile_steps > SEARCH_MAX_STATES * 8:
             raise VfsError("pattern_too_complex", "compilation step budget exceeded")
         tag = node[0]
-        if tag == "set":
-            return self._add(_CHAR, node[1], nxt)
-        if tag == "bol":
-            return self._add(_BOL, 0, nxt)
-        if tag == "eol":
-            return self._add(_EOL, 0, nxt)
+        if tag == "set": return self._add(_CHAR, node[1], nxt)
+        if tag == "bol": return self._add(_BOL, 0, nxt)
+        if tag == "eol": return self._add(_EOL, 0, nxt)
         if tag == "cat":
-            for item in reversed(node[1]):
-                nxt = self._compile(item, nxt)
+            for item in reversed(node[1]): nxt = self._compile(item, nxt)
             return nxt
         if tag == "alt":
             starts = [self._compile(branch, nxt) for branch in node[1]]
             head = starts[-1]
-            for start in reversed(starts[:-1]):
-                head = self._add(_SPLIT, 0, (start, head))
+            for start in reversed(starts[:-1]): head = self._add(_SPLIT, 0, (start, head))
             return head
         _, inner, low, high = node
         tail = nxt
         if high is None:
             loop = self._add(_SPLIT, 0, None)
-            body = self._compile(inner, loop)
-            self.outs[loop] = (body, nxt)
+            self.outs[loop] = (self._compile(inner, loop), nxt)
             tail = loop
         else:
-            for _ in range(high - low):
-                tail = self._add(_SPLIT, 0, (self._compile(inner, tail), nxt))
-        for _ in range(low):
-            tail = self._compile(inner, tail)
+            for _ in range(high - low): tail = self._add(_SPLIT, 0, (self._compile(inner, tail), nxt))
+        for _ in range(low): tail = self._compile(inner, tail)
         return tail
 
     def _close(self, seeds: int, bol: bool, eol: bool) -> int:
-        out = 0
-        seen = 0
+        out = seen = 0
         stack = []
         while seeds:
-            low = seeds & -seeds
-            stack.append(low.bit_length() - 1)
-            seeds ^= low
+            low = seeds & -seeds; stack.append(low.bit_length() - 1); seeds ^= low
         kinds, outs = self.kinds, self.outs
         while stack:
             state = stack.pop()
-            if (seen >> state) & 1:
-                continue
+            if (seen >> state) & 1: continue
             seen |= 1 << state
             kind = kinds[state]
-            if kind == _SPLIT:
-                stack.extend(outs[state])
+            if kind == _SPLIT: stack.extend(outs[state])
             elif kind == _BOL:
-                if bol:
-                    stack.append(outs[state])
+                if bol: stack.append(outs[state])
             elif kind == _EOL:
                 out |= 1 << state
-                if eol:
-                    stack.append(outs[state])
-            else:
-                out |= 1 << state
+                if eol: stack.append(outs[state])
+            else: out |= 1 << state
         return out
 
-    def _reset_dfa(self) -> None:
-        self.masks = []
-        self.index = {}
-        self.rows = []
-        self.accepting = []
-        self.end_accepting = []
-        self.start_line = self._state(self._close(1 << self.start, True, False))
-        self.start_mid = self._state(self._close(1 << self.start, False, False))
+    def _cache(self) -> _DfaCache:
+        cache = getattr(self._local, "dfa", None)
+        if cache is None:
+            cache = _DfaCache(self)
+            self._local.dfa = cache
+        return cache
 
-    def _state(self, mask: int) -> int:
-        found = self.index.get(mask)
-        if found is None:
-            found = len(self.masks)
-            self.index[mask] = found
-            self.masks.append(mask)
-            self.rows.append([-1] * 256)
-            self.accepting.append(bool(mask & self.match_bit))
-            self.end_accepting.append(None)
-        return found
-
-    def _step(self, state: int, byte: int) -> int:
-        mask = self.masks[state]
-        nxt = 0
-        sets, outs = self.sets, self.outs
+    def _step(self, cache: _DfaCache, state: int, byte: int) -> tuple[_DfaCache, int]:
+        mask, nxt = cache.masks[state], 0
+        kinds, sets, outs = self.kinds, self.sets, self.outs
         while mask:
-            low = mask & -mask
-            index = low.bit_length() - 1
-            mask ^= low
-            if self.kinds[index] == _CHAR and (sets[index] >> byte) & 1:
+            low = mask & -mask; index = low.bit_length() - 1; mask ^= low
+            if kinds[index] == _CHAR and (sets[index] >> byte) & 1:
                 nxt |= 1 << outs[index]
-        if len(self.masks) >= _DFA_MAX_STATES:
-            # The cache is full: start it again. Each rebuilt step is still bounded by the NFA's size.
-            self._reset_dfa()
-            return self._state(self._close(nxt | (1 << self.start), False, False))
-        target = self._state(self._close(nxt | (1 << self.start), False, False))
-        self.rows[state][byte] = target
-        return target
+        target_mask = self._close(nxt | (1 << self.start), False, False)
+        target = cache.index.get(target_mask)
+        if target is not None:
+            cache.rows[state][byte] = target
+            return cache, target
+        if len(cache.masks) >= _DFA_MAX_STATES:
+            cache = _DfaCache(self)
+            self._local.dfa = cache
+            return cache, cache.state(target_mask, self.match_bit)
+        target = cache.state(target_mask, self.match_bit)
+        cache.rows[state][byte] = target
+        return cache, target
 
-    def _ends_in_match(self, state: int, empty_line: bool) -> bool:
-        if self.accepting[state]:
-            return True
-        pending = self.masks[state] & self.eol_states
-        if not pending:
-            return False
-        return bool(self._close(pending, empty_line, True) & self.match_bit)
+    def _ends_in_match(self, cache: _DfaCache, state: int, empty_line: bool) -> bool:
+        if cache.accepting[state]: return True
+        if empty_line:
+            if cache.empty_accepting is None:
+                pending = cache.masks[state] & self.eol_states
+                cache.empty_accepting = bool(pending and (self._close(pending, True, True) & self.match_bit))
+            return cache.empty_accepting
+        cached = cache.end_accepting[state]
+        if cached is not None: return cached
+        pending = cache.masks[state] & self.eol_states
+        res = bool(pending and (self._close(pending, False, True) & self.match_bit))
+        cache.end_accepting[state] = res
+        return res
 
     def line_matches(self, line: bytes) -> bool:
-        if not line:
-            return self._ends_in_match(self.start_line, True)
-        state = self.start_line
-        if self.accepting[state]:
-            return True
-        rows, accepting = self.rows, self.accepting
+        cache = self._cache()
+        if not line: return self._ends_in_match(cache, cache.start_line, True)
+        state = cache.start_line
+        if cache.accepting[state]: return True
+        rows, accepting = cache.rows, cache.accepting
         for byte in line:
             nxt = rows[state][byte]
             if nxt < 0:
-                nxt = self._step(state, byte)
-                rows, accepting = self.rows, self.accepting
+                cache, nxt = self._step(cache, state, byte)
+                rows, accepting = cache.rows, cache.accepting
             state = nxt
-            if accepting[state]:
-                return True
-        return self._ends_in_match(state, False)
+            if accepting[state]: return True
+        return self._ends_in_match(cache, state, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,18 +628,12 @@ _NO_NEWLINE = b"\\ No newline at end of file"
 
 @dataclass(frozen=True, slots=True)
 class _Hunk:
-    old_start: int
-    old_count: int
-    new_start: int
-    new_count: int
-    old: tuple
-    new: tuple
+    old_start: int; old_count: int; new_start: int; new_count: int; old: tuple; new: tuple
 
 
 @dataclass(frozen=True, slots=True)
 class PatchResult:
-    generation: int
-    files: tuple
+    generation: int; files: tuple
 
 
 def _patch_name(raw: bytes, side: bytes):
@@ -677,15 +652,31 @@ def _patch_name(raw: bytes, side: bytes):
         raise VfsError("bad_patch", "a patch names %s" % exc.detail) from None
 
 
+def _lf_lines(data: bytes) -> list[bytes]:
+    """Split on LF only, keeping line endings so embedded CR stays intact."""
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def parse_patch(patch) -> tuple:
     """``((old_name, new_name, hunks), ...)`` for a unified diff, or ``bad_patch``."""
     if type(patch) is str:
-        patch = patch.encode("utf-8")
+        if len(patch) > PATCH_MAX_BYTES:
+            raise VfsError("bad_patch", "a patch is at most %d bytes" % PATCH_MAX_BYTES)
+        try:
+            patch = patch.encode("utf-8")
+        except UnicodeEncodeError:
+            raise VfsError("bad_patch", "a patch must be valid UTF-8") from None
     if type(patch) is not bytes:
         raise VfsError("bad_patch", "a patch is bytes or str")
     if len(patch) > PATCH_MAX_BYTES:
         raise VfsError("bad_patch", "a patch is at most %d bytes" % PATCH_MAX_BYTES)
-    lines = patch.splitlines(keepends=True)
+    lines = _lf_lines(patch)
     files = []
     hunk_count = 0
     i = 0
@@ -747,7 +738,7 @@ def parse_patch(patch) -> tuple:
 
 
 def _apply_hunks(name: str, data: bytes, hunks) -> bytes:
-    lines = data.splitlines(keepends=True)
+    lines = _lf_lines(data)
     out = []
     upto = 0
     for hunk in hunks:

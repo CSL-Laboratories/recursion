@@ -48,7 +48,7 @@ from decimal import (ROUND_HALF_EVEN, Clamped, Context, Decimal, DecimalExceptio
                      Inexact, InvalidOperation, Overflow, Rounded, Subnormal, Underflow, localcontext)
 from enum import Enum
 from itertools import islice
-from threading import Lock
+from threading import Lock, RLock
 from types import MappingProxyType
 
 __all__ = [
@@ -201,10 +201,12 @@ _EXACT = Context(prec=18, Emax=999999, Emin=-999999, clamp=0, capitals=1, roundi
                                   Overflow, Rounded, Subnormal, Underflow])
 
 
+_QUANTA = tuple(Decimal(1).scaleb(exp) for exp in range(-12, 6))
+
+
 def money(value: object) -> Decimal:
     """USD as text (up to six whole and twelve fractional digits) or an exact ``Decimal`` in the same bounds."""
     if type(value) is str:
-        # Bound the text before parsing, so no work grows with an exponent or a length.
         if len(value) > 19 or _USD.fullmatch(value) is None:
             raise ValueError("expected an unsigned decimal USD amount")
         return Decimal(value)
@@ -212,14 +214,13 @@ def money(value: object) -> Decimal:
         raise ValueError("expected an unsigned finite Decimal or USD text")
     if not -12 <= value.adjusted() <= 5:
         raise ValueError("USD magnitude out of bounds")
+    if not any(value.same_quantum(q) for q in _QUANTA):
+        raise ValueError("USD scale out of bounds")
     try:
         with localcontext(_EXACT) as ctx:
-            bounded = ctx.create_decimal(value)
+            return ctx.create_decimal(value)
     except DecimalException as exc:
         raise ValueError("USD precision out of bounds") from exc
-    if bounded.as_tuple().exponent < -12:
-        raise ValueError("USD scale out of bounds")
-    return bounded
 
 
 def canonical_usd(value: object) -> str:
@@ -302,6 +303,10 @@ class BudgetLedger:
             return "SESSION_BUDGET"
         return None
 
+    def _remaining(self) -> Decimal:
+        with self._lock, localcontext(_EXACT):
+            return self._budget - self._spent
+
     def rejection(self, cost: object, per_request_max_usd: object) -> str | None:
         return self._rejection(money(cost), money(per_request_max_usd))
 
@@ -334,7 +339,9 @@ def kv_digest(namespace: object, span: object) -> str:
     validate_id(namespace)
     if type(span) is not bytes:
         raise ValueError("expected the span as bytes")
-    return hashlib.sha256(_KV_DOMAIN + namespace.encode("ascii") + b"\x00" + span).hexdigest()
+    digest = hashlib.sha256(_KV_DOMAIN + namespace.encode("ascii") + b"\x00")
+    digest.update(span)
+    return digest.hexdigest()
 
 
 def _kv_key(lane_id: object, model_id: object, digest: object, tokens: object, now_ns: object) -> tuple:
@@ -390,7 +397,7 @@ class KvAffinity:
                 return
             self._tokens[key] = tokens
             self._tokens.move_to_end(key)
-            self._expiry[key] = now_ns + self._ttl_ns
+            self._expiry[key] = min(MAX_NS, now_ns + self._ttl_ns)
             self._expiry.move_to_end(key)
             if len(self._tokens) > self._capacity:
                 victim, _ = self._tokens.popitem(last=False)
@@ -679,7 +686,8 @@ class _Health:
         return Breaker.HALF_OPEN if self.open_until else Breaker.READY
 
     def trip(self, now: int, duration: int) -> None:
-        self.open_until = max(self.open_until, now + duration)
+        # _reap/complete saturate at MAX_NS. Explicit route/open_circuit/rate_limit refuse overflow via _now(span).
+        self.open_until = max(self.open_until, min(MAX_NS, now + duration))
         self.probing = False
         self.generation += 1
 
@@ -751,14 +759,16 @@ class PrivacyCostRouter:
         self._clock_ns = clock_ns
         self._wall_clock = wall_clock if wall_clock is not None else (lambda: datetime.now(timezone.utc))
         self._last_ns = -1
-        self._lock = Lock()
+        self._lock = RLock()
 
     # -- clock, health, reaper (callers hold self._lock)
 
-    def _now(self) -> int:
+    def _now(self, span: int = 0) -> int:
         now = check_int(self._clock_ns(), 0, MAX_NS)
         if now < self._last_ns:
             raise ValueError("monotonic clock moved backwards")
+        if span and now > MAX_NS - span:
+            raise ValueError("deadline exceeds MAX_NS")
         self._last_ns = now
         return now
 
@@ -789,13 +799,16 @@ class PrivacyCostRouter:
     def open_circuit(self, lane_id: str, duration_ns: int) -> None:
         check_int(duration_ns, 1, MAX_NS)
         with self._lock:
-            self._get_health(lane_id).trip(self._now(), duration_ns)
+            health = self._get_health(lane_id)
+            now = self._now(duration_ns)
+            health.trip(now, duration_ns)
 
     def rate_limit(self, lane_id: str, duration_ns: int) -> None:
         check_int(duration_ns, 1, MAX_NS)
         with self._lock:
             health = self._get_health(lane_id)
-            health.limited_until = max(health.limited_until, self._now() + duration_ns)
+            now = self._now(duration_ns)
+            health.limited_until = max(health.limited_until, now + duration_ns)
 
     def breaker_state(self, lane_id: str) -> Breaker:
         with self._lock:
@@ -831,18 +844,12 @@ class PrivacyCostRouter:
 
     def _unavailable(self, request: Request, lane: Lane, now: int) -> str | None:
         health = self._health[lane.lane_id]
-        if health.state(now) is Breaker.OPEN:
-            return "CIRCUIT_OPEN"
-        if health.probing:
-            return "HALF_OPEN_IN_FLIGHT"
-        if now < health.limited_until:
-            return "RATE_LIMITED"
-        if len(self._pending) >= self._maximum:
-            return "IN_FLIGHT_LIMIT"
-        if request.input_tokens + request.output_tokens > lane.context_window:
-            return "CONTEXT_WINDOW"
-        if not request.required_capabilities <= lane.capabilities:
-            return "CAPABILITY_MISMATCH"
+        if health.state(now) is Breaker.OPEN: return "CIRCUIT_OPEN"
+        if health.probing: return "HALF_OPEN_IN_FLIGHT"
+        if now < health.limited_until: return "RATE_LIMITED"
+        if len(self._pending) >= self._maximum: return "IN_FLIGHT_LIMIT"
+        if request.input_tokens + request.output_tokens > lane.context_window: return "CONTEXT_WINDOW"
+        if not request.required_capabilities <= lane.capabilities: return "CAPABILITY_MISMATCH"
         return None
 
     @staticmethod
@@ -884,27 +891,23 @@ class PrivacyCostRouter:
         if not admitted:
             # A request every lane refuses touches no clock, cache, price, health or budget.
             raise NoCompliantLaneError(request, rejected)
+        stamp = _utc_stamp(self._wall_clock())
         with self._lock:
-            now = self._now()
+            now = self._now(self._reservation_ttl)
             self._reap(now)
-            stamp = _utc_stamp(self._wall_clock())
+            remaining = self._ledger._remaining()
             candidates = []
-            for lane in admitted:
-                reason = self._unavailable(request, lane, now)
-                if reason is None:
-                    prediction = self._predict(request, lane, now)
-                    if prediction.p95 > request.max_p95_ms:
-                        reason = "LATENCY_SLA"
-                    else:
-                        # Quotes are below 200000 USD at scale <= 12. Request already checked its cap.
-                        reason = self._ledger._rejection(prediction.reserve, request.per_request_max_usd)
-                if reason is None:
-                    candidates.append(prediction)
-                else:
-                    rejected.append(Rejection(lane.lane_id, reason))
-            if not candidates:
-                raise NoCompliantLaneError(request, rejected)
-            # Stage 3 sees only fully eligible predictions.
+            with localcontext(_EXACT):
+                for lane in admitted:
+                    reason = self._unavailable(request, lane, now)
+                    if reason is None:
+                        prediction = self._predict(request, lane, now)
+                        if prediction.p95 > request.max_p95_ms: reason = "LATENCY_SLA"
+                        elif prediction.reserve > request.per_request_max_usd: reason = "PER_REQUEST_BUDGET"
+                        elif prediction.reserve > remaining: reason = "SESSION_BUDGET"
+                    if reason is None: candidates.append(prediction)
+                    else: rejected.append(Rejection(lane.lane_id, reason))
+            if not candidates: raise NoCompliantLaneError(request, rejected)
             chosen = self._choose(candidates)
             winner = chosen.lane.lane_id
             label = "LOWER_UTILITY" if self._strategy == "utility" else "ROUND_ROBIN"
@@ -913,17 +916,14 @@ class PrivacyCostRouter:
                                      tuple(sorted(r for r in rejected if r.lane_id != winner)), chosen.price,
                                      chosen.hit, chosen.p95, stamp)
             health = self._health[winner]
-            with localcontext(_EXACT):
-                discount = chosen.reserve - chosen.price
+            with localcontext(_EXACT): discount = chosen.reserve - chosen.price
             reservation = _Reservation(receipt, health.generation, self._key(request, chosen.lane), chosen.reserve,
                                        discount, now + self._reservation_ttl)
             if not self._ledger.try_charge(chosen.reserve, request.per_request_max_usd):
                 raise RuntimeError("inconsistent reservation under the session lock")
             self._pending[id(receipt)] = reservation
-            if health.state(now) is Breaker.HALF_OPEN:
-                health.probing = True
-            if self._strategy == "round_robin":
-                self._cursor = winner
+            if health.state(now) is Breaker.HALF_OPEN: health.probing = True
+            if self._strategy == "round_robin": self._cursor = winner
             return receipt
 
     def complete(self, receipt: RoutingReceipt, *, success: bool, kv_hit_confirmed: bool = False) -> None:

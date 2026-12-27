@@ -66,6 +66,8 @@ def malformed(plan) -> str:
     """Why ``plan`` is not exactly the closed schema, or ``""`` when it is."""
     if type(plan) is not dict:
         return "a plan is a dict"
+    if any(type(key) is not str for key in plan):
+        return "a plan has str keys"
     if set(plan) != set(PLAN_FIELDS):
         return "a plan has exactly the keys %s" % ", ".join(sorted(PLAN_FIELDS))
     for key, kind in PLAN_FIELDS.items():
@@ -130,6 +132,9 @@ def plan_from_row(row) -> dict:
             continue
         raw = row[key]
         if raw == MISSING:
+            continue
+        if type(raw) is not str:
+            plan[key] = raw
             continue
         if kind is bool:
             plan[key] = {"true": True, "false": False}.get(raw, raw)

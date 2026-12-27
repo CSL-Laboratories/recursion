@@ -27,12 +27,13 @@ class PathGuard(AbstractContextManager):
         if self.enabled:
             try:
                 self.pin(self.root)
-            except BaseException:
-                self.__exit__(None, None, None)
+            except BaseException as exc:
+                self.__exit__(type(exc), exc, exc.__traceback__)
                 raise
         return self
 
     def __exit__(self, *args):
+        in_flight = args[1] if len(args) > 1 else None
         with self._lock:
             failure = None
             try:
@@ -40,12 +41,14 @@ class PathGuard(AbstractContextManager):
                     api = _api()
                     for handle in reversed(tuple(self.handles.values())):
                         try:
-                            api.CloseHandle(handle)
+                            _close_handle(api, handle)
                         except BaseException as exc:
                             if failure is None or (isinstance(failure, Exception)
                                                    and not isinstance(exc, Exception)):
                                 failure = exc
-                if failure is not None:
+                if in_flight is not None and isinstance(failure, Exception):
+                    in_flight.add_note("CloseHandle failed during guard cleanup: %s" % failure)
+                elif failure is not None:
                     raise failure
             finally:
                 self.handles.clear()
@@ -58,6 +61,15 @@ class PathGuard(AbstractContextManager):
         with self._lock:
             if path not in self.handles:
                 self._pin(path)
+
+    def unpin(self, path):
+        if not self.enabled:
+            return
+        with self._lock:
+            handle = self.handles.pop(path, None)
+            self.paths.pop(path, None)
+            if handle is not None:
+                _close_handle(_api(), handle)
 
     def _pin(self, path):
         api = _api()
@@ -77,10 +89,13 @@ class PathGuard(AbstractContextManager):
                 raise OSError("directory handle escaped root")
             self.handles[path] = handle
             self.paths[path] = final
-        except BaseException:
+        except BaseException as exc:
             self.handles.pop(path, None)
             self.paths.pop(path, None)
-            api.CloseHandle(handle)
+            try:
+                _close_handle(api, handle)
+            except OSError as close_err:
+                exc.add_note("CloseHandle failed during pin cleanup: %s" % close_err)
             raise
 
     def verify(self):
@@ -120,6 +135,15 @@ def _normalized(path):
 def _invalid():
     import ctypes
     return ctypes.c_void_p(-1).value
+
+
+def _close_handle(api, handle):
+    import ctypes
+    if not api.CloseHandle(handle):
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        win_error = getattr(ctypes, "WinError", None)
+        err = get_last_error() if get_last_error else 0
+        raise win_error(err) if err and win_error else OSError("CloseHandle returned 0")
 
 
 def _api():

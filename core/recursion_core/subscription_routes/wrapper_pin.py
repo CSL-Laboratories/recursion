@@ -113,12 +113,12 @@ def check_link_requirements(allowed_link_targets: object, full_access_acknowledg
     filesystem roots. ``full_access_acknowledged`` counts only as the bool ``True``; any non-bool refuses.
     """
 
-    if not isinstance(full_access_acknowledged, bool):  # "true", 1 and the like are not an acknowledgment
+    if type(full_access_acknowledged) is not bool:  # "true", 1 and the like are not an acknowledgment
         raise WrapperPinRefused("route_full_access_malformed", "")
     if not isinstance(allowed_link_targets, (tuple, frozenset)):
         raise WrapperPinRefused("requirements_malformed", "allowed_link_targets")
     for target in allowed_link_targets:
-        if (not isinstance(target, str) or "\x00" in target or not os.path.isabs(target)
+        if (type(target) is not str or "\x00" in target or not os.path.isabs(target)
                 or os.path.dirname(target) == target or ntpath.dirname(target) == target
                 or os.path.normpath(target) != target):
             raise WrapperPinRefused("requirements_malformed", "allowed_link_targets")
@@ -227,7 +227,7 @@ def verify_antigravity_pin(
 
 
 def _check_hex(digest: object, detail: str) -> None:
-    if not isinstance(digest, str) or len(digest) != 64 or any(char not in _HEX64 for char in digest):
+    if type(digest) is not str or len(digest) != 64 or any(char not in _HEX64 for char in digest):
         raise WrapperPinRefused("wrapper_pin_malformed", detail)
 
 
@@ -292,17 +292,24 @@ def _hash_regular(path: str, detail: str) -> str:
         raise WrapperPinRefused(missing, detail)
     digest = hashlib.sha256()
     total = 0
-    with open(path, "rb", opener=_open_regular) as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise WrapperPinRefused(missing, detail)
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_FILE_BYTES:
-                raise WrapperPinRefused("wrapper_file_too_large", detail)
-            digest.update(chunk)
+    try:
+        with open(path, "rb", opener=_open_regular) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise WrapperPinRefused(missing, detail)
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_FILE_BYTES:
+                    raise WrapperPinRefused("wrapper_file_too_large", detail)
+                digest.update(chunk)
+    except WrapperPinRefused:
+        raise
+    except FileNotFoundError:
+        raise WrapperPinRefused(missing, detail) from None
+    except OSError:
+        raise WrapperPinRefused("wrapper_tree_unreadable", detail) from None
     return digest.hexdigest()
 
 
@@ -348,7 +355,16 @@ def _manifest_walk(install_root: str, allowed: tuple[str, ...], full_access: boo
         if require_owned:
             _require_owned_path(directory, directory=True, detail=prefix.rstrip("/"))  # includes empty directories
         try:
-            names = sorted(os.listdir(directory))
+            remaining = _MAX_FILES - count
+            names: list[str] = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if len(names) >= remaining:
+                        raise WrapperPinRefused("wrapper_tree_too_large", str(_MAX_FILES + 1))
+                    names.append(entry.name)
+            names.sort()
+        except WrapperPinRefused:
+            raise
         except OSError:
             raise WrapperPinRefused("wrapper_tree_unreadable", prefix.rstrip("/")) from None
         for name in names:
@@ -357,7 +373,10 @@ def _manifest_walk(install_root: str, allowed: tuple[str, ...], full_access: boo
             count += 1
             if count > _MAX_FILES:
                 raise WrapperPinRefused("wrapper_tree_too_large", str(count))
-            info = os.lstat(path)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                raise WrapperPinRefused("wrapper_tree_unreadable", rel) from None
             mode = info.st_mode
             if stat.S_ISLNK(mode) or _is_reparse_point(info):
                 real = os.path.realpath(path)
@@ -391,7 +410,8 @@ def _manifest_walk(install_root: str, allowed: tuple[str, ...], full_access: boo
                 else:
                     raise WrapperPinRefused("wrapper_package_not_a_file", rel)
             elif stat.S_ISDIR(mode):
-                pending.append((path, rel + "/", above + (os.path.realpath(path),)))
+                next_real = path if os.name == "posix" else os.path.realpath(path)
+                pending.append((path, rel + "/", above + (next_real,)))
             elif stat.S_ISREG(mode):
                 if require_owned:
                     _require_owned_path(path, directory=False, detail=rel)
@@ -421,9 +441,38 @@ def _relative_name(prefix: str, name: str) -> str:
     return prefix + name
 
 
+def _is_strictly_sorted_rows(rows: tuple[tuple[str, str], ...]) -> bool:
+    prev = ""
+    for index, (path, _) in enumerate(rows):
+        if index and path <= prev:
+            return False
+        prev = path
+    return True
+
+
 def _first_package_diff(
     measured: tuple[tuple[str, str], ...], pinned: tuple[tuple[str, str], ...]
 ) -> str:
+    if _is_strictly_sorted_rows(measured) and _is_strictly_sorted_rows(pinned):
+        i = j = 0
+        m_len, p_len = len(measured), len(pinned)
+        while i < m_len and j < p_len:
+            mp, md = measured[i]
+            pp, pd = pinned[j]
+            if mp == pp:
+                if md != pd:
+                    return mp
+                i += 1
+                j += 1
+            elif mp < pp:
+                return mp
+            else:
+                return pp
+        if i < m_len:
+            return measured[i][0]
+        if j < p_len:
+            return pinned[j][0]
+        return "package"
     got = dict(measured)
     want = dict(pinned)
     for path in sorted(set(got) | set(want)):

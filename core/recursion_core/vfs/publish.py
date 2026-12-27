@@ -203,11 +203,11 @@ def materialize(plan, token, *, platform=None) -> PublishResult:
     if platform == "nt" and len(plan.changes) > 1:
         raise PublishRefused("windows_multi_file", "Windows publishes one file at a time; this plan has %d"
                              % len(plan.changes))
-    if not plan.changes:
-        return PublishResult((), (), "none", True)
     stage = secrets.token_hex(8)
     with mount.write_lock:
         _verify_host(plan)
+        if not plan.changes:
+            return PublishResult((), (), "none", True)
         if platform == "nt":
             method = _publish_by_path(plan, stage)
         elif _by_fd_supported():
@@ -293,14 +293,19 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
     write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec
     exchange = _rename2_fn()
     used = {"exchange": False, "replace": False}
-    root_fd = os.open(plan.root, dir_flags)
-    fds = [root_fd]
-    undo = []
+    fds: list[int] = []
+    held_parents: dict[tuple, int] = {}
+    held_order: list[tuple] = []
+    undo: list[tuple] = []
+    root_fd = None
     stage = STAGE_PREFIX + nonce
     stage_made = False
     stage_fd = None
     preserve_stage = False
+    committed = False
     try:
+        root_fd = os.open(plan.root, dir_flags)
+        fds.append(root_fd)
         held = os.fstat(root_fd)
         if (held.st_dev, held.st_ino) != plan.mount.base.identity:
             raise PublishRefused("host_changed", "the root is another directory than the one captured")
@@ -311,8 +316,6 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
         os.fchmod(stage_fd, STAGE_DIR_MODE)
         root_id = plan.mount.base.identity
         dir_ids = {"": root_id}
-        held_parents = {}
-        held_order = []
         max_held_parents = 16
 
         def cache_parent(parts: tuple, fd: int) -> None:
@@ -351,19 +354,24 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                         if not create:
                             raise PublishRefused("host_changed", "%s lost its directory" % label) from None
                         os.mkdir(part, STAGE_DIR_MODE, dir_fd=current)
-                        child = os.open(part, dir_flags, dir_fd=current)
-                        os.fchmod(child, STAGE_DIR_MODE)
                         created = True
-                    info = os.fstat(child)
-                    child_id = (info.st_dev, info.st_ino)
-                    if created:
-                        dir_ids[key] = child_id
-                        undo.append(("mkdir", parts[:depth], cur_id, part, child_id))
-                    elif key in dir_ids and dir_ids[key] != child_id:
+                        undo.append(("mkdir", parts[:depth], cur_id, part, None))
+                        child = os.open(part, dir_flags, dir_fd=current)
+                    try:
+                        if created:
+                            os.fchmod(child, STAGE_DIR_MODE)
+                        info = os.fstat(child)
+                        child_id = (info.st_dev, info.st_ino)
+                        if created:
+                            dir_ids[key] = child_id
+                            undo[-1] = ("mkdir", parts[:depth], cur_id, part, child_id)
+                        elif key in dir_ids and dir_ids[key] != child_id:
+                            raise PublishRefused("host_changed", "parent directory moved")
+                        else:
+                            dir_ids[key] = child_id
+                    except BaseException:
                         os.close(child)
-                        raise PublishRefused("host_changed", "parent directory moved")
-                    else:
-                        dir_ids[key] = child_id
+                        raise
                     if current != root_fd:
                         os.close(current)
                     current = child
@@ -501,10 +509,31 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             raise PublishRefused("host_changed", "post-publish verification failed: %s" % exc.code) from None
         if final.identity != plan.mount.base.identity or final.tree_digest != plan.target_digest:
             raise PublishRefused("host_changed", "the host tree did not match the approved target")
+        committed = True
+        try:
+            for entry in os.listdir(stage_fd):
+                os.unlink(entry, dir_fd=stage_fd)
+            os.rmdir(stage, dir_fd=root_fd)
+            stage_made = False
+        except OSError:
+            preserve_stage = True
+            raise PublishRefused("cleanup_failed", "published; recovery=" + os.path.join(plan.root, stage)) from None
     except BaseException as exc:
+        if committed:
+            raise
         preserve_stage = True
-        failed = _roll_back(undo, root_fd, stage_fd, dir_flags, held_parents) if stage_fd is not None else []
+        failed = (_roll_back(undo, root_fd, stage_fd, dir_flags, held_parents)
+                  if root_fd is not None and undo else [])
         preserve_stage = bool(failed)
+        if not preserve_stage:
+            try:
+                if stage_fd is not None:
+                    for entry in os.listdir(stage_fd):
+                        os.unlink(entry, dir_fd=stage_fd)
+                if stage_made and root_fd is not None:
+                    os.rmdir(stage, dir_fd=root_fd)
+            except OSError:
+                pass
         if not isinstance(exc, Exception):
             raise
         code = "rollback_incomplete" if failed else "rolled_back"
@@ -514,18 +543,17 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             detail += "; recovery=" + os.path.join(plan.root, stage)
         raise PublishRefused(code, detail) from None
     finally:
-        try:
-            if stage_fd is not None and not preserve_stage:
-                for entry in os.listdir(stage_fd):
-                    os.unlink(entry, dir_fd=stage_fd)
-            if stage_made and not preserve_stage:
-                os.rmdir(stage, dir_fd=root_fd)
-        finally:
-            for fd in reversed(list(held_parents.values())):
+        for fd in reversed(list(held_parents.values())):
+            try:
                 os.close(fd)
-            held_parents.clear()
-            for fd in reversed(fds):
+            except OSError:
+                pass
+        held_parents.clear()
+        for fd in reversed(fds):
+            try:
                 os.close(fd)
+            except OSError:
+                pass
     if used["exchange"]:
         return "exchange"
     return "replace" if used["replace"] else "rename"
@@ -599,7 +627,7 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
                 os.unlink(extra, dir_fd=stage_fd)
             elif kind == "mkdir":
                 info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
-                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != extra:
+                if not stat.S_ISDIR(info.st_mode) or (extra is not None and (info.st_dev, info.st_ino) != extra):
                     raise OSError(errno.EEXIST, "directory replaced")
                 os.rmdir(leaf, dir_fd=parent)
         except OSError:
@@ -620,11 +648,17 @@ def _plain(info, path) -> bool:
 
 
 def _publish_by_path(plan: PublishPlan, nonce: str) -> str:
+    method = None
     try:
         with PathGuard(plan.root) as guard:
-            return _publish_path_guarded(plan, nonce, guard)
+            method = _publish_path_guarded(plan, nonce, guard)
+    except PublishRefused:
+        raise
     except OSError:
+        if method is not None:
+            raise PublishRefused("cleanup_failed", "published but failed to close path guard") from None
         raise PublishRefused("host_changed", "opened path failed confinement") from None
+    return method
 
 
 def _publish_path_guarded(plan, nonce, guard):
@@ -701,8 +735,9 @@ def _publish_path_guarded(plan, nonce, guard):
             os.remove(backup)
             displaced = None
             return "remove"
-        temp = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
+        candidate = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
+        temp = candidate
         try:
             guard.verify_fd(fd)
             data = memoryview(plan.blobs[change.new_sha256].data)
@@ -727,6 +762,7 @@ def _publish_path_guarded(plan, nonce, guard):
         return "replace"
     except BaseException as exc:
         restored_err = None
+        cleanup_failed = []
         if displaced is not None:
             try:
                 if os.name == "nt":
@@ -741,16 +777,19 @@ def _publish_path_guarded(plan, nonce, guard):
             try:
                 os.remove(temp)
             except OSError:
-                pass
+                cleanup_failed.append(temp)
         for path in reversed(made):
             try:
+                guard.unpin(path)
                 os.rmdir(path)
             except OSError:
-                pass
+                cleanup_failed.append(path)
         if not isinstance(exc, Exception):
             raise
         if restored_err is not None:
             raise PublishRefused("rollback_incomplete", "recovery=" + displaced) from None
+        if cleanup_failed:
+            raise PublishRefused("rollback_incomplete", ", ".join(cleanup_failed)) from None
         if isinstance(exc, PublishRefused):
             raise
         raise PublishRefused("rolled_back", type(exc).__name__) from None

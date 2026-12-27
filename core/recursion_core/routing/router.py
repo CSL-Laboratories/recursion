@@ -42,15 +42,61 @@ class _Refuse(Exception):
         self.code, self.reason = code, reason
 
 
+def _is_str(value: object) -> bool:
+    return issubclass(type(value), str)
+
+
+def _is_list(value: object) -> bool:
+    return issubclass(type(value), list)
+
+
+def _is_dict(value: object) -> bool:
+    return issubclass(type(value), dict)
+
+
 def _entry_ok(engine: object, entry: object) -> bool:
-    if not isinstance(engine, str) or engine not in ENGINES or not isinstance(entry, Mapping):
+    if not _is_str(engine) or engine not in ENGINES or not isinstance(entry, Mapping):
         return False
     routable, reason = entry.get("routable"), entry.get("reason")
-    if not isinstance(routable, bool):
+    if type(routable) is not bool:
         return False
     if routable:
         return reason is None
-    return isinstance(reason, str) and _CODE.fullmatch(reason) is not None
+    return _is_str(reason) and _CODE.fullmatch(reason) is not None
+
+
+def _snapshot_once(engines: Mapping) -> tuple[dict | None, str | None, bool]:
+    try:
+        rows = dict.copy(engines) if type(engines) is dict else dict(engines)
+    except (KeyError, RuntimeError):
+        return None, "detection_malformed", False
+    plain_rows = all(type(row) is dict for row in rows.values())
+    out: dict[str, dict] = {}
+    for eng, row in rows.items():
+        try:
+            if type(row) is dict:
+                snap_row = dict.copy(row)
+                entry = {"routable": snap_row.get("routable"), "reason": snap_row.get("reason")}
+            else:
+                entry = {"routable": row.get("routable"), "reason": row.get("reason")} if isinstance(row, Mapping) else None
+        except (KeyError, RuntimeError):
+            return None, "detection_malformed", False
+        if not _entry_ok(eng, entry):
+            return None, "detection_malformed"
+        out[eng] = entry
+    if not plain_rows:
+        return out, None, False
+    try:
+        same_rows = all(
+            dict.get(row, "routable") == out[eng]["routable"]
+            and dict.get(row, "reason") == out[eng]["reason"]
+            for eng, row in rows.items()
+        )
+        if same_rows and (type(engines) is not dict or dict.copy(engines) == rows):
+            return out, None, False
+    except (KeyError, RuntimeError):
+        return None, "detection_malformed", False
+    return None, "detection_malformed", True
 
 
 def snapshot(detection: object) -> tuple[dict | None, str | None]:
@@ -64,23 +110,20 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
         return None, "detection_unavailable"
     try:
         engines = detection.get("engines", _MISSING)
-        if engines is _MISSING:
-            return None, "detection_unavailable"
-        if not isinstance(engines, Mapping):
-            return None, "detection_malformed"
-        rows = dict(engines)
     except (KeyError, RuntimeError):
         return None, "detection_malformed"
-    out: dict[str, dict] = {}
-    for eng, row in rows.items():
-        try:
-            entry = {"routable": row.get("routable"), "reason": row.get("reason")} if isinstance(row, Mapping) else None
-        except (KeyError, RuntimeError):
-            return None, "detection_malformed"
-        if not _entry_ok(eng, entry):
-            return None, "detection_malformed"
-        out[eng] = entry
-    return out, None
+    if engines is _MISSING:
+        return None, "detection_unavailable"
+    if not isinstance(engines, Mapping):
+        return None, "detection_malformed"
+    for _ in range(4):
+        result = _snapshot_once(engines)
+        if len(result) == 2:
+            return result
+        out, err, retry = result
+        if not retry:
+            return out, err
+    return None, "detection_malformed"
 
 
 def _state(config: Config, entries: dict | None, err: str | None, engine: str) -> str | None:
@@ -97,22 +140,71 @@ def _state(config: Config, entries: dict | None, err: str | None, engine: str) -
     return None
 
 
+def _same_str(a: object, b: object) -> bool:
+    if a is None or b is None:
+        return a is b
+    return _is_str(a) and _is_str(b) and str.__eq__(a, b)
+
+
+def _same_str_list(a: list, b: list) -> bool:
+    return (
+        len(a) == len(b)
+        and all(_is_str(x) and _is_str(y) and str.__eq__(x, y)
+                for x, y in zip(a, b))
+    )
+
+
 def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
     if not isinstance(task, Mapping):
         raise _Refuse("bad_task", "task")
-    try:
-        # Snapshot dicts together. Other mappings may have unrelated keys we cannot read.
-        fields = dict.copy(task) if isinstance(task, dict) else task
-        kind = fields.get("task_kind")
-        tags = fields.get("tags")
-        hand = fields.get("hand_pick")
-    except (KeyError, RuntimeError):
-        raise _Refuse("bad_task", "task changed") from None
-    if isinstance(tags, list):
-        tags = tags.copy()
-    if kind is not None and not (isinstance(kind, str) and kind):
-        raise _Refuse("bad_task", "task_kind")
-    if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) and t for t in tags)):
+    is_dict = _is_dict(task)
+    for _ in range(4):
+        try:
+            # Snapshot dicts together. Other mappings may have unrelated keys we cannot read.
+            fields = dict.copy(task) if is_dict else task
+            kind = fields.get("task_kind")
+            tags_ref = fields.get("tags")
+            hand = fields.get("hand_pick")
+            if kind is not None and not _is_str(kind):
+                raise _Refuse("bad_task", "task_kind")
+            is_list = _is_list(tags_ref)
+            tags = list.copy(tags_ref) if type(tags_ref) is list else (
+                tags_ref.copy() if is_list else tags_ref
+            )
+            if not is_dict:
+                break
+            after = dict.copy(task)
+            if hand is None and after.get("hand_pick") is not None:
+                raise _Refuse("bad_hand_pick", "hand_pick changed")
+            # Finish all verification reads before any equality comparison so no element hook can interleave.
+            checked = raw = None
+            if is_list:
+                checked = list.copy(tags_ref) if type(tags_ref) is list else tags_ref.copy()
+                raw = checked if type(tags_ref) is list else list.copy(tags_ref)
+            after2 = dict.copy(task)
+        except (KeyError, RuntimeError):
+            raise _Refuse("bad_task", "task changed") from None
+        same_tags = True
+        if is_list:
+            if type(tags) is not list or not all(_is_str(t) for t in tags):
+                raise _Refuse("bad_task", "tags")
+            same_tags = (
+                type(checked) is list and type(raw) is list
+                and _same_str_list(checked, tags) and _same_str_list(raw, tags)
+            )
+        if (same_tags
+                and _same_str(after.get("task_kind"), kind)
+                and _same_str(after2.get("task_kind"), kind)
+                and after.get("tags") is tags_ref and after2.get("tags") is tags_ref
+                and after.get("hand_pick") is hand and after2.get("hand_pick") is hand):
+            break
+    else:
+        raise _Refuse("bad_task", "task changed")
+    if kind is not None:
+        if not (_is_str(kind) and kind):
+            raise _Refuse("bad_task", "task_kind")
+        kind = str.__add__("", kind)
+    if tags is not None and not (type(tags) is list and all(_is_str(t) and str.__len__(t) > 0 for t in tags)):
         raise _Refuse("bad_task", "tags")
     if hand is None:
         # Do not silently route by rule if a hand pick arrived while we copied the tags.
@@ -121,7 +213,7 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
                 raise _Refuse("bad_hand_pick", "hand_pick changed")
         except (KeyError, RuntimeError):
             raise _Refuse("bad_hand_pick", "hand_pick changed") from None
-        return kind, frozenset(tags or ()), None
+        return kind, frozenset(str.__add__("", t) for t in (tags or ())), None
     if not isinstance(hand, Mapping):
         raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
     try:
@@ -129,11 +221,11 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
     except (KeyError, RuntimeError):
         raise _Refuse("bad_hand_pick", "hand_pick changed") from None
     engine, model = hand.get("engine"), hand.get("model")
-    if set(hand) - {"engine", "model"} or not isinstance(engine, str) or engine not in ENGINES:
+    if set(hand) - {"engine", "model"} or not _is_str(engine) or engine not in ENGINES:
         raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
     if model is not None and not _model_ok(model):
         raise _Refuse("bad_hand_pick", "hand_pick.model")
-    return kind, frozenset(tags or ()), {"engine": engine, "model": model}
+    return kind, frozenset(), {"engine": engine, "model": model}
 
 
 def _matches(rule, kind: str | None, tags: frozenset) -> bool:
@@ -148,7 +240,7 @@ def _configured_model(config: Config, engine: str) -> str | None:
     entry = config._routes.get(engine)
     route = entry.get("route") if isinstance(entry, Mapping) else None
     model = route.get("model") if isinstance(route, Mapping) else None
-    return model if isinstance(model, str) and model else None
+    return model if _is_str(model) and model else None
 
 
 def decide(config: Config, detection: object, task: object) -> dict:

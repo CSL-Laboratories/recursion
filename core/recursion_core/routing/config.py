@@ -131,7 +131,7 @@ class _DetachedMapping:
         return MappingProxyType(document) if self.readonly else document
 
     def __set__(self, instance, value):
-        object.__setattr__(instance, self.storage, value)
+        object.__setattr__(instance, self.storage, None if value is None else _copy_document(value))
 
 
 @dataclass(frozen=True)
@@ -161,10 +161,22 @@ class Config:
     undetected_rule: str
     routes: Mapping = _DetachedMapping(readonly=True)
 
+    def __post_init__(self):
+        if isinstance(self.logins, Mapping):
+            object.__setattr__(self, "logins", MappingProxyType(dict(self.logins)))
+        if isinstance(self.engine_login, Mapping):
+            object.__setattr__(self, "engine_login", MappingProxyType(dict(self.engine_login)))
+
     def __deepcopy__(self, memo):
         # The two login proxies contain only immutable values and cannot be pickled.
         return Config(self.logins, self.engine_login, copy.deepcopy(self.default, memo),
                       copy.deepcopy(self.rules, memo), self.undetected_rule, self.routes)
+
+
+def _owned_route(engine: str, model: str | None, limits: Mapping | None) -> Route:
+    route = Route(engine, model)
+    object.__setattr__(route, "_limits", limits)
+    return route
 
 
 def _validate_json(value: object, where: str) -> None:
@@ -293,7 +305,7 @@ def _route(raw: object, where: str) -> Route:
             raise ConfigError("bad_limits", f"{where}.limits: {err.detail}") from None
         except (TypeError, ValueError, AttributeError, RecursionError):
             raise ConfigError("bad_limits", f"{where}.limits") from None
-    return Route(engine, model, limits)
+    return _owned_route(engine, model, limits)
 
 
 def _login(raw: object, i: int) -> Login:
@@ -324,13 +336,22 @@ def _rule(raw: object, i: int) -> Rule:
     if not _id(raw["id"]):
         raise ConfigError("bad_rule", f"rules[{i}].id")
     when = raw["when"]
+    if isinstance(when, dict):
+        when = dict.copy(when)
+    elif isinstance(when, Mapping):
+        when = dict(when)
     if not isinstance(when, Mapping) or not when or set(when) - WHEN_KEYS:
         raise ConfigError("bad_rule", f"rules[{i}].when")
+    copied: dict[str, list] = {}
     for name in when:
-        if not _texts(when[name]):
+        vals = when[name]
+        if isinstance(vals, list):
+            vals = vals.copy()
+        if not _texts(vals):
             raise ConfigError("bad_rule", f"rules[{i}].when.{name}")
-    task_kind = frozenset(when["task_kind"]) if "task_kind" in when else None
-    tags_all = frozenset(when["tags_all"]) if "tags_all" in when else None
+        copied[name] = vals
+    task_kind = frozenset(copied["task_kind"]) if "task_kind" in copied else None
+    tags_all = frozenset(copied["tags_all"]) if "tags_all" in copied else None
     return Rule(raw["id"], task_kind, tags_all, _route(raw["route"], f"rules[{i}].route"))
 
 

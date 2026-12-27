@@ -21,7 +21,7 @@ today the ``approval`` family (``approval list``, ``approval open``, ``approval 
 passes that table; ``main`` called without one parses the five exactly as before.
 
 Exit codes: 0 ok/started/stopped, 3 pending (stop not confirmed), 4 run_unknown, 1 other API error,
-2 usage error.
+2 usage error, 130 interrupted.
 """
 
 from __future__ import annotations
@@ -54,6 +54,9 @@ def shipped_commands():
 
 
 class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
     def error(self, message: str):  # usage errors return a code instead of exiting the process
         raise _Usage(message)
 
@@ -62,18 +65,24 @@ class _Usage(Exception):
     pass
 
 
+def _nonempty(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _parser(commands=None) -> argparse.ArgumentParser:
     p = _Parser(prog="recursion-control")
     p.add_argument("--version", action="store_true",
                    help="print the installed csl-recursion version and exit")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
-    sub.add_parser("status").add_argument("run_id")
-    sub.add_parser("stop").add_argument("run_id")
+    sub.add_parser("status").add_argument("run_id", type=_nonempty)
+    sub.add_parser("stop").add_argument("run_id", type=_nonempty)
     start = sub.add_parser("start")
-    start.add_argument("--tenant", required=True)
-    start.add_argument("--engine", required=True)
-    start.add_argument("--prompt", required=True)
+    start.add_argument("--tenant", required=True, type=_nonempty)
+    start.add_argument("--engine", required=True, type=_nonempty)
+    start.add_argument("--prompt", required=True, type=_nonempty)
     start.add_argument("--client-key")
     sub.add_parser("conditions")
     if commands is not None:  # after the five; a family is handed a facade that reaches only its own names
@@ -81,22 +90,70 @@ def _parser(commands=None) -> argparse.ArgumentParser:
     return p
 
 
+class _OutputPipeClosed(Exception):
+    pass
+
+
+class _GuardedOut:
+    def __init__(self, out: TextIO):
+        self._out = out
+
+    def __getattr__(self, name):
+        return getattr(self._out, name)
+
+    @staticmethod
+    def _send(operation, *args):
+        try:
+            return operation(*args)
+        except OSError as exc:
+            # A closed Windows pipe can report EINVAL on write or flush.
+            if isinstance(exc, BrokenPipeError) or exc.errno == 22:
+                raise _OutputPipeClosed from exc
+            raise
+
+    def write(self, text: str) -> int:
+        return self._send(self._out.write, text)
+
+    def flush(self) -> None:
+        self._send(self._out.flush)
+
+
+def _with_output(out: TextIO, command: Callable, *args) -> int:
+    guarded = _GuardedOut(out)
+    try:
+        code = command(guarded, *args)
+        guarded.flush()
+        return code
+    except KeyboardInterrupt:
+        return 130
+    except _OutputPipeClosed:
+        if out is sys.__stdout__:  # Prevent a second flush during interpreter shutdown.
+            try:
+                out.close()
+            except OSError:
+                pass
+        return EXIT_ERROR
+
+
 def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = None, commands=None) -> int:
     """Run one command against ``api`` (anything with ``call(method, params) -> dict``)."""
 
-    out, err = out or sys.stdout, err or sys.stderr
-    if list(argv[:1]) == ["--version"]:
-        import recursion_core
+    return _with_output(out or sys.stdout, _dispatch, argv, api, err or sys.stderr, commands)
 
-        print(recursion_core.__version__, file=out)
-        return EXIT_OK
+
+def _dispatch(out, argv, api, err, commands):
     try:
-        ns = _parser(commands).parse_args(argv)
+        ns = argparse.Namespace(version=True) if list(argv[:1]) == ["--version"] else _parser(commands).parse_args(argv)
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+    if getattr(ns, "version", False):
+        import recursion_core
+
+        print(recursion_core.__version__, file=out)
+        return EXIT_OK
     if commands is not None and ns.command in commands:
         ns.out, ns.err = out, err
         return commands.dispatch(ns, api)
@@ -125,19 +182,23 @@ def run(argv: list[str], api_factory: Callable[[], object] | None,
         commands: Callable[[], object] | None = None) -> int:
     """Entry point for a packaged command: the daemon client factory is injected by the caller."""
 
-    if (list(argv[:1]) in (["-h"], ["--help"], ["--version"])
+    return _with_output(sys.stdout, _run, argv, api_factory, commands)
+
+
+def _run(guarded, argv, api_factory, commands):
+    if ((argv and argv[0].startswith("-") and argv[0] != "--")  # parse leading options before building any client
             or (len(argv) == 2 and argv[1] in ("-h", "--help"))  # before the factory: no socket is named or reached
             or (len(argv) >= 2 and argv[-1] in ("-h", "--help")  # a command's help at any depth: approval list -h
                 and all(arg and not arg.startswith("-") for arg in argv[:-1]))):  # after command words, never a value
         help_table = None if commands is None or list(argv[:1]) == ["--version"] else commands()  # families' help
-        return main(argv, None, commands=help_table)
+        return _dispatch(guarded, argv, None, sys.stderr, help_table)
     if api_factory is None:
-        print(json.dumps({"code": "control_api_unavailable"}), file=sys.stdout)
+        print(json.dumps({"code": "control_api_unavailable"}), file=guarded)
         return EXIT_ERROR
     try:
         api = api_factory()
     except Exception as err:  # noqa: BLE001 - a client that cannot be built is the API being unavailable
         print(json.dumps({"code": "control_api_unavailable", "detail": f"factory:{type(err).__name__}"}),
-              file=sys.stdout)
+              file=guarded)
         return EXIT_ERROR
-    return main(argv, api, commands=None if commands is None else commands())
+    return _dispatch(guarded, argv, api, sys.stderr, None if commands is None else commands())

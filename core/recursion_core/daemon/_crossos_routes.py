@@ -52,12 +52,9 @@ def _read_win32_verified_routes_bytes(path: Path) -> bytes:
     file_h: object | None = None
     try:
         status, fh = wapi._nt_open(
-            dir_h, leaf,
-            wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
-            wapi.FILE_OPEN,
-            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-            share=wapi.FILE_SHARE_ALL,
-        )
+            dir_h, leaf, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
+            wapi.FILE_OPEN, wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            share=wapi.FILE_SHARE_ALL)
         if fh is None:
             if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
                 raise RoutesUnreadable("routes_missing")
@@ -88,6 +85,14 @@ def _read_win32_verified_routes_bytes(path: Path) -> bytes:
         if file_h is not None:
             real.release_handle(file_h)
         real.release_handle(dir_h)
+
+def _fallback_engines(route):
+    limits = route.get("limits")
+    items = limits.get("fallback", []) if isinstance(limits, Mapping) else []
+    if not isinstance(items, list) or not all(isinstance(f, Mapping) and isinstance(f.get("engine"), str)
+                                              and f["engine"].strip() for f in items):
+        raise RoutesUnreadable("invalid_fallback")
+    return [f["engine"] for f in items]
 
 def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[str, dict[str, Any]]:
     path = Path(path)
@@ -120,8 +125,10 @@ def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[st
     except (OSError, UnicodeError, ValueError) as exc:
         raise RoutesUnreadable(f"routes_unreadable:{type(exc).__name__}") from None
     from ._fleet_compose import parse_routes_data
-    return parse_routes_data(data, wired_engines=wired_engines,
-                             default_wired=CROSSOS_WIRED_ENGINES, error_cls=RoutesUnreadable)
+    parsed = parse_routes_data(data, wired_engines=wired_engines, default_wired=CROSSOS_WIRED_ENGINES, error_cls=RoutesUnreadable)
+    for entry in parsed.values():
+        _fallback_engines(entry["route"])
+    return parsed
 
 def resolve_routes_config_path(state_dir: Path, routes_config: str | os.PathLike[str] | None) -> Path | None:
     path = Path(routes_config) if routes_config is not None else Path(state_dir) / "routes.toml"
@@ -712,11 +719,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     scoped_api = _ScopedMcpAPI(control, grants=grants)
     mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
     socket_path = os.path.join(os.path.abspath(os.fspath(runtime_dir)), mcp_name)
-    # Scoped grants replace cgroup lineage for cross-OS processes.
-    server = _LazyEngineMcpServer(
-        lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
-        socket_path, grants=grants,
-    )
+    server = _LazyEngineMcpServer(lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
+                                  socket_path, grants=grants)
     try:
         if credentials is None:
             def credentials(_connection, _name):
@@ -725,21 +729,17 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
         factories = dict(getattr(engines, "iter_raw_items", engines.items)())
         factories["grok_build"] = _lazy_grok_build_factory
         for engine, entry in configured.items():
-            if engine not in factories:
-                raise RoutesUnreadable(f"engine_not_wired:{engine}")
-            limits = entry.get("route", {}).get("limits")
-            for fb in (limits.get("fallback") if isinstance(limits, Mapping) else ()) or ():
-                if isinstance(fb, Mapping) and fb.get("engine") not in factories:
-                    raise RoutesUnreadable(f"engine_not_wired:{fb.get('engine')}")
+            for name in (engine, *_fallback_engines(entry["route"])):
+                if name not in factories:
+                    raise RoutesUnreadable(f"engine_not_wired:{name}")
         adapters, inproc_launcher = {}, None
         if configured:
             from ._fleet_compose import _entry_option
         for engine, factory in factories.items():
             entry = configured.get(engine)
             if engine == "recursion_loop":
-                launcher = InProcessLoopLauncher(
-                    engine, daemon=daemon, manager=daemon.manager, state_dir=state_dir, cache_runs_handle=True,
-                )
+                launcher = InProcessLoopLauncher(engine, daemon=daemon, manager=daemon.manager, state_dir=state_dir,
+                                                 cache_runs_handle=True)
                 inproc_launcher = launcher
                 options = {k: _entry_option(entry, k) for k in ("endpoint", "local_engine", "serving_profile", "max_turns")
                            if _entry_option(entry, k) is not None} if isinstance(entry, Mapping) else {}

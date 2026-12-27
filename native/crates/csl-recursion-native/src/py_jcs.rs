@@ -1,151 +1,295 @@
-//! Convert only exact Python builtins. Cap recursion before descending and
-//! charge at least one byte per node, even for shared or cyclic containers.
+//! Stream exact builtins. Only CBOR and the strict JSON fallback need a value tree.
+use crate::{alloc_guard::ensure_not_forked, contract_err, py_crypto::{output, InputRef}, StatusExt};
+use csl_crypto_jcs::{cbor, jcs, JcsProfile, JcsProfile::CslCjV0, JcsValue, DEFAULT_MAX_BYTES, MAX_SAFE_INT};
+use pyo3::{prelude::*, sync::critical_section::with_critical_section, IntoPyObjectExt,
+    types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySlice, PyString, PyTuple}};
+use std::cmp::Ordering;
 
-use crate::alloc_guard::ensure_not_forked;
-use crate::py_crypto::{bounded_input, output};
-use crate::{contract_err, StatusExt};
-use csl_crypto_jcs::{cbor, jcs, JcsProfile, JcsValue, DEFAULT_MAX_BYTES, MAX_SAFE_INT};
-use pyo3::exceptions::PyTypeError;
-use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySlice, PyString, PyTuple};
-use pyo3::IntoPyObjectExt;
-
-struct Reader {
-    profile: JcsProfile,
-    budget: Option<usize>,
-    binary: bool,
+fn compare(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() { a.cmp(b) } else { csl_crypto_jcs::cmp_utf16_be(a, b) }
 }
 
-impl Reader {
-    fn new(profile: JcsProfile, binary: bool) -> Self {
-        Self { profile, budget: Some(DEFAULT_MAX_BYTES), binary }
+const HEX: &[u8] = b"0123456789abcdef";
+const SHORT: &[u8] = b"\x08\t\n\x0c\r\"\\";
+const SPELL: &[u8] = b"btnfr\"\\";
+
+// Find a quote, backslash or control byte. Inspect eight bytes per iteration.
+fn run(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    let low = |x: u64, limit| x.wrapping_sub(limit) & !x & 0x8080808080808080;
+    while let Some(chunk) = bytes[n..].first_chunk::<8>() {
+        let w = u64::from_ne_bytes(*chunk);
+        if low(w, 0x2020202020202020) | low(w ^ 0x2222222222222222, 0x0101010101010101)
+            | low(w ^ 0x5c5c5c5c5c5c5c5c, 0x0101010101010101) != 0 { break; }
+        n += 8;
+    }
+    n + bytes[n..].iter().take_while(|&&b| b >= 32 && b != 34 && b != 92).count()
+}
+
+fn sequence<'py>(obj: &Bound<'py, PyAny>) -> Option<Vec<Bound<'py, PyAny>>> {
+    obj.cast_exact::<PyList>().ok().map(|v| with_critical_section(obj, || v.iter().collect()))
+        .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|v| with_critical_section(obj, || v.iter().collect())))
+}
+
+fn integer(obj: &Bound<'_, PyAny>, code: &'static str) -> PyResult<i64> {
+    obj.extract::<i64>().ok().filter(|n| (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n))
+        .ok_or_else(|| contract_err(obj.py(), code, "integer"))
+}
+
+struct Writer { prof: JcsProfile, out: Vec<u8>, overflow: bool, budget: Option<usize> }
+
+impl Writer {
+    // Saturate the output, but continue validating all subsequent values.
+    fn emit(&mut self, bytes: &[u8]) {
+        self.overflow |= bytes.len() > DEFAULT_MAX_BYTES - self.out.len();
+        if !self.overflow { self.out.extend_from_slice(bytes); }
     }
 
-    // A lower bound on serialized size. Once exceeded, finish validation
-    // without retaining further strings or children. The encoder checks exact size.
-    fn charge(&mut self, n: usize) {
-        self.budget = self.budget.and_then(|left| left.checked_sub(n));
+    fn number(&mut self, n: i64) {
+        let (mut digits, mut pos, mut v) = ([0; 17], 17, n.unsigned_abs());
+        loop { pos -= 1; digits[pos] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        if n < 0 { pos -= 1; digits[pos] = b'-'; }
+        self.emit(&digits[pos..]);
     }
 
-    fn convert(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<JcsValue> {
-        let value = self.read(obj, 0)?;
-        if self.budget.is_none() {
-            let code = if self.binary { "E_CBOR_SIZE" } else { "E_JCS_SIZE" };
-            return Err(contract_err(obj.py(), code, "value budget"));
+    fn quote(&mut self, s: &str) {
+        self.emit(b"\"");
+        let mut bytes = s.as_bytes();
+        while !bytes.is_empty() && !self.overflow {
+            let (part, tail) = bytes.split_at(run(bytes));
+            self.emit(part);
+            let Some((&b, rest)) = tail.split_first() else { break };
+            if let Some(i) = SHORT.iter().position(|&c| c == b) { self.emit(&[92, SPELL[i]]); }
+            else { self.emit(&[92, b'u', 48, 48, HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]); }
+            bytes = rest;
         }
-        Ok(value)
+        self.emit(b"\"");
     }
 
-    fn text(&mut self, obj: &Bound<'_, PyAny>, key: bool) -> PyResult<String> {
+    fn text<'a>(&mut self, obj: &'a Bound<'_, PyAny>, invalid: &'static str) -> PyResult<&'a str> {
         let py = obj.py();
-        let bad_key = if self.binary { "E_CBOR_KEY" } else { "E_JCS_ID_NOT_STRING" };
-        let string = obj.cast_exact::<PyString>()
-            .map_err(|_| contract_err(py, bad_key, "object key"))?;
-        let invalid = if !self.binary { "E_JCS_LONE_SURROGATE" }
-            else if key { "E_CBOR_KEY" } else { "E_CBOR_SYNTAX" };
+        let key = if invalid == "E_CBOR_KEY" { invalid } else { "E_JCS_ID_NOT_STRING" };
+        let s = obj.cast_exact::<PyString>().map_err(|_| contract_err(py, key, "key"))?;
         let surrogate = |_| contract_err(py, invalid, "string");
-        let len = string.code_point_len()?;
-        if len > DEFAULT_MAX_BYTES {
-            // Avoid populating a multi-megabyte UTF-8 cache on the input.
-            self.budget = None;
-            let mut ascii = true;
+        let (len, mut ascii) = (s.code_point_len()?, true);
+        let text = if len > DEFAULT_MAX_BYTES {
+            self.overflow = true;
             for start in (0..len).step_by(65536) {
                 let slice = PySlice::new(py, start as isize, (start + 65536).min(len) as isize, 1);
-                let part = obj.get_item(slice)?;
-                ascii &= part.cast::<PyString>()?.to_str().map_err(surrogate)?.is_ascii();
+                ascii &= obj.get_item(slice)?.cast::<PyString>()?.to_str().map_err(surrogate)?.is_ascii();
             }
-            if !ascii && self.profile == JcsProfile::CslCjV0 {
-                return Err(contract_err(py, "E_JCS_NON_ASCII", "string"));
-            }
-            return Ok(String::new());
-        }
-        let text = string.to_str().map_err(surrogate)?;
-        if self.profile == JcsProfile::CslCjV0 && !text.is_ascii() {
-            return Err(contract_err(py, "E_JCS_NON_ASCII", "string"));
-        }
-        self.charge(text.len());
-        Ok(if self.budget.is_some() { text.to_owned() } else { String::new() })
+            ""
+        } else { s.to_str().map_err(surrogate)? };
+        if self.prof == CslCjV0 && !(ascii && text.is_ascii()) { return Err(contract_err(py, "E_JCS_NON_ASCII", "string")); }
+        Ok(text)
     }
 
-    fn read(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<JcsValue> {
+    fn write(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<()> {
         let py = obj.py();
-        if depth > self.profile.default_depth() {
-            let code = if self.binary { "E_CBOR_DEPTH" } else { "E_JCS_DEPTH" };
-            return Err(contract_err(py, code, "nesting"));
-        }
-        self.charge(1);
-        if obj.is_none() {
-            return Ok(JcsValue::Null);
-        }
-        if obj.is_exact_instance_of::<PyBool>() {
-            return Ok(JcsValue::Bool(obj.extract()?));
-        }
-        if obj.is_exact_instance_of::<PyInt>() {
-            let code = if self.binary { "E_CBOR_INT_RANGE" } else { "E_JCS_INT_RANGE" };
-            let n = obj.extract::<i64>().ok()
-                .filter(|v| (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(v))
-                .ok_or_else(|| contract_err(py, code, "integer"))?;
-            return Ok(JcsValue::Int(n));
-        }
-        if obj.is_exact_instance_of::<PyFloat>() {
-            if self.binary || self.profile == JcsProfile::CslCjV0 {
-                let code = if self.binary { "E_CBOR_FLOAT" } else { "E_JCS_FLOAT" };
-                return Err(contract_err(py, code, "float"));
-            }
+        if depth > self.prof.default_depth() { return Err(contract_err(py, "E_JCS_DEPTH", "depth")); }
+        if obj.is_none() { self.emit(b"null"); }
+        else if obj.is_exact_instance_of::<PyBool>() { self.emit(if obj.extract()? { b"true" } else { b"false" }); }
+        else if obj.is_exact_instance_of::<PyInt>() { self.number(integer(obj, "E_JCS_INT_RANGE")?); }
+        else if obj.is_exact_instance_of::<PyFloat>() {
+            if self.prof == CslCjV0 { return Err(contract_err(py, "E_JCS_FLOAT", "float")); }
             let f = obj.extract::<f64>()?;
-            if !f.is_finite() {
-                return Err(contract_err(py, "E_JCS_NONFINITE", "float"));
+            if !f.is_finite() { return Err(contract_err(py, "E_JCS_NONFINITE", "float")); }
+            if f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT as f64 { self.number(f as i64); } else {
+                self.emit(&jcs::canonicalize_value(&JcsValue::Float(f), self.prof, 1, 64)
+                    .map_err(|e| contract_err(py, e.code(), "float"))?);
             }
-            return Ok(JcsValue::Float(f));
-        }
-        if obj.is_exact_instance_of::<PyString>() {
-            return self.text(obj, false).map(JcsValue::Str);
-        }
-        if obj.is_exact_instance_of::<PyList>() || obj.is_exact_instance_of::<PyTuple>() {
+        } else if obj.is_exact_instance_of::<PyString>() {
+            let text = self.text(obj, "E_JCS_LONE_SURROGATE")?;
+            self.quote(text);
+        } else if let Some(items) = sequence(obj) {
+            self.emit(b"[");
+            for (i, child) in items.iter().enumerate() { if i != 0 { self.emit(b","); } self.write(child, depth + 1)?; }
+            self.emit(b"]");
+        } else if let Ok(dict) = obj.cast_exact::<PyDict>() {
+            let items = with_critical_section(obj, || dict.iter().collect::<Vec<_>>());
+            // Stream in wire order, but report faults in the original insertion order.
+            let (mut pairs, mut fault) = (Vec::with_capacity(items.len()), None);
+            for (index, (k, v)) in items.iter().enumerate() {
+                match self.text(k, "E_JCS_LONE_SURROGATE") {
+                    Ok(key) => pairs.push((key, index, v)),
+                    Err(e) => { fault = Some((index, e)); break; }
+                }
+            }
+            pairs.sort_unstable_by(|a, b| compare(a.0, b.0));
+            self.emit(b"{");
+            for (i, (key, index, child)) in pairs.into_iter().enumerate() {
+                if fault.as_ref().is_some_and(|(first, _)| *first < index) { continue; }
+                if i != 0 { self.emit(b","); }
+                self.quote(key); self.emit(b":");
+                if let Err(e) = self.write(child, depth + 1) { fault = Some((index, e)); }
+            }
+            if let Some((_, e)) = fault { return Err(e); }
+            self.emit(b"}");
+        } else { return Err(contract_err(py, "E_JCS_SYNTAX", "unsupported value")); }
+        Ok(())
+    }
+
+    fn cbor_text(&mut self, obj: &Bound<'_, PyAny>, invalid: &'static str) -> PyResult<String> {
+        let text = self.text(obj, invalid)?;
+        self.budget = self.budget.and_then(|n| n.checked_sub(text.len()));
+        Ok(if self.overflow || self.budget.is_none() { String::new() } else { text.to_owned() })
+    }
+
+    fn read_cbor(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<JcsValue> {
+        let py = obj.py();
+        if depth > cbor::MAX_DEPTH { return Err(contract_err(py, "E_CBOR_DEPTH", "depth")); }
+        self.budget = self.budget.and_then(|n| n.checked_sub(1));
+        if obj.is_none() { return Ok(JcsValue::Null); }
+        if obj.is_exact_instance_of::<PyBool>() { return Ok(JcsValue::Bool(obj.extract()?)); }
+        if obj.is_exact_instance_of::<PyInt>() { return integer(obj, "E_CBOR_INT_RANGE").map(JcsValue::Int); }
+        if obj.is_exact_instance_of::<PyFloat>() { return Err(contract_err(py, "E_CBOR_FLOAT", "float")); }
+        if obj.is_exact_instance_of::<PyString>() { return self.cbor_text(obj, "E_CBOR_SYNTAX").map(JcsValue::Str); }
+        if let Some(items) = sequence(obj) {
             let mut values = Vec::new();
-            for item in obj.try_iter()? {
-                let child = self.read(&item?, depth + 1)?;
-                if self.budget.is_some() { values.push(child); }
+            for item in items {
+                let v = self.read_cbor(&item, depth + 1)?;
+                if !self.overflow && self.budget.is_some() { values.push(v); }
             }
             return Ok(JcsValue::Array(values));
         }
         if let Ok(dict) = obj.cast_exact::<PyDict>() {
-            // A private dictionary cannot change size during iteration.
-            let mut entries = Vec::new();
-            for (key, value) in dict.copy()?.iter() {
-                let name = self.text(&key, true)?;
-                let child = self.read(&value, depth + 1)?;
-                if self.budget.is_some() { entries.push((name, child)); }
+            let mut pairs = Vec::new();
+            for (k, v) in with_critical_section(obj, || dict.iter().collect::<Vec<_>>()) {
+                let (key, child) = (self.cbor_text(&k, "E_CBOR_KEY")?, self.read_cbor(&v, depth + 1)?);
+                if !self.overflow && self.budget.is_some() { pairs.push((key, child)); }
             }
-            return Ok(JcsValue::Object(entries));
+            return Ok(JcsValue::Object(pairs));
         }
-        let code = if self.binary { "E_CBOR_SYNTAX" } else { "E_JCS_SYNTAX" };
-        Err(contract_err(py, code, "unsupported value"))
+        Err(contract_err(py, "E_CBOR_SYNTAX", "unsupported value"))
     }
 }
 
-fn parse_profile(profile: &Bound<'_, PyAny>) -> PyResult<JcsProfile> {
-    profile.cast::<PyString>().ok().and_then(|s| s.to_str().ok()?.parse().ok())
-        .ok_or_else(|| contract_err(profile.py(), "E_JCS_PROFILE", "profile"))
+// Only the verifier accepts escapes, and only their shortest canonical spellings.
+fn string<'a>(src: &mut &'a [u8], verify: bool, ascii: bool) -> Option<&'a str> {
+    let start = src.strip_prefix(b"\"")?;
+    let mut rest = start;
+    loop {
+        rest = &rest[run(rest)..];
+        if let Some(tail) = rest.strip_prefix(b"\"") {
+            let bytes = &start[..start.len() - rest.len()];
+            if ascii && !bytes.is_ascii() { return None; }
+            *src = tail; return std::str::from_utf8(bytes).ok();
+        }
+        if !verify { return None; }
+        rest = match rest {
+            [92, b, tail @ ..] if SPELL.contains(b) => tail,
+            [92, b'u', 48, 48, hi @ 48..=49, lo, tail @ ..] => {
+                let byte = (hi - 48) * 16 + HEX.iter().position(|b| b == lo)? as u8;
+                if SHORT.contains(&byte) { return None; }
+                tail
+            }
+            _ => return None,
+        };
+    }
 }
 
-fn jcs_options(
-    kwargs: Option<&Bound<'_, PyDict>>, allow_limits: bool,
-) -> PyResult<(JcsProfile, i64, i64)> {
-    let mut profile = JcsProfile::Rfc8785V1;
-    let mut max_bytes = 262_144;
-    let mut max_depth = 64;
-    if let Some(kwargs) = kwargs {
-        for (key, value) in kwargs.iter() {
-            match key.cast::<PyString>().ok().and_then(|s| s.to_str().ok()) {
-                Some("profile") => profile = parse_profile(&value)?,
-                Some("max_bytes") if allow_limits => max_bytes = value.extract()?,
-                Some("max_depth") if allow_limits => max_depth = value.extract()?,
-                _ => return Err(PyTypeError::new_err("unexpected keyword argument")),
+fn units(key: &str) -> impl Iterator<Item = u16> + '_ {
+    let mut it = key.encode_utf16();
+    std::iter::from_fn(move || {
+        let u = it.next()?;
+        if u != 92 { return Some(u); }
+        let e = it.next()?;
+        if e != 117 { return Some(u16::from(SHORT[SPELL.iter().position(|&b| u16::from(b) == e)?])); }
+        let (hi, lo) = (it.nth(2)? - 48, it.next()?);
+        Some(16 * hi + HEX.iter().position(|&b| u16::from(b) == lo)? as u16)
+    })
+}
+
+fn ascending(a: &str, b: &str) -> bool {
+    if a.contains('\\') || b.contains('\\') { units(a).cmp(units(b)).is_lt() } else { compare(a, b).is_lt() }
+}
+
+enum Token<'a> { Begin(bool), Key(&'a str), End, Text(&'a str), Int(i64), Bool(bool), Null }
+
+// Frame zero is the root. Only nonempty containers consume a depth level.
+fn scan<'a, const VERIFY: bool>(mut src: &'a [u8], prof: JcsProfile, limit: usize,
+                              mut emit: impl FnMut(Token<'a>) -> Option<()>) -> Option<()> {
+    let ascii = prof == CslCjV0;
+    let space = |s: &mut &[u8]| while !VERIFY && !ascii && matches!(s.first(), Some(b' ' | b'\t' | b'\r' | b'\n')) { *s = &s[1..]; };
+    let (mut frames, mut depth) = ([(0u8, None::<&str>); 65], 0usize);
+    'value: loop {
+        space(&mut src);
+        let (close, last) = &mut frames[depth];
+        if *close == b'}' {
+            let k = string(&mut src, VERIFY, ascii)?;
+            if (VERIFY || ascii) && last.is_some_and(|prev| !ascending(prev, k)) { return None; }
+            *last = Some(k); emit(Token::Key(k))?; space(&mut src);
+            src = src.strip_prefix(b":")?; space(&mut src);
+        }
+        let token = match src {
+            [open @ (b'{' | b'['), tail @ ..] => {
+                let (object, end) = if *open == b'{' { (true, b'}') } else { (false, b']') };
+                emit(Token::Begin(object))?; src = tail; space(&mut src);
+                if src.first() != Some(&end) {
+                    if depth >= limit { return None; }
+                    depth += 1; frames[depth] = (end, None); continue;
+                }
+                src = &src[1..]; Token::End
             }
+            [b'"', ..] => Token::Text(string(&mut src, VERIFY, ascii)?),
+            [b'n', ..] => { src = src.strip_prefix(b"null")?; Token::Null }
+            [b't', ..] => { src = src.strip_prefix(b"true")?; Token::Bool(true) }
+            [b'f', ..] => { src = src.strip_prefix(b"false")?; Token::Bool(false) }
+            _ => {
+                let neg = if let Some(tail) = src.strip_prefix(b"-") { src = tail; true } else { false };
+                let [first @ b'0'..=b'9', tail @ ..] = src else { return None };
+                src = tail; let mut n = i64::from(first - b'0');
+                if n == 0 && neg { return None; }
+                while let [digit @ b'0'..=b'9', tail @ ..] = src {
+                    n = n * 10 + i64::from(digit - b'0');
+                    if *first == b'0' || n > MAX_SAFE_INT { return None; }
+                    src = tail;
+                }
+                Token::Int(if neg { -n } else { n })
+            }
+        };
+        emit(token)?;
+        loop {
+            space(&mut src);
+            if depth == 0 { return src.is_empty().then_some(()); }
+            if let Some(tail) = src.strip_prefix(b",") { src = tail; continue 'value; }
+            src = src.strip_prefix(&[frames[depth].0])?; emit(Token::End)?; depth -= 1;
         }
     }
-    Ok((profile, max_bytes, max_depth))
+}
+
+fn is_already_canonical_jcs(bytes: &[u8], prof: JcsProfile) -> bool {
+    bytes.len() <= DEFAULT_MAX_BYTES && scan::<true>(bytes, prof, prof.default_depth(), |_| Some(())).is_some()
+}
+
+fn fast_parse_py<'a>(py: Python<'_>, bytes: &'a [u8], prof: JcsProfile, max_depth: i64) -> Option<PyResult<Py<PyAny>>> {
+    let limit = usize::try_from(max_depth).ok()?.min(prof.default_depth());
+    let (mut stack, mut root, mut status) = (Vec::with_capacity(8), None, Ok(true));
+    let mut build = |token: Token<'a>| -> PyResult<bool> {
+        let value = match token {
+            Token::Begin(o) => { stack.push((if o { PyDict::new(py).into_any() } else { PyList::empty(py).into_any() }, None)); return Ok(true); }
+            Token::Key(k) => { if let Some((_, key)) = stack.last_mut() { *key = Some(k); } return Ok(true); }
+            Token::End => match stack.pop() { Some((v, _)) => v, None => return Ok(false) },
+            Token::Text(s) => PyString::new(py, s).into_any(),
+            Token::Int(n) => n.into_bound_py_any(py)?,
+            Token::Bool(b) => b.into_bound_py_any(py)?,
+            Token::Null => py.None().into_bound(py),
+        };
+        if let Some((parent, key)) = stack.last_mut() {
+            if let Some(k) = key.take() {
+                let dict = parent.cast::<PyDict>()?;
+                let prev = dict.len(); dict.set_item(k, value)?;
+                if dict.len() == prev { return Ok(false); }
+            } else { parent.cast::<PyList>()?.append(value)?; }
+        } else { root = Some(value.unbind()); }
+        Ok(true)
+    };
+    let parsed = scan::<false>(bytes, prof, limit, |t| { status = build(t); matches!(status, Ok(true)).then_some(()) });
+    match status { Err(e) => Some(Err(e)), _ => parsed.and(root).map(Ok) }
+}
+
+fn profile_arg<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a str> {
+    obj.extract::<&str>().map_err(|_| contract_err(obj.py(), "E_JCS_PROFILE", "profile"))
 }
 
 fn to_python(py: Python<'_>, value: JcsValue) -> PyResult<Py<PyAny>> {
@@ -155,54 +299,77 @@ fn to_python(py: Python<'_>, value: JcsValue) -> PyResult<Py<PyAny>> {
         JcsValue::Int(v) => v.into_py_any(py),
         JcsValue::Float(v) => v.into_py_any(py),
         JcsValue::Str(v) => v.into_py_any(py),
-        JcsValue::Array(items) => {
-            let list = PyList::empty(py);
-            for item in items {
-                list.append(to_python(py, item)?)?;
-            }
-            Ok(list.into_any().unbind())
-        }
+        JcsValue::Array(items) => items.into_iter().map(|v| to_python(py, v)).collect::<PyResult<Vec<_>>>()?.into_py_any(py),
         JcsValue::Object(entries) => {
             let dict = PyDict::new(py);
-            for (key, item) in entries {
-                dict.set_item(key, to_python(py, item)?)?;
-            }
+            for (key, item) in entries { dict.set_item(key, to_python(py, item)?)?; }
             Ok(dict.into_any().unbind())
         }
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (obj, **kwargs))]
-pub fn jcs_canonicalize(
-    py: Python<'_>, obj: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Py<PyBytes>> {
-    ensure_not_forked(py)?;
-    let (prof, _, _) = jcs_options(kwargs, false)?;
-    let value = Reader::new(prof, false).convert(obj)?;
-    output(py, py.detach(|| {
-        jcs::canonicalize_value(&value, prof, prof.default_depth(), DEFAULT_MAX_BYTES).status()
-    }))
+fn jcs_options(kwargs: Option<&Bound<'_, PyDict>>, limits: bool) -> PyResult<(JcsProfile, i64, i64)> {
+    let (mut prof, mut size, mut depth) = (JcsProfile::Rfc8785V1, 262144, 64);
+    for (key, value) in kwargs.into_iter().flat_map(|d| d.iter()) {
+        match key.extract::<&str>().ok() {
+            Some("profile") => prof = profile_arg(&value)?.parse().map_err(|_| contract_err(value.py(), "E_JCS_PROFILE", "profile"))?,
+            Some("max_bytes") if limits => size = value.extract()?,
+            Some("max_depth") if limits => depth = value.extract()?,
+            _ => return Err(pyo3::exceptions::PyTypeError::new_err("unexpected keyword argument")),
+        }
+    }
+    Ok((prof, size, depth))
 }
 
-#[pyfunction]
-#[pyo3(signature = (data, **kwargs))]
-pub fn jcs_parse_strict(
-    py: Python<'_>, data: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Py<PyAny>> {
+#[pyfunction(signature = (obj, **kwargs))]
+pub fn jcs_canonicalize(py: Python<'_>, obj: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyBytes>> {
+    ensure_not_forked(py)?;
+    let (prof, _, _) = jcs_options(kwargs, false)?;
+    let mut writer = Writer { prof, out: Vec::with_capacity(4096), overflow: false, budget: None };
+    writer.write(obj, 0)?;
+    if writer.overflow { return Err(contract_err(py, "E_JCS_SIZE", "output")); }
+    Ok(PyBytes::new(py, &writer.out).unbind())
+}
+
+#[pyfunction(signature = (data, **kwargs))]
+pub fn jcs_parse_strict(py: Python<'_>, data: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
     ensure_not_forked(py)?;
     let (prof, max_bytes, max_depth) = jcs_options(kwargs, true)?;
     let max_bytes = usize::try_from(max_bytes).map_err(|_| contract_err(py, "E_JCS_SIZE", "limit"))?;
-    let owned = bounded_input(data, max_bytes, "E_JCS_SIZE")?;
-    let parse = || jcs::parse_strict(&owned, prof, max_bytes, max_depth);
-    let result = if owned.len() > 4096 { py.detach(parse) } else { parse() };
-    let value = result.status().map_err(|code| contract_err(py, code, "JSON input"))?;
-    to_python(py, value)
+    let input = InputRef::new(data, max_bytes, "E_JCS_SIZE")?;
+    let bytes = input.as_bytes();
+    if let Some(result) = fast_parse_py(py, bytes, prof, max_depth) { return result; }
+    let parse = || jcs::parse_strict(bytes, prof, max_bytes, max_depth);
+    let result = if bytes.len() > 16384 { py.detach(parse) } else { parse() };
+    to_python(py, result.map_err(|e| contract_err(py, e.code(), "JSON input"))?)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, profile="rfc8785/v1"))]
+pub fn jcs_verify_and_hash(py: Python<'_>, data: &Bound<'_, PyAny>, #[pyo3(from_py_with = profile_arg)] profile: &str) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    ensure_not_forked(py)?;
+    let prof: JcsProfile = profile.parse().map_err(|_| contract_err(py, "E_JCS_PROFILE", "profile"))?;
+    let input = InputRef::new(data, DEFAULT_MAX_BYTES, "E_JCS_SIZE")?;
+    let bytes = input.as_bytes();
+    let work = || {
+        let canon = if is_already_canonical_jcs(bytes, prof) { None } else {
+            let depth = prof.default_depth();
+            let val = jcs::parse_strict(bytes, prof, DEFAULT_MAX_BYTES, depth as i64).status()?;
+            Some(jcs::canonicalize_value(&val, prof, depth, DEFAULT_MAX_BYTES).status()?)
+        };
+        let digest = csl_crypto_jcs::blake3_hash(canon.as_deref().unwrap_or(bytes), None, None, 32).status()?;
+        Ok::<_, &'static str>((canon, digest))
+    };
+    let (canon, digest) = (if bytes.len() > 16384 { py.detach(work) } else { work() })
+        .map_err(|code| contract_err(py, code, "verify and hash"))?;
+    Ok((PyBytes::new(py, canon.as_deref().unwrap_or(bytes)).unbind(), PyBytes::new(py, &digest).unbind()))
 }
 
 #[pyfunction]
 pub fn cbor_canonicalize(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
-    let value = Reader::new(JcsProfile::Rfc8785V1, true).convert(obj)?;
+    let mut reader = Writer { prof: JcsProfile::Rfc8785V1, out: Vec::new(), overflow: false, budget: Some(DEFAULT_MAX_BYTES) };
+    let value = reader.read_cbor(obj, 0)?;
+    if reader.overflow || reader.budget.is_none() { return Err(contract_err(py, "E_CBOR_SIZE", "value budget")); }
     output(py, py.detach(|| cbor::encode_cbor(&value).status()))
 }

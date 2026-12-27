@@ -1,0 +1,549 @@
+name: Wave 3B W3.2a runtime performance
+on:
+  pull_request:
+    branches: [master]
+  merge_group:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  WAVE3B_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '64ac7d66803b43377eefe8e7b448510aa1499d96' }}
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+jobs:
+  g-own:
+    if: startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WAVE3B_ANCHOR: "64ac7d66803b43377eefe8e7b448510aa1499d96"
+      WAVE3B_PR_REF: ${{ github.event_name == 'pull_request' && github.head_ref || '' }}
+      WAVE3B_MANIFEST_SHA256: "92990d18800f7d3063f6d524c6709992059577f91d1b911856bea27df7ffde57"
+    outputs:
+      wave3b_active: ${{ steps.own.outputs.wave3b_active }}
+      wave3b_pr: ${{ steps.own.outputs.wave3b_pr }}
+    steps:
+      - name: Stage pinned manifest and G-OWN
+        run: |
+          cat > "$RUNNER_TEMP/wave3b.manifest" <<'MANIFEST'
+          W3.2a M core/recursion_core/plugin_security/_native_dispatch.py
+          W3.2a M core/recursion_core/plugin_security/canonical.py
+          W3.2a M core/recursion_core/plugin_security/signing.py
+          W3.2a M core/recursion_core/plugin_host/shm_ring.py
+          W3.2a M core/recursion_core/plugin_host/__init__.py
+          W3.2a A core/recursion_core/plugin_host/_ring_host_bridge.py
+          W3.2a M core/recursion_core/daemon/_crossos_plugins.py
+          W3.2a M core/recursion_core/daemon/crossos_runtime.py
+          W3.2a M core/recursion_core/daemon/_fleet_compose.py
+          W3.2a A core/recursion_core/daemon/_runtime_wave3b.py
+          W3.2a M native/crates/csl-recursion-native/src/py_jcs.rs
+          W3.2a M native/crates/csl-recursion-native/src/py_crypto.rs
+          W3.2a M native/crates/csl-recursion-native/src/lib.rs
+          W3.2a A tools/perf_two_tier_gate.py
+          W3.2a A native/benches_gungraun/Cargo.toml
+          W3.2a A native/benches_gungraun/src/lib.rs
+          W3.2a A native/benches_gungraun/benches/hotpath_gungraun.rs
+          W3.2a A core/recursion_core/daemon/tests/test_wave3b_runtime_wiring.py
+          W3.2a A tests/native_parity/test_live_hotpath_dispatch.py
+          W3.2a A tools/test_perf_two_tier_gate.py
+          W3.2a A .github/workflows/wave3b-w32a-runtime-perf.yml
+          W3.2b A schemas/control/v2/agent-story.v1.json
+          W3.2b A schemas/control/v2/supervisory-rung.v1.json
+          W3.2b A core/recursion_core/approvals/principal_registry.py
+          W3.2b M core/recursion_core/approvals/effect_card.py
+          W3.2b A core/recursion_core/gui/supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/agent_stories.py
+          W3.2b A core/recursion_core/gui/mobile_bridge.py
+          W3.2b A core/recursion_core/gui/jhm3_monitor.py
+          W3.2b M core/recursion_core/gui/workspace_bridge.py
+          W3.2b M core/recursion_core/gui/workspace.py
+          W3.2b A desktop/ui/js/supervisory.js
+          W3.2b M desktop/ui/js/effect_card.js
+          W3.2b M desktop/ui/js/actions.js
+          W3.2b M desktop/ui/js/app.js
+          W3.2b M desktop/ui/index.html
+          W3.2b M desktop/ui/style.css
+          W3.2b A core/recursion_core/approvals/tests/test_principal_registry.py
+          W3.2b A core/recursion_core/gui/tests/test_supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/tests/test_agent_stories_bridge.py
+          W3.2b A core/recursion_core/gui/tests/test_jhm3_attention.py
+          W3.2b A desktop/tests/js/check_supervisory.mjs
+          W3.2b A .github/workflows/wave3b-w32b-supervisory-ux.yml
+          W3.2c A schemas/control/v2/dsse-multisig.v1.json
+          W3.2c A schemas/control/v2/storm-contract.v1.json
+          W3.2c M core/CORE-PACKAGES.toml
+          W3.2c M core/recursion_core/remote/__main__.py
+          W3.2c A core/recursion_core/mesh/__init__.py
+          W3.2c A core/recursion_core/mesh/pq_transport.py
+          W3.2c A core/recursion_core/mesh/two_store_sync.py
+          W3.2c A core/recursion_core/mesh/storm_rsl.py
+          W3.2c A core/recursion_core/mesh/hw_dsse_multisig.py
+          W3.2c M native/Cargo.toml
+          W3.2c M native/Cargo.lock
+          W3.2c M native/crates/csl-crypto-jcs/Cargo.toml
+          W3.2c A native/crates/csl-ring-verus/src/rsl_fence.rs
+          W3.2c M native/crates/csl-ring-verus/src/lib.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/bao_iblt.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/dsse_multisig.rs
+          W3.2c M native/crates/csl-crypto-jcs/src/lib.rs
+          W3.2c A core/recursion_core/mesh/tests/test_pq_transport.py
+          W3.2c A core/recursion_core/mesh/tests/test_two_store_sync.py
+          W3.2c A core/recursion_core/mesh/tests/test_storm_rsl.py
+          W3.2c A core/recursion_core/mesh/tests/test_hw_dsse_multisig.py
+          W3.2c A .github/workflows/wave3b-w32c-mesh.yml
+          W3.2d A eval/flywheel/__init__.py
+          W3.2d A eval/flywheel/stage_controller.py
+          W3.2d A eval/flywheel/verifier_quarantine.py
+          W3.2d A eval/flywheel/zdr_safety_merge.py
+          W3.2d M core/recursion_core/events/hooks.py
+          W3.2d A core/recursion_core/events/compliance_export.py
+          W3.2d A tools/release/signing_prep.py
+          W3.2d A eval/tests/tests_flywheel_stage_controller.py
+          W3.2d A eval/tests/tests_flywheel_quarantine_and_zdr.py
+          W3.2d A core/recursion_core/events/tests/test_compliance_export.py
+          W3.2d A tools/test_signing_prep.py
+          W3.2d A .github/workflows/wave3b-w32d-flywheel-release-prep.yml
+          W3.2-join M pyproject.toml
+          W3.2-join M? tools/test_beta_packaging.py
+          MANIFEST
+          cat > "$RUNNER_TEMP/w32_gown.sh" <<'GOWN'
+          #!/usr/bin/env bash
+          # G-OWN / G-FROZEN / G-E533 / G5 / G-BAN59 pre-merge gate (Wave 3B, 79-row manifest).
+          set -euo pipefail
+          export LC_ALL=C
+          : "${WAVE3B_MANIFEST_SHA256:?E_W3B_OWN_ENV: WAVE3B_MANIFEST_SHA256 unset}"
+          : "${WAVE3B_ANCHOR:?E_W3B_OWN_ENV: WAVE3B_ANCHOR (WAVE_3A_PASS sha) unset}"
+          MANIFEST="${WAVE3B_MANIFEST:-$RUNNER_TEMP/wave3b.manifest}"
+          BASE="${WAVE3B_DIFF_BASE:?E_W3B_OWN_ENV: set WAVE3B_DIFF_BASE from pull_request.base.sha or merge_group.base_sha}"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then BASE="$(git rev-parse HEAD^1)"; fi
+          EXACT="${WAVE3B_EXACT:-0}"
+          [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] && EXACT=1
+          fail() { echo "::error::$1"; exit 1; }
+
+          # 0. Non-Wave-3B guard (N4): unrelated PRs on main after W3.2a merges skip G-OWN cleanly.
+          REF="${WAVE3B_PR_REF:-${GITHUB_HEAD_REF:-}}"
+          if [ -n "$REF" ]; then
+            case "$REF" in
+              wave3b/*) ;;
+              *) echo "G-OWN SKIP_NON_WAVE3B: ref=$REF"; exit 0 ;;
+            esac
+          fi
+
+          # 1. Anchor ancestry (P2-R4) & manifest integrity: pinned hash, 79 lines, pure ASCII LF, 0 duplicates.
+          git merge-base --is-ancestor "$WAVE3B_ANCHOR" HEAD || fail "E_W3B_BRANCH_BASE: HEAD does not descend from $WAVE3B_ANCHOR"
+          got="$(sha256sum "$MANIFEST" | cut -d' ' -f1)"
+          [ "$got" = "$WAVE3B_MANIFEST_SHA256" ] || fail "E_W3B_OWN_MANIFEST_HASH: $got"
+          [ "$(wc -l < "$MANIFEST")" -eq 79 ] || fail "E_W3B_OWN_MANIFEST_COUNT"
+          python -c "import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if all(x==10 or 32<=x<=126 for x in b) else 1)" "$MANIFEST" || fail "E_W3B_OWN_MANIFEST_ASCII"
+          dups="$(cut -d' ' -f3 "$MANIFEST" | sort | uniq -d)"
+          [ -z "$dups" ] || fail "E_W3B_OWN_DUPLICATE_PATH: $dups"
+          awk '$2!="A" && $2!="M" && $2!="M?"{exit 1}' "$MANIFEST" || fail "E_W3B_OWN_BAD_OP"
+          [ "$(grep -c '^W3.2a ' "$MANIFEST")" -eq 21 ] || fail "E_W3B_OWN_COUNT_W32A"
+          [ "$(grep -c '^W3.2b ' "$MANIFEST")" -eq 22 ] || fail "E_W3B_OWN_COUNT_W32B"
+          [ "$(grep -c '^W3.2c ' "$MANIFEST")" -eq 22 ] || fail "E_W3B_OWN_COUNT_W32C"
+          [ "$(grep -c '^W3.2d ' "$MANIFEST")" -eq 12 ] || fail "E_W3B_OWN_COUNT_W32D"
+          [ "$(grep -c '^W3.2-join ' "$MANIFEST")" -eq 2 ] || fail "E_W3B_OWN_COUNT_JOIN"
+
+          # 2. Derive WAVE3B_PR dynamically from branch ref (never hardcoded per workflow).
+          git diff --name-status --no-renames "$BASE"...HEAD | awk '{print $2}' | sort > "$RUNNER_TEMP/diff.txt"
+          case "$REF" in
+            wave3b/w32a-*) WAVE3B_PR="W3.2a" ;;
+            wave3b/w32b-*) WAVE3B_PR="W3.2b" ;;
+            wave3b/w32c-*) WAVE3B_PR="W3.2c" ;;
+            wave3b/w32d-*) WAVE3B_PR="W3.2d" ;;
+            wave3b/w32-join*) WAVE3B_PR="W3.2-join" ;;
+            "")
+              # merge_group fallback: infer unique owning PR from single-PR diff (or SKIP_NON_WAVE3B if disjoint from Wave 3B)
+              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" <<'PY'
+          import pathlib, sys
+          own = {}
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              pr, _, p = line.split(" ")
+              own[p] = pr
+          changed = [p for p in pathlib.Path(sys.argv[2]).read_text().splitlines() if p]
+          matched = {own[p] for p in changed if p in own}
+          foreign = [p for p in changed if p not in own and not (matched == {"W3.2a"} and p == "verification/anti_vacuity/mutants_catalog.json")]
+          if not matched and foreign:
+              print("SKIP_NON_WAVE3B"); sys.exit(0)
+          if len(matched) != 1 or foreign:
+              sys.exit(1)
+          print(next(iter(matched)))
+          PY
+          )" || fail "E_W3B_OWN_UNKNOWN_PR: cannot map merge_group diff uniquely to one Wave 3B PR"
+              [ "$WAVE3B_PR" = "SKIP_NON_WAVE3B" ] && { echo "G-OWN SKIP_NON_WAVE3B (merge_group)"; exit 0; }
+              ;;
+            *) fail "E_W3B_OWN_UNKNOWN_PR: $REF" ;;
+          esac
+
+          # 3. Ownership check: subset on pull_request; exact completeness (M? optional) on merge_group.
+          { awk -v pr="$WAVE3B_PR" '$1==pr{print $3}' "$MANIFEST"; [ "$WAVE3B_PR" = "W3.2a" ] && echo "verification/anti_vacuity/mutants_catalog.json" || true; } | sort > "$RUNNER_TEMP/own_all.txt"
+          awk -v pr="$WAVE3B_PR" '$1==pr && $2!="M?"{print $3}' "$MANIFEST" | sort > "$RUNNER_TEMP/own_req.txt"
+          foreign="$(comm -23 "$RUNNER_TEMP/diff.txt" "$RUNNER_TEMP/own_all.txt")"
+          [ -z "$foreign" ] || fail "E_W3B_OWN_DIFF_MISMATCH: foreign paths: $foreign"
+          if [ "$EXACT" -eq 1 ]; then
+            missing="$(comm -23 "$RUNNER_TEMP/own_req.txt" "$RUNNER_TEMP/diff.txt")"
+            [ -z "$missing" ] || fail "E_W3B_OWN_DIFF_MISMATCH: missing required paths: $missing"
+          fi
+
+          # 4. A/M/M? existence against the WAVE_3A_PASS anchor.
+          while read -r pr op path; do
+            [ "$pr" = "$WAVE3B_PR" ] || continue
+            if git cat-file -e "$WAVE3B_ANCHOR:$path" 2>/dev/null; then at_anchor=1; else at_anchor=0; fi
+            if [ "$op" = "A" ] && [ "$at_anchor" -eq 1 ]; then fail "E_W3B_OWN_ADD_EXISTS: $path"; fi
+            if [ "$op" != "A" ] && [ "$at_anchor" -eq 0 ]; then fail "E_W3B_OWN_MOD_MISSING: $path"; fi
+            if [ "$EXACT" -eq 1 ] && [ "$op" != "M?" ]; then
+              [ -f "$path" ] || fail "E_W3B_OWN_DELETE_FORBIDDEN: $path"
+            fi
+          done < "$MANIFEST"
+
+          # 5. Frozen blob equality against the merge base, excluding upstream-only changes.
+          MB="$(git merge-base "$BASE" HEAD)"
+          blob_id() { git cat-file -e "$1:$2" 2>/dev/null && git rev-parse "$1:$2" || echo "ABSENT"; }
+          frozen_files="core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py core/recursion_core/events/db.py eval/FROZEN.sha256 eval/PROTOCOL.md eval/analyze.py eval/passk.py eval/scorecard/stats.py AGENTS.md CLAUDE.md .github/workflows/ci.yml"
+          [ "$WAVE3B_PR" = "W3.2-join" ] || frozen_files="$frozen_files pyproject.toml"
+          for f in $frozen_files; do
+            [ "$(blob_id "$MB" "$f")" = "$(blob_id HEAD "$f")" ] || fail "E_W3B_FROZEN_BLOB: $f"
+          done
+          git diff --quiet "$MB" HEAD -- '.claude' '.github/workflows/release*.yml' '.github/workflows/wave3a-*.yml' || fail "E_W3B_FROZEN_GLOB: .claude/** or release*.yml or wave3a-*.yml changed"
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256) || fail "E_W3B_FROZEN_EVAL_HASH"
+
+          # 6. Keep governance rollout content out of Wave 3B code PRs.
+          if git diff "$BASE"...HEAD -- . ':(exclude).github/workflows/wave3b-*.yml' | grep -nE '^\+.*(liaison-alignment|Meta-Governor|Layer-0 rollout)'; then
+            fail "E_W3B_ENTRY533_FENCE: governance rollout tokens in code diff"
+          fi
+
+          # 7. Human-gated release lock (N1): fragment-built regex + import-level Python AST check (zero self-match!).
+          python - <<'PY'
+          import ast, pathlib, re, sys
+          # Fragment-built regexes so this fence script NEVER matches its own source (zero self-match, 100% detection):
+          FORBIDDEN_YML = [
+              re.compile(r"(?m)^\s*(?:-\s*)?uses:\s*['\"]?(?:pypa/" r"gh-action-pypi-publish|softprops/" r"action-gh-release|actions/" r"create-release)\b"),
+              re.compile(r"(?m)\b(?:id-to" r"ken|con" r"tents):\s*['\"]?write\b"),
+              re.compile(r"(?m)\bper" r"missions:\s*['\"]?write-all\b"),
+              re.compile(r"(?m)\b(?:uv\s+" r"publish|tw" r"ine\s+upload|git\s+" r"tag\b|git\s+" r"push\b[^\n]*--tags|gh\s+re" r"lease\s+create\b|upload\.py" r"pi\.org)"),
+          ]
+          for yml in sorted(pathlib.Path(".github/workflows").glob("wave3b-*.yml")):
+              txt = yml.read_text(encoding="utf-8")
+              if not re.search(r"(?m)^per" r"missions:\s*(?:\{\}|\n\s+con" r"tents:\s*read\b)", txt):
+                  sys.exit(f"E_RELEASE_HUMAN_GATED: {yml}: missing explicit top-level read-only permissions block")
+              for pat in FORBIDDEN_YML:
+                  m = pat.search(txt)
+                  if m:
+                      sys.exit(f"E_RELEASE_HUMAN_GATED: {yml}: matched {m.group(0)!r}")
+          BANNED_MODS = {"sub" "process", "pty", "asyncio.sub" "process", "import" "lib"}
+          BANNED_OS_ATTRS = {"system", "popen", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "posix_spawn", "posix_spawnp"}
+          for py in sorted(p for p in pathlib.Path("tools/release").glob("*.py") if p.name != "licence_checks.py"):  # pre-existing licence_checks.py:100 imports subprocess & is zero-diff per G-OWN
+              src = py.read_text(encoding="utf-8")
+              for pat in FORBIDDEN_YML:
+                  m = pat.search(src)
+                  if m:
+                      sys.exit(f"E_RELEASE_HUMAN_GATED: {py}: matched {m.group(0)!r}")
+              tree = ast.parse(src, filename=str(py))
+              os_aliases = {"os"}
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for a in node.names:
+                          if a.name == "os":
+                              os_aliases.add(a.asname or "os")
+                          if a.name in BANNED_MODS or a.name.startswith("sub" "process."):
+                              sys.exit(f"E_RELEASE_HUMAN_GATED: {py}:{node.lineno}: forbidden import {a.name}")
+                  elif isinstance(node, ast.ImportFrom):
+                      mod = node.module or ""
+                      if mod in BANNED_MODS or mod.startswith("sub" "process.") or (mod == "asyncio" and any(a.name in ("sub" "process", "create_sub" "process_exec", "create_sub" "process_shell") for a in node.names)):
+                          sys.exit(f"E_RELEASE_HUMAN_GATED: {py}:{node.lineno}: forbidden from-import {mod}")
+                      if mod == "os" and any(a.name in BANNED_OS_ATTRS for a in node.names):
+                          sys.exit(f"E_RELEASE_HUMAN_GATED: {py}:{node.lineno}: forbidden os exec import")
+                  elif isinstance(node, ast.Call):
+                      fn = ast.unparse(node.func)
+                      # Check os.<banned> via tracked os aliases (avoids false positive on platform.system()!)
+                      is_os_exec = any(fn == f"{al}.{x}" for al in os_aliases for x in BANNED_OS_ATTRS)
+                      if fn in ("__import__", "eval", "exec") or is_os_exec or "create_sub" "process_" in fn:
+                          sys.exit(f"E_RELEASE_HUMAN_GATED: {py}:{node.lineno}: forbidden call {fn}")
+          PY
+
+          # 8. Filing 75 erratum row 59 ban: registry-driven AST + citation sweep.
+          python -c 'import sys; sys.path.insert(0, "."); from eval.scorecard import sequential_savi; sequential_savi.assert_no_banned_estimators()'
+          echo "G-OWN PASS: $WAVE3B_PR disjoint (exact=$EXACT), frozen set intact, governance fenced, release human-gated"
+          GOWN
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - id: own
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/w32_gown.sh" | tee "$RUNNER_TEMP/ownership.log"
+          line="$(tail -n 1 "$RUNNER_TEMP/ownership.log")"; case "$line" in
+            "G-OWN PASS:"*) read -r _ _ pr _ <<< "$line"; printf 'wave3b_active=true\nwave3b_pr=%s\n' "$pr" >> "$GITHUB_OUTPUT" ;;
+            "G-OWN SKIP_NON_WAVE3B"*) printf 'wave3b_active=false\nwave3b_pr=\n' >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
+
+  gates-unit-parity:
+    needs: g-own
+    if: (startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group') && needs.g-own.outputs.wave3b_active == 'true' && needs.g-own.outputs.wave3b_pr == 'W3.2a'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14t"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: G-LOC G-R24 G-ASCII
+        run: |
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          if [ -n "${GITHUB_ENV:-}" ]; then echo "WAVE3B_DIFF_BASE=$WAVE3B_DIFF_BASE" >> "$GITHUB_ENV"; fi
+          export WAVE3B_DIFF_BASE
+          python -I -B - <<'PY'
+          import io, json, os, shutil, subprocess, sys, tokenize
+          from pathlib import Path
+          NEW = {
+              "core/recursion_core/plugin_host/_ring_host_bridge.py": 500, "core/recursion_core/daemon/_runtime_wave3b.py": 540,
+              "tools/perf_two_tier_gate.py": 500, "native/benches_gungraun/src/lib.rs": 20,
+              "native/benches_gungraun/benches/hotpath_gungraun.rs": 380, "native/benches_gungraun/Cargo.toml": 40,
+              "core/recursion_core/daemon/tests/test_wave3b_runtime_wiring.py": 650, "tests/native_parity/test_live_hotpath_dispatch.py": 650,
+              "tools/test_perf_two_tier_gate.py": 600, ".github/workflows/wave3b-w32a-runtime-perf.yml": 550,
+          }
+          MOD = {
+              "core/recursion_core/plugin_security/_native_dispatch.py": (120, 374), "core/recursion_core/plugin_security/canonical.py": (40, 216),
+              "core/recursion_core/plugin_security/signing.py": (60, 316), "core/recursion_core/plugin_host/shm_ring.py": (80, 734),
+              "core/recursion_core/plugin_host/__init__.py": (40, 934), "core/recursion_core/daemon/_crossos_plugins.py": (50, 788),
+              "core/recursion_core/daemon/crossos_runtime.py": (45, 776), "core/recursion_core/daemon/_fleet_compose.py": (71, 180),
+              "native/crates/csl-recursion-native/src/py_jcs.rs": (170, 378), "native/crates/csl-recursion-native/src/py_crypto.rs": (70, 258),
+              "native/crates/csl-recursion-native/src/lib.rs": (20, 118),
+          }
+          TOKEI, base = shutil.which("tokei"), os.environ["WAVE3B_DIFF_BASE"]
+          def is_test(p): n = p.rsplit("/", 1)[-1]; return n.startswith(("test_", "tests_")) or n.endswith("_test.py") or n == "check_supervisory.mjs"
+          def count(raw, name, path=None):
+              if name.endswith((".yml", ".json", "Cargo.toml")): return raw.count(b"\n")
+              if TOKEI and path is not None:
+                  return sum(v.get("code", 0) for k, v in json.loads(subprocess.check_output([TOKEI, "--output", "json", str(path)], text=True)).items() if k != "Total")
+              if name.endswith(".py"):
+                  skip = {tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER, tokenize.COMMENT}
+                  return len({ln for t in tokenize.tokenize(io.BytesIO(raw).readline) if t.type not in skip for ln in range(t.start[0], t.end[0] + 1)})
+              return sum(bool(l.strip()) and not l.lstrip().startswith(b"//") for l in raw.splitlines())
+          ns = subprocess.check_output(["git", "diff", "--name-status", "--no-renames", f"{base}...HEAD"], text=True).splitlines()
+          new_sum = mod_py_sum = test_sum = 0
+          for row in ns:
+              st, name = row.split("\t", 1)
+              if (is_test(name) or "/tests/" in name or name.startswith("tests/")) and st != "A": sys.exit(f"E_R24_EXISTING_TEST_MODIFIED: {st} {name}")
+              raw = Path(name).read_bytes(); lines = raw.splitlines()
+              assert raw.endswith(b"\n") and all(b == 10 or 32 <= b <= 126 for b in raw) and all(l.rstrip() == l for l in lines), f"G-ASCII: {name}"
+              if name == "verification/anti_vacuity/mutants_catalog.json": continue
+              head = count(raw, name, Path(name))
+              if name in NEW:
+                  assert head <= NEW[name], f"E_LOC_FILE_CAP {name}: {head} > {NEW[name]}"
+                  if is_test(name): test_sum += head
+                  elif not name.endswith((".yml", ".json", "Cargo.toml")): new_sum += head
+              elif name in MOD:
+                  braw = subprocess.check_output(["git", "show", f"{base}:{name}"])
+                  bpath = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "g_loc_base" / name
+                  bpath.parent.mkdir(parents=True, exist_ok=True); bpath.write_bytes(braw)
+                  b = count(braw, name, bpath); dmax, cap = MOD[name]
+                  assert head - b <= dmax and head <= cap, f"E_LOC_FILE_CAP {name}: {head} (base {b}, caps +{dmax}/{cap})"
+                  if name.endswith(".py"): mod_py_sum += max(0, head - b)
+              else: sys.exit(f"E_LOC_FILE_CAP {name}: unlisted")
+              if not name.endswith((".yml", ".json")) and name != "core/recursion_core/plugin_host/__init__.py": assert head <= 800, (name, head)
+          assert new_sum <= 1940 and mod_py_sum <= 506 and test_sum <= 1900, (new_sum, mod_py_sum, test_sum)
+          print(f"G-LOC/G-R24/G-ASCII PASS: new={new_sum} modpy=+{mod_py_sum} tests={test_sum}")
+          PY
+      - name: G-SCOPE G-PIN G-REACH
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          python tools/check_public_scope.py
+          python tools/check_product_pin.py
+          python tools/check_wheel_reachability.py --json
+          cargo metadata --locked --format-version 1 --manifest-path native/Cargo.toml > /dev/null
+          git diff --quiet "$WAVE3B_DIFF_BASE...HEAD" -- native/Cargo.toml native/Cargo.lock
+          [ -z "$(git ls-files native/benches_gungraun/Cargo.lock)" ]
+          grep -qE '^gungraun = "=0\.20\.0"$' native/benches_gungraun/Cargo.toml
+          grep -qE '^\[workspace\]$' native/benches_gungraun/Cargo.toml
+          if grep -nE '^[[:space:]]*(-[[:space:]]+)?uses:' .github/workflows/wave3b-w32a-runtime-perf.yml | grep -vE '@[0-9a-f]{40}([[:space:]]|$)'; then exit 1; fi
+          python -P -m pip install --only-binary=:all: --require-hashes -r requirements-ci.txt
+      - name: G-UNIT G-FT
+        env:
+          VERSION: ${{ matrix.python }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          export CI_BASE_SHA="$WAVE3B_DIFF_BASE"
+          if [[ "$VERSION" == 3.14t ]]; then
+            python -X gil=0 -c 'import sys; assert not sys._is_gil_enabled()'
+            python -X gil=0 -X utf8 -B tools/ci_gate.py --force
+          else python -X utf8 -B tools/ci_gate.py --force; fi
+      - name: G-ADV G-NATIVE-DIFF
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          CSL_BUILD_TAG: ${{ matrix.python == '3.14t' && 'cp314t' || 'cp312' }}
+          RECURSION_REQUIRE_NATIVE: "1"
+          RECURSION_NATIVE: "1"
+          RECURSION_NATIVE_SHADOW: "1"
+        run: |
+          python -P -m pip install "maturin>=1.9,<2"
+          maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --interpreter "$(command -v python)" --features extension-module --out "$RUNNER_TEMP/wheels"
+          python -P -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          export PYTHONPATH=core:.
+          python tests/native_parity/test_native_differential.py
+          python tests/native_parity/test_live_hotpath_dispatch.py
+          python -m unittest recursion_core.daemon.tests.test_wave3b_runtime_wiring tools.test_perf_two_tier_gate
+
+  perf-t1-and-gil-fuzz:
+    needs: g-own
+    if: (startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group') && needs.g-own.outputs.wave3b_active == 'true' && needs.g-own.outputs.wave3b_pr == 'W3.2a'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CSL_BUILD_TAG: cp314t
+      PYTHONHASHSEED: "17"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+      - name: T1a Gungraun Callgrind
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          sudo apt-get update -qq && sudo apt-get install -y valgrind strace
+          cargo install --locked gungraun-runner --version 0.20.0
+          for side in base head; do
+            rev=HEAD; [[ "$side" == base ]] && rev="$WAVE3B_DIFF_BASE"
+            tree="$RUNNER_TEMP/bench-$side"; mkdir -p "$tree"
+            git archive "$rev" native core | tar -x -C "$tree"
+            cp -RT native/benches_gungraun/ "$tree/native/benches_gungraun"
+            (cd "$tree/native/benches_gungraun" && if [[ "$side" == base ]]; then cargo generate-lockfile; else cp "$RUNNER_TEMP/bench-base/native/benches_gungraun/Cargo.lock" Cargo.lock; fi && CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target/$side" cargo bench --locked --bench hotpath_gungraun -- --output-format=json > "$tree/ir.jsonl" && test "$(wc -l < "$tree/ir.jsonl")" -eq 8)
+          done
+          python tools/perf_two_tier_gate.py gungraun --json-lines "$RUNNER_TEMP"/bench-{base,head}/ir.jsonl
+      - name: T1b pytest-codspeed and T1c strace
+        env:
+          RECURSION_NATIVE: "1"
+        run: |
+          set -euo pipefail
+          python -P -m pip install "maturin>=1.9,<2" pytest-codspeed==5.1.0
+          cat > "$RUNNER_TEMP/test_hot.py" <<'PY'
+          import json, os, signal, subprocess, sys, time
+          from pathlib import Path
+          import csl_recursion_native as ext
+          from recursion_core.plugin_host import shm_ring as wire
+          from recursion_core.plugin_security.canonical import canonical, parse
+          from recursion_core.plugin_security.signing import _KAT_KEY as KEY, _KAT_SIG as SIG
+          raw, buf = b'{"action":"file.write","params":{"text":"' + b'x' * (4096 - 44) + b'"}}', b'x' * (64 * 1024)
+          ring = wire.ShmRing.create(bytearray(wire.DATA_OFF + wire.MIN_DATA_LEN))
+          ops = {"card": lambda: canonical(parse(raw)), "crc32c": lambda: wire.crc32c_masked(buf),
+                 "blake3": lambda: ext.blake3_hash(buf), "ed25519": lambda: ext.ed25519_verify_strict(KEY, b"", SIG),
+                 "ring_rt": lambda: (ring.push(2, raw), ring.pop())}
+          if hasattr(ext, "jcs_verify_and_hash"): ops["jcs_verify_and_hash"] = lambda: ext.jcs_verify_and_hash(raw)
+          def hot():
+              assert canonical(parse(raw)) == raw and wire.crc32c_masked(raw) > 0
+              ring.push(2, raw); assert ring.pop().payload == raw
+              return raw
+          def ir(name, n):
+              out = Path(f"callgrind.{name}.{n}")
+              subprocess.run(["valgrind", "--tool=callgrind", "--cache-sim=no", "--branch-sim=no",
+                              f"--callgrind-out-file={out}", sys.executable, "-B", __file__, name, str(n)], check=True)
+              return int(next(line.split()[1] for line in out.read_text().splitlines() if line.startswith("summary:")))
+          def test_hot(benchmark):
+              assert benchmark(hot) == raw
+              counts = {name: ir(name, 200) - ir(name, 0) for name in ops}
+              assert all(delta_ir > 0 for delta_ir in counts.values()), counts
+              Path("ops.json").write_text(json.dumps(counts))
+          if __name__ == "__main__" and len(sys.argv) == 3:
+              fn = ops[sys.argv[1]]
+              fn()  # Warm both processes once before subtracting the zero-iteration baseline.
+              for _ in range(int(sys.argv[2])): fn()
+          elif __name__ == "__main__":
+              assert hot() == raw; signal.alarm(30); os.write(1, b"ready\n")
+              while not os.path.exists(sys.argv[1]): time.sleep(0.01)
+              for _ in range(100): assert hot() == raw
+              os.write(1, b"passed\n"); os._exit(0)
+          PY
+          for side in base head; do
+            (cd "$RUNNER_TEMP/bench-$side" && CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target/$side" maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --interpreter "$(command -v python)" --features extension-module --out wheels && python -P -m pip install --no-index --no-deps --target lib wheels/*.whl && PYTHONPATH="$PWD/core:$PWD/lib" python -m pytest --codspeed "$RUNNER_TEMP/test_hot.py")
+          done
+          gate=tools/perf_two_tier_gate.py
+          python "$gate" codspeed "$RUNNER_TEMP"/bench-{base,head}/ops.json
+          trace_pair() {
+            for side in base head; do
+              tree="$RUNNER_TEMP/bench-$side"; log="$tree/trace.$1"
+              (PYTHONPATH="$tree/core:$tree/lib" python "$RUNNER_TEMP/test_hot.py" "$log.go" > "$log.status" & pid=$!
+                until [[ -s "$log.status" ]]; do kill -0 "$pid"; sleep 0.01; done
+                (until grep -Eq '^TracerPid:[[:space:]]+[1-9]' "/proc/$pid/status"; do kill -0 "$pid"; sleep 0.01; done; touch "$log.go") &
+                exec strace -c -f -o "$log" -p "$pid")
+              grep -qx passed "$log.status"
+            done
+          }
+          trace_pair 1; base="$RUNNER_TEMP/bench-base"; head="$RUNNER_TEMP/bench-head"
+          if ! python "$gate" strace --base "$base/trace.1" --head "$head/trace.1"; then
+            trace_pair 2; trace_pair 3
+            python "$gate" strace --base "$base"/trace.{1,2,3} --head "$head"/trace.{1,2,3}
+          fi
+      - name: Stage A GIL-fuzz smoke
+        env:
+          RECURSION_REQUIRE_NATIVE: "1"
+          RECURSION_NATIVE: "1"
+        run: |
+          export PYTHONPATH="$RUNNER_TEMP/bench-head/lib:core"
+          python -W error::RuntimeWarning -c 'import sys, csl_recursion_native; assert not sys._is_gil_enabled()'
+          for seed in 7 73 733; do
+            PYTHONHASHSEED="$seed" python -X gil=0 - "$seed" <<'PY'
+          import random, runpy, sys
+          sys.setswitchinterval(10 ** random.Random(sys.argv[1]).uniform(-6, -3))
+          sys.argv[1:] = ["LiveNative.test_tsan_16_thread_storm", "LiveNative.test_5_step_refcount_convergence"]
+          runpy.run_path("tests/native_parity/test_native_differential.py", run_name="__main__")
+          PY
+          done
+
+  perf-t2-and-tsan:
+    needs: g-own
+    if: (startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group') && needs.g-own.outputs.wave3b_active == 'true' && needs.g-own.outputs.wave3b_pr == 'W3.2a'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+      - name: Tier 2 attested report or informational skip
+        env:
+          REPORT: ${{ vars.WAVE3B_T2_REPORT }}
+        run: |
+          if [[ -z "$REPORT" ]]; then echo "Tier 2 informational only (no pinned runner report)"; exit 0; fi
+          python -c 'import os,json; assert json.loads(os.environ["REPORT"])["sha"] == os.environ["GITHUB_SHA"]'
+          python tools/perf_two_tier_gate.py t2 - <<< "$REPORT"
+      - name: Stage B cp314t TSan
+        if: github.event_name == 'merge_group'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          CSL_BUILD_TAG: cp314t
+          RUSTUP_TOOLCHAIN: nightly
+          RUSTFLAGS: "-Zsanitizer=thread -Zexternal-clangrt"
+          TSAN_OPTIONS: "halt_on_error=1:exitcode=66"
+          RECURSION_REQUIRE_NATIVE: "1"
+          RECURSION_NATIVE: "1"
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          python -P -m pip install "maturin>=1.9,<2"
+          maturin build --locked --release -m native/crates/csl-recursion-native/Cargo.toml --target x86_64-unknown-linux-gnu --features extension-module --compatibility linux --interpreter "$(command -v python)" --out "$RUNNER_TEMP/wheels" -Z build-std=std,panic_unwind
+          python -P -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          runtime="$(clang -print-file-name=libclang_rt.tsan-x86_64.so)"; test -f "$runtime"
+          LD_PRELOAD="$runtime" python -X gil=0 tests/native_parity/test_native_differential.py LiveNative.test_tsan_16_thread_storm || { rc=$?; if [[ "$rc" == 66 ]]; then echo "::error::E_TSAN_RACE"; fi; exit "$rc"; }

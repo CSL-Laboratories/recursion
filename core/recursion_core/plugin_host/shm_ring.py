@@ -2,24 +2,11 @@
 
 from __future__ import annotations
 
-import ctypes
-import enum
-import errno
-import hmac
-import mmap
-import os
-import platform
-import re
-import secrets
-import socket
-import stat
-import struct
-import sys
-import threading
-import time
-import weakref
+import ctypes, enum, errno, hmac, itertools, mmap, os, platform, re
+import secrets, socket, stat, struct, sys, threading, time, weakref
 from collections import deque
 from contextlib import ExitStack
+from types import BuiltinMethodType
 from typing import NamedTuple
 
 from recursion_core import _native
@@ -29,6 +16,11 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+
+try:
+    from recursion_core.plugin_security import _native_dispatch as _nd
+except ImportError:
+    _nd = None
 
 # Linux ABI values for Python builds without the seal constants.
 F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033) if fcntl else 1033
@@ -66,8 +58,7 @@ class ShmRingError(RuntimeError):
 
 
 def _require(ok, code, detail):
-    if not ok:
-        raise ShmRingError(code, detail)
+    if not ok: raise ShmRingError(code, detail)
 
 
 def _entry(c):
@@ -117,13 +108,55 @@ def unmask_crc32c(masked):
     return ((rot >> 17) | (rot << 15)) & _U32
 
 
+def _backend():
+    mod = _native.probe()
+    if mod is None: return None
+    return _nd._admit_probed(mod) if _nd is not None else mod
+
+
 def crc32c_masked(data):
-    fn = getattr(_native.probe(), "crc32c_masked", None)
-    return fn(bytes(data)) if fn else mask_crc32c(crc32c(data))
+    mod = _backend()
+    if mod is None: return mask_crc32c(crc32c(data))
+    if os.environ.get("RECURSION_NATIVE_SHADOW") == "1" and _nd is not None and isinstance(mod, _nd.types.ModuleType) and _nd._is_lockstep_module(mod):
+        return _nd.impl("crc32c_masked")(data)
+    fn = getattr(mod, "crc32c_masked", None)
+    return fn(data if type(data) is bytes else bytes(data)) if fn else mask_crc32c(crc32c(data))
+
+
+def _lz4(data, max_out, expected_len=None):
+    compress = expected_len is None
+    _require(type(max_out) is int and (1 if compress else expected_len) <= max_out <= MAX_FRAME_BYTES,
+             "E_LZ4_BOUND", "size")
+    with memoryview(data) as view:
+        _require(view.nbytes <= MAX_FRAME_BYTES, "E_LZ4_BOUND", "input")
+        if _nd is None: raw = bytes(view)
+    if _nd is not None:
+        _require(getattr(_backend(), "MAX_FRAME_BYTES", MAX_FRAME_BYTES) == MAX_FRAME_BYTES, "E_LZ4_BOUND", "ABI")
+        if compress: return _nd.impl("lz4_compress_bounded")(data, max_out=max_out)
+        return _nd.impl("lz4_decompress_bounded")(data, expected_len=expected_len, max_out=max_out)
+    from recursion_core.events.turn_codec import TurnFrameError, lz4_block_compress, lz4_block_decompress
+    if not compress:
+        _require(expected_len <= len(raw) * 255 + 16, "E_LZ4_RATIO", "ratio")
+        try: return lz4_block_decompress(raw, expected_len)
+        except TurnFrameError as exc:
+            reason = "E_LZ4_LEN" if exc.reason == "lz4_size_mismatch" else "E_LZ4_CORRUPT"
+            raise ShmRingError(reason, "block") from exc
+    result = lz4_block_compress(raw)
+    _require(len(result) <= max_out, "E_LZ4_BOUND", "output")
+    return result
+
+
+def lz4_compress_bounded(data, *, max_out=MAX_FRAME_BYTES):
+    return _lz4(data, max_out)
+
+
+def lz4_decompress_bounded(data, *, expected_len, max_out=MAX_FRAME_BYTES):
+    _require(type(expected_len) is int and expected_len >= 0, "E_LZ4_BOUND", "length")
+    return _lz4(data, max_out, expected_len)
 
 
 def _blake(data, *, key=None):
-    fn = getattr(_native.probe(), "blake3_hash", None)
+    fn = getattr(_backend(), "blake3_hash", None)
     if fn:
         return fn(data, key=key) if key is not None else fn(data, derive_context=MAC_CONTEXT)
     try:
@@ -222,18 +255,33 @@ class RingRecord(NamedTuple):
 
 
 class RingLease:
+    __slots__ = ("_ring", "_native", "_ticket", "data", "seq", "epoch", "kind")
+
     def __init__(self, ring, data, seq, epoch, kind, native=None):
-        self._ring, self._native = ring, native
+        self._ring, self._native, self._ticket = ring, native, None
         self.data, self.seq, self.epoch, self.kind = data.toreadonly(), seq, epoch, kind
 
-    def release(self):
-        self._ring._release(self)
+    def release(self): self._ring._release(self)
 
-    def __enter__(self):
-        return self
+    def __enter__(self): return self
 
-    def __exit__(self, *exc):
-        self.release()
+    def __exit__(self, *exc): self.release()
+
+
+class _NativeRingLease(RingLease):
+    __slots__ = ("_meta",)
+    seq = property(lambda self: self._native.seq if self._native is not None else self._meta[0])
+    epoch = property(lambda self: self._native.epoch if self._native is not None else self._meta[1])
+    kind = property(lambda self: self._native.kind if self._native is not None else self._meta[2])
+
+
+_NEW_RECORD, _NEW_LEASE = tuple.__new__, object.__new__
+
+
+def _translate(exc):
+    code = getattr(exc, "code", None)
+    if isinstance(exc, ShmRingError) or not code: raise
+    raise ShmRingError(code, getattr(exc, "detail", str(exc))) from exc
 
 
 def _word(index):
@@ -245,7 +293,7 @@ def _aligned(n):
 
 
 def _check_seals(checker):
-    if checker:
+    if checker is not None:
         try:
             ok = checker()
         except OSError as exc:
@@ -254,13 +302,11 @@ def _check_seals(checker):
 
 
 def _commit(value, last):
-    if value is None:
-        return
+    if value is None: return
     try:
         valid = (type(value) is tuple and len(value) == 2 and
                  (last is None or (value != last and value[0] >= last[0] and value[1] >= last[1])))
-    except TypeError:
-        valid = False
+    except TypeError: valid = False
     _require(valid, "E_RING_ROLLBACK", "non-monotonic causal commit")
 
 
@@ -270,6 +316,9 @@ class ShmRing:
     retire_epoch, run_state = _word(24), _word(26)
     pins_live = property(lambda self: self._pins[0])
     pins_prev = property(lambda self: self._pins[1])
+    # CPython 3.14t count has no pickle/copy support. Read the snapshot only for diagnostics.
+    pins_issued = property(lambda self: int(repr(self._issued).removeprefix("count(").removesuffix(")")))
+    pins_released = property(lambda self: int(repr(self._released).removeprefix("count(").removesuffix(")")))
 
     @classmethod
     def create(cls, buf, *, data_len=MIN_DATA_LEN, ring_id=None, epoch_base=1, mac_key=None,
@@ -316,17 +365,26 @@ class ShmRing:
         self._buf, self._words, self._pins = raw, raw[:CTRL_LEN].cast("Q"), raw[200:208].cast("I")
         self._resources, self._lock, self._pending = ExitStack(), threading.Lock(), deque()
         self._write_commit = self._read_commit = None
-        self.pins_issued = self.pins_released = 0
+        self._issued, self._released = itertools.count(), itertools.count()
         self._next, self._seq = self.tail, self.cons_seq
         self.ring_id, self.data_len, self.flags, self.role = rid, n, flags, role
         self._key, self._tagged, self.seal_checker = mac_key, tagged, seal_checker
         self.descriptor, self._closed = descriptor, False
         _require(sys.byteorder == "little" and self.run_state <= STATE_DEAD and
                  self.prod_epoch >= base and self.cons_epoch >= base, "E_SHM_BAD_HEADER", "state")
-        backend = _native.probe()
-        native = getattr(backend, "NativeSpscRing", None)
+        backend = _backend()
+        # Native leases require the dispatcher's release helper.
+        native = getattr(backend, "NativeSpscRing", None) if _nd is not None else None
         self._native_crc = getattr(backend, "crc32c_masked", None)
-        self._native = native.attach(buf, role, mac_key) if native else None
+        try: self._native = native.attach(buf, role, mac_key) if native else None
+        except Exception as exc: _translate(exc)
+        self._native_push, self._native_pop, self._native_pop_lease = (
+            (ring.try_push, ring.try_pop, ring.pop_lease) if (ring := self._native) is not None else (None, None, None))
+        self._fast = ring is not None and isinstance(self._native_push, BuiltinMethodType)
+        error = getattr(backend, "NativeContractError", None)
+        self._contract_errors = (ShmRingError, error) if isinstance(error, type) else ShmRingError
+        # Legacy adapters can return three fields and need serialized lease accounting.
+        self._compat_lock = threading.Lock() if ring is not None and not self._fast else None
         self.mode = (ExecutionMode.NATIVE if native else ExecutionMode.PY_TSO
                      if platform.machine() in ("x86_64", "AMD64") else ExecutionMode.PY_VALIDATED)
         return self
@@ -338,7 +396,7 @@ class ShmRing:
 
     def _checksum(self, header, body, tag=b""):
         if self._native_crc:
-            return self._native_crc(b"".join((header, body, tag)))
+            return crc32c_masked(b"".join((header, body, tag)))
         value = crc32c(body, crc32c(header))
         return mask_crc32c(crc32c(tag, value) if tag else value)
 
@@ -354,26 +412,33 @@ class ShmRing:
         self._buf[end:stop] = tag.ljust(stop - end, b"\0")
 
     def push(self, kind, payload, *, commit_tuple=None) -> int | None:
-        self._usable("producer")
-        _require(type(kind) is int and kind in (KIND_V1_FRAME, KIND_CONTROL), "E_RING_BAD_KIND", "kind")
+        push_fn = self._native_push if self._fast and self.role != "consumer" and self.seal_checker is None and commit_tuple is None else None
+        if push_fn is None: self._usable("producer")
+        # PyO3 accepts bool as u16 and raises OverflowError outside its range.
+        if type(kind) is not int or kind not in (KIND_V1_FRAME, KIND_CONTROL):
+            raise ShmRingError("E_RING_BAD_KIND", "kind")
         if type(payload) is not bytes:
             with memoryview(payload) as view:
-                _require(view.nbytes <= MAX_FRAME_BYTES, "E_RING_OVERSIZE", "payload")
-                payload = bytes(view)
+                _require(view.nbytes <= MAX_FRAME_BYTES, "E_RING_OVERSIZE", "payload"); payload = bytes(view)
+        _require(self.retire_epoch < self.prod_epoch, "E_RING_STALE_EPOCH", "retired producer epoch")
+        if push_fn is not None:
+            try: return push_fn(kind, payload)
+            except Exception as exc:
+                _require(len(payload) <= MAX_FRAME_BYTES, "E_RING_OVERSIZE", "payload"); _translate(exc)
         _require(len(payload) <= MAX_FRAME_BYTES, "E_RING_OVERSIZE", "payload")
         head, tail = self.head, self.tail
         _require(head < MAX_CURSOR, "E_RING_EXHAUSTED", "cursor")
         _require(0 <= head - tail <= self.data_len and (head | tail) % REC_ALIGN == 0, _CORRUPT, "cursors")
         _commit(commit_tuple, self._write_commit)
-        if self._native:
-            seq = self._native.try_push(kind, payload)
+        if (native_push := self._native_push) is not None:
+            try: seq = native_push(kind, payload)
+            except Exception as exc: _translate(exc)
         else:
             overhead = 32 + 32 * self._tagged
             total = _aligned(overhead + len(payload))
             remaining = self.data_len - (head & (self.data_len - 1))
             pad = remaining if remaining < total else 0
-            if head + pad + total - tail > self.data_len:
-                return None
+            if head + pad + total - tail > self.data_len: return None
             seq = self.prod_seq
             _require(head + pad < MAX_CURSOR and seq + bool(pad) < (1 << 64) - 1,
                      "E_RING_EXHAUSTED", "cursor or sequence")
@@ -383,9 +448,22 @@ class ShmRing:
             self._write(head + pad, seq, kind, payload)
             self._words[9], self._words[11] = seq + 1, time.monotonic_ns()
             self._words[8] = head + pad + total
-        if seq is not None and commit_tuple is not None:
-            self._write_commit = commit_tuple
+        if seq is not None and commit_tuple is not None: self._write_commit = commit_tuple
         return seq
+
+    def push_many(self, frames):
+        seqs = []
+        for kind, data in frames:
+            if (seq := self.push(kind, data)) is None: break
+            seqs.append(seq)
+        return seqs
+
+    def pop_many(self, max_items=64):
+        records = []
+        for _ in range(max_items):
+            if (item := self.pop()) is None: break
+            records.append(item)
+        return records
 
     def _read(self, head, lease):
         pos = self._next & (self.data_len - 1)
@@ -413,37 +491,19 @@ class ShmRing:
 
     def _publish(self):
         # Each entry names the cursor *after* a validated record, including PAD.
-        if not self._pending or self._pending[0][0]:
-            return
+        if not self._pending or self._pending[0][0]: return
         while self._pending and not self._pending[0][0]:
             _, tail, seq = self._pending.popleft()
         self._words[17], self._words[19] = seq, time.monotonic_ns()
         self._words[16] = tail
 
-    def _take(self, lease, commit=None):
-        try:
-            _commit(commit, self._read_commit)
-            if not self._native:
-                return self._take_python(lease)
-            args = (self.seal_checker,) if self.seal_checker is not None else ()
-            item = self._native.pop_lease(*args) if lease else self._native.try_pop(*args)
-            if item is None:
-                return None
-            if lease:
-                try:
-                    return RingLease(self, memoryview(item), item.seq, item.epoch, item.kind, item)
-                except BaseException as exc:
-                    try:
-                        item.release()
-                    except BaseException as cleanup:
-                        exc.add_note(f"Native lease cleanup failed: {type(cleanup).__name__}")
-                    raise
-            seq, epoch, kind, data = item if len(item) == 4 else (item[0], self.cons_epoch, *item[1:])
-            return RingRecord(data, seq, epoch, kind)
-        except ShmRingError as err:
-            if err.code in ("E_RING_ROLLBACK", "E_RING_CRC", _CORRUPT, "E_RING_OVERSIZE"):
-                self._words[26] = STATE_DEAD
-            raise
+    def _pop_error(self, err):
+        # A checker may raise its own exception with a code attribute. Keep its identity.
+        if self.seal_checker is not None and not isinstance(err, self._contract_errors): raise
+        if not self._closed and getattr(err, "code", None) in ("E_RING_ROLLBACK", "E_RING_CRC", _CORRUPT, "E_RING_OVERSIZE"):
+            try: self._words[26] = STATE_DEAD
+            except ValueError: pass
+        _translate(err)
 
     def _take_python(self, lease):
         if not self._pending:
@@ -476,8 +536,7 @@ class ShmRing:
             if pin or self._pending:
                 ticket = [pin is not None, self._next, self._seq]
                 self._pending.append(ticket)
-                if pin:
-                    pin._ticket = ticket
+                if pin: pin._ticket = ticket
             else:
                 self._words[17], self._words[19] = self._seq, time.monotonic_ns()
                 self._words[16] = self._next
@@ -485,46 +544,88 @@ class ShmRing:
                 return pin or RingRecord(data, seq, epoch, kind)
         return None
 
+    def _wrap_lease(self, item, fast=False):
+        try:
+            if not fast:
+                with memoryview(item) as view:
+                    return RingLease(self, view, item.seq, item.epoch, item.kind, item)
+            pin = _NEW_LEASE(_NativeRingLease)
+            pin._ring, pin._native, pin._ticket, pin._meta, pin.data = self, item, None, None, memoryview(item).toreadonly()
+            return pin
+        except BaseException as exc:
+            try: item.release()
+            except BaseException as cleanup:
+                exc.add_note(f"Native lease cleanup failed: {type(cleanup).__name__}")
+            raise
+
+    def _take(self, lease, commit=None):
+        try:
+            _commit(commit, self._read_commit)
+            if self._native is None: return self._take_python(lease)
+            # Rust checks the private read before committing the tail or issuing a pin.
+            args = (self.seal_checker,) if self.seal_checker is not None else ()
+            item = self._native.pop_lease(*args) if lease else self._native.try_pop(*args)
+        except Exception as err: self._pop_error(err)
+        if item is None: return None
+        if lease: return self._wrap_lease(item)
+        seq, epoch, kind, data = item if len(item) == 4 else (item[0], self.cons_epoch, *item[1:])
+        return RingRecord(data, seq, epoch, kind)
+
     def _pop(self, lease, commit):
-        with self._lock:
+        with self._lock if self.seal_checker is not None else self._compat_lock or self._lock:
             _require(not self._closed, _CORRUPT, "closed")
             _check_seals(self.seal_checker)
             self._usable("consumer")
             _require(not lease or self.mode != ExecutionMode.PY_VALIDATED, "E_LEASE_STALE_EPOCH", "copy only")
             item = self._take(lease, commit)
-            if item is None:
-                return None
-            if lease:
-                self.pins_issued += 1
-            if commit is not None:
-                self._read_commit = commit
+            if item is None: return None
+            if lease: next(self._issued)
+            if commit is not None: self._read_commit = commit
             return item
 
     def pop(self, *, commit_tuple=None) -> RingRecord | None:
-        return self._pop(False, commit_tuple)
+        pop_fn = self._native_pop if self._fast and self.seal_checker is None and commit_tuple is None else None
+        if pop_fn is None: return self._pop(False, commit_tuple)
+        if self.role == "producer": raise ShmRingError(_CORRUPT, "wrong role")
+        try: item = pop_fn()
+        except Exception as exc: self._pop_error(exc)
+        return None if item is None else _NEW_RECORD(RingRecord, (item[3], item[0], item[1], item[2]))
 
     def pop_lease(self, *, commit_tuple=None) -> RingLease | None:
-        return self._pop(True, commit_tuple)
+        lease_fn = self._native_pop_lease if self._fast and self.seal_checker is None and commit_tuple is None else None
+        if lease_fn is None: return self._pop(True, commit_tuple)
+        if self.role == "producer": raise ShmRingError(_CORRUPT, "wrong role")
+        try: item = lease_fn()
+        except Exception as exc: self._pop_error(exc)
+        if item is None: return None
+        pin = self._wrap_lease(item, True); next(self._issued); return pin
 
     def _release(self, lease):
+        if lease._native is not None:
+            try:
+                if self._fast and self.seal_checker is None: return _nd._release(lease)
+                with self._lock if self.seal_checker is not None else self._compat_lock or self._lock:
+                    if lease.data is None: return
+                    _nd._release(lease)
+                    if self.seal_checker is not None: self.check_pin_conservation()
+            except Exception as exc: _translate(exc)
+            return
+        if not hasattr(lease, "_ticket"): return
         with self._lock:
-            if lease.data is None:
-                return
+            if lease.data is None: return
             lease.data.release()
             lease.data = None
-            if lease._native:
-                lease._native.release()
-            else:
-                self._pins[self.cons_epoch - lease.epoch] -= 1
-                lease._ticket[0] = False
-                self._publish()
-            self.pins_released += 1
+            self._pins[self.cons_epoch - lease.epoch] -= 1
+            lease._ticket[0] = False
+            self._publish()
+            next(self._released)
             self.check_pin_conservation()
 
     def advance_prod_epoch(self) -> int:
         self._usable("producer")
         if self._native and self.role == "producer":
-            return self._native.advance_epoch()
+            try: return self._native.advance_epoch()
+            except Exception as exc: _translate(exc)
         _require(self.prod_epoch < (1 << 64) - 1, "E_RING_EXHAUSTED", "epoch")
         self._words[10] += 1
         return self.prod_epoch
@@ -533,7 +634,8 @@ class ShmRing:
         with self._lock:
             self._usable("consumer")
             if self._native and self.role == "consumer":
-                return self._native.advance_epoch()
+                try: return self._native.advance_epoch()
+                except Exception as exc: _translate(exc)
             _require(not self.pins_prev and self.cons_epoch < (1 << 64) - 1, "E_RING_STALE_EPOCH", "previous pins")
             self._pins[1], self._pins[0] = self.pins_live, 0
             self._words[18] += 1
@@ -544,7 +646,8 @@ class ShmRing:
         _require(type(epoch) is int and self.retire_epoch <= epoch < self.cons_epoch
                  and (epoch < self.cons_epoch - 1 or not self.pins_prev), "E_RING_STALE_EPOCH", "pinned or stale")
         if self._native:
-            _require(self._native.retire(epoch), "E_RING_STALE_EPOCH", "retirement denied")
+            try: _require(self._native.retire(epoch), "E_RING_STALE_EPOCH", "retirement denied")
+            except Exception as exc: _translate(exc)
         else:
             self._words[24] = epoch
         return epoch
@@ -555,14 +658,16 @@ class ShmRing:
 
     def close(self):
         with self._lock:
-            if self._closed:
-                return
+            if self._closed: return
             if self.role != "producer":
                 self.check_pin_conservation()
                 _require(not (self.pins_live or self.pins_prev), "E_RING_PIN_LEAK", "outstanding leases")
-            self._closed, self._native, self._key = True, None, None
-            for view in (self._pins, self._words, self._buf):
-                view.release()
+            if (native := self._native) is not None and hasattr(native, "close"):
+                try: native.close()
+                except Exception as exc: _translate(exc)
+            self._closed, self._native, self._key, self._fast = True, None, None, False
+            self._native_push = self._native_pop = self._native_pop_lease = None
+            for view in (self._pins, self._words, self._buf): view.release()
             self._resources.close()
 
 

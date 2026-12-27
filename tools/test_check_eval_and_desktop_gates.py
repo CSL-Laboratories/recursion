@@ -197,12 +197,20 @@ class IntegrationTests(ScratchCase):
         self.assertEqual(invoke(self.root, "--frozen")[0], 1)
 
     def test_inventory(self):
-        for gate, count in (("desktop", 6), ("eval", 24), ("check-c", 12), ("compile", 68)):
+        expected_by_gate = {
+            "desktop": {p for p in (ROOT / "desktop/tests").glob("check_*.py") if p.is_file()},
+            "eval": {p for p in (ROOT / "eval/tests").glob("tests_*.py") if p.is_file()},
+            "check-c": {p for p in (ROOT / "tools").glob("check_c_*.py") if p.is_file()},
+            "compile": (
+                {p for p in (ROOT / "eval").rglob("*.py") if p.is_file()}
+                | {p for p in (ROOT / "desktop/tests").glob("*.py") if p.is_file()}
+            ),
+        }
+        for gate, floor in (("desktop", 6), ("eval", 24), ("check-c", 12), ("compile", 68)):
             paths = gates.discover(ROOT, gate)
-            self.assertEqual(len(paths), count, gate)
+            self.assertGreaterEqual(len(paths), floor, gate)
             self.assertEqual(paths, sorted(set(paths)))
-        expected = set((ROOT / "eval").rglob("*.py")) | set((ROOT / "desktop/tests").glob("*.py"))
-        self.assertEqual({ROOT / p for p in gates.discover(ROOT, "compile")}, expected)
+            self.assertEqual({ROOT / p for p in paths}, expected_by_gate[gate], gate)
 
     def test_live_frozen(self):
         code, doc = invoke(ROOT, "--frozen")
@@ -220,8 +228,10 @@ class IntegrationTests(ScratchCase):
         # must report these failures, including a nonzero gate exit.
         code, doc = self.desktop.result()
         gate = doc["gates"]["desktop"]
-        self.assertEqual([r["path"] for r in gate["files"]], gates.discover(ROOT, "desktop"))
-        self.assertEqual(gate["total"], 6)
+        expected_desktop = gates.discover(ROOT, "desktop")
+        self.assertGreaterEqual(len(expected_desktop), 6)
+        self.assertEqual([r["path"] for r in gate["files"]], expected_desktop)
+        self.assertEqual(gate["total"], len(expected_desktop))
         self.assertEqual(gate["skipped"], 0)
         failed = set()
         for row in gate["files"]:
@@ -236,7 +246,7 @@ class IntegrationTests(ScratchCase):
                 self.assertEqual(row["status"], "passed")
                 self.assertIn("OK", row["output"])
         self.assertEqual(gate["failed"], len(failed))
-        self.assertEqual(gate["passed"], 6 - len(failed))
+        self.assertEqual(gate["passed"], len(expected_desktop) - len(failed))
         self.assertEqual(doc["passed"], not failed)
         self.assertEqual(code, int(bool(failed)))
         self.assertTrue({"check_ui_static.py", "check_sync_spine.py", "check_vectors.py"}.isdisjoint(failed))

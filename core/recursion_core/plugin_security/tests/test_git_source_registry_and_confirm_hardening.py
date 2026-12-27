@@ -93,7 +93,8 @@ class RuntimeReportValidationTests(unittest.TestCase):
             with self.subTest(report=report):
                 with self.assertRaises(Refused) as caught:
                     runtime.require_production_runtime(report)  # type: ignore[arg-type]
-                self.assertEqual(caught.exception.code, "runtime_report_invalid")
+                self.assertEqual(caught.exception.code, "core_internal_error")
+                self.assertEqual(caught.exception.detail, "invalid runtime report")
 
 
 class ConfirmEffectValidationTests(unittest.TestCase):

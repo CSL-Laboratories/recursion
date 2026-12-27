@@ -313,3 +313,11 @@ what = "Multi-CLI wire admission, single-flight quota broker, typed WAL blackboa
 placed_by = [
   { kind = "decision", ref = "the owner, 2026-12-24" },
 ]
+
+[[package]]
+name = "mesh"
+section = "core"
+what = "Zero-trust PQ team mesh with two-store sync, a STORM RSL fence, and hardware DSSE multi-sig."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-26" },
+]

@@ -6,14 +6,9 @@ token and authenticates both sides before admitting any control request.
 
 from __future__ import annotations
 
-import contextlib
-import json
-import os
+import contextlib, json, os
 import select, selectors, socket
-import sys
-import threading
-import time
-import weakref
+import sys, threading, time, weakref
 from collections.abc import Callable, Mapping
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -94,7 +89,7 @@ class _LoopbackAuthServer:
         self._gid = os.getegid() if hasattr(os, "getegid") else None
         self._slots, self._stop, self._lock = threading.BoundedSemaphore(max_connections), threading.Event(), threading.Lock()
         self._sock = self._wake_r = self._wake_w = self._address = self._thread = None
-        self._closed = False
+        self._closed = self._release_on_retire = False
         self._token_bytes, self._endpoint_identity = b"", None
         self._posix_lock_fd, self._win32_lock = None, None
         self._workers: set[threading.Thread] = set()
@@ -127,8 +122,8 @@ class _LoopbackAuthServer:
 
     def release_lock(self) -> None:
         with self._lock:
-            posix_fd, self._posix_lock_fd = self._posix_lock_fd, None
-            win32_lock, self._win32_lock = self._win32_lock, None
+            if self._closed and self._wake_users > 0: self._release_on_retire = True; return
+            posix_fd, self._posix_lock_fd, win32_lock, self._win32_lock = self._posix_lock_fd, None, self._win32_lock, None
         release_endpoint_locks(posix_fd, win32_lock)
 
     def start(self) -> None:
@@ -136,7 +131,7 @@ class _LoopbackAuthServer:
             self._require_not_started_or_closed()
             prelocked = self._has_lock_locked()
             sock = wake_r = wake_w = selector = ident = None
-            token_bytes = b""
+            token_bytes, published = b"", []  # set last under self._lock; any rollback clears it first
             try:
                 if not prelocked: self._acquire_lock_impl()
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -158,13 +153,13 @@ class _LoopbackAuthServer:
                     win32_write_endpoint(self.directory, self._name, payload, api=self._win32_api)
                     if self._use_win32() else posix_write_endpoint(self.directory, self._name, payload)
                 )
-                thread = threading.Thread(target=self._accept_loop, args=(selector,), name="local-control-accept", daemon=True)
+                thread = threading.Thread(target=self._accept_loop, args=(selector, published), name="local-control-accept", daemon=True)
                 self._sock, self._wake_r, self._wake_w = sock, wake_r, wake_w
                 self._token_bytes, self._endpoint_identity, self._wake_users = token_bytes, ident, 1
                 thread.start()
-                self._thread, self._address = thread, (host, port)
-            except BaseException:
-                self._sock = self._wake_r = self._wake_w = self._thread = self._address = None
+                self._thread, self._address = thread, (host, port); published.append(True)  # last; rollback un-publishes
+            except BaseException:  # un-publish first: the spawned thread must never adopt a later start()'s lifecycle
+                published.clear(); self._sock = self._wake_r = self._wake_w = self._thread = self._address = None
                 self._token_bytes, self._endpoint_identity, self._wake_users = b"", None, 0
                 if selector is not None:
                     with contextlib.suppress(Exception): selector.close()
@@ -179,13 +174,17 @@ class _LoopbackAuthServer:
 
     def _release_wake_user(self, worker: threading.Thread | None = None, conn: socket.socket | None = None) -> None:
         """Drop one ``_wake_r`` user (and its worker/conn); the last one out after ``close()`` closes ``_wake_r``."""
-        wake_r = None
+        wake_r = posix_fd = win32_lock = None
         with self._lock:
             if worker is not None: self._workers.discard(worker)
             if conn is not None: self._conns.discard(conn)
             if self._wake_users > 0: self._wake_users -= 1
             if self._closing_wake_r and self._wake_users == 0: wake_r, self._wake_r = self._wake_r, None
+            if self._wake_users == 0 and getattr(self, "_release_on_retire", False):
+                posix_fd, self._posix_lock_fd, win32_lock, self._win32_lock = self._posix_lock_fd, None, self._win32_lock, None
+                self._release_on_retire = False
         if wake_r is not None: _close_quietly(wake_r)
+        if posix_fd is not None or win32_lock is not None: release_endpoint_locks(posix_fd, win32_lock)
 
     def _unlink_owned_endpoint(self, ident: tuple[int, int] | None, token_bytes: bytes) -> None:
         if ident is None or not token_bytes: return
@@ -240,14 +239,14 @@ class _LoopbackAuthServer:
             with contextlib.suppress(OSError): conn.shutdown(socket.SHUT_WR)
         _close_quietly(conn)
 
-    def _accept_loop(self, selector: selectors.BaseSelector | None = None) -> None:
-        if selector is not None:
-            with self._lock:  # An interrupted Thread.start() may have spawned us before rolling back.
-                if self._thread is not threading.current_thread(): return
+    def _accept_loop(self, selector: selectors.BaseSelector | None = None, published: list[bool] | None = None) -> None:
+        if published is not None:
+            with self._lock:  # start() holds the lock until it has published us or rolled back (even after a spawn)
+                if not published: return  # rolled back: its reservation, sockets and lock were never ours
         sock, wake_r = self._sock, self._wake_r
         try:
             _mod._apply_worker_qos()
-            assert sock is not None and wake_r is not None
+            if sock is None or wake_r is None: return  # close() finished first; finally still retires our reservation
             if selector is None:
                 selector = _mod._accept_selector(sock, wake_r, _WAKE)
             while not self._stop.is_set():

@@ -42,7 +42,9 @@ WINDOW_FILE = "window-{key}.json"
 STOP_WINDOW_FILE = "stop-window-{key}.json"
 RECORD_FILE = "refusals.jsonl"
 FOLDER_MODE, FILE_MODE = 0o700, 0o600
-_OPEN_FLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_OPEN_FLAGS = (
+    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+)
 
 
 # The code of the refusal on a host without POSIX file locks (a word a program reads; the words are for people).
@@ -105,7 +107,9 @@ class _Locked:
 
     def __init__(self, path: str, *, read_only: bool = False) -> None:
         self.path = path
-        self.flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) if read_only else _OPEN_FLAGS
+        self.flags = (
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        ) if read_only else _OPEN_FLAGS
 
     def __enter__(self) -> int:
         require_file_locks()
@@ -174,7 +178,7 @@ class KeyWindow:
                 stamps = []  # a file cut short by a crash between truncate and write: an empty window
             if not isinstance(stamps, list):
                 stamps = []
-            kept = [t for t in stamps if type(t) in (int, float) and math.isfinite(t) and now - window_s < t <= now]
+            kept = [t for t in stamps if _finite_number(t) and now - window_s < t <= now]
             if len(kept) >= max_frames:
                 if len(kept) != len(stamps):
                     _replace(self.path, json.dumps(kept).encode("ascii"))
@@ -202,18 +206,76 @@ class RefusalRecord:
         line = (json.dumps(event, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
         with _Locked(self.path) as fd:
             if self.max_entries is None:
-                os.lseek(fd, 0, os.SEEK_END)
-                _write_at_end(fd, line)
+                _drop_incomplete_tail(fd)
+                _append(fd, line)
                 return
-            lines = _read_all(fd).splitlines(keepends=True)
+            raw = _read_all(fd)
+            lines, incomplete_tail = _committed_lines(raw)
             lines.append(line)
             own = [n for n, kept in enumerate(lines) if self.key is None or _key_of(kept) == self.key]
-            if len(own) > self.max_entries:
-                dropped = set(own[:len(own) - self.max_entries])
+            if len(own) > self.max_entries or incomplete_tail:
+                dropped = set(own[:max(0, len(own) - self.max_entries)])
                 _replace(self.path, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
             else:
-                os.lseek(fd, 0, os.SEEK_END)
-                _write_at_end(fd, line)
+                _append(fd, line)
+
+
+def _finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _committed_end(raw: bytes) -> int:
+    """Where committed lines end: a line counts once its trailing b'\\n' is written, for readers and writers alike."""
+    return raw.rfind(b"\n") + 1
+
+
+def _committed_lines(raw: bytes) -> tuple[list[bytes], bool]:
+    """Committed lines with trailing b'\\n', split on b'\\n' alone (b'\\r' is JSON whitespace), plus tail flag."""
+    cut = _committed_end(raw)
+    return ([part + b"\n" for part in raw[:cut - 1].split(b"\n")] if cut else []), cut != len(raw)
+
+
+def _drop_incomplete_tail(fd: int) -> None:
+    end = os.lseek(fd, 0, os.SEEK_END)
+    if end == 0:
+        return
+    os.lseek(fd, end - 1, os.SEEK_SET)
+    if os.read(fd, 1) == b"\n":
+        return
+    pos = end
+    while pos > 0:
+        start = max(0, pos - 65536)
+        want = pos - start
+        os.lseek(fd, start, os.SEEK_SET)
+        buf = bytearray()
+        while len(buf) < want:
+            part = os.read(fd, want - len(buf))
+            if not part:
+                raise OSError(errno.EIO, "short read")
+            buf += part
+        idx = buf.rfind(b"\n")
+        if idx >= 0:
+            os.ftruncate(fd, start + idx + 1)
+            return
+        pos = start
+    os.ftruncate(fd, 0)
+
+
+def _append(fd: int, data: bytes) -> None:
+    end = os.lseek(fd, 0, os.SEEK_END)
+    try:
+        _write_at_end(fd, data)
+    except BaseException:
+        try:
+            os.ftruncate(fd, end)
+        except OSError:
+            pass
+        raise
 
 
 def _key_of(line: bytes) -> object:
@@ -238,6 +300,7 @@ def read_refusals(folder: str) -> list[dict]:
     """The record as a list of refusals, oldest first (for status and for tests)."""
     try:
         with _Locked(os.path.join(folder, RECORD_FILE), read_only=True) as fd:
-            return [json.loads(line) for line in _read_all(fd).splitlines() if line.strip()]
+            raw = _read_all(fd)
+            return [json.loads(line) for line in _committed_lines(raw)[0] if line.strip()]
     except FileNotFoundError:
         return []

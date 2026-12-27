@@ -436,6 +436,9 @@ class Relay:
             if isinstance(request, RefusedFrame):
                 # A body the socket refuses on read: never forwarded, whatever a later duplicate key made of it.
                 return relay_error("bad_frame", delivered=False, detail=request.detail, request=request), False
+            if "relayed_for" in request:
+                self._note({"refused": "bad_frame", "member": "relayed_for"})
+                return relay_error("bad_frame", delivered=False, detail="relayed_for_reserved", request=request), False
             missing = needs(self.rights, request)
             if missing is not None:
                 # The relay's own lock: refused here, before the frame can reach the daemon.

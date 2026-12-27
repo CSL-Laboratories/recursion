@@ -46,6 +46,16 @@ def control_host_persistence_status(control: Any) -> dict[str, Any]:
     return hostos_hooks.status_of(control)
 
 
+def _defers_lock_release(server: Any) -> bool:
+    """True when ``server`` supports deferred lock release after ``close(release_lock=False)``."""
+    return (
+        server is not None
+        and callable(getattr(server, "close", None))
+        and bool(getattr(server, "SUPPORTS_DEFERRED_LOCK_RELEASE", False))
+        and callable(getattr(server, "release_lock", None))
+    )
+
+
 def _close_server_keeping_lock(server: Any) -> bool:
     """Stop accepting connections and drain workers, keeping the socket lock if supported.
 
@@ -57,7 +67,7 @@ def _close_server_keeping_lock(server: Any) -> bool:
     close_fn = getattr(server, "close", None)
     if not callable(close_fn):
         return False
-    if getattr(server, "SUPPORTS_DEFERRED_LOCK_RELEASE", False) and callable(getattr(server, "release_lock", None)):
+    if _defers_lock_release(server):
         close_fn(release_lock=False)
         return True
     close_fn()
@@ -211,6 +221,24 @@ def _close_stores(plugins: Any, breaker: Any) -> None:
                 failure.add_note(f"breaker close also failed: {exc!r}")
 
 
+def _release_deferred_lock(server: Any, *, close_failed: bool) -> None:
+    """Release a deferred server lock; if close() raised mid-teardown, retry close(release_lock=False) first."""
+    if server is None:
+        return
+    try:
+        if close_failed:
+            close_fn = getattr(server, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn(release_lock=False)
+                except Exception:  # noqa: BLE001 - still release lock below
+                    pass
+    finally:
+        release_fn = getattr(server, "release_lock", None)
+        if callable(release_fn):
+            release_fn()
+
+
 def teardown_composition(
     *,
     hooks: Any,
@@ -225,17 +253,27 @@ def teardown_composition(
     """Shut down a composition while keeping all locks held until every store is closed."""
 
     resolved_hostos = hostos_svc if hostos_svc is not None else hostos_hooks.find_service(hooks)
-    lock_deferred = False
-    mcp_lock_deferred = False
+    mcp_lock_deferred = _defers_lock_release(mcp_server)
+    lock_deferred = _defers_lock_release(server)
+    mcp_close_failed = False
+    server_close_failed = False
     try:
         if hooks is not None:
             hooks.begin_close()
     finally:
         try:
-            mcp_lock_deferred = _close_server_keeping_lock(mcp_server)
+            try:
+                _close_server_keeping_lock(mcp_server)
+            except BaseException:
+                mcp_close_failed = True
+                raise
         finally:
             try:
-                lock_deferred = _close_server_keeping_lock(server)
+                try:
+                    _close_server_keeping_lock(server)
+                except BaseException:
+                    server_close_failed = True
+                    raise
             finally:
                 try:
                     if hooks is not None:
@@ -253,12 +291,8 @@ def teardown_composition(
                                     resolved_hostos.release_for_composition()
                             finally:
                                 try:
-                                    if mcp_lock_deferred and mcp_server is not None:
-                                        release_mcp = getattr(mcp_server, "release_lock", None)
-                                        if callable(release_mcp):
-                                            release_mcp()
+                                    if mcp_lock_deferred:
+                                        _release_deferred_lock(mcp_server, close_failed=mcp_close_failed)
                                 finally:
-                                    if lock_deferred and server is not None:
-                                        release_fn = getattr(server, "release_lock", None)
-                                        if callable(release_fn):
-                                            release_fn()
+                                    if lock_deferred:
+                                        _release_deferred_lock(server, close_failed=server_close_failed)

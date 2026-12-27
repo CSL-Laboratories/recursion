@@ -43,6 +43,7 @@ shared one.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import queue
@@ -70,6 +71,7 @@ DEFAULT_TIMEOUT_S = SOCKET_TIMEOUT_S + 15.0
 # a setting per client (``close_grace_s``); it becomes a row of the person's settings file when that file is
 # in this tree. This is its first value, the one place it is named.
 CLOSE_GRACE_S = 5.0
+KILL_REAP_S = 1.0  # after a kill, how long ending a session waits to reap ssh before a daemon thread takes over
 STDERR_TAIL_BYTES = 4096
 STOP_METHOD = "run.stop"
 
@@ -253,16 +255,20 @@ def pinned_fingerprints(path: str, host: str, port: int | None = None) -> frozen
                 continue
             if marker == "@cert-authority":
                 raise HostKeyNotPinned(f"{path} trusts a certificate authority for {name}; pin one host key instead")
-            if fingerprint is not None:
-                pins.add(fingerprint)
+            if fingerprint is None:
+                raise HostKeyNotPinned(f"{path} holds an unparseable host key for {name}")
+            pins.add(fingerprint)
     return frozenset(pins - revoked)
 
 
+def _close_stream(stream: Any) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        stream.close()
+
+
 def _kill(proc: Any) -> None:
-    try:
+    with contextlib.suppress(OSError):
         proc.kill()
-    except OSError:
-        pass
 
 
 def _same_id(got: object, sent: object) -> bool:
@@ -349,6 +355,10 @@ class SshRelayClient:
         # The reader cannot take the request lock while the caller waits for a reply.
         self._reply_lock = threading.Lock()
         self._in_flight = True  # the initial hello
+        self._close_wanted = False
+        self._stdin_writing = self._stdin_closed = False
+        self._stdout_done = self._stderr_done = True
+        self._stdout_closed = self._stderr_closed = False
         self._replies: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         self._out_of_step = threading.Event()
         self._stderr_tail = bytearray()
@@ -357,13 +367,18 @@ class SshRelayClient:
         self._proc = spawn(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=0, env=env)
         self._reader = self._drain = None
+        self._wake: threading.Event | None = None  # running write's done event; close() sets it too
+        self._joinable: list[threading.Thread] = []  # threads whose start() returned: only those may be joined
         try:
             self._reader = threading.Thread(target=self._read_replies, args=(self._proc.stdout,),
                                             name="remote-ssh-replies", daemon=True)
             self._drain = threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,),
                                            name="remote-ssh-stderr", daemon=True)
-            self._reader.start()
-            self._drain.start()
+            # Each thread claims its stream itself once it runs, so a start() that fails or is cut short, even after
+            # spawning the thread, leaves nothing to undo: _close_locked closes exactly the streams no thread claimed.
+            for thread in (self._reader, self._drain):
+                thread.start()
+                self._joinable.append(thread)
             hello, self.grant = self._handshake(hello_timeout_s)
         except BaseException:
             self._close_locked()
@@ -471,11 +486,16 @@ class SshRelayClient:
         return reply  # delivered: the daemon had it; RelayAPI reads the rest
 
     def close(self) -> None:
-        """End the session. A request blocked in it is ended too: its ssh child is killed first."""
+        """End the session. A request blocked in it is ended too: its ssh child is killed first, and its wait woken."""
         if not self._lock.acquire(blocking=False):
             proc = self._proc
             if proc is not None:
                 _kill(proc)
+                with self._reply_lock:  # even when that kill failed, the request's own deadline never holds close()
+                    self._close_wanted, wake = True, self._wake
+                if wake is not None:
+                    wake.set()  # a write wait: classified as usual (write_unknown while the writer still runs)
+                self._put(("error", "session_closed"))  # a reply wait: delivery unknown, never "not delivered"
             self._lock.acquire()
         try:
             self._close_locked()
@@ -499,28 +519,37 @@ class SshRelayClient:
         something other than an I/O failure, so the frame may have gone out whole. Only a shown failure counts
         as "not delivered".
 
-        The write runs in a thread of its own, so that a far side that stops reading cannot hold the caller
-        past the deadline; at the deadline the ssh child is killed, which ends the write. The writer publishes
-        its outcome once, as one pair, when it ends; the caller reads that pair and nothing else, so it can
-        never combine a part of the outcome from before the writer finished with a part from after.
+        The write runs in a thread so a stalled far side cannot hold the caller past the deadline; at the
+        deadline ssh is killed to end the write. The writer publishes one outcome pair on exit.
         """
         proc = self._proc
         if proc is None:
             return "write:session_closed"
         final: list[tuple[bool, str | None]] = []
         done = threading.Event()
+        with self._reply_lock:  # registered under the lock close() reads it with: no close() can miss this wait
+            if self._close_wanted or self._stdin_closed or self._stdin_writing:
+                return "write:session_closed"
+            self._wake = done
 
         def write() -> None:
-            all_sent, error = False, None
+            all_sent, error, claimed = False, None, False
             try:
                 data = memoryview(frame)
-                if not hello:  # Admit exactly one reply when the writer starts the request.
-                    with self._reply_lock:
-                        if self._out_of_step.is_set() or not self._replies.empty():
-                            error = "session_ended"
-                            return
+                with self._reply_lock:  # Claim stdin here, once running: a close() that came first keeps it.
+                    if self._close_wanted or self._stdin_closed:
+                        error = "write:session_closed"
+                        return
+                    if not hello and (self._out_of_step.is_set() or not self._replies.empty()):
+                        error = "session_ended"  # Admit exactly one reply when the writer starts the request.
+                        return
+                    self._stdin_writing = claimed = True
+                    if not hello:
                         self._in_flight = True
                 while data:
+                    with self._reply_lock:
+                        if self._close_wanted:
+                            error = "write:session_closed"; return
                     written = proc.stdin.write(data)
                     if written is None or written <= 0:
                         raise BrokenPipeError("ssh took no bytes")
@@ -530,11 +559,19 @@ class SshRelayClient:
             except (OSError, ValueError) as exc:
                 error = f"write:{type(exc).__name__}"
             finally:
+                close_stdin = False
+                if claimed:
+                    with self._reply_lock:
+                        self._stdin_writing = False
+                        if self._close_wanted and not self._stdin_closed:
+                            self._stdin_closed = close_stdin = True
+                if close_stdin:
+                    _close_stream(proc.stdin)
                 final.append((all_sent, error))  # one consistent pair, published once
                 done.set()
 
         writer = threading.Thread(target=write, name="remote-ssh-writer", daemon=True)
-        writer.start()
+        writer.start()  # nothing is reserved before this: the writer claims stdin itself (see write)
         timed_out = not done.wait(max(0.0, deadline - time.monotonic()))
         if timed_out:
             _kill(proc)
@@ -554,23 +591,42 @@ class SshRelayClient:
         proc, self._proc = self._proc, None
         if proc is None:
             return None
-        try:
-            proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            code = proc.wait(timeout=self._grace())
-        except subprocess.TimeoutExpired:
-            _kill(proc)
-            code = proc.wait()
-        for thread in (self._reader, self._drain):
-            if thread is not None and thread.ident is not None and thread is not threading.current_thread():
-                thread.join(timeout=self._grace())
-        for stream in (proc.stdout, proc.stderr):
+        close_stdin, code = False, None
+        with self._reply_lock:
+            self._close_wanted = True
+            if not self._stdin_writing and not self._stdin_closed:
+                self._stdin_closed = close_stdin = True
+        try:  # whatever fails below (a wait, the kill, a join, a reaper), finally still closes unclaimed streams
+            if close_stdin:
+                _close_stream(proc.stdin)
             try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+                code = proc.wait(timeout=self._grace())
+            except subprocess.TimeoutExpired:
+                _kill(proc)
+                try:  # bounded even at a grace of 0: a kill that failed must never hold close() forever
+                    code = proc.wait(timeout=max(self._grace(), KILL_REAP_S))
+                except subprocess.TimeoutExpired:  # still alive: hand the duty to reap it to a daemon thread
+                    try:
+                        threading.Thread(target=proc.wait, name="remote-ssh-reaper", daemon=True).start()
+                    except Exception:  # noqa: BLE001 - none to spare: subprocess._cleanup still reaps a dropped Popen
+                        pass
+            for thread in self._joinable:  # never one whose start() did not return: join() would refuse it
+                if thread is not threading.current_thread():
+                    thread.join(timeout=self._grace())
+        finally:
+            to_close: list[Any] = []
+            with self._reply_lock:
+                if self._stdout_done and not self._stdout_closed:
+                    self._stdout_closed = True
+                    to_close.append(proc.stdout)
+                if self._stderr_done and not self._stderr_closed:
+                    self._stderr_closed = True
+                    to_close.append(proc.stderr)
+                if not self._stdin_writing and not self._stdin_closed:
+                    self._stdin_closed = True
+                    to_close.append(proc.stdin)
+            for stream in to_close:
+                _close_stream(stream)
         return code
 
     def _put(self, item: tuple[str, Any]) -> bool:
@@ -590,6 +646,10 @@ class SshRelayClient:
         # The first frame answers the hello, which the relay writes whole whatever its own size setting
         # (``Relay.serve``): it is read under the handshake's own bound, and every later one under this
         # client's limit.
+        with self._reply_lock:  # Claim stdout once running; when close() came first, _close_locked closes it.
+            if self._close_wanted:
+                return
+            self._stdout_done = False
         limit = max(self._max_frame_bytes, HELLO_MAX_FRAME_BYTES)
         try:
             while True:
@@ -607,8 +667,20 @@ class SshRelayClient:
             self._put(("error", str(exc)))
         except (OSError, ValueError) as exc:
             self._put(("error", type(exc).__name__))
+        finally:
+            close_stdout = False
+            with self._reply_lock:
+                self._stdout_done = True
+                if self._close_wanted and not self._stdout_closed:
+                    self._stdout_closed = close_stdout = True
+            if close_stdout:
+                _close_stream(stdout)
 
     def _drain_stderr(self, stderr: Any) -> None:
+        with self._reply_lock:  # Claim stderr once running; when close() came first, _close_locked closes it.
+            if self._close_wanted:
+                return
+            self._stderr_done = False
         try:
             while True:
                 chunk = stderr.read(1024)
@@ -619,6 +691,14 @@ class SshRelayClient:
                     del self._stderr_tail[:-STDERR_TAIL_BYTES]
         except (OSError, ValueError):
             return
+        finally:
+            close_stderr = False
+            with self._reply_lock:
+                self._stderr_done = True
+                if self._close_wanted and not self._stderr_closed:
+                    self._stderr_closed = close_stderr = True
+            if close_stderr:
+                _close_stream(stderr)
 
 
 def _connect_failure(err: BaseException) -> dict[str, Any]:

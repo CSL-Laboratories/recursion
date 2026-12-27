@@ -453,12 +453,42 @@ class SystemdUserManager:
             if parent_fd is not None:
                 os.close(parent_fd)
 
+    def _absence_is_proof(self) -> bool:
+        """True when an absent recorded leaf proves no process remains in it.
+
+        On the real host root (``/sys/fs/cgroup``), ENOENT proves emptiness only on cgroup2;
+        on hybrid/v1 hosts the unified path never exists. An injected test root bypasses the
+        host mount check so unit tests with temporary roots keep their contract.
+        """
+        root = self.cgroup_root
+        if not isinstance(root, Path):
+            try:
+                root = Path(root)
+            except TypeError:
+                return False
+        if root != Path('/sys/fs/cgroup'):
+            return True
+        nofollow, dir_flag = getattr(os, 'O_NOFOLLOW', 0), getattr(os, 'O_DIRECTORY', 0)
+        if not nofollow or not dir_flag:
+            return False
+        flags = os.O_RDONLY | dir_flag | nofollow | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            fd = os.open(root, flags)
+        except OSError:
+            return False
+        try:
+            return bool(_override("held_cgroup2_mount", held_cgroup2_mount)(fd))
+        finally:
+            os.close(fd)
+
     def _recorded_cgroup_live(self, directory, group):
         try:
             directory.lstat()
         except OSError as exc:
-            # The kernel removes a cgroup directory only once it holds no process.
-            return False if exc.errno == errno.ENOENT else None
+            # The kernel removes a cgroup2 directory only once it holds no process.
+            if exc.errno != errno.ENOENT:
+                return None
+            return False if self._absence_is_proof() else None
         return self._process_still_live({}, group)
 
     def _kill_recorded_cgroup(self, directory, group):

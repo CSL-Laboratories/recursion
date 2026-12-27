@@ -813,11 +813,10 @@ class TurnLog:
             raise TurnLogRefusal('config_mismatch')
 
     def _decode_snapshot(self, raw) -> dict:
+        if not isinstance(raw, (bytes, bytearray, memoryview)): raise TurnLogRefusal('snapshot_corrupt')
         inflater = zlib.decompressobj()
-        try:
-            text = inflater.decompress(bytes(raw), _SNAPSHOT_MAX + 1)
-        except zlib.error:
-            raise TurnLogRefusal('snapshot_corrupt') from None
+        try: text = inflater.decompress(raw, _SNAPSHOT_MAX + 1)
+        except zlib.error: raise TurnLogRefusal('snapshot_corrupt') from None
         if not inflater.eof or inflater.unused_data or len(text) > _SNAPSHOT_MAX:
             raise TurnLogRefusal('snapshot_corrupt')
         try:
@@ -940,11 +939,11 @@ class TurnLog:
 
     def resume(self) -> Resumed:
         """Cold resume on a read-only connection of its own: the latest snapshot, its blobs, the tail."""
-        def work(conn, counter):
+        def work(conn, counter, min_seq=self._head[0]):
             seq, digest, state, loaded = self._load(conn, counter, materialize=True)
-            state = self._materialize(state, loaded)
+            if seq < min_seq: raise TurnLogRefusal('chain_truncated')
             conn.set_trace_callback(None)
-            return Resumed(seq, digest, state, counter.statements, counter.rows)
+            return Resumed(seq, digest, self._materialize(state, loaded), counter.statements, counter.rows)
         return self._reading(work)
 
     def verify(self) -> int:

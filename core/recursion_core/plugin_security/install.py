@@ -154,6 +154,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -729,11 +730,11 @@ def _require_platform() -> None:
     # Windows has no fcntl, O_NOFOLLOW or O_DIRECTORY; a no-follow read for it is not built, so every
     # command refuses instead of dropping the guard (no default of 0, no open without it).
     # The guard names every POSIX call the commands make: the registry's reads, fcntl, geteuid, fchmod.
-    missing = platform_gap()
-    if missing is None and fcntl is None:
-        missing = "fcntl"
+    missing = platform_gap() or ("fcntl" if fcntl is None else None)
     if missing is None:
         missing = next((name for name in ("geteuid", "fchmod") if not hasattr(os, name)), None)
+    if missing is None and not shutil.rmtree.avoids_symlink_attacks:
+        missing = "rmtree_fd_walk"
     if missing is not None:
         raise InstallRefused("platform_unsupported", detail=f"{missing} is missing; no plugin file is opened")
 
@@ -2687,11 +2688,9 @@ def _owned_dir(path: Path) -> bool:
 
 
 def _remove_at(path: Path) -> None:
-    """Remove a file, a symlink or a directory. A symlink is unlinked, not followed."""
+    """Remove a file, a symlink or a directory. No link is followed (``shutil.rmtree`` fd walk)."""
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         os.unlink(path)
         return
-    for name in os.listdir(path):
-        _remove_at(path / name)
-    os.rmdir(path)
+    shutil.rmtree(path)

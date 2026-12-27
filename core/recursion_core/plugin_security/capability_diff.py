@@ -155,6 +155,7 @@ def _path(text: str, where: str) -> str:
 def _filesystem(item: object, where: str) -> tuple[str, str]:
     if type(item) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "a filesystem rule is an object")
+    item = dict(item)
     _keys(item, _FS_KEYS, where)
     root, mode = item["root"], item["mode"]
     if type(root) is not str or type(mode) is not str:
@@ -315,10 +316,10 @@ def _keys(value: dict, allowed: frozenset, where: str) -> None:
 
 
 def _axis(axis: str, items: object, where: str) -> tuple:
-    if type(items) is not list or len(items) > _MAX_RULES:
+    if type(items) is not list or len(items := list(items)) > _MAX_RULES:
         raise _refuse(MALFORMED_RECORD, where, f"a list of at most {_MAX_RULES} rules")
     rules: list = []
-    for index, item in enumerate(list(items)):
+    for index, item in enumerate(items):
         here = f"{where}[{index}]"
         if axis == "filesystem":
             rule = _filesystem(item, here)
@@ -344,6 +345,7 @@ def _axis(axis: str, items: object, where: str) -> tuple:
 def _budgets(value: object, where: str) -> tuple:
     if type(value) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "budgets is an object")
+    value = dict(value)
     _keys(value, frozenset(BUDGET_KEYS), where)
     caps = []
     for key in BUDGET_KEYS:
@@ -385,6 +387,7 @@ def _instant(text: object, where: str) -> tuple[int, int]:
 def _record(record: object, where: str) -> dict:
     if type(record) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "a record is an object")
+    record = dict(record)
     _keys(record, _TOP_KEYS, where)
     if type(record["schema"]) is not str or record["schema"] != SCHEMA:
         raise _refuse(MALFORMED_RECORD, where + ".schema", f"schema is {SCHEMA}")
@@ -394,16 +397,18 @@ def _record(record: object, where: str) -> dict:
     seq = record["release_seq"]
     if type(seq) is not int or not 1 <= seq <= MAX_INT:
         raise _refuse(MALFORMED_RECORD, where + ".release_seq", f"an integer from 1 to {MAX_INT}")
-    issued = _instant(record["issued_at"], where + ".issued_at")
+    stamp = record["issued_at"]
+    issued = _instant(stamp, where + ".issued_at")
     caps = record["capabilities"]
     if type(caps) is not dict:
         raise _refuse(MALFORMED_RECORD, where + ".capabilities", "capabilities is an object")
+    caps = dict(caps)
     _keys(caps, frozenset(AXES), where + ".capabilities")
     rules = {}
     for axis in AXES:
         here = f"{where}.capabilities.{axis}"
         rules[axis] = _budgets(caps[axis], here) if axis == "budgets" else _axis(axis, caps[axis], here)
-    return {"plugin_id": plugin_id, "release_seq": seq, "issued_at": record["issued_at"], "instant": issued,
+    return {"plugin_id": plugin_id, "release_seq": seq, "issued_at": stamp, "instant": issued,
             "rules": rules}
 
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 import enum
 import errno
@@ -116,9 +116,23 @@ def _check_io(err: OSError | sqlite3.Error, latch: TaintLatch) -> None:
         raise PlaneBError(E_DIO_TAINTED_EIO) from err
 
 
+def _log_grew(fd: int, size: int) -> bool:
+    """Whether the log now holds bytes past ``size``; an fstat that fails counts as grown (fail closed)."""
+    try:
+        return os.fstat(fd).st_size != size
+    except OSError:
+        return True
+
+
 def fsync_or_taint(fd: int, *, latch: TaintLatch) -> None:
     with latch._sync, latch:
-        os.fsync(fd)
+        try:
+            os.fsync(fd)
+        except OSError as err:
+            # Windows C runtime _commit reports FlushFileBuffers failures as EBADF (winerror=None),
+            # and Linux ext4 aborts report EROFS; any fsync failure leaves durability unproven.
+            latch.taint(err)
+            raise PlaneBError(E_DIO_TAINTED_EIO) from err
 
 
 def dsse_pae(payload_type: str | bytes, body: bytes) -> bytes:
@@ -387,25 +401,41 @@ class PlaneBLedger:
             return self._audit(bundles, expected_size=actual)
 
     def _append(self, line):
-        with self._latch, ExitStack() as files:
+        with self._latch:
             size = self._stat_size()
             if (0 if size is None else size) != self._size:
                 raise _broken("log length changed, reopen and verify")
             flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
-            if fresh := size is None:
+            if size is None:
                 flags |= os.O_CREAT | os.O_EXCL
-            fd = os.open(self.log_path, flags, 0o600)
-            files.callback(os.close, fd)
-            remaining = memoryview(line)
-            while remaining:
-                if not (written := os.write(fd, remaining)):
-                    raise OSError(errno.EIO, "short log write")
-                remaining = remaining[written:]
-            fsync_or_taint(fd, latch=self._latch)
-            if fresh and os.name != "nt" and hasattr(os, "O_DIRECTORY"):
-                dirfd = os.open(str(self.log_path.parent), os.O_RDONLY | os.O_DIRECTORY)
-                files.callback(os.close, dirfd)
-                fsync_or_taint(dirfd, latch=self._latch)
+            fds, remaining, written_any = [], memoryview(line), False
+            try:
+                fds.append(os.open(self.log_path, flags, 0o600))
+                fd = fds[0]
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if not written:
+                        raise OSError(errno.EIO, "short log write")
+                    written_any, remaining = True, remaining[written:]
+                fsync_or_taint(fd, latch=self._latch)
+                # First bytes of an empty log (also on retry after a zero-byte cancellation) sync the directory.
+                if not size and os.name != "nt" and hasattr(os, "O_DIRECTORY"):
+                    fds.append(os.open(str(self.log_path.parent), os.O_RDONLY | os.O_DIRECTORY))
+                    fsync_or_taint(fds[-1], latch=self._latch)
+                while fds:  # closed inside the taint boundary; popped first so a failed close is never retried
+                    os.close(fds.pop())
+            except BaseException as err:
+                try:
+                    # Bytes may be in the log (also on cancellation landing just as write returns): never CLEAN.
+                    if written_any or (fds and _log_grew(fds[0], self._size)):
+                        self._latch.taint(err)
+                        if isinstance(err, OSError):
+                            raise PlaneBError(E_DIO_TAINTED_EIO) from err
+                    raise
+                finally:
+                    while fds:  # close quietly so cleanup never replaces the active exception
+                        with suppress(OSError):
+                            os.close(fds.pop())
 
     def append_entry(self, dsse_envelope: Mapping[str, object], *, created_ms: int | None = None) -> LedgerEntry:
         self._latch.check_writable()

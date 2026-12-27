@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import json
-import math
 import threading
 from typing import Callable
 
@@ -97,46 +96,43 @@ def _copy_state(state: dict) -> dict:
     return json.loads(json.dumps(state))
 
 
-def _check_finite(val, refusal_cls) -> None:
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise refusal_cls('snapshot_state_invalid')
-    elif isinstance(val, list):
-        for item in val:
-            _check_finite(item, refusal_cls)
-    elif isinstance(val, dict):
-        for item in val.values():
-            _check_finite(item, refusal_cls)
-
-
 def _check_state(state, refusal_cls) -> None:
+    """Refuse a snapshot state that folding records validate_record accepted could never have produced."""
     if not isinstance(state, dict) or set(state) != {'count', 'kinds', 'latest', 'open_approvals'}:
         raise refusal_cls('snapshot_state_invalid')
-    if not isinstance(state['count'], int) or isinstance(state['count'], bool) or state['count'] < 0:
+    if not C._is_int(state['count']) or not 0 <= state['count'] <= C.MAX_SEQ:
         raise refusal_cls('snapshot_state_invalid')
     if not isinstance(state['latest'], dict) or not isinstance(state['kinds'], dict):
         raise refusal_cls('snapshot_state_invalid')
-    for k, v in state['kinds'].items():
-        if not isinstance(k, str) or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+    for k, v in state['kinds'].items():  # known kind, folded at least once; together matching count
+        if not isinstance(k, str) or k not in C.KINDS or not C._is_int(v) or not 1 <= v <= C.MAX_SEQ:
             raise refusal_cls('snapshot_state_invalid')
+    if sum(state['kinds'].values()) != state['count']:
+        raise refusal_cls('snapshot_state_invalid')
     oa = state['open_approvals']
     if not isinstance(oa, list):
+        raise refusal_cls('snapshot_state_invalid')
+    opens = state['kinds'].get('approval.open', 0)
+    closes = state['kinds'].get('approval.close', 0)
+    if not max(0, opens - closes) <= len(oa) <= opens:
         raise refusal_cls('snapshot_state_invalid')
     seen_oa: set[str] = set()
     for tid in oa:
         if not isinstance(tid, str) or not C._TURN_ID.fullmatch(tid) or tid in seen_oa:
             raise refusal_cls('snapshot_state_invalid')
         seen_oa.add(tid)
-    for entry in state['latest'].values():
+    for name, entry in state['latest'].items():
+        if not isinstance(name, str) or not C._FIELD.fullmatch(name):
+            raise refusal_cls('snapshot_state_invalid')
         if not isinstance(entry, dict) or len(entry) != 1 or not ({'v'} == set(entry) or {'ref'} == set(entry)):
             raise refusal_cls('snapshot_state_invalid')
-        if 'ref' in entry:
-            try:
+        try:  # the frame codec's own checks: a snapshot holds only what the frame writer could have written
+            if 'ref' in entry:
                 C._check_ref(entry['ref'])
-            except C.TurnFrameError:
-                raise refusal_cls('snapshot_state_invalid') from None
-        else:
-            _check_finite(entry['v'], refusal_cls)
+            else:
+                C._check_value(entry['v'], 1)  # depth 1, as validate_record checks a payload value
+        except C.TurnFrameError:
+            raise refusal_cls('snapshot_state_invalid') from None
 
 
 class EffectTicket:

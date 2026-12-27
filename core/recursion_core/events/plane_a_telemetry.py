@@ -68,9 +68,44 @@ class PlaneAKeyProvider(Protocol):
     def get_key(self) -> bytes: ...
 
 
+def _expected_info(table, names):
+    """Build the ordinary PRAGMA table_info rows for the fixed schema."""
+    key_size = 2 if table == "pa_alarm_counter" else 1
+    rows = []
+    for i, name in enumerate(names, 1):
+        if PROHIBITED_FIELD_RE.search(name):
+            raise PlaneAError(E_PLANE_A_PROHIBITED_FIELD)
+        required = name not in _NULLABLE and (table in _WITHOUT_ROWID or i > key_size)
+        rows.append((i - 1, name, "INTEGER", int(required), None, i if i <= key_size else 0))
+    return rows
+
+
+_EXPECTED_INFO = {table: _expected_info(table, names) for table, names in _COLUMNS.items()}
+_CHECKED_NAMES = frozenset(name for names in _COLUMNS.values() for name in names)
+_ALLOWED = {table: frozenset(names) for table, names in _COLUMNS.items()}
+_REQUIRED = {**_ALLOWED, "pa_event": frozenset(("ts_ms", "kind"))}
+_INF = float("inf")
+
+
 def _check_names(names):
-    if any(PROHIBITED_FIELD_RE.search(name) for name in names):
-        raise PlaneAError(E_PLANE_A_PROHIBITED_FIELD)
+    for name in names:
+        # Only exact strings can reuse the check above. Never cache caller input.
+        if type(name) is str and name in _CHECKED_NAMES:
+            continue
+        if PROHIBITED_FIELD_RE.search(name):
+            raise PlaneAError(E_PLANE_A_PROHIBITED_FIELD)
+
+
+def _matches_info(info, rows):
+    # A driver can supply custom row or string types with their own
+    # equality. Only use direct comparison for ordinary SQLite results.
+    if type(info) is not list:
+        return False
+    for row in info:
+        if (type(row) is not tuple or len(row) != 6 or type(row[1]) is not str
+                or type(row[2]) is not str):
+            return False
+    return info == rows
 
 
 def verify_schema(conn) -> None:
@@ -83,33 +118,36 @@ def verify_schema(conn) -> None:
               if schema == "main"}
     for (table, expected), ddl in zip(_COLUMNS.items(), _DDL, strict=True):
         info = conn.execute(f"PRAGMA table_info({table})").fetchall()
-        names = tuple(row[1] for row in info)
-        _check_names(names)
-        wr = int(table in _WITHOUT_ROWID)
-        if names != expected or tables.get(table) != ("table", len(expected), wr, 1):
-            raise PlaneAError(E_PLANE_A_SCHEMA, table)
-        key_size = 2 if table == "pa_alarm_counter" else 1
-        for i, (_, name, declared, required, _, pk) in enumerate(info, 1):
-            not_null = name not in _NULLABLE and (wr or i > key_size)
-            if (declared.upper(), required, pk) != ("INTEGER", int(not_null), i if i <= key_size else 0):
+        # Read every live row on every write. Only the expected side is constant.
+        target = ("table", len(expected), int(table in _WITHOUT_ROWID), 1)
+        rows = _EXPECTED_INFO[table]
+        if not _matches_info(info, rows) or tables.get(table) != target:
+            # Preserve prohibited-name precedence and accept equivalent driver
+            # representations (case, row type, ignored cid and default).
+            names = tuple(row[1] for row in info)
+            _check_names(names)
+            if names != expected or tables.get(table) != target:
                 raise PlaneAError(E_PLANE_A_SCHEMA, table)
+            for (_, _, declared, required, _, pk), row in zip(info, rows):
+                if (declared.upper(), required, pk) != ("INTEGER", row[3], row[5]):
+                    raise PlaneAError(E_PLANE_A_SCHEMA, table)
         # Compare the entire fixed definition. A CHECK in a comment cannot
         # substitute for a constraint, nor can an extra OR weaken its bounds.
-        if "".join(definitions[table].upper().split()) != "".join(ddl.upper().split()):
+        sql = definitions[table]
+        if (type(sql) is not str or sql != ddl) and "".join(sql.upper().split()) != "".join(ddl.upper().split()):
             raise PlaneAError(E_PLANE_A_SCHEMA, table)
 
 
 def _validate(table, fields):
     _check_names(fields)
     for name, val in fields.items():
-        if val is None and name in _NULLABLE:
+        if type(val) is int or type(val) is bool or (val is None and name in _NULLABLE):
             continue
-        if type(val) not in (int, float, bool) or val != val or val == float("inf") or val == float("-inf"):
+        if type(val) is not float or not -_INF < val < _INF:
             raise PlaneAError(E_PLANE_A_CONTENT)
     if type(table) is not str or table not in _COLUMNS:
         raise PlaneAError(E_PLANE_A_SCHEMA)
-    required = ("ts_ms", "kind") if table == "pa_event" else _COLUMNS[table]
-    if not fields.keys() <= set(_COLUMNS[table]) or not fields.keys() >= set(required):
+    if not fields.keys() <= _ALLOWED[table] or not fields.keys() >= _REQUIRED[table]:
         raise PlaneAError(E_PLANE_A_SCHEMA, table)
 
 

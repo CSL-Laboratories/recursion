@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,7 +94,7 @@ def _rmtree(path: Path) -> None:
 @contextmanager
 def attempt(attempt_id: str, tmp_base: Path = DEFAULT_TMP_BASE, xdg_base: Path = DEFAULT_XDG_BASE):
     """Create both folders (never reusing one), yield them, remove both whatever happens."""
-    if not ATTEMPT_ID.match(attempt_id):
+    if not ATTEMPT_ID.fullmatch(attempt_id):
         raise ScratchError(f"bad attempt id {attempt_id!r}")
     tmp_base, xdg_base = Path(tmp_base), Path(xdg_base)
     check_bases(tmp_base, xdg_base)
@@ -102,22 +102,19 @@ def attempt(attempt_id: str, tmp_base: Path = DEFAULT_TMP_BASE, xdg_base: Path =
     _make_base(xdg_base)
     tmpdir = tmp_base / attempt_id
     xdg = xdg_base / attempt_id
-    created = []
+    scratch = Scratch(attempt_id, tmpdir, xdg)
     try:
-        for folder in (tmpdir, xdg):
-            try:
-                folder.mkdir(mode=0o700)
-            except FileExistsError:
-                raise ScratchError(f"{folder} already exists: an attempt folder is never reused") from None
-            created.append(folder)
-        scratch = Scratch(attempt_id, tmpdir, xdg)
-        scratch.home.mkdir(mode=0o700)
-        yield scratch
+        with ExitStack() as cleanup:
+            for folder in (tmpdir, xdg):
+                try:
+                    folder.mkdir(mode=0o700)
+                except FileExistsError:
+                    raise ScratchError(f"{folder} already exists: an attempt folder is never reused") from None
+                cleanup.callback(_rmtree, folder)
+            scratch.home.mkdir(mode=0o700)
+            yield scratch
     finally:
-        for folder in created:
-            _rmtree(folder)
-        if len(created) == 2:
-            scratch.removed = not tmpdir.exists() and not xdg.exists()
+        scratch.removed = not os.path.lexists(tmpdir) and not os.path.lexists(xdg)
 
 
 def environment(scratch: Scratch, *, home: Path | None = None, extra: dict | None = None) -> dict:

@@ -455,7 +455,7 @@ class Bound:
 def bind(source: object, effect: object) -> Bound:
     """Bind an effect: copy it once, normalise it (engine effects), check it, then take the bytes, the
     digest and the lines from that one copy. Refused with a typed code; nothing is half bound."""
-    if source not in DIGEST_FORMS:
+    if type(source) is not str or source not in DIGEST_FORMS:
         raise EffectRefused("source")
     try:
         held = copy.deepcopy(effect)

@@ -1,18 +1,10 @@
 """Regression coverage for launcher ownership, grant lifetime and session isolation."""
-
 from __future__ import annotations
 
-import io
-import json
-import os
-import sqlite3
-import stat
-import tempfile
-import threading
-import unittest
+import io, json, os, sqlite3, stat, tempfile, threading, unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -27,10 +19,8 @@ from recursion_core.routes._mcp_inject import McpInjectionError
 from recursion_core.sessions.store import SessionError, SessionStore
 from recursion_core.sessions.subagents import CrossFamilyOrchestrator
 
-
 class Grants(unittest.TestCase):
     folder = "recursion-mcp-" + "a" * 24
-
     def test_lineage_components(self):
         folder = self.folder
         valid = f"/tmp/{folder}/lineage.grant"
@@ -87,6 +77,34 @@ class Grants(unittest.TestCase):
             with self.assertRaisesRegex(McpInjectionError, "mcp_lineage_untrusted_path"):
                 check(str(leaf))
 
+    def test_simulated_windows_host_aliases(self):
+        def entry(mode, uid=0, **attrs):
+            return SimpleNamespace(st_mode=mode, st_uid=uid, **attrs)
+        directory, link, regular = entry(stat.S_IFDIR | 0o755), entry(stat.S_IFLNK), entry(stat.S_IFREG)
+        def check(base="/tmp", *, root=directory, alias=link, target=directory, bundle=directory, leaf=regular):
+            path = f"{base}/{self.folder}/lineage.grant"
+            nodes = {"/": root, "/" + base.split("/")[1]: alias, f"{base}/{self.folder}": bundle, path: leaf}
+            class HostPath(PurePosixPath):
+                def lstat(self):
+                    return nodes.get(str(self), directory)
+                def stat(self):
+                    info = root if str(self) == "/" else target
+                    if info is None:
+                        raise FileNotFoundError
+                    return info
+            with mock.patch("pathlib.Path", HostPath):
+                self.assertEqual(grants.validate_ephemeral_lineage_path(path), path)
+        with mock.patch.multiple(grants, os=SimpleNamespace(name="nt", sep="/"), sys=SimpleNamespace(platform="win32")):
+            check()
+            check("/var/folders/x")
+            for bad in (dict(alias=entry(stat.S_IFLNK, 7)), dict(alias=entry(stat.S_IFLNK, st_file_attributes=0)),
+                        dict(root=entry(stat.S_IFDIR | 0o775)), dict(root=entry(stat.S_IFDIR | 0o755, 7)),
+                        dict(target=None), dict(target=regular), dict(base="/other"), dict(alias=regular),
+                        dict(bundle=link), dict(leaf=link), dict(alias=entry(stat.S_IFDIR, st_reparse_tag=1)),
+                        dict(alias=entry(stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT))):
+                with self.subTest(**bad), self.assertRaisesRegex(McpInjectionError, "mcp_lineage_untrusted_path"):
+                    check(**bad)
+
     def test_exact_line_ending(self):
         path = str(Path.cwd() / self.folder / "lineage.grant")
         token = "a" * 64
@@ -102,14 +120,12 @@ class Grants(unittest.TestCase):
     def test_parallel_capacity_and_rotation(self):
         store = grants.RunCallerGrantStore()
         barrier = threading.Barrier(12, timeout=5)
-
         def issue(i):
             barrier.wait()
             try:
                 return store.issue(str(i))
             except ValueError:
                 return None
-
         with mock.patch.object(grants, "_MAX_ACTIVE_GRANTS", 4, create=True), ThreadPoolExecutor(12) as pool:
             live = [g for g in pool.map(issue, range(12)) if g]
             self.assertEqual(len(live), 4)
@@ -129,28 +145,21 @@ class Grants(unittest.TestCase):
                 store.issue("second")
         self.assertEqual(store.resolve(original), "first")
 
-
 class Extensions(unittest.TestCase):
     def setUp(self):
         self.runtime = ext.ExtensionRuntime()
         self.addCleanup(self.runtime.close)
-
     def test_invalid_objects_and_identifiers(self):
         for method in ("ext.tools.list", "ext.plugin.call", "ext.mcp.call", "ext.codemode.run"):
             for bad in ([1], {1: True}, {"action": ["bad"]}, {"tool_name": "x\0"}):
                 with self.subTest(method=method, bad=bad):
                     self.assertEqual(self.runtime.dispatch(method, bad)["code"], "request_invalid")
         for method, fields in (
-            ("ext.mcp.call", {"server_id": "x\n"}),
-            ("ext.mcp.call", {"server_id": "x", "tool_name": "bad\x7f"}),
-            ("ext.plugin.call", {"mcp_name": "x\x01"}),
-            ("ext.computer_use", {"action": "status\0"}),
+            ("ext.mcp.call", {"server_id": "x\n"}), ("ext.mcp.call", {"server_id": "x", "tool_name": "bad\x7f"}),
+            ("ext.plugin.call", {"mcp_name": "x\x01"}), ("ext.computer_use", {"action": "status\0"}),
             ("ext.codemode.run", {"source": "1", "expected_reuse": 1001}),
-            ("ext.codemode.run", {"source": "1", "max_steps": True}),
-            ("ext.codemode.run", {"source": "1", "human": "a\0"}),
-            ("ext.codemode.run", {"source": "1", "grants": "[" * 1500}),
-            ("ext.host.persistence", {"uid": True}),
-        ):
+            ("ext.codemode.run", {"source": "1", "max_steps": True}), ("ext.codemode.run", {"source": "1", "human": "a\0"}),
+            ("ext.codemode.run", {"source": "1", "grants": "[" * 1500}), ("ext.host.persistence", {"uid": True})):
             with self.subTest(method=method, keys=list(fields)):
                 self.assertEqual(self.runtime.dispatch(method, fields)["code"], "request_invalid")
 
@@ -227,7 +236,6 @@ class Extensions(unittest.TestCase):
         self.assertEqual(recovery.ext_errors("unknown_kind", "unknown_reason"), fallback)
         self.assertEqual(recovery.ext_errors([], {}), fallback)
 
-
 class Sessions(unittest.TestCase):
     def setUp(self):
         self.store = SessionStore()
@@ -235,7 +243,6 @@ class Sessions(unittest.TestCase):
                                               initial_prompt="hello")
         self.spawn = dict(parent_run_id="root", parent_thread_id="thread", target_engine="grok",
                           role="worker", prompt="work")
-
     def test_lineage_validation_and_limits(self):
         for field in ("session_id", "thread_id", "parent_session_id"):
             for bad in ([], True, "..", "a/../b", "a\\..\\b", "x\0", "a\n", "z" * 129):
@@ -367,7 +374,6 @@ class Sessions(unittest.TestCase):
         self.assertEqual(sum(a["code"] == "ok" for a in answers), 1)
         self.assertEqual(len(self.store.descendant_subagents("thread", active_only=True)), 1)
 
-
 class RegistryTests(unittest.TestCase):
     def setUp(self):
         self.store = object.__new__(registry.Registry)
@@ -377,7 +383,6 @@ class RegistryTests(unittest.TestCase):
         self.store.db = self.enterContext(closing(sqlite3.connect(":memory:", isolation_level=None)))
         self.store.db.execute(registry._CONTROL_TABLE)
         self.store._control_table_ready = True
-
     def test_ambiguous_and_oversized_records(self):
         for raw in ('{"cgroup":null,"cgroup":"bad"}', '{"x":NaN}', '{"x":1e1000}', '{"x":-Infinity}',
                     "{", "[" * 1500 + "]" * 1500, b"{}"):
@@ -451,7 +456,6 @@ class RegistryTests(unittest.TestCase):
             self.store._ensure_open()
         self.store._open_reader.assert_not_called()
 
-
 class Launchers(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -460,7 +464,6 @@ class Launchers(unittest.TestCase):
                                                      reconciler=mock.Mock(), starter=mock.Mock())
         self.local = local.InProcessLoopLauncher()
         self.addCleanup(self.local.close)
-
     def test_invalid_start_before_side_effects(self):
         with mock.patch.object(self.launcher, "_environment", side_effect=AssertionError("environment")):
             for launcher in (self.launcher, self.local):
@@ -733,18 +736,15 @@ class Launchers(unittest.TestCase):
     def test_large_chunk_keeps_only_tail_scratch_space(self):
         class MeasuredTail(bytearray):
             peak = 0
-
             def __iadd__(self, chunk):
                 self.peak = max(self.peak, len(self) + len(chunk))
                 return super().__iadd__(chunk)
-
         data = b"a" * (4 * 1024 * 1024) + b"\nlast\n"
         buf = fast._DeferredStdoutBuffer(max_bytes=len(data))
         buf._tail = MeasuredTail()
         self.assertTrue(buf.append(data))
         self.assertLessEqual(buf._tail.peak, buf._tail_cap)
         self.assertEqual(buf.finish(), (len(data), ("last",), data))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,13 +143,21 @@ def _check_local_components(path: str) -> None:
             except FileNotFoundError:
                 return  # Launch plans can name paths that do not exist yet.
             if part == leaf or part == bundle or os.name == "nt":
-                expected = stat.S_ISREG if part == leaf else stat.S_ISDIR
-                if not expected(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                attributes = getattr(info, "st_file_attributes", 0) if os.name == "nt" else 0
+                if getattr(info, "st_reparse_tag", 0) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     raise McpInjectionError("mcp_lineage_untrusted_path")
+                expected = stat.S_ISREG if part == leaf else stat.S_ISDIR
+                if expected(info.st_mode):
+                    continue
+                # Simulated Windows still walks the POSIX host's /tmp and /var links.
+                if not (os.name == "nt" and os.sep == "/" and not hasattr(info, "st_file_attributes")
+                        and part not in (leaf, bundle) and str(part) in ("/tmp", "/var")):
+                    raise McpInjectionError("mcp_lineage_untrusted_path")
+                owners = (0,)
+            elif stat.S_ISDIR(info.st_mode):
                 continue
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            owners = (0, os.geteuid())
+            else:
+                owners = (0, os.geteuid())
             if not stat.S_ISLNK(info.st_mode) or info.st_uid not in owners:
                 raise McpInjectionError("mcp_lineage_untrusted_path")
             if sys.platform == "darwin" and str(part) in ("/tmp", "/var") and info.st_uid != 0:

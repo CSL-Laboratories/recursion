@@ -34,6 +34,7 @@ config file, the environment, a keyring or a prompt.
 from __future__ import annotations
 
 import hashlib
+import ntpath
 import os
 import stat
 from dataclasses import dataclass
@@ -109,7 +110,7 @@ def check_link_requirements(allowed_link_targets: object, full_access_acknowledg
     """Validate the two caller inputs, fail closed, and return the allowed targets as a sorted tuple.
 
     ``allowed_link_targets`` is a tuple or frozenset of absolute, normalised real paths other than
-    ``/``. ``full_access_acknowledged`` counts only as the bool ``True``; any non-bool refuses.
+    filesystem roots. ``full_access_acknowledged`` counts only as the bool ``True``; any non-bool refuses.
     """
 
     if not isinstance(full_access_acknowledged, bool):  # "true", 1 and the like are not an acknowledgment
@@ -117,7 +118,8 @@ def check_link_requirements(allowed_link_targets: object, full_access_acknowledg
     if not isinstance(allowed_link_targets, (tuple, frozenset)):
         raise WrapperPinRefused("requirements_malformed", "allowed_link_targets")
     for target in allowed_link_targets:
-        if (not isinstance(target, str) or "\x00" in target or not os.path.isabs(target) or target == "/"
+        if (not isinstance(target, str) or "\x00" in target or not os.path.isabs(target)
+                or os.path.dirname(target) == target or ntpath.dirname(target) == target
                 or os.path.normpath(target) != target):
             raise WrapperPinRefused("requirements_malformed", "allowed_link_targets")
     return tuple(sorted(allowed_link_targets))
@@ -268,7 +270,7 @@ def _hash_target(path: str, detail: str) -> str:
     if not isinstance(path, str) or not path or not os.path.lexists(path):
         raise WrapperPinRefused(missing, detail)
     real = os.path.realpath(path)
-    if os.path.islink(real) or not os.path.isfile(real):
+    if _is_link_or_reparse(real) or not os.path.isfile(real):
         raise WrapperPinRefused(missing, detail)
     return _hash_regular(real, detail)
 
@@ -286,7 +288,7 @@ def _hash_regular(path: str, detail: str) -> str:
     """Hash a regular file. ``_manifest`` resolves a symlink before it calls this."""
 
     missing = "wrapper_launcher_missing" if detail == "launcher" else "wrapper_file_missing"
-    if not isinstance(path, str) or os.path.islink(path) or not os.path.isfile(path):
+    if not isinstance(path, str) or _is_link_or_reparse(path) or not os.path.isfile(path):
         raise WrapperPinRefused(missing, detail)
     digest = hashlib.sha256()
     total = 0
@@ -407,6 +409,8 @@ def _link_digest(kind: bytes, body: bytes) -> str:
 def _within(real: str, root: str) -> bool:
     """True when ``real`` is ``root`` or inside it."""
 
+    if os.name == "nt":
+        real, root = os.path.normcase(real), os.path.normcase(root)
     base = root.rstrip(os.sep)
     return real == base or real.startswith(base + os.sep)
 

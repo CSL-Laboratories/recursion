@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import sqlite3
 import subprocess
@@ -25,6 +26,9 @@ from recursion_core.daemon import (
     crossos_runtime as rt,
 )
 from recursion_core.events import db as events_db
+
+_NATIVE_WIN32 = proc.is_native_win32()
+_HAS_ROUTES_FS_GUARD = _NATIVE_WIN32 or hasattr(os, "geteuid")
 
 
 class PosixPgidRecyclingGuardTests(unittest.TestCase):
@@ -300,7 +304,7 @@ class CrossOSDaemonHardeningTests(unittest.TestCase):
         with patch.object(proc, "_win32_apis", return_value=(FakeK32(0xFFFFFFFF, 7), None, ctypes, wintypes)):
             self.assertEqual(proc.win32_handle_exit_code(123), (False, 7))
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows-only live exit-259 handle probe")
+    @unittest.skipUnless(_NATIVE_WIN32, "native Windows-only live exit-259 handle probe")
     def test_win32_live_child_exit_259_reports_exited(self) -> None:
         iso = proc.spawn_isolated_process(
             [sys.executable, "-X", "utf8", "-B", "-c", "import time; time.sleep(0.2); raise SystemExit(259)"],
@@ -319,13 +323,23 @@ class CrossOSDaemonHardeningTests(unittest.TestCase):
                 proc._win32_apis()[0].CloseHandle(handle)
             iso.terminate_and_close()
 
-    def test_load_crossos_routes_rejects_malformed_fallback(self) -> None:
-        import os
-        from recursion_core.daemon._local_endpoint import win32_open_verified_dir, win32_write_endpoint
+    def test_fallback_engines_rejects_malformed_entries(self) -> None:
+        for bad in (1, [{"engine": []}], [{"engine": "   "}]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(routes.RoutesUnreadable, "invalid_fallback"):
+                    routes._fallback_engines({"limits": {"fallback": bad}})
+        self.assertEqual(
+            routes._fallback_engines({"limits": {"fallback": [{"engine": "codex"}]}}),
+            ["codex"],
+        )
 
+    @unittest.skipUnless(_HAS_ROUTES_FS_GUARD, "requires native Win32 or POSIX uid verification")
+    def test_load_crossos_routes_rejects_malformed_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "cfg"
-            if sys.platform == "win32":
+            if _NATIVE_WIN32:
+                from recursion_core.daemon._local_endpoint import win32_open_verified_dir, win32_write_endpoint
+
                 real, dir_h, *_rest = win32_open_verified_dir(str(root), create=True, repair=True)
                 real.release_handle(dir_h)
             else:
@@ -337,7 +351,7 @@ class CrossOSDaemonHardeningTests(unittest.TestCase):
                 "[routes.codex]\ndeadline_s = 10\n[routes.codex.limits]\nfallback = [{engine = []}]\n",
                 "[routes.codex]\ndeadline_s = 10\n[routes.codex.limits]\nfallback = [{engine = \"   \"}]\n",
             ):
-                if sys.platform == "win32":
+                if _NATIVE_WIN32:
                     win32_write_endpoint(str(root), "routes.toml", bad_body.encode("ascii"))
                 else:
                     cfg.write_bytes(bad_body.encode("ascii"))

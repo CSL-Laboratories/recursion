@@ -143,7 +143,11 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
 
 def _dispatch(out, argv, api, err, commands):
     try:
-        ns = argparse.Namespace(version=True) if list(argv[:1]) == ["--version"] else _parser(commands).parse_args(argv)
+        args = list(argv)
+        # Older argparse versions treat a leading "--" as the subcommand.
+        if len(args) >= 2 and args[0] == "--" and not args[1].startswith("-"):
+            args = args[1:]
+        ns = argparse.Namespace(version=True) if args[:1] == ["--version"] else _parser(commands).parse_args(args)
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE

@@ -83,6 +83,14 @@ class CliHardeningTests(unittest.TestCase):
         self.assertEqual(rc, cli.EXIT_OK)
         self.assertEqual(calls, ["run.list"])
 
+        for argv in (["--", "--version"], ["--", "-h"]):
+            with self.subTest(argv=argv):
+                api = SimpleNamespace(call=Mock())
+                out, err = io.StringIO(), io.StringIO()
+                rc = cli.main(argv, api, out=out, err=err, commands=cli.shipped_commands())
+                self.assertEqual(rc, cli.EXIT_USAGE)
+                api.call.assert_not_called()
+
     def test_empty_required_operands_fail_with_usage_code(self) -> None:
         calls: list[str] = []
         api = SimpleNamespace(call=lambda m, _p: (calls.append(m), {"code": "ok"})[1])

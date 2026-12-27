@@ -460,17 +460,23 @@ def win32_capture_screenshot_with_size(
     if real is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Windows desktop API unavailable")
     w, h = win32_screen_size(real)
-    w, h = min(w, max_dim), min(h, max_dim)
+    if type(max_dim) is not int or max_dim <= 0:
+        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot dimensions")
     if w * h > _MAX_CAPTURE_PIXELS:
         raise ComputerUseError("scope_refused", "screenshot_too_large", "capture resolution exceeds safety cap")
     bgra = real.capture_bgra(w, h)
+    min_step = (max(w, h) + max_dim - 1) // max_dim
     try:
+        if min_step > 1:
+            return _encode_bgra_png_strided(bgra, w, h, step=min_step, max_bytes=max_bytes), (w, h)
         return encode_bgra_png(bgra, w, h, max_bytes=max_bytes), (w, h)
     except ComputerUseError as first_err:
         if first_err.reason != "screenshot_too_large" or max(w, h) <= _MIN_DOWNSCALE_LONG_EDGE:
             raise
         last_err = first_err
         for step in _WIN32_DOWNSCALE_STEPS:
+            if step <= min_step:
+                continue
             out_w = (w + step - 1) // step
             out_h = (h + step - 1) // step
             if max(out_w, out_h) < _MIN_DOWNSCALE_LONG_EDGE:

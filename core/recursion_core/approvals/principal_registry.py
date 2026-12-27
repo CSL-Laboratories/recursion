@@ -33,13 +33,8 @@ class PrincipalRegistryError(RuntimeError):
 
 @dataclass(frozen=True)
 class PrincipalRecord:
-    principal_id: str
-    principal_kind: str
-    key_alg: str
-    pubkey_b64u: str
-    key_id: str
-    hardware_backed: bool = False
-    multisig_group: str | None = None
+    principal_id: str; principal_kind: str; key_alg: str; pubkey_b64u: str; key_id: str
+    hardware_backed: bool = False; multisig_group: str | None = None
 
 
 def _kind(principal_id):
@@ -82,15 +77,12 @@ class PrincipalRegistry:
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key generation failed")
         return self._register(kind, principal_id, pubkey, "ed25519", None, hardware_backed, multisig_group), secret
 
-    def register_agent(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519",
-                       key_id_override: str | None = None) -> PrincipalRecord:
+    def register_agent(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519", key_id_override: str | None = None) -> PrincipalRecord:
         return self._register("agent", principal_id, pubkey_b64u, key_alg, key_id_override)
 
-    def register_human(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519",
-                       hardware_backed: bool = False, multisig_group: str | None = None,
-                       key_id_override: str | None = None) -> PrincipalRecord:
-        return self._register("human", principal_id, pubkey_b64u, key_alg, key_id_override,
-                              hardware_backed, multisig_group)
+    def register_human(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519", hardware_backed: bool = False,
+                       multisig_group: str | None = None, key_id_override: str | None = None) -> PrincipalRecord:
+        return self._register("human", principal_id, pubkey_b64u, key_alg, key_id_override, hardware_backed, multisig_group)
 
     def _register(self, kind, principal_id, pubkey_b64u, key_alg, override,
                   hardware_backed=False, multisig_group=None):
@@ -118,33 +110,26 @@ class PrincipalRegistry:
         self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key or principal already pinned")
 
     def get_agent(self, principal_id) -> PrincipalRecord | None:
-        with self._lock:
-            return self._agent_keys.get(principal_id) if _kind(principal_id) == "agent" else None
+        with self._lock: return self._agent_keys.get(principal_id) if _kind(principal_id) == "agent" else None
 
     def get_human(self, principal_id) -> PrincipalRecord | None:
-        with self._lock:
-            return self._human_keys.get(principal_id) if _kind(principal_id) == "human" else None
+        with self._lock: return self._human_keys.get(principal_id) if _kind(principal_id) == "human" else None
 
     def trusted_proposers(self) -> dict[str, tuple[str, str]]:
-        with self._lock:
-            return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._agent_keys.items()}
+        with self._lock: return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._agent_keys.items()}
 
     def trusted_approvers(self) -> dict[str, tuple[str, str]]:
-        with self._lock:
-            return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._human_keys.items()}
+        with self._lock: return {pid: (rec.key_alg, rec.pubkey_b64u) for pid, rec in self._human_keys.items()}
 
     def format_trailer(self, principal_id: str) -> str:
         kind = _kind(principal_id)
-        if kind is None:
-            self.refuse(E_CARD_AGENT_APPROVER, "invalid trailer principal")
-        prefix = AGENT_TRAILER if kind == "agent" else HUMAN_TRAILER
-        return f"{prefix} {principal_id}"
+        if kind is None: self.refuse(E_CARD_AGENT_APPROVER, "invalid trailer principal")
+        return f"{AGENT_TRAILER if kind == 'agent' else HUMAN_TRAILER} {principal_id}"
 
     def verify_approval_trailer(self, trailer: str) -> str:
         if type(trailer) is str and trailer.startswith(HUMAN_TRAILER):
             principal_id = trailer[len(HUMAN_TRAILER):].lstrip(" \t")
-            if self.get_human(principal_id) is not None:
-                return principal_id
+            if self.get_human(principal_id) is not None: return principal_id
         self.refuse(E_CARD_AGENT_APPROVER, "registered human approval trailer required")
 
     def sign_bytes(self, private_key_or_bytes, message: bytes) -> str:
@@ -192,36 +177,44 @@ class PrincipalRegistry:
             body["params_digest"] = params_digest
         return _SIGNOFF + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
-    def _consume(self, key, now, expiry):
+    def _consume(self, key, now, expiry, before_commit=None):
         # Never evict live nonces. Persist the high-water mark with any pruning.
-        path = self._path
-        with self._lock, (locked_ledger(path, self._latch) if path else nullcontext(None)) as disk:
-            entries, watermark = self._consumed_signoffs, self._watermark
-            if disk is not None and (disk or path.exists()):
-                if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
-                        or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
-                        or any(type(t) is not int for t in disk["entries"].values())):
-                    raise ValueError
-                entries, watermark = OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
-            elif path:
-                entries = entries.copy()
-            watermark = max(now, watermark)
-            if expiry < watermark or key in entries:
-                return False
-            if len(entries) >= _CAP:
-                entries = OrderedDict((k, t) for k, t in entries.items() if t >= watermark)
+        path, aborted = self._path, []
+        try:
+            with self._lock, (locked_ledger(path, self._latch) if path else nullcontext(None)) as disk:
+                entries, watermark = self._consumed_signoffs, self._watermark
+                if disk is not None and (disk or path.exists()):
+                    if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
+                            or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
+                            or any(type(t) is not int for t in disk["entries"].values())):
+                        return False, None
+                    entries, watermark = OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
+                elif path:
+                    entries = entries.copy()
+                watermark = max(now, watermark)
+                if expiry < watermark or key in entries: return False, None
                 if len(entries) >= _CAP:
-                    return False
-            entries[key] = expiry
-            if path:
-                publish_ledger(path, dict(watermark=watermark, entries=entries), self._latch,
-                               sync=fsync_or_taint, replace=replace_atomic)
-            self._consumed_signoffs, self._watermark = entries, watermark
-            return True
+                    entries = OrderedDict((k, t) for k, t in entries.items() if t >= watermark)
+                    if len(entries) >= _CAP: return False, None
+                try:
+                    outcome = before_commit() if before_commit is not None else None
+                except Exception as exc:
+                    aborted.append(exc)
+                    return False, None
+                entries[key] = expiry
+                if path:
+                    publish_ledger(path, dict(watermark=watermark, entries=entries), self._latch,
+                                   sync=fsync_or_taint, replace=replace_atomic)
+                self._consumed_signoffs, self._watermark = entries, watermark
+                return True, outcome
+        except (ValueError, OSError):
+            return False, None
+        finally:
+            if aborted: raise aborted[0]
 
     def verify_human_signoff(self, *, principal_id, card_digest, decision, sig_b64u=None, nonce=None,
                              user_presence_attested=False, message=None, issued_at_ms=None, ttl_ms=_TTL,
-                             params_digest=None, now_ms=None, verifier=None) -> dict:
+                             params_digest=None, now_ms=None, verifier=None, before_commit=None) -> dict:
         rec, now = self.get_human(principal_id), _now(now_ms)
         if (rec is None or user_presence_attested is not True or type(nonce) is not str
                 or not re.fullmatch(r"[!-~]{1,128}", nonce) or decision not in ("approve", "deny")
@@ -229,37 +222,32 @@ class PrincipalRegistry:
                 or params_digest is not None and (type(params_digest) is not str or not params_digest.strip())):
             self.refuse(E_CARD_AGENT_APPROVER, "invalid sign-off fields")
         try:
-            if type(message) is str:
-                message = message.encode()
+            if type(message) is str: message = message.encode()
             if message is not None:
-                if type(message) is not bytes or not message.startswith((_SIGNOFF, APPROVAL_SIGN_PREFIX)):
-                    raise ValueError
+                if type(message) is not bytes or not message.startswith((_SIGNOFF, APPROVAL_SIGN_PREFIX)): raise ValueError
                 body = parse_strict_jcs(message.split(b"\x00", 1)[1])
-                if issued_at_ms is None:
-                    issued_at_ms = body["issued_at_ms"]
+                if issued_at_ms is None: issued_at_ms = body["issued_at_ms"]
             issued = now if issued_at_ms is None else issued_at_ms
             if (type(now) is not int or now < 0 or type(issued) is not int
                     or type(ttl_ms) is not int or not 1 <= ttl_ms <= 3_600_000
                     or not 0 <= issued <= now + 30_000 or now > issued + ttl_ms):
                 raise ValueError
-            fields = principal_id, card_digest, decision, nonce
-            expected = self.signoff_message(*fields, issued_at_ms=issued, ttl_ms=ttl_ms, params_digest=params_digest)
-            if message is None:
-                message = expected
+            expected = self.signoff_message(principal_id, card_digest, decision, nonce,
+                                            issued_at_ms=issued, ttl_ms=ttl_ms, params_digest=params_digest)
+            if message is None: message = expected
             elif message != expected:
-                if not message.startswith(APPROVAL_SIGN_PREFIX):
-                    raise ValueError
+                if not message.startswith(APPROVAL_SIGN_PREFIX): raise ValueError
                 body["principal_id"] = body["approver"]["principal_id"]
                 signed = json.loads(expected[len(_SIGNOFF):])
-                if any(type(body[k]) is not type(v) or body[k] != v for k, v in signed.items()):
-                    raise ValueError
+                if any(type(body[k]) is not type(v) or body[k] != v for k, v in signed.items()): raise ValueError
             key = json.dumps([principal_id, card_digest, nonce])
             with self._lock:
-                if key in self._consumed_signoffs:
-                    raise ValueError
-            if self._valid_signature(rec, sig_b64u, message, verifier) and self._consume(key, now, issued + ttl_ms):
-                return dict(principal_id=principal_id, card_digest=card_digest, decision=decision,
-                            trailer=f"{HUMAN_TRAILER} {principal_id}", hardware_backed=rec.hardware_backed)
+                if key in self._consumed_signoffs: raise ValueError
+            if not self._valid_signature(rec, sig_b64u, message, verifier): raise ValueError
         except (ValueError, KeyError, TypeError, EffectCardError, OSError):
-            pass
-        self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")
+            self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")
+        ok, outcome = self._consume(key, now, issued + ttl_ms, before_commit=before_commit)
+        if not ok: self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")
+        res = dict(principal_id=principal_id, card_digest=card_digest, decision=decision,
+                   trailer=f"{HUMAN_TRAILER} {principal_id}", hardware_backed=rec.hardware_backed)
+        return res if before_commit is None else {**res, "outcome": outcome}

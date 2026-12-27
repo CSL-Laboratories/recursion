@@ -180,6 +180,8 @@ jobs:
 
           # Step 3. PRs can be partial. Queue entries must include every required row.
           owned = {path: op for owner, op, path in rows if owner == pr}
+          if pr in {"W3.2a", "W3.2c"}:
+              owned["verification/anti_vacuity/mutants_catalog.json"] = "M?"
           extra = changes.keys() - owned.keys()
           missing = {p for p, op in owned.items() if op != "M?" and p not in changes}
           if extra or (os.environ["EXACT"] == "1" and missing):

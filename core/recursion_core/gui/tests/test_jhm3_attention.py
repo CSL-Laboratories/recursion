@@ -1,18 +1,11 @@
 """Offline acceptance tests for JHM3 attention limits and verdicts."""
 
-import ast
-import base64
+import ast, base64, hashlib, json, sys, tempfile, threading, unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
-import hashlib
-import json
 from pathlib import Path
-import sys
-import tempfile
-import threading
-import unittest
 from unittest import mock
 
 from recursion_core.events.plane_a_telemetry import NullTelemetry
@@ -20,11 +13,8 @@ from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F40
 from recursion_core.gui.agent_stories import AgentStoryError, AgentStoryFeed, QuietWindowScheduler
 from recursion_core.gui.mobile_bridge import MobileBridge, MobileBridgeError
 from recursion_core.gui.supervisory_rungs import RUNG_ORDER, SupervisoryRungController, SupervisoryRungError
-from recursion_core.gui.jhm3_monitor import (
-    Jhm3Monitor, Jhm3MonitorError, build_plane_b_envelope, make_plane_b_ledger_sink,
-)
+from recursion_core.gui.jhm3_monitor import Jhm3Monitor, Jhm3MonitorError, build_plane_b_envelope, make_plane_b_ledger_sink
 from recursion_core.plugin_security import signing
-
 
 def _metrics(**changes):
     baseline = dict(merged_changes=100, surviving_changes=98, changed_lines=1000, rework_lines=20,
@@ -32,11 +22,9 @@ def _metrics(**changes):
                     agent_escalations_per_hr=(0.1, 0.1), agents_active=2)
     return dict(baseline, **changes)
 
-
 class Jhm3AttentionTests(unittest.TestCase):
     def setUp(self):
-        self.plane_b = []
-        self.monitor = Jhm3Monitor(on_plane_b=self.plane_b.append)
+        self.plane_b, self.monitor = [], Jhm3Monitor(on_plane_b=lambda e: self.plane_b.append(e))
 
     @contextmanager
     def _refused(self, code):
@@ -318,113 +306,75 @@ class Jhm3AttentionTests(unittest.TestCase):
         from recursion_core.events import plane_b_ledger as pb
         with mock.patch.object(pb, "sign_dsse_envelope") as sign:
             for event in ({"detail": [{"mood": "x"}]}, {"event_kind": "reaction"}, {"emoji_label": "x"}):
-                with self.assertRaisesRegex(Jhm3MonitorError, "E_JHM3_AFFECT_LABEL_REFUSED"):
-                    build_plane_b_envelope(event, [])
-            with self.assertRaisesRegex(Jhm3MonitorError, "E_PLANE_B_OVERSIZE"):
-                build_plane_b_envelope({"detail": "x" * 262000}, [])
-            with self.assertRaises(ValueError):
-                build_plane_b_envelope({"ratio": float("nan")}, [])
+                with self.assertRaisesRegex(Jhm3MonitorError, "E_JHM3_AFFECT_LABEL_REFUSED"): build_plane_b_envelope(event, [])
+            with self.assertRaisesRegex(Jhm3MonitorError, "E_PLANE_B_OVERSIZE"): build_plane_b_envelope({"detail": "x" * 262000}, [])
+            with self.assertRaises(ValueError): build_plane_b_envelope({"ratio": float("nan")}, [])
             sign.assert_not_called()
-
     def test_monitor_import_firewall(self):
         path = Path(__file__).resolve().parents[1] / "jhm3_monitor.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         forbidden = {"socket", "http", "urllib", "ssl", "asyncio", "ftplib", "smtplib", "xmlrpc", "cryptography", "eval"}
         violations = []
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                prefix = (node.module + ".") if node.module else ""
-                names = [prefix + alias.name for alias in node.names]
-            else:
-                continue
+            if isinstance(node, ast.Import): names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom): names = [((node.module + ".") if node.module else "") + a.name for a in node.names]
+            else: continue
             for name in names:
-                if forbidden.intersection(name.split(".")):
-                    violations.append((node.lineno, name))
+                if forbidden.intersection(name.split(".")): violations.append((node.lineno, name))
         self.assertEqual(violations, [])
 
     def test_verdict_requires_all_three_factors(self):
         from recursion_core.events import split_plane
         metrics = _metrics()
         result = self.monitor.evaluate_verdict(**metrics)
-        for key in ("f1", "f2", "f3", "passed"):
-            self.assertIs(result[key], True)
+        for key in ("f1", "f2", "f3", "passed"): self.assertIs(result[key], True)
         self.assertEqual(result["reasons"], [])
         self.assertGreaterEqual(result["aor_lcb"], metrics["aor_min"])
         self.assertEqual(result["aor_lcb"], split_plane.anytime_bernoulli_lcb(metrics["detected"], metrics["injected"]))
-
-        for factor, changes in (
-            ("F1", {"surviving_changes": 89}),
-            ("F1", {"rework_lines": 151}),
-            # The raw fraction 25/30 passes, but its lower confidence bound fails.
-            ("F2", {"detected": 25}),
-            ("F2", {"reviewed": 2000}),
-            ("F3", {"operator_alarms_per_hr": 6.01}),
-            ("F3", {"agent_escalations_per_hr": (3.01, 0.1)}),
-        ):
+        # The raw fraction 25/30 passes, but its lower confidence bound fails.
+        for factor, changes in (("F1", {"surviving_changes": 89}), ("F1", {"rework_lines": 151}),
+                                ("F2", {"detected": 25}), ("F2", {"reviewed": 2000}),
+                                ("F3", {"operator_alarms_per_hr": 6.01}), ("F3", {"agent_escalations_per_hr": (3.01, 0.1)})):
             with self.subTest(factor=factor, changes=changes):
                 result = self.monitor.evaluate_verdict(**_metrics(**changes))
-                for key in ("f1", "f2", "f3"):
-                    self.assertIs(result[key], key.upper() != factor)
+                for key in ("f1", "f2", "f3"): self.assertIs(result[key], key.upper() != factor)
                 self.assertIs(result["passed"], False)
                 self.assertEqual(result["reasons"], [factor])
-                if "detected" in changes:
-                    self.assertLess(result["aor_lcb"], metrics["aor_min"])
-
+                if "detected" in changes: self.assertLess(result["aor_lcb"], metrics["aor_min"])
     def test_verdict_fails_closed_without_split_plane(self):
         monitor = Jhm3Monitor(split_plane_loader=lambda: (_ for _ in ()).throw(ImportError("missing")))
         result = monitor.evaluate_verdict(**_metrics())
-        self.assertIs(result["f2"], False)
-        self.assertIs(result["passed"], False)
-        self.assertIn("F2", result["reasons"])
-        self.assertIn("split_plane_unavailable", result["reasons"])
-
+        self.assertIs(result["f2"], False); self.assertIs(result["passed"], False)
+        self.assertIn("F2", result["reasons"]); self.assertIn("split_plane_unavailable", result["reasons"])
     def test_canary_rate_boundaries_and_isolation(self):
-        for reviewed, injected, seed in (
-            (0, 0, False), (24, 0, False),  # One more would exceed 4%.
-            (25, 0, True), (50, 0, True), (51, 1, True), (100, 1, True),
-            (100, 2, False),  # Already at the 2% floor.
-            (100, 3, False), (100, 4, False),
-        ):
+        for reviewed, injected, seed in ((0, 0, False), (24, 0, False), (25, 0, True), (50, 0, True), (51, 1, True),
+                                         (100, 1, True), (100, 2, False), (100, 3, False), (100, 4, False)):
             with self.subTest(reviewed=reviewed, injected=injected):
                 card = self.monitor.seed_canary("card-1", reviewed_count=reviewed, injected_count=injected)
                 if not seed:
-                    self.assertIsNone(card)
-                    continue
+                    self.assertIsNone(card); continue
                 self.assertIsNotNone(card)
                 self.assertGreaterEqual((injected + 1) / reviewed, 0.02)
                 self.assertLessEqual((injected + 1) / reviewed, 0.04)
-                self.assertIs(card["canary"], True)
-                self.assertIs(card["executable"], False)
-                self.assertIsNone(card["effect"])
-                self.assertEqual(card["plane"], "plane_a_only")
+                self.assertIs(card["canary"], True); self.assertIs(card["executable"], False)
+                self.assertIsNone(card["effect"]); self.assertEqual(card["plane"], "plane_a_only")
         self.assertEqual(self.plane_b, [])
-
     def test_dwpd_target_and_hard_cap(self):
         self.assertIs(self.monitor.check_dwpd(0.0045)["within_target"], True)
         self.assertIs(self.monitor.check_dwpd(0.008)["within_target"], False)
         self.assertEqual(self.plane_b, [])
-        with self._refused("E_PLANE_A_DWPD"):
-            self.monitor.check_dwpd(0.01)
+        with self._refused("E_PLANE_A_DWPD"): self.monitor.check_dwpd(0.01)
         self.assertEqual(self.plane_b[-1]["hard_cap"], 0.01)
         self.assertEqual(self.monitor.telemetry._ring, [])
-
     def test_dwpd_exhaustion_preserves_previous_write(self):
         # Each event costs 0.005 drive writes. The second reaches the hard cap.
-        telemetry = NullTelemetry(
-            dwpd_ceiling=0.01, drive_capacity_bytes=200 * 4096, estimated_page_bytes=4096, clock=lambda: 0,
-        )
+        telemetry = NullTelemetry(dwpd_ceiling=0.01, drive_capacity_bytes=200 * 4096, estimated_page_bytes=4096, clock=lambda: 0)
         monitor = Jhm3Monitor(telemetry=telemetry, on_plane_b=self.plane_b.append)
         result = monitor.record_telemetry_event({"event_kind": "story_view", "ts_ms": 1})
-        self.assertIs(result["recorded"], True)
-        self.assertEqual(len(telemetry._ring), 1)
-        before = deepcopy(telemetry._ring)
-        self.assertEqual(self.plane_b, [])
-        with self._refused("E_PLANE_A_DWPD"):
-            monitor.record_telemetry_event({"event_kind": "card_view", "ts_ms": 2})
-        self.assertEqual(telemetry.shed_count, 1)
-        self.assertEqual(telemetry._ring, before)
+        self.assertIs(result["recorded"], True); self.assertEqual(len(telemetry._ring), 1)
+        before = deepcopy(telemetry._ring); self.assertEqual(self.plane_b, [])
+        with self._refused("E_PLANE_A_DWPD"): monitor.record_telemetry_event({"event_kind": "card_view", "ts_ms": 2})
+        self.assertEqual(telemetry.shed_count, 1); self.assertEqual(telemetry._ring, before)
 
 if __name__ == "__main__":
     unittest.main()

@@ -255,18 +255,20 @@ class WorkspaceBridge:
                 matched = any(ref in (digest, expected) for ref, expected in pairs if ref)
                 if conflict or ((blocking_ref or card_ref) and not matched):
                     self._principals.refuse("E_CARD_DIGEST_MISMATCH", "story references a different card")
+            decide = lambda: self._hem05.decide(
+                **binding, decision=decision, now_ms=now_ms, dwell_ms=params.get("dwell_ms"),
+                reread_scrolled=params.get("reread_scrolled", False), reread_suffix=params.get("reread_suffix"),
+                typed_digest_suffix=params.get("typed_digest_suffix", ""))
             if decision == "approve":
                 signed = params.get("signoff", params)
                 if type(signed) is not dict:
                     self._principals.refuse("E_CARD_AGENT_APPROVER", "invalid sign-off")
                 fields = ("sig_b64u", "nonce", "user_presence_attested", "issued_at_ms", "ttl_ms", "message")
-                self._principals.verify_human_signoff(
+                result = self._principals.verify_human_signoff(
                     **binding, decision=decision, now_ms=int(self._clock() * 1000), verifier=self._signoff_verifier,
-                    **{k: signed[k] for k in fields if k in signed})
-            result = self._hem05.decide(
-                **binding, decision=decision, now_ms=now_ms, dwell_ms=params.get("dwell_ms"),
-                reread_scrolled=params.get("reread_scrolled", False), reread_suffix=params.get("reread_suffix"),
-                typed_digest_suffix=params.get("typed_digest_suffix", ""))
+                    before_commit=decide, **{k: signed[k] for k in fields if k in signed})["outcome"]
+            else:
+                result = decide()
             result["story_resolved"] = self._stories.resolve_decision(sid, decision_ref=binding["card_digest"])
             return {"code": "ok", **result}
         raise BadInput("op")

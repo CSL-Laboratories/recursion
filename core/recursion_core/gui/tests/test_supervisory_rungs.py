@@ -1,17 +1,14 @@
 """Supervisory rung transitions, card admission and workspace dispatch."""
 
-import hashlib
-import json
-import os
-import shutil
-import subprocess
-from unittest.mock import patch
-import unittest
+import hashlib, json, os, shutil, subprocess, unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from recursion_core.approvals import effect_card, principal_registry
 from recursion_core.plugin_security import signing
@@ -409,6 +406,57 @@ class SupervisoryWorkspace(unittest.TestCase):
             decide(principal_id="agent:writer")
         self.assertEqual([e["code"] for e in events], ["E_HEM05_REREAD_REQUIRED", "E_HEM05_SURGE_COOLDOWN"] +
                          ["E_CARD_DIGEST_MISMATCH"] * 4 + ["E_CARD_AGENT_APPROVER"])
+
+    def test_signoff_nonce_commits_only_after_fatigue_admission(self):
+        now, events, decide, digest = 10, [], "supervisory.card.decide", "sha256:" + "a" * 64
+        bridge = WorkspaceBridge(None, clock=lambda: now, on_plane_b=events.append, signoff_verifier=lambda *a: True)
+        bridge._principals.register_human("human:reader", "A" * 43)
+        bridge._principals.register_agent("agent:writer", "B" * 42 + "A")
+        card = dict(principal_id="human:reader", card_digest=digest, params_digest=digest)
+        approve = lambda nonce, **extra: dict(card, decision="approve", dwell_ms=1, sig_b64u="A" * 86, nonce=nonce,
+                                              user_presence_attested=True, issued_at_ms=10000, **extra)
+        with self.assertRaisesRegex(BadInput, "E_HEM05_REREAD_REQUIRED"): bridge.dispatch(decide, approve("vis-1"))
+        self.assertEqual(len(bridge._principals._consumed_signoffs), 0)
+        bridge.dispatch("supervisory.card.visible", card)
+        self.assertEqual(bridge.dispatch(decide, approve("vis-1"))["state"], "ARMED")
+        self.assertEqual(len(bridge._principals._consumed_signoffs), 1)
+        rows_after_one = deepcopy(bridge._hem05._rows)
+        with self.assertRaisesRegex(BadInput, "E_CARD_AGENT_APPROVER"): bridge.dispatch(decide, approve("vis-1"))
+        self.assertEqual(bridge._hem05._rows, rows_after_one)
+        for nonce, expected in (("fast-2", "ARMED"), ("fast-3", "COOLDOWN")):
+            bridge.dispatch("supervisory.card.visible", card)
+            self.assertEqual(bridge.dispatch(decide, approve(nonce))["state"], expected)
+        now = 69.999
+        with self.assertRaisesRegex(BadInput, "E_HEM05_SURGE_COOLDOWN"): bridge.dispatch(decide, approve("retry-cd"))
+        now = 70
+        for bad, code in ((dict(reread_scrolled=False, reread_suffix="aaaaaa"), "E_HEM05_REREAD_REQUIRED"),
+                          (dict(reread_scrolled=True, reread_suffix="bbbbbb"), "E_CARD_DIGEST_MISMATCH")):
+            with self.assertRaisesRegex(BadInput, code): bridge.dispatch(decide, approve("retry-cd", **bad))
+        self.assertEqual(len(bridge._principals._consumed_signoffs), 3)
+        self.assertEqual(bridge.dispatch(decide, approve("retry-cd", reread_scrolled=True, reread_suffix="aaaaaa"))["state"], "ARMED")
+        self.assertEqual(len(bridge._principals._consumed_signoffs), 4)
+        with self.assertRaisesRegex(BadInput, "E_CARD_AGENT_APPROVER"):
+            bridge.dispatch(decide, approve("retry-cd", reread_scrolled=True, reread_suffix="aaaaaa"))
+        bad_bridge = WorkspaceBridge(None, clock=lambda: 10, signoff_verifier=lambda *a: False)
+        bad_bridge._principals.register_human("human:reader", "A" * 43)
+        bad_bridge._principals.register_agent("agent:writer", "B" * 42 + "A")
+        bad_bridge.dispatch("supervisory.card.visible", card)
+        before = deepcopy((bad_bridge._hem05._rows, bad_bridge._hem05._visible, bad_bridge._hem05._last_now_ms))
+        for bad in (approve("bad-sig"), dict(approve("agent"), principal_id="agent:writer"),
+                    dict(approve("no-pres"), user_presence_attested=False), dict(approve("who"), principal_id="human:ghost")):
+            with self.assertRaisesRegex(BadInput, "E_CARD_AGENT_APPROVER"): bad_bridge.dispatch(decide, bad)
+        self.assertEqual((bad_bridge._hem05._rows, bad_bridge._hem05._visible, bad_bridge._hem05._last_now_ms), before)
+        self.assertFalse(bad_bridge._principals._consumed_signoffs)
+        gate_bar = Barrier(4, timeout=10)
+        race = WorkspaceBridge(None, clock=lambda: 10, signoff_verifier=lambda *a: (gate_bar.wait(), True)[1])
+        race._principals.register_human("human:reader", "A" * 43)
+        race.dispatch("supervisory.card.visible", card)
+        def submit(_):
+            try: return race.dispatch(decide, approve("race-1"))["state"]
+            except BadInput as exc: return exc.code
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertCountEqual(pool.map(submit, range(4)), ["ARMED"] + ["E_CARD_AGENT_APPROVER"] * 3)
+        self.assertEqual((len(race._principals._consumed_signoffs), len(race._hem05._rows["human:reader"][0])), (1, 1))
 
     def test_card_registration_digest_and_default_human_boundaries(self):
         events = []

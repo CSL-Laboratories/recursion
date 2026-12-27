@@ -1,10 +1,6 @@
 """Supervisory approval and principal isolation contracts."""
 
-import ast
-import base64
-import json
-import tempfile
-import unittest
+import ast, base64, json, tempfile, unittest
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -13,20 +9,10 @@ from unittest.mock import Mock, patch
 from recursion_core.approvals import effect_card, principal_registry
 from recursion_core.plugin_security import signing
 from recursion_core.plugin_security.errors import Refused
-
-
-HUMAN = "human:reviewer"
-AGENT = "agent:proposer"
-DIGEST_A = "sha256:" + "a" * 58 + "123abc"
-DIGEST_B = "sha256:" + "b" * 58 + "def456"
-
-
-def _encoded(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _hex(value):
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).hex()
+HUMAN, AGENT = "human:reviewer", "agent:proposer"
+DIGEST_A, DIGEST_B = "sha256:" + "a" * 58 + "123abc", "sha256:" + "b" * 58 + "def456"
+_encoded = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+_hex = lambda value: base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).hex()
 
 
 class SupervisoryApprovals(unittest.TestCase):
@@ -341,6 +327,14 @@ class SupervisoryApprovals(unittest.TestCase):
         with self.assertRaisesRegex(principal_registry.PrincipalRegistryError, "E_CARD_AGENT_APPROVER"):
             submit(registry(), "a" * 128, 100, 105)
         submit(registry(), "future", 30112, 112)
+        tx_reg = registry()
+        with self.assertRaisesRegex(effect_card.EffectCardError, "E_HEM05_SURGE_COOLDOWN"):
+            submit(tx_reg, "tx-abort", 123, 123, before_commit=lambda: (_ for _ in ()).throw(effect_card.EffectCardError("E_HEM05_SURGE_COOLDOWN")))
+        self.assertEqual(json.loads(path.read_bytes())["watermark"], 112)
+        self.assertEqual(submit(registry(), "tx-abort", 123, 123, before_commit=lambda: "ok")["outcome"], "ok")
+        self.assertEqual(json.loads(path.read_bytes())["watermark"], 123)
+        with self.assertRaisesRegex(principal_registry.PrincipalRegistryError, "E_CARD_AGENT_APPROVER"):
+            submit(registry(), "tx-abort", 123, 123, before_commit=lambda: self.fail("must not run on replay"))
         path.write_bytes(b"{")
         with self.assertRaisesRegex(principal_registry.PrincipalRegistryError, "E_CARD_AGENT_APPROVER"):
             submit(reg, "fail", 200, 200)

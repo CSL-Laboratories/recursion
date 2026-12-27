@@ -698,9 +698,12 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         bound = dict(request, card_id="card-1", decision_id="decision-1")
         with self.assertRaisesRegex(BadInput, "E_HEM05_REREAD_REQUIRED"):
             bridge.dispatch(decide, bound)
+        self.assertFalse(bridge._principals._consumed_signoffs)
         self.assertEqual(feed.stories, [explicit, linked, other])
         bridge.dispatch("supervisory.card.visible", card)
-        self.assertTrue(bridge.dispatch(decide, dict(bound, nonce="two"))["story_resolved"])
+        self.assertTrue(bridge.dispatch(decide, bound)["story_resolved"])
+        with self.assertRaisesRegex(BadInput, "E_CARD_AGENT_APPROVER"):
+            bridge.dispatch(decide, bound)
         self.assertEqual([s["ring_state"] for s in feed.stories], ["seen", "seen", "needs_you"])
         self.assertTrue(bridge.dispatch(decide, dict(card, decision="deny", card_digest=b))["story_resolved"])
         self.assertIsNone(first_jump_target(feed.stories))

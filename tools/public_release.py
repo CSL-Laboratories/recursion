@@ -64,7 +64,7 @@ PRIVATE_LINE = "master"
 
 # The message of the release commit, as the runbook gave it before. Option --message (give the same
 # one to both steps: step two compares the commit's message with it).
-RELEASE_MESSAGE = "Recursion v3 — initial public release"
+RELEASE_MESSAGE = "Recursion v3 \u2014 initial public release"
 
 # How many leading characters of the release commit's id step two takes as its confirmation. Twelve
 # hex characters cannot be guessed or left over from another run, and git shows ids of about this
@@ -212,6 +212,9 @@ class Release:
             raise Refusal(f"this repository's object format '{fmt}' is not one this program knows, "
                           "so it cannot check ids here")
         self.id_length, self.hasher = ID_FORMATS[fmt]
+        if self.args.confirm_length > self.id_length:
+            raise Refusal(f"confirmation length {self.args.confirm_length} exceeds the repository "
+                          f"object id length of {self.id_length} characters")
 
     def check_source(self) -> str:
         """The source is the full id of a commit of the private line, not the release; its tree."""
@@ -369,18 +372,20 @@ class Release:
               flush=True)
         _, data = self.source_blob(SCOPE_GATE)
         git_dir = self.text("rev-parse", "--absolute-git-dir")
-        with tempfile.TemporaryDirectory(prefix="public-release-", dir=self.args.temp_parent) as tmp:
-            gate = Path(tmp) / SCOPE_GATE
-            gate.parent.mkdir(parents=True)
-            gate.write_bytes(data)
-            env = dict(os.environ, GIT_DIR=git_dir, GIT_NO_REPLACE_OBJECTS="1")
-            env.pop("GIT_WORK_TREE", None)
-            try:
+        result = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="public-release-", dir=self.args.temp_parent) as tmp:
+                gate = Path(tmp) / SCOPE_GATE
+                gate.parent.mkdir(parents=True)
+                gate.write_bytes(data)
+                env = dict(os.environ, GIT_DIR=git_dir, GIT_NO_REPLACE_OBJECTS="1")
+                env.pop("GIT_WORK_TREE", None)
                 result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-B", str(gate),
                                          "--rev", release], cwd=tmp, env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
-            except OSError as error:
-                raise Refusal(f"the scope gate could not be started ({error})")
+        except OSError as error:
+            if result is None:
+                raise Refusal(f"the scope gate could not be started ({error})") from error
         said = result.stdout.decode("utf-8", "replace")
         sys.stdout.write(said)
         sys.stdout.flush()
@@ -445,6 +450,12 @@ class Release:
             print(f"{kind}: {value}{readable_date(value)}")
         print(f"message: {self.message.strip()}")
 
+    def _rollback_ref(self, release: str) -> bool:
+        try:
+            return self.git("update-ref", "-d", self.ref, release, ok=(0, 1, 128)).returncode == 0
+        except Exception:  # noqa: BLE001 - rollback failure must never mask the triggering error
+            return False
+
     # -- step one ------------------------------------------------------------------------------
 
     def prepare(self) -> int:
@@ -473,11 +484,18 @@ class Release:
             self.secret_scan(release)
             warning = self.warning()
         except Refusal as refusal:
-            gone = self.git("update-ref", "-d", self.ref, release, ok=(0, 1, 128)).returncode == 0  # guard: a failed release is removed
-            if gone:
+            if self._rollback_ref(release):  # guard: a failed release is removed
                 raise Refusal(f"{refusal}. The release branch this run made was removed again", "kept")
             raise Refusal(f"{refusal}. The release branch {self.branch} this run made could not "
                           f"be removed: remove it with git branch -D {self.branch}", "left")
+        except BaseException:
+            if not self._rollback_ref(release):
+                try:
+                    print(f"WARNING: the release branch {self.branch} this run made could not be "
+                          f"removed: remove it with git branch -D {self.branch}", file=sys.stderr, flush=True)
+                except OSError:
+                    pass
+            raise
         self.describe(release, tree, files, header)
         command = ["python", "-I", SELF_PATH, "check", self.source, "--confirm",
                    release[:self.args.confirm_length], *self.options_of()]

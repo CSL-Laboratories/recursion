@@ -389,7 +389,7 @@ def _check_unlisted(listed: dict, folders: set[str], get_entries) -> None:
         rel = pending.popleft()
         for name, is_folder in get_entries(rel):
             child = rel + "/" + name if rel else name
-            if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+            if child in listed or (not rel and name in PACKAGE_ENVELOPE and not is_folder):
                 continue
             if child in folders and is_folder:
                 pending.append(child)
@@ -516,7 +516,7 @@ def _verify_package(directory: Path | int | _Win32PackageSnapshot, files: tuple,
             out: list[tuple[str, bool]] = []
             for name in names:
                 child = rel + "/" + name if rel else name
-                if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+                if child in listed:
                     out.append((name, False))
                     continue
                 try:

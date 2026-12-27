@@ -253,12 +253,14 @@ def failed_run(read, repo, number, state, run_id, attempt, workflow_id, default_
     steps = job.get("steps") or []
     context = [s for s in steps if s.get("name") == CONTEXT_PREFIX + key["head"] + ":" + key["fingerprint"]]
     action = [s for s in steps if s.get("name") == f"Run {ACTION_USES}"]
-    action_failed = len(action) == 1 and (action[0].get("conclusion") in FAILURES or (
+    ctx_num = context[0].get("number") if len(context) == 1 else None
+    act_num = action[0].get("number") if len(action) == 1 else None
+    if type(ctx_num) is not int or type(act_num) is not int or not 0 < ctx_num < act_num:
+        return None
+    action_failed = action[0].get("conclusion") in FAILURES or (
         action[0].get("conclusion") == "cancelled" and job.get("conclusion") == "timed_out"
-        and run.get("conclusion") == "timed_out"))
-    if (len(context) != 1 or context[0].get("conclusion") != "success"
-            or not action_failed
-            or context[0].get("number", 0) >= action[0].get("number", 0)):
+        and run.get("conclusion") == "timed_out")
+    if context[0].get("conclusion") != "success" or not action_failed:
         return None
     return f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}#job-{job['id']}"
 

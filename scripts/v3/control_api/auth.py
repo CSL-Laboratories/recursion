@@ -65,10 +65,11 @@ class TokenRegistry:
     def issue(self, principal_id: str, tenant: str, scopes: frozenset[str] | set[str]) -> str:
         """Mint a token for one principal. The token is returned once and not stored."""
 
-        if not _IDENT.match(principal_id or "") or not _IDENT.match(tenant or ""):
+        if (type(principal_id) is not str or type(tenant) is not str
+                or not _IDENT.match(principal_id) or not _IDENT.match(tenant)):
             raise ValueError("principal_id and tenant must be short identifiers")
         granted = frozenset(scopes)
-        if not granted or not granted <= SCOPES:
+        if not granted or any(type(scope) is not str for scope in granted) or not granted <= SCOPES:
             raise ValueError("scopes must be a non-empty subset of the closed scope set")
         token = secrets.token_urlsafe(32)
         principal = Principal(principal_id, tenant, granted)

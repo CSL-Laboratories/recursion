@@ -41,6 +41,7 @@ import decimal
 import datetime
 import hashlib
 import json
+import math
 import re
 import threading
 from pathlib import Path
@@ -115,7 +116,7 @@ def read_strict(text: str):
                 raise Refused("integer_out_of_range")
             return int(exact)
         value = float(token)
-        if value != value or value in (float("inf"), float("-inf")):
+        if not math.isfinite(value):
             raise Refused("integer_out_of_range" if exact is None else "number_out_of_range")
         if value.is_integer():
             if abs(value) > MAX_INT:
@@ -139,14 +140,10 @@ def read_strict(text: str):
 
 
 def check_value(value, depth: int = 0) -> None:
-    """Refuse a value that ``read_strict`` could not have produced (a record can hold one all the same).
-
-    A number is judged by its VALUE, not by its type in this language: an integral value outside the
-    exact range is refused whether it arrives as a whole number or as a float.
-    """
+    """Apply the strict JSON profile to a held value, including integer bounds on integral floats."""
     if depth > MAX_DEPTH:
         raise Refused("too_deep")
-    if value is None or isinstance(value, bool):
+    if value is None or type(value) is bool:
         return
     if isinstance(value, str):
         try:
@@ -157,14 +154,14 @@ def check_value(value, depth: int = 0) -> None:
         if not -MAX_INT <= value <= MAX_INT:
             raise Refused("integer_out_of_range")
     elif type(value) is float:
-        if value != value or value in (float("inf"), float("-inf")):
+        if not math.isfinite(value):
             raise Refused("number_out_of_range")
         if value.is_integer() and abs(value) > MAX_INT:
             raise Refused("integer_out_of_range")
-    elif isinstance(value, list):
+    elif type(value) is list:
         for item in value:
             check_value(item, depth + 1)
-    elif isinstance(value, dict):
+    elif type(value) is dict:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise Refused("not_a_json_value")
@@ -213,6 +210,10 @@ def number_text(number) -> str:
     """A number as ECMAScript writes it (RFC 8785, section 3.2.2.3): ``1.0`` is ``1``, ``1e-7`` is ``1e-7``."""
     if type(number) is int:
         return str(number)
+    if type(number) is not float:
+        raise Refused("not_a_json_value")
+    if not math.isfinite(number):
+        raise Refused("number_out_of_range")
     if number == 0:
         return "0"                                  # and so is minus zero
     sign = "-" if number < 0 else ""
@@ -289,17 +290,15 @@ def text_of(value, display: bool = False) -> str:
     """
     if value is None:
         return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
+    if type(value) is bool:
+        return "true" if value else "false"
     if type(value) in (int, float):
         return number_text(value)
     if isinstance(value, str):
         return _string_text(value, display)
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         return "[" + ",".join(text_of(item, display) for item in value) + "]"
-    if isinstance(value, dict):
+    if type(value) is dict:
         keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
         return "{" + ",".join(_string_text(key, display) + ":" + text_of(value[key], display) for key in keys) + "}"
     raise Refused("not_a_json_value")

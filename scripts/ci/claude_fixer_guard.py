@@ -193,18 +193,22 @@ def execution_reason(path, outcome):
         results = [r for r in items if isinstance(r, dict) and r.get("type") == "result"]
         if not results:
             return fallback
+        reasons = set()
         for result in results:
             turns = result.get("num_turns")
             if (type(turns) is int and turns > 30) or result.get("subtype") == "error_max_turns":
-                return "turn-limit"
+                reasons.add("turn-limit")
             if result.get("permission_denials"):
-                return "command-denied"
+                reasons.add("command-denied")
             if type(turns) is not int or turns < 0:
-                return fallback
+                reasons.add(fallback)
             if result.get("is_error") or result.get("subtype") != "success":
-                return "model-error"
+                reasons.add("model-error")
+        for reason in ("turn-limit", "command-denied", fallback, "model-error"):
+            if reason in reasons:
+                return reason
         return "model-completed" if outcome == "success" else fallback
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return fallback
 
 

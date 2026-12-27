@@ -705,7 +705,6 @@ def log_leaf(manifest: bytes, publisher_envelope: bytes) -> bytes:
 @dataclass(frozen=True, slots=True)
 class TrustPolicy:
     """The host's anchors. Every key part is distinct across every role."""
-
     log_id: str
     publishers: tuple[HybridKey, ...]
     revoker: HybridKey
@@ -719,10 +718,11 @@ class TrustPolicy:
             raise Refused("trust_policy_invalid", "publishers")
         if type(self.witnesses) is not tuple or not 2 <= len(self.witnesses) <= MAX_WITNESSES:
             raise Refused("trust_policy_invalid", "witnesses")
-        if type(self.quorum) is not int or not 2 * self.quorum > len(self.witnesses) or self.quorum > len(
-                self.witnesses):
+        if type(self.quorum) is not int or not len(self.witnesses) // 2 < self.quorum <= len(self.witnesses):
             raise Refused("trust_policy_invalid", "quorum must be a majority of the witnesses")
         _count(self.max_age_s, 1, "trust_policy_invalid")
+        if self.max_age_s > timedelta.max.days * 86_400:
+            raise Refused("trust_policy_invalid", "max_age_s")
         keys = (*self.publishers, self.revoker, *self.witnesses)
         if any(type(key) is not HybridKey for key in keys):
             raise Refused("trust_policy_invalid", "keys")

@@ -32,23 +32,19 @@ def _retain_detached(air, board, candidates):
 
     with board._lock:
         # A detached airlock cannot recheck these rows on an outer rollback.
-        if board._depth:
+        cutoff = None
+        if board._depth and board.conn.in_transaction:
             outer_inserted = {k for f in board._undo for op, k, *_ in f if op == "inserted"}
             outer_taints = sum(1 for f in board._undo for op, *_ in f if op == "db_taint")
             if outer_taints:
-                cutoff = 0
                 with suppress(sqlite3.Error):
                     row = board.conn.execute(
                         "SELECT taint_id FROM bb_taint ORDER BY taint_id DESC LIMIT 1 OFFSET ?",
                         (outer_taints,),
                     ).fetchone()
-                    if row is not None:
-                        cutoff = row[0]
-            else:
-                cutoff = None
+                    cutoff = row[0] if row is not None else 0
         else:
             outer_inserted = set()
-            cutoff = None
         masks = {}
 
         def committed(item):
@@ -83,7 +79,8 @@ def _retain_detached(air, board, candidates):
                 continue
             air._contexts.setdefault(agent, set()).update(kept_items)
             old = air._sticky.get(agent, 0)
-            if mask & ~old or agent not in air._discovered:
+            added_new = bool(mask & ~old) or agent not in air._discovered
+            if added_new:
                 if type(ts) is not int:
                     with suppress(Exception):
                         ts = air._clock()
@@ -92,7 +89,7 @@ def _retain_detached(air, board, candidates):
                     air._discovered[agent] = ts
             if agent in air._discovered and (deferred := getattr(air, "_deferred", None)):
                 _note_deferred(deferred, air._sticky, agent, mask)
-                _note_deferred(deferred, air._discovered, agent)
+                _note_deferred(deferred, air._discovered, agent, None if added_new else 0)
 
 
 def _shared_stores(air):
@@ -116,6 +113,11 @@ def _propagate_deferred(air, events, owner=None):
                 # Even a committed quarantine is external state, independent of the sibling's row ids.
                 for frame in active.values():
                     frame.append(("state", None, store, agent, None, added))
+        elif op == "discovered_keep":
+            if air._deferred:
+                _note_deferred(air._deferred, air._discovered, key, 0)
+            for frame in active.values():
+                frame.append(("discovered_keep", key))
         elif op in ("context", "quarantine_context", "context_keep") and args[0] is not None:
             item = args[0]
             if air._deferred:
@@ -132,8 +134,11 @@ def _propagate_post(air, post):
             events.append(("context_keep", *key))
         else:
             store = stores[store_id]
-            added = value if store is air._sticky else None
-            events.append(("state", None, store, key, None, added))
+            if store is air._discovered and value == 0:
+                events.append(("discovered_keep", key))
+            else:
+                added = value if store is air._sticky else None
+                events.append(("state", None, store, key, None, added))
     _propagate_deferred(air, events)
 
 
@@ -163,8 +168,9 @@ def _restore_value(store, agent, old, added, kept):
         store.pop(agent, None)
     elif added is not None:
         dict.__setitem__(store, agent, (old or 0) | (kept or 0))
-    elif kept is None:
-        dict.__setitem__(store, agent, old)
+    elif not kept:
+        if old is not None:
+            dict.__setitem__(store, agent, old)
 
 
 def _restore_frame(board, frame, air, keep=None):
@@ -197,6 +203,9 @@ def _restore_frame(board, frame, air, keep=None):
         op, key, *args = frame[i]
         if op == "context_keep":
             keep[id(air._contexts), (key, args[0])] = 1
+            retained.append(frame[i])
+        elif op == "discovered_keep":
+            keep.setdefault((id(air._discovered), key), 0)
             retained.append(frame[i])
         elif op == "quarantine_context":
             item, existed = args
@@ -235,7 +244,7 @@ def _restore_frame(board, frame, air, keep=None):
             slot = id(store), agent
             if key is not _QUARANTINE_WRITE and not isinstance(key, tuple) and i < writes.get(key, len(frame)):
                 # Preserve even an external reassertion of a provisional bit.
-                keep[slot] = keep.get(slot, 0) | (added or 0)
+                keep[slot] = keep.get(slot, 0) | (1 if added is None else added)
                 retained.append(frame[i])
                 continue
             if op == "state" and isinstance(store, dict):
@@ -251,13 +260,10 @@ def _restore_frame(board, frame, air, keep=None):
                         if keep_new_ts:
                             keep[slot] = keep.get(slot, 0) | 1
                             retained.append((op, key, store, agent, old, None))
-                            _restore_value(store, agent, old, added, keep.get(slot))
                         else:
-                            # Restore the prior timestamp before protecting it from earlier frames.
-                            _restore_value(store, agent, old, added, keep.get(slot))
-                            keep[slot] = keep.get(slot, 0) | 1
-                            retained.append((op, key, store, agent, old, None))
-                        continue
+                            keep.setdefault(slot, 0)
+                            retained.append((op, key, store, agent, old, None) if board._depth > 1
+                                            else ("discovered_keep", agent))
                 elif committed and added is not None:
                     keep[slot] = keep.get(slot, 0) | committed
                     retained.append((op, key, store, agent, old, committed))

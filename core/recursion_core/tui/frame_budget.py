@@ -27,7 +27,7 @@ from __future__ import annotations
 import collections
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 SLOT_NS_120HZ = 8_333_333  # one 120 Hz slot in nanoseconds (a 60 Hz slot would be 16_666_667)
 FRAME_HZ = 120
@@ -67,6 +67,31 @@ class Work:
 
     def __init__(self, lane: str, key: object, total: int, epoch: int, run: Run) -> None:
         self.lane, self.key, self.total, self.offset, self.epoch, self.run = lane, key, total, 0, epoch, run
+
+
+class _RetiredEpochs:
+    """Live view of retired epochs. The caller holds the scheduler lock for mutations."""
+
+    __slots__ = ("_scheduler",)
+
+    def __init__(self, scheduler: FrameScheduler) -> None:
+        self._scheduler = scheduler
+
+    def __contains__(self, epoch: object) -> bool:
+        return type(epoch) is int and 1 <= epoch <= self._scheduler._retired_up_to
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(range(1, self._scheduler._retired_up_to + 1))
+
+    def __len__(self) -> int:
+        return self._scheduler._retired_up_to
+
+    def __bool__(self) -> bool:
+        return self._scheduler._retired_up_to > 0
+
+    def discard(self, epoch: object) -> None:
+        if type(epoch) is int and epoch > 0 and epoch == self._scheduler._retired_up_to:
+            self._scheduler._retired_up_to -= 1
 
 
 class FrameScheduler:
@@ -204,6 +229,10 @@ class FrameScheduler:
                 self._epochs += 1
                 self.active = self._epochs
             return self.active
+
+    @property
+    def _retired(self) -> _RetiredEpochs:
+        return _RetiredEpochs(self)
 
     def retired(self, epoch: int) -> bool:
         with self._lock:

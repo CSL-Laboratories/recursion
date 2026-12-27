@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from recursion_core.daemon_install import InstallRefused, layout, unit
+from recursion_core.gui.workspace_widgets import WorkspaceWidgets, _slot_available_ops
 from recursion_core.shown_address import _shown_plain_cached, shown_address
-from recursion_core.tui.frame_budget import FrameScheduler, INPUT_ECHO, PREFETCH, VirtualClock
+from recursion_core.tui.frame_budget import FrameScheduler, INPUT_ECHO, PREFETCH, VirtualClock, Work
 from recursion_core.tui.keymap import Keymap, key_name, load
 from recursion_core.tui.keys import KeyDecoder
 from recursion_core.tui.protocol import LIST_INCOMPLETE, list_all_runs
@@ -30,24 +31,53 @@ def race(first, second):
 
 
 class AddressTests(unittest.TestCase):
-    def test_only_clean_origins_enter_the_cache(self):
+    origin = "http://127.0.0.1:8080"
+
+    def setUp(self):
         _shown_plain_cached.cache_clear()
         self.addCleanup(_shown_plain_cached.cache_clear)
-        origin = "http://127.0.0.1:8080"
-        for url in (origin, origin + "/", "http://[::1]:8080"):
+
+    def test_only_clean_origins_enter_the_cache_by_default(self):
+        for url in (self.origin, self.origin + "/", "http://[::1]:8080"):
             for _ in range(2):
                 shown_address(url, schemes=("http",))
         cached = _shown_plain_cached.cache_info()
         self.assertEqual((cached.hits, cached.misses, cached.currsize), (3, 3, 3))
 
-        for suffix in ("/hooks/example-token", "/token/", "//", "/;param", ";param", "\\token",
-                       "\nsecond-line", "\tother", "\x00", "\n", " ", "?query", "#fragment"):
+        for suffix in ("/hooks/example-token", "/token/", "//", "/plain"):
             with self.subTest(suffix=suffix):
-                for plain_path in (False, True):
-                    shown_address(origin + suffix, schemes=("http",), plain_path=plain_path)
+                self.assertIn("<path not shown>", shown_address(self.origin + suffix, schemes=("http",)))
                 self.assertEqual(_shown_plain_cached.cache_info(), cached)
-        self.assertIn("<path not shown>", shown_address(origin + "/hooks/example-token"))
-        self.assertEqual(_shown_plain_cached.cache_info(), cached)
+
+    def test_allowed_plain_paths_hit_on_repeat(self):
+        for url in ("https://example.org/plain", "https://example.org/frame", self.origin + "/plain",
+                    "http://[::1]/a-b_c.1"):
+            with self.subTest(url=url):
+                _shown_plain_cached.cache_clear()
+                for _ in range(2):
+                    self.assertEqual(shown_address(url, schemes=("http", "https"), plain_path=True), url)
+                cached = _shown_plain_cached.cache_info()
+                self.assertEqual((cached.hits, cached.misses, cached.currsize), (1, 1, 1))
+
+    def test_hidden_parts_and_invalid_authorities_bypass_the_cache(self):
+        cached = _shown_plain_cached.cache_info()
+        for plain_path in (False, True):
+            for suffix in ("/token=secret", "/a:b", "/;param", ";param", "\\token", "/a b", "\nsecond-line",
+                           "\tother", "\x00", "\n", " ", "?query", "#fragment", "/a@b", "/%41", "/\xe9"):
+                with self.subTest(suffix=suffix, plain_path=plain_path):
+                    shown_address(self.origin + suffix, schemes=("http",), plain_path=plain_path)
+                    self.assertEqual(_shown_plain_cached.cache_info(), cached)
+            for url in (self.origin, self.origin + "/plain"):
+                with self.subTest(url=url, plain_path=plain_path):
+                    self.assertIn("<scheme not shown>", shown_address(url, plain_path=plain_path))
+                    shown_address(url, schemes=("https",), plain_path=plain_path)
+                    self.assertEqual(_shown_plain_cached.cache_info(), cached)
+            for url in ("//example.org/plain", "http:///plain", "http://user@host/plain", "http://bad!host/plain",
+                        "http://host:99999/plain", "http://host:bad/plain", "http://host:/plain",
+                        "http://[:::1]/plain", "http://[::1]extra/plain", "http://[::1]:65536/plain"):
+                with self.subTest(url=url, plain_path=plain_path):
+                    shown_address(url, schemes=("http",), plain_path=plain_path)
+                    self.assertEqual(_shown_plain_cached.cache_info(), cached)
 
 
 class ConcurrentAccessTests(unittest.TestCase):
@@ -100,6 +130,69 @@ class ConcurrentAccessTests(unittest.TestCase):
 
 
 class FrameTests(unittest.TestCase):
+    def test_widgets_compile_stop_and_resume_with_a_queued_patch(self):
+        clock = VirtualClock()
+        widgets = WorkspaceWidgets(clock=clock)
+        doc = {
+            "version": "s1.widgets/1", "scope": "#workspace",
+            "theme": {"background": "#ffffff", "text": "#1a1a1a", "large_text": "#595959",
+                      "ui": "#767676", "large_pt": 18, "large_bold": False},
+            "widgets": [{"type": "DiffAndFormCard", "id": "change", "title": "Delta", "live": "polite",
+                         "added_lines": 2, "removed_lines": 1, "reversibility": "reversible", "controls": [],
+                         "actions": [{"type": "ActionButton", "label": "Apply", "action_id": "apply",
+                                      "target": {"width": 44, "height": 44}}]}],
+        }
+        self.assertTrue(widgets.note_update())
+        first = widgets.compile(doc)
+        self.assertEqual(first["code"], "ok")
+        self.assertEqual(first["frame_budget"]["epoch"], 1)
+        self.assertEqual(widgets.stop_session(), 1)
+        self.assertEqual(widgets.compile(doc)["detail"], "STOPPED")
+        self.assertEqual(widgets.stop_session(), 1)
+        clock.advance(first["frame_budget"]["slot_ns"])
+        resumed = widgets.compile(doc, resume=True)
+        self.assertEqual(resumed["code"], "ok")
+        self.assertEqual(resumed["frame_budget"]["epoch"], 2)
+        self.assertTrue(resumed["render_patch"]["full"])
+
+    def test_widget_budget_and_stop_fence_read_the_integer_directly(self):
+        frames = FrameScheduler(clock=VirtualClock(), budget_ops=10)
+        with patch.object(FrameScheduler, "_retired", None):
+            self.assertIsNone(WorkspaceWidgets._retired_epoch_of(frames))
+            frames.stop()
+            frames.resume()
+            self.assertEqual(WorkspaceWidgets._retired_epoch_of(frames), 1)
+            # Simulate stale work alongside a live offer and the already charged viewport patch.
+            with frames._lock:
+                frames._lanes[INPUT_ECHO].append(Work(INPUT_ECHO, "stale", 5, 1, Mock()))
+            self.assertTrue(frames.offer(INPUT_ECHO, "live", 3, Mock()))
+            self.assertTrue(frames.note_token())
+            self.assertEqual(_slot_available_ops(frames), 7)
+
+    def test_retired_view_tracks_epochs_without_storing_them(self):
+        frames = FrameScheduler(clock=VirtualClock())
+        retired = frames._retired
+        self.assertFalse(retired)
+        self.assertEqual(list(retired), [])
+        frames.stop()
+        frames.resume()
+        frames.stop()
+        self.assertTrue(retired)
+        self.assertEqual(len(retired), 2)
+        self.assertEqual(list(retired), [1, 2])
+        for epoch in (1, 2):
+            self.assertIn(epoch, retired)
+        for epoch in (0, True, 2.0, 3):
+            self.assertNotIn(epoch, retired)
+        with frames._lock:
+            for epoch in (1, 2.0, 3):
+                retired.discard(epoch)
+            self.assertEqual(list(retired), [1, 2])
+            retired.discard(2)
+            self.assertEqual(list(frames._retired), [1])
+        self.assertNotIn("_retired", vars(frames))
+        self.assertIs(type(frames._retired_up_to), int)
+
     def test_failed_callback_preserves_spent_ops_and_patch_count(self):
         clock = VirtualClock()
         frames = FrameScheduler(clock=clock, budget_ops=5)

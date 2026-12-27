@@ -77,6 +77,8 @@ _UNREADABLE = "<an address that could not be read; the address is not shown>"
 # chooses.
 _PLAIN_PATH = frozenset(string.ascii_letters + string.digits + "/-_.")
 _PLAIN_NAME = frozenset(string.ascii_letters + string.digits + "-_.")
+_ASCII_LETTERS = frozenset(string.ascii_letters)
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
 _IPV6 = frozenset(string.hexdigits + ":.")
 # Where an authority starts: ``scheme://`` or ``//`` at the front of the text.
 _AUTHORITY_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
@@ -140,6 +142,33 @@ def holds_sign_in(value: object) -> bool:
         return True
 
 
+def _cacheable_authority(authority: str) -> bool:
+    """Check the entire authority of a short ASCII URL before retaining it as a cache key."""
+    if not authority:
+        return False
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end <= 1 or not _IPV6.issuperset(authority[1:end]):
+            return False
+        try:
+            ipaddress.IPv6Address(authority[1:end])
+        except ValueError:
+            return False
+        rest = authority[end + 1:]
+        if not rest:
+            return True
+        if not rest.startswith(":"):
+            return False
+        port = rest[1:]
+    else:
+        host, colon, port = authority.partition(":")
+        if not host or not _PLAIN_NAME.issuperset(host):
+            return False
+        if not colon:
+            return True
+    return port.isascii() and port.isdigit() and int(port) <= 65535
+
+
 @lru_cache(maxsize=512)
 def _shown_plain_cached(text: str, schemes: tuple[str, ...] | None, plain_path: bool) -> str:
     return _shown(text, schemes, plain_path)
@@ -155,15 +184,14 @@ def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_
     try:
         schemes_t = None if schemes is None else tuple(schemes)
         pp = plain_path is True
-        if (type(value) is str and len(value) <= 256 and value.isascii()
-                and "@" not in value and "?" not in value and "#" not in value and "%" not in value
-                and "\\" not in value and ";" not in value and not _odd(value)
-                and (schemes_t is None or all(type(s) is str for s in schemes_t))):
-            # Cache keys keep the original text, even when the shown form hides the path.
-            front = _AUTHORITY_START.match(value)
-            if front:
-                authority = value[front.end():].removesuffix("/")
-                if authority and "/" not in authority:
+        if (type(value) is str and len(value) <= 256 and schemes_t is not None
+                and all(type(s) is str for s in schemes_t)):
+            # Keys retain the original text. Only cache allowed origins and explicitly shown paths.
+            scheme, sep, rest = value.partition("://")
+            if (sep and scheme and scheme[0] in _ASCII_LETTERS and _SCHEME_CHARS.issuperset(scheme)
+                    and scheme.lower() in schemes_t):
+                authority, _, tail = rest.partition("/")
+                if _cacheable_authority(authority) and (not tail or (pp and _PLAIN_PATH.issuperset(tail))):
                     return _shown_plain_cached(value, schemes_t, pp)
         return _shown(value, schemes_t, pp)
     except Exception:  # never raises: an odd value is described, never shown

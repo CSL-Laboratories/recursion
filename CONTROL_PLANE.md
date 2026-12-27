@@ -1,4 +1,4 @@
-# Governance — Recursion
+# Governance - Recursion
 
 Adopted 2026-09-28; authority split amended 2026-10-16 under D-041; developer-approved
 receipts added 2026-10-21 under D-043; research-vault alignment added 2026-10-25 under D-044.
@@ -107,7 +107,7 @@ Individual authority above is limited to that developer's own accounts. Destruct
 outside that scope still require Lucas's explicit approval; no additional authority over
 shared or company resources is delegated.
 
-### Coding agents — bounded executors
+### Coding agents - bounded executors
 
 An agent receives one task, one repository/worktree, explicit allowed paths, explicit
 non-goals and one machine-checkable acceptance gate. It works inside that boundary. It does not
@@ -151,7 +151,7 @@ than the implementer.
    company-server deployment requires Lucas. pr-lint matches `CSL-[0-9]+`
    case-sensitively, so a lowercase branch name alone does not pass. The `CSL-N` key in
    the PR title satisfies the check.
-2. Every task has a parent goal and a machine-checkable gate. No gate, no work — it escalates.
+2. Every task has a parent goal and a machine-checkable gate. A task without a gate escalates.
 3. Generated output without independent verification is not progress.
 4. No secrets in tracked files, logs or notifications.
 5. Live provider/game/host actions, spending, quota resets and credential use are human-gated.
@@ -176,9 +176,10 @@ a named human reviewer. Fixtures come from the CSL-117 brief's Option B (comment
 `f2506e97-51a7-42ee-a82b-39e089f7e7de`), which that ruling adopted; the word is not
 in the ruling sentence itself. Checked on this tree, those paths are the globs
 `scripts/ci/**` and `scripts/tests/**/fixtures/**`, plus `tools/ci_gate.py`, the
-file that sets `TEST_GLOBS`, `TEST_EXCLUDE` and `REQUIRED_SUITE_TESTS`. This tree
-has no `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini` or `conftest.py`,
-so those names are not added. Whether fixtures under `experiments/` are covered
+file that sets `TEST_GLOBS`, `TEST_EXCLUDE` and `REQUIRED_SUITE_TESTS`. The root
+`pyproject.toml` holds package metadata. It does not set those test lists. The tree has no
+`pytest.ini`, `setup.cfg`, `tox.ini` or `conftest.py`. The protected paths stay the same.
+Whether fixtures under `experiments/` are covered
 is open and is not decided here. The existing admitted scope, and keeping
 implementation and activation separate, are limits from the 2026-10-17 authoring
 approval (comment `58641114-aa3c-4f8f-8630-a089b19f8ea3`), not from the ruling.
@@ -194,8 +195,8 @@ does not count.
 Only in a reviewed authoring session a founder explicitly approves, on a review branch.
 New decision records go to [CSL-Laboratories/csl-research](https://github.com/CSL-Laboratories/csl-research)
 through a PR there; this repository only links. `state/DECISIONS.md`, now in csl-research
-history, is a frozen legacy log through D-044. Superseding an entry preserves the reason it was believed — a ruled-out
-approach without its reason is a dead-end waiting to be rediscovered.
+history, is a frozen legacy log through D-044. Superseding an entry preserves the reason it was
+believed so that a later reader can tell why an approach was ruled out.
 
 D-041 records the source decisions and approval for the authority-split amendment, D-043 records
 the developer-approved receipt exception, D-044 records this research-vault alignment, and

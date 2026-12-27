@@ -54,9 +54,13 @@ def _read_entries(data: bytes) -> dict:
             raise VerifyError("bundle_entries")
         entries = {}
         for info in infos:
-            if info.is_dir() or info.compress_type != zipfile.ZIP_STORED or info.file_size > MAX_ENTRY_BYTES:
+            if (info.is_dir() or info.compress_type != zipfile.ZIP_STORED or info.flag_bits
+                    or info.compress_size != info.file_size or info.file_size > MAX_ENTRY_BYTES):
                 raise VerifyError("bundle_entry_kind")
             entries[info.filename] = archive.read(info)
+    # The stored encoding is deterministic, including the local headers and end record.
+    if data != bundle.zip_bytes(entries):
+        raise VerifyError("bundle_not_canonical")
     return entries
 
 
@@ -154,9 +158,10 @@ def _verify(data: bytes, key: bytes, key_id) -> dict:
         raise VerifyError(f"audit:{err}") from None
     root = receipt_mod.merkle_root(receipts)
     merkle = _json(entries["merkle.json"], "merkle_json")
-    if merkle != {"leaf_count": len(receipts), "root": root}:
+    if merkle != {"leaf_count": len(receipts), "root": root} or type(merkle["leaf_count"]) is not int:
         raise VerifyError("merkle_root")
-    if manifest["merkle_root"] != root or manifest["leaf_count"] != len(receipts):
+    if (manifest["merkle_root"] != root or type(manifest["leaf_count"]) is not int
+            or manifest["leaf_count"] != len(receipts)):
         raise VerifyError("manifest_merkle_root")
     try:
         replayed = bundle.build_tables(plan, receipts)
@@ -171,6 +176,16 @@ def _verify(data: bytes, key: bytes, key_id) -> dict:
             "competition_frozen_sha256": manifest["competition_frozen_sha256"]}
 
 
+def _read_file(path: Path, limit: int, kind: str) -> bytes:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise VerifyError(kind + "_not_regular")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise VerifyError(kind + "_size")
+    return data
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m eval.scorecard.verify_bundle",
                                      description="Verify a scorecard bundle offline.")
@@ -181,9 +196,9 @@ def main(argv=None) -> int:
     parser.add_argument("--key-id", default=register.EXAMPLE_KEY_ID)
     args = parser.parse_args(argv)
     try:
-        key = register.EXAMPLE_FIXTURE_KEY if args.fixture_key else Path(args.key_file).read_bytes()
-        with Path(args.bundle).open("rb") as stream:
-            data = stream.read(MAX_BUNDLE_BYTES + 1)
+        key = (register.EXAMPLE_FIXTURE_KEY if args.fixture_key
+               else _read_file(Path(args.key_file), MAX_ENTRY_BYTES, "key"))
+        data = _read_file(Path(args.bundle), MAX_BUNDLE_BYTES, "bundle")
         report = verify(data, key, args.key_id)
     except (VerifyError, OSError) as err:
         print(f"REFUSED {err}")

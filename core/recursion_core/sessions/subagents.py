@@ -341,8 +341,9 @@ class CrossFamilyOrchestrator:
                 if final.status == "stopped":
                     stopped_ids.append(sub.subagent_id)
             else:
-                self.store.mark_subagent_stopping(sub.subagent_id)
-                pending_ids.append(sub.subagent_id)
+                final = self.store.mark_subagent_stopping(sub.subagent_id)
+                if final.status == "stopping":
+                    pending_ids.append(sub.subagent_id)
         return stopped_ids, pending_ids
 
     def stop_thread(self, thread_id: str) -> dict[str, Any]:
@@ -513,13 +514,14 @@ class CrossFamilyOrchestrator:
                             if confirmed:
                                 rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
                             else:
-                                rec = self.store.mark_subagent_stopping(rec.subagent_id)
+                                rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
                     else:
                         status = launched.get("status")
                         if status in TERMINAL_SUBAGENT_STATUSES:
                             rec = self.store.complete_subagent(
                                 rec.subagent_id, status=status,
                                 result=launched.get("result"), error=launched.get("error"),
+                                allow_from_stopping=(status != "completed"),
                             )
                         elif launched.get("unconfirmed"):
                             spawn_unconfirmed = True
@@ -527,7 +529,7 @@ class CrossFamilyOrchestrator:
                             spawn_detail = sd if type(sd) is str and sd else "start_unconfirmed"
                         elif status is None and "result" in launched and not launched.get("async"):
                             rec = self.store.complete_subagent(
-                                rec.subagent_id, status="completed", result=launched.get("result"),
+                                rec.subagent_id, status="completed", result=launched.get("result"), allow_from_stopping=False,
                             )
             handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
             rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)

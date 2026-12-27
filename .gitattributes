@@ -16,6 +16,10 @@ tools/check_public_scope.py text eol=lf
 # so a checkout with core.autocrlf=true writes them as committed.
 desktop/tests/e2e/** text eol=lf
 
+# The UI timeout regression checks the runner and CDP driver as raw ASCII LF.
+tools/run_root_test_ui.mjs text eol=lf
+desktop/tests/_cdp_driver.mjs text eol=lf
+
 # Agent instruction and governance docs are pinned LF-only ASCII by tools/test_agent_docs_budget.py,
 # so a checkout with core.autocrlf=true writes them as committed.
 AGENTS.md text eol=lf

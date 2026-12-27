@@ -134,28 +134,19 @@ def parse_computer_use_config(raw: Any) -> ComputerUseConfig:
 
     if not isinstance(raw, Mapping):
         raise ValueError("mcp_config_invalid: computer_use must be an object")
-    bad_keys = [k for k in raw if type(k) is not str or k not in _COMPUTER_USE_KEYS]
+    try:
+        snapshot = dict(raw)
+    except (KeyError, RuntimeError):
+        raise ValueError("mcp_config_invalid: computer_use changed during read") from None
+    bad_keys = [k for k in snapshot if type(k) is not str or k not in _COMPUTER_USE_KEYS]
     if bad_keys:
         raise ValueError(
             "mcp_config_invalid: unsupported computer_use field(s): "
             + ", ".join(sorted(repr(k) for k in bad_keys))
         )
     return ComputerUseConfig(
-        enabled=_check_bool(raw["enabled"], "enabled") if "enabled" in raw else False,
-        allow_observe=_check_bool(raw["allow_observe"], "allow_observe") if "allow_observe" in raw else False,
-        max_steps=_check_int(raw["max_steps"], "max_steps", 1, _MAX_STEPS_LIMIT) if "max_steps" in raw else 200,
-        max_actions_per_minute=(
-            _check_int(raw["max_actions_per_minute"], "max_actions_per_minute", 1, _MAX_ACTIONS_PER_MINUTE_LIMIT)
-            if "max_actions_per_minute" in raw
-            else 60
-        ),
-        timeout_s=_check_timeout(raw["timeout_s"]) if "timeout_s" in raw else 5.0,
-        width=_check_int(raw["width"], "width", 1, MAX_SCREEN_DIM) if "width" in raw else 1920,
-        height=_check_int(raw["height"], "height", 1, MAX_SCREEN_DIM) if "height" in raw else 1080,
-        connection=(
-            validate_connection_id(raw["connection"]) if "connection" in raw else COMPUTER_USE_CONNECTION
-        ),
-        explicit_bounds=("width" in raw or "height" in raw),
+        **snapshot,
+        explicit_bounds=("width" in snapshot or "height" in snapshot),
     )
 
 
@@ -187,7 +178,8 @@ def _win32_owner_safe_dacl(sddl: str | None, allowed_owners: frozenset[str]) -> 
         return False
     # A token's default owner can be a group. Never trust grants to broad groups.
     broad = {"WD", "S-1-1-0", "BU", "S-1-5-32-545", "AU", "S-1-5-11",
-             "IU", "S-1-5-4", "AN", "S-1-5-7"}
+             "IU", "S-1-5-4", "AN", "S-1-5-7", "BG", "S-1-5-32-546",
+             "NU", "S-1-5-2", "AC", "S-1-15-2-1", "S-1-15-2-2"}
     trusted = (allowed_owners - broad) | {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA", "OW", "S-1-3-4"}
     body = section[1]
     pos = 0
@@ -320,17 +312,26 @@ def _is_native_win32() -> bool:
     return is_native_win32()
 
 
+def _check_posix_config(info: os.stat_result, uid: int) -> None:
+    if info.st_nlink != 1:
+        raise ValueError("mcp_config_untrusted: hard_linked")
+    if info.st_uid != uid or (info.st_mode & 0o077) != 0:
+        raise ValueError("mcp_config_untrusted: config must be owner-only mode 0600")
+
+
 def read_trusted_config_bytes(path: str, *, max_bytes: int = MAX_CONFIG_BYTES) -> bytes:
     """Read an absolute, non-symlink, owner-only regular config file up to ``max_bytes``."""
-    if not os.path.isabs(path):
+    if type(path) is not str or not path or "\x00" in path or not os.path.isabs(path):
         raise ValueError("mcp_config_untrusted: config path must be absolute")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("mcp_config_invalid: max_bytes must be a non-negative integer")
+    uid = None
     if hasattr(os, "geteuid"):
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
         uid = os.geteuid()
-        if info.st_uid != uid or (info.st_mode & 0o077) != 0:
-            raise ValueError("mcp_config_untrusted: config must be owner-only mode 0600")
+        _check_posix_config(info, uid)
         pinfo = os.lstat(os.path.dirname(path))
         if stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode):
             raise ValueError("mcp_config_untrusted: config parent must be a real directory")
@@ -354,6 +355,8 @@ def read_trusted_config_bytes(path: str, *, max_bytes: int = MAX_CONFIG_BYTES) -
         finfo = os.fstat(fd)
         if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
             raise ValueError("mcp_config_untrusted: config file changed during open")
+        if uid is not None:
+            _check_posix_config(finfo, uid)
         if finfo.st_size > max_bytes:
             raise ValueError(f"mcp_config_invalid: config exceeds {max_bytes} bytes")
         with os.fdopen(fd, "rb") as handle:
@@ -394,7 +397,7 @@ def load_extensions_doc(
             parse_constant=_reject_const,
             object_pairs_hook=_unique_object_pairs,
         )
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"mcp_config_invalid: {exc}") from None
     if type(doc) is not dict or set(doc) - CONFIG_TOP_KEYS:
         raise ValueError("mcp_config_invalid: root must be an object with schema/servers/computer_use")

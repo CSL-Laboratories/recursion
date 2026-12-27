@@ -11,8 +11,8 @@ the program name of an MCP command. Each passes this rule first:
 * a server name or a program name has the shape letters, digits, ``. _ -``, 64
   characters at most;
 * a value is withheld whatever its field when it is key-shaped (``credential_shaped``):
-  it starts with a known credential prefix, or a part of it between ``/ : @ ? # & = ,``
-  or a space is 20 characters or more and starts with one, or it holds an AWS access key
+  it starts with a known credential prefix, or a part between separators, quotes or
+  brackets is 20 characters or more and starts with one, or it holds an AWS access key
   id (``AKIA`` or ``ASIA`` and 16 capitals or digits, compared with case, anywhere in the
   value), or it holds a random run.
 
@@ -57,7 +57,7 @@ SANDBOX_WORDS = frozenset({"read-only", "workspace-write", "danger-full-access"}
 _MODEL_SHAPE = re.compile(r"[A-Za-z0-9._:/-]{1,64}")
 _NAME_SHAPE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _MIN_SHARED = 4
-_PARTS = re.compile(r"[/:@?#&=,\s]+")
+_PARTS = re.compile(r"""[/:@?#&=,;\s"'()\[\]{}<>]+""")
 _MIN_PART = 20
 _TOKEN = re.compile(r"[A-Za-z0-9_.+/=-]{20,}")
 _RUN = re.compile(r"[A-Za-z0-9]{10,}")
@@ -66,6 +66,8 @@ _WORD_MEAN = 4
 
 
 def credential_shaped(value: str) -> bool:
+    if type(value) is not str:
+        return True
     folded = value.lower()
     if folded.startswith(CREDENTIAL_PREFIXES) or _AWS_KEY_ID.search(value):
         return True
@@ -78,6 +80,8 @@ def credential_shaped(value: str) -> bool:
 def random_shaped(value: str) -> bool:
     """True when a token of 20 or more characters holds a run whose class runs average under 4."""
 
+    if type(value) is not str:
+        return True
     for token in _TOKEN.finditer(value):
         for run in _RUN.finditer(token.group()):
             text = run.group()
@@ -92,7 +96,7 @@ def model_allowed(value: str, others) -> bool:
     if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value):
         return False
     for other in others:
-        if len(other) >= _MIN_SHARED and other in value:
+        if type(other) is str and len(other) >= _MIN_SHARED and other in value:
             return False
     return True
 

@@ -107,10 +107,10 @@ def _home_from(environ) -> str:
 
 
 def _require_home(home) -> None:
-    if type(home) is not str or not os.path.isabs(home):
+    if type(home) is not str or len(home) > _PATH_CAP or "\x00" in home or not os.path.isabs(home):
         raise ImportRefused(
             "home_unknown",
-            "HOME is not an absolute path, so no tool setup was read",
+            "HOME is not a usable absolute path, so no tool setup was read",
         )
 
 
@@ -170,11 +170,24 @@ def _read_bytes(path: str, home: str, denied_ids: set) -> bytes:
     )
 
 
+def _no_repeats(pairs: list[tuple[str, object]]) -> dict:
+    found: dict = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError("repeated key")
+        found[key] = value
+    return found
+
+
+def _no_constant(_name: str) -> None:
+    raise ValueError("NaN and Infinity are not JSON values")
+
+
 def _parse(data: bytes, kind: str):
     try:
         text = data.decode("utf-8")
         if kind == "json":
-            parsed = json.loads(text)
+            parsed = json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
         elif kind == "toml":
             parsed = tomllib.loads(text)
         else:
@@ -246,7 +259,7 @@ def _tainted(text: str, secrets: set) -> bool:
 def _folder_path(key: str) -> bool:
     if not key.startswith("/") or len(key) > _PATH_CAP:
         return False
-    return "\n" not in key and "\r" not in key and "\x00" not in key
+    return not any(ord(char) < 0x20 or ord(char) == 0x7F for char in key)
 
 
 def _is_sealed_claude_json(path: str) -> bool:
@@ -278,18 +291,16 @@ def _denied_ids(home: str) -> set:
     found = set()
     if type(home) is not str or not home:
         return found
-    for path in denied_paths(home):
+    sealed = os.path.join(home, ".claude.json")
+    for path in (*denied_paths(home), sealed):
         try:
             info = os.lstat(path)
+            found.add((info.st_dev, info.st_ino))
+            if stat.S_ISLNK(info.st_mode):
+                target = os.stat(path)
+                found.add((target.st_dev, target.st_ino))
         except OSError:
             continue
-        found.add((info.st_dev, info.st_ino))
-    sealed = os.path.join(home, ".claude.json")
-    try:
-        info = os.lstat(sealed)
-    except OSError:
-        return found
-    found.add((info.st_dev, info.st_ino))
     return found
 
 

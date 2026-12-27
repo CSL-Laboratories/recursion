@@ -126,9 +126,9 @@ def shown_lines(result: dict, *, status_only: bool = False) -> list:
     ``status_only`` keeps only the status line (the install of a registry folder prints no label lines yet).
     """
     lines = [] if status_only else [
-        f"Registry label: {result.get('registry_label')} (a label, not a gate).",
+        f"Registry label: {printable(result.get('registry_label'))} (a label, not a gate).",
         "Requested permissions (requested by the release, not enforced by this install): "
-        + (", ".join(result.get("requested_permissions") or ()) or "none") + "."]
+        + (", ".join(map(printable, result.get("requested_permissions") or ())) or "none") + "."]
     if result.get("status") in ("deprecated", "withdrawn"):
         lines.append(f"This release is {result['status']}: {_reason_sentence(result.get('status_reason'))}")
     return lines
@@ -165,9 +165,11 @@ def split_registry(value: object) -> tuple[str, str, str | None]:
     """
     if type(value) is not str or not value:
         raise _refused("registry_not_named")
+    if "\x00" in value:
+        raise _refused("registry_address_refused", given=value)
     head, sep, tail = value.rpartition("@")
     networked = "://" in value or value.lower().startswith("git@")
-    if sep and head and tail and "/" not in tail and ":" not in tail:
+    if sep and head and tail and "/" not in tail and "\\" not in tail and ":" not in tail:
         if (not networked and _FULL_COMMIT.fullmatch(tail) is None and value.startswith(("/", "./", "../"))
                 and os.path.isdir(value)):
             # A folder named by its path that holds "@" (./plugins@work) is that folder: what follows its "@"

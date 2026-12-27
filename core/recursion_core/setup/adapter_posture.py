@@ -110,7 +110,7 @@ def inspect(home, environ, which, read=None) -> list:
     """
 
     read = gate_read if read is None else read
-    if type(home) is not str or not os.path.isabs(home):
+    if type(home) is not str or len(home) > _MAX_DIR_CHARS or "\x00" in home or not os.path.isabs(home):
         return [_posture(name, "unparseable", [], "the home folder could not be named") for name in ADAPTERS]
     env = _Env(environ)
     found = []
@@ -216,7 +216,10 @@ def _load(path: str, root: str, home: str, read, kind: str):
         raise _Unreadable("aliased")
     if info.st_size > MAX_CONFIG_BYTES:
         raise _Unreadable("oversized")
-    data = read(path, root, home)
+    try:
+        data = read(path, root, home)
+    except OSError:
+        raise _Unreadable("unreadable") from None
     if type(data) is not bytes:
         raise _Unreadable("unreadable")
     if len(data) > MAX_CONFIG_BYTES:

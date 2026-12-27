@@ -33,6 +33,7 @@ CLASSIFY_ONLY = "classify_only"
 ALLOW_MISSING = "allow_missing"
 REQUIRE_SIGNED = "require_signed"
 SIGNATURE_POLICIES = frozenset({CLASSIFY_ONLY, ALLOW_MISSING, REQUIRE_SIGNED})
+MAX_SIGNATURE_BYTES = 4096
 
 # Reasons no policy that executes code accepts, signature file or not: the developer key
 # itself is revoked, or its ID names a different trusted key.
@@ -59,8 +60,15 @@ def decode_signature_bytes(raw: bytes | None, *, label: str = "") -> str | None:
     prefix = f"{label}: " if label else ""
     if not isinstance(raw, (bytes, bytearray)):
         raise Refused("signature_invalid", prefix + "signature is not bytes")
+    # Pin the buffer length until the bounded copy, even for a mutable bytearray.
+    with memoryview(raw) as view:
+        if view.nbytes > MAX_SIGNATURE_BYTES:
+            raise Refused("signature_invalid", prefix + "signature is too large")
+        data = view.tobytes()
+    if b"\x00" in data:
+        raise Refused("signature_invalid", prefix + "signature contains NUL")
     try:
-        text = bytes(raw).decode("ascii")
+        text = data.decode("ascii")
     except UnicodeDecodeError:
         raise Refused("signature_invalid", prefix + "signature is not ASCII") from None
     if text.endswith("\r\n"):
@@ -81,6 +89,10 @@ def enforce_signature_policy(*, policy: str, signature_present: bool, trust_stat
     refuses.
     """
     validate_signature_policy(policy)
+    if type(signature_present) is not bool:
+        raise ValueError("signature_present must be a boolean")
+    if type(trust_state) is not str or type(reason) is not str:
+        raise ValueError("trust_state and reason must be strings")
     if policy == CLASSIFY_ONLY:
         return
 

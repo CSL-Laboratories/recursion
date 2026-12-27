@@ -69,20 +69,23 @@ def _error(message: str) -> None:
     raise _Usage(message)
 
 
-def _config_dir(value: str | None) -> Path:
+def _profile_dir(value: str | None, variable: str, *fallback: str) -> Path:
     if value:
+        if "\x00" in value:
+            raise _Usage("path contains a NUL byte")
         return Path(value)
-    base = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(base) if base else Path.home() / ".config"
-    return root / "recursion"
+    base = os.environ.get(variable)
+    if base and "\x00" not in base and Path(base).is_absolute():
+        return Path(base) / "recursion"
+    return Path.home().joinpath(*fallback, "recursion")
+
+
+def _config_dir(value: str | None) -> Path:
+    return _profile_dir(value, "XDG_CONFIG_HOME", ".config")
 
 
 def _state_dir(value: str | None) -> Path:
-    if value:
-        return Path(value)
-    base = os.environ.get("XDG_STATE_HOME")
-    root = Path(base) if base else Path.home() / ".local" / "state"
-    return root / "recursion"
+    return _profile_dir(value, "XDG_STATE_HOME", ".local", "state")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -170,7 +173,9 @@ def _confirm_grant(stdin, err):
         for line in checks:
             err.write("%s\n" % line)
         err.write("Grant the requested permissions except order? [y/N] ")
-        err.flush()
+        flush = getattr(err, "flush", None)
+        if flush is not None:
+            flush()
         line = stdin.readline()
         if type(line) is not str:
             return False
@@ -277,6 +282,9 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
         else:
             result = remove_plugin(_config_dir(args.config), args.plugin, state=_state_dir(args.state),
                                    report_kept=report)
+    except _Usage as exc:
+        err.write(f"usage: {COMMAND} plugin {args.command} ({exc})\n")
+        return 2
     except NothingChanged as exc:
         err.write(f"not changed: {exc.detail}\n")
         return 1

@@ -74,9 +74,12 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
     flags = _walk_flags()
     if flags is None:
         raise GateRefused("platform_unsupported")
-    if type(path) is not str or type(root) is not str or not os.path.isabs(root):
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise GateRefused("unreadable")
+    if (type(path) is not str or type(root) is not str or "\x00" in path or "\x00" in root
+            or not os.path.isabs(root)):
         raise GateRefused("outside")
-    if type(home) is not str or not home:
+    if type(home) is not str or not home or "\x00" in home:
         raise GateRefused("denied")
     try:
         info = os.lstat(path)
@@ -126,13 +129,13 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
         refused = _foreign(held)
         if refused is not None:
             raise GateRefused(refused)
-        if held.st_size > max_bytes:
+        if (held.st_mode & 0o400) == 0 or held.st_size > max_bytes:
             raise GateRefused("unreadable")
         chunks = []
         total = 0
         while True:
             try:
-                block = os.read(fd, 65536)
+                block = os.read(fd, min(65536, max_bytes - total + 1))
             except OSError:
                 raise GateRefused("unreadable") from None
             if not block:
@@ -149,6 +152,8 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
 def _open_walk(real: str, dir_flags: int, file_flags: int) -> int:
     """Open ``real`` from the root, one no-follow directory descriptor per part."""
 
+    if not real.startswith(os.sep) or real.startswith(os.sep * 2):
+        raise OSError("not a plain absolute path")
     parts = [part for part in real.split(os.sep) if part]
     if not parts or any(part in {".", ".."} for part in parts):
         raise OSError("not a plain absolute path")

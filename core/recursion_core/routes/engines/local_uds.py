@@ -25,6 +25,9 @@ from recursion_core.child_env.egress_broker import (
     StalePooledWriteError,
 )
 from recursion_core.routes import serving_profile as sp
+from recursion_core.routes.engines._http_framing import (
+    StreamError, StreamProtocolError, _chunk_size, _is_chunked, _parse_response_head,
+)
 
 __all__ = [
     "DEFAULT_LIMITS", "LLAMA_SERVER_PROFILE", "LOCAL_ENGINE_PROFILES", "LocalEngineProfile",
@@ -112,10 +115,6 @@ class StreamChunk(NamedTuple):
     retry_after_s: float | None = None
 
 
-class StreamError(Exception):
-    """Base error for local UDS / loopback / HTTPS streaming failures."""
-
-
 class StreamCancelled(StreamError):
     """Stream aborted because ``cancel_event`` was set."""
 
@@ -126,10 +125,6 @@ class StreamTimeout(StreamError):
 
 class StreamLimitExceeded(StreamError):
     """Response exceeded header, line, or total payload byte bounds."""
-
-
-class StreamProtocolError(StreamError):
-    """Malformed HTTP response, chunked transfer framing, truncation, or JSON payload."""
 
 
 class StreamHttpError(StreamError):
@@ -250,28 +245,25 @@ class _BoundedSocketReader:
                 raise StreamProtocolError("eof before http response headers completed")
         if len(raw_head) > self._limits.max_header_bytes:
             raise StreamLimitExceeded("http response headers exceeded limit")
-        lines = raw_head.split(b"\r\n")
-        parts = lines[0].decode("latin-1").split(" ", 2) if lines else []
-        if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
-            raise StreamProtocolError("malformed http status line")
-        self.http_version = parts[0]
-        headers: dict[str, str] = {}
-        cl_values: list[str] = []
-        for line in lines[1:]:
-            if not line:
-                continue
-            name, sep_b, value = line.partition(b":")
-            if not sep_b:
-                raise StreamProtocolError("malformed http response header")
-            key, val = name.decode("latin-1").strip().lower(), value.decode("latin-1").strip()
-            if key == "content-length":
-                cl_values.extend(part.strip() for part in val.split(",") if part.strip())
-            headers[key] = f"{headers[key]}, {val}" if key in headers else val
-        self.ambiguous_framing = (
-            ("transfer-encoding" in headers and "content-length" in headers)
-            or len(set(cl_values)) > 1
-        )
-        return int(parts[1]), headers
+        self.http_version, status, headers = _parse_response_head(raw_head)
+        self._content_length(headers)
+        _is_chunked(headers)
+        return status, headers
+
+    def _content_length(self, headers: Mapping[str, str]) -> int | None:
+        if "content-length" not in headers:
+            return None
+        has_te = "transfer-encoding" in headers
+        values = {part.strip(" \t") for part in headers["content-length"].split(",")}
+        if not has_te and not all(v.isascii() and v.isdigit() for v in values):
+            raise StreamProtocolError("invalid content-length")
+        self.ambiguous_framing = has_te or len(values) > 1
+        if self.ambiguous_framing:
+            raise StreamProtocolError("ambiguous http response framing")
+        try:
+            return int(values.pop())
+        except ValueError:
+            raise StreamProtocolError("invalid content-length") from None
 
     def read_exact(self, count: int) -> bytes:
         while len(self._buf) < count:
@@ -313,21 +305,15 @@ class _BoundedSocketReader:
             yield piece
 
     def iter_body_chunks(self, headers: Mapping[str, str]) -> Iterator[bytes]:
-        te = headers.get("transfer-encoding", "").lower()
+        if self.ambiguous_framing:
+            raise StreamProtocolError("ambiguous http response framing")
+        expected = self._content_length(headers)
         max_payload, total = self._limits.max_payload_bytes, 0
         self.body_complete = False
-        if "chunked" in te:
+        if _is_chunked(headers):
             self.framed = True
             while True:
-                size_line = self.read_crlf_line(1024).split(b";", 1)[0].strip()
-                if not size_line:
-                    raise StreamProtocolError("empty chunk size")
-                try:
-                    chunk_len = int(size_line, 16)
-                except ValueError:
-                    raise StreamProtocolError("invalid chunk size") from None
-                if chunk_len < 0:
-                    raise StreamProtocolError("negative chunk size")
+                chunk_len = _chunk_size(self.read_crlf_line(1024))
                 if chunk_len == 0:
                     while self.read_crlf_line(4096):
                         pass
@@ -339,13 +325,8 @@ class _BoundedSocketReader:
                 yield from self._drain_remaining(chunk_len)
                 if self.read_exact(2) != b"\r\n":
                     raise StreamProtocolError("missing crlf after chunk body")
-        raw_cl = headers.get("content-length")
-        if raw_cl is not None:
+        if expected is not None:
             self.framed = True
-            cl_str = raw_cl.split(",", 1)[0].strip()
-            if not cl_str.isdigit():
-                raise StreamProtocolError("invalid content-length")
-            expected = int(cl_str)
             if expected > max_payload:
                 raise StreamLimitExceeded("http content-length exceeded limit")
             yield from self._drain_remaining(expected, mark_complete=True)

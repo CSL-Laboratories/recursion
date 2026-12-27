@@ -2,7 +2,7 @@
 """Wheel reachability gate: every shipped .py file must be reachable from runtime entrypoints.
 
 Reads [tool.uv.build-backend] wheel-exclude from pyproject.toml, collects every shipped .py file
-under core/recursion_core/, computes AST import reachability from the 7 live runtime entrypoints,
+under core/recursion_core/, computes AST import reachability from the eight live runtime entrypoints,
 and exits 1 if any shipped module is unreachable, unparseable, or missing. Stdlib only; no network.
 
 Usage: python -X utf8 -B tools/check_wheel_reachability.py [--repo DIR] [--json]
@@ -23,6 +23,7 @@ DEFAULT_ENTRYPOINTS: tuple[str, ...] = (
     "recursion_core._entrypoints", "recursion_core.control.__main__", "recursion_core.control.mcp.__main__",
     "recursion_core.daemon.__main__", "recursion_core.plugin_host.__main__",
     "recursion_core.plugin_security.__main__", "recursion_core.remote.__main__",
+    "recursion_core.__main__",
 )
 
 

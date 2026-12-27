@@ -56,7 +56,8 @@ Three files:
 
 ## What it checks
 
-For each folder of schemas (`schemas/control/v1`, and `schemas/plugin/v1` once it exists):
+The client checks both `schemas/control/v1` and `schemas/plugin/v1`, as listed in
+`wire_client.py`. The following checks apply where the corresponding records exist.
 
 - every schema is valid Draft 2020-12, carries a version tag, and has its file name as its `$id`;
 - every `$ref` written in a schema resolves;

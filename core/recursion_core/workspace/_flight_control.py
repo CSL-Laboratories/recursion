@@ -399,12 +399,13 @@ class DaemonFlightController:
                     return False, "bundle_exceeds_ram_cache_budget", meta
             return True, "ok", meta
 
-    def _load_bundle(
-        self, bundle_id: str, *, cold_reload: bool = False,
-    ) -> tuple[FlightBundle | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-        if self._prelim.has_pending():
-            self._prelim.drain(timeout_s=2.0)
+    def _load_bundle(self, bundle_id: str, *, cold_reload: bool = False) -> tuple[
+        FlightBundle | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        drained = self._prelim.drain(timeout_s=2.0)
         with self._lock:
+            if not drained and (bundle_id in self._finalizing_runs
+                                or (bundle_id in self._live_runs and bundle_id not in self._bundles)):
+                return None, None, None, {"code": "unavailable", "detail": "flight_drain_timeout", "bundle_id": bundle_id}
             if not cold_reload and bundle_id in self._bundles:
                 self._bundles.move_to_end(bundle_id)
                 b, r, m, _ram = self._bundles[bundle_id]
@@ -417,9 +418,9 @@ class DaemonFlightController:
             return None, None, None, {"code": "bundle_corrupt", "detail": str(exc), "bundle_id": bundle_id}
         except OSError as exc:
             return None, None, None, {"code": "unavailable", "detail": f"bundle_read:{type(exc).__name__}"}
-        if loaded is not None:
-            b, r, m = loaded
-            return b, r, m, None
+        if loaded is not None: return (*loaded, None)
+        if not drained:
+            return None, None, None, {"code": "unavailable", "detail": "flight_drain_timeout", "bundle_id": bundle_id}
         return None, None, None, {"code": "bundle_unknown", "bundle_id": bundle_id}
 
     # -- Automatic live DaemonControl run-lifecycle observation ----------------------------------

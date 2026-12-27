@@ -57,7 +57,7 @@ def _crc_slices():
     return tuple(rows)
 
 _CRC_SLICES, _CRC_BLOCK = _crc_slices(), struct.Struct("<I4B")
-_ORIG_NATIVE, _ORIG_FT, _ORIG_GIL, _IS_FT = _native, _native.free_threaded_build, getattr(sys, "_is_gil_enabled", None), _native.free_threaded_build()
+_ORIG_NATIVE, _ORIG_PROBE, _ORIG_FT, _ORIG_GIL, _IS_FT = _native, _native.probe, _native.free_threaded_build, getattr(sys, "_is_gil_enabled", None), _native.free_threaded_build()
 _CRC_FAST = (None, None, None)  # (key, module, is_fork_poisoned)
 # Read CPython's live environment without re-encoding both keys on every CRC.
 _CRC_ENV = os.environ if type(os.environ) is getattr(os, "_Environ", None) and hasattr(os.environ, "_data") else None
@@ -80,16 +80,17 @@ def crc32c(data, crc=0):
     return crc ^ _U32
 
 def mask_crc32c(crc): return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & _U32
-
 def unmask_crc32c(masked):
     rot = (masked - 0xA282EAD8) & _U32
     return ((rot >> 17) | (rot << 15)) & _U32
 
-def _backend(): return _nd._probe_checked() if _nd is not None and _native is _ORIG_NATIVE else _native.probe()
+def _backend():
+    if _nd is not None and _native is _ORIG_NATIVE and _native.probe is _ORIG_PROBE: return _nd._probe_checked()
+    return None if (mod := _native.probe()) is None else (_nd._admit_probed(mod) if _nd is not None else mod)
 
 def crc32c_masked(data):
     global _CRC_FAST
-    if _nd is not None and _native is _ORIG_NATIVE and os.environ is _CRC_ENV:
+    if _nd is not None and _native is _ORIG_NATIVE and _native.probe is _ORIG_PROBE and os.environ is _CRC_ENV:
         k = (os.getpid(), _CRC_ENV._data.get(_SWITCH_KEY), id(_native.probe), id(sys.modules.get(_native.MODULE)))
         ck, cmod, cpoison = _CRC_FAST
         if (k == ck and _CRC_ENV._data.get(_SHADOW_KEY) != _SHADOW_ON and not (_nd._GIL_REENABLED or _nd._SHADOW_DISABLED)

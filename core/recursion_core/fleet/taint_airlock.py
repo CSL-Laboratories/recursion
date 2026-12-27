@@ -213,8 +213,8 @@ class TaintAirlock:
             if type(now) is not int:
                 raise ValueError("integer clock_ms required")
             if stack := getattr(self, "_bb_stack", None):
-                stack[-1]._note(self._sticky, agent_id, int(labels), self._sticky.get(agent_id))
                 stack[-1]._note(self._discovered, agent_id, None, self._discovered.get(agent_id))
+                stack[-1]._note(self._sticky, agent_id, int(labels), self._sticky.get(agent_id))
             elif deferred := getattr(self, "_deferred", None):
                 _note_deferred(deferred, self._sticky, agent_id, int(labels))
                 _note_deferred(deferred, self._discovered, agent_id)
@@ -232,32 +232,37 @@ class TaintAirlock:
         # other writers from adding a descendant between closure and pruning.
         with self._joint(blackboard, quarantine=True):
             blackboard.record_taint(entry_id, labels, lease=system_lease)
+            imported = ()
+            if agent_contexts is not None:
+                imported = tuple((a, tuple(ids)) for a, ids in agent_contexts.items())
+                for agent, ids in imported:
+                    _check_agent_id(agent)
+                    for item in ids:
+                        _check_entry_id(item)
             closure = (entry_id, *blackboard.descendants(entry_id))
-            # Attribute imported readers, fences and masks to this write even
-            # on a detached board. The transaction restores the prior source.
+            attached = getattr(blackboard, "_airlock", None) is self
             blackboard._source = _QUARANTINE_WRITE, None
             for item in closure:
                 for reader in blackboard.readers_of(item):
                     if isinstance(reader, str):
                         self._contexts.setdefault(reader, set()).add(item)
-            if agent_contexts is not None:
-                for agent, ids in agent_contexts.items():
-                    _check_agent_id(agent)
-                    context = self._contexts.setdefault(agent, set())
-                    for item in ids:
-                        _check_entry_id(item)
-                        context.add(item)
+            for agent, ids in imported:
+                self._contexts.setdefault(agent, set()).update(ids)
             affected = tuple(sorted(a for a, ids in self._contexts.items() if not ids.isdisjoint(closure)))
             self._fenced.update(affected)
             blackboard.fence_agents(affected)
             for item in closure:
                 self._quarantined[item] = blackboard.effective_taint(item)
             for agent in affected:
+                items = tuple(sorted(self._contexts[agent].intersection(closure)))
                 mask = 0
-                for item in self._contexts[agent].intersection(closure):
+                for item in items:
                     mask |= self._quarantined[item]
+                if attached:
+                    blackboard._source = items, None
                 self.ingest_untrusted(agent, mask)
                 blackboard.record_agent_taint(agent, mask)
+            blackboard._source = _QUARANTINE_WRITE, None
             blackboard.revoke_claims_for_holders(affected)
             for item in closure:
                 blackboard.append("retraction", system_lease.author, {"retracts": item, "source": entry_id},

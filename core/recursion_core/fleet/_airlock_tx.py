@@ -4,8 +4,8 @@ from __future__ import annotations
 import sqlite3
 from contextlib import ExitStack, contextmanager, suppress
 
-# Fences and masks written by quarantine are provisional. A real read uses
-# a row id instead, so rollback can retain that row's committed labels.
+# Fences and detached quarantine masks are provisional. Attached masks
+# carry the contributing row ids so rollback can recover committed labels.
 _QUARANTINE_WRITE = object()
 
 
@@ -112,20 +112,36 @@ def _restore_frame(board, frame, air, keep=None):
                     writes[child] = min(writes.get(child, len(frame)), i)
     keep = {} if keep is None else dict(keep)
     masks, retained = {}, []
+    kept_discovered: set[tuple[object, str]] = set()
+
+    def committed_mask(item):
+        if item in inserted:
+            return 0
+        if item not in masks:
+            masks[item] = 0
+            with suppress(BlackboardError, sqlite3.Error):
+                masks[item] = board.effective_taint(item)
+        return masks[item]
+
     for i in backwards:
         op, key, *args = frame[i]
         if op == "context_keep":
             keep[id(air._contexts), (key, args[0])] = 1
             retained.append(frame[i])
         elif op == "quarantine_context":
-            # Importing a reader during quarantine is not itself a read.
-            # Undo new membership unless a later, independent read kept it.
             item, existed = args
             if not existed:
+                bucket = air._contexts.get(key)
                 if (id(air._contexts), (key, item)) in keep:
                     # The parent may still abort the insert behind that read.
                     retained.append(("context", key, item, False))
-                elif (bucket := air._contexts.get(key)) is not None:
+                elif committed_mask(item):
+                    if bucket is None or item not in bucket:
+                        set.add(air._contexts._ensure(key), item)
+                    keep[id(air._contexts), (key, item)] = 1
+                    # A parent rollback must recheck the source of this taint.
+                    retained.append(("quarantine_context", key, item, False))
+                elif bucket is not None:
                     bucket.discard(item)
         elif op in ("reader", "context"):
             # Only an aborted insert frees its row id. For shared contexts,
@@ -147,21 +163,28 @@ def _restore_frame(board, frame, air, keep=None):
         elif op in ("state", "quarantine"):
             store, agent, old, added = args
             slot = id(store), agent
-            if key is not _QUARANTINE_WRITE and i < writes.get(key, len(frame)):
+            if key is not _QUARANTINE_WRITE and not isinstance(key, tuple) and i < writes.get(key, len(frame)):
                 # Preserve even an external reassertion of a provisional bit.
                 keep[slot] = keep.get(slot, 0) | (added or 0)
                 retained.append(frame[i])
                 continue
-            if op == "state" and isinstance(store, dict) and isinstance(key, int) and key not in inserted:
-                # A surviving row can still carry labels from other ancestors.
-                if key not in masks:
-                    masks[key] = 0
-                    with suppress(BlackboardError, sqlite3.Error):
-                        masks[key] = board.effective_taint(key)
-                committed = masks[key]
-                if committed and (added is not None or store is air._discovered):
+            if op == "state" and isinstance(store, dict):
+                committed = 0
+                if isinstance(key, int):
+                    committed = committed_mask(key)
+                elif isinstance(key, tuple):
+                    for item in key:
+                        committed |= committed_mask(item)
+                if air is not None and store is air._discovered:
+                    if (key, agent) in kept_discovered:
+                        kept_discovered.discard((key, agent))
+                        keep[slot] = keep.get(slot, 0) | 1
+                        retained.append((op, key, store, agent, old, None))
+                elif committed and added is not None:
                     keep[slot] = keep.get(slot, 0) | committed
-                    retained.append((op, key, store, agent, old, committed if added is not None else None))
+                    retained.append((op, key, store, agent, old, committed))
+                    if air is not None and store is air._sticky and (committed & ~(old or 0)):
+                        kept_discovered.add((key, agent))
             _restore_value(store, agent, old, added, keep.get(slot))
     if board._depth > 1:
         # Preserve chronological order for another rollback at the parent level.

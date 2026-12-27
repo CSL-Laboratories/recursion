@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 
 from recursion_core import settings
@@ -137,6 +138,8 @@ def _cli_refuse(code: str, detail: str, *, reason: str | None = None) -> None:
     if reason is not None:
         answer["reason"] = reason
     print(json.dumps(answer, sort_keys=True), flush=True)
+    if sys.stderr is not None:
+        print(detail, file=sys.stderr, flush=True)
     raise SystemExit(1)
 
 
@@ -156,13 +159,13 @@ def cli():
         if not 0 < args.sweep_seconds <= threading.TIMEOUT_MAX:
             parser.error("--sweep-seconds must be positive and at most %d" % threading.TIMEOUT_MAX)
         extra["sweep_seconds"] = args.sweep_seconds
-    for value in args.plugin:
-        if not os.path.isabs(value):
-            parser.error("--plugin must be an absolute directory path")
     try:
         require_free_threaded()
     except RuntimeError as exc:
         _cli_refuse("build_not_free_threaded", str(exc))
+    for value in args.plugin:
+        if not os.path.isabs(value):
+            parser.error("--plugin must be an absolute directory path")
     # Nothing is imported here: plugin code first runs inside the loader, after its checks.
     try:
         main(plugin_dirs=tuple(args.plugin), port=args.gui_port, **extra)

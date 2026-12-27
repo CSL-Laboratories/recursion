@@ -166,35 +166,42 @@ class BetaCliEvalSecurityTests(unittest.TestCase):
         from recursion_core.control import recovery
         from recursion_core.daemon import __main__ as daemon_main
 
-        out = io.StringIO()
-        with mock.patch("sys.argv", ["daemon"]), \
-             mock.patch("sys.stdout", out), \
-             mock.patch.object(daemon_main, "require_free_threaded", side_effect=RuntimeError("needs 3.14t")), \
-             self.assertRaises(SystemExit) as stopped:
+        for build_error, start_error, expected in (
+            (RuntimeError("needs 3.14t"), None, {"code": "build_not_free_threaded"}),
+            (None, daemon_main.PlatformUnsupported("linux only"), {"code": "platform_unsupported"}),
+            (None, daemon_main.AlreadyRunning("already held"), {"code": "conflict", "reason": "already_running"}),
+        ):
+            detail = str(build_error or start_error)
+            for err in (io.StringIO(), None):
+                with self.subTest(code=expected["code"], has_stderr=err is not None), \
+                     mock.patch("sys.argv", ["daemon"]), \
+                     mock.patch("sys.stdout", io.StringIO()) as out, \
+                     mock.patch("sys.stderr", err), \
+                     mock.patch.object(daemon_main, "require_free_threaded", side_effect=build_error), \
+                     mock.patch.object(daemon_main, "main", side_effect=start_error):
+                    with self.assertRaises(SystemExit) as stopped:
+                        daemon_main.cli()
+                    self.assertEqual(stopped.exception.code, 1)
+                    payload = json.loads(out.getvalue())
+                    self.assertEqual(payload, {**expected, "detail": detail})
+                    self.assertIn(payload["code"], recovery.CATALOGUE)
+                    if err is not None:
+                        self.assertEqual(err.getvalue(), detail + "\n")
+
+    def test_daemon_checks_build_before_rejecting_relative_plugin(self) -> None:
+        from recursion_core.daemon import __main__ as daemon_main
+
+        detail = "Requires free-threaded CPython 3.14t with -X gil=0"
+        with mock.patch("sys.argv", ["daemon", "--plugin", "relative"]), \
+             mock.patch("sys.stdout", io.StringIO()) as out, \
+             mock.patch("sys.stderr", io.StringIO()) as err, \
+             mock.patch.object(daemon_main, "require_free_threaded", side_effect=RuntimeError(detail)), \
+             mock.patch.object(daemon_main, "main") as start, self.assertRaises(SystemExit) as stopped:
             daemon_main.cli()
         self.assertEqual(stopped.exception.code, 1)
-        payload = json.loads(out.getvalue().strip())
-        self.assertEqual(payload, {"code": "build_not_free_threaded", "detail": "needs 3.14t"})
-        self.assertIn(payload["code"], recovery.CATALOGUE)
-
-        for exc, expected in (
-            (daemon_main.PlatformUnsupported("linux only"), {"code": "platform_unsupported"}),
-            (daemon_main.AlreadyRunning("already held"), {"code": "conflict", "reason": "already_running"}),
-        ):
-            out = io.StringIO()
-            with mock.patch("sys.argv", ["daemon"]), \
-                 mock.patch("sys.stdout", out), \
-                 mock.patch.object(daemon_main, "require_free_threaded"), \
-                 mock.patch.object(daemon_main, "main", side_effect=exc), \
-                 self.assertRaises(SystemExit) as stopped:
-                daemon_main.cli()
-            self.assertEqual(stopped.exception.code, 1)
-            payload = json.loads(out.getvalue().strip())
-            self.assertEqual(payload, {**expected, "detail": str(exc)})
-            self.assertIn(payload["code"], recovery.CATALOGUE)
-
-    def test_daemon_rejects_relative_plugin_before_checking_build(self) -> None:
-        from recursion_core.daemon import __main__ as daemon_main
+        self.assertEqual(json.loads(out.getvalue()), {"code": "build_not_free_threaded", "detail": detail})
+        self.assertEqual(err.getvalue(), detail + "\n")
+        start.assert_not_called()
 
         with mock.patch("sys.argv", ["daemon", "--plugin", "relative"]), \
              mock.patch("sys.stderr", io.StringIO()) as err, \
@@ -202,8 +209,8 @@ class BetaCliEvalSecurityTests(unittest.TestCase):
              mock.patch.object(daemon_main, "main") as start, self.assertRaises(SystemExit) as stopped:
             daemon_main.cli()
         self.assertEqual(stopped.exception.code, 2)
-        self.assertIn("--plugin", err.getvalue())
-        check.assert_not_called()
+        self.assertIn("--plugin must be an absolute directory path", err.getvalue())
+        check.assert_called_once_with()
         start.assert_not_called()
 
     def test_perf_bench_rejects_invalid_durations(self) -> None:

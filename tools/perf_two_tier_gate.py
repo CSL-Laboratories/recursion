@@ -11,6 +11,7 @@ import json
 import math
 import operator
 from pathlib import Path
+import re
 import sys
 
 if __package__ in (None, ""):
@@ -147,46 +148,62 @@ def evaluate_t1_strace(base_runs, head_runs):
                      k=len(changes), changed=changed, deltas=changes)
 
 
-def _parse_cpuset(raw):
-    if not isinstance(raw, str) or not raw.strip():
+def _parse_cpuset(raw) -> set[int] | None:
+    if not isinstance(raw, str) or not raw.isascii():
         return None
     cpus = set()
     for part in raw.strip().split(","):
-        item = part.strip()
-        if not item:
+        # Bound decimal conversion to five digits even with leading zeros.
+        bounds = re.fullmatch(r"0*([0-9]{1,5})(?:-0*([0-9]{1,5}))?", part)
+        if bounds is None:
             return None
-        if "-" in item:
-            bounds = item.split("-")
-            if len(bounds) != 2 or not all(b.isdigit() for b in bounds):
-                return None
-            lo, hi = int(bounds[0]), int(bounds[1])
-            if lo > hi or hi - lo > 4096:
-                return None
-            cpus.update(range(lo, hi + 1))
-        elif item.isdigit():
-            cpus.add(int(item))
-        else:
+        lo = int(bounds[1])
+        hi = int(bounds[2]) if bounds[2] is not None else lo
+        if hi < lo or hi > 65535 or hi - lo > 4096:
             return None
+        cpus.update(range(lo, hi + 1))
     return cpus or None
 
 
-def _parse_mask(raw):
-    if not isinstance(raw, str) or not raw.strip():
-        return 0
-    txt = raw.strip()
-    try:
-        return int(txt, 16) if txt.lower().startswith("0x") or any(c in "abcdefABCDEF" for c in txt) else int(txt, 0)
-    except ValueError:
-        return 0
+def _parse_taskset_cpus(raw) -> set[int] | None:
+    """Decode a hexadecimal taskset mask, with CPU 0 in the least significant bit."""
+    if not isinstance(raw, str) or not raw.isascii():
+        return None
+    text = raw.strip()
+    if "," in text:
+        # Linux prints 32-bit words most significant first. Only the first may be short.
+        groups = text.split(",", 2048)
+        if len(groups) > 2048:
+            return None
+        mask = 0
+        for index, group in enumerate(groups):
+            if (index and len(group) != 8) or not re.fullmatch(r"[0-9a-fA-F]{1,8}", group):
+                return None
+            mask = (mask << 32) | int(group, 16)
+    else:
+        if text.startswith(("0x", "0X")):
+            text = text[2:]
+        if not re.fullmatch(r"[0-9a-fA-F]{1,16384}", text):
+            return None
+        mask = int(text, 16)
+    if mask <= 0:
+        return None
+    cpus = set()
+    while mask:
+        lsb = mask & -mask
+        cpus.add(lsb.bit_length() - 1)
+        mask ^= lsb
+    return cpus
 
 
 def verify_runner_attestation(attestation):
     a = attestation if isinstance(attestation, Mapping) else {}
-    cpus = _parse_cpuset(a.get("cgroup_v2_cpuset"))
-    mask = _parse_mask(a.get("taskset_mask"))
+    cpuset_cpus = _parse_cpuset(a.get("cgroup_v2_cpuset"))
+    mask_cpus = _parse_taskset_cpus(a.get("taskset_mask"))
     valid = (
-        cpus is not None
-        and mask > 0
+        cpuset_cpus is not None
+        and mask_cpus is not None
+        and mask_cpus <= cpuset_cpus
         and a.get("governor") == "performance"
         and a.get("smt_sibling_idle") is True
         and a.get("interleaved_ab_ba") is True

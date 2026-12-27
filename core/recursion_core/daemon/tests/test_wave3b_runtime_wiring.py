@@ -370,8 +370,7 @@ late.shutdown()
                      signer_id="signer", wp_security_context_ok=True),
                 dict(topmost_window_id="window", chromium_frame_token=bytes.fromhex("12" * 16)),
                 dict(dom_backend_node_id="23", ax_role="button", ax_name_digest="33" * 32),
-                dict(bbox_logical_px=dict(x=6, y=5, w=10, h=15)),
-                dict(crop_digest=crop, ssim_mask_ref="mask")]
+                dict(bbox_logical_px=dict(x=6, y=5, w=10, h=15)), dict(crop_digest=crop, ssim_mask_ref="mask")]
 
     def test_escrow_five_layer_abort_no_refund(self):
         runtime = self.start()
@@ -379,8 +378,7 @@ late.shutdown()
                  (2, dict(topmost_window_id="other")), (2, dict(chromium_frame_token="a" * 31)),
                  (3, dict(dom_backend_node_id="24")), (3, dict(ax_role="input")),
                  (4, dict(bbox_logical_px=dict(x=7, y=5, w=10, h=15))),
-                 (5, dict(crop_digest=dict(alg="sha256", hex="00" * 32), masked_ssim=.97,
-                          global_changed_fraction=.0004))]
+                 (5, dict(crop_digest=dict(alg="sha256", hex="00" * 32), masked_ssim=.97, global_changed_fraction=.0004))]
         for alg in ("pHash", "PDQ", "PhotoDNA", "NeuralHash"):
             cases.append((5, dict(crop_digest=dict(alg=alg, hex="ab" * 32), masked_ssim=1, global_changed_fraction=0)))
         for i, (layer, failure) in enumerate(cases):
@@ -485,34 +483,41 @@ late.shutdown()
         def reentrant_acquire(*a, **kw):
             rt.shutdown()
             return re_lease
-        self.refused("E_PREEXEC_SEAM_MISSING", rt.plugin_phase, SimpleNamespace(plugin_id="re"),
-                     lease_provider=reentrant_acquire)
+        self.refused("E_PREEXEC_SEAM_MISSING", rt.plugin_phase, SimpleNamespace(plugin_id="re"), lease_provider=reentrant_acquire)
         re_lease.release.assert_called_once_with()
         self.assertEqual(rt.rings, {})
 
     def test_ring_tamper_and_oversize_drop(self):
         bridge = self.bridge()
         wire = bridge.shm_ring
+
+        def check_fenced(link, method, code):
+            args = (1, bytes(wire.MAX_FRAME_BYTES + 1)) if method == "push" else ()
+            self.refused(code, getattr(link, method), *args, error=bridge.RingHostBridgeError)
+            self.assertTrue(link.revoked and link.ring._closed)
+            self.assertEqual(link.state, "FENCED")
+            self.refused("E_RING_LEASE_REFUSED", link.push, 1, b"again", error=bridge.RingHostBridgeError)
+
         for fault, method in (("crc", "pop"), ("crc", "pop_lease"), ("oversize", "pop"), ("oversize", "push")):
             with self.subTest(fault=fault, method=method):
                 buf = bytearray(wire.DATA_OFF + wire.MIN_DATA_LEN)
                 link = bridge.attach(None, buf=buf, plugin_id="test")
                 self.addCleanup(link.detach)
-                if method == "push":
-                    call = lambda: link.push(1, bytes(wire.MAX_FRAME_BYTES + 1))
-                else:
+                if method != "push":
                     link.push(1, b"ok")
                     if fault == "crc": buf[wire.DATA_OFF + 32] ^= 1
                     else: struct.pack_into("<I", buf, wire.DATA_OFF, wire.MAX_FRAME_BYTES + 1)
-                    call = getattr(link, method)
                 if method == "pop_lease" and link.ring.mode == wire.ExecutionMode.PY_VALIDATED:
                     with mock.patch.object(link.ring, method, side_effect=wire.ShmRingError("E_RING_CRC", "checksum")):
-                        self.refused("E_RING_FRAME_CRC", call, error=bridge.RingHostBridgeError)
-                else:
-                    self.refused("E_RING_FRAME_" + fault.upper(), call, error=bridge.RingHostBridgeError)
-                self.assertTrue(link.revoked and link.ring._closed)
-                self.assertEqual(link.state, "FENCED")
-                self.refused("E_RING_LEASE_REFUSED", link.push, 1, b"again", error=bridge.RingHostBridgeError)
+                        check_fenced(link, method, "E_RING_FRAME_CRC")
+                elif (fault, method) == ("oversize", "pop") and link.ring.mode == wire.ExecutionMode.PY_VALIDATED:
+                    # An invalid length fails both validated reads as an unstable copy.
+                    check_fenced(link, method, "E_RING_FRAME_CRC")
+                    link = bridge.attach(None, plugin_id="test")
+                    self.addCleanup(link.detach)
+                    with mock.patch.object(link.ring, "pop", side_effect=wire.ShmRingError("E_RING_OVERSIZE", "payload")):
+                        check_fenced(link, method, "E_RING_FRAME_OVERSIZE")
+                else: check_fenced(link, method, "E_RING_FRAME_" + fault.upper())
 
     def test_ring_expiration_fork_and_lease_release(self):
         bridge = self.bridge()

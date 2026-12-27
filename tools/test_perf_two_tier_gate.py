@@ -218,6 +218,60 @@ class SecondTier(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(result["results_discarded"])
 
+    def assert_affinity_refused(self, cpuset, mask):
+        runner = dict(ATTESTED, cgroup_v2_cpuset=cpuset, taskset_mask=mask)
+        refused = dict(ok=False, code="E_PERF_T2_UNPINNED_RUNNER", results_discarded=True)
+        self.assertEqual(gate.verify_runner_attestation(runner), refused)
+        expected = dict(refused, claim_recorded=False)
+        self.assertEqual(gate.evaluate_t2_samples(**sample_report(attestation=runner), require_claim=True),
+                         expected)
+        self.assertEqual(cli(["t2", "-", "--require-claim"], report=t2_report(attestation=runner)),
+                         (1, expected))
+
+    def test_taskset_must_be_wholly_inside_cpuset(self):
+        for cpuset, mask in (("4", "1"), ("0-1", "0x6"), ("1,3", "10"), ("1", "1,00000002")):
+            with self.subTest(cpuset=cpuset, mask=mask):
+                self.assert_affinity_refused(cpuset, mask)
+
+    def test_zero_or_malformed_taskset_refused(self):
+        for mask in (None, 1, "", " ", "0", "0x0", "00000000,00000000", "xyz", "0x",
+                     "1_0", "+1", "-1", "1 0", "0x 1", "\u0661", "1,2", "0x1,00000002",
+                     ",00000001", "1,", "000000001,00000002", "1,000000002", "1, 00000002"):
+            with self.subTest(mask=mask):
+                self.assert_affinity_refused("0-63", mask)
+
+    def test_malformed_cpuset_refused(self):
+        for cpuset in (None, 0, "", " ", "3-1", "abc", "-1", "0,,1", "0-", "0-999999999",
+                       "0 - 1", "0, 1", "0 ,1", "0,1-2-3", "0,65536", "0-4097", "0,1-65536"):
+            with self.subTest(cpuset=cpuset):
+                self.assert_affinity_refused(cpuset, "1")
+        self.assert_affinity_refused("\u0664", "10")
+
+    def test_matching_taskset_records_claim(self):
+        for cpuset, mask in (("0", "1"), ("4", "10"), ("4", "0x10"), ("4", "0X10"),
+                             ("0-3,6", "0x41"), ("1,32", "00000001,00000002"),
+                             ("1,32", "1,00000002"), (" 0-3,6,8-9 ", "\tF\n")):
+            with self.subTest(cpuset=cpuset, mask=mask):
+                runner = dict(ATTESTED, cgroup_v2_cpuset=cpuset, taskset_mask=mask)
+                self.assertEqual(gate.verify_runner_attestation(runner),
+                                 dict(ok=True, code=None, results_discarded=False))
+                rc, result = cli(["t2", "-", "--require-claim"], report=t2_report(attestation=runner))
+                self.assertEqual(rc, 0)
+                self.assertTrue(result["ok"])
+                self.assertFalse(result["results_discarded"])
+                self.assertTrue(result["claim_recorded"])
+
+    def test_affinity_parser_boundaries(self):
+        self.assertEqual(gate._parse_cpuset("0-3,6,8-9"), {0, 1, 2, 3, 6, 8, 9})
+        self.assertEqual(gate._parse_cpuset("61439-65535"), set(range(61439, 65536)))
+        self.assertIsNone(gate._parse_cpuset("61440-65536"))
+        self.assertIsNone(gate._parse_cpuset("9" * 5000))
+        self.assertEqual(gate._parse_taskset_cpus("1,00000002"), {1, 32})
+        self.assertEqual(gate._parse_taskset_cpus("0x" + "8" + "0" * 16383), {65535})
+        self.assertEqual(gate._parse_taskset_cpus("80000000" + ",00000000" * 2047), {65535})
+        self.assertIsNone(gate._parse_taskset_cpus("0" * 16384 + "1"))
+        self.assertIsNone(gate._parse_taskset_cpus("00000000," * 2048 + "00000001"))
+
     def test_mde_underpowered_no_claim_banner(self):
         """AT-W32A-07. A 24h A/A calibration can rule out any positive claim."""
         noisy = t2_report(aa_mde_rel=0.16)

@@ -12,80 +12,62 @@ from typing import NamedTuple
 from recursion_core import _native
 from recursion_core.approvals.effects import EffectRefused, read_json_strict, text_of
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
-try:
-    from recursion_core.plugin_security import _native_dispatch as _nd
-except ImportError:
-    _nd = None
+try: import fcntl
+except ImportError: fcntl = None
+try: from recursion_core.plugin_security import _native_dispatch as _nd
+except ImportError: _nd = None
 
 # Linux ABI values for Python builds without the seal constants.
-F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033) if fcntl else 1033
-F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034) if fcntl else 1034
-F_SEAL_SEAL = getattr(fcntl, "F_SEAL_SEAL", 0x0001) if fcntl else 0x0001
-F_SEAL_SHRINK = getattr(fcntl, "F_SEAL_SHRINK", 0x0002) if fcntl else 0x0002
-F_SEAL_GROW = getattr(fcntl, "F_SEAL_GROW", 0x0004) if fcntl else 0x0004
-F_SEAL_EXEC = getattr(fcntl, "F_SEAL_EXEC", 0x0020) if fcntl else 0x0020
+F_ADD_SEALS, F_GET_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033), getattr(fcntl, "F_GET_SEALS", 1034)
+F_SEAL_SEAL, F_SEAL_SHRINK = getattr(fcntl, "F_SEAL_SEAL", 0x0001), getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+F_SEAL_GROW, F_SEAL_EXEC = getattr(fcntl, "F_SEAL_GROW", 0x0004), getattr(fcntl, "F_SEAL_EXEC", 0x0020)
 MFD_NOEXEC_SEAL = getattr(os, "MFD_NOEXEC_SEAL", 0x0008)
 
-MAGIC = b"CSLRING2"
-VER_MAJOR, VER_MINOR = 2, 0
+MAGIC, VER_MAJOR, VER_MINOR = b"CSLRING2", 2, 0
 CTRL_LEN, REC_ALIGN, DATA_OFF = 256, 64, 4096
 MIN_DATA_LEN, MAX_DATA_LEN = 4 * 1024 * 1024, 256 * 1024 * 1024
-MAX_FRAME_BYTES = 1048576
-MAX_CURSOR = 1 << 63
+MAX_FRAME_BYTES, MAX_CURSOR = 1048576, 1 << 63
 FLAG_MAC_BLAKE3, FLAG_CRC_REQUIRED, FLAG_V1_FRAME_PAYLOAD, FLAG_VALID_MASK = 1, 2, 4, 7
 KIND_V1_FRAME, KIND_CONTROL, KIND_PAD = 1, 2, 0xFFFF
 RFLAG_HAS_TAG = 1
 STATE_RUN, STATE_DRAIN, STATE_DEAD = 0, 1, 2
-OFFER_NAME, ACCEPT_NAME = "host.ring.v2.offer", "host.ring.v2.accept"
-OFFER_TIMEOUT_MS = 2000
+OFFER_NAME, ACCEPT_NAME, OFFER_TIMEOUT_MS = "host.ring.v2.offer", "host.ring.v2.accept", 2000
 MAC_CONTEXT = "csl.ring.v2 mac key"
-_STATIC = struct.Struct("<8sHHIIIQQQQII")
-_RECORD = struct.Struct("<IHHQQII")
+_STATIC, _RECORD = struct.Struct("<8sHHIIIQQQQII"), struct.Struct("<IHHQQII")
 _SEALS = ("F_SEAL_GROW", "F_SEAL_SEAL", "F_SEAL_SHRINK")
 _U32 = 0xFFFFFFFF
 _CORRUPT = "E_RING_FRAME_CORRUPT"
-
 
 class ShmRingError(RuntimeError):
     def __init__(self, code: str, detail: str):
         self.code, self.detail = code, detail
         super().__init__(f"{code}: {detail}")
 
-
 def _require(ok, code, detail):
     if not ok: raise ShmRingError(code, detail)
 
-
 def _entry(c):
-    for _ in range(8):
-        c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+    for _ in range(8): c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
     return c
-
-
 _TABLE = tuple(map(_entry, range(256)))
-
-
 def _crc_slices():
     # Each successive table advances the byte's contribution by one zero byte.
     rows = [_TABLE]
-    for _ in range(7):
-        rows.append(tuple(_TABLE[c & 255] ^ (c >> 8) for c in rows[-1]))
+    for _ in range(7): rows.append(tuple(_TABLE[c & 255] ^ (c >> 8) for c in rows[-1]))
     return tuple(rows)
 
-
-_CRC_SLICES = _crc_slices()
-_CRC_BLOCK = struct.Struct("<I4B")
-
+_CRC_SLICES, _CRC_BLOCK = _crc_slices(), struct.Struct("<I4B")
+_ORIG_NATIVE, _ORIG_FT, _ORIG_GIL, _IS_FT = _native, _native.free_threaded_build, getattr(sys, "_is_gil_enabled", None), _native.free_threaded_build()
+_CRC_FAST = (None, None, None)  # (key, module, is_fork_poisoned)
+# Read CPython's live environment without re-encoding both keys on every CRC.
+_CRC_ENV = os.environ if type(os.environ) is getattr(os, "_Environ", None) and hasattr(os.environ, "_data") else None
+if _CRC_ENV is not None:
+    _SWITCH_KEY, _SHADOW_KEY = map(_CRC_ENV.encodekey, (_native.SWITCH, "RECURSION_NATIVE_SHADOW"))
+    _SHADOW_ON = _CRC_ENV.encodevalue("1")
 
 def crc32c(data, crc=0):
     crc ^= _U32
-    if isinstance(data, memoryview):
-        data = data.cast("B") if data.c_contiguous else data.tobytes()
+    if isinstance(data, memoryview): data = data.cast("B") if data.c_contiguous else data.tobytes()
     t0, t1, t2, t3, t4, t5, t6, t7 = _CRC_SLICES
     end = len(data) & ~7
     if end:
@@ -94,34 +76,37 @@ def crc32c(data, crc=0):
             a, b, c, d = (word ^ crc).to_bytes(4, "little")
             crc = t7[a] ^ t6[b] ^ t5[c] ^ t4[d] ^ t3[e] ^ t2[f] ^ t1[g] ^ t0[h]
         data = data[end:]
-    for b in data:
-        crc = t0[(crc ^ b) & 255] ^ (crc >> 8)
+    for b in data: crc = t0[(crc ^ b) & 255] ^ (crc >> 8)
     return crc ^ _U32
 
-
-def mask_crc32c(crc):
-    return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & _U32
-
+def mask_crc32c(crc): return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & _U32
 
 def unmask_crc32c(masked):
     rot = (masked - 0xA282EAD8) & _U32
     return ((rot >> 17) | (rot << 15)) & _U32
 
-
-def _backend():
-    mod = _native.probe()
-    if mod is None: return None
-    return _nd._admit_probed(mod) if _nd is not None else mod
-
+def _backend(): return _nd._probe_checked() if _nd is not None and _native is _ORIG_NATIVE else _native.probe()
 
 def crc32c_masked(data):
-    mod = _backend()
-    if mod is None: return mask_crc32c(crc32c(data))
-    if os.environ.get("RECURSION_NATIVE_SHADOW") == "1" and _nd is not None and isinstance(mod, _nd.types.ModuleType) and _nd._is_lockstep_module(mod):
-        return _nd.impl("crc32c_masked")(data)
-    fn = getattr(mod, "crc32c_masked", None)
-    return fn(data if type(data) is bytes else bytes(data)) if fn else mask_crc32c(crc32c(data))
-
+    global _CRC_FAST
+    if _nd is not None and _native is _ORIG_NATIVE and os.environ is _CRC_ENV:
+        k = (os.getpid(), _CRC_ENV._data.get(_SWITCH_KEY), id(_native.probe), id(sys.modules.get(_native.MODULE)))
+        ck, cmod, cpoison = _CRC_FAST
+        if (k == ck and _CRC_ENV._data.get(_SHADOW_KEY) != _SHADOW_ON and not (_nd._GIL_REENABLED or _nd._SHADOW_DISABLED)
+                and _native.free_threaded_build is _ORIG_FT and getattr(sys, "_is_gil_enabled", None) is _ORIG_GIL
+                and (not _IS_FT or (_ORIG_GIL is not None and _ORIG_GIL() is False))
+                and getattr(cmod, "is_fork_poisoned", None) is cpoison and not cpoison()):
+            return cmod.crc32c_masked(data if type(data) is bytes else bytes(data))
+    else: k = None
+    if (mod := _backend()) is None: return mask_crc32c(crc32c(data))
+    is_module = _nd is not None and isinstance(mod, _nd.types.ModuleType)
+    if is_module and os.environ.get("RECURSION_NATIVE_SHADOW") == "1": return _nd.impl("crc32c_masked")(data)
+    if not (fn := getattr(mod, "crc32c_masked", None)): return mask_crc32c(crc32c(data))
+    if (is_module and k is not None and callable(poison := getattr(mod, "is_fork_poisoned", None))
+            and not poison() and _native.free_threaded_build is _ORIG_FT and getattr(sys, "_is_gil_enabled", None) is _ORIG_GIL):
+        now = (os.getpid(), _CRC_ENV._data.get(_SWITCH_KEY), id(_native.probe), id(sys.modules.get(_native.MODULE)))
+        if k[:3] == now[:3] and now[3] in (k[3], id(mod)): _CRC_FAST = now, mod, poison
+    return fn(data if type(data) is bytes else bytes(data))
 
 def _lz4(data, max_out, expected_len=None):
     compress = expected_len is None
@@ -145,39 +130,26 @@ def _lz4(data, max_out, expected_len=None):
     _require(len(result) <= max_out, "E_LZ4_BOUND", "output")
     return result
 
-
-def lz4_compress_bounded(data, *, max_out=MAX_FRAME_BYTES):
-    return _lz4(data, max_out)
-
+def lz4_compress_bounded(data, *, max_out=MAX_FRAME_BYTES): return _lz4(data, max_out)
 
 def lz4_decompress_bounded(data, *, expected_len, max_out=MAX_FRAME_BYTES):
     _require(type(expected_len) is int and expected_len >= 0, "E_LZ4_BOUND", "length")
     return _lz4(data, max_out, expected_len)
 
-
 def _blake(data, *, key=None):
     fn = getattr(_backend(), "blake3_hash", None)
-    if fn:
-        return fn(data, key=key) if key is not None else fn(data, derive_context=MAC_CONTEXT)
-    try:
-        from blake3 import blake3
-    except ImportError as exc:
-        raise ShmRingError("E_RING_MAC_UNAVAILABLE", "BLAKE3 required") from exc
+    if fn: return fn(data, key=key) if key is not None else fn(data, derive_context=MAC_CONTEXT)
+    try: from blake3 import blake3
+    except ImportError as exc: raise ShmRingError("E_RING_MAC_UNAVAILABLE", "BLAKE3 required") from exc
     return (blake3(data, key=key) if key is not None else blake3(data, derive_key_context=MAC_CONTEXT)).digest()
 
-
-def derive_mac_key(session_secret: bytes) -> bytes:
-    return _blake(session_secret)
-
+def derive_mac_key(session_secret: bytes) -> bytes: return _blake(session_secret)
 
 def compute_record_tag(mac_key: bytes, ring_id: int, rec_hdr24: bytes, payload: bytes) -> bytes:
     _require(isinstance(mac_key, bytes) and len(mac_key) == 32, "E_RING_MAC_UNAVAILABLE", "key length")
     return _blake(MAGIC + struct.pack("<Q", ring_id) + rec_hdr24 + payload, key=mac_key)
 
-
-def _length(n):
-    return type(n) is int and MIN_DATA_LEN <= n <= MAX_DATA_LEN and not n & (n - 1)
-
+def _length(n): return type(n) is int and MIN_DATA_LEN <= n <= MAX_DATA_LEN and not n & (n - 1)
 
 def build_descriptor(ring_id=None, *, transport="memfd", data_len=MIN_DATA_LEN, epoch_base=1,
                      mac_blake3=False, producer_principal="host:local", consumer_principal="agent:local",
@@ -187,16 +159,13 @@ def build_descriptor(ring_id=None, *, transport="memfd", data_len=MIN_DATA_LEN, 
              flags=dict(mac_blake3=mac_blake3, crc_required=True, v1_frame_payload=True),
              epoch_base=str(epoch_base), max_frame_bytes=MAX_FRAME_BYTES,
              producer_principal=producer_principal, consumer_principal=consumer_principal)
-    if transport == "memfd":
-        d["seals"] = list(_SEALS)
+    if transport == "memfd": d["seals"] = list(_SEALS)
     if transport == "win32_section" or section_name_nonce is not None:
         d["section_name_nonce"] = secrets.token_hex(16) if section_name_nonce is None else section_name_nonce
     return validate_descriptor(d)
 
-
 def validate_descriptor(desc: dict) -> dict:
-    def check(ok):
-        _require(ok, "E_RING_DESCRIPTOR", "invalid causal ring descriptor")
+    def check(ok): _require(ok, "E_RING_DESCRIPTOR", "invalid causal ring descriptor")
 
     check(type(desc) is dict and len(desc) == 12 and desc.get("schema") == "csl.causal-ring/v2")
     for field in ("ring_id", "epoch_base"):
@@ -211,39 +180,30 @@ def validate_descriptor(desc: dict) -> dict:
     check(_length(desc.get("data_len")) and type(flags) is dict and len(flags) == 3
           and flags.get("crc_required") is True and flags.get("v1_frame_payload") is True
           and type(flags.get("mac_blake3")) is bool)
-    if desc.get("transport") == "memfd":
-        check(desc.get("seals") == list(_SEALS))
+    if desc.get("transport") == "memfd": check(desc.get("seals") == list(_SEALS))
     else:
         nonce = desc.get("section_name_nonce")
         check(desc.get("transport") == "win32_section" and type(nonce) is str and re.fullmatch("[0-9a-f]{32}", nonce))
     return desc
 
-
 def make_v2_offer(descriptor):
     return text_of(dict(kind=OFFER_NAME, descriptor=validate_descriptor(descriptor))).encode("utf-8")
-
 
 def negotiate_v2(send_fn, recv_fn, descriptor, *, timeout_ms=OFFER_TIMEOUT_MS):
     try:
         send_fn(make_v2_offer(descriptor))
         deadline = time.monotonic_ns() + timeout_ms * 1_000_000
         reply = recv_fn(timeout_ms)
-        if time.monotonic_ns() > deadline:
-            return False, None
-        if isinstance(reply, bytes):
-            reply = read_json_strict(reply.decode("utf-8"))
-        if reply == {"kind": ACCEPT_NAME} or reply == ACCEPT_NAME:
-            return True, descriptor
-    except (OSError, EOFError, EffectRefused, ValueError):
-        pass
+        if time.monotonic_ns() > deadline: return False, None
+        if isinstance(reply, bytes): reply = read_json_strict(reply.decode("utf-8"))
+        if reply == {"kind": ACCEPT_NAME} or reply == ACCEPT_NAME: return True, descriptor
+    except (OSError, EOFError, EffectRefused, ValueError): pass
     return False, None
-
 
 class ExecutionMode(enum.Enum):
     NATIVE = "NATIVE"
     PY_TSO = "PY_TSO"
     PY_VALIDATED = "PY_VALIDATED"
-
 
 class RingRecord(NamedTuple):
     data: bytes
@@ -252,7 +212,6 @@ class RingRecord(NamedTuple):
     kind: int
 
     payload = property(lambda record: record.data)
-
 
 class RingLease:
     __slots__ = ("_ring", "_native", "_ticket", "data", "seq", "epoch", "kind")
@@ -267,39 +226,29 @@ class RingLease:
 
     def __exit__(self, *exc): self.release()
 
-
 class _NativeRingLease(RingLease):
     __slots__ = ("_meta",)
     seq = property(lambda self: self._native.seq if self._native is not None else self._meta[0])
     epoch = property(lambda self: self._native.epoch if self._native is not None else self._meta[1])
     kind = property(lambda self: self._native.kind if self._native is not None else self._meta[2])
 
-
 _NEW_RECORD, _NEW_LEASE = tuple.__new__, object.__new__
-
 
 def _translate(exc):
     code = getattr(exc, "code", None)
     if isinstance(exc, ShmRingError) or not code: raise
     raise ShmRingError(code, getattr(exc, "detail", str(exc))) from exc
 
+def _word(index): return property(lambda ring: ring._words[index])
 
-def _word(index):
-    return property(lambda ring: ring._words[index])
-
-
-def _aligned(n):
-    return (n + REC_ALIGN - 1) & -REC_ALIGN
-
+def _aligned(n): return (n + REC_ALIGN - 1) & -REC_ALIGN
 
 def _check_seals(checker):
     if checker is not None:
-        try:
-            ok = checker()
+        try: ok = checker()
         except OSError as exc:
             raise ShmRingError("E_RING_SEAL_DRIFT", "seal query failed") from exc
         _require(ok, "E_RING_SEAL_DRIFT", "seal set changed")
-
 
 def _commit(value, last):
     if value is None: return
@@ -308,7 +257,6 @@ def _commit(value, last):
                  (last is None or (value != last and value[0] >= last[0] and value[1] >= last[1])))
     except TypeError: valid = False
     _require(valid, "E_RING_ROLLBACK", "non-monotonic causal commit")
-
 
 class ShmRing:
     head, prod_seq, prod_epoch = _word(8), _word(9), _word(10)
@@ -323,8 +271,7 @@ class ShmRing:
     @classmethod
     def create(cls, buf, *, data_len=MIN_DATA_LEN, ring_id=None, epoch_base=1, mac_key=None,
                role="both", descriptor=None, seal_checker=None):
-        if descriptor is not None:
-            validate_descriptor(descriptor)
+        if descriptor is not None: validate_descriptor(descriptor)
         if ring_id is None:
             ring_id = secrets.randbits(64) if descriptor is None else int(descriptor["ring_id"])
         _require(_length(data_len) and type(ring_id) is int and 0 <= ring_id < 1 << 64
@@ -359,8 +306,7 @@ class ShmRing:
             _require((int(d["ring_id"]), int(d["epoch_base"]), d["data_len"], d["flags"]["mac_blake3"])
                      == (rid, base, n, tagged), "E_RING_DESCRIPTOR", "header mismatch")
         _require(bool(tagged) == (mac_key is not None), "E_RING_MAC_UNAVAILABLE", "MAC policy mismatch")
-        if tagged:
-            compute_record_tag(mac_key, rid, bytes(24), b"")
+        if tagged: compute_record_tag(mac_key, rid, bytes(24), b"")
         self = cls()
         self._buf, self._words, self._pins = raw, raw[:CTRL_LEN].cast("Q"), raw[200:208].cast("I")
         self._resources, self._lock, self._pending = ExitStack(), threading.Lock(), deque()
@@ -395,8 +341,7 @@ class ShmRing:
                  "E_RING_DEAD" if role == "consumer" and state == STATE_DEAD else _CORRUPT, "inactive")
 
     def _checksum(self, header, body, tag=b""):
-        if self._native_crc:
-            return crc32c_masked(b"".join((header, body, tag)))
+        if self._native_crc: return crc32c_masked(b"".join((header, body, tag)))
         value = crc32c(body, crc32c(header))
         return mask_crc32c(crc32c(tag, value) if tag else value)
 
@@ -506,23 +451,17 @@ class ShmRing:
         _translate(err)
 
     def _take_python(self, lease):
-        if not self._pending:
-            self._next, self._seq = self.tail, self.cons_seq
+        if not self._pending: self._next, self._seq = self.tail, self.cons_seq
         while (head := self.head) != self._next:
-            try:
-                fields = self._read(head, lease)
+            try: fields = self._read(head, lease)
             except ShmRingError as err:
-                if self.mode != ExecutionMode.PY_VALIDATED or err.detail == "authentication":
-                    raise
-                try:
-                    fields = self._read(self.head, False)
+                if self.mode != ExecutionMode.PY_VALIDATED or err.detail == "authentication": raise
+                try: fields = self._read(self.head, False)
                 except ShmRingError as exc:
-                    if exc.detail == "authentication":
-                        raise
+                    if exc.detail == "authentication": raise
                     raise ShmRingError("E_RING_CRC", "unstable copy") from exc
             data, seq, epoch, kind, total = fields
-            try:
-                _check_seals(self.seal_checker)
+            try: _check_seals(self.seal_checker)
             except BaseException:
                 self._words[26] = STATE_DEAD
                 raise
@@ -540,8 +479,7 @@ class ShmRing:
             else:
                 self._words[17], self._words[19] = self._seq, time.monotonic_ns()
                 self._words[16] = self._next
-            if kind != KIND_PAD:
-                return pin or RingRecord(data, seq, epoch, kind)
+            if kind != KIND_PAD: return pin or RingRecord(data, seq, epoch, kind)
         return None
 
     def _wrap_lease(self, item, fast=False):
@@ -670,7 +608,6 @@ class ShmRing:
             for view in (self._pins, self._words, self._buf): view.release()
             self._resources.close()
 
-
 def golden_v2_vector() -> bytes:
     """Control and first record, with the monotonic heartbeat normalized to zero."""
     buf = bytearray(DATA_OFF + MIN_DATA_LEN)
@@ -680,21 +617,16 @@ def golden_v2_vector() -> bytes:
     buf[88:96] = bytes(8)
     return bytes(buf[:DATA_OFF + REC_ALIGN])
 
-
-def _seal_bits():
-    return F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL
-
+def _seal_bits(): return F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL
 
 def _sealed(fd):
     _require(fcntl, "E_SHM_PLATFORM_UNAVAILABLE", "fcntl unavailable")
     seals = fcntl.fcntl(fd, F_GET_SEALS)
     return (seals & ~F_SEAL_EXEC) == _seal_bits()
 
-
 def _create(buf, d, key):
     return ShmRing.create(buf, data_len=d["data_len"], epoch_base=int(d["epoch_base"]),
                           descriptor=d, mac_key=key, role="producer")
-
 
 def create_memfd_ring(*, mac_key=None, **options):
     """Return producer, borrowed fd and descriptor. Closing the producer closes the fd."""
@@ -703,56 +635,46 @@ def create_memfd_ring(*, mac_key=None, **options):
     size = DATA_OFF + d["data_len"]
     with ExitStack() as cleanup:
         flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
-        try:
-            fd = os.memfd_create("csl-ring2", flags | MFD_NOEXEC_SEAL)
+        try: fd = os.memfd_create("csl-ring2", flags | MFD_NOEXEC_SEAL)
         except OSError as err:
-            if err.errno != errno.EINVAL:
-                raise
+            if err.errno != errno.EINVAL: raise
             fd = os.memfd_create("csl-ring2", flags)
         cleanup.callback(os.close, fd)
         os.ftruncate(fd, size)
         ring = _create(mmap.mmap(fd, size), d, mac_key)
-        try:
-            fcntl.fcntl(fd, F_ADD_SEALS, _seal_bits())
+        try: fcntl.fcntl(fd, F_ADD_SEALS, _seal_bits())
         except OSError as err:
             raise ShmRingError("E_SHM_UNSEALED", "cannot seal memfd") from err
         ring._resources = cleanup.pop_all()
     return ring, fd, d
 
-
 def send_memfd_ring(sock, fd, descriptor):
     _require(hasattr(socket, "send_fds"), "E_SHM_PLATFORM_UNAVAILABLE", "fd passing unavailable")
     return socket.send_fds(sock, [text_of(validate_descriptor(descriptor)).encode()], [fd])
-
 
 def recv_memfd_ring(sock, *, mac_key=None):
     _require(hasattr(socket, "recv_fds"), "E_SHM_PLATFORM_UNAVAILABLE", "fd passing unavailable")
     data, fds, flags, _ = socket.recv_fds(sock, 4096, 2, getattr(socket, "MSG_CMSG_CLOEXEC", 0))
     with ExitStack() as cleanup:
-        for fd in fds:
-            cleanup.callback(os.close, fd)
+        for fd in fds: cleanup.callback(os.close, fd)
         _require(len(fds) == 1 and not flags & getattr(socket, "MSG_CTRUNC", 8), "E_SHM_FD_COUNT", "need one fd")
         _require(not flags & getattr(socket, "MSG_TRUNC", 32), "E_RING_DESCRIPTOR", "truncated descriptor")
         fd = fds[0]
-        try:
-            d = validate_descriptor(read_json_strict(data.decode()))
+        try: d = validate_descriptor(read_json_strict(data.decode()))
         except (EffectRefused, UnicodeError) as err:
             raise ShmRingError("E_RING_DESCRIPTOR", "invalid JSON") from err
         _require(d["transport"] == "memfd" and text_of(d).encode() == data, "E_RING_DESCRIPTOR", "memfd JCS")
-        try:
-            _require(_sealed(fd), "E_RING_UNSEALED_MEMFD", "wrong seals")
+        try: _require(_sealed(fd), "E_RING_UNSEALED_MEMFD", "wrong seals")
         except OSError as err:
             raise ShmRingError("E_RING_UNSEALED_MEMFD", "cannot query seals") from err
         st = os.fstat(fd)
         _require(stat.S_ISREG(st.st_mode) and st.st_size == DATA_OFF + d["data_len"], "E_SHM_SIZE", "memfd")
-        try:
-            buf = mmap.mmap(fd, st.st_size)
+        try: buf = mmap.mmap(fd, st.st_size)
         except (ValueError, OSError) as err:
             raise ShmRingError("E_SHM_SIZE", "mmap size mismatch") from err
         ring = ShmRing.attach(buf, descriptor=d, mac_key=mac_key, seal_checker=lambda: _sealed(fd))
         ring._resources = cleanup.pop_all()
         return ring
-
 
 def _load_win32_apis():
     _require(os.name == "nt" and hasattr(ctypes, "WinDLL"), "E_SHM_PLATFORM_UNAVAILABLE", "Win32 unavailable")
@@ -803,18 +725,14 @@ def _load_win32_apis():
                 err = ctypes.get_last_error()
                 _require(handle, "E_SHM_DACL", f"section creation failed ({err})")
                 return handle, err
-            finally:
-                _api._kernel32.LocalFree(sd)
+            finally: _api._kernel32.LocalFree(sd)
 
         def check_dacl(self, h):
             owner, sd = ptr(), ptr()
             err = _api._advapi32.GetSecurityInfo(h, 6, 5, ref(owner), None, None, None, ref(sd))
-            if err:
-                return False
-            try:
-                return _api._sid_string(owner) == self.owner and _api._sd_to_sddl(sd) == self.acl
-            finally:
-                _api._kernel32.LocalFree(sd)
+            if err: return False
+            try: return _api._sid_string(owner) == self.owner and _api._sd_to_sddl(sd) == self.acl
+            finally: _api._kernel32.LocalFree(sd)
 
         def duplicate(self, h, peer):
             dest = ptr()
@@ -841,7 +759,6 @@ def _load_win32_apis():
 
     return Ops()
 
-
 def _map_section(ops, handle, size):
     maximum, attributes = ops.query(handle)
     _require(maximum == size and not attributes & 0x01000000, "E_SHM_SIZE", "section size or image")
@@ -849,7 +766,6 @@ def _map_section(ops, handle, size):
     state, kind, region = ops.virtual_query(buf)
     _require(state == 0x1000 and kind == 0x40000 and region >= size, "E_SHM_SIZE", "mapped view")
     return buf
-
 
 def create_win32_section(*, peer_process=-1, lpac_sid=None, mac_key=None, win32_ops=None, **options):
     """Return producer, peer-owned numeric handle and descriptor."""
@@ -868,7 +784,6 @@ def create_win32_section(*, peer_process=-1, lpac_sid=None, mac_key=None, win32_
     ring._resources.callback(ops.close, handle)
     return ring, peer, d
 
-
 def attach_win32_section(handle, descriptor, *, mac_key=None, win32_ops=None):
     """Consume a duplicated handle. The view keeps the section alive."""
     _require(type(handle) is int and handle > 0, "E_SHM_OPEN_BY_NAME", "numeric handle required")
@@ -877,5 +792,4 @@ def attach_win32_section(handle, descriptor, *, mac_key=None, win32_ops=None):
         d = validate_descriptor(descriptor)
         _require(d["transport"] == "win32_section", "E_RING_DESCRIPTOR", "wrong transport")
         return ShmRing.attach(_map_section(ops, handle, DATA_OFF + d["data_len"]), descriptor=d, mac_key=mac_key)
-    finally:
-        ops.close(handle)
+    finally: ops.close(handle)

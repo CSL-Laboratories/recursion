@@ -45,6 +45,7 @@ Standard library only. Nothing is sent anywhere but to the sink the caller hands
 from __future__ import annotations
 
 import enum
+import inspect
 import itertools
 import queue
 import threading
@@ -188,6 +189,8 @@ class SoundgatePolicy:
 
     def with_mode(self, principal: PrincipalKind, mode: BarrierMode) -> SoundgatePolicy:
         """A copy of this policy with ``principal`` under ``mode``; validated like any other."""
+        if type(principal) is not PrincipalKind or type(mode) is not BarrierMode:
+            raise SoundgateConfigError("modes: a principal or a mode is not one of ours")
         modes = dict(self._by_principal)
         modes[principal] = mode
         return SoundgatePolicy(modes=modes, auto_allow=self.auto_allow, audit_timeout_s=self.audit_timeout_s,
@@ -251,6 +254,14 @@ class _Ticket:
 _RETIRE = object()
 
 
+def _is_deferred_callable(fn: object) -> bool:
+    for target in (fn, getattr(fn, "__call__", None)):
+        if target is not None and (inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
+                                   or inspect.isgeneratorfunction(target)):
+            return True
+    return False
+
+
 class SoundgateBarrier:
     """The barrier of one session. ``sink`` takes one ``AuditRecord`` per call, on the barrier's audit thread."""
 
@@ -260,8 +271,8 @@ class SoundgateBarrier:
             policy = SoundgatePolicy()
         if type(policy) is not SoundgatePolicy:
             raise SoundgateConfigError("policy: a SoundgatePolicy")
-        if not callable(sink):
-            raise SoundgateConfigError("sink: a callable that takes an AuditRecord")
+        if not callable(sink) or _is_deferred_callable(sink):
+            raise SoundgateConfigError("sink: a synchronous callable that takes an AuditRecord")
         self._principal = principal
         self._policy = policy
         self._sink = sink
@@ -308,7 +319,34 @@ class SoundgateBarrier:
         """Hand one record to the sink with no lock held and count the outcome. A stop marker offered again
         (``queued`` False) gave up its place in the backlog when the sink first refused it."""
         try:
-            self._sink(record)
+            result = self._sink(record)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError("asynchronous audit sink")
+            if inspect.isasyncgen(result):
+                closer = None
+                try:
+                    closer = result.aclose()
+                    try:
+                        closer.send(None)
+                    except StopIteration:
+                        pass
+                except BaseException:
+                    pass
+                finally:
+                    if closer is not None and hasattr(closer, "close"):
+                        try:
+                            closer.close()
+                        except BaseException:
+                            pass
+                raise TypeError("asynchronous generator audit sink")
+            if inspect.isgenerator(result):
+                try:
+                    result.close()
+                except BaseException:
+                    pass
+                raise TypeError("generator audit sink")
             ok = True
         except BaseException:  # a failing sink is a refusal, never a crash of the barrier
             ok = False
@@ -413,8 +451,13 @@ class SoundgateBarrier:
                 verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.PER_CALL_APPROVAL
             if self._pending >= self._policy.max_pending_audit:
                 return self._decide(Verdict.DENY, Reason.AUDIT_BACKLOG, effect)
-            ticket = self._record("decision", verdict, reason, effect)
-            self._waiting.add(ticket)
+            ticket = self._new_ticket("decision", verdict, reason, effect)
+            try:
+                self._enqueue(ticket)
+                self._waiting.add(ticket)
+            except BaseException:
+                self._interrupted(ticket)
+                raise
         return self._confirm(ticket, verdict, reason, effect)
 
     def _confirm(self, ticket: _Ticket, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:

@@ -365,7 +365,7 @@ def _compute(preset: str, policy: Policy, user: Mapping, session: Mapping, held:
         floor = None if locked_by else policy.floor.get(key)
         if floor is not None and is_looser(key, floor, value):
             source, value, rest = POLICY_FLOOR, floor, given
-        held_from = held[key][1] if source == HELD else None
+        held_from = held[key][1] if key in held else None
         cells[key] = Cell(value, source, locked_by, floor, tuple(rest), suggestions.get(key, DEFAULTS[key]),
                           held_from)
     return Effective(preset, revision, policy.issued_at, MappingProxyType(cells))
@@ -558,19 +558,34 @@ class ConfigSession:
         self._preset = _preset(preset)
         self._state = self._compute(0)
 
-    def _compute(self, revision: int) -> Effective:
-        return _compute(self._preset, self._policy, MappingProxyType(dict(self._user)),
-                        MappingProxyType(dict(self._session)), MappingProxyType(dict(self._held)), revision)
+    def _compute(self, revision: int, *, preset: str | None = None, user: dict | None = None,
+                 session: dict | None = None, held: dict | None = None) -> Effective:
+        return _compute(
+            self._preset if preset is None else preset, self._policy,
+            MappingProxyType(dict(self._user if user is None else user)),
+            MappingProxyType(dict(self._session if session is None else session)),
+            MappingProxyType(dict(self._held if held is None else held)), revision,
+        )
 
-    def _advance(self) -> Effective:
-        self._state = self._compute(self._state.revision + 1)
-        return self._state
+    def _commit(self, *, preset: str | None = None, user: dict | None = None,
+                session: dict | None = None, held: dict | None = None) -> Effective:
+        state = self._compute(self._state.revision + 1, preset=preset, user=user, session=session, held=held)
+        if preset is not None:
+            self._preset = preset
+        if user is not None:
+            self._user = user
+        if session is not None:
+            self._session = session
+        if held is not None:
+            self._held = held
+        self._state = state
+        return state
 
-    def _layer_named(self, layer: object) -> dict:
+    def _layer_copy(self, layer: object) -> tuple[str, dict]:
         if type(layer) is str and layer == USER:
-            return self._user
+            return "user", dict(self._user)
         if type(layer) is str and layer == SESSION:
-            return self._session
+            return "session", dict(self._session)
         raise ConfigError("a person sets user_override or session_flag")
 
     def snapshot(self) -> Effective:
@@ -581,15 +596,17 @@ class ConfigSession:
         """A person's own value or a session flag for one key, under any preset, looser or stricter."""
         check(key, value)
         with self._lock:
-            self._layer_named(layer)[key] = value
-            return self._advance()
+            field, candidate = self._layer_copy(layer)
+            candidate[key] = value
+            return self._commit(**{field: candidate})
 
     def unset(self, key: str, *, layer: str = USER) -> Effective:
         if type(key) is not str or key not in KEYS:
             raise ConfigError("unknown configuration key")
         with self._lock:
-            self._layer_named(layer).pop(key, None)
-            return self._advance()
+            field, candidate = self._layer_copy(layer)
+            candidate.pop(key, None)
+            return self._commit(**{field: candidate})
 
     def _beneath_person(self, preset: str, held: Mapping) -> Effective:
         """The keys as they stand under ``preset`` and ``held`` with no person's own value and no session flag."""
@@ -625,8 +642,7 @@ class ConfigSession:
             for key, (value, _after, origin) in loosened.items():
                 if key not in accepted:
                     held[key] = (value, origin)
-            self._preset, self._held = target, held
-            return self._advance()
+            return self._commit(preset=target, held=held)
 
     def apply(self, changes: object, *, base_revision: int, yolo: object = False,
               human_approved: object = False) -> Effective:
@@ -647,5 +663,6 @@ class ConfigSession:
                 raise PermissionError(FORBIDDEN_LOCKED)
             if verdict == HUMAN_REQUIRED and human_approved is not True:
                 raise PermissionError(HUMAN_REQUIRED)
-            self._session.update(asked)
-            return self._advance()
+            candidate = dict(self._session)
+            candidate.update(asked)
+            return self._commit(session=candidate)

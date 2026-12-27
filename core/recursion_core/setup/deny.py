@@ -27,6 +27,7 @@ This module reads names, resolved names and file identities. It opens nothing.
 from __future__ import annotations
 
 import contextvars
+import ntpath
 import os
 import sys
 from contextlib import contextmanager
@@ -139,9 +140,17 @@ def _spellings(text: str) -> tuple[tuple[str, ...], str]:
     return ((plain,) if resolved == plain else (plain, resolved)), given
 
 
+def _nt_norm(path: str, sep: str) -> str:
+    drive, rest = ntpath.splitdrive(path)
+    parts = [part.split(":", 1)[0].rstrip(". ") for part in rest.replace("/", sep).split(sep)]
+    return (drive + sep.join(parts)).casefold()
+
+
 def _within(name: str, denied: str) -> bool:
-    # NTFS and the default APFS compare names without case: C:\h\.CODEX\AUTH.JSON is the denied file.
-    if os.name == "nt" or sys.platform == "darwin":
+    # NTFS folds case, strips trailing dots/spaces and maps ADS streams (:...) to their base path; APFS folds case.
+    if os.name == "nt":
+        name, denied = _nt_norm(name, os.sep), _nt_norm(denied, os.sep)
+    elif sys.platform == "darwin":
         name, denied = name.casefold(), denied.casefold()
     if name == denied:
         return True

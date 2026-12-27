@@ -25,7 +25,8 @@ __all__ = ["APP_JS"]
 _APP = r"""
 // -- application -----------------------------------------------------------------------------
 const S = { engines: [], byName: new Map(), live: false, mode: "", threads: new Map(), current: null,
-            lineage: new Map(), views: new Map(), polls: new Map(), stopArmed: null, focusRun: null, pendingSeq: 0 };
+            lineage: new Map(), views: new Map(), polls: new Map(), stopArmed: null, focusRun: null, pendingSeq: 0,
+            bootstrapSeq: 0, statusSeq: 0, pickerSig: "" };
 const SUGGESTIONS = [
   ["Review my last diff", "Find bugs and risky changes before I merge."],
   ["Explain this repository", "Map the main modules and how they connect."],
@@ -74,11 +75,13 @@ function updateMetrics() {
   const last = t && t.turns.length ? t.turns[t.turns.length - 1] : null;
   const st = last ? S.views.get(last.run_id) : null;
   const m = st ? st.metrics : {};
-  setMetric("m-ttft", m.ttft ? Math.round(m.ttft) + " ms" : "--", "Time to first answer text, observed by this page at poll granularity");
+  setMetric("m-ttft", Number.isFinite(m.ttft) ? Math.round(m.ttft) + " ms" : "--", "Time to first answer text, observed by this page at poll granularity");
   const u = (st && st.usage) || {};
-  const secs = u.duration_ms ? u.duration_ms / 1000 : m.done && m.t0 ? (m.done - m.t0) / 1000 : null;
-  setMetric("m-tps", u.output_tokens && secs ? (u.output_tokens / secs).toFixed(1) + " tok/s" : "--",
-    "Reported output tokens over " + (u.duration_ms ? "the reported duration" : "the observed duration"));
+  const secs = Number.isFinite(u.duration_ms) && u.duration_ms > 0
+    ? u.duration_ms / 1000
+    : (Number.isFinite(m.done) && Number.isFinite(m.t0) && m.done > m.t0 ? (m.done - m.t0) / 1000 : null);
+  setMetric("m-tps", Number.isFinite(u.output_tokens) && secs ? (u.output_tokens / secs).toFixed(1) + " tok/s" : "--",
+    "Reported output tokens over " + (Number.isFinite(u.duration_ms) && u.duration_ms > 0 ? "the reported duration" : "the observed duration"));
   setMetric("m-cache", u.cache_hit_pct === null || u.cache_hit_pct === undefined ? "--" : u.cache_hit_pct + "%",
     "Prompt tokens read from cache, as reported: cache reads / (input + cache reads)");
   const subs = [...S.lineage.values()].filter((r) => r.role === "subagent");
@@ -307,21 +310,32 @@ function track(runId, view, t0, isMain) {
   }
   const slot = { view, isMain };
   S.polls.set(runId, slot);
-  const metrics = { t0, ttft: null, done: null };
+  const metrics = (cached && cached.metrics) || { t0, ttft: null, done: null };
   let n = 0;
   const tick = async () => {
     const width = Math.max(320, Math.min(1600, Math.round($("stream").clientWidth - 120)));
     const r = await dispatch("run.status", { run_id: runId, viewport: { width, height: 1400, dpr_milli: Math.round((window.devicePixelRatio || 1) * 1000) } });
     if (!r.ok || !r.data || r.data.code !== "ok") {
+      if (!r.ok && (!r.status || r.status >= 500)) {
+        if (slot.view && slot.view.content.isConnected && !S.views.has(runId)) {
+          slot.view.content.replaceChildren();
+          note(slot.view.content, "Run status temporarily unavailable (" + safeText(r.status ? "HTTP " + r.status : "network error") + "); retrying.", "warn");
+        }
+        setTimeout(tick, 2500);
+        return;
+      }
+      const prev = S.views.get(runId);
+      if (prev) prev.live = false;
       if (slot.view && slot.view.content.isConnected) {
         slot.view.content.replaceChildren();
         note(slot.view.content, "Run status unavailable: " + safeText((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
       }
       S.polls.delete(runId);
+      syncComposer();
       return;
     }
     const st = r.data;
-    if (st.text && metrics.ttft === null && t0) metrics.ttft = performance.now() - t0;
+    if (st.text && metrics.ttft === null && Number.isFinite(metrics.t0)) metrics.ttft = Math.max(0, performance.now() - metrics.t0);
     if (!st.live && metrics.done === null) metrics.done = performance.now();
     st.metrics = metrics;
     S.views.set(runId, st);
@@ -352,8 +366,9 @@ function renderTurn(thread, turn, t0) {
 }
 function spawnView(parentView, sub, t0) {
   const m = meta(sub.engine);
+  const fam = typeof m.family === "string" && /^[a-z]+$/.test(m.family) ? m.family : "other";
   const v = assistantMsg(sub.engine);
-  const box = h("section", { class: "subagent fam-" + m.family, "aria-label": "Subagent " + safeField(m.label) },
+  const box = h("section", { class: "subagent fam-" + fam, "aria-label": "Subagent " + safeField(m.label) },
     h("div", { class: "subagent-head" }, "Cross-family subagent (" + safeField(m.family_label || "other family") + ")"),
     v.head, v.content, v.extra, v.foot);
   parentView.subs.append(box);
@@ -422,6 +437,7 @@ function grow() {
   ta.style.height = Math.min(ta.scrollHeight, Math.round(window.innerHeight * 0.4)) + "px";
 }
 function status(text) {
+  S.statusSeq++;
   const el = $("composer-status");
   const label = safeField(text || "");
   el.textContent = label;
@@ -491,7 +507,9 @@ async function send(ev) {
     stillViewing = S.current === startThreadId && view.content.isConnected;
     if (stillViewing) status("");
     if (!r.ok) {
-      const msg = "Not sent: " + safeText(d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer"));
+      const uncertain = !r.status || r.status >= 500 || d.code === "outcome_unknown";
+      const prefix = uncertain ? "Outcome unknown; check the session before retrying: " : "Not sent: ";
+      const msg = prefix + safeText(d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer"));
       if (pending) { S.threads.delete(pending.id); if (wasOnPending) S.current = null; pending.finishStart(null); }
       const kept = localTurn && thread && thread.turns.find((x) => x.localId === localTurn.localId);
       if (kept) kept.error = msg;
@@ -541,7 +559,10 @@ async function send(ev) {
   reopened = !stillViewing && !!t && S.current === t.id;
   if (!runId) {
     const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
-    const msg = d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + safeText(why || "refused");
+    const uncertain = d.code === "outcome_unknown" || (d.answer && d.answer.code === "outcome_unknown");
+    const msg = d.mode === "live" && d.code === "ok"
+      ? "Turn accepted by the live session."
+      : (uncertain ? "Outcome unknown; check the session before retrying: " : "Not started: ") + safeText(why || "refused");
     const kept = (localTurn && t && t.turns.find((x) => x.localId === localTurn.localId)) || (turnId ? turn : null);
     if (kept && d.code !== "ok") kept.error = msg;
     if (stillViewing) { view.content.replaceChildren(); note(view.content, msg, d.code === "ok" ? "" : "err"); }
@@ -558,6 +579,8 @@ async function send(ev) {
     track(runId, null, t0, false);
     if (reopened) openThread(t.id);
   }
+  renderRail();
+  syncComposer();
   if (wantSub) {
     const s = await dispatch("subagent.spawn", { prompt, engine: subEngine, parent_run_id: runId,
       session_id: t ? t.id : null, client_key: key() });
@@ -595,9 +618,11 @@ async function stop() {
     S.stopArmed = { timer, threadId, runs };
     return;
   }
+  const origin = S.current;
   const targets = [...S.stopArmed.runs];
   disarmStop();
   status("Stop sent");
+  const mark = S.statusSeq;
   const said = [];
   for (const id of targets) {
     const r = await api("/api/workspace/stop", { run_id: id, confirm: "explicit" });
@@ -605,12 +630,16 @@ async function stop() {
     const report = d.state && d.state !== "not reported" ? d.state : d.code === "unknown" ? "unknown (no answer)" : d.detail || d.code || "HTTP " + r.status;
     said.push(safeField(report));
   }
-  status("Stop: " + [...new Set(said)].join(", ") + " (as reported)");
+  if (S.current === origin && S.statusSeq === mark) {
+    status("Stop: " + [...new Set(said)].join(", ") + " (as reported)");
+  }
 }
 
 // -- startup -------------------------------------------------------------------------------------
 async function bootstrap(first) {
+  const seq = ++S.bootstrapSeq;
   const r = await api("/api/workspace/bootstrap");
+  if (seq !== S.bootstrapSeq) return;
   if (!r.ok || !r.data) {
     S.live = false;
     setConn("offline", "Offline", r.status === 401 ? "This device is not authenticated" : r.status ? "HTTP " + r.status : "The daemon did not answer");
@@ -621,7 +650,11 @@ async function bootstrap(first) {
   setConn(S.live ? "live" : "offline", S.live ? "Live Connected" : "Offline", (d.connection && d.connection.detail) || "");
   S.engines = d.engines || [];
   S.byName = new Map(S.engines.map((e) => [e.name, e]));
-  if (first) fillPickers();
+  const sig = S.engines.map((e) => `${e.name}:${e.configured ? 1 : 0}:${e.label || ""}:${e.family_label || ""}`).join("|");
+  if (first || sig !== S.pickerSig) {
+    S.pickerSig = sig;
+    fillPickers();
+  }
   const sessions = (d.sessions && d.sessions.sessions) || [];
   S.mode = (d.sessions && d.sessions.mode) || "";
   $("session-mode").textContent = safeField(S.mode === "live" ? "live sessions" : S.mode === "bridged" ? "bridged over runs" : "");

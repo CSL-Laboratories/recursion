@@ -38,6 +38,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 
@@ -235,6 +236,8 @@ def _number_text(number) -> str:
     """A number as ECMAScript's Number::toString writes it (RFC 8785, 3.2.2.3)."""
     if type(number) is int:
         return str(number)
+    if not math.isfinite(number):
+        raise EffectRefused("number_out_of_range")
     if number == 0:
         return "0"  # minus zero too
     sign = "-" if number < 0 else ""
@@ -377,8 +380,7 @@ def _field_lines(fields: dict) -> list:
     return lines
 
 
-def lines_of(source: str, effect: dict) -> list:
-    """The rendered lines (``csl-approval-lines/v0``) of a bound effect, or a typed refusal."""
+def _lines_of_checked(source: str, effect: dict) -> list:
     def core(text):
         return [{"text": text, "trust": "trusted"}]
 
@@ -387,12 +389,6 @@ def lines_of(source: str, effect: dict) -> list:
 
     if source == "engine_tool":
         call = {"cwd": effect["cwd"], "input": effect["input"], "tool": effect["tool"]}
-        check_call(call)
-        # The engine, session and run are drawn as the core's own (trusted) words, so the drawer holds the effect
-        # to its published shape itself, whoever calls it (bind checks it first): each id in the exact grammar the
-        # record publishes (record.effect_problem), so no space and no line break, and the longest id it takes.
-        if effect_problem("engine_tool", effect) is not None:
-            raise EffectRefused("effect")
         session = effect["session_id"] if effect["session_id"] is not None else "none"
         lines = (core("Tool call waiting for an answer") + core("engine: " + effect["engine"])
                  + core("session: " + session) + core("run: " + effect["run_id"])
@@ -418,12 +414,31 @@ def lines_of(source: str, effect: dict) -> list:
     return lines
 
 
+def lines_of(source: str, effect: dict) -> list:
+    """The rendered lines (``csl-approval-lines/v0``) of a bound effect, or a typed refusal."""
+    if source == "engine_tool":
+        call = {"cwd": effect["cwd"], "input": effect["input"], "tool": effect["tool"]}
+        check_call(call)
+        # The engine, session and run are drawn as the core's own (trusted) words, so the drawer holds the effect
+        # to its published shape itself, whoever calls it (bind checks it first): each id in the exact grammar the
+        # record publishes (record.effect_problem), so no space and no line break, and the longest id it takes.
+        if effect_problem("engine_tool", effect) is not None:
+            raise EffectRefused("effect")
+    elif source == "plugin_effect":
+        if effect_problem("plugin_effect", effect) is not None:
+            raise EffectRefused("effect")
+        _effect_bytes(DIGEST_FORMS[source], effect)
+    else:
+        raise EffectRefused("source")
+    return _lines_of_checked(source, effect)
+
+
 def _effect_shape_problem(source: str, effect):
     return effect_problem(source, effect)
 
 
 def _members_ok(source: str, effect) -> bool:
-    if type(effect) is not dict or set(effect) != EFFECT_MEMBERS.get(source):
+    if type(source) is not str or type(effect) is not dict or set(effect) != EFFECT_MEMBERS.get(source):
         return False
     return source != "plugin_effect" or (type(effect["scope"]) is dict and set(effect["scope"]) == SCOPE_MEMBERS)
 
@@ -476,7 +491,9 @@ def bind(source: object, effect: object) -> Bound:
     raw = _effect_bytes(digest_form, held)
     if len(raw) > CALL_MAX:  # a plugin's effect is held to the same cap as an engine's call; never cut
         raise EffectRefused("too_large")
-    lines = lines_of(source, held)
+    if source == "engine_tool":
+        check_call({"cwd": held["cwd"], "input": held["input"], "tool": held["tool"]})
+    lines = _lines_of_checked(source, held)
     return Bound(source, digest_form, raw, hashlib.sha256(raw).hexdigest(), held, tuple(lines))
 
 
@@ -510,11 +527,20 @@ def record_problems(record: dict) -> list:
     if type(effect) is dict and (record.get("run_id") != effect.get("run_id") or (
             source == "engine_tool" and record.get("session_id") != effect.get("session_id"))):
         problems.append("envelope")
-    seen = []
-    for opening in record.get("opened_by") or ():
-        who = (opening.get("principal"), opening.get("surface"), opening.get("revision"))
-        if who in seen or type(opening.get("revision")) is not int or opening["revision"] > record.get("revision", 0):
-            problems.append("opened_by")
-            break
-        seen.append(who)
+    opened = record.get("opened_by")
+    revision = record.get("revision", 0)
+    if opened is not None and type(opened) is not list:
+        problems.append("opened_by")
+    else:
+        seen = []
+        for opening in opened or ():
+            if type(opening) is not dict or type(revision) is not int:
+                problems.append("opened_by")
+                break
+            who = (opening.get("principal"), opening.get("surface"), opening.get("revision"))
+            if (who in seen or type(opening.get("revision")) is not int or opening["revision"] < 1
+                    or opening["revision"] > revision):
+                problems.append("opened_by")
+                break
+            seen.append(who)
     return problems

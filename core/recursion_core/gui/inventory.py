@@ -106,6 +106,8 @@ def assess(record: object) -> dict:
             failed.append(bar)
     rubric = "beta" if failed else "mature"
     claimed = record.get("maturity")
+    if type(claimed) is not str:
+        claimed = None
     tag = record.get("beta", False)
     if claimed not in ("beta", "mature"):
         claim = "missing_maturity"
@@ -157,11 +159,13 @@ def coverage_gaps(records: list, required: dict | None = None) -> list[dict]:
 
 def project(row: dict, surface: str) -> object:
     """The same maturity on every surface: CLI line, MCP object, GUI badge text."""
+    raw = row.get("maturity")
+    maturity = "mature" if type(raw) is str and raw == "mature" else "beta"
     if surface == "cli":
-        return "%s maturity=%s blocker=%s" % (row["id"], row["maturity"], row["blocker"] or "-")
+        return "%s maturity=%s blocker=%s" % (row["id"], maturity, row["blocker"] or "-")
     if surface == "mcp":
-        return {"id": row["id"], "maturity": row["maturity"], "failed_bars": list(row["failed_bars"]),
+        return {"id": row["id"], "maturity": maturity, "failed_bars": list(row["failed_bars"]),
                 "blocker": row["blocker"]}
     if surface == "gui":
-        return "BETA" if row["maturity"] == "beta" else "MATURE"
+        return "MATURE" if maturity == "mature" else "BETA"
     raise ValueError("unknown surface")

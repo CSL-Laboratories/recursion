@@ -167,6 +167,7 @@ def _expected_source_files(repo, backend, *, wheel=False):
         prefix = Path(folder).relative_to(root if wheel else repo).as_posix() + "/"
         for name in names:
             if not name.endswith(skip) and not _matches_exclusion(prefix + name, patterns):
+                _require(stat.S_ISREG((Path(folder) / name).lstat().st_mode), f"non-regular source file: {prefix + name}")
                 files.add(prefix + name)
     return files
 
@@ -240,7 +241,9 @@ def _scan_sources(repo, config):
 
 
 def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
-    incompatible = "no compatible uv executable for " + config["build-system"]["requires"][0]
+    requires = config["build-system"]["requires"]
+    _require(len(requires) == 1, "expected one uv_build requirement")
+    incompatible = "no compatible uv executable for " + requires[0]
     if dist_dir is not None:
         _require(not require_uv, "--dist-dir cannot be combined with --require-uv")
         _require(uv is None or _compatible_uv(uv, config), incompatible)
@@ -250,7 +253,7 @@ def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
     if not explicit:
         uv = os.environ.get("RECURSION_PACKAGING_UV") or shutil.which("uv")
     if uv:
-        uv = shutil.which(uv) or str(Path(uv).resolve())
+        uv = str(Path(shutil.which(uv) or uv).resolve())
     if _compatible_uv(uv, config):
         with ThreadPoolExecutor(max_workers=1) as pool:
             reach = pool.submit(_scan_sources, repo, config)
@@ -429,7 +432,7 @@ def _check_wheel(wheel, repo, config, info):
     _require({n[len(prefix):] for n in files if n.startswith(prefix)} == required, "incorrect dist-info files")
     _check_record(files, prefix + "RECORD")
     headers = BytesParser(policy=policy.default).parsebytes(files[prefix + "WHEEL"], headersonly=True)
-    _require(not headers.defects, "invalid WHEEL headers")
+    _require(not headers.defects and not headers.get_payload(), "invalid WHEEL headers")
     for key, value in (("Wheel-Version", "1.0"), ("Root-Is-Purelib", "true"), ("Tag", "py3-none-any")):
         _require(headers.get_all(key) == [value], f"invalid WHEEL {key}")
     parser = configparser.ConfigParser(interpolation=None)
@@ -460,6 +463,7 @@ def _check_sdist(source, repo, config, stem):
     core_files, root_files, seen = {}, {}, set()
     for member in source:
         _require((member.isfile() or member.isdir()) and not member.linkname, "unsafe sdist member type")
+        _require(not member.isdir() or member.size == 0, f"nonempty sdist directory: {member.name}")
         if member.isdir() and member.name == stem:
             _require(stem not in seen, f"duplicate sdist member: {stem}")
             seen.add(stem)
@@ -618,7 +622,7 @@ def write_network_guard(guard_dir, log_path):
     guard = Path(guard_dir).resolve()
     guard.mkdir(parents=True, exist_ok=True)
     log = Path(log_path).resolve()
-    log.touch()
+    log.write_bytes(b"")
     loaded = guard / "loaded"
     paths = f"LOG = {ascii(str(log))}\nLOADED = {ascii(str(loaded))}\n"
     (guard / "sitecustomize.py").write_text(paths + _GUARD, encoding="ascii", newline="\n")
@@ -654,6 +658,7 @@ def _install(wheel, tmp, cwd, env):
                     cwd, env, check=False)
         if fast.returncode == 0:
             return
+    if (tmp / "venv").exists(): shutil.rmtree(tmp / "venv")
     _run([*venv, tmp / "venv"], cwd, env)
     _run([python, "-m", "pip", "install", *install], cwd, env)
 

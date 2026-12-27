@@ -108,6 +108,8 @@ class FrameScheduler:
         if cost_ns_per_op is not None and (isinstance(cost_ns_per_op, bool) or not isinstance(cost_ns_per_op, int)
                                            or cost_ns_per_op <= 0):
             raise ValueError("cost_ns_per_op must be a positive integer or None")
+        if cost_ns_per_op is not None and cost_ns_per_op > period_ns:
+            raise ValueError("cost_ns_per_op exceeds period_ns")
         if isinstance(quantum, bool) or not isinstance(quantum, int) or quantum <= 0:
             raise ValueError("quantum must be a positive integer")
         self.period_ns = period_ns
@@ -120,6 +122,7 @@ class FrameScheduler:
         self.budget_ops = budget_ops
         self.quantum = quantum
         self._lock = threading.Lock()
+        self._presenting = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._running: tuple[int, int] | None = None  # epoch and presenting thread
         self._lanes: dict[str, collections.deque[Work]] = {name: collections.deque() for name in LANES}
@@ -187,7 +190,6 @@ class FrameScheduler:
 
     def _patch(self, _offset: int, _count: int) -> None:
         with self._lock:
-            self._patch_pending = False
             self.patches += 1
             self._frame_patch_count += 1
         if self.on_patch is not None:
@@ -256,9 +258,14 @@ class FrameScheduler:
         for name in LANES:
             lane = self._lanes[name]
             while lane:
-                if lane[0].run == self._patch and self._frame_patch_count:
-                    break  # tokens received during painting belong to the next frame
-                work = lane.popleft()
+                idx = 0
+                while idx < len(lane) and lane[idx].run == self._patch and self._frame_patch_count:
+                    idx += 1  # tokens received during painting belong to the next frame
+                if idx == len(lane):
+                    break
+                work = lane.popleft() if idx == 0 else lane[idx]
+                if idx:
+                    del lane[idx]
                 if work.epoch <= self._retired_up_to:  # stopped while queued
                     self.dropped += 1
                     continue
@@ -268,19 +275,22 @@ class FrameScheduler:
     def run_frame(self) -> int:
         """Run one frame's work in the current slot; returns the ops spent."""
 
+        if not self._presenting.acquire(blocking=False):
+            raise RuntimeError("frame already in progress")
+        try:
+            return self._run_frame()
+        finally:
+            self._presenting.release()
+
+    def _run_frame(self) -> int:
         start = self._clock()
         slot = start // self.period_ns
-        if self._last_slot is None:
-            self.slots_elapsed += 1
-            self._slot_spent = 0
-        elif slot > self._last_slot:
-            self.slots_elapsed += slot - self._last_slot
-            self.skipped += slot - self._last_slot - 1
-            self._slot_spent = 0
-        self._last_slot = slot if self._last_slot is None else max(slot, self._last_slot)
+        with self._lock:
+            slot_delta = 1 if self._last_slot is None else max(0, slot - self._last_slot)
+            previously_spent = 0 if slot_delta else self._slot_spent
+            self._frame_patch_count = 0
         deadline = (slot + 1) * self.period_ns
         spent = 0
-        self._frame_patch_count = 0
         try:
             while True:
                 with self._lock:
@@ -288,7 +298,7 @@ class FrameScheduler:
                 if work is None:
                     break
                 remaining = work.total - work.offset
-                unspent_ops = max(0, self.budget_ops - self._slot_spent - spent)
+                unspent_ops = max(0, self.budget_ops - previously_spent - spent)
                 if self.cost_ns_per_op:
                     time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
                 else:
@@ -298,6 +308,8 @@ class FrameScheduler:
                     with self._lock:
                         if work.epoch > self._retired_up_to:
                             self._lanes[work.lane].appendleft(work)
+                        else:
+                            self.dropped += 1
                     break
                 start_at = work.offset
                 with self._idle:
@@ -305,6 +317,8 @@ class FrameScheduler:
                         self.dropped += 1
                         continue
                     self._running = (work.epoch, threading.get_ident())
+                    if work.run == self._patch:
+                        self._patch_pending = False
                 try:
                     work.run(start_at, share)
                 finally:
@@ -319,20 +333,25 @@ class FrameScheduler:
                         if work.epoch > self._retired_up_to:
                             self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
         finally:
-            self._slot_spent += spent
             end = self._clock()
-            self.attempts += 1
-            if end > deadline:
-                self.late += 1
-            self.frame_ops.append(spent)
-            self.frame_patches.append(self._frame_patch_count)
+            with self._lock:
+                self._slot_spent = previously_spent + spent
+                if slot_delta:
+                    self._last_slot = slot
+                self.slots_elapsed += slot_delta
+                self.skipped += max(0, slot_delta - 1)
+                self.attempts += 1
+                if end > deadline:
+                    self.late += 1
+                self.frame_ops.append(spent)
+                self.frame_patches.append(self._frame_patch_count)
         return spent
 
     def stats(self) -> dict:
         """The counters, as a ``hz120.frames.v1`` sidecar carries them (less the results binding)."""
 
-        ops = list(self.frame_ops)
-        return {"period_ns": self.period_ns, "budget_ops": self.budget_ops, "attempts": self.attempts,
-                "slots_elapsed": self.slots_elapsed, "late": self.late, "skipped": self.skipped,
-                "refused": self.refused, "dropped": self.dropped, "tokens": self.tokens,
-                "coalesced": self.coalesced, "patches": self.patches, "frame_ops": ops}
+        with self._lock:
+            return {"period_ns": self.period_ns, "budget_ops": self.budget_ops, "attempts": self.attempts,
+                    "slots_elapsed": self.slots_elapsed, "late": self.late, "skipped": self.skipped,
+                    "refused": self.refused, "dropped": self.dropped, "tokens": self.tokens,
+                    "coalesced": self.coalesced, "patches": self.patches, "frame_ops": list(self.frame_ops)}

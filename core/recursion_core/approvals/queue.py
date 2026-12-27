@@ -1,73 +1,42 @@
 """The approval queue: one request, drawn after it commits, answered once, denied at its deadline.
 
-``ApprovalQueue`` is lane APPROVALS' service (``name``, ``start``, ``stop``, ``ready``; S13 of SPINE's seams)
-and the object the method handlers and the engine drivers call:
-
-* ``request(source, effect, ...)`` binds the effect (``effects.bind``) and in ONE transaction writes the
-  record, the private binding of an engine's request and ``approval.requested``. After the commit, and only
-  then, the deadline worker is woken and the subscribers are told (so a surface draws it). A request that
-  does not commit is never drawn. Returns the core-minted approval id; nothing after the commit can make it
-  fail. A request that cannot be made whole is refused with ``ApprovalRefused`` and nothing is written; any
-  other ``Exception`` of the insert's transaction is ``store_unavailable`` with its cause chained, a store
-  that fails and a caller's own misuse alike (a request made inside another transaction); an interruption
-  passes as it is. So does EVENTS' ``CommitUnknown`` (its COMMIT raised): the request may or may not have been
-  written, so it is no refusal; its approval id was never returned, and a request that was written and no
-  surface took is offered again by the next start. ``ask(effect, binding)`` is the same for a driver's tool
-  call (the brief's ``request(effect, binding)``).
-* A request counts as SHOWN only once a subscriber took it without raising. One that no subscriber took
-  (none was subscribed, or each one failed) is offered again by the next start, once its worker runs.
-* ``wait(approval_id)`` blocks until the request is no longer pending and returns its record: approved,
-  denied or expired (expired means denied). It works for a request made before a restart too. The expiry is
-  written by the deadline worker of a started queue (or an answer resolves it); on a queue that is attached
-  but not started a pending request stays pending, so a caller that must not wait past a moment passes
-  ``timeout`` (seconds, at most ``threading.TIMEOUT_MAX``; anything else is refused ``timeout``). Every write
-  that settles a request wakes its waiters once it commits, whoever made it on the same store in this process:
-  this queue (an answer, the deadline worker, recovery), another queue attached to that store, or the plugin
-  gate given that store (its decision, its veto, an expiry it writes). A writer in another process is not heard.
-* ``sweep()`` writes ``expired`` and ``approval.answered`` for every pending request whose deadline has come.
-  The worker started by ``start`` calls it at each deadline. A failure of the worker withdraws ``ready``
-  and the worker tries again; a row that cannot be read is set aside, never retried for ever.
-* ``recover()`` retires a dead driver's bindings and expires its pending requests. A queue that
-  still counts as running has live drivers even when the deadline worker needs restarting.
-  Surfaces subscribed before or during a start are offered the backlog only once the worker runs.
-  A failed start releases them for new requests and withdraws any worker it published.
-* With no event store composed (S13's ``ServiceContext.store`` is None, which the seams allow: "or None when no
-  event store is composed"), a start attaches nothing and starts nothing, and returns: the queue stays not
-  ``ready`` (S13: ready "only when the initialisation the service needs has succeeded"), so the other services
-  of the composition start, and a request is refused ``store_absent``. A start does not raise there, since S13
-  makes a service whose start raises fail the whole composition.
-* Each deadline worker has its own wake and cancellation events. A replacement signals both events of its
-  predecessor. ``stop`` joins every worker, including replaced workers and interrupted launches.
-* ``start``, ``stop`` and ``recover`` serialize outside store transactions. The lifecycle lock is re-entrant for
-  subscriber calls made with ``_lock`` released. Never call these methods from a signal handler.
-  - A subscriber's ``stop`` runs at once, joins every worker and stands: a start counts the stops its own thread makes
-    from the moment it is called, and one that sees a stop publishes no worker after it (one that had published
-    ends stopped). A stop another thread made while this start waited for it is not this start's to undo.
-  - A ``start`` inside a start or a stop on its thread is refused with ``RuntimeError`` and changes nothing. One
-    that lands before the outer call has recorded its thread runs whole first, as if called just before it.
-  - ``start`` and ``stop`` on a deadline worker's own thread (its sweep tells the answered subscribers) are
-    refused with ``RuntimeError`` at once and change nothing: a worker cannot join itself, and one that waited
-    there could be waiting on a stop that is joining it. The refusal is this queue's own: a worker of one queue
-    may start or stop another queue, waiting for it as any caller does, so two queues whose workers stop each
-    other would join each other for ever (the daemon runs one queue).
-* ``open_in`` / ``answer_in`` run inside the dispatcher's transaction for approval.open and approval.answer;
-  ``list_page`` serves approval.list (summaries only).
-* ``consume(...)`` carries an approved effect out once, against the private binding; every refusal is a
-  typed ``ApprovalRefused``. It consumes through ``store.consume_in``, the one place the plugin gate's ``take``
-  goes through too: an approved record whose end has come (its deadline, or the shorter end a plugin gate on the
-  same store declared: ``store.end_of``) is written ``expired`` and refused ``approval_expired``
-  (that expiry is the one thing a refusal changes, and it was already due), and one whose effect was vetoed or
-  denied on the store is refused ``approval_vetoed``, both read inside the transaction that would mark it
-  consumed.
-
-Two answers at once: with EVENTS' store (one transaction at a time) the second waits, reads the resolved
-record and is answered ``conflict``/``already_resolved``. A store that lets two transactions run at once
-refuses the second one's write instead; the dispatcher then answers ``unavailable``, keeps no receipt, and
-the same command retried is ``already_resolved``. In both, one answer wins and none is taken twice.
+``ApprovalQueue`` is lane APPROVALS' service (``name``, ``start``, ``stop``, ``ready``; S13):
+* ``request(source, effect, ...)`` binds the effect (``effects.bind``) and in one transaction writes the
+  record, engine binding and ``approval.requested``. Only after commit are deadline workers woken across
+  queues attached to the same store and subscribers told; uncommitted requests are never drawn. Refusals
+  raise ``ApprovalRefused`` without writing; other insert exceptions become ``store_unavailable``;
+  interruptions and ``CommitUnknown`` propagate (a written request that no surface took is re-offered on
+  the next start). ``ask(effect, binding)`` wraps ``request`` for engine drivers.
+* A request counts as shown once a subscriber takes it without raising; unshown requests are offered again
+  by the next start once its worker runs.
+* ``wait(approval_id, timeout=None)`` registers before reading and blocks until resolved (approved, denied
+  or expired) across restarts and any writer on the same store in this process; ``timeout`` is finite and
+  at most ``threading.TIMEOUT_MAX`` (otherwise ``ApprovalRefused("timeout")``).
+* ``sweep()`` expires due pending requests and sets aside unreadable rows. Worker failures withdraw
+  ``ready`` and retry; abnormal worker termination clears ``ready`` without stopping the queue.
+* ``recover()`` retires dead driver bindings and expires pending engine requests only while stopped; a
+  running queue keeps its drivers live even if its worker restarted.
+* Start failure and interruption: surfaces subscribed before or during ``start`` are offered backlog only
+  once the worker runs. A failed or interrupted start releases them for new requests and withdraws any
+  worker it published (retaining it for ``stop`` to join). With no event store (``ServiceContext.store is
+  None``), ``start()`` leaves ``ready=False``, returns ``store_absent`` without raising, and store-backed
+  methods refuse ``ApprovalRefused("store_absent")``.
+* Each worker owns its own wake/closing events; replacement signals both events of its predecessor and
+  ``stop`` joins every launched worker. ``start``, ``stop`` and ``recover`` serialize under re-entrant
+  ``_lifecycle`` outside store transactions (never call from a signal handler): a subscriber's ``stop``
+  stands (a start observing a stop on its own thread ends stopped without publishing or offering); a
+  ``start`` inside ``start``/``stop`` on the same thread or ``start``/``stop`` on a deadline worker's
+  thread raises ``RuntimeError``.
+* ``open_in`` / ``answer_in`` validate principals and parameters inside the dispatcher's transaction;
+  ``list_page`` serves summaries. Two concurrent answers serialize to ``conflict``/``already_resolved`` on
+  a single-writer store, or fail the second write ``unavailable`` with retry returning ``already_resolved``.
+* ``consume(...)`` executes once via ``store.consume_in`` (checking ``store.end_of`` expiry to write
+  ``expired``/refuse ``approval_expired`` and veto checks to refuse ``approval_vetoed``) with bounded retry
+  yielding ``store_busy``.
 
 Deadlines, PROVISIONAL (recommended, not decided; pending owner policy on option (b), non-normative until
-ratified per AGENTS.md; configurable at ``DEADLINE_SECONDS`` below so one line changes): 15 minutes for
-an engine's tool call, 300 seconds for a plugin's effect.
+ratified per AGENTS.md; configurable at ``DEADLINE_SECONDS``): 15 minutes for ``engine_tool``, 300 seconds
+for ``plugin_effect``.
 """
 
 from __future__ import annotations
@@ -142,12 +111,19 @@ _ATTACHED_LOCK = threading.Lock()
 
 
 def _wake_waiters_of(store, approval_ids) -> None:
-    """After a commit that settled these approvals on ``store`` (none of them is pending any more): wake the
-    waiters that each queue attached to that store holds for them. Called with no store transaction open."""
+    """After a commit that settled these approvals on ``store``: wake waiters across attached queues."""
     with _ATTACHED_LOCK:
         queues = [queue for queue in _ATTACHED if queue._store is store]
     for queue in queues:
         queue._wake_waiters(approval_ids)
+
+
+def _wake_deadlines_of(store) -> None:
+    """After a commit that inserted a pending approval on ``store``: wake deadline workers on attached queues."""
+    with _ATTACHED_LOCK:
+        queues = [queue for queue in _ATTACHED if queue._store is store]
+    for queue in queues:
+        queue._wake.set()
 
 
 def timestamp_of(seconds: float) -> str:
@@ -230,6 +206,11 @@ class ApprovalQueue:
     @property
     def store(self):
         """The event store this queue writes to, or ``None`` before one is attached."""
+        return self._store
+
+    def _require_store(self):
+        if self._store is None:
+            raise ApprovalRefused("store_absent")
         return self._store
 
     def start(self, context) -> None:
@@ -432,8 +413,7 @@ class ApprovalQueue:
                 engine_request_id: str | None = None, display: list = ()) -> str:
         """A new request; refused with ``ApprovalRefused`` (a typed code) and nothing written if it cannot be
         made whole. An engine's request names the driver's pending request (``engine_request_id``)."""
-        if self._store is None:
-            raise ApprovalRefused("store_absent")
+        store = self._require_store()
         now = self._clock()
         approval_id = self._mint()
         if type(source) is not str or source not in self._deadlines:
@@ -453,14 +433,14 @@ class ApprovalQueue:
         elif engine_request_id is not None:
             raise ApprovalRefused("binding_mismatch")  # a plugin's effect has no engine request to bind
         try:
-            with self._store.transaction() as tx:
+            with store.transaction() as tx:
                 rows.insert(tx, record, binding)
         except BaseException as exc:
             if isinstance(exc, Exception) and not isinstance(exc, (ApprovalRefused, *_OUTCOME_UNKNOWN)):
                 raise ApprovalRefused("store_unavailable") from exc  # nothing was written
             raise  # an interruption, a refusal, or a COMMIT whose outcome is unknown, as it is
-        # Committed. Nothing below can fail this request: wake the deadline worker first, then tell.
-        self._wake.set()
+        # Committed. Nothing below can fail this request: wake deadline workers on this store, then tell.
+        _wake_deadlines_of(store)
         self._offer(record)
         return approval_id
 
@@ -508,12 +488,13 @@ class ApprovalQueue:
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not -math.inf < timeout <= threading.TIMEOUT_MAX):
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
+        store = self._require_store()
         with self._lock:
             done = self._done.setdefault(approval_id, threading.Event())
             token = id(done)
             self._done_waiters[token] = self._done_waiters.get(token, 0) + 1
         try:
-            with self._store.transaction() as tx:
+            with store.transaction() as tx:
                 held = rows.load(tx, approval_id)
             if held is None:
                 return None
@@ -528,7 +509,7 @@ class ApprovalQueue:
             if not done.wait(timeout):
                 return None
             try:
-                with self._store.transaction() as tx:
+                with store.transaction() as tx:
                     return rows.load(tx, approval_id)
             except ApprovalRefused:
                 return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
@@ -569,10 +550,11 @@ class ApprovalQueue:
         is set aside (it is not an approval any more) rather than tried again at every turn. Any other
         failure of one row holds back no other row: the rest are expired, then the first failure is raised
         (the worker withdraws ``ready``, pauses and tries again)."""
+        store = self._require_store()
         now = self.now()
         expired = []
         failure = None
-        with self._store.transaction() as tx:
+        with store.transaction() as tx:
             due = rows.due(tx, milliseconds(now))
         for approval_id in due:
             try:
@@ -611,31 +593,36 @@ class ApprovalQueue:
         self._on_a_worker.marked = True  # its start or stop calls are refused (see ``stop``)
         self._on_a_worker.signals = generation if generation is not None else self._signals
         failed = False
-        while self._generation is generation and not self._closing.is_set():
-            try:
-                with self._store.transaction() as tx:
-                    deadline = rows.next_deadline(tx)
-                wait = None if deadline is None else max(0.0, deadline / 1000 - self._clock())
-                if failed:
-                    wait = 0.0
-                if self._generation is not generation:
-                    break
-                self._wake.wait(None if wait is None else min(wait, threading.TIMEOUT_MAX))
-                self._wake.clear()
-                if self._closing.is_set() or self._generation is not generation:
-                    break
-                self.sweep()
-                failed = False
-                with self._lock:
-                    if not self._closing.is_set() and self._generation is generation:
-                        self.ready = True
-            except Exception as exc:  # noqa: BLE001 - the worker must outlive a failed transaction
-                failed = True
-                with self._lock:
-                    if self._generation is generation:  # a worker whose generation has ended changes nothing
-                        self.ready = False
-                log.error("the approval deadline worker failed (%s); trying again", type(exc).__name__)
-                self._closing.wait(self._retry)
+        try:
+            while self._generation is generation and not self._closing.is_set():
+                try:
+                    with self._store.transaction() as tx:
+                        deadline = rows.next_deadline(tx)
+                    wait = None if deadline is None else max(0.0, deadline / 1000 - self._clock())
+                    if failed:
+                        wait = 0.0
+                    if self._generation is not generation:
+                        break
+                    self._wake.wait(None if wait is None else min(wait, threading.TIMEOUT_MAX))
+                    self._wake.clear()
+                    if self._closing.is_set() or self._generation is not generation:
+                        break
+                    self.sweep()
+                    failed = False
+                    with self._lock:
+                        if not self._closing.is_set() and self._generation is generation:
+                            self.ready = True
+                except Exception as exc:  # noqa: BLE001 - the worker must outlive a failed transaction
+                    failed = True
+                    with self._lock:
+                        if self._generation is generation:  # a worker whose generation has ended changes nothing
+                            self.ready = False
+                    log.error("the approval deadline worker failed (%s); trying again", type(exc).__name__)
+                    self._closing.wait(self._retry)
+        finally:
+            with self._lock:
+                if self._generation is generation:
+                    self.ready = False
 
     def _offer_unshown(self, *, only=None) -> list:
         """Offer again each pending request no surface has taken, to every subscriber or only to ``only``."""
@@ -669,7 +656,8 @@ class ApprovalQueue:
             running = self._running
         if running:
             return {"closed": closed, "retired": retired, "expired": [], "told": [], "at": now, "running": True}
-        with self._store.transaction() as tx:
+        store = self._require_store()
+        with store.transaction() as tx:
             if _standard_recovery(self) and not tx.execute(
                 "SELECT 1 FROM approvals_records WHERE state IN ('pending', 'approved') LIMIT 1"
             ):
@@ -714,7 +702,7 @@ class ApprovalQueue:
         refusal = model.principal_refusal(principal)
         if refusal is not None:
             return refusal
-        if type(params) is not dict or params.get("surface") not in SURFACES:
+        if type(params) is not dict or type(params.get("surface")) is not str or params["surface"] not in SURFACES:
             return {"code": "request_invalid", "detail": "surface"}
         if type(params.get("approval_id")) is not str:
             return {"code": "request_invalid", "detail": "approval_id"}
@@ -727,14 +715,20 @@ class ApprovalQueue:
         return answer
 
     def answer_in(self, tx, principal: dict, params: dict, after_commit: Callable) -> dict:
-        """approval.answer inside the dispatcher's transaction; waiters and drivers are told after commit. A
-        principal that is not an approver exactly as a record keeps one is refused here too (``scope_refused``),
-        whoever calls it."""
+        """approval.answer inside the dispatcher's transaction; waiters and drivers are told after commit."""
         refusal = model.principal_refusal(principal)
         if refusal is not None:
             return refusal
         if type(params) is not dict or type(params.get("approval_id")) is not str:
             return {"code": "request_invalid", "detail": "approval_id"}
+        if type(params.get("surface")) is not str or params["surface"] not in SURFACES:
+            return {"code": "request_invalid", "detail": "surface"}
+        if type(params.get("expected_revision")) is not int or params["expected_revision"] < 1:
+            return {"code": "request_invalid", "detail": "expected_revision"}
+        if type(params.get("digest")) is not str or not params["digest"]:
+            return {"code": "request_invalid", "detail": "digest"}
+        if type(params.get("answer")) is not str or params["answer"] not in ("approve", "deny"):
+            return {"code": "request_invalid", "detail": "answer"}
         held = rows.load(tx, params["approval_id"])
         if held is None:
             return {"code": "approval_unknown", "approval_id": params["approval_id"]}
@@ -751,7 +745,7 @@ class ApprovalQueue:
 
     def list_page(self, params: dict) -> dict:
         """approval.list: summaries only; it counts as showing nothing."""
-        with self._store.transaction() as tx:
+        with self._require_store().transaction() as tx:
             summaries, next_after = rows.list_summaries(
                 tx, session_id=params.get("session_id"), state=params.get("state"),
                 limit=params.get("limit", 100), after=params.get("after"))
@@ -761,24 +755,17 @@ class ApprovalQueue:
         return answer
 
     def consume(self, approval_id: str, revision: int, digest: str, binding) -> dict:
-        """Carry an approved effect out once; ``ApprovalRefused`` (a typed code) otherwise, and nothing changed
-        except an expiry that was already due (``store.consume_in``: an approved record at or past its end, its
-        deadline or the shorter end a plugin gate on the store declared, is written ``expired`` and refused
-        ``approval_expired``; one whose effect was vetoed is ``approval_vetoed``).
-
-        A store that runs two transactions at once refuses the second one's write; the consumption is then
-        tried again from a fresh read (a short, bounded backoff), which finds it consumed and refuses
-        ``already_consumed``. A store still refusing after that is ``store_busy``, never a raw store error.
-        """
+        """Carry an approved effect out once through ``store.consume_in`` with bounded retry."""
+        store = self._require_store()
         for attempt in range(_CONSUME_ATTEMPTS):
             try:
-                with self._store.transaction() as tx:
+                with store.transaction() as tx:
                     held = rows.load(tx, approval_id)
                     if held is None:
                         raise ApprovalRefused("approval_unknown")
                     kept = rows.binding_of(tx, approval_id)
                     refusal, record = rows.consume_in(tx, held, kept, revision, digest, binding,
-                                                      milliseconds(self.now()), store=self._store)
+                                                      milliseconds(self.now()), store=store)
             except sqlite3.OperationalError:
                 time.sleep(min(0.001 * 2 ** attempt, 0.05))
                 continue

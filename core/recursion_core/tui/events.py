@@ -70,10 +70,10 @@ class EventLog:
     def _append(self, time_rel_ms, event_type, source, state, text, speech, focus) -> Event | None:
         if self.sealed:
             return None
-        self.last_seq += 1
-        event = Event(self.last_seq, time_rel_ms, event_type, source,
+        event = Event(self.last_seq + 1, time_rel_ms, event_type, source,
                       "untrusted" if source == "engine" else "trusted", state, text, speech, focus)
         self._events.append(event)
+        self.last_seq = event.seq
         return event
 
     def __iter__(self) -> Iterator[Event]:
@@ -119,7 +119,7 @@ def _escape_line(line: str) -> str:
     line = line.replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
     if "\u0085" in line:
         line = line.replace("\u0085", r"\u0085")
-    return line + "\n"
+    return line.encode("utf-8", "backslashreplace").decode("utf-8") + "\n"
 
 
 def to_jsonl(events: Iterable[Event]) -> str:

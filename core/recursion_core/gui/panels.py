@@ -48,13 +48,23 @@ REFUSALS = (
  _BAD_WITHHOLD) = REFUSALS
 
 
-def _panel_value(panel, key, default=None):
+_MISSING = object()
+
+
+def _panel_value(panel, key, present=True, default=None):
     try:
         if key in REQUIRED_PANEL_KEYS:
             return panel[key]
-        return panel.get(key, default)
+        got = panel.get(key, _MISSING)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(_NEEDS_KEYS) from exc
+    if present:
+        if got is _MISSING:
+            raise ValueError(_NEEDS_KEYS)
+        return got
+    if got is not _MISSING:
+        raise ValueError(_NEEDS_KEYS)
+    return default
 
 
 def panel_registry(panels):
@@ -74,12 +84,15 @@ def panel_registry(panels):
         except Exception as exc:  # noqa: BLE001 - whatever the iteration raises, the refusal is the first text
             raise ValueError(_NEEDS_KEYS) from exc
         try:
-            keys = set(panel.keys()) if isinstance(panel, Mapping) else set()
+            raw_keys = list(panel.keys()) if isinstance(panel, Mapping) else None
         except Exception as exc:  # noqa: BLE001
             raise ValueError(_NEEDS_KEYS) from exc
+        if raw_keys is None:
+            raise ValueError(_NEEDS_KEYS)
+        keys = {k for k in raw_keys if type(k) is str}
         if not REQUIRED_PANEL_KEYS <= keys:
             raise ValueError(_NEEDS_KEYS)
-        if keys - PANEL_KEYS:
+        if len(keys) != len(raw_keys) or keys - PANEL_KEYS:
             raise ValueError(_ONLY_READS)
         pid = _panel_value(panel, "id")
         if type(pid) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", pid):
@@ -92,14 +105,14 @@ def panel_registry(panels):
         reads = tuple(reads) if type(reads) in (list, tuple) else ()
         if not reads or any(type(r) is not str or r not in READS for r in reads):
             raise ValueError(_BAD_READS)
-        venue = _panel_value(panel, "venue")
+        venue = _panel_value(panel, "venue", "venue" in keys)
         if venue is not None and (type(venue) is not str or not re.fullmatch(r"[a-z0-9_]{1,48}", venue)):
             raise ValueError(_BAD_VENUE)
-        venue_use = _panel_value(panel, "venue_use")
+        venue_use = _panel_value(panel, "venue_use", "venue_use" in keys)
         if venue_use is not None and (type(venue_use) is not str
                                       or not re.fullmatch(r"[a-z0-9_]{1,48}:[a-z0-9_]{1,48}", venue_use)):
             raise ValueError(_BAD_VENUE_USE)
-        if type(_panel_value(panel, "withhold_venue_data", True)) is not bool:
+        if type(_panel_value(panel, "withhold_venue_data", "withhold_venue_data" in keys, True)) is not bool:
             raise ValueError(_BAD_WITHHOLD)
         # Always use the shared venue-data filter, even if the plugin asks otherwise.
         # O7 reads stay unscoped; venue_use is a label; declared venue filters data after the read.
@@ -113,7 +126,7 @@ _DROP = object()
 _RESPONSE_LEVEL = ("errors", "provenance")
 _MAX_DEPTH = 64  # containers below the response; deeper is withheld (the same bound as gui/surface.py)
 # The scalars json.loads gives (bool is an int; a float may be NaN or infinite). Anything else is withheld.
-_JSON_SCALARS = (str, int, float, type(None))
+_JSON_SCALARS = (str, int, bool, float, type(None))
 # One paper book. O7 v0 labels positions ``stock``; the paper gateway labels orders ``paper``.
 # A panel declaring either id keeps both row labels and both key prefixes. Any other venue
 # matches one id exactly. Display only.
@@ -122,18 +135,49 @@ PAPER_BOOK = frozenset({"paper", "stock"})
 
 def _owned_labels(venue):
     """Row labels a declared panel venue keeps. ``paper`` and ``stock`` own each other."""
-    if isinstance(venue, str) and venue in PAPER_BOOK:
+    if type(venue) is str and venue in PAPER_BOOK:
         return PAPER_BOOK
-    if isinstance(venue, str):
+    if type(venue) is str:
         return frozenset({venue})
     return frozenset()
 
 
 def _paper_book_key(key, venue):
     """True for ``paper_*`` and ``stock_*`` keys on a paper-book panel, and nothing else."""
-    if not (isinstance(venue, str) and venue in PAPER_BOOK and isinstance(key, str)):
+    if not (type(venue) is str and venue in PAPER_BOOK and type(key) is str):
         return False
     return key.startswith("paper_") or key.startswith("stock_")
+
+
+def _is_json_scalar(value):
+    val_type = type(value)
+    return any(val_type is kind for kind in _JSON_SCALARS)
+
+
+def _mapping_venue_rejected(value, owned):
+    """For non-plain mappings, also check ``"venue" in value`` before reading ``items()``."""
+    if type(value) is dict:
+        return False
+    try:
+        present = "venue" in value
+        if not present:
+            return False
+        label = value["venue"]
+    except Exception:  # noqa: BLE001
+        return True
+    return not (type(label) is str and label in owned)
+
+
+def _is_venue_key(key):
+    """True for ``"venue"`` or any non-exact-``str`` key matching or raising against ``"venue"``."""
+    if type(key) is str:
+        return key == "venue"
+    if issubclass(type(key), str) and str.__eq__(key, "venue"):
+        return True
+    try:
+        return bool(key == "venue")
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def filter_venue_rows(value, venue):
@@ -174,16 +218,33 @@ def filter_venue_rows(value, venue):
         return {}, True
     withheld = []
     passed = {}
-    if "venue" not in value:
-        owned = _owned_labels(venue)
-        for key in _RESPONSE_LEVEL:
-            if key in value:
+    owned = _owned_labels(venue)
+    if _mapping_venue_rejected(value, owned):
+        return {}, True
+    has_venue = False
+    if type(value) is not dict:
+        try:
+            has_venue = "venue" in value
+        except Exception:  # noqa: BLE001
+            return {}, True
+    entries = list(value.items())
+    for key, _ in entries:
+        if _is_venue_key(key):
+            if type(key) is not str:
+                return {}, True
+            has_venue = True
+    if not has_venue:
+        rest = []
+        for key, item in entries:
+            if type(key) is str and key in _RESPONSE_LEVEL:
                 # value[key] is one container below the response, as the rest of the answer counts.
-                shown = _without_other_venues(value[key], owned, withheld, 1)
+                shown = _without_other_venues(item, owned, withheld, 1)
                 if shown is not _DROP:
                     passed[key] = shown
-        value = {key: item for key, item in value.items() if key not in _RESPONSE_LEVEL}
-    kept = _venue_only(value, venue, False, withheld)
+            else:
+                rest.append((key, item))
+        entries = rest
+    kept = _venue_only_entries(entries, venue, False, withheld, 0)
     return {**({} if kept is _DROP else kept), **passed}, bool(withheld)
 
 
@@ -193,12 +254,17 @@ def _without_other_venues(value, owned, withheld, depth=0):
         withheld.append(value)
         return _DROP
     if isinstance(value, Mapping):
-        if "venue" in value and not (isinstance(value["venue"], str) and value["venue"] in owned):
+        if _mapping_venue_rejected(value, owned):
             withheld.append(value)
             return _DROP
+        entries = list(value.items())
+        for key, item in entries:
+            if _is_venue_key(key) and not (type(key) is str and type(item) is str and item in owned):
+                withheld.append(value)
+                return _DROP
         out = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
+        for key, item in entries:
+            if type(key) is not str:
                 withheld.append(item)
                 continue
             shown = _without_other_venues(item, owned, withheld, depth + 1)
@@ -208,39 +274,46 @@ def _without_other_venues(value, owned, withheld, depth=0):
     if isinstance(value, (list, tuple)):
         shown = (_without_other_venues(item, owned, withheld, depth + 1) for item in value)
         return [item for item in shown if item is not _DROP]
-    if isinstance(value, _JSON_SCALARS):
+    if _is_json_scalar(value):
         return value
     withheld.append(value)
     return _DROP
 
 
-def _venue_only(value, venue, scoped, withheld, depth=0):
+def _venue_only_entries(entries, venue, scoped, withheld, depth):
     owned = _owned_labels(venue)
+    for key, label in entries:
+        if _is_venue_key(key):
+            if not (type(key) is str and type(label) is str and label in owned):
+                withheld.append(entries)
+                return _DROP
+            scoped = True
+    out = {}
+    for key, item in entries:
+        if type(key) is not str:
+            withheld.append(item)
+            continue
+        # What sits under a paper_* / stock_* key is the book's own, like a labelled row.
+        child = _venue_only(item, venue, scoped or _paper_book_key(key, venue), withheld, depth + 1)
+        if child is not _DROP:
+            out[key] = child
+    return out if out or scoped else _DROP
+
+
+def _venue_only(value, venue, scoped, withheld, depth=0):
     if depth > _MAX_DEPTH and isinstance(value, (Mapping, list, tuple)):
         withheld.append(value)
         return _DROP
     if isinstance(value, Mapping):
-        if "venue" in value:
-            label = value["venue"]
-            if not (isinstance(label, str) and label in owned):
-                withheld.append(value)
-                return _DROP
-            scoped = True
-        out = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                withheld.append(item)
-                continue
-            # What sits under a paper_* / stock_* key is the book's own, like a labelled row.
-            child = _venue_only(item, venue, scoped or _paper_book_key(key, venue), withheld, depth + 1)
-            if child is not _DROP:
-                out[key] = child
-    elif isinstance(value, (list, tuple)):
+        if _mapping_venue_rejected(value, _owned_labels(venue)):
+            withheld.append(value)
+            return _DROP
+        return _venue_only_entries(list(value.items()), venue, scoped, withheld, depth)
+    if isinstance(value, (list, tuple)):
         out = [item for item in (_venue_only(v, venue, scoped, withheld, depth + 1) for v in value)
                if item is not _DROP]
-    elif scoped and isinstance(value, _JSON_SCALARS):
+        return out if out or scoped else _DROP
+    if scoped and _is_json_scalar(value):
         return value
-    else:
-        withheld.append(value)
-        return _DROP
-    return out if out or scoped else _DROP
+    withheld.append(value)
+    return _DROP

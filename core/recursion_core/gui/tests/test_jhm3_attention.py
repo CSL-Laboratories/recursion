@@ -326,7 +326,6 @@ class Jhm3AttentionTests(unittest.TestCase):
 
     def test_plane_b_refuses_affect_labels_and_oversize_before_signing(self):
         from recursion_core.events import plane_b_ledger as pb
-
         with mock.patch.object(pb, "sign_dsse_envelope") as sign:
             for event in ({"detail": [{"mood": "x"}]}, {"event_kind": "reaction"}, {"emoji_label": "x"}):
                 with self.assertRaisesRegex(Jhm3MonitorError, "E_JHM3_AFFECT_LABEL_REFUSED"):
@@ -360,7 +359,6 @@ class Jhm3AttentionTests(unittest.TestCase):
 
     def test_verdict_requires_all_three_factors(self):
         from recursion_core.events import split_plane
-
         metrics = _metrics()
         result = self.monitor.evaluate_verdict(**metrics)
         for key in ("f1", "f2", "f3", "passed"):
@@ -448,3 +446,6 @@ class Jhm3AttentionTests(unittest.TestCase):
             monitor.record_telemetry_event({"event_kind": "card_view", "ts_ms": 2})
         self.assertEqual(telemetry.shed_count, 1)
         self.assertEqual(telemetry._ring, before)
+
+if __name__ == "__main__":
+    unittest.main()

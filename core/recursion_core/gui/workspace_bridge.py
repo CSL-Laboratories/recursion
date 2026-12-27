@@ -200,13 +200,15 @@ class WorkspaceBridge:
             if "story" not in params:
                 raise BadInput("story")
             return dict(code="ok", story=self._stories.publish(params["story"], **self._provenance))
-        if op in ("supervisory.story.open", "supervisory.story.pin", "supervisory.feed.save"):
+        if op in ("supervisory.story.open", "supervisory.story.pin", "supervisory.story.resolve", "supervisory.feed.save"):
             sid = _ident(params, "story_id", _STORY)
             if op == "supervisory.feed.save":
                 self._stories.bookmark(sid)
                 return dict(code="ok", story_id=sid, saved=True)
             if op == "supervisory.story.open":
                 return dict(code="ok", story_id=sid, story=self._stories.get(sid))
+            if op == "supervisory.story.resolve":
+                return dict(code="ok", story_id=sid, resolved=self._stories.resolve_decision(sid))
             pinned = params.get("pinned")
             if type(pinned) is not bool:
                 raise BadInput("pinned")
@@ -239,6 +241,11 @@ class WorkspaceBridge:
             if visible:
                 self._hem05.record_visible(**binding, now_ms=now_ms)
                 return {"code": "ok"}
+            sid = _ident(params, "story_id", _STORY, required=False)
+            story = self._stories.get(sid)
+            if story and any(ref and ref.startswith("sha256:") and ref != binding["card_digest"]
+                             for ref in agent_stories.decision_refs(story)):
+                self._principals.refuse("E_CARD_DIGEST_MISMATCH", "story references a different card")
             if decision == "approve":
                 signed = params.get("signoff", params)
                 if type(signed) is not dict:
@@ -251,6 +258,7 @@ class WorkspaceBridge:
                 **binding, decision=decision, now_ms=now_ms, dwell_ms=params.get("dwell_ms"),
                 reread_scrolled=params.get("reread_scrolled", False), reread_suffix=params.get("reread_suffix"),
                 typed_digest_suffix=params.get("typed_digest_suffix", ""))
+            result["story_resolved"] = self._stories.resolve_decision(sid, decision_ref=binding["card_digest"])
             return {"code": "ok", **result}
         raise BadInput("op")
 

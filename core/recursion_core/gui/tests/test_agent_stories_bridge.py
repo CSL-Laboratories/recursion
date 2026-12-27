@@ -163,7 +163,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
 
     def test_wire_security_card_rendering_preserves_the_verified_snapshot(self):
         from recursion_core.fleet.wire_admission import build_permission_effect_card
-
         signer = None
         if not signing.backend_available():
             # Exercise the wire builder and digest binding with a deterministic signature double.
@@ -270,7 +269,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
     def test_blackboard_lease_round_trip_and_provenance(self):
         from recursion_core.fleet.blackboard import Blackboard
         from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
-
         board = self.enterContext(Blackboard(clock_ms=lambda: 100))
         feed = AgentStoryFeed(blackboard=board, on_plane_b=self.plane_b.append)
         lease = board.issue_lease("agent:writer")
@@ -655,6 +653,61 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         self.assertEqual(header["state"], "HEADER_COUNT")
         self.assertEqual(scheduler.header_needs_you, [header])
 
+    def test_resolved_story_preserves_published_history(self):
+        from recursion_core.gui.workspace_bridge import WorkspaceBridge
+        bridge, story = WorkspaceBridge(None), _decision()
+        feed, sid = bridge._stories, story["id"]
+        feed.publish(story)
+        self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "One thing needs you")
+        self.assertTrue(bridge.dispatch("supervisory.story.resolve", dict(story_id=sid))["resolved"])
+        self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "Nothing needs you")
+        self.assertIsNone(first_jump_target(feed.stories))
+        seen = dict(story, ring_state="seen")
+        self.assertEqual(validate_story(feed.get(sid)), seen)
+        self.assertEqual(feed.publish(story), seen)
+        with self.assertRaisesRegex(AgentStoryError, "E_STORY_STATE_UNBOUND: story id conflict"):
+            feed.publish(seen)
+        self.assertEqual(feed._published[sid], story)
+        info = feed.publish(_story(id="st_" + "1" * 16))
+        for key in (sid, info["id"], "st_" + "2" * 16):
+            self.assertFalse(feed.resolve_decision(key))
+
+    def test_resolved_decisions_release_capacity_unless_pinned(self):
+        feed = AgentStoryFeed()
+        for i in range(520):
+            sid = f"st_{i:016x}"
+            feed.publish(dict(_decision(), id=sid, pinned=i == 0))
+            self.assertTrue(feed.resolve_decision(sid))
+        self.assertEqual(len(feed._resolved), 512)
+        self.assertEqual(feed._resolved, set(feed._published))
+        self.assertTrue(feed.stories[0]["pinned"])
+
+    def test_card_decision_resolves_stories_only_after_admission(self):
+        from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
+        bridge = WorkspaceBridge(None, signoff_verifier=lambda *args: True)
+        bridge._principals.register_human("human:reader", "A" * 43)
+        a, b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        card = dict(principal_id="human:reader", card_digest=a, params_digest=b)
+        approve = dict(card, decision="approve", nonce="one", sig_b64u="A" * 86, user_presence_attested=True, dwell_ms=1)
+        decide, feed = "supervisory.card.decide", bridge._stories
+        explicit = feed.publish(_decision())
+        linked = feed.publish(dict(_decision(), id="st_" + "1" * 16, blocking_decision_ref=a))
+        other = dict(_decision(), id="st_" + "2" * 16)
+        other["body"]["effect_card_ref"] = b
+        feed.publish(other)
+        for sid, code in (("bad", "story_id"), (other["id"], "E_CARD_DIGEST_MISMATCH")):
+            with self.assertRaisesRegex(BadInput, code):
+                bridge.dispatch(decide, dict(approve, story_id=sid))
+        self.assertFalse(bridge._principals._consumed_signoffs or bridge._hem05._rows)
+        with self.assertRaisesRegex(BadInput, "E_HEM05_REREAD_REQUIRED"):
+            bridge.dispatch(decide, dict(approve, story_id=explicit["id"]))
+        self.assertEqual(feed.stories, [explicit, linked, other])
+        bridge.dispatch("supervisory.card.visible", card)
+        self.assertTrue(bridge.dispatch(decide, dict(approve, nonce="two", story_id=explicit["id"]))["story_resolved"])
+        self.assertEqual([s["ring_state"] for s in feed.stories], ["seen", "seen", "needs_you"])
+        self.assertTrue(bridge.dispatch(decide, dict(card, decision="deny", card_digest=b))["story_resolved"])
+        self.assertIsNone(first_jump_target(feed.stories))
+
     def test_open_decision_capacity_is_fail_closed(self):
         feed = AgentStoryFeed(on_plane_b=self.plane_b.append)
         for i in range(512):
@@ -718,3 +771,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         with self.assertRaises(AgentStoryError) as refused:
             scheduler.enqueue({"project_id": []}, ui_state=busy, now_s=61000)
         self.assertEqual(refused.exception.code, "E_BANNER_QUIET_WINDOW")
+
+if __name__ == "__main__":
+    unittest.main()

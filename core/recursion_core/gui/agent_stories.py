@@ -51,6 +51,10 @@ def _text(value):
     return type(value) is str and bool(value.strip())
 
 
+def decision_refs(story):
+    return story.get("blocking_decision_ref"), story["body"].get("effect_card_ref")
+
+
 def _open_decision(story):
     ref = story.get("blocking_decision_ref")
     closed = ("closed", "resolved", "answered")
@@ -297,7 +301,7 @@ class AgentStoryFeed(PlaneBSource):
 
     def __init__(self, blackboard=None, *, on_plane_b=None):
         super().__init__(on_plane_b=on_plane_b)
-        self._published, self._pins = {}, {}
+        self._published, self._pins, self._resolved = {}, {}, set()
         self._owns_blackboard = blackboard is None
         self.blackboard = [] if blackboard is None else blackboard
         self.bookmarks, self._bookmark_order, self.user_replies = set(), deque(), []
@@ -311,6 +315,8 @@ class AgentStoryFeed(PlaneBSource):
         story = deepcopy(self._published.get(sid))
         if sid in self._pins:
             story["pinned"] = self._pins[sid]
+        if sid in self._resolved:
+            story["ring_state"] = "seen"
         return story
 
     @locked
@@ -323,6 +329,14 @@ class AgentStoryFeed(PlaneBSource):
             return False
         self._pins[sid] = pinned
         return True
+
+    @locked
+    def resolve_decision(self, sid=None, *, decision_ref=None):
+        matches = {k for k, s in self._published.items() if s["ring_state"] == "needs_you"
+                   and (k == sid or decision_ref is not None and decision_ref in decision_refs(s))}
+        new = matches - self._resolved
+        self._resolved.update(new)
+        return bool(new)
 
     def publish(self, story, *, downgrade_on_unbound=False, **ctx):
         callback = ctx.pop("on_plane_b", None)
@@ -344,15 +358,17 @@ class AgentStoryFeed(PlaneBSource):
             if prior is not None:
                 # Python equality conflates booleans and numbers in gain/cost values.
                 if json.dumps(prior, sort_keys=True) == json.dumps(validated, sort_keys=True):
-                    return deepcopy(prior)
+                    return self._copy(sid)
                 detail = "story id conflict"
             else:
                 if len(self._published) >= 512:
-                    oldest = next((k for k, s in self._published.items() if s["ring_state"] != "needs_you"
+                    oldest = next((k for k, s in self._published.items()
+                                   if (s["ring_state"] != "needs_you" or k in self._resolved)
                                    and not self._pins.get(k, s.get("pinned"))), None)
                     if oldest is not None:
                         del self._published[oldest]
                         self._pins.pop(oldest, None)
+                        self._resolved.discard(oldest)
                 if len(self._published) < 512:
                     self._published[sid] = validated
                     return deepcopy(validated)

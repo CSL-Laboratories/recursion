@@ -36,20 +36,11 @@ and the object the method handlers and the engine drivers call:
   ``ready`` (S13: ready "only when the initialisation the service needs has succeeded"), so the other services
   of the composition start, and a request is refused ``store_absent``. A start does not raise there, since S13
   makes a service whose start raises fail the whole composition.
-* ``stop`` wakes and joins every worker a start launched and no stop has joined yet: the current one, one a
-  later start replaced, one an interrupted launch kept. Those workers share one wake signal, and a worker that
-  wakes to find the queue closing, or its generation gone, sets it again before it returns, so none takes the
-  signal another is waiting on.
-* ``start`` and ``stop`` run one at a time, whoever calls them: a start that comes while a stop runs waits until
-  that stop has joined its workers, and a stop waits for a start in progress. So no worker is published or
-  launched while a stop withdraws and joins, none a stop has read is forgotten, and no start clears the wake
-  a stop's worker is still waiting on. The lock is re-entrant, so a call on the thread that is inside a start or
-  a stop never waits for itself, wherever it lands: a subscriber the start calls (recovery tells the answered
-  ones, the start's offering the requested ones), which is told with ``_lock`` released and no store transaction
-  open. A signal handler is not covered: ``start`` and ``stop`` must not be called from one. It can land while
-  this thread holds ``_lock``, an Event's own lock or a store transaction a worker is waiting for, and the call
-  then waits for ever.
-  - A ``stop`` there runs at once, joins every worker and stands: a start counts the stops its own thread makes
+* Each deadline worker has its own wake and cancellation events. A replacement signals both events of its
+  predecessor. ``stop`` joins every worker, including replaced workers and interrupted launches.
+* ``start``, ``stop`` and ``recover`` serialize outside store transactions. The lifecycle lock is re-entrant for
+  subscriber calls made with ``_lock`` released. Never call these methods from a signal handler.
+  - A subscriber's ``stop`` runs at once, joins every worker and stands: a start counts the stops its own thread makes
     from the moment it is called, and one that sees a stop publishes no worker after it (one that had published
     ends stopped). A stop another thread made while this start waited for it is not this start's to undo.
   - A ``start`` inside a start or a stop on its thread is refused with ``RuntimeError`` and changes nothing. One
@@ -100,10 +91,11 @@ from recursion_core.approvals.model import ApprovalRefused
 from recursion_core.approvals.record import APPROVAL_DEADLINE_SECONDS, SURFACES, binding_problem, milliseconds
 
 try:  # EVENTS' store: a COMMIT that raised may or may not have been made durable
-    from recursion_core.events.db import CommitUnknown as _CommitUnknown
+    from recursion_core.events.db import CommitUnknown as _CommitUnknown, require_no_transaction
     _OUTCOME_UNKNOWN: tuple = (_CommitUnknown,)
 except ImportError:  # pragma: no cover - a tree without EVENTS' store
     _OUTCOME_UNKNOWN = ()
+    require_no_transaction = None
 
 __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
@@ -166,6 +158,35 @@ def timestamp_of(seconds: float) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
 
 
+class _Generation:
+    def __init__(self):
+        self.wake = threading.Event()
+        self.closing = threading.Event()
+
+
+class _WorkerEvent:
+    """Workers wait on and clear only their own events. Writers always signal the published generation."""
+
+    def __init__(self, queue, name):
+        self._queue, self._name = weakref.proxy(queue), name
+
+    def _event(self):
+        signals = getattr(self._queue._on_a_worker, "signals", self._queue._signals)
+        return getattr(signals, self._name)
+
+    def set(self):
+        getattr(self._queue._signals, self._name).set()
+
+    def is_set(self):
+        return self._event().is_set()
+
+    def clear(self):
+        self._event().clear()
+
+    def wait(self, timeout=None):
+        return self._event().wait(timeout)
+
+
 class ApprovalQueue:
     name = "approvals"
 
@@ -181,11 +202,12 @@ class ApprovalQueue:
         self._done_waiters: dict[int, int] = {}  # id(Event) -> active wait() registrations
         self._requested: list = []     # subscribers told after a request commits
         self._answered: list = []      # subscribers told after a request is resolved
-        self._wake = threading.Event()
-        self._closing = threading.Event()
+        self._signals = _Generation()
+        self._wake = _WorkerEvent(self, "wake")
+        self._closing = _WorkerEvent(self, "closing")
         self._worker: threading.Thread | None = None
         self._workers: list = []       # every worker a start launched and no stop has joined yet
-        self._lifecycle = threading.RLock()  # held across all of start and all of stop: one at a time
+        self._lifecycle = threading.RLock()  # serializes start, stop and recovery
         self._lifecycle_owner = None   # the thread inside start or stop, once recorded: a start it calls is refused
         self._stopped_here = threading.local()  # each thread's count of its stops, which a start reads first
         self._on_a_worker = threading.local()  # marked on each deadline worker's own thread
@@ -216,7 +238,7 @@ class ApprovalQueue:
         Refused with ``RuntimeError``, nothing changed, inside a start or stop on this thread (a subscriber it
         calls) and on a deadline worker's thread. A stop this thread makes from the moment of the call stands."""
         stops = self._stops_here()  # first: a stop on this thread from here on is one this start must not undo
-        self._refuse_on_a_worker("started")
+        self._check_lifecycle("started")
         with self._lifecycle:
             if self._lifecycle_owner == threading.get_ident():
                 raise RuntimeError("the approval queue cannot be started inside its own start or stop")
@@ -253,7 +275,7 @@ class ApprovalQueue:
             # started, so its drivers count as alive and nothing is recovered; the worker is started again below.
             log.warning("the approval deadline worker had ended without a stop; it is started again, and nothing "
                         "the queue holds was ended")
-        generation = object()
+        generation = _Generation()
         try:
             with self._lock:
                 # Held back until the worker runs: every surface subscribed now, and each one that subscribes while
@@ -271,12 +293,15 @@ class ApprovalQueue:
                     # through, and the queue is left stopped.
                     self._late = None
                     return "stopped"
-                # Ready before the worker runs, in one step with its generation: from here only this worker
-                # withdraws ready (on a failure) and restores it (after a sweep), so start never overwrites a
-                # failure the worker has already reported, and a worker whose generation has ended changes
-                # nothing.
-                self._closing.clear()
+                # Only the published generation can change readiness after this point.
                 self._generation = generation
+                if self._worker is not None:  # includes an interrupted launch or stop
+                    self._closing.set()  # interrupt a retry pause as well as a deadline wait
+                    self._wake.set()
+                if running or self._wake.is_set():
+                    generation.wake.set()  # include a request committed before launch
+                self._signals = generation
+                self._closing.clear()
                 self._worker = worker
                 self._workers.append(worker)  # stop joins it, whatever start comes after
                 self.ready = True
@@ -288,12 +313,7 @@ class ApprovalQueue:
                 self._late = None
                 self._running = self._stops_here() == stops  # a stop since the publication left it stopped
         except BaseException:
-            # Failed or interrupted anywhere above: the surfaces are let through, so a request after this is
-            # offered to every surface at once. If this start published its worker (the thread may have launched
-            # all the same, by an interruption that lands once it has), that worker is withdrawn as stop withdraws
-            # it, in the same step: it can never publish ready, and it is kept for stop to join, and the queue is
-            # left not started. If it had not, a worker of an earlier start that still runs is not this start's
-            # to withdraw: it and ``ready`` are left as they were.
+            # Let subscribers through. Withdraw only this start's worker and keep it for stop to join.
             with self._lock:
                 self._late = None
                 if self._generation is generation:
@@ -319,17 +339,8 @@ class ApprovalQueue:
         return "already_running" if running else "started"
 
     def stop(self, context=None) -> None:
-        """Signal every worker and return only once each has joined: the current one, one a later start replaced
-        and one an interrupted launch kept (a start never joins one: it only publishes its own). Interrupted,
-        the workers not yet joined are kept, and a second ``stop`` joins them. A worker whose thread never
-        launched (its start failed) has nothing to join and is let go; were it to launch late, its generation is
-        gone and it returns at once. One at a time with ``start`` (under ``_lifecycle``), so no start publishes
-        or launches a worker while this withdraws and joins. Called on a thread already inside a start or stop (a
-        subscriber), which holds the re-entrant ``_lifecycle``, it runs at once, and a start it
-        ran inside publishes nothing after it. Called on a deadline worker's thread it is refused with
-        ``RuntimeError`` and changes nothing: a worker cannot join itself, and one waiting there for
-        ``_lifecycle`` could be waiting on a stop joining it."""
-        self._refuse_on_a_worker("stopped")
+        """Withdraw the worker and join all launches. An interrupted join is retried by the next stop."""
+        self._check_lifecycle("stopped")
         with self._lifecycle:
             outer = self._lifecycle_owner  # this thread's own start or stop, if this call is inside one
             self._lifecycle_owner = threading.get_ident()
@@ -338,10 +349,10 @@ class ApprovalQueue:
             finally:
                 self._lifecycle_owner = outer  # a start the outer call makes after this is still refused
 
-    def _refuse_on_a_worker(self, what: str) -> None:
-        """A deadline worker's own thread (its sweep tells the answered subscribers) neither starts nor stops
-        the queue: it is refused at once, before it could wait for ``_lifecycle``. The thread's own mark is read,
-        so no lock is taken."""
+    def _check_lifecycle(self, what: str) -> None:
+        """A lifecycle owner can wait for the store or join its worker. Refuse both inversions first."""
+        if require_no_transaction is not None:
+            require_no_transaction("approvals.lifecycle")
         if getattr(self._on_a_worker, "marked", False):
             raise RuntimeError("the approval queue cannot be %s on its own deadline worker's thread" % what)
 
@@ -363,11 +374,7 @@ class ApprovalQueue:
                     self._worker = None
 
     def _withdraw(self) -> None:
-        """Withdraw ``ready`` and signal the worker to return. ``ready`` and the closing signal change together
-        under the lock, so a sweep that ends now cannot publish ready again (publishing needs the signal clear)
-        and its worker returns at its loop head; then it is woken. The generation is cleared in the same step
-        for tidiness only: nothing tells it apart, since a failing sweep of that worker can only write
-        ``ready = False`` over a ``False``, and the next start replaces the generation as it clears the signal."""
+        """Revoke the generation and readiness together so a finishing sweep cannot restore readiness."""
         with self._lock:
             self.ready = False
             self._running = False
@@ -429,7 +436,7 @@ class ApprovalQueue:
             raise ApprovalRefused("store_absent")
         now = self._clock()
         approval_id = self._mint()
-        if source not in self._deadlines:
+        if type(source) is not str or source not in self._deadlines:
             raise ApprovalRefused("source")
         if type(display) not in (list, tuple) or any(type(item) is not dict for item in display):
             raise ApprovalRefused("display")
@@ -600,27 +607,22 @@ class ApprovalQueue:
         return expired
 
     def _run(self, generation=None) -> None:
-        """The deadline worker: sweep at each deadline; on a failure, withdraw ``ready``, pause, and sweep again
-        at once (not at the next deadline, which an empty queue does not have): ``ready`` comes back with the
-        first sweep that succeeds.
-        It returns once the queue closes or its generation is no longer the queue's; a sweep it is in when that
-        happens is finished, and from then on it changes ``ready`` no more. The wake signal is shared with any
-        other worker still alive (one a later start replaced, or one an interrupted launch kept): a worker that
-        wakes to find the queue closing, or its generation gone, sets it again before it returns, so its own
-        clear never takes the wake another worker waits on, a stop's above all."""
+        """Sweep at each deadline. After a failure, withdraw readiness and retry after a pause."""
         self._on_a_worker.marked = True  # its start or stop calls are refused (see ``stop``)
+        self._on_a_worker.signals = generation if generation is not None else self._signals
         failed = False
-        while not self._closing.is_set() and self._generation is generation:
+        while self._generation is generation and not self._closing.is_set():
             try:
                 with self._store.transaction() as tx:
                     deadline = rows.next_deadline(tx)
                 wait = None if deadline is None else max(0.0, deadline / 1000 - self._clock())
                 if failed:
-                    wait = 0.0  # after a failure, sweep at once: only a sweep that succeeds restores ready
+                    wait = 0.0
+                if self._generation is not generation:
+                    break
                 self._wake.wait(None if wait is None else min(wait, threading.TIMEOUT_MAX))
                 self._wake.clear()
                 if self._closing.is_set() or self._generation is not generation:
-                    self._wake.set()  # passed on: the clear above may have taken another worker's wake
                     break
                 self.sweep()
                 failed = False
@@ -655,12 +657,12 @@ class ApprovalQueue:
         return offered
 
     def recover(self) -> dict:
-        """At start: end engine requests whose driver died, retire the bindings of approved ones not yet
-        carried out, write due expiries, offer again the requests never shown (during a start that offering
-        reaches no surface: the start makes it once its worker runs). While the queue counts as started and not
-        stopped (a second start, or a call made while it runs, even after its deadline worker ended without a
-        stop) its drivers count as alive, so it does nothing and reports ``running``: no request is ended and no
-        binding retired."""
+        """Recover dead drivers, due expiries and unshown requests only while stopped."""
+        self._check_lifecycle("recovered")
+        with self._lifecycle:
+            return self._recover()
+
+    def _recover(self) -> dict:
         closed, retired = [], []
         now = self.now()
         with self._lock:

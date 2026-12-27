@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import configparser
+import copy
 import csv
 import gzip
 import hashlib
@@ -21,13 +22,16 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import zipfile
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
@@ -54,6 +58,7 @@ SECRET = re.compile(
 BINARY = (".so", ".pyd", ".dll", ".dylib", ".exe", ".bin", ".o", ".a", ".lib", ".class", ".jar", ".wasm")
 COLD = "assert 'socket' not in sys.modules and 'ctypes' not in sys.modules"
 IMPORT = f"import sys, recursion_core; {COLD}; print(recursion_core.__version__)"
+_SCAN_CACHE, _SCAN_LOCK = OrderedDict(), threading.Lock()
 
 
 def _load_tool(name):
@@ -148,13 +153,16 @@ _matches_exclusion = lru_cache(maxsize=4096)(REACH.is_excluded)
 
 
 def _expected_source_files(repo, backend, *, wheel=False):
+    def onerror(error):
+        raise error
+
     root = repo / backend["module-root"]
     package = root / backend["module-name"]
     _require(package.is_dir(), "missing module directory")
     patterns = _patterns(backend, "wheel-exclude" if wheel else "source-exclude")
     skip = (".pyc", ".pyo", ".sh") if wheel else (".pyc", ".pyo")
     files = set()
-    for folder, dirs, names in os.walk(package):
+    for folder, dirs, names in os.walk(package, onerror=onerror):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         prefix = Path(folder).relative_to(root if wheel else repo).as_posix() + "/"
         for name in names:
@@ -224,7 +232,7 @@ def _compatible_uv(uv, config):
 
 
 def _scan_sources(repo, config):
-    # Overlap checkout checks with uv. _scan reuses only identical archive names and bytes.
+    # Overlap checkout checks with uv.
     report = REACH.scan_repo(str(repo))
     for name in _expected_source_files(repo, config["tool"]["uv"]["build-backend"]):
         _scan(name.removeprefix("core/"), (repo / name).read_bytes())
@@ -277,15 +285,16 @@ def metadata_parity(archives, project, repo):
     with zipfile.ZipFile(archives.wheel) as wheel, tarfile.open(archives.sdist, "r:gz") as source:
         raw = wheel.read(stem + ".dist-info/METADATA")
         _require(raw == _tar_bytes(source, stem + "/PKG-INFO"), "METADATA and PKG-INFO differ")
-    head, body = raw.split(b"\n\n", 1)
+    head, separator, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+    _require(separator and all(line.strip() for line in head.split(b"\n")), "invalid metadata headers")
     headers = BytesParser(policy=policy.default).parsebytes(head, headersonly=True)
-    _require(not headers.defects, "invalid metadata headers")
+    _require(not headers.defects and headers.get_unixfrom() is None and not headers.get_payload(),
+             "invalid metadata headers")
     _require("Author-email" not in headers and "Maintainer-email" not in headers, "email header in metadata")
     # Scan the original text and decoded values, including encoded or folded headers.
     _scan("metadata", raw + b"\n" + "\n".join(headers.values()).encode("utf-8"))
     readme = project["readme"]
-    _require(body.replace(b"\r\n", b"\n") == (repo / readme).read_bytes().replace(b"\r\n", b"\n"),
-             "README body differs")
+    _require(body == (repo / readme).read_bytes().replace(b"\r\n", b"\n"), "README body differs")
     _require(project["name"] == "csl-recursion" and project["requires-python"] == ">=3.12",
              "unexpected project name or Python requirement")
     _require(project["description"].strip(), "missing Summary")
@@ -305,7 +314,8 @@ def metadata_parity(archives, project, repo):
     }
     if readme.endswith(".md"):
         expected["Description-Content-Type"] = ["text/markdown"]
-    _require(set(headers.keys()) <= {*expected, "Project-URL", "Requires-Dist"}, "unexpected metadata header")
+    allowed = {key.lower() for key in expected} | {"project-url", "requires-dist"}
+    _require({key.lower() for key in headers} <= allowed, "unexpected metadata header")
     for key, values in expected.items():
         _require(sorted(headers.get_all(key, [])) == sorted(values), f"invalid {key}")
     pairs = []
@@ -341,13 +351,18 @@ def _has_secret(name, data):
     return SECRET.search(text)
 
 
-# A source file usually occurs in both archives. Reuse only exact name and byte matches.
-@lru_cache(maxsize=512)
 def _scan(name, data):
+    key = (name, hashlib.sha256(data).digest())
+    with _SCAN_LOCK:
+        if key in _SCAN_CACHE:
+            return _SCAN_CACHE.move_to_end(key)
     text = SCOPE.decode(data)
     _require(not _has_secret(name, text), f"credential marker in {name}")
     _require(not PRIVATE.search(text), f"private path or email in {name}")
     _require(not SCOPE.PATTERN.search(text), f"public scope violation in {name}")
+    with _SCAN_LOCK:
+        _SCAN_CACHE[key] = None
+        if len(_SCAN_CACHE) > 512: _SCAN_CACHE.popitem(last=False)
 
 
 @lru_cache(maxsize=1024)
@@ -388,6 +403,9 @@ def _check_wheel(wheel, repo, config, info):
         name = entry.orig_filename
         rel = name.removesuffix("/")
         _require(name == entry.filename and _valid_path(rel), "invalid wheel path")
+        kind = stat.S_IFMT(entry.external_attr >> 16)
+        _require(not kind or kind == (stat.S_IFDIR if entry.is_dir() else stat.S_IFREG),
+                 f"unsafe wheel member type: {name}")
         _require(rel.lower() not in seen, f"duplicate wheel member: {name}")
         seen.add(rel.lower())
         _require(not _excluded(rel, patterns), f"excluded wheel member: {name}")
@@ -395,6 +413,11 @@ def _check_wheel(wheel, repo, config, info):
         top_dir = entry.is_dir() and rel in ("recursion_core", info)
         _require(top_dir or rel.startswith(("recursion_core/", prefix)), "unexpected wheel top level")
         if entry.is_dir():
+            _require(entry.file_size == 0, f"nonempty wheel directory: {name}")
+            probe = copy.copy(entry)
+            probe.file_size = 1  # ZipExtFile truncates output to the declared size.
+            with wheel.open(probe) as stream:
+                _require(stream.read(1) == b"", f"non-empty wheel directory: {name}")
             if rel.startswith(prefix):
                 _require(rel == prefix + "licenses", f"unexpected dist-info directory: {name}")
             continue
@@ -438,6 +461,8 @@ def _check_sdist(source, repo, config, stem):
     for member in source:
         _require((member.isfile() or member.isdir()) and not member.linkname, "unsafe sdist member type")
         if member.isdir() and member.name == stem:
+            _require(stem not in seen, f"duplicate sdist member: {stem}")
+            seen.add(stem)
             continue
         _require(not (member.isfile() and member.name.endswith("/")), "invalid sdist path")
         rel = member.name[len(stem) + 1:].removesuffix("/")

@@ -2,7 +2,7 @@
 """Wheel reachability gate: every shipped .py file must be reachable from runtime entrypoints.
 
 Reads [tool.uv.build-backend] wheel-exclude from pyproject.toml, collects every shipped .py file
-under core/recursion_core/, computes AST import reachability from the 7 live runtime entrypoints,
+under core/recursion_core/, computes AST import reachability from the eight live runtime entrypoints,
 and exits 1 if any shipped module is unreachable, unparseable, or missing. Stdlib only; no network.
 
 Usage: python -X utf8 -B tools/check_wheel_reachability.py [--repo DIR] [--json]
@@ -23,6 +23,7 @@ DEFAULT_ENTRYPOINTS: tuple[str, ...] = (
     "recursion_core._entrypoints", "recursion_core.control.__main__", "recursion_core.control.mcp.__main__",
     "recursion_core.daemon.__main__", "recursion_core.plugin_host.__main__",
     "recursion_core.plugin_security.__main__", "recursion_core.remote.__main__",
+    "recursion_core.__main__",
 )
 
 
@@ -147,20 +148,53 @@ def _extract_edges(tree: ast.AST, mod: str, is_pkg: bool, mod_to_path: dict[str,
             if name in mod_to_path:
                 targets.add(mod_to_path[name])
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    class Imports(ast.NodeVisitor):
+        def visit_If(self, node: ast.If) -> None:
+            match node.test:
+                case (ast.Constant(value=False) | ast.Name(id="TYPE_CHECKING")
+                      | ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING")):
+                    for stmt in node.orelse:
+                        self.visit(stmt)
+                case _:
+                    self.generic_visit(node)
+
+        def visit_Import(self, node: ast.Import) -> None:
             for a in node.names:
                 add(a.name)
-        elif isinstance(node, ast.ImportFrom):
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
             base = _expand_from(mod, is_pkg, node.level, node.module)
             if base is None:
-                continue
+                return
             add(base)
             shadowed = pkg_shadowed.get(base, frozenset())
             for a in node.names:
                 for item in (pkg_all.get(base, ()) if a.name == "*" else (a.name,)):
                     if item not in shadowed:
                         add(f"{base}.{item}" if base else item)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            self.generic_visit(node)
+            match node.func:
+                case ast.Name(id="import_module") | ast.Attribute(value=ast.Name(id="importlib"), attr="import_module"):
+                    pass
+                case _:
+                    return
+            if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+                return
+            name = node.args[0].value
+            if not name.startswith("."):
+                add(name)
+            elif len(node.args) == 2:
+                target = name.lstrip(".")
+                level = len(name) - len(target)
+                match node.args[1]:
+                    case ast.Name(id="__package__"):
+                        add(_expand_from(mod, is_pkg, level, target) or "")
+                    case ast.Constant(value=str(package)) if package:
+                        add(_expand_from(package, True, level, target) or "")
+
+    Imports().visit(tree)
     return targets
 
 

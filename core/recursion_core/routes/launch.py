@@ -82,7 +82,6 @@ NT_BASE_ENV = (
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
 )
-_NT_BASE_ENV_FOLDED = frozenset(name.lower() for name in NT_BASE_ENV)
 
 
 def child_env(
@@ -98,13 +97,20 @@ def child_env(
     Names in ``never`` are dropped even if allowlisted, unless they are the selected credential.
     """
 
-    env = {name: parent_env[name] for name in BASE_ENV + extra_names if name in parent_env and name not in never}
     if sys.platform == "win32":
-        never_folded = {name.lower() for name in never}
-        for name, value in parent_env.items():
+        allowed = {name.lower() for name in BASE_ENV + NT_BASE_ENV + extra_names}
+        allowed.difference_update(name.lower() for name in never)
+        if credential is not None:
+            allowed.discard(credential[0].lower())
+        env = {}
+        # Keep one spelling per Windows name, independent of the parent's iteration order.
+        for name in sorted(parent_env):
             folded = name.lower()
-            if folded in _NT_BASE_ENV_FOLDED and folded not in never_folded and name not in env:
-                env[name] = value
+            if folded in allowed:
+                env[name] = parent_env[name]
+                allowed.remove(folded)
+    else:
+        env = {name: parent_env[name] for name in BASE_ENV + extra_names if name in parent_env and name not in never}
     if credential is not None:
         name, value = credential
         env[name] = value

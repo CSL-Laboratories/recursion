@@ -120,12 +120,15 @@ class OwnerLockTable:
             # behavior for subclasses and other key types by falling back to the scan.
             if type(owner) is not str or any(type(key) is not str for key in ordered):
                 self._held_by_owner = None
-            held = (self._held_by_owner.get(owner, ()) if self._held_by_owner is not None
-                    else [key for key, who in self._owner.items() if who == owner])
-            fresh = [key for key in ordered if self._owner.get(key) != owner]
-            if held and fresh and min(fresh) < max(held):
-                raise LockOrderError(min(fresh), max(held))
-            while any(self._owner.get(key) not in (None, owner) for key in ordered):
+            while True:
+                # A sibling using this owner may have acquired higher keys while we waited.
+                held = (self._held_by_owner.get(owner, ()) if self._held_by_owner is not None
+                        else [key for key, who in self._owner.items() if who == owner])
+                fresh = [key for key in ordered if self._owner.get(key) != owner]
+                if held and fresh and min(fresh) < max(held):
+                    raise LockOrderError(min(fresh), max(held))
+                if all(self._owner.get(key) is None for key in fresh):
+                    break
                 self._cv.wait()
             for key in ordered:
                 if self._owner.get(key) == owner:
@@ -138,6 +141,8 @@ class OwnerLockTable:
                         if held is None:
                             held = self._held_by_owner[owner] = set()
                         held.add(key)
+            if fresh:
+                self._cv.notify_all()  # A sibling's pending request may now violate lock order.
 
     def release(self, owner: str, keys: list[str]) -> None:
         with self._cv:
@@ -280,6 +285,9 @@ class InMemoryRunRegistry:
         if isinstance(path, str) and path and not rec.get("cgroup_marker"):
             rec["cgroup_marker"] = attested_marker or self._new_marker()
         if rec.get("state") != "stopped":
+            if type(rec["generation"]) is not int or rec["generation"] < 1:
+                raise StaleGeneration(rec["run_id"], None, None)
+            _check_pids(rec)
             return
         run_id = str(rec.get("run_id") or "")
         if (not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS
@@ -292,7 +300,7 @@ class InMemoryRunRegistry:
             raise StopUnattested(run_id, "cgroup_changed")
         proof_gen = attestation.get("generation")
         record_gen = rec.get("generation")
-        if not isinstance(proof_gen, int) or not isinstance(record_gen, int) or proof_gen > record_gen:
+        if type(proof_gen) is not int or type(record_gen) is not int or not 1 <= proof_gen <= record_gen:
             raise StopUnattested(run_id, "cgroup_changed")
         member_ids = attestation.get("member_ids")
         if not isinstance(member_ids, list):
@@ -303,7 +311,8 @@ class InMemoryRunRegistry:
             # A member still on the row must be one the proof named. A proof may name members the
             # row has already dropped; that history stays valid. Liveness goes through the same
             # proof ``put`` uses, so a process-table Exception is a refusal, not an escape.
-            if not isinstance(member, dict) or member.get("member_id") not in proved:
+            if (not isinstance(member, dict) or type(member.get("pid")) is not int
+                    or member.get("member_id") not in proved):
                 raise StopUnattested(run_id, "cgroup_changed")
             checked.append(member)
         if not self._members_proved_gone(checked):
@@ -313,6 +322,8 @@ class InMemoryRunRegistry:
         """True when ``pid`` is a member we cannot show is gone."""
         if pid is None:
             return False
+        if type(pid) is not int:
+            raise ValueError("pid")
         if self._processes is None:
             return True
         return bool(self._processes(pid))
@@ -422,7 +433,7 @@ class InMemoryRunRegistry:
         The same ``(member_id, pid)`` is idempotent and does not bump the generation. A new member
         bumps it, so a stop attestation built from the previous generation cannot commit over the join.
         """
-        if not isinstance(member_id, str) or not member_id or not isinstance(pid, int):
+        if not isinstance(member_id, str) or not member_id or type(pid) is not int:
             raise JoinRefused(run_id, "member")
 
         def attempt() -> dict:
@@ -470,14 +481,14 @@ class InMemoryRunRegistry:
     def _commit_locked(self, record: dict, *, store: bool = True) -> dict:
         run_id = record["run_id"]
         current = self._runs.get(run_id)
+        expected = record.get("generation")
         if current is None:
-            if record.get("generation") not in (None, 0):
-                raise StaleGeneration(run_id, record.get("generation"), None)
+            if expected is not None and (type(expected) is not int or expected != 0):
+                raise StaleGeneration(run_id, expected, None)
             stored = self._apply(None, 0, record)
         else:
-            expected = record.get("generation", None)
-            if not isinstance(expected, int) or expected != current["generation"]:
-                raise StaleGeneration(run_id, expected if isinstance(expected, int) else None, current["generation"])
+            if type(expected) is not int or expected != current["generation"]:
+                raise StaleGeneration(run_id, expected if type(expected) is int else None, current["generation"])
             # The generation matches a stopped record. A payload that is not itself stopped is a
             # different state, so the compare fails and the stop stays terminal.
             if current.get("state") == "stopped" and record.get("state") != "stopped":
@@ -530,6 +541,7 @@ class InMemoryRunRegistry:
             return stored
         self._bind_cgroup(current, stored)
         if current is None:
+            _check_pids(stored)
             members = [_member(m) for m in stored.get("members") or []]
         else:
             members = [_member(m) for m in current.get("members") or []]
@@ -554,7 +566,8 @@ class InMemoryRunRegistry:
         attestation = record.get("stop_attestation")
         if not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS:
             return False
-        if attestation.get("generation") != expected or attestation.get("cgroup") != record.get("cgroup"):
+        if (expected < 1 or type(attestation.get("generation")) is not int or attestation["generation"] != expected
+                or attestation.get("cgroup") != record.get("cgroup")):
             return False
         if not record.get("cgroup") or attestation.get("cgroup_marker") != record.get("cgroup_marker"):
             return False
@@ -588,7 +601,7 @@ class InMemoryRunRegistry:
         current = self._runs.get(run_id)
         if current is None:
             raise JoinRefused(run_id, "unknown")
-        if current["generation"] != expected_generation:
+        if type(expected_generation) is not int or current["generation"] != expected_generation:
             raise StaleGeneration(run_id, expected_generation, current["generation"])
         if current.get("state") == "stopped":
             raise JoinRefused(run_id, "stopped")
@@ -618,6 +631,12 @@ class InMemoryRunRegistry:
                 if rec is not None:
                     return _copy_record(rec)
             return None
+
+
+def _check_pids(record: dict) -> None:
+    for member in record.get("members") or []:
+        if not isinstance(member, dict) or type(member.get("pid")) is not int:
+            raise JoinRefused(record["run_id"], "member")
 
 
 def _member(member: dict) -> dict:

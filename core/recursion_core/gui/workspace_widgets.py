@@ -186,7 +186,7 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
     with scheduler._lock:
         for lane_name in (INPUT_ECHO, STOP_CONFIRM, VIEWPORT):
             for work in scheduler._lanes[lane_name]:
-                if work.epoch in scheduler._retired:
+                if work.epoch <= scheduler._retired_up_to:
                     continue
                 if lane_name == VIEWPORT and work.run == scheduler._patch:
                     continue  # already counted in the 1-op patch charge
@@ -424,7 +424,7 @@ class WorkspaceWidgets:
     @staticmethod
     def _retired_epoch_of(scheduler: FrameScheduler) -> int | None:
         with scheduler._lock:
-            return max(scheduler._retired, default=None)
+            return scheduler._retired_up_to or None
 
     def _retire_entry_under_lock(self, entry: _SessionSurface, fence_table: OrderedDict[str, list[int]],
                                  fence_key: str, *, record_refusal: bool) -> dict:

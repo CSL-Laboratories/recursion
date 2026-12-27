@@ -98,6 +98,7 @@ try:
 except ImportError:   # not POSIX: the store refuses to open (the end of the module text)
     fcntl = None
 
+from recursion_core.control._integrity import loads
 from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
 
@@ -359,7 +360,7 @@ class CredentialStore:
             if fd is not None:
                 os.close(fd)
         try:
-            doc = json.loads(raw.decode("utf-8"))
+            doc = loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError):
             raise CredentialStoreError("the store is not JSON") from None
         if type(doc) is not dict or set(doc) != {"version", "credentials"} or type(doc["version"]) is not int \
@@ -732,9 +733,9 @@ class CredentialStore:
         token holds: another grant of the same identity never widens it."""
 
         token_id, kind, principal_id = _text(token_id), _text(kind), _text(principal_id)   # round 6, DeepSeek 2
-        now = self._now()
         with self._lock:
             self._refresh()
+            now = self._now()
             record = self._grants.get(token_id) if isinstance(token_id, str) else None
             if (record is None or record["kind"] != kind or record["id"] != principal_id
                     or record["revoked_at"] is not None
@@ -749,10 +750,10 @@ class CredentialStore:
         read); the authorizer cuts to it again."""
 
         kind, principal_id = _text(kind), _text(principal_id)   # compared as their text (round 6, DeepSeek 2)
-        now = self._now()
         out: set[str] = set()
         with self._lock:
             self._refresh()
+            now = self._now()
             for record in self._grants.values():
                 if (record["kind"] == kind and record["id"] == principal_id and record["revoked_at"] is None
                         and (record["expires_at"] is None or now < record["expires_at"])):

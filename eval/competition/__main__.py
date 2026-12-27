@@ -29,6 +29,8 @@ def main(argv=None) -> int:
     run.add_argument("--attribution", choices=("local", "telemetry"), default="local")
     run.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if not args.arm or not args.arm.isascii():
+        parser.error("--arm must be a non-empty ASCII label")
     if not 0 <= args.fail_permille <= 1000:
         parser.error("--fail-permille must be in 0..1000")
     adapters = all_adapters()

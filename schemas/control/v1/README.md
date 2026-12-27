@@ -9,12 +9,11 @@ A draft may still change; each change is listed in `CHANGES.md` with what it bre
 `1.0` only when every lane that consumes it (the list is in `CHANGES.md`) has a fixture in this folder
 that passes. From `1.0` on, a schema changes only by adding.
 
-Nothing here adds behaviour to the daemon. The drafts describe what the daemon answers today (the
-run records, the six methods it has) and what the lanes that are about to start will write.
+The schemas describe stored records and the control API, including seven mandatory
+methods. A running daemon can register additional handlers.
 
-**The hosted gate collects these checks through `tools/test_wire_conformance.py` when it runs; this
-draft has no hosted conformance result.** Until it has one, the checks in `conformance/` have run only
-where someone ran them (see "Checking the fixtures").
+The hosted CI gate collects the conformance suite through `tools/test_wire_conformance.py`.
+See "Checking the fixtures" for the full suite and the shorter local check.
 
 ## What is in this folder
 
@@ -297,16 +296,21 @@ schema of its params and of everything it can answer, and states the rules (in i
 - An interrupt that fell back to Stop carries the Stop's own answer. While that Stop is pending the
   answer's code is `pending` and the session is `stop_pending`; `pending` means that and nothing else.
 
-Today's daemon answers six of the thirty-eight: `run.start`, `run.status`, `run.list`, `run.stop`,
-`route.list`, `plugin.list`. Whole exchanges of those six, refusals included, are captured
-under `fixtures/good/methods.v1/` (the files named `c*`) and validate against the table.
+Seven of the 38 methods are mandatory. Every daemon implements `run.start`, `run.status`,
+`run.list`, `run.stop`, `route.list`, `plugin.list` and `methods.list`. The method table
+itself answers `methods.list` and reports which additional handlers are available.
+In `fixtures/good/methods.v1/`, the `c*` files capture exchanges for the original six
+and `h14-methods-list.json` illustrates the discovery response.
 
-## Reserved
+## Stored Stop proofs and reserved fields
 
-Refused by the schemas until the lane that owns Stop defines them: a `launch_manifest` on the run
-record, and a stored `stop_attestation` whose proof is `removed`. The Stop answer's `attestation`,
-`containment_level`, `claim` and `fence` are defined here as PROVISIONAL shapes; no answer carries them
-until that lane adds them in a step of its own.
+The registry accepts two values for `stop_attestation.proof`. After the empty walk,
+`proof: empty` means this Stop did not remove the cgroup directory. `proof: removed`
+means this Stop removed it. See `fixtures/good/run.record.v1/h11-a-stored-removed-proof.json`.
+Both proofs require the same cgroup, marker, member and generation checks.
+
+The run record still refuses `launch_manifest`. The Stop response has separate,
+provisional fields for `attestation`, `containment_level`, `claim` and `fence`.
 
 ## What may still change (build against it, expect a note)
 
@@ -326,7 +330,7 @@ Each of these has a fixture, so a change shows up as a failing fixture, not as a
 | The transcript's `state`, `speech` and `focus` | `transcript.line.v1.json` | TUI |
 | The Task's `poll_interval_ms`, the status derived for `unknown` and `lost_reboot` runs, and that a Task of a run does not expire | `mcp.task.v1.json` | MCP |
 | `driver.v2`: the shapes of `start`, `handle` and `fork` | `driver.v2.json` | DRIVER-CC |
-| Scopes, page marks and MCP marks of the thirty-two methods that are new | `methods.table.v1.json` | CONTROL, PAGE, MCP |
+| Scopes, page marks and MCP marks of the 31 optional methods | `methods.table.v1.json` | CONTROL, PAGE, MCP |
 | The delegable methods of a session token | `session.token.v1.json` | CONTROL, DELEGATION |
 | The doctor report's checks | `methods.v1.json` | INSTALL |
 | The kinds of `principal` | `common.v1.json` | CONTROL |
@@ -386,14 +390,16 @@ python3.12 -m unittest discover -s conformance
 python3.12 conformance/wire_client.py
 ```
 
-The client in `conformance/` reads only these files. It imports nothing from the product. The hosted
-gate does not run it: the gate's file patterns do not reach `conformance/`, and the gate is frozen.
+The client imports nothing from the product. The first command runs the full suite,
+including consistency checks. The second checks fixtures and vectors only.
+The hosted gate runs the full suite through `tools/test_wire_conformance.py`,
+which also checks that it collects every conformance test.
 
 ## Where these drafts came from
 
-- The run records, the Stop answer and the six methods are the code at the candidate's head:
-  `control/registry.py`, `control/api.py`, `daemon/control_adapter.py`, `daemon/plugins.py`. Two things
-  the code's own descriptions leave out are in the schemas: the stored `stop` object also carries the
+- The run records, the Stop answer and the original six captured methods come from
+  `control/registry.py`, `control/api.py`, `daemon/control_adapter.py` and `daemon/plugins.py`.
+  `control/methods/__init__.py` supplies `methods.list`. The stored `stop` object also carries the
   `cgroup` and `cgroup_marker` the cleanup request was sent to; and in a Stop answer `repeat: true`
   means a Stop had already been asked, not that the run had already stopped.
 - The rest is the build plan's, for the contract's D3, D4, F7 and F8 lanes (a versioned control API, a

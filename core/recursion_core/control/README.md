@@ -9,12 +9,13 @@ recorded on F60, CSL-762).
 ## What it is
 
 - `api.py`: `ControlAPI.call(method, params) -> dict` with `run.start`, `run.status`, `run.list` and
-  `run.stop`, each answering with a typed code. Every surface (this CLI now, the GUI and Control MCP
-  later) goes through it; none has its own Stop path.
+  `run.stop`, each answering with a typed code. The CLI, GUI and Control MCP all use the
+  daemon's Stop path.
 - Stop: the first `run.stop` asks the injected cleanup layer (`KillTree`, a cgroup v2 + pidfd
-  abstraction running the #916 procedure) to stop the run's tree, then to confirm. Only a confirmed
-  empty cgroup answers `stopped`. A populated cgroup, a confirm timeout, an unknown answer or a cleanup
-  error answers `pending` with that reason, never `stopped` or `terminated`. A repeat stop on a stopped
+  abstraction running the #916 procedure) to stop the run's tree, then to confirm. Both an empty
+  cgroup and its verified removal after the empty walk can attest `stopped`. A populated cgroup,
+  a confirm timeout, an unknown answer or a cleanup error returns `pending` with the reason.
+  A repeat stop on a stopped
   run sends nothing; on a pending run it only re-checks, unless the earlier cleanup request itself
   raised, in which case the next stop sends it again. An unknown run is `run_unknown`. A start's
   `client_key` dedupes retries per tenant and is bound to that start's engine and prompt digest; reusing
@@ -90,9 +91,9 @@ recorded on F60, CSL-762).
   Every stored record has a `generation`. `put` of an existing run is a compare-and-swap on
   `(generation, state)`: it stores only when `generation` is the one `get` returned and the write does
   not leave `stopped`, then increments the generation. A stale writer raises and does not overwrite a
-  stop. `stopped` is terminal. It is stored only with an attestation (`proof: empty`, the cgroup path,
-  that cgroup's marker, the member ids, and that generation) and only when none of those members is
-  still alive; the member rows are then dropped. A later update that changes the cgroup identity is
+  stop. `stopped` is terminal. It requires an attestation (`proof: empty` or `proof: removed`,
+  the cgroup path, that cgroup's marker, the member ids and that generation). All members
+  must have exited before the registry drops their rows. A later update that changes the cgroup identity is
   refused, and a later `join_member` on a stopped run is refused. A cleanup request stores the cgroup
   path and marker it was sent to; a different identity is requested again. `reap_orphans` samples each member
   once, drops the members that sample says are gone, and does not by itself record `stopped`.
@@ -101,8 +102,8 @@ recorded on F60, CSL-762).
   and a stop cannot deadlock by taking those locks in opposite orders. A key is deleted once nobody holds
   it.
   The durable registry (B8, B9) and the real cgroup/pidfd cleanup (B6) are other build items.
-- `cli.py`: `recursion-control list | status RUN | stop RUN | start --tenant --engine --prompt`. It
-  makes one API call, prints the API's answer verbatim as JSON and exits 0 (ok, started, stopped),
+- `cli.py`: `recursion-control list | status RUN | stop RUN | start --tenant TENANT --engine ENGINE --prompt PROMPT [--client-key KEY]`.
+  These commands print a JSON answer and exit 0 (ok, started, stopped),
   3 (pending), 4 (run_unknown), 1 (other error) or 2 (usage). It imports no `os`, `signal` or
   `subprocess`. `recursion-control conditions` (CSL-799) reads `run.list` and prints the conditions it
   exposes with the TUI's labels and words (`{"code": ..., "conditions": [{"label", "text"}]}`); the TUI
@@ -241,28 +242,17 @@ its state folder (`daemon/README.md`, "Composition"). The refusals of an answer 
 `prompt_not_shown` (no opening on that surface), `conflict` / `stale_revision` (with
 `current_revision`), `conflict` / `digest_mismatch` and `conflict` / `already_resolved`.
 
-## Candidate and unwired
+## Daemon and client entry points
 
-No daemon serves this API yet, no MCP transport is implemented, the CLI has no packaged entry point (its
-API client factory is injected) and no real cleanup layer is wired. Nothing here talks to a real Codex or
-Claude Code client, a provider or the network; tests use fakes only.
+The Linux user daemon builds `ControlAPI` over a durable registry and the daemon's cleanup
+layer in `daemon/control_adapter.py`. The packaged `recursion-control` command and
+`python -m recursion_core.control` both use `control/client.py` (`SocketAPI`) on its
+owner-only Unix socket. With the daemon down the client answers `control_api_unavailable`
+(exit 1). A request the transport cannot frame (over its 1 MiB cap, or invalid JSON)
+returns `delivered: false` with detail `not_sent:<reason>` before connecting.
 
-**Update (CSL-738 composition).** The daemon now builds this API itself:
-`recursion_core/daemon/control_adapter.py` constructs `ControlAPI` over a durable registry and the
-daemon's cleanup layer and serves it on the owner-only Unix socket. `python -m recursion_core.control`
-is the packaged CLI entry point; its API factory is `control/client.py` `SocketAPI`, and with the daemon
-down it answers `control_api_unavailable` (exit 1). A request the transport cannot frame (over its 1 MiB
-cap, or not JSON) is refused before anything is connected: `delivered: false`, detail
-`not_sent:<reason>`. See `daemon/README.md`, "Composition". The Control
-MCP transport is still not implemented. The paragraph below is the state before that composition.
-
-**Not built here, owner not assigned: the daemon adapter.** This PR does not build the production
-adapter that makes the daemon (recursion #324, CSL-738) construct a `ControlAPI`, hand its client to
-this CLI, and give the GUI a device/pairing door onto it. #324's body says #327 owns that adapter; this
-PR does not take it on, and no other lane or issue is named for it yet. Until one is, the daemon's GUI
-door answers 401 and `cli.run(..., None)` answers `control_api_unavailable`, so Stop through the GUI or
-the packaged CLI on Nov 11 (PRODUCT.md 2.1, 3.4 S6) has no owner. Which lane and issue own it is
-the owner's call.
+`python -m recursion_core.control.mcp` runs the stdio server. See
+[Control MCP](mcp/README.md) for endpoint selection and the startup checks.
 
 ## Tests
 

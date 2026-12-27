@@ -12,63 +12,37 @@ from unittest import mock
 from recursion_core.approvals import effect_card
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.gui.agent_stories import (
-    HELPERS_CAPTION,
-    AgentStoryError,
-    AgentStoryFeed,
-    QuietWindowScheduler,
-    calm_exception_header,
-    first_jump_target,
-    story_from_storm_overlap,
-    validate_story,
+    HELPERS_CAPTION, AgentStoryError, AgentStoryFeed, QuietWindowScheduler,
+    calm_exception_header, first_jump_target, story_from_storm_overlap, validate_story,
 )
 from recursion_core.gui.jhm3_monitor import Jhm3Monitor, Jhm3MonitorError
-from recursion_core.gui.mobile_bridge import (
-    SYSTEM_FONT_STACK,
-    MobileBridge,
-    MobileBridgeError,
-    assert_no_external_assets,
-)
+from recursion_core.gui.mobile_bridge import SYSTEM_FONT_STACK, MobileBridge, MobileBridgeError, assert_no_external_assets
+from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
 from recursion_core.plugin_security import signing
 from recursion_core.remote import device_state, pairing, rights
 
+SCHEMA = json.loads((Path(__file__).resolve().parents[4] / "schemas/control/v2/agent-story.v1.json").read_bytes())
+
 
 def _story(**changes):
-    story = {
-        "id": "st_0123456789abcdef",
-        "project_id": "alpha",
-        "author_principal": "agent:builder",
-        "created_at_ms": 100,
-        "ring_state": "unseen",
-        "archetype": "digest_list",
-        "body": {"items": [{"event_id": "a1", "label": "Tests completed"}]},
-    }
+    story = dict(id="st_0123456789abcdef", project_id="alpha", author_principal="agent:builder",
+                 created_at_ms=100, ring_state="unseen", archetype="digest_list",
+                 body={"items": [{"event_id": "a1", "label": "Tests completed"}]})
     return dict(story, **changes)
 
 
 def _decision():
-    options = [
-        {
-            "option_id": name,
-            "params_digest": "sha256:" + digit * 64,
-            "gain": [{"kind": "tests_delta", "value": tests, "source_event_id": "a1"}],
-            "cost": [{"kind": "files_touched", "value": files, "source_event_id": "a2"}],
-        }
-        for name, digit, tests, files in (("apply", "1", 3, 2), ("keep", "2", 0, 0))
-    ]
-    return _story(
-        ring_state="needs_you",
-        blocking_decision_ref="decision-1",
-        archetype="conflict_overlap_decision",
-        body={"effect_card_ref": "card-1", "options": options},
-    )
+    options = [dict(option_id=name, params_digest="sha256:" + digit * 64,
+                    gain=[dict(kind="tests_delta", value=tests, source_event_id="a1")],
+                    cost=[dict(kind="files_touched", value=files, source_event_id="a2")])
+               for name, digit, tests, files in (("apply", "1", 3, 2), ("keep", "2", 0, 0))]
+    return _story(ring_state="needs_you", blocking_decision_ref="decision-1",
+                  archetype="conflict_overlap_decision", body={"effect_card_ref": "card-1", "options": options})
 
 
 def _eureka():
-    return _story(
-        ring_state="eureka",
-        archetype="evidence_converge_eureka",
-        body={"sources": [{"span_ref": "span-1"}], "finding_ref": "finding-1"},
-    )
+    return _story(ring_state="eureka", archetype="evidence_converge_eureka",
+                  body={"sources": [{"span_ref": "span-1"}], "finding_ref": "finding-1"})
 
 
 def _pair_phone(clock):
@@ -96,11 +70,8 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         """AT-W32B-01. Narration cannot replace a decision or bypass redaction."""
         feed = AgentStoryFeed(on_plane_b=self.plane_b.append)
         forged = "E_EFFECT_CARD_NARRATION_FORGED"
-        collapsed = {
-            "label": "agent narration (unverified)",
-            "default_collapsed": True,
-            "lines": ["I suggest the first option."],
-        }
+        collapsed = dict(label="agent narration (unverified)", default_collapsed=True,
+                         lines=["I suggest the first option."])
 
         def assert_publish_refused(story):
             original = deepcopy(story)
@@ -124,16 +95,12 @@ class AgentStoriesBridgeTests(unittest.TestCase):
                 del without_card["effect_card_ref"]
                 assert_publish_refused(dict(story, body=without_card))
             for narration in (
-                {"policy": "redacted", "substituted": True},
-                {"policy": "redacted", "replaces_options": True},
-                {"policy": "redacted", "replaces_card": True},
-                {"policy": "redacted", "wrapped": False},
-                {"policy": "redacted", "text": "Choose apply."},
-                {"policy": "redacted", "redacted": False},
+                {"policy": "redacted", "substituted": True}, {"policy": "redacted", "replaces_options": True},
+                {"policy": "redacted", "replaces_card": True}, {"policy": "redacted", "wrapped": False},
+                {"policy": "redacted", "text": "Choose apply."}, {"policy": "redacted", "redacted": False},
                 {"policy": "redacted", "lines": ["unexpected"]},
                 {"policy": "collapsed", "redacted": True, "line_count": 1},
-                "Choose apply.",
-                collapsed,
+                "Choose apply.", collapsed,
             ):
                 with self.subTest(gate=gate, narration=narration):
                     model = dict(body, narration=narration)
@@ -211,8 +178,7 @@ class AgentStoriesBridgeTests(unittest.TestCase):
                     validate_story(dict(_decision(), body=model), on_plane_b=self.plane_b.append)
 
     def test_principal_grammar_matches_the_story_schema_and_reply_contract(self):
-        schema = Path(__file__).resolve().parents[4] / "schemas/control/v2/agent-story.v1.json"
-        pattern = json.loads(schema.read_bytes())["properties"]["author_principal"]["pattern"]
+        pattern = SCHEMA["properties"]["author_principal"]["pattern"]
         feed = AgentStoryFeed(on_plane_b=self.plane_b.append)
         for suffix in ("_", "-", ".x", "", "a" * 65, "UPPER"):
             author = "agent:" + suffix
@@ -234,7 +200,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         meta = dict(story_id=_story()["id"], project_id="alpha", author_principal="agent:writer",
                     created_at_ms=7, source_event_id="evt-7", on_plane_b=self.plane_b.append)
         info = story_from_storm_overlap(overlap, **meta)
-        from recursion_core.gui.workspace_bridge import WorkspaceBridge
         bridge = WorkspaceBridge(None)
         params = {k: v for k, v in meta.items() if k != "on_plane_b"}
         self.assertEqual(bridge.dispatch("supervisory.story.storm_overlap", dict(params, overlap=overlap))["story"], info)
@@ -268,7 +233,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
 
     def test_blackboard_lease_round_trip_and_provenance(self):
         from recursion_core.fleet.blackboard import Blackboard
-        from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
         board = self.enterContext(Blackboard(clock_ms=lambda: 100))
         feed = AgentStoryFeed(blackboard=board, on_plane_b=self.plane_b.append)
         lease = board.issue_lease("agent:writer")
@@ -347,21 +311,21 @@ class AgentStoriesBridgeTests(unittest.TestCase):
             with self._refused(AgentStoryError, "E_JHM3_AFFECT_LABEL_REFUSED"):
                 validate_story(_story(meta=payload), on_plane_b=self.plane_b.append)
 
-    def test_story_fields_are_closed_and_match_schema(self):
-        path = Path(__file__).resolve().parents[4] / "schemas/control/v2/agent-story.v1.json"
-        schema = json.loads(path.read_bytes())
-        props = schema["$defs"]["conflict_overlap_decision"]["properties"]
-        self.assertEqual(schema["properties"]["read"], {"type": "boolean"})
-        self.assertEqual(set(props), {"options", "effect_card_ref", "gate", "narration"})
-        for field in ("gate", "narration"):
-            self.assertEqual(props[field]["type"], "object")
+    def _validator(self):
         try:
             from jsonschema import Draft202012Validator
         except ImportError:
-            validator = None
-        else:
-            Draft202012Validator.check_schema(schema)
-            validator = Draft202012Validator(schema)
+            return None
+        Draft202012Validator.check_schema(SCHEMA)
+        return Draft202012Validator(SCHEMA)
+
+    def test_story_fields_are_closed_and_match_schema(self):
+        props = SCHEMA["$defs"]["conflict_overlap_decision"]["properties"]
+        self.assertEqual(SCHEMA["properties"]["read"], {"type": "boolean"})
+        self.assertEqual(set(props), {"options", "effect_card_ref", "gate", "narration"})
+        for field in ("gate", "narration"):
+            self.assertEqual(props[field]["type"], "object")
+        validator = self._validator()
         story = dict(_decision(), read=True)
         body = story["body"]
         body.update(gate={"kind": "merge"}, narration={"policy": "redacted"})
@@ -457,19 +421,15 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         for gate in ("security", "merge"):
             with self.subTest(gate=gate):
                 with self._refused(MobileBridgeError, "E_BRIDGE_GATE_DESKTOP_ONLY"):
-                    bridge.handle_phone_action(
-                        device_id, gate_kind=gate, decision="approve", card_ref="card-1",
-                    )
+                    bridge.handle_phone_action(device_id, gate_kind=gate, decision="approve", card_ref="card-1")
                 self.assertEqual(self.plane_b[-1]["gate_kind"], gate)
                 self.assertEqual(book.list(), active)
                 self.assertIs(book.admit(device_id, "read").ok, True)
                 self.assertIs(book.admit(device_id, "approve").ok, False)
 
         unavailable = "E_BRIDGE_DEVICE_STATE_UNAVAILABLE"
-        missing = MobileBridge(
-            device_state_loader=lambda: (_ for _ in ()).throw(ImportError()),
-            on_plane_b=self.plane_b.append,
-        )
+        missing = MobileBridge(device_state_loader=lambda: (_ for _ in ()).throw(ImportError()),
+                               on_plane_b=self.plane_b.append)
         with self._refused(MobileBridgeError, unavailable):
             missing.project_for_phone(device_id, stories)
         self.assertIsNone(missing.device_book)
@@ -653,11 +613,37 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         self.assertEqual(header["state"], "HEADER_COUNT")
         self.assertEqual(scheduler.header_needs_you, [header])
 
+    def test_open_projects_read_state_without_changing_publications(self):
+        bridge = WorkspaceBridge(None, convergence_records={"finding-1"})
+        feed, validator = bridge._stories, self._validator()
+        update, finding = _story(), dict(_eureka(), id="st_" + "1" * 16, read=False)
+        for story in (update, finding):
+            bridge.dispatch("supervisory.story.publish", {"story": story})
+        for story, ring in ((finding, "eureka"), (update, "seen")):
+            self.assertEqual(first_jump_target(bridge.dispatch("supervisory.snapshot", {})["stories"]), story)
+            sid, expected = story["id"], dict(story, read=True, ring_state=ring)
+            opened = bridge.dispatch("supervisory.story.open", {"story_id": sid})
+            self.assertEqual(opened, dict(code="ok", story_id=sid, story=expected))
+            self.assertEqual(validate_story(opened["story"]), expected)
+            if validator:
+                validator.validate(opened["story"])
+            self.assertFalse(feed.mark_read(sid))
+            self.assertEqual(feed.publish(story), expected)
+            with self.assertRaisesRegex(AgentStoryError, "story id conflict"):
+                feed.publish(expected)
+            self.assertEqual(feed._published[sid], story)
+        for i, ignored in enumerate((_story(ring_state="seen"), dict(_eureka(), read=True)), start=2):
+            sid = feed.publish(dict(ignored, id=f"st_{i:016x}"))["id"]
+            self.assertFalse(feed.mark_read(sid))
+        self.assertIsNone(first_jump_target(feed.stories))
+
     def test_resolved_story_preserves_published_history(self):
-        from recursion_core.gui.workspace_bridge import WorkspaceBridge
         bridge, story = WorkspaceBridge(None), _decision()
         feed, sid = bridge._stories, story["id"]
+        self.assertFalse(feed.mark_read(sid))
         feed.publish(story)
+        self.assertEqual(bridge.dispatch("supervisory.story.open", dict(story_id=sid))["story"], story)
+        self.assertNotIn(sid, feed._read)
         self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "One thing needs you")
         self.assertTrue(bridge.dispatch("supervisory.story.resolve", dict(story_id=sid))["resolved"])
         self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "Nothing needs you")
@@ -683,7 +669,6 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         self.assertTrue(feed.stories[0]["pinned"])
 
     def test_card_decision_resolves_stories_only_after_admission(self):
-        from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
         bridge = WorkspaceBridge(None, signoff_verifier=lambda *args: True)
         bridge._principals.register_human("human:reader", "A" * 43)
         a, b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
@@ -698,12 +683,24 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         for sid, code in (("bad", "story_id"), (other["id"], "E_CARD_DIGEST_MISMATCH")):
             with self.assertRaisesRegex(BadInput, code):
                 bridge.dispatch(decide, dict(approve, story_id=sid))
+        request = dict(approve, story_id=explicit["id"])
+        for key in ("card_id", "decision_id"):
+            with self.assertRaisesRegex(BadInput, key):
+                bridge.dispatch(decide, {**request, key: "bad ref"})
+        for fields in ({}, dict(card_id="card-2"), dict(decision_id="decision-2"),
+                       dict(decision_id="decision-1", card_id="card-2"), dict(card_id="card-1", decision_id="decision-2"),
+                       dict(story_id=linked["id"], decision_id="decision-1"), dict(story_id=other["id"], card_id=b)):
+            for decision in ("approve", "deny"):
+                with self.subTest(fields=fields, decision=decision), self.assertRaisesRegex(BadInput, "E_CARD_DIGEST_MISMATCH"):
+                    bridge.dispatch(decide, dict(request, decision=decision, **fields))
+                self.assertEqual(feed.stories, [explicit, linked, other])
         self.assertFalse(bridge._principals._consumed_signoffs or bridge._hem05._rows)
+        bound = dict(request, card_id="card-1", decision_id="decision-1")
         with self.assertRaisesRegex(BadInput, "E_HEM05_REREAD_REQUIRED"):
-            bridge.dispatch(decide, dict(approve, story_id=explicit["id"]))
+            bridge.dispatch(decide, bound)
         self.assertEqual(feed.stories, [explicit, linked, other])
         bridge.dispatch("supervisory.card.visible", card)
-        self.assertTrue(bridge.dispatch(decide, dict(approve, nonce="two", story_id=explicit["id"]))["story_resolved"])
+        self.assertTrue(bridge.dispatch(decide, dict(bound, nonce="two"))["story_resolved"])
         self.assertEqual([s["ring_state"] for s in feed.stories], ["seen", "seen", "needs_you"])
         self.assertTrue(bridge.dispatch(decide, dict(card, decision="deny", card_digest=b))["story_resolved"])
         self.assertIsNone(first_jump_target(feed.stories))
@@ -727,10 +724,12 @@ class AgentStoriesBridgeTests(unittest.TestCase):
         for i in range(10000):
             key = f"st_{i:016x}"
             feed.publish(_story(id=key, created_at_ms=i))
+            self.assertTrue(feed.mark_read(key))
             feed.bookmark(key)
             feed.bookmark(key)
             feed.reply(key, "note", "human:reader")
         self.assertEqual(len(feed.stories), 512)
+        self.assertEqual(feed._read, {s["id"] for s in feed.stories[2:]})
         self.assertEqual(feed.stories[:2], [pinned, blocking])
         self.assertEqual(feed.stories[2]["created_at_ms"], 10000 - 510)
         self.assertEqual(len(feed.user_replies), 512)

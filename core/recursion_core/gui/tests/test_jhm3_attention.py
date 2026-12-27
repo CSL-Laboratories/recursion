@@ -27,19 +27,9 @@ from recursion_core.plugin_security import signing
 
 
 def _metrics(**changes):
-    baseline = {
-        "merged_changes": 100,
-        "surviving_changes": 98,
-        "changed_lines": 1000,
-        "rework_lines": 20,
-        "reviewed": 1000,
-        "injected": 30,
-        "detected": 30,
-        "aor_min": 0.70,
-        "operator_alarms_per_hr": 6.0,
-        "agent_escalations_per_hr": (0.1, 0.1),
-        "agents_active": 2,
-    }
+    baseline = dict(merged_changes=100, surviving_changes=98, changed_lines=1000, rework_lines=20,
+                    reviewed=1000, injected=30, detected=30, aor_min=0.70, operator_alarms_per_hr=6.0,
+                    agent_escalations_per_hr=(0.1, 0.1), agents_active=2)
     return dict(baseline, **changes)
 
 
@@ -339,10 +329,7 @@ class Jhm3AttentionTests(unittest.TestCase):
     def test_monitor_import_firewall(self):
         path = Path(__file__).resolve().parents[1] / "jhm3_monitor.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        forbidden = {
-            "socket", "http", "urllib", "ssl", "asyncio", "ftplib", "smtplib", "xmlrpc",
-            "cryptography", "eval",
-        }
+        forbidden = {"socket", "http", "urllib", "ssl", "asyncio", "ftplib", "smtplib", "xmlrpc", "cryptography", "eval"}
         violations = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -365,10 +352,7 @@ class Jhm3AttentionTests(unittest.TestCase):
             self.assertIs(result[key], True)
         self.assertEqual(result["reasons"], [])
         self.assertGreaterEqual(result["aor_lcb"], metrics["aor_min"])
-        self.assertEqual(
-            result["aor_lcb"],
-            split_plane.anytime_bernoulli_lcb(metrics["detected"], metrics["injected"]),
-        )
+        self.assertEqual(result["aor_lcb"], split_plane.anytime_bernoulli_lcb(metrics["detected"], metrics["injected"]))
 
         for factor, changes in (
             ("F1", {"surviving_changes": 89}),
@@ -398,15 +382,10 @@ class Jhm3AttentionTests(unittest.TestCase):
 
     def test_canary_rate_boundaries_and_isolation(self):
         for reviewed, injected, seed in (
-            (0, 0, False),
-            (24, 0, False),  # One more would exceed 4%.
-            (25, 0, True),
-            (50, 0, True),
-            (51, 1, True),
-            (100, 1, True),
+            (0, 0, False), (24, 0, False),  # One more would exceed 4%.
+            (25, 0, True), (50, 0, True), (51, 1, True), (100, 1, True),
             (100, 2, False),  # Already at the 2% floor.
-            (100, 3, False),
-            (100, 4, False),
+            (100, 3, False), (100, 4, False),
         ):
             with self.subTest(reviewed=reviewed, injected=injected):
                 card = self.monitor.seed_canary("card-1", reviewed_count=reviewed, injected_count=injected)

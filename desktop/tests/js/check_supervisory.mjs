@@ -1,51 +1,31 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-
 import { ActionError, makeSupervisoryActions, toWorkspaceSupervisoryDispatch } from "../../ui/js/actions.js";
 import { renderEffectCard } from "../../ui/js/effect_card.js";
-import {
-  assertNoBannedCardFields, createQuietWindowScheduler, createSupervisoryState,
-  effectCardToApprovalLines, firstJumpStory, renderSupervisoryView,
-} from "../../ui/js/supervisory.js";
+import { assertNoBannedCardFields, createQuietWindowScheduler, createSupervisoryState,
+  effectCardToApprovalLines, firstJumpStory, renderSupervisoryView, } from "../../ui/js/supervisory.js";
 import { inertTransport } from "../../ui/js/transport.js";
 import { contrast } from "../../ui/js/views.js";
 import { fakeDocument, windowDocument } from "./support.mjs";
 
 // app.js starts a window on import. Effect cards also use the page document.
 globalThis.document = windowDocument();
+const { startWindow, buildAction } = await import("../../ui/js/app.js");
 
-function named(id, run) {
-  return async (t) => {
-    const label = id + " " + t.name;
-    try {
-      await run();
-      console.log(label + ": PASS");
-    } catch (error) {
-      console.error(label + ": FAIL");
-      throw error;
-    }
-  };
-}
-
-function planeB() {
-  const codes = [];
-  return { codes, onPlaneB: ({ code }) => codes.push(code) };
-}
-
+const named = (id, run) => async (t) => {
+  const label = id + " " + t.name;
+  try { await run(); } catch (error) { console.error(label + ": FAIL"); throw error; }
+  console.log(label + ": PASS");
+};
+function planeB() { const codes = []; return { codes, onPlaneB: ({ code }) => codes.push(code) }; }
 function refused(code, log, operation, snapshot) {
-  const before = structuredClone(snapshot());
-  const offset = log.codes.length;
+  const before = structuredClone(snapshot()), offset = log.codes.length;
   assert.throws(operation, { code });
   assert.deepEqual(snapshot(), before, code + " left partial state");
   assert.deepEqual(log.codes.slice(offset), [code], "Plane B");
 }
-
-function reject(onPlaneB, code) {
-  onPlaneB({ code });
-  throw Object.assign(new Error(code), { code });
-}
-
+function reject(onPlaneB, code) { onPlaneB({ code }); throw Object.assign(new Error(code), { code }); }
 function liveUi() {
   // Latin-1 preserves every byte, including CR and bytes above 0x7e.
   const read = (name) => readFileSync(new URL("../../ui/" + name, import.meta.url), "latin1");
@@ -54,15 +34,12 @@ function liveUi() {
   for (const f of ["supervisory.js", "effect_card.js", "actions.js", "app.js"]) assert.ok(scripts[f], f);
   return { scripts, html: read("index.html"), css: read("style.css") };
 }
-
 function checkSources(check, input, code) {
-  const log = planeB();
-  const run = () => check({ ...input, onPlaneB: log.onPlaneB });
+  const log = planeB(), run = () => check({ ...input, onPlaneB: log.onPlaneB });
   // Include the fake DOM's attribute maps, child ordering and listener lists.
   const snapshot = () => JSON.stringify(input, (_, value) => value instanceof Map ? [...value] : value);
   if (code) return refused(code, log, run, snapshot);
-  assert.equal(run(), true);
-  assert.deepEqual(log.codes, []);
+  assert.equal(run(), true); assert.deepEqual(log.codes, []);
 }
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; " +
@@ -71,15 +48,13 @@ const SINK = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragme
 
 function scanUiStatic({ scripts, html, css, onPlaneB }) {
   const fail = () => reject(onPlaneB, "E_UI_STATIC_VIOLATION");
-  for (const source of [...Object.values(scripts), html, css]) {
+  for (const source of [...Object.values(scripts), html, css])
     if (/[^\x20-\x7e\n]/.test(source) || SINK.test(source)) fail();
-  }
   const page = html.replace(/<!--.*?-->/gs, "");
   const policies = page.match(/<meta\b[^>]*\bcontent-security-policy\b[^>]*>/gi) ?? [];
   if (policies.length !== 1 || policies[0] !== '<meta http-equiv="Content-Security-Policy" content="' + CSP + '">') fail();
   if (/[\s/](?:style|on[\w-]+)\s*=/i.test(page)) fail();
-  const sheet = css.replace(/\/\*.*?\*\//gs, "");
-  const approval = /(?:^|})\s*#core-approval\s*\{([^{}]*)\}/.exec(sheet);
+  const sheet = css.replace(/\/\*.*?\*\//gs, ""), approval = /(?:^|})\s*#core-approval\s*\{([^{}]*)\}/.exec(sheet);
   if (!approval || /\bz-index\s*:|\bposition\s*:\s*fixed\b/i.test(sheet.replace(approval[0], ""))) fail();
   const declarations = approval[1].split(";").map((s) => s.trim()).filter((s) => /^(position|z-index)\s*:/i.test(s));
   if (declarations.length !== 2 || !declarations.includes("position: fixed") ||
@@ -104,20 +79,16 @@ test("static_sinks_csp_zindex", named("AT-W32B-03", () => {
     attack({ scripts: { ...scripts, "supervisory.js": scripts["supervisory.js"] + "\n" + sink } });
   }
   attack({ html: html.replace("connect-src 'none'", "connect-src 'self'") });
-  attack({ html: html.replace("<body>", '<body onclick="run()">') });
-  attack({ html: html.replace("<body>", '<body style="color:red">') });
-  attack({ css: css + ".toast { z-index: 1; }" });
-  attack({ css: css + ".toast { position:fixed; }" });
+  for (const attr of ['onclick="run()"', 'style="color:red"']) attack({ html: html.replace("<body>", `<body ${attr}>`) });
+  for (const rule of ["z-index: 1", "position:fixed"]) attack({ css: css + `.toast { ${rule}; }` });
   attack({ css: css.replace("2147483647", "1") });
   attack({ css: css.replace("prefers-reduced-motion", "prefers-motion") });
   for (const byte of ["\r", "\t", "\x80"]) attack({ html: html + byte });
 
   for (const key of ["whatif", "heatmap", "logprob"]) {
     const model = { ...card, options: [{ gain: [], cost: [], [key]: true }] };
-    const root = fakeDocument.createElement("aside"), log = planeB();
-    const visible = [], callbacks = { onPlaneB: log.onPlaneB, onVisible: (v) => visible.push(v) };
-    const snapshot = () => ({ model, children: root.childNodes, visible });
-    const code = "E_CARD_BANNED_AFFORDANCE";
+    const root = fakeDocument.createElement("aside"), log = planeB(), visible = [], code = "E_CARD_BANNED_AFFORDANCE";
+    const callbacks = { onPlaneB: log.onPlaneB, onVisible: (v) => visible.push(v) }, snapshot = () => ({ model, children: root.childNodes, visible });
     refused(code, log, () => assertNoBannedCardFields(model, log.onPlaneB), snapshot);
     refused(code, log, () => renderEffectCard(model, root, callbacks), snapshot);
   }
@@ -125,36 +96,26 @@ test("static_sinks_csp_zindex", named("AT-W32B-03", () => {
 
 const byClass = (root, cls) => root.find((n) => n.getAttribute("class")?.split(/\s+/).includes(cls));
 const byTag = (root, tag) => root.find((n) => n.tagName === tag);
-function one(root, cls) {
-  const hits = byClass(root, cls);
-  assert.equal(hits.length, 1, cls);
-  return hits[0];
-}
-
-function view(initial) {
+function one(root, cls) { const hits = byClass(root, cls); assert.equal(hits.length, 1, cls); return hits[0]; }
+function view(initial, callbacks) {
   const doc = windowDocument(), timers = [];
   doc.defaultView = { setTimeout: (fn, ms) => { timers.push({ fn, ms }); } };
   for (const node of doc.querySelectorAll("main > section")) node.hidden = node.dataset.view !== "supervisory";
   const root = doc.getElementById("supervisory-root"), state = createSupervisoryState(initial);
-  const draw = () => renderSupervisoryView(doc, root, state);
+  const draw = () => renderSupervisoryView(doc, root, state, callbacks);
   draw();
   return { doc, root, state, draw, timers };
 }
 
 test("quiet_window_queue", named("AT-W32B-12", () => {
   const first = { id: "a", project_id: "p", title: "Building", detail: "Step one", blocking: false };
-  const second = { ...first, id: "b", title: "Testing" };
-  const other = { id: "c", project_id: "q", title: "Syncing" };
+  const second = { ...first, id: "b", title: "Testing" }, other = { id: "c", project_id: "q", title: "Syncing" };
   const urgent = { id: "urgent", project_id: "p", ring_state: "needs_you", blocking: true, blocking_decision_ref: "d" };
   for (const flag of ["sheet_open", "typing", "story_held", "inspecting_card", "scrolled_in_diff"]) {
     const log = planeB(), scheduler = createQuietWindowScheduler(log);
-    const { root, state, draw } = view({ scheduler, uiState: { [flag]: true } });
-    const busy = state.uiState;
+    const { root, state: { uiState: busy }, draw } = view({ scheduler, uiState: { [flag]: true } });
     assert.equal(scheduler.isBusy(busy), true, flag);
-    const snapshot = () => {
-      const { queue, ...rest } = scheduler.state();
-      return { ...rest, busy };
-    };
+    const snapshot = ({ queue, ...rest } = scheduler.state()) => ({ ...rest, busy });
     for (const banner of [first, second, other]) {
       refused("E_BANNER_QUIET_WINDOW", log, () => scheduler.enqueue(banner, busy, 0), snapshot);
       draw(); // Rendering also tries to flush. The busy tray must stay empty.
@@ -170,17 +131,14 @@ test("quiet_window_queue", named("AT-W32B-12", () => {
     scheduler.flush(busy, 0);
     assert.deepEqual(scheduler.state().queue, []);
     assert.deepEqual(scheduler.state().banners, promoted);
-    draw();
-    assert.match(one(root, "supervisory-banner").textContent, /Building2 updates/);
+    draw(); assert.match(one(root, "supervisory-banner").textContent, /Building2 updates/);
     assert.equal(scheduler.expand(first.id).state, "EXPANDED");
     assert.equal(scheduler.dismiss(other.id).state, "DISMISSED");
-    draw();
-    assert.deepEqual(scheduler.state().banners, [{ ...promoted[0], state: "EXPANDED" }]);
+    draw(); assert.deepEqual(scheduler.state().banners, [{ ...promoted[0], state: "EXPANDED" }]);
     assert.match(one(root, "banner-row").textContent, /Step one/);
 
     // Also deliver through the view, which catches scheduler refusals and redraws.
-    const live = planeB();
-    const feed = view({ uiState: { [flag]: true }, banners: [first, second, urgent], onPlaneB: live.onPlaneB });
+    const live = planeB(), feed = view({ uiState: { [flag]: true }, banners: [first, second, urgent], onPlaneB: live.onPlaneB });
     feed.draw();
     assert.deepEqual(live.codes, ["E_BANNER_QUIET_WINDOW", "E_BANNER_QUIET_WINDOW"]);
     assert.deepEqual(feed.state.scheduler.state().queue, [{ ...first, count: 2 }]);
@@ -191,14 +149,10 @@ test("quiet_window_queue", named("AT-W32B-12", () => {
 
   const log = planeB(), scheduler = createQuietWindowScheduler(log);
   for (const id of ["one", "two"]) assert.equal(scheduler.enqueue({ ...other, id }, {}, 0).state, "SHOWN");
-  const displayed = () => {
-    const { banners, queue, headerNeedsYou } = scheduler.state();
-    return { banners, queue, headerNeedsYou };
-  };
+  const displayed = ({ banners, queue, headerNeedsYou } = scheduler.state()) => ({ banners, queue, headerNeedsYou });
   // Burst two, then exactly one token every ten minutes (six per hour).
-  for (const [banner, now] of [[first, 0], [second, 599999]]) {
+  for (const [banner, now] of [[first, 0], [second, 599999]])
     refused("E_UX_ALARM_BUDGET", log, () => scheduler.enqueue(banner, {}, now), displayed);
-  }
   const { digestStories } = scheduler.state();
   assert.equal(digestStories.length, 1);
   const [digest] = digestStories;
@@ -219,11 +173,9 @@ function checkNetworkAndNavContract({ scripts, html, css, doc, onPlaneB }) {
   if ([...Object.values(scripts), html, css].some((s) => NETWORK.test(s))) reject(onPlaneB, "E_UI_NETWORK_BANNED");
   const expected = ["runs", "sessions", "start", "approvals", "plugins", "supervisory"];
   const matches = (nodes) => nodes.length === expected.length && nodes.every((n, i) => n.dataset.view === expected[i]);
-  const buttons = doc.querySelectorAll("nav button"), sections = doc.querySelectorAll("main > section");
-  const visible = sections.filter(doc.isShown);
-  if (!matches(buttons) || !matches(sections) || visible.length !== 1 || visible[0].dataset.view !== "runs") {
+  const buttons = doc.querySelectorAll("nav button"), sections = doc.querySelectorAll("main > section"), visible = sections.filter(doc.isShown);
+  if (!matches(buttons) || !matches(sections) || visible.length !== 1 || visible[0].dataset.view !== "runs")
     reject(onPlaneB, "E_UI_NAV_CONTRACT");
-  }
   return true;
 }
 
@@ -231,9 +183,7 @@ test("network_and_nav_contract", named("AT-W32B-14", async () => {
   const ui = liveUi(), doc = windowDocument();
   const check = (patch = {}, code) => checkSources(checkNetworkAndNavContract, { ...ui, doc, ...patch }, code);
   check();
-  const { startWindow } = await import("../../ui/js/app.js");
-  await startWindow(doc, inertTransport());
-  check();
+  await startWindow(doc, inertTransport()); check();
   const network = "E_UI_NETWORK_BANNED", nav = "E_UI_NAV_CONTRACT";
   check({ html: ui.html + '<link rel="stylesheet" href="//fonts.gstatic.com/font">' }, network);
   check({ css: ui.css + "@import '//fonts.googleapis.com/font';" }, network);
@@ -256,15 +206,13 @@ test("network_and_nav_contract", named("AT-W32B-14", async () => {
   }
 }));
 
-const seen = { id: "old", ring_state: "seen" };
-const unseen = { id: "new", ring_state: "unseen" };
+const seen = { id: "old", ring_state: "seen" }, unseen = { id: "new", ring_state: "unseen" };
 const eureka = { id: "idea", ring_state: "eureka", unread: true };
 const needs = { id: "ask", ring_state: "needs_you", blocking_decision_ref: "decision" };
 const stories = [seen, unseen, eureka, needs];
 
 test("rings carry visible labels, a decision glyph and accessible names (WCAG 1.4.1)", () => {
-  const { root, doc } = view({ stories });
-  const rings = byClass(root, "ring");
+  const { root, doc } = view({ stories }), rings = byClass(root, "ring");
   assert.equal(rings.length, 4);
   for (const color of ["#e0a100", "#dedae2"]) assert.ok(contrast(color, "#ffffff") < 3);
   for (const [i, label] of ["Seen", "New", "Breakthrough", "Needs you"].entries()) {
@@ -281,25 +229,51 @@ test("rings carry visible labels, a decision glyph and accessible names (WCAG 1.
 });
 
 test("the calm header jumps to open decisions, unread breakthroughs, then unseen stories", async () => {
-  const read = { ...eureka, unread: false };
-  const earlier = { ...needs, id: "a" };
+  const read = { ...eureka, unread: false }, earlier = { ...needs, id: "a" };
   for (const [items, target, text] of [
-    [[seen], null, "Nothing needs you"],
-    [[seen, read, unseen], unseen, "Nothing needs you"],
+    [[seen], null, "Nothing needs you"], [[seen, read, unseen], unseen, "Nothing needs you"],
     [[seen, unseen, eureka], eureka, "Nothing needs you"],
-    [stories, needs, "One thing needs you"],
-    [[...stories, earlier], earlier, "2 things need you"],
+    [stories, needs, "One thing needs you"], [[...stories, earlier], earlier, "2 things need you"],
   ]) {
     assert.equal(firstJumpStory(items), target);
     assert.equal(firstJumpStory([...items].reverse()), target);
-    const { root, state } = view({ stories: items });
-    const header = one(root, "supervisory-header");
+    const { root, state } = view({ stories: items }), header = one(root, "supervisory-header");
     assert.equal(header.childNodes[0].data, text);
     assert.equal(header.disabled, target === null);
-    if (target) {
-      await header.click();
-      assert.equal(state.activeStoryId, target.id);
-    }
+    if (target) { await header.click(); assert.equal(state.activeStoryId, target.id); }
+  }
+});
+
+test("opening updates advances the same header without changing published stories", async () => {
+  const items = [seen, unseen, eureka], before = structuredClone(items), opened = [];
+  const { root, state, draw } = view({ stories: items }, { onJump: (s) => opened.push(s) });
+  const header = one(root, "supervisory-header"), ring = one(root, "ring--unseen");
+  for (let i = 0; i < 1024; i++) state.readIds.add("prior-" + i);
+  await header.click(); assert.equal(state.activeStoryId, eureka.id);
+  assert.equal(header.disabled, false);
+  await header.click();
+  assert.deepEqual(opened, [{ ...eureka, read: true }, { ...unseen, read: true, ring_state: "seen" }]);
+  assert.equal(state.activeStoryId, unseen.id);
+  assert.equal(header.disabled, true);
+  assert.equal(ring.getAttribute("class"), "ring ring--seen");
+  assert.equal(ring.getAttribute("aria-label"), "Seen - new");
+  assert.equal(one(ring, "ring-label").textContent, "Seen");
+  assert.equal(state.readIds.size, 1024);
+  assert.equal(state.readIds.has("prior-1"), false);
+  draw(); assert.equal(one(root, "supervisory-header").disabled, true);
+  assert.deepEqual(items, before);
+});
+
+test("failed opens restore the unread ring and header without leaking callback errors", async () => {
+  const fail = () => { throw Error("open failed"); };
+  for (const onJump of [async () => null, async () => false, async () => ({ ok: false }), async () => fail(), fail]) {
+    const { root, state } = view({ stories: [unseen] }, { onJump });
+    const ring = one(root, "ring--unseen"), header = one(root, "supervisory-header"), pending = ring.click();
+    if (onJump !== fail) assert.ok(state.readIds.has(unseen.id) && header.disabled && one(root, "ring--seen") === ring);
+    await pending; assert.equal(state.readIds.size, 0);
+    assert.equal(header.disabled, false);
+    assert.equal(one(root, "ring--unseen"), ring);
+    assert.equal(one(ring, "ring-label").textContent, "New");
   }
 });
 
@@ -314,53 +288,88 @@ test("helpers topology caps both rows and nodes and shows each fate", () => {
   assert.deepEqual(pills.map((p) => p.dataset.fate), pills.map((p) => p.textContent));
 });
 
+function focusDocument(doc = windowDocument()) {
+  doc.createElement = (tag) => Object.assign(fakeDocument.createElement(tag), { focus() { doc.activeElement = this; } });
+  return doc;
+}
+test("digest auto-advance focuses the player before hiding Actions", () => { const { doc, root, timers, state } = view({ stories: [seen, { id: "d1", kind: "digest", ring_state: "unseen" }] }), player = one(root, "story-player"), [actions] = player.find((b) => b.dataset.focusKey === "ctrl:actions"); let hidden = actions.hidden;
+  assert.equal(hidden, false); doc.activeElement = actions; player.focus = () => { doc.activeElement = player; }; Object.defineProperty(actions, "hidden", { get: () => hidden, set(v) { assert.equal(doc.activeElement, player); hidden = v; } }); timers[0].fn(); assert.ok(state.activeStoryId === "d1" && actions.hidden === true && doc.activeElement === player); });
+test("focus reaches the player before disabling the last jump or hiding Dismiss", async () => {
+  const doc = focusDocument(), root = doc.getElementById("supervisory-root"), story = { ...unseen, id: "st_0123456789abcdef" };
+  const dispatchSupervisory = () => ({ code: "ok", rung: {}, stories: [story], story });
+  await startWindow(doc, { ...inertTransport(), dispatchSupervisory });
+  await doc.querySelectorAll("nav button").find((b) => b.dataset.view === "supervisory").click();
+  for (const [cls, prop, key] of [["supervisory-header", "disabled", "header"], ["story-controls", "hidden", "ctrl:dismiss"]]) {
+    const box = one(root, cls), player = one(root, "story-player"), button = byTag(box, "BUTTON").find((b) => b.dataset.focusKey === key);
+    let flag = box[prop];
+    Object.defineProperty(box, prop, { get: () => flag, set(v) { assert.equal(doc.activeElement, player); flag = v; } });
+    button.focus(); const pending = button.click();
+    assert.ok(flag && doc.activeElement === player, key);
+    await pending; assert.equal(doc.activeElement, one(root, "story-player"));
+    assert.equal(doc.activeElement !== player, key === "header");
+  }
+});
+test("tray redraw preserves outside focus and follows banner actions back to the player", async () => {
+  const scheduler = createQuietWindowScheduler({ burst: 4 });
+  const { doc, root, draw } = view({ scheduler, banners: ["b0", "b1", "b2", "b3"].map((id) => ({ id })) });
+  const action = (key) => byTag(root, "BUTTON").find((b) => b.dataset.focusKey === "banner:" + key);
+  async function click(from, to) {
+    const button = action(from); button.focus(); await button.click();
+    assert.equal(doc.activeElement, to ? action(to) : one(root, "story-player"), from);
+  }
+  focusDocument(doc); draw();
+  const outside = byClass(root, "rung")[0];
+  outside.focus(); await action("b0:expand").click(); assert.equal(doc.activeElement, outside);
+  action("b2:dismiss").focus(); await action("b3:dismiss").click(); assert.equal(doc.activeElement, action("b2:dismiss"));
+  await click("b1:expand", "b1:dismiss"); // The first row still belongs to b0.
+  action("b0:dismiss").focus(); scheduler.dismiss("b0"); draw();
+  assert.equal(doc.activeElement, one(root, "story-player"));
+  await click("b1:dismiss", "b2:expand");
+  await click("b2:dismiss", null);
+});
 test("player shortcuts and reduced motion", () => {
   const normal = view({ stories });
   assert.equal(byClass(normal.root, "eureka-rays").length, 1);
   assert.equal(normal.timers.length, 1);
   normal.timers[0].fn();
   assert.equal(normal.state.activeStoryId, unseen.id);
+  assert.equal(normal.state.readIds.size, 0);
   const { root, state, timers } = view({ stories, reducedMotion: true });
   assert.equal(byClass(root, "eureka-rays").length, 0);
   const player = one(root, "story-player");
-  function press(key) {
-    for (const handler of player.listeners.get("keydown")) handler({ key, target: player });
-  }
-  press("Space");
-  assert.equal(state.paused, true);
-  press("Space");
-  assert.equal(state.paused, false);
-  press("ArrowRight");
-  assert.equal(state.activeStoryId, unseen.id);
-  press("ArrowLeft");
+  const press = (key) => player.listeners.get("keydown").forEach((fn) => fn({ key, target: player }));
+  press("Space"); assert.equal(state.paused, true);
+  press("Space"); assert.equal(state.paused, false);
+  press("ArrowRight"); assert.equal(state.activeStoryId, unseen.id);
+  press("ArrowLeft"); assert.equal(state.activeStoryId, seen.id);
+  press("Enter"); assert.equal(one(root, "story-sheet").hidden, false);
+  press("Escape"); assert.equal(one(root, "story-sheet").hidden, true);
   assert.equal(state.activeStoryId, seen.id);
-  press("Enter");
-  assert.equal(one(root, "story-sheet").hidden, false);
-  press("Escape");
-  assert.equal(one(root, "story-sheet").hidden, true);
-  assert.equal(state.activeStoryId, seen.id);
-  press("Escape");
-  assert.equal(state.activeStoryId, null);
+  press("Escape"); assert.equal(state.activeStoryId, null);
   assert.deepEqual(timers, []);
 });
 
 test("supervisory actions keep replies separate from human approvals", () => {
   let minted = 0;
-  const actions = makeSupervisoryActions(() => "cmd-" + ++minted);
-  const story = { story_id: "st_0123456789abcdef" };
+  const actions = makeSupervisoryActions(() => "cmd-" + ++minted), story = { story_id: "st_0123456789abcdef" };
   const decision = { card_digest: card.card_digest, params_digest: card.params_digest, decision: "approve", principal_id: "human:alice", dwell_ms: 800 };
   for (const [method, params] of [
     ["story.open", story], ["story.pin", { ...story, pinned: true }],
     ["story.reply", { ...story, text: "agree", is_approval: false }],
     ["feed.post", { project_id: "p", body: { text: "update" } }], ["feed.save", story], ["card.decide", decision],
   ]) {
-    const input = method === "story.reply" ? { ...params, is_approval: true } : params;
-    const command_id = "cmd-" + (minted + 1);
+    const input = method === "story.reply" ? { ...params, is_approval: true } : params, command_id = "cmd-" + (minted + 1);
     assert.deepEqual(actions[method](input), { method, params: { command_id, ...params } });
   }
   assert.throws(() => actions["card.decide"]({ ...decision, principal_id: "agent:helper" }),
     (err) => err instanceof ActionError && err.message === "E_CARD_AGENT_APPROVER");
+  for (const story_id of [null, 1, false, [], {}, "", "bad", story.story_id + "\n", "st_0123456789abcde\u00e9"])
+    assert.throws(() => actions["card.decide"]({ ...decision, story_id }), ActionError);
+  for (const key of ["card_id", "decision_id"]) for (const value of [null, 1, "", "a b", "a\n", "\x7f", "x".repeat(129)])
+    assert.throws(() => actions["card.decide"]({ ...decision, [key]: value }), ActionError);
   assert.equal(minted, 6);
+  assert.ok(!Object.hasOwn(actions["card.decide"]({ ...decision, story_id: undefined }).params, "story_id"));
+  assert.equal(actions["card.decide"]({ ...decision, ...story }).params.story_id, story.story_id);
 });
 
 test("all seven supervisory requests translate without changing their control builders", () => {
@@ -376,6 +385,8 @@ test("all seven supervisory requests translate without changing their control bu
     ["feed.post", { project_id: "alpha", body: { note: "post" } }], ["feed.save", story],
     ["card.visible", { card_digest: card.card_digest, params_digest: card.params_digest, principal_id: author_principal }],
     ["card.decide", decision, { typed_digest_suffix: "abc123" }],
+    ["card.decide", { ...decision, ...story }, { typed_digest_suffix: "abc123" }],
+    ["card.decide", { ...decision, card_id: "card-1", decision_id: "!~".repeat(64) }, { typed_digest_suffix: "abc123" }],
   ]) {
     const built = actions[method](input), before = structuredClone(built);
     assert.deepEqual(toWorkspaceSupervisoryDispatch(built, { author_principal }), {
@@ -383,23 +394,19 @@ test("all seven supervisory requests translate without changing their control bu
     });
     assert.deepEqual(built, before);
   }
-  for (const method of ["card.visible", "card.decide"]) {
-    for (const params_digest of [null, undefined, 1, " ", "sha256:" + "F".repeat(64)]) {
+  for (const method of ["card.visible", "card.decide"])
+    for (const params_digest of [null, undefined, 1, " ", "sha256:" + "F".repeat(64)])
       assert.throws(() => actions[method]({ ...decision, params_digest }), ActionError);
-    }
-  }
   for (const change of [{ nonce: "" }, { nonce: "a".repeat(129) }, { sig_b64u: "x!" },
     { user_presence_attested: 1 }, { issued_at_ms: -1 }, { ttl_ms: 3600001 }]) {
     assert.throws(() => actions["card.decide"]({ ...decision, signoff: { ...decision.signoff, ...change } }), ActionError);
   }
   const reply = actions["story.reply"]({ ...story, text: "note" });
   assert.deepEqual(toWorkspaceSupervisoryDispatch(reply).params, reply.params);
-  for (const name of ["human:-", "agent:x", "human:_", 42]) {
+  for (const name of ["human:-", "agent:x", "human:_", 42])
     assert.throws(() => toWorkspaceSupervisoryDispatch(reply, { author_principal: name }), ActionError);
-  }
-  for (const method of ["run.list", "__proto__", "story.unknown"]) {
+  for (const method of ["run.list", "__proto__", "story.unknown"])
     assert.throws(() => toWorkspaceSupervisoryDispatch({ method, params: {} }), ActionError);
-  }
 });
 
 test("bridge snapshots and flat rungs give the same supervisory state", () => {
@@ -411,17 +418,57 @@ test("bridge snapshots and flat rungs give the same supervisory state", () => {
   }
 });
 
+test("window refreshes only changed stories and preserves player, ring and external focus", async () => {
+  const doc = windowDocument(), root = doc.getElementById("supervisory-root"), calls = [];
+  doc.createElement = (tag) => Object.assign(fakeDocument.createElement(tag), { focus() { doc.activeElement = this; } });
+  const items = [seen, seen, needs, unseen, unseen, unseen].map((s, i) => ({ ...s, id: "st_" + String(i).repeat(16) }));
+  await startWindow(doc, { ...inertTransport(), dispatchSupervisory({ op, params }) {
+    calls.push(op);
+    return { code: "ok", rung: {}, stories: items, story: items.find((s) => s.id === params.story_id) };
+  } });
+  await doc.querySelectorAll("nav button").find((b) => b.dataset.view === "supervisory").click();
+  const player = one(root, "story-player"), snapshot = "supervisory.snapshot", open = "supervisory.story.open";
+  assert.deepEqual(calls.splice(0), [snapshot]);
+  player.focus();
+  for (const changed of [false, false, true]) {
+    player.listeners.get("keydown")[0]({ key: "ArrowRight", target: player });
+    await new Promise(setImmediate); assert.deepEqual(calls.splice(0), changed ? [open, snapshot] : [open]);
+    assert.equal(one(root, "story-player") !== player, changed);
+    assert.equal(doc.activeElement, one(root, "story-player"));
+  }
+  const ring = byClass(root, "ring")[4], approval = doc.getElementById("core-approval");
+  ring.focus();
+  items.reverse(); // The refreshed ring must be found by identity, even if its position changes.
+  await ring.click(); assert.deepEqual(calls.splice(0), [open, snapshot]);
+  assert.notEqual(doc.activeElement, ring);
+  assert.equal(doc.activeElement, byClass(root, "ring")[1]);
+  assert.equal(doc.activeElement.getAttribute("data-story-id"), items[1].id);
+  doc.activeElement = approval;
+  await one(root, "ring--unseen").click(); assert.deepEqual(calls, [open, snapshot]);
+  assert.equal(doc.activeElement, approval);
+  const pin = "R3 Semantic zoom", rung = "R3_semantic_zoom"; calls.length = 0; items.splice(1, 0, { ...unseen, id: "st_6666666666666666" });
+  for (const [before, after, op, data] of [[pin, pin + " (pinned)", "supervisory.pin", { rung, focusKey: `rung:${rung}` }], ["Next", "Next", open, { focusKey: "ctrl:next" }]]) {
+    const button = (text) => byTag(root, "BUTTON").find((b) => b.textContent === text), old = button(before); old.focus(); await old.click(); await new Promise(setImmediate);
+    const fresh = button(after); assert.ok(fresh !== old && doc.activeElement === fresh, after); assert.deepEqual([calls.splice(0), fresh.dataset], [[op, snapshot], data]); }
+  await doc.activeElement.click(); assert.equal(byClass(root, "ring")[2].getAttribute("aria-current"), "true"); assert.ok(one(root, "story-sheet").hidden);
+});
+
 test("the window delegates only supervisory actions and keeps the inert fallback", async () => {
-  const { startWindow } = await import("../../ui/js/app.js");
-  const story = { ...unseen, id: "st_0123456789abcdef" }, calls = [];
+  const live = windowDocument(), calls = [];
+  let story = { ...unseen, id: "st_0123456789abcdef" };
   const transport = { ...inertTransport(), authorPrincipal: "human:reader",
     async dispatchSupervisory(request) {
       calls.push(request);
-      if (request.op === "supervisory.snapshot") return { code: "ok", stories: [story], rung: { rung: "R1_chat", n_agents: 4 } };
+      if (request.op === "supervisory.snapshot")
+        return { code: "ok", stories: [story], rung: { rung: "R1_chat", n_agents: story.read ? 5 : 4 } };
+      if (request.op === "supervisory.story.open") {
+        story = { ...story, ring_state: "seen", read: true };
+        return { code: "ok", story_id: story.id, story };
+      }
       return { code: "ok" };
     } };
   for (const current of [transport, inertTransport()]) {
-    const doc = windowDocument(), root = doc.getElementById("supervisory-root");
+    const doc = current === transport ? live : windowDocument(), root = doc.getElementById("supervisory-root");
     await startWindow(doc, current, undefined, { stories: current === transport ? [] : [story] });
     await doc.querySelectorAll("nav button").find((b) => b.dataset.view === "supervisory").click();
     const button = (name) => byTag(root, "BUTTON").find((b) => b.textContent === name);
@@ -442,6 +489,12 @@ test("the window delegates only supervisory actions and keeps the inert fallback
   assert.ok(command_id);
   assert.equal(calls[3].op, "supervisory.story.reply");
   assert.deepEqual(params, { story_id: story.id, text: "message", is_approval: false, author_principal: "human:reader" });
+  const root = live.getElementById("supervisory-root");
+  await one(root, "supervisory-header").click();
+  assert.deepEqual(calls.slice(4).map((c) => c.op), ["supervisory.story.open", "supervisory.snapshot"]);
+  assert.equal(calls[4].params.story_id, story.id);
+  assert.match(one(root, "rung-bar").textContent, /5 agents/);
+  assert.equal(one(root, "supervisory-header").disabled, true);
 });
 
 test("restricted cards suppress empty collapsed narration and refuse inconsistent wrappers", () => {
@@ -487,11 +540,9 @@ test("approval lines exclude narration, cooldown and forged narration prevent ap
     }
     const button = (name) => byTag(root, "BUTTON").find((b) => b.textContent === name);
     assert.equal(button("Approve").disabled, true);
-    await button("Approve").click();
-    assert.deepEqual(decisions, []);
+    await button("Approve").click(); assert.deepEqual(decisions, []);
     assert.ok(!button("Deny").disabled);
-    await button("Deny").click();
-    assert.deepEqual(decisions, ["deny"]);
+    await button("Deny").click(); assert.deepEqual(decisions, ["deny"]);
   }
 });
 
@@ -508,9 +559,7 @@ test("all narration aliases enforce both gate declarations and wrapper integrity
         assert.equal(byTag(root, "SECTION").length, 0);
         const [deny, approve] = byTag(root, "BUTTON");
         assert.equal(approve.disabled, true);
-        await approve.click();
-        await deny.click();
-        assert.deepEqual(decisions, ["deny"]);
+        await approve.click(); await deny.click(); assert.deepEqual(decisions, ["deny"]);
       }
     }
     for (const flags of [{ substituted: true }, { replaces_card: true }, { replaces_options: true }, { wrapped: false }]) {
@@ -525,8 +574,7 @@ test("all narration aliases enforce both gate declarations and wrapper integrity
 
 test("redaction allows an empty wrapper, absent assumptions and anomalous clocks", async (t) => {
   const root = fakeDocument.createElement("aside"), log = planeB(), decisions = [];
-  let now = 10;
-  t.mock.method(Date, "now", () => now);
+  let now = 10; t.mock.method(Date, "now", () => now);
   const { plan_assumptions, gate, prose, ...model } = card;
   renderEffectCard({ ...model, gate_kind: " MERGE ", narration: { policy: "redacted", lines: [] } }, root,
     { ...log, onDecision: (d) => decisions.push(d.dwell_ms) });
@@ -540,28 +588,34 @@ test("redaction allows an empty wrapper, absent assumptions and anomalous clocks
 test("invalid supervisory inputs and principal names never mint a command", () => {
   let minted = 0;
   const actions = makeSupervisoryActions(() => ++minted);
-  for (const build of Object.values(actions)) {
-    for (const input of [undefined, null, false, 2, "test", [], new Date(), Object.create({ story_id: "x" })]) {
+  for (const build of Object.values(actions))
+    for (const input of [undefined, null, false, 2, "test", [], new Date(), Object.create({ story_id: "x" })])
       assert.throws(() => build(input), ActionError);
-    }
-  }
   assert.throws(() => actions["feed.post"]({ project_id: "p", body: new Date() }), ActionError);
   const decide = (principal_id) => actions["card.decide"]({
     principal_id, card_digest: card.card_digest, params_digest: card.params_digest, decision: "approve", dwell_ms: 0,
   });
-  for (const id of [null, "human:", "human:.a", "human:Alice", "human:a\n", "human:a b", "human:" + "x".repeat(65)]) {
+  for (const id of [null, "human:", "human:.a", "human:Alice", "human:a\n", "human:a b", "human:" + "x".repeat(65)])
     assert.throws(() => decide(id), (e) => e instanceof ActionError && e.message === "E_CARD_AGENT_APPROVER");
-  }
   assert.equal(minted, 0);
   assert.equal(decide("human:0._-" + "x".repeat(60)).params.command_id, 1);
 });
 
 test("decisions bind to the displayed digest and malformed options cannot silently disappear", async () => {
   const root = fakeDocument.createElement("aside"), model = { ...card }, decisions = [];
-  renderEffectCard(model, root, { onVisible: (v) => decisions.push(v), onDecision: (d) => decisions.push(d) });
+  const capture = (data) => decisions.push(data), story_id = "st_0123456789abcdef";
+  renderEffectCard(model, root, { onVisible: capture, onDecision: capture });
   model.card_digest = model.params_digest = "sha256:" + "c".repeat(64);
   await byTag(root, "BUTTON").find((button) => button.textContent === "Approve").click();
   assert.deepEqual(decisions.map((d) => [d.card_digest, d.params_digest]), Array(2).fill([card.card_digest, card.params_digest]));
+  assert.ok(!Object.hasOwn(decisions[1], "story_id"));
+  renderEffectCard({ ...card, story_id }, root, { onVisible: capture, onDecision: capture });
+  await byTag(root, "BUTTON").at(-1).click();
+  assert.deepEqual(Object.keys(decisions[2]).sort(), ["card_digest", "params_digest", "visible_at_ms"]);
+  assert.equal(decisions[3].story_id, story_id);
+  renderEffectCard({ ...card, story_id: null, decision_id: "decision-1" }, root, { onDecision: capture });
+  await byTag(root, "BUTTON").at(-1).click(); assert.ok(!Object.hasOwn(decisions[4], "story_id"));
+  assert.deepEqual([decisions[4].card_id, decisions[4].decision_id], [card.card_id, "decision-1"]);
   const option = { option_id: "one", gain: [], cost: [], params_digest: card.params_digest };
   renderEffectCard({ ...card, options: [option, { ...option, option_id: "two" }] }, root);
   for (const [key, code] of [["myHEATmapKey", "E_CARD_BANNED_AFFORDANCE"], ["prose", "E_EFFECT_CARD_NARRATION_FORGED"]]) {
@@ -577,7 +631,6 @@ test("decisions bind to the displayed digest and malformed options cannot silent
 });
 
 test("dispatch and navigation ignore inherited names", async () => {
-  const { startWindow, buildAction } = await import("../../ui/js/app.js");
   const doc = windowDocument(), nav = doc.querySelectorAll("nav button")[1];
   await startWindow(doc, inertTransport());
   const inherited = Object.create({ inherited: () => assert.fail("inherited dispatch") });
@@ -592,8 +645,7 @@ test("dispatch and navigation ignore inherited names", async () => {
 });
 
 test("10,000 banners retain FIFO windows and coalesce by project", () => {
-  const scheduler = createQuietWindowScheduler(), busy = { typing: true };
-  const banner = (i) => ({ id: "b" + i, project_id: "p" + i });
+  const scheduler = createQuietWindowScheduler(), busy = { typing: true }, banner = (i) => ({ id: "b" + i, project_id: "p" + i });
   for (let i = 0; i < 10000; i++) {
     const item = banner(i);
     assert.throws(() => scheduler.enqueue(item, busy, 0), { code: "E_BANNER_QUIET_WINDOW" });
@@ -619,9 +671,7 @@ test("10,000 banners retain FIFO windows and coalesce by project", () => {
 
 test("10,000 stories keep urgent rings, accurate counts and a reachable oldest target", async () => {
   const items = Array.from({ length: 10000 }, (_, i) => ({ ...seen, id: "s" + i, created_at_ms: 10000 - i }));
-  Object.assign(items[9997], unseen);
-  Object.assign(items[9998], eureka);
-  Object.assign(items[9999], needs);
+  [unseen, eureka, needs].forEach((story, i) => Object.assign(items[9997 + i], story));
   const localAnnotations = new Map(items.map(({ id }) => [id, id]));
   const { root, state, draw } = view({ stories: items, localAnnotations, reducedMotion: true });
   assert.equal(byClass(root, "ring").length, 200);
@@ -631,38 +681,31 @@ test("10,000 stories keep urgent rings, accurate counts and a reachable oldest t
   await byClass(root, "ring")[3].click();
   await byTag(root, "BUTTON").find((b) => b.textContent === "Actions").click();
   const [note] = byTag(root, "INPUT");
-  note.value = "new note";
-  note.listeners.get("input")[0]();
+  note.value = "new note"; note.listeners.get("input")[0]();
   assert.equal(state.localAnnotations.size, 1024);
   assert.equal(state.localAnnotations.get("s0"), "new note");
 
   state.stories = items.map((story) => ({ ...story, ring_state: "needs_you", blocking_decision_ref: "d" }));
   state.banners = [{ ...needs, story_id: "s0" }, { ...needs, id: "extra", created_at_ms: 500 }];
-  state.uiState.typing = true;
-  draw();
+  state.uiState.typing = true; draw();
   const header = one(root, "supervisory-header");
   assert.equal(header.childNodes[0].data, "10001 things need you");
   assert.equal(byClass(root, "ring--needs-you").length, 200);
-  await header.click();
-  assert.equal(state.activeStoryId, "ask");
+  await header.click(); assert.equal(state.activeStoryId, "ask");
   assert.equal(byClass(root, "ring").filter((r) => r.getAttribute("aria-current") === "true").length, 1);
 });
 
 test("helper coordinates are finite strings and malformed helper lists are harmless", () => {
   for (const helpers of [null, {}, "bad", [null, 0, "x", [], { name: "ok" }]]) {
-    const { root } = view({ stories, helpers });
-    const circles = byTag(root, "CIRCLE");
+    const { root } = view({ stories, helpers }), circles = byTag(root, "CIRCLE");
     assert.equal(circles.length, Array.isArray(helpers) ? 1 : 0);
-    for (const circle of circles) {
-      for (const key of ["cx", "cy", "r"]) assert.match(circle.getAttribute(key), /^\d+$/);
-    }
+    for (const circle of circles) for (const key of ["cx", "cy", "r"]) assert.match(circle.getAttribute(key), /^\d+$/);
     for (const path of byTag(root, "PATH")) assert.match(path.getAttribute("d"), /^M120 2 V12 H\d+ V34$/);
   }
 });
 
 test("player cancels custom timers on pause, redraw and teardown", async () => {
-  const { root, doc, draw, state } = view({ stories });
-  const pending = new Map();
+  const { root, doc, draw, state } = view({ stories }), pending = new Map();
   let serial = 0;
   doc.defaultView = {
     setTimeout(fn) { pending.set(serial, fn); return serial++; },
@@ -673,26 +716,20 @@ test("player cancels custom timers on pause, redraw and teardown", async () => {
   assert.equal(pending.size, 0);
   await byTag(root, "BUTTON").find((b) => b.textContent === "Resume").click();
   const stop = draw();
-  stale();
-  tick();
-  assert.equal(state.activeStoryId, seen.id);
+  stale(); tick(); assert.equal(state.activeStoryId, seen.id);
   assert.deepEqual([...pending.keys()], [2]);
-  stop();
-  stop();
-  assert.equal(pending.size, 0);
+  stop(); stop(); assert.equal(pending.size, 0);
 });
 
 test("Escape restores focus from the sheet and ignores unrelated editing and approval controls", () => {
   const { root, state } = view({ stories, reducedMotion: true });
-  const player = one(root, "story-player"), sheet = one(root, "story-sheet");
-  const calls = [];
+  const player = one(root, "story-player"), sheet = one(root, "story-sheet"), calls = [];
   player.focus = () => calls.push("focus");
   sheet.contains = (target) => sheet.walk().includes(target);
   const press = (key, target) => player.listeners.get("keydown")[0]({
     key, target, preventDefault: () => calls.push("prevent"), stopPropagation: () => calls.push("stop"),
   });
-  press("Enter", player);
-  calls.length = 0;
+  press("Enter", player); calls.length = 0;
   for (const selector of ["input", "textarea", "select", "[contenteditable]", "#core-approval"]) {
     const child = { closest: (query) => query.split(", ").includes(selector) ? {} : null };
     for (const key of ["Escape", "ArrowRight", " ", "Enter"]) press(key, child);
@@ -701,9 +738,7 @@ test("Escape restores focus from the sheet and ignores unrelated editing and app
   assert.equal(sheet.hidden, false);
   assert.equal(state.activeStoryId, seen.id);
   const [reply] = byTag(sheet, "TEXTAREA");
-  press("Enter", reply);
-  press("Escape", reply);
-  assert.deepEqual(calls, ["prevent", "stop", "focus"]);
+  press("Enter", reply); press("Escape", reply); assert.deepEqual(calls, ["prevent", "stop", "focus"]);
   assert.equal(sheet.hidden, true);
   assert.equal(sheet.childNodes.length, 0);
   assert.equal(state.activeStoryId, seen.id);
@@ -711,71 +746,53 @@ test("Escape restores focus from the sheet and ignores unrelated editing and app
 test("reread approval requires a laid out table, its end and the exact digest suffix", async () => {
   const model = { ...card, hem05_state: "REREAD", params_digest: "sha256:" + "0".repeat(58) + "abc123" };
   for (const narration_conflict of [false, true]) {
-    const root = fakeDocument.createElement("aside"), decisions = [];
-    const log = planeB();
+    const root = fakeDocument.createElement("aside"), decisions = [], log = planeB();
     renderEffectCard({ ...model, narration_conflict }, root, { ...log, onDecision: (d) => decisions.push(d) });
     assert.deepEqual(log.codes, narration_conflict ? ["E_EFFECT_CARD_NARRATION_FORGED"] : []);
-    const params = byTag(root, "DIV").find((el) => el.listeners.has("scroll"));
-    const [input] = byTag(root, "INPUT");
-    const approve = byTag(root, "BUTTON").find((b) => b.textContent === "Approve");
-    const deny = byTag(root, "BUTTON").find((b) => b.textContent === "Deny");
-    const type = (value) => {
-      input.value = value;
-      input.listeners.get("input")[0]();
-    };
+    const params = byTag(root, "DIV").find((el) => el.listeners.has("scroll")), [input] = byTag(root, "INPUT");
+    const button = (name) => byTag(root, "BUTTON").find((b) => b.textContent === name);
+    const approve = button("Approve"), deny = button("Deny");
+    const type = (value) => { input.value = value; input.listeners.get("input")[0](); };
     assert.equal(approve.disabled, true);
     assert.ok(!deny.disabled);
     Object.assign(params, { scrollTop: 0, scrollHeight: 0, clientHeight: 0 });
     params.listeners.get("focus")[0]();
-    type("abc123");
-    assert.equal(approve.disabled, true);
-    await approve.click();
-    await deny.click();
+    type("abc123"); assert.equal(approve.disabled, true);
+    await approve.click(); await deny.click();
     assert.deepEqual(decisions.map((d) => d.decision), ["deny"]);
     assert.equal(decisions[0].reread_scrolled, false);
     Object.assign(params, { scrollTop: 48, scrollHeight: 100, clientHeight: 50 });
-    params.listeners.get("scroll")[0]();
-    assert.equal(approve.disabled, true);
-    type("123abc");
-    params.scrollTop = 49;
-    params.listeners.get("scroll")[0]();
-    assert.equal(approve.disabled, true);
-    type("abc123");
-    assert.equal(approve.disabled, narration_conflict);
-    type("abc12");
-    assert.equal(approve.disabled, true);
-    type("abc123");
-    await approve.click();
+    params.listeners.get("scroll")[0](); assert.equal(approve.disabled, true);
+    type("123abc"); params.scrollTop = 49;
+    params.listeners.get("scroll")[0](); assert.equal(approve.disabled, true);
+    type("abc123"); assert.equal(approve.disabled, narration_conflict);
+    type("abc12"); assert.equal(approve.disabled, true);
+    type("abc123"); await approve.click();
     assert.deepEqual(decisions.map((d) => d.decision), narration_conflict ? ["deny"] : ["deny", "approve"]);
     if (!narration_conflict) assert.equal(decisions[1].reread_suffix, "abc123");
   }
 });
 
 test("changing pins preserves the telemetry rung for unpin", async () => {
-  const { root, state } = view({ rung: "R2_exception_feed" });
-  const controls = byClass(root, "rung");
-  await controls[2].click();
-  await controls[3].click();
+  const { root, state } = view({ rung: "R2_exception_feed" }), controls = byClass(root, "rung");
+  await controls[2].click(); await controls[3].click();
   assert.equal(state.rung, "R4_mission_board");
   assert.equal(state.telemetryRung, "R2_exception_feed");
-  await controls[3].click();
-  assert.equal(state.pinned, false);
+  await controls[3].click(); assert.equal(state.pinned, false);
   assert.equal(state.rung, "R2_exception_feed");
   assert.equal(controls[1].getAttribute("aria-current"), "true");
 });
 
 test("story-only banner IDs are independent and overflow retains the latest seven", () => {
   const log = planeB(), scheduler = createQuietWindowScheduler(log);
-  for (const banner of [{}, { id: " " }, { story_id: 1 }]) {
+  for (const banner of [{}, { id: " " }, { story_id: 1 }])
     refused("E_BANNER_QUIET_WINDOW", log, () => scheduler.enqueue(banner, {}, 0), scheduler.state);
-  }
   for (const story_id of ["first", "second"]) scheduler.enqueue({ story_id }, {}, 0);
   assert.equal(scheduler.state().banners.length, 2);
   assert.equal(scheduler.dismiss("first").banner.story_id, "first");
   assert.equal(scheduler.expand("second").banner.story_id, "second");
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 10; i++)
     assert.throws(() => scheduler.enqueue({ project_id: "p", story_id: String(i) }, {}, 0), { code: "E_UX_ALARM_BUDGET" });
-  }
   const [digest] = scheduler.state().digestStories;
   assert.equal(digest.count, 10);
   assert.deepEqual(digest.body.items.map((row) => row.event_id), ["3", "4", "5", "6", "7", "8", "9"]);

@@ -67,6 +67,7 @@ _RUN = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _SESSION = re.compile(r"ses-[A-Za-z0-9_-]{1,60}", re.ASCII)
 _STORY = re.compile(r"st_[0-9a-f]{16}")
 _PROJECT = re.compile(r"[a-z0-9_.-]{1,64}")
+_REF = re.compile(r"[!-~]{1,128}")
 
 
 class BadInput(ValueError):
@@ -206,7 +207,7 @@ class WorkspaceBridge:
                 self._stories.bookmark(sid)
                 return dict(code="ok", story_id=sid, saved=True)
             if op == "supervisory.story.open":
-                return dict(code="ok", story_id=sid, story=self._stories.get(sid))
+                return dict(code="ok", story_id=sid, story=self._stories.open(sid))
             if op == "supervisory.story.resolve":
                 return dict(code="ok", story_id=sid, resolved=self._stories.resolve_decision(sid))
             pinned = params.get("pinned")
@@ -242,10 +243,18 @@ class WorkspaceBridge:
                 self._hem05.record_visible(**binding, now_ms=now_ms)
                 return {"code": "ok"}
             sid = _ident(params, "story_id", _STORY, required=False)
+            decision_id = _ident(params, "decision_id", _REF, required=False)
+            card_id = _ident(params, "card_id", _REF, required=False)
             story = self._stories.get(sid)
-            if story and any(ref and ref.startswith("sha256:") and ref != binding["card_digest"]
-                             for ref in agent_stories.decision_refs(story)):
-                self._principals.refuse("E_CARD_DIGEST_MISMATCH", "story references a different card")
+            if story:
+                blocking_ref, card_ref = agent_stories.decision_refs(story)
+                pairs = ((blocking_ref, decision_id), (card_ref, card_id))
+                digest = binding["card_digest"]
+                conflict = any((ref.startswith("sha256:") and ref != digest) or (expected is not None and ref != expected)
+                               for ref, expected in pairs if ref)
+                matched = any(ref in (digest, expected) for ref, expected in pairs if ref)
+                if conflict or ((blocking_ref or card_ref) and not matched):
+                    self._principals.refuse("E_CARD_DIGEST_MISMATCH", "story references a different card")
             if decision == "approve":
                 signed = params.get("signoff", params)
                 if type(signed) is not dict:

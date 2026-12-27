@@ -264,7 +264,13 @@ export function startWindow(doc, transport, actions = makeActions(), initialSupe
       }
     }
     stopPlayer = renderSupervisoryView(doc, $("supervisory-root"), supervisory, {
-      onJump: (story) => story.kind !== "digest" && ask("story.open", { story_id: story.story_id ?? story.id }),
+      async onJump(story, changed) {
+        if (story.kind === "digest") return true;
+        const result = await ask("story.open", { story_id: story.story_id ?? story.id });
+        if (result?.code !== "ok" || !result.story) return false;
+        if (changed && current("supervisory", ticket)) await refreshSupervisory();
+        return true;
+      },
       async onPin(rung, pinned) {
         if (!dispatch) return;
         const result = await dispatch({ op: "supervisory.pin", params: { rung: pinned ? rung : null } });

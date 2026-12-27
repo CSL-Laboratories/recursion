@@ -25,17 +25,14 @@ from recursion_core.gui.workspace_bridge import BadInput, WorkspaceBridge
 from recursion_core.remote.device_state import DeviceBook
 from recursion_core.remote.pairing import PairingGrant
 
-
 SCHEMAS = Path(__file__).resolve().parents[4] / "schemas/control/v2"
 RUNGS = ("R1_chat", "R2_exception_feed", "R3_semantic_zoom", "R4_mission_board")
 
 
 def _story():
-    return {
-        "id": "st_0123456789abcdef", "project_id": "demo", "author_principal": "agent:builder",
-        "archetype": "live_progress", "body": {"done": 2, "total": 3, "unit": "checks"},
-        "created_at_ms": 1, "ring_state": "needs_you", "blocking_decision_ref": "decision-1",
-    }
+    return dict(id="st_0123456789abcdef", project_id="demo", author_principal="agent:builder",
+                archetype="live_progress", body=dict(done=2, total=3, unit="checks"),
+                created_at_ms=1, ring_state="needs_you", blocking_decision_ref="decision-1")
 
 
 def _validator(schema):
@@ -459,21 +456,24 @@ class SupervisoryWorkspace(unittest.TestCase):
             self.assertEqual(bridge._hem05._rows["human:reader"], ([11000], None))
 
     def test_desktop_card_round_trip(self):
+        from recursion_core.gui.tests.test_agent_stories_bridge import _decision
         if shutil.which("node") is None:
             self.skipTest("node is required for desktop card round-trip")
         pid, now = "human:reader", 10
-        registry = principal_registry.PrincipalRegistry()
-        verifier = None
+        registry, verifier, events = principal_registry.PrincipalRegistry(), None, []
         if signing.backend_available():
             _, secret = registry.generate_keypair(pid)
         else:
             registry.register_human(pid, "A" * 43)
             secret = lambda msg: hashlib.sha512(msg).digest()
             verifier = lambda key, sig, msg: hashlib.sha512(msg).hexdigest() == sig
-        events = []
         bridge = WorkspaceBridge(None, principals=registry, clock=lambda: now, signoff_verifier=verifier,
                                  on_plane_b=events.append)
-        model = dict(card_digest="sha256:" + "a" * 64, params_digest="sha256:" + "b" * 58 + "12abcd")
+        feed = bridge._stories
+        sid = feed.publish(_decision())["id"]
+        self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "One thing needs you")
+        model = dict(story_id=sid, card_id="card-1", card_digest="sha256:" + "a" * 64,
+                     params_digest="sha256:" + "b" * 58 + "12abcd")
         signoffs = []
         for nonce in ("one", "two", "three", "four"):
             frame = registry.signoff_message(pid, model["card_digest"], "approve", nonce,
@@ -511,12 +511,15 @@ class SupervisoryWorkspace(unittest.TestCase):
         """
         raw = subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=SCHEMAS.parents[2],
                                       input=json.dumps([pid, model, signoffs]).encode(), timeout=30)
-        requests = json.loads(raw)
+        requests, states = json.loads(raw), []
         self.assertEqual(len(requests), 9)
-        states = []
         for i, request in enumerate(requests):
             now = 10 if i < 6 else 70
             result = bridge.dispatch(**request)
+            if i == 1:
+                self.assertIs(result["story_resolved"], True)
+                self.assertEqual(feed.get(sid)["ring_state"], "seen")
+                self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "Nothing needs you")
             if "state" in result:
                 states.append(result["state"])
         self.assertEqual(states, ["ARMED", "ARMED", "COOLDOWN", "REREAD", "ARMED"])
@@ -525,6 +528,9 @@ class SupervisoryWorkspace(unittest.TestCase):
         with self.assertRaisesRegex(BadInput, "E_CARD_AGENT_APPROVER"):
             bridge.dispatch(**requests[-1])
         self.assertEqual([e["code"] for e in events], ["E_CARD_AGENT_APPROVER"])
+        for i in range(512):
+            feed.publish(dict(_story(), id=f"st_{i:016x}"))
+        self.assertIsNone(feed.get(sid))
 
     def test_stories_need_real_provenance_through_bridge(self):
         def story(index, **changes):

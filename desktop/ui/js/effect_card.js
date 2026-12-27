@@ -1,39 +1,5 @@
 import { sanitize } from "./sanitize.js";
-import { assertNoBannedCardFields, NARRATION_LABEL, renderGainCostOptions, validateGainCostOptions } from "./supervisory.js";
-
-function element(parent, tag, text) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = sanitize(String(text));
-  parent.appendChild(node);
-  return node;
-}
-
-function button(parent, label, click) {
-  const node = element(parent, "button", label);
-  node.type = "button";
-  node.addEventListener("click", click);
-  return node;
-}
-
-function table(parent, title, columns, rows) {
-  const grid = element(parent, "table");
-  element(grid, "caption", title);
-  const headings = element(element(grid, "thead"), "tr");
-  for (const column of columns) element(headings, "th", column).scope = "col";
-  const body = element(grid, "tbody");
-  for (const row of rows) {
-    const tr = element(body, "tr");
-    for (const value of row) element(tr, "td", value).setAttribute("class", "text");
-  }
-}
-
-function metadata(parent, pairs) {
-  const list = element(parent, "dl");
-  for (const [label, value] of pairs) {
-    element(list, "dt", label);
-    element(list, "dd", value).setAttribute("class", "text");
-  }
-}
+import { assertNoBannedCardFields, elements, NARRATION_LABEL, renderGainCostOptions, validateGainCostOptions } from "./supervisory.js";
 
 const nowMs = () => Date.now();
 
@@ -60,9 +26,17 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   if (typeof rootEl.replaceChildren === "function") rootEl.replaceChildren();
   else while (rootEl.firstChild) rootEl.removeChild(rootEl.firstChild);
   assertNoBannedCardFields(model, callbacks.onPlaneB);
-  const { options = [] } = model;
+  const { add, button, table } = elements(document, (value) => sanitize(String(value)));
+  const element = (parent, tag, text) => add(parent, tag, "", text);
+  function metadata(parent, pairs) {
+    const list = element(parent, "dl");
+    for (const [label, value] of pairs) {
+      element(list, "dt", label);
+      add(list, "dd", "text", value);
+    }
+  }
+  const { gate, target, binding, card_digest, story_id, card_id, decision_id, options = [] } = model;
   if (!Array.isArray(options) || options.length) validateGainCostOptions(options, callbacks.onPlaneB);
-  const { gate, target, binding, card_digest } = model;
   const kind = typeof gate === "string" ? gate : gate?.kind;
   const restricted = [kind, model.gate_kind].map((value) => typeof value === "string" && value.trim().toLowerCase())
     .find((value) => value === "security" || value === "merge");
@@ -70,8 +44,7 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   const forged = invalidNarration(model, restricted);
   if (forged) callbacks.onPlaneB?.({ code: "E_EFFECT_CARD_NARRATION_FORGED", card_digest });
   const hem05State = model.hem05_state || "READY";
-  let visibleAtMs;
-  let rereadScrolled = false, rereadSuffix = "";
+  let visibleAtMs, rereadScrolled = false, rereadSuffix = "";
   const digests = { card_digest: String(card_digest || ""), params_digest: String(model.params_digest || "") };
   const suffix = digests.params_digest.slice(-6);
   const blocked = forged || hem05State === "COOLDOWN";
@@ -80,22 +53,16 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
       !(rereadScrolled && /^[0-9a-f]{6}$/.test(rereadSuffix) && rereadSuffix === suffix));
   }
 
-  const card = document.createElement("article");
-  const header = element(card, "header");
+  const card = document.createElement("article"), header = element(card, "header");
   element(header, "h2", model.action);
   element(header, "p", (restricted ?? kind ?? model.gate_kind) + " / " + (gate?.risk ?? "unknown") + " risk / " +
     (model.reversible ? "Reversible" : "Irreversible"));
-  metadata(header, [
-    ["Card", model.card_id],
-    ["Target type", target.kind],
-    ["Target", target.ref],
-    ["Object ID", target.oid ?? "None"]
-  ]);
+  metadata(header, [["Card", card_id], ["Target type", target.kind],
+    ["Target", target.ref], ["Object ID", target.oid ?? "None"]]);
 
   const params = element(card, "div");
   params.tabIndex = 0;
-  params.style.overflow = "auto";
-  params.style.maxHeight = "16rem";
+  Object.assign(params.style, { overflow: "auto", maxHeight: "16rem" });
   table(params, "Parameters", ["Name", "Canonical value"], model.params_rows);
   metadata(card, [["Parameter digest", model.params_digest]]);
   if (options.length) renderGainCostOptions(document, card, options);
@@ -123,19 +90,14 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   table(card, "Plan assumptions", ["ID", "Code", "Subject", "Expected", "Check", "Status"],
     (model.plan_assumptions ?? []).map(item => fields.map(key =>
       key === "expected" ? JSON.stringify(item[key]) : item[key])));
-  metadata(card, [
-    ["Session", binding.session_id],
-    ["Branch", binding.branch_id],
-    ["Epoch", binding.epoch_id],
-    ["Verdict binding", binding.verdict_binding_digest],
-    ["Card digest", card_digest]
-  ]);
+  metadata(card, [["Session", binding.session_id], ["Branch", binding.branch_id], ["Epoch", binding.epoch_id],
+    ["Verdict binding", binding.verdict_binding_digest], ["Card digest", card_digest]]);
 
   if (!forged && !restricted && prose && prose.policy !== "redacted") {
     const section = element(card, "section");
     section.setAttribute("data-trust", "untrusted");
     section.setAttribute("aria-label", NARRATION_LABEL);
-    const toggle = button(section, "Show " + NARRATION_LABEL, () => {
+    const toggle = button(section, "", "Show " + NARRATION_LABEL, () => {
       lines.hidden = !lines.hidden;
       toggle.textContent = (lines.hidden ? "Show " : "Hide ") + NARRATION_LABEL;
       toggle.setAttribute("aria-expanded", String(!lines.hidden));
@@ -155,23 +117,19 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   if (hem05State === "COOLDOWN") element(card, "p", "Approval is paused. You can still deny this request.");
 
   function decide(decision) {
-    if (typeof callbacks.onDecision === "function") {
-      const elapsed = nowMs() - visibleAtMs;
-      callbacks.onDecision({
-        ...digests,
-        decision,
-        dwell_ms: Number.isFinite(elapsed) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(elapsed))) : 0,
-        reread_scrolled: rereadScrolled,
-        reread_suffix: rereadSuffix
-      });
-    }
+    if (typeof callbacks.onDecision !== "function") return;
+    const elapsed = nowMs() - visibleAtMs;
+    callbacks.onDecision({
+      ...digests, decision, ...(story_id == null ? {} : { story_id }),
+      ...(card_id == null ? {} : { card_id }), ...(decision_id == null ? {} : { decision_id }),
+      dwell_ms: Number.isFinite(elapsed) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(elapsed))) : 0,
+      reread_scrolled: rereadScrolled, reread_suffix: rereadSuffix
+    });
   }
 
   const actions = element(card, "footer");
-  button(actions, "Deny", () => decide("deny"));
-  const approve = button(actions, "Approve", () => {
-    if (!approve.disabled) decide("approve");
-  });
+  button(actions, "", "Deny", () => decide("deny"));
+  const approve = button(actions, "", "Approve", () => { if (!approve.disabled) decide("approve"); });
   updateApproval();
   rootEl.appendChild(card);
   visibleAtMs = nowMs();

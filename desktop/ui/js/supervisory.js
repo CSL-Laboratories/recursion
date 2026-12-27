@@ -8,10 +8,8 @@ export const RING_SPECS = Object.freeze({
   seen: Object.freeze({ color: "#dedae2", glyph: "", label: "Seen", cls: "ring--seen" }),
 });
 export const HELPERS_CAPTION = "Helpers post here. I read between steps, so nobody interrupts me.";
-export const GAIN_COST_KINDS = Object.freeze([
-  "files_touched", "tests_delta", "contract_clauses_satisfied", "contract_clauses_violated",
-  "blast_radius_paths", "reverts_option_ids",
-]);
+export const GAIN_COST_KINDS = Object.freeze(["files_touched", "tests_delta", "contract_clauses_satisfied",
+  "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"]);
 export const NARRATION_LABEL = "agent narration (unverified)";
 export const BANNED_AFFORDANCE_KEYS = Object.freeze(["whatif", "heatmap", "logprob", "logprobs"]);
 
@@ -28,8 +26,7 @@ function remember(map, key, value, limit) {
 }
 
 function openDecision(story) {
-  const ref = story.blocking_decision_ref;
-  const closed = ["closed", "resolved", "answered"];
+  const ref = story.blocking_decision_ref, closed = ["closed", "resolved", "answered"];
   if (story.decision_open === false || closed.includes(story.decision_state)) return false;
   if (typeof ref === "string") return Boolean(ref.trim());
   return ref && typeof ref === "object" && Object.keys(ref).length && ref.open !== false &&
@@ -44,11 +41,19 @@ function ringOf(story) {
   return story.unread || story.seen === false ? "unseen" : "seen";
 }
 
+const unreadBreakthrough = (s, ring) => ring === "eureka" && !s.read && !s.seen && s.unread !== false;
+
 function jumpRank(story) {
   const ring = ringOf(story);
   if (ring === "needs_you" && openDecision(story)) return 0;
-  if (ring === "eureka" && !story.read && !story.seen && story.unread !== false) return 1;
+  if (unreadBreakthrough(story, ring)) return 1;
   return ring === "unseen" ? 2 : Infinity;
+}
+
+function openedStory(story) {
+  const ring = ringOf(story);
+  if (story.kind === "digest" || (ring !== "unseen" && !unreadBreakthrough(story, ring))) return story;
+  return { ...story, read: true, ring_state: ring === "unseen" ? "seen" : ring };
 }
 
 export function firstJumpStory(stories) {
@@ -101,9 +106,8 @@ export function validateGainCostOptions(options, onPlaneB) {
 function* optionRows(options) {
   for (const { option_id: id, params_digest, gain, cost } of options) {
     yield [id, "Parameters", "params_digest", params_digest, ""];
-    for (const [side, rows] of [["Gain", gain], ["Cost", cost]]) {
+    for (const [side, rows] of [["Gain", gain], ["Cost", cost]])
       for (const row of rows) yield [id, side, row.kind, row.value, row.source_event_id];
-    }
   }
 }
 
@@ -111,50 +115,48 @@ export function effectCardToApprovalLines(model, options = []) {
   assertNoBannedCardFields(model);
   if (Array.isArray(options) && !options.length && model.options !== undefined) options = model.options;
   if (!Array.isArray(options) || options.length) validateGainCostOptions(options);
-  const lines = [];
-  const line = (...parts) => lines.push({ text: parts.map(field).join(" "), trust: "trusted" });
+  const lines = [], line = (...parts) => lines.push({ text: parts.map(field).join(" "), trust: "trusted" });
   line("Action", model.action);
   line("Target", model.target.kind, model.target.ref, model.target.oid ?? "");
   for (const [key, value] of model.params_rows) line("Parameter", key, value);
   for (const row of optionRows(options)) line("Option", ...row);
-  for (const item of model.plan_assumptions ?? []) {
+  for (const item of model.plan_assumptions ?? [])
     line("Assumption", item.id, item.code, item.subject, JSON.stringify(item.expected), item.check_id, item.status);
-  }
   line("Parameter digest", model.params_digest);
   return lines;
 }
 
-function elements(doc) {
+export function elements(doc, format = field) {
   function add(parent, tag, cls, text) {
     const node = doc.createElement(tag);
     if (cls) node.setAttribute("class", cls);
-    if (text !== undefined) node.textContent = field(text);
+    if (text !== undefined) node.textContent = format(text);
     return parent.appendChild(node);
   }
-  function button(parent, cls, label, click) {
-    const node = add(parent, "button", cls, label);
-    node.setAttribute("type", "button");
+  function button(parent, cls, label, click, focusKey) {
+    const node = attrs(add(parent, "button", cls, label), { type: "button" });
+    if (focusKey) node.setAttribute("data-focus-key", focusKey);
     node.addEventListener("click", click);
     return node;
   }
-  return { add, button };
+  function table(parent, title, columns, rows, cls) {
+    const grid = add(parent, "table", cls);
+    add(grid, "caption", "", title);
+    const head = add(add(grid, "thead"), "tr");
+    for (const label of columns) add(head, "th", "", label).setAttribute("scope", "col");
+    const body = add(grid, "tbody");
+    for (const row of rows) {
+      const tr = add(body, "tr");
+      for (const cell of row) add(tr, "td", "text", cell);
+    }
+    return grid;
+  }
+  return { add, button, table };
 }
 
 export function renderGainCostOptions(doc, parent, options) {
-  const rows = optionRows(validateGainCostOptions(options));
-  const { add } = elements(doc);
-  const table = add(parent, "table", "gain-cost");
-  add(table, "caption", "", "Gain / Cost");
-  const head = add(add(table, "thead"), "tr");
-  for (const label of ["Option", "Gain / Cost", "Kind", "Value", "Source event"]) {
-    add(head, "th", "", label).setAttribute("scope", "col");
-  }
-  const body = add(table, "tbody");
-  for (const row of rows) {
-    const tr = add(body, "tr");
-    for (const cell of row) add(tr, "td", "text", cell);
-  }
-  return table;
+  const columns = ["Option", "Gain / Cost", "Kind", "Value", "Source event"];
+  return elements(doc).table(parent, "Gain / Cost", columns, optionRows(validateGainCostOptions(options)), "gain-cost");
 }
 
 const bannerId = (banner) => banner.id ?? banner.banner_id ?? banner.story_id;
@@ -194,10 +196,8 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
       remember(queue, key, prior ? { ...prior, count: prior.count + 1 } : { ...banner, count: 1 }, 256);
       refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
     }
-    const digest = digests.get(key) ?? {
-      id: `digest-${key}`, kind: "digest", project_id: key, ring_state: "unseen", created_at_ms: nowMs,
-      archetype: "digest_list", count: 0, body: { items: [] },
-    };
+    const digest = digests.get(key) ?? { id: `digest-${key}`, kind: "digest", project_id: key, ring_state: "unseen",
+      created_at_ms: nowMs, archetype: "digest_list", count: 0, body: { items: [] } };
     digest.count += 1;
     const { items } = digest.body;
     items.push({ event_id: banner.event_id ?? id, label: banner.title ?? banner.text ?? banner.message ?? key });
@@ -227,24 +227,19 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
   return Object.freeze({ isBusy, enqueue, flush,
     expand: (id) => transition(id, "EXPANDED"), dismiss: (id) => transition(id, "DISMISSED"),
     state: () => structuredClone({ tokens, queue: [...queue.values()], headerNeedsYou,
-      digestStories: [...digests.values()], banners: [...displayed.values()] }),
-  });
+      digestStories: [...digests.values()], banners: [...displayed.values()] }) });
 }
 
 export function createSupervisoryState(initial = {}) {
-  const telemetry = isRecord(initial.rung) ? initial.rung : initial;
-  const source = initial.localAnnotations;
+  const telemetry = isRecord(initial.rung) ? initial.rung : initial, source = initial.localAnnotations;
   const localAnnotations = new Map((source instanceof Map ? [...source] : Object.entries(source ?? {})).slice(-1024));
   const rung = RUNG_NAMES.includes(telemetry.rung) ? telemetry.rung : RUNG_NAMES[0];
-  return {
-    rung, telemetryRung: telemetry.telemetryRung ?? rung, pinned: telemetry.pinned ?? false,
+  return { rung, telemetryRung: telemetry.telemetryRung ?? rung, pinned: telemetry.pinned ?? false,
     n_agents: telemetry.n_agents ?? 0, alarm_rate_per_hr: telemetry.alarm_rate_per_hr ?? 0,
     stories: initial.stories ?? [], helpers: initial.helpers ?? [], banners: initial.banners ?? [],
-    activeStoryId: initial.activeStoryId ?? null, paused: initial.paused ?? false,
-    reducedMotion: initial.reducedMotion ?? false, uiState: { ...initial.uiState },
-    localAnnotations, scheduled: new WeakSet(),
-    scheduler: initial.scheduler ?? createQuietWindowScheduler({ onPlaneB: initial.onPlaneB }),
-  };
+    activeStoryId: initial.activeStoryId ?? null, paused: initial.paused ?? false, reducedMotion: initial.reducedMotion ?? false,
+    uiState: { ...initial.uiState }, localAnnotations, readIds: new Set(), scheduled: new WeakSet(),
+    scheduler: initial.scheduler ?? createQuietWindowScheduler({ onPlaneB: initial.onPlaneB }) };
 }
 
 function scheduleBanners(state) {
@@ -268,24 +263,20 @@ function attrs(node, values) {
 
 function renderHelpers(doc, strip, helpers) {
   strip.replaceChildren();
-  const { add } = elements(doc);
+  const { add } = elements(doc), visible = Array.isArray(helpers) ? helpers.slice(0, 8).filter(isRecord) : [];
   add(strip, "h3", "", "Helpers");
-  const visible = Array.isArray(helpers) ? helpers.slice(0, 8).filter(isRecord) : [];
   if (visible.length) {
     const append = (parent, tag, props = {}) =>
       attrs(parent.appendChild(doc.createElementNS?.(SVG_NS, tag) ?? doc.createElement(tag)), props);
-    const svg = append(strip, "svg", { viewBox: "0 0 240 44", "aria-hidden": true });
-    const list = add(strip, "ul");
+    const svg = append(strip, "svg", { viewBox: "0 0 240 44", "aria-hidden": true }), list = add(strip, "ul");
     visible.forEach((helper, index) => {
-      const x = String(120 + (index - (visible.length - 1) / 2) * 30);
-      const group = append(svg, "g");
+      const x = String(120 + (index - (visible.length - 1) / 2) * 30), group = append(svg, "g");
       append(group, "path", { d: `M120 2 V12 H${x} V34` });
       append(group, "circle", { cx: x, cy: 34, r: 6 });
       const row = add(list, "li");
       add(row, "span", "", helper.name ?? helper.helper_id ?? helper.agent_id ?? helper.id ?? `Helper ${index + 1}`);
-      if (["skipped", "used", "shown_to_you"].includes(helper.fate)) {
+      if (["skipped", "used", "shown_to_you"].includes(helper.fate))
         add(row, "span", "fate-pill", helper.fate).setAttribute("data-fate", helper.fate);
-      }
     });
   }
   add(strip, "figcaption", "note", HELPERS_CAPTION);
@@ -298,8 +289,8 @@ function renderRungs(doc, root, state, callbacks) {
   const labels = ["R1 Chat", "R2 Exception feed", "R3 Semantic zoom", "R4 Mission board"];
   const update = () => controls.forEach((control, i) => {
     const active = state.rung === RUNG_NAMES[i], pinned = active && state.pinned;
-    attrs(control, { "data-rung": RUNG_NAMES[i], "aria-current": active, "aria-pressed": pinned,
-      "aria-label": `${pinned ? "Unpin" : "Pin"} ${labels[i]}` });
+    attrs(control, { "data-rung": RUNG_NAMES[i], "data-focus-key": `rung:${RUNG_NAMES[i]}`, "aria-current": active,
+      "aria-pressed": pinned, "aria-label": `${pinned ? "Unpin" : "Pin"} ${labels[i]}` });
     control.textContent = labels[i] + (pinned ? " (pinned)" : "");
   });
   const controls = RUNG_NAMES.map((rung) => button(bar, "rung", "", () => {
@@ -311,24 +302,31 @@ function renderRungs(doc, root, state, callbacks) {
   update();
 }
 
-function renderTray(doc, root, scheduler, callbacks) {
-  const { add, button } = elements(doc);
-  const tray = add(root, "div", "supervisory-banner");
-  tray.setAttribute("aria-label", "Updates");
+const within = (box, node) => Boolean(node && (box.contains ? box.contains(node) : box.walk?.().includes(node)));
+
+function renderTray(doc, root, scheduler, callbacks, fallback) {
+  const { add, button } = elements(doc), tray = attrs(add(root, "div", "supervisory-banner"), { "aria-label": "Updates" });
   function draw() {
+    const key = within(tray, doc.activeElement) ? doc.activeElement.getAttribute?.("data-focus-key") : null;
+    const buttons = [];
     tray.replaceChildren();
     for (const { banner, state } of scheduler.state().banners) {
-      const row = add(tray, "div", "banner-row");
+      const row = add(tray, "div", "banner-row"), id = bannerId(banner);
       add(row, "strong", "", banner.title ?? banner.text ?? banner.project_id);
       if (banner.count > 1) add(row, "span", "", `${banner.count} updates`);
       const action = (label, transition, notify) => button(row, "", label, () => {
-        transition(bannerId(banner));
+        transition(id);
         draw();
         notify?.(banner);
-      });
+      }, `banner:${id}:${label.toLowerCase()}`);
       if (state === "EXPANDED") add(row, "span", "", banner.detail ?? banner.body ?? banner.message ?? banner.project_id);
-      else action("Expand", scheduler.expand, callbacks.onExpand);
-      action("Dismiss", scheduler.dismiss, callbacks.onDismissBanner);
+      else buttons.push(action("Expand", scheduler.expand, callbacks.onExpand));
+      buttons.push(action("Dismiss", scheduler.dismiss, callbacks.onDismissBanner));
+    }
+    if (key) {
+      const prefix = (key) => key.slice(0, key.lastIndexOf(":") + 1);
+      const sameRow = (button) => prefix(button.dataset.focusKey) === prefix(key);
+      (findFocus(tray, key) ?? buttons.find(sameRow) ?? buttons[0] ?? fallback).focus?.();
     }
   }
   draw();
@@ -337,51 +335,45 @@ function renderTray(doc, root, scheduler, callbacks) {
 
 const titleOf = (story) => story.title ?? story.project_name ?? project(story);
 
-function renderRing(doc, list, story, state, select) {
-  const { add, button } = elements(doc);
-  const kind = ringOf(story), spec = RING_SPECS[kind];
-  const ring = button(add(list, "li"), `ring ${spec.cls}`, "", () => select(story));
-  ring.setAttribute("aria-label", `${spec.label} - ${field(titleOf(story))}`);
+function renderRing(doc, ring, story, state) {
+  const { add } = elements(doc), kind = ringOf(story), spec = RING_SPECS[kind];
+  ring.replaceChildren();
+  attrs(ring, { class: `ring ${spec.cls}`, "data-story-id": storyId(story), "data-focus-key": `ring:${storyId(story)}`,
+    "aria-label": `${spec.label} - ${field(titleOf(story))}` });
   const rays = kind === "eureka" && !state.reducedMotion;
-  const badge = add(ring, "span", rays ? "ring-badge eureka-rays" : "ring-badge", spec.glyph);
-  badge.setAttribute("aria-hidden", "true");
+  add(ring, "span", rays ? "ring-badge eureka-rays" : "ring-badge", spec.glyph).setAttribute("aria-hidden", "true");
   add(ring, "span", "ring-label", spec.label);
   add(ring, "span", "ring-project", titleOf(story));
   return ring;
 }
 
 function renderSheet(doc, sheet, story, state, callbacks, close) {
-  const { add, button } = elements(doc);
-  const story_id = storyId(story);
+  const { add, button } = elements(doc), story_id = storyId(story);
   const send = (action, data = {}) => callbacks.onAction?.(action, { story_id, ...data });
-  button(sheet, "", story.pinned ? "Unpin story" : "Pin story", () => send("story.pin", { pinned: !story.pinned }));
-  button(sheet, "", "Save", () => send("feed.save"));
-  const note = add(add(sheet, "label", "", "Local note"), "input");
+  button(sheet, "", story.pinned ? "Unpin story" : "Pin story", () => send("story.pin", { pinned: !story.pinned }), "sheet:pin");
+  button(sheet, "", "Save", () => send("feed.save"), "sheet:save");
+  const note = attrs(add(add(sheet, "label", "", "Local note"), "input"), { "data-focus-key": "sheet:note" });
   note.value = state.localAnnotations.get(story_id) ?? "";
   note.addEventListener("input", () => remember(state.localAnnotations, story_id, note.value, 1024));
-  const reply = add(add(sheet, "label", "", "Reply with a new message"), "textarea");
-  button(sheet, "", "Send reply", () => send("story.reply", { text: reply.value }));
-  button(sheet, "", "Close", close);
+  const reply = attrs(add(add(sheet, "label", "", "Reply with a new message"), "textarea"), { "data-focus-key": "sheet:reply" });
+  button(sheet, "", "Send reply", () => send("story.reply", { text: reply.value }), "sheet:send");
+  button(sheet, "", "Close", close, "sheet:close");
 }
 
 function renderStoryBody(doc, card, story, onPlaneB) {
-  const { add } = elements(doc), body = story.body ?? {};
-  const detail = (text) => add(card, "p", "", text);
+  const { add } = elements(doc), body = story.body ?? {}, detail = (text) => add(card, "p", "", text);
   switch (story.archetype) {
     case "digest_list": {
       const list = add(card, "ul");
-      for (const item of Array.isArray(body.items) ? body.items.slice(0, 7).filter(isRecord) : []) {
-        const row = add(list, "li", "", item.label);
-        add(row, "small", "note", ` (${item.event_id})`);
-      }
+      for (const item of Array.isArray(body.items) ? body.items.slice(0, 7).filter(isRecord) : [])
+        add(add(list, "li", "", item.label), "small", "note", ` (${item.event_id})`);
       break;
     }
     case "live_progress": return detail(`${body.done} of ${body.total} ${body.unit}`);
     case "evidence_converge_eureka":
       detail(body.finding_ref);
-      if (Array.isArray(body.sources)) {
-        for (const source of body.sources) if (isRecord(source)) add(card, "div", "note", source.span_ref);
-      }
+      for (const source of Array.isArray(body.sources) ? body.sources : [])
+        if (isRecord(source)) add(card, "div", "note", source.span_ref);
       break;
     case "source_quote_in_place":
       detail(`${body.source_ref}, lines ${body.line_start}-${body.line_end}`);
@@ -400,24 +392,25 @@ function renderStoryBody(doc, card, story, onPlaneB) {
     case "verify_check":
       detail(`${body.check_id} / ${body.predicate_ref}`);
       return detail(body.result ?? "Awaiting result");
-    default:
-      detail(story.summary ?? story.body ?? story.text ?? story.message ?? RING_SPECS[ringOf(story)].label);
+    default: detail(story.summary ?? story.body ?? story.text ?? story.message ?? RING_SPECS[ringOf(story)].label);
   }
 }
 
 const cleanups = new WeakMap();
 
-function storyWindow(input, pending) {
-  const index = new Map((Array.isArray(input) ? input : []).filter(isRecord).map((s) => [storyId(s), s]));
-  const needs = new Set();
+function storyWindow(input, pending, readIds) {
+  const index = new Map(), needs = new Set();
+  for (const story of Array.isArray(input) ? input.filter(isRecord) : []) {
+    const id = storyId(story);
+    index.set(id, readIds.has(id) ? openedStory(story) : story);
+  }
   for (const banner of pending.headerNeedsYou) {
     const id = banner.story_id ?? bannerId(banner);
     needs.add(id);
     index.set(id, { ...banner, ...index.get(id), id, ring_state: "needs_you" });
   }
-  for (const digest of pending.digestStories) {
+  for (const digest of pending.digestStories)
     index.set(digest.id, { ...digest, title: `${digest.project_id} (${digest.count} updates)` });
-  }
   const buckets = [[], [], [], []];
   for (const [id, story] of index) {
     const rank = jumpRank(story);
@@ -432,32 +425,40 @@ function storyWindow(input, pending) {
   return { stories, first, count: needs.size };
 }
 
+function findFocus(node, key) {
+  if (node.hidden) return;
+  if (node.getAttribute?.("data-focus-key") === key) return node;
+  for (const child of node.children) {
+    const match = findFocus(child, key);
+    if (match) return match;
+  }
+}
+
 export function renderSupervisoryView(doc, root, state, callbacks = {}) {
   cleanups.get(root)?.();
+  const focused = doc.activeElement, focusKey = within(root, focused) ? focused.getAttribute?.("data-focus-key") ??
+    focused.closest?.("[data-focus-key]")?.getAttribute?.("data-focus-key") ?? null : null;
   root.replaceChildren();
-  const { add, button } = elements(doc);
-  const { scheduler, uiState } = state;
-  const { stories, first, count } = storyWindow(state.stories, scheduleBanners(state));
-  const header = button(root, "supervisory-header", calmHeaderText(count), () => first && select(first));
+  const { add, button } = elements(doc), { scheduler, uiState } = state, readIds = state.readIds ??= new Set();
+  let { stories, first, count } = storyWindow(state.stories, scheduleBanners(state), readIds);
+  const header = button(root, "supervisory-header", calmHeaderText(count), () => first && select(first), "header");
   add(header, "span", "alarm-count", ` ${state.alarm_rate_per_hr} alarms/hr`);
-  header.disabled = first === null;
   renderRungs(doc, root, state, callbacks);
-  const list = add(root, "ul", "story-rings");
-  list.setAttribute("aria-label", "Project stories");
-  const rings = stories.map((story) => renderRing(doc, list, story, state, select));
+  const list = attrs(add(root, "ul", "story-rings"), { "aria-label": "Project stories" });
+  const rings = stories.map((story, i) =>
+    renderRing(doc, button(add(list, "li"), "", "", () => select(stories[i])), story, state));
   const detail = add(root, "div", "supervisory-detail");
-  const player = attrs(add(detail, "article", "story-player"), { tabindex: 0, "aria-label": "Story player",
-    "aria-keyshortcuts": "Space ArrowLeft ArrowRight Escape Enter" });
-  const card = add(player, "div", "archetype-card");
-  const controls = add(player, "div", "story-controls");
-  const control = (label, click) => button(controls, "", label, click);
-  const previous = control("Previous", () => move(-1)), pause = control("Pause", togglePause);
-  const next = control("Next", () => move(1)), actions = control("Actions", openSheet);
-  control("Dismiss", dismiss);
-  const sheet = add(player, "div", "story-sheet");
-  sheet.hidden = true;
-  const strip = add(detail, "figure", "helpers-strip");
-  const drawTray = renderTray(doc, root, scheduler, callbacks);
+  const player = attrs(add(detail, "article", "story-player"), { tabindex: 0, "data-focus-key": "player",
+    "aria-label": "Story player", "aria-keyshortcuts": "Space ArrowLeft ArrowRight Escape Enter" });
+  const guard = (el, prop, on) => { if (on && within(el, doc.activeElement)) player.focus?.(); el[prop] = on; };
+  guard(header, "disabled", first === null);
+  const card = add(player, "div", "archetype-card"), controls = add(player, "div", "story-controls");
+  const control = (key, label, click) => button(controls, "", label, click, key);
+  const previous = control("ctrl:prev", "Previous", () => move(-1)), pause = control("ctrl:pause", "Pause", togglePause);
+  const next = control("ctrl:next", "Next", () => move(1)), actions = control("ctrl:actions", "Actions", openSheet);
+  control("ctrl:dismiss", "Dismiss", dismiss);
+  const sheet = attrs(add(player, "div", "story-sheet"), { hidden: "" });
+  const strip = add(detail, "figure", "helpers-strip"), drawTray = renderTray(doc, root, scheduler, callbacks, player);
 
   let active = stories.find((story) => storyId(story) === state.activeStoryId) ?? stories[0];
   let timer, pointer;
@@ -494,13 +495,13 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
     rings.forEach((ring, index) => ring.setAttribute("aria-current", String(stories[index] === active)));
     card.replaceChildren();
     renderHelpers(doc, strip, active?.helpers ?? state.helpers);
-    controls.hidden = !active;
+    guard(controls, "hidden", !active);
     if (active) {
       add(card, "h3", "", titleOf(active));
       renderStoryBody(doc, card, active, callbacks.onPlaneB);
-      next.disabled = previous.disabled = !neighbor(1);
-      pause.hidden = state.reducedMotion;
-      actions.hidden = active.kind === "digest";
+      const locked = !neighbor(1); guard(next, "disabled", locked); guard(previous, "disabled", locked);
+      guard(pause, "hidden", state.reducedMotion);
+      guard(actions, "hidden", active.kind === "digest");
     } else {
       add(card, "h3", "", stories.length ? "Choose a project" : "No project stories yet");
       add(card, "p", "note", stories.length ? "Select a ring to reopen its story." :
@@ -511,7 +512,7 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
 
   function setSheet(open) {
     if (open === !sheet.hidden) return;
-    sheet.hidden = !open;
+    guard(sheet, "hidden", !open);
     uiState.sheet_open = open;
     actions.setAttribute("aria-expanded", String(open));
     if (open) renderSheet(doc, sheet, active, state, callbacks, closeAndFocus);
@@ -524,15 +525,40 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
     if (open) callbacks.onActionSheet?.(active);
   }
 
-  function openSheet() {
-    if (active && active.kind !== "digest") setSheet(sheet.hidden);
-  }
+  function openSheet() { if (active && active.kind !== "digest") setSheet(sheet.hidden); }
 
   function select(story, notify = true) {
     setSheet(false);
-    active = story;
+    const next = notify && story ? openedStory(story) : story, changed = next !== story;
+    const id = story ? storyId(story) : null, added = changed && !readIds.has(id);
+    const index = changed ? stories.indexOf(story) : -1;
+    function replaceStory(expected, value) {
+      if (index >= 0 && stories[index] === expected) {
+        stories[index] = value;
+        if (next.ring_state === "seen") renderRing(doc, rings[index], value, state);
+      }
+      first = firstJumpStory(stories);
+      guard(header, "disabled", first === null);
+    }
+    if (changed) {
+      readIds.add(id);
+      if (readIds.size > 1024) readIds.delete(readIds.values().next().value);
+      replaceStory(story, next);
+    }
+    active = next;
     draw();
-    if (notify) callbacks.onJump?.(story);
+    if (!notify || !callbacks.onJump) return;
+    function rollback() {
+      if (!added) return;
+      readIds.delete(id);
+      if (cleanups.get(root) !== cleanup) return;
+      replaceStory(next, story);
+      if (active === next) active = story;
+      draw();
+    }
+    let result;
+    try { result = callbacks.onJump(active, changed); } catch { rollback(); return; }
+    return Promise.resolve(result).then((ok) => { if (!ok || ok.ok === false) rollback(); }, rollback);
   }
 
   function move(direction, notify = true) {
@@ -540,44 +566,25 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
     if (other) select(other, notify);
   }
 
-  function dismiss() {
-    const story = active;
-    select(null, false);
-    if (story) callbacks.onDismiss?.(story);
-  }
-
-  function togglePause() {
-    state.paused = !state.paused;
-    schedule();
-    callbacks.onPause?.(state.paused);
-  }
-
-  function closeAndFocus() {
-    setSheet(false);
-    player.focus?.();
-  }
+  function dismiss() { const story = active; select(null, false); if (story) callbacks.onDismiss?.(story); }
+  function togglePause() { state.paused = !state.paused; schedule(); callbacks.onPause?.(state.paused); }
+  function closeAndFocus() { setSheet(false); if (doc.activeElement !== player) player.focus?.(); }
 
   player.addEventListener("keydown", (event) => {
-    const target = event.target;
+    const { target } = event, key = event.key ?? event.code;
     if (target?.closest?.("#core-approval") || target?.id === "core-approval") return;
     const inSheet = sheet.contains?.(target) || target?.closest?.(".story-sheet") === sheet;
     if (!inSheet && (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable]") ||
         ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName) || target?.hasAttribute?.("contenteditable"))) return;
-    const key = event.key ?? event.code;
     if (key === "Escape" && !sheet.hidden) {
       event.preventDefault?.();
       event.stopPropagation?.();
       return closeAndFocus();
     }
-    if (event.target && event.target !== player) return;
-    const keys = {
-      " ": togglePause, Space: togglePause, ArrowLeft: () => move(-1), ArrowRight: () => move(1),
-      Escape: dismiss, Enter: openSheet,
-    };
-    if (Object.hasOwn(keys, key)) {
-      event.preventDefault?.();
-      keys[key]();
-    }
+    if (target && target !== player) return;
+    const keys = { " ": togglePause, Space: togglePause, Escape: dismiss, Enter: openSheet,
+      ArrowLeft: () => move(-1), ArrowRight: () => move(1) };
+    if (Object.hasOwn(keys, key)) { event.preventDefault?.(); keys[key](); }
   });
   player.addEventListener("pointerdown", (event) => {
     if (!active || pointer || event.isPrimary === false || event.target?.closest?.("button, input, textarea")) return;
@@ -596,8 +603,7 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
     drawTray();
     schedule();
   }
-  player.addEventListener("pointerup", release);
-  player.addEventListener("pointercancel", release);
+  for (const type of ["pointerup", "pointercancel"]) player.addEventListener(type, release);
   function cleanup() {
     if (cleanups.get(root) !== cleanup) return;
     cancelTimer();
@@ -607,5 +613,8 @@ export function renderSupervisoryView(doc, root, state, callbacks = {}) {
   }
   cleanups.set(root, cleanup);
   draw();
+  const match = focusKey && findFocus(root, focusKey);
+  if (match && !match.disabled) match.focus?.();
+  else if (focusKey && /^(?:player$|header$|ctrl:|sheet:|ring:|banner:)/.test(focusKey)) player.focus?.();
   return cleanup;
 }

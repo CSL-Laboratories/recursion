@@ -235,8 +235,11 @@ export function makeSupervisoryActions(mint = commandIdMinter()) {
     "feed.save": ({ story_id }) => build("feed.save", story(story_id)),
     "card.visible": (input) => build("card.visible", card(input)),
     "card.decide": (input) => {
-      const { decision, dwell_ms, reread_scrolled, reread_suffix, signoff } = input;
+      const { decision, dwell_ms, story_id, card_id, decision_id, reread_scrolled, reread_suffix, signoff } = input;
       const params = { ...card(input), decision, dwell_ms };
+      if (story_id !== undefined) Object.assign(params, story(story_id));
+      if (card_id !== undefined) params.card_id = id(card_id, /^[!-~]{1,128}$/, "card_id");
+      if (decision_id !== undefined) params.decision_id = id(decision_id, /^[!-~]{1,128}$/, "decision_id");
       need(decision === "approve" || decision === "deny", "decision must be approve or deny");
       count(dwell_ms, 0, Number.MAX_SAFE_INTEGER, "dwell_ms");
       if (signoff !== undefined) {

@@ -56,8 +56,7 @@ def decision_refs(story):
 
 
 def _open_decision(story):
-    ref = story.get("blocking_decision_ref")
-    closed = ("closed", "resolved", "answered")
+    ref, closed = story.get("blocking_decision_ref"), ("closed", "resolved", "answered")
     if story.get("decision_open") is False or story.get("decision_state") in closed:
         return False
     if type(ref) is dict:
@@ -105,8 +104,7 @@ def _contains(records, ref, field):
 
 
 def _check_links(story, project_events):
-    links = story.get("synthesis_links", [])
-    code = E_STORY_SYNTHESIS_UNBACKED
+    links, code = story.get("synthesis_links", []), E_STORY_SYNTHESIS_UNBACKED
     _require(type(links) is list and len(links) <= 4, "invalid synthesis links", code)
     for link in links:
         _require(_shape(link, "to_project_id basis_event_id", "target_basis_event_id"), "invalid link", code)
@@ -122,8 +120,7 @@ def _check_links(story, project_events):
 def _check_quote(body, source_reader):
     code = E_CARD_UNSOURCED_FIELD
     _require(_shape(body, "source_ref line_start line_end quote_digest"), "invalid quote", code)
-    start, end, ref = body["line_start"], body["line_end"], body["source_ref"]
-    digest = body["quote_digest"]
+    start, end, ref, digest = body["line_start"], body["line_end"], body["source_ref"], body["quote_digest"]
     _require(_text(ref) and type(start) is int and type(end) is int and 1 <= start <= end
              and _text(digest) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid quote span", code)
     if source_reader is None:
@@ -182,8 +179,7 @@ def _evidence(body):
 def _check_body(story, source_reader):
     kind, body = story["archetype"], story["body"]
     if kind == "digest_list":
-        _require(_shape(body, "items") and type(body["items"]) is list and len(body["items"]) <= 7,
-                 "invalid digest")
+        _require(_shape(body, "items") and type(body["items"]) is list and len(body["items"]) <= 7, "invalid digest")
         for item in body["items"]:
             _require(_shape(item, "event_id label") and _text(item["event_id"])
                      and _text(item["label"]), "invalid digest item")
@@ -198,8 +194,7 @@ def _check_body(story, source_reader):
         _check_options(story, body)
     else:
         _require(_shape(body, "check_id predicate_ref", "result") and _text(body["check_id"])
-                 and _text(body["predicate_ref"]) and type(body.get("result")) in (str, type(None)),
-                 "invalid verification")
+                 and _text(body["predicate_ref"]) and type(body.get("result")) in (str, type(None)), "invalid verification")
 
 
 def _check_binding(story, convergence_records):
@@ -242,8 +237,7 @@ def story_from_storm_overlap(overlap: dict, *, story_id: str, project_id: str, a
             _require(blocking_decision_ref is None, "decision without a card")
             items = [dict(event_id=source_event_id, label="Overlap for " + overlap["contract_id"])]
             for key in groups:
-                values = overlap[key]
-                if values:
+                if values := overlap[key]:
                     label = f"{key.removeprefix('overlapping_')} ({len(values)}): {values[0]}"
                     items.append(dict(event_id=source_event_id, label=label))
             story.update(archetype="digest_list", ring_state="unseen", body={"items": items})
@@ -301,7 +295,7 @@ class AgentStoryFeed(PlaneBSource):
 
     def __init__(self, blackboard=None, *, on_plane_b=None):
         super().__init__(on_plane_b=on_plane_b)
-        self._published, self._pins, self._resolved = {}, {}, set()
+        self._published, self._pins, self._resolved, self._read = {}, {}, set(), set()
         self._owns_blackboard = blackboard is None
         self.blackboard = [] if blackboard is None else blackboard
         self.bookmarks, self._bookmark_order, self.user_replies = set(), deque(), []
@@ -317,10 +311,28 @@ class AgentStoryFeed(PlaneBSource):
             story["pinned"] = self._pins[sid]
         if sid in self._resolved:
             story["ring_state"] = "seen"
+        if sid in self._read:
+            story["read"] = True
+            if story["ring_state"] == "unseen":
+                story["ring_state"] = "seen"
         return story
 
     @locked
     def get(self, sid):
+        return self._copy(sid)
+
+    @locked
+    def mark_read(self, sid) -> bool:
+        story = self._published.get(sid)
+        if (story is None or sid in self._read or story["ring_state"] not in ("unseen", "eureka")
+                or story["ring_state"] == "eureka" and story.get("read")):
+            return False
+        self._read.add(sid)
+        return True
+
+    @locked
+    def open(self, sid):
+        self.mark_read(sid)
         return self._copy(sid)
 
     @locked
@@ -369,6 +381,7 @@ class AgentStoryFeed(PlaneBSource):
                         del self._published[oldest]
                         self._pins.pop(oldest, None)
                         self._resolved.discard(oldest)
+                        self._read.discard(oldest)
                 if len(self._published) < 512:
                     self._published[sid] = validated
                     return deepcopy(validated)

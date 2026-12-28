@@ -61,7 +61,7 @@
     "native/crates/csl-ffi-kani/src/frame_codec.rs": "74ce132687a91e136e79a930a32309a8839a79dd3049c3a4bc51b5b090e7e177", "native/crates/csl-ffi-kani/src/lib.rs": "a52c260783ca88ea9fbc65574646e99e556d9cb56a01c96e5bdb76b358e8898a",
     "native/crates/csl-ffi-kani/src/lz4_bounded.rs": "3849bab2fc672d65b28ffb32281906745844a046d4f794d16cef0468355f4818", "native/crates/csl-ffi-kani/src/shm_view.rs": "3dd75fa1f72bd0683192762b464b0d58ff312c7d98e28cab116a17f3895b73ef",
     "native/crates/csl-ring-verus/Cargo.toml": "857cc70ea903ed1fa07531b88a8e0717bcde24dbf55c04c2b082a792ed4ee034", "native/crates/csl-ring-verus/src/capability_lattice.rs": "17075a3290b3b295d1578b719f2a31ae1ede59dd0be2347c847c43d5e57eef72",
-    "native/crates/csl-ring-verus/src/escrow_ledger.rs": "1a298ca51b932dae2c319446ee5739cbe9148b176268ae5b247e6af5f907edb0", "native/crates/csl-ring-verus/src/lib.rs": "8afd523f122711929e89bb3f32628f22a31de485b39599659f22588845d0e660",
+    "native/crates/csl-ring-verus/src/escrow_ledger.rs": "1a298ca51b932dae2c319446ee5739cbe9148b176268ae5b247e6af5f907edb0", "native/crates/csl-ring-verus/src/lib.rs": "14801b468b6fd3aacddc675990cc275651daa5614ecfda92bd72293b0c743a13",
     "native/crates/csl-ring-verus/src/ring_state.rs": "6fe31e7b3a793793061675bc854c9e407787ffb0205868b7f67580863733693d", "native/crates/csl-ring-verus/src/wire_bounds.rs": "30b4fc5956f879d38d18d9252a9768f3d7f9deafc1d4b1ffa252e04928bb253c"
   },
   "bridge_rows_hash": "93620d890c533d38f8b31f24e96bf20a6479312044a28df5f25950ada0cd4fa5",

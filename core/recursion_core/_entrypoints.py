@@ -53,6 +53,8 @@ def _prog() -> str:
 DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _IMPORT_SOURCES = ("codex", "claude", "cursor")
+_CROSSOS_COMMANDS = frozenset({"doctor", "local-doctor", "local-serve", "serve"})
+_SETUP_COMMANDS = frozenset({"install", "upgrade", "uninstall"})
 _DESCRIPTION = (
     "Linux only: systemd installation and service management. "
     "Recursion supports local doctor and serve on Windows, macOS and Linux. "
@@ -326,7 +328,14 @@ def main(argv=None) -> int:
     if argv[:1] == ["serve"]:
         return serve(argv[1:])
     if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
-        return _print_version()
+        if len(argv) == 1:
+            return _print_version()
+        print("usage error: --version takes no other arguments", file=sys.stderr)
+        return EXIT_USAGE
+    # argparse can exit on subcommand help before reporting an unknown leading option.
+    if argv and argv[0].startswith("-") and argv[0] not in ("-", "-h", "--help", "--"):
+        print(f"usage error: unrecognized option {argv[0]}", file=sys.stderr)
+        return EXIT_USAGE
     if argv[:1] == ["tui"] and len(argv) == 2 and argv[1] in ("-h", "--help", "--version"):
         return _tui(argv[1:])
     if argv[:1] == ["local-doctor"]:
@@ -339,15 +348,16 @@ def main(argv=None) -> int:
         if human:
             return _as_human(_local_doctor_default, argv[1:])
         return _local_doctor_default(argv[1:])
-    if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
-        if human:
-            return _refuse_human("platform_unsupported", _platform_detail())
-        return _refuse("platform_unsupported", _platform_detail())
-    if argv[:1] == ["tui"]:  # like serve: everything after it is the TUI's own, untouched by this parser
+    if argv[:1] == ["tui"] and _linux():  # pass all TUI options through untouched
         return _tui(argv[1:])
+    if not _linux():
+        first = next((tok for tok in argv if tok != "--"), None)
+        known = _SETUP_COMMANDS | {row[0] for row in SUBCOMMANDS} | {"serve", "tui"}
+        if first in known and (argv[:1] == ["--"] or first not in _CROSSOS_COMMANDS):
+            return _refuse_platform(human)
     from recursion_core.control.commands import setup
 
-    parser = _Parser(prog=_prog(), description=_DESCRIPTION)
+    parser = _Parser(prog=_prog(), description=_DESCRIPTION, allow_abbrev=False)
     parser.add_argument("--version", action="store_true",
                         help="print the installed csl-recursion version and exit")
     commands = parser.add_subparsers(dest="command", metavar="command")
@@ -361,6 +371,10 @@ def main(argv=None) -> int:
         sub = commands.add_parser(name, help=help_text)
         configure(sub)
         handlers[name] = handle
+    if not _linux():
+        first = next((tok for tok in argv if tok != "--"), None)
+        if first in commands.choices and (argv[:1] == ["--"] or first not in _CROSSOS_COMMANDS):
+            return _refuse_platform(human)
     try:
         args = parser.parse_args(argv)
     except _Usage as exc:
@@ -372,6 +386,8 @@ def main(argv=None) -> int:
         parser.print_usage(sys.stderr)
         print("usage error: a command is required", file=sys.stderr)
         return EXIT_USAGE
+    if not _linux():  # All cross-OS commands have already returned above.
+        return _refuse_platform(human)
     if args.command in handlers:
         if human:
             args.human = True
@@ -443,8 +459,17 @@ def _daemon_build() -> bool:
 
 
 def _platform_detail() -> str:
-    return (f"recursiond runs on Linux (a systemd user service); this system is {sys.platform}. "
-            "Windows and macOS are not supported yet.")
+    prog = _prog()
+    return (f"{prog} runs on Linux (a systemd user service); this system is {sys.platform}. "
+            "Windows and macOS are not supported yet. "
+            f"For the local runtime, run {prog} local-doctor or {prog} local-serve --with-gui "
+            "(add --once for a smoke check).")
+
+
+def _refuse_platform(human: bool) -> int:
+    if human:
+        return _refuse_human("platform_unsupported", _platform_detail())
+    return _refuse("platform_unsupported", _platform_detail())
 
 
 def _refuse(code: str, detail: str) -> int:

@@ -421,9 +421,15 @@ class PluginToolRegistry:
             existing = self._by_mcp_name.get(chosen_name)
             if existing is not None and (existing.plugin_id, existing.tool_name) != key:
                 raise ValueError(f"mcp_name {chosen_name!r} is already registered")
-            self._tools[key] = entry
-            self._by_mcp_name[chosen_name] = entry
+            self._store_tool_locked(key, entry)
         return entry
+
+    def _store_tool_locked(self, key: tuple[str, str], entry: RegisteredPluginTool) -> None:
+        previous = self._tools.get(key)
+        if previous is not None and previous.mcp_name != entry.mcp_name:
+            self._by_mcp_name.pop(previous.mcp_name, None)
+        self._tools[key] = entry
+        self._by_mcp_name[entry.mcp_name] = entry
 
     def unregister_plugin(self, plugin_id: str) -> int:
         with self._lock:
@@ -569,8 +575,7 @@ class PluginToolRegistry:
                     existing = self._by_mcp_name.get(entry.mcp_name)
                     if existing is not None and (existing.plugin_id, existing.tool_name) != key:
                         continue
-                    self._tools[key] = entry
-                    self._by_mcp_name[entry.mcp_name] = entry
+                    self._store_tool_locked(key, entry)
                     added += 1
         return added
 

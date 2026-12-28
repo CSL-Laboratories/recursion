@@ -142,9 +142,11 @@ def default_local_endpoint(environ: Mapping[str, str] | None = None) -> str | No
     explicit = _env_value(env, LOCAL_ENDPOINT_ENV)
     if explicit is not None:
         return explicit
+    override = _env_value(env, CONTROL_SOCKET_ENV)
+    if override is None and env.get(CONTROL_SOCKET_ENV) is not None:
+        raise SocketCheckFailed("socket_path_invalid", CONTROL_SOCKET_ENV)
     if not _is_crossos_default_platform():
         return None
-    override = _env_value(env, CONTROL_SOCKET_ENV)
     if override is not None:
         return override
     if _is_windows():

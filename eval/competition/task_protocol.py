@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 from typing import Protocol
 
-from eval.competition.safeio import confined, plain
+from eval.competition.safeio import confined, plain, regular_file
 
 SUITES = ("terminal_bench", "swe_bench", "osworld", "ui_e2e")
 GRADER_KINDS = ("file_state", "patch_text", "desktop_state", "ui_receipt")
@@ -83,6 +83,10 @@ class Action:
     args: tuple = ()
     cost: int = 0
 
+    def __post_init__(self):
+        if type(self.cost) is not int or self.cost < 0:
+            raise ValueError("action cost must be a non-negative int")
+
     @classmethod
     def finish(cls, cost: int = 0) -> "Action":
         return cls("finish", (), cost)
@@ -109,11 +113,15 @@ class Snapshot:
         root = Path(workdir)
         entries = []
         total = 0
-        for dirpath, dirs, names in os.walk(root):
+
+        def fail(error):
+            raise error
+
+        for dirpath, dirs, names in os.walk(root, onerror=fail):
             dirs[:] = sorted(d for d in dirs if plain((Path(dirpath) / d).lstat()))
             for name in sorted(names):
                 path = Path(dirpath) / name
-                if not plain(path.lstat()) or not path.is_file():
+                if not regular_file(path.lstat()):
                     continue  # a link could point outside the work folder; it is not state
                 if len(entries) >= SNAPSHOT_MAX_FILES:
                     raise ValueError("snapshot_too_large")
@@ -138,7 +146,7 @@ class Snapshot:
             return None
         try:
             claim = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return None
         value = claim.get("passed") if isinstance(claim, dict) else None
         return value if isinstance(value, bool) else None

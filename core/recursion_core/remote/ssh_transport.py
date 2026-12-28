@@ -45,7 +45,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import math
 import queue
 import re
 import struct
@@ -61,7 +60,7 @@ from recursion_core.control_transport.errors import PeerNotAdmitted, TransportBu
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_frame
 
 from .codec import (BUSY_MESSAGE, HELLO_MAX_FRAME_BYTES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_VERSION, UNAVAILABLE,
-                    Message, frame_refusal, read_message, relay_error_of)
+                    Message, RefusedFrame, frame_refusal, read_message, relay_error_of)
 from .relay import RELAY_COMMAND
 
 HELLO_TIMEOUT_S = 30.0
@@ -290,8 +289,8 @@ def _same_id(got: object, sent: object) -> bool:
 
 
 def _positive(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-        raise ValueError(f"{name} must be a positive number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= threading.TIMEOUT_MAX:
+        raise ValueError(f"{name} must be a positive number within the timeout limit")
     return value
 
 
@@ -328,7 +327,7 @@ class SshRelayClient:
             raise TypeError("target must be an SshTarget")
         if close_grace_s is not None and (isinstance(close_grace_s, bool)
                                           or not isinstance(close_grace_s, (int, float))
-                                          or not math.isfinite(close_grace_s) or close_grace_s < 0):
+                                          or not 0 <= close_grace_s <= threading.TIMEOUT_MAX):
             raise ValueError("close_grace_s must be a finite number of seconds, 0 or more, or None for the first value")
         self._close_grace_s = close_grace_s
         if type(max_frame_bytes) is not int or max_frame_bytes < 1:
@@ -347,21 +346,24 @@ class SshRelayClient:
         self.grant: dict[str, Any] | None = None
         self._max_frame_bytes = max_frame_bytes
         self._lock = threading.Lock()
-        # At most one answer and the end of the stream are ever waiting; more means the far side is out of step.
-        self._replies: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=2)
+        # The reader cannot take the request lock while the caller waits for a reply.
+        self._reply_lock = threading.Lock()
+        self._in_flight = True  # the initial hello
+        self._replies: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         self._out_of_step = threading.Event()
         self._stderr_tail = bytearray()
         self._stderr_lock = threading.Lock()
         self.argv = ssh_argv(target, ssh=ssh)
         self._proc = spawn(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=0, env=env)
-        self._reader = threading.Thread(target=self._read_replies, args=(self._proc.stdout,),
-                                        name="remote-ssh-replies", daemon=True)
-        self._drain = threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,),
-                                       name="remote-ssh-stderr", daemon=True)
-        self._reader.start()
-        self._drain.start()
+        self._reader = self._drain = None
         try:
+            self._reader = threading.Thread(target=self._read_replies, args=(self._proc.stdout,),
+                                            name="remote-ssh-replies", daemon=True)
+            self._drain = threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,),
+                                           name="remote-ssh-stderr", daemon=True)
+            self._reader.start()
+            self._drain.start()
             hello, self.grant = self._handshake(hello_timeout_s)
         except BaseException:
             self._close_locked()
@@ -390,7 +392,7 @@ class SshRelayClient:
     def _handshake(self, timeout_s: float) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """The relay's label and its grant (``None`` when the hello carries none, as an older relay's)."""
         deadline = time.monotonic() + timeout_s
-        sent = self._send(encode_frame({"op": HELLO_OP, "relay_version": RELAY_VERSION}), deadline)
+        sent = self._send(encode_frame({"op": HELLO_OP, "relay_version": RELAY_VERSION}), deadline, hello=True)
         if sent in ("write_timeout", "write_unknown"):
             raise RelayHandshakeFailed("hello_timeout")  # no request was sent: the session never came up
         if sent is not True:
@@ -428,28 +430,25 @@ class SshRelayClient:
             if refusal is not None:
                 raise RelayNotDelivered(f"request:{refusal}")  # nothing written; the session is intact
             deadline = time.monotonic() + self._timeout_s
-            sent = self._send(encode_frame(message, max_bytes=self._max_frame_bytes), deadline)
-            if sent == "write_unknown":
-                # The writer did not show that bytes stayed unsent: the whole frame may have reached the relay.
-                self._close_locked()
-                raise RelayDeliveryUnknown("request:write_unknown")
-            if sent is not True:
-                # The write failed with bytes unsent (ssh stopped reading, or the deadline's kill ended it):
-                # the relay acts only on whole frames, so this request was not carried out.
-                self._close_locked()
-                raise RelayNotDelivered(f"request:{sent}")
             try:
-                kind, value = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
-            except queue.Empty:
+                sent = self._send(encode_frame(message, max_bytes=self._max_frame_bytes), deadline)
+                if sent == "write_unknown":
+                    raise RelayDeliveryUnknown("request:write_unknown")
+                if sent is not True:  # Bytes stayed unsent. The relay acts only on whole frames.
+                    raise RelayNotDelivered(f"request:{sent}")
+                try:
+                    kind, value = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise RelayDeliveryUnknown("request:timeout") from None
+                if kind != "frame":
+                    raise RelayDeliveryUnknown(f"request:{value}")
+            except BaseException:  # An interrupted exchange can leave an unread reply.
                 self._close_locked()
-                raise RelayDeliveryUnknown("request:timeout") from None
-            if kind != "frame":
-                self._close_locked()
-                raise RelayDeliveryUnknown(f"request:{value}")
+                raise
             reply: Message = value
-            if reply == BUSY_MESSAGE:
+            if _same_id(reply, BUSY_MESSAGE):
                 raise TransportBusy("busy: the daemon's socket was at its connection cap; request not delivered")
-            if reply == NOT_ADMITTED_MESSAGE:
+            if _same_id(reply, NOT_ADMITTED_MESSAGE):
                 raise PeerNotAdmitted("scope_refused: the daemon did not admit the relay; request not delivered")
             error = relay_error_of(reply)
             if error is not None and "id" not in reply:
@@ -490,7 +489,7 @@ class SshRelayClient:
         self.close()
 
     # -- the child process ------------------------------------------------------------------------
-    def _send(self, frame: bytes, deadline: float) -> bool | str:
+    def _send(self, frame: bytes, deadline: float, *, hello: bool = False) -> bool | str:
         """Write ``frame`` whole by ``deadline``.
 
         ``True``: every byte was handed to ssh (a flush that fails afterwards does not undo that).
@@ -515,6 +514,12 @@ class SshRelayClient:
             all_sent, error = False, None
             try:
                 data = memoryview(frame)
+                if not hello:  # Admit exactly one reply when the writer starts the request.
+                    with self._reply_lock:
+                        if self._out_of_step.is_set() or not self._replies.empty():
+                            error = "session_ended"
+                            return
+                        self._in_flight = True
                 while data:
                     written = proc.stdin.write(data)
                     if written is None or written <= 0:
@@ -559,7 +564,7 @@ class SshRelayClient:
             _kill(proc)
             code = proc.wait()
         for thread in (self._reader, self._drain):
-            if thread is not threading.current_thread():
+            if thread is not None and thread.ident is not None and thread is not threading.current_thread():
                 thread.join(timeout=self._grace())
         for stream in (proc.stdout, proc.stderr):
             try:
@@ -569,12 +574,17 @@ class SshRelayClient:
         return code
 
     def _put(self, item: tuple[str, Any]) -> bool:
-        try:
-            self._replies.put_nowait(item)
-        except queue.Full:
-            self._out_of_step.set()  # more frames than requests: stop reading; the next request ends the session
-            return False
-        return True
+        with self._reply_lock:
+            if not self._in_flight:
+                self._out_of_step.set()
+                return False
+            self._in_flight = False
+            try:
+                self._replies.put_nowait(item)
+            except queue.Full:
+                self._out_of_step.set()
+                return False
+            return True
 
     def _read_replies(self, stdout: Any) -> None:
         # The first frame answers the hello, which the relay writes whole whatever its own size setting
@@ -587,6 +597,9 @@ class SshRelayClient:
                 limit = self._max_frame_bytes
                 if message is None:
                     self._put(("eof", "eof"))
+                    return
+                if isinstance(message, RefusedFrame):
+                    self._put(("error", message.detail))
                     return
                 if not self._put(("frame", message)):
                     return

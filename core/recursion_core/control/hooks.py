@@ -907,8 +907,8 @@ class Hooks:
             secret = source(connection_id, env_name)
         except KeyError:
             raise KeyError(connection_id) from None
-        except Exception:  # noqa: BLE001 - a source that fails has no credential to give
-            log.exception('the credential source failed for a connection; it is treated as having none')
+        except Exception as exc:  # noqa: BLE001 - never log the source's message or traceback
+            log.warning('the credential source failed for a connection: %s', type(exc).__name__)
             raise KeyError(connection_id) from None
         if not isinstance(secret, str) or not secret:
             raise KeyError(connection_id)

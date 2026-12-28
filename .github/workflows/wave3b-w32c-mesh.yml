@@ -1,0 +1,550 @@
+name: Wave 3B W3.2c zero-trust PQ team mesh
+
+on:
+  pull_request:
+    branches: [master]
+  merge_group:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  g-own:
+    if: startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      wave3b_active: ${{ steps.gown.outputs.wave3b_active }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: G-OWN Wave 3B ownership and invariants
+        id: gown
+        env:
+          WAVE3B_ANCHOR: "64ac7d66803b43377eefe8e7b448510aa1499d96"
+          WAVE3B_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '64ac7d66803b43377eefe8e7b448510aa1499d96' }}
+          WAVE3B_PR_REF: ${{ github.event_name == 'pull_request' && github.head_ref || '' }}
+          WAVE3B_MANIFEST_SHA256: "92990d18800f7d3063f6d524c6709992059577f91d1b911856bea27df7ffde57"
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/wave3b.manifest" <<'MANIFEST'
+          W3.2a M core/recursion_core/plugin_security/_native_dispatch.py
+          W3.2a M core/recursion_core/plugin_security/canonical.py
+          W3.2a M core/recursion_core/plugin_security/signing.py
+          W3.2a M core/recursion_core/plugin_host/shm_ring.py
+          W3.2a M core/recursion_core/plugin_host/__init__.py
+          W3.2a A core/recursion_core/plugin_host/_ring_host_bridge.py
+          W3.2a M core/recursion_core/daemon/_crossos_plugins.py
+          W3.2a M core/recursion_core/daemon/crossos_runtime.py
+          W3.2a M core/recursion_core/daemon/_fleet_compose.py
+          W3.2a A core/recursion_core/daemon/_runtime_wave3b.py
+          W3.2a M native/crates/csl-recursion-native/src/py_jcs.rs
+          W3.2a M native/crates/csl-recursion-native/src/py_crypto.rs
+          W3.2a M native/crates/csl-recursion-native/src/lib.rs
+          W3.2a A tools/perf_two_tier_gate.py
+          W3.2a A native/benches_gungraun/Cargo.toml
+          W3.2a A native/benches_gungraun/src/lib.rs
+          W3.2a A native/benches_gungraun/benches/hotpath_gungraun.rs
+          W3.2a A core/recursion_core/daemon/tests/test_wave3b_runtime_wiring.py
+          W3.2a A tests/native_parity/test_live_hotpath_dispatch.py
+          W3.2a A tools/test_perf_two_tier_gate.py
+          W3.2a A .github/workflows/wave3b-w32a-runtime-perf.yml
+          W3.2b A schemas/control/v2/agent-story.v1.json
+          W3.2b A schemas/control/v2/supervisory-rung.v1.json
+          W3.2b A core/recursion_core/approvals/principal_registry.py
+          W3.2b M core/recursion_core/approvals/effect_card.py
+          W3.2b A core/recursion_core/gui/supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/agent_stories.py
+          W3.2b A core/recursion_core/gui/mobile_bridge.py
+          W3.2b A core/recursion_core/gui/jhm3_monitor.py
+          W3.2b M core/recursion_core/gui/workspace_bridge.py
+          W3.2b M core/recursion_core/gui/workspace.py
+          W3.2b A desktop/ui/js/supervisory.js
+          W3.2b M desktop/ui/js/effect_card.js
+          W3.2b M desktop/ui/js/actions.js
+          W3.2b M desktop/ui/js/app.js
+          W3.2b M desktop/ui/index.html
+          W3.2b M desktop/ui/style.css
+          W3.2b A core/recursion_core/approvals/tests/test_principal_registry.py
+          W3.2b A core/recursion_core/gui/tests/test_supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/tests/test_agent_stories_bridge.py
+          W3.2b A core/recursion_core/gui/tests/test_jhm3_attention.py
+          W3.2b A desktop/tests/js/check_supervisory.mjs
+          W3.2b A .github/workflows/wave3b-w32b-supervisory-ux.yml
+          W3.2c A schemas/control/v2/dsse-multisig.v1.json
+          W3.2c A schemas/control/v2/storm-contract.v1.json
+          W3.2c M core/CORE-PACKAGES.toml
+          W3.2c M core/recursion_core/remote/__main__.py
+          W3.2c A core/recursion_core/mesh/__init__.py
+          W3.2c A core/recursion_core/mesh/pq_transport.py
+          W3.2c A core/recursion_core/mesh/two_store_sync.py
+          W3.2c A core/recursion_core/mesh/storm_rsl.py
+          W3.2c A core/recursion_core/mesh/hw_dsse_multisig.py
+          W3.2c M native/Cargo.toml
+          W3.2c M native/Cargo.lock
+          W3.2c M native/crates/csl-crypto-jcs/Cargo.toml
+          W3.2c A native/crates/csl-ring-verus/src/rsl_fence.rs
+          W3.2c M native/crates/csl-ring-verus/src/lib.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/bao_iblt.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/dsse_multisig.rs
+          W3.2c M native/crates/csl-crypto-jcs/src/lib.rs
+          W3.2c A core/recursion_core/mesh/tests/test_pq_transport.py
+          W3.2c A core/recursion_core/mesh/tests/test_two_store_sync.py
+          W3.2c A core/recursion_core/mesh/tests/test_storm_rsl.py
+          W3.2c A core/recursion_core/mesh/tests/test_hw_dsse_multisig.py
+          W3.2c A .github/workflows/wave3b-w32c-mesh.yml
+          W3.2d A eval/flywheel/__init__.py
+          W3.2d A eval/flywheel/stage_controller.py
+          W3.2d A eval/flywheel/verifier_quarantine.py
+          W3.2d A eval/flywheel/zdr_safety_merge.py
+          W3.2d M core/recursion_core/events/hooks.py
+          W3.2d A core/recursion_core/events/compliance_export.py
+          W3.2d A tools/release/signing_prep.py
+          W3.2d A eval/tests/tests_flywheel_stage_controller.py
+          W3.2d A eval/tests/tests_flywheel_quarantine_and_zdr.py
+          W3.2d A core/recursion_core/events/tests/test_compliance_export.py
+          W3.2d A tools/test_signing_prep.py
+          W3.2d A .github/workflows/wave3b-w32d-flywheel-release-prep.yml
+          W3.2-join M pyproject.toml
+          W3.2-join M? tools/test_beta_packaging.py
+          MANIFEST
+          python -I -B - <<'PY'
+          import ast, hashlib, os, re, subprocess, sys
+          from collections import Counter
+          from pathlib import Path
+          def git(*args):
+              return subprocess.check_output(["git", "-c", "core.longpaths=true", *args])
+          def emit(active):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
+                  print("wave3b_active=" + active, file=out)
+          def skip():
+              print("SKIP_NON_WAVE3B")
+              emit("false")
+              sys.exit(0)
+          # 0. N4 keeps unrelated requests and queue entries out of the gates.
+          event = os.environ["GITHUB_EVENT_NAME"]
+          ref = os.environ["WAVE3B_PR_REF"]
+          if event == "pull_request" and not ref.startswith("wave3b/"):
+              skip()
+          temp = Path(os.environ["RUNNER_TEMP"])
+          anchor = os.environ["WAVE3B_ANCHOR"]
+          base = os.environ["WAVE3B_DIFF_BASE"]
+          if event == "pull_request" and subprocess.run(
+              ["git", "rev-parse", "--verify", "-q", "HEAD^2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          ).returncode == 0:
+              base = git("rev-parse", "HEAD^1").decode().strip()
+          raw = (temp / "wave3b.manifest").read_bytes()
+          diff = set(git("diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD").decode().split("\0")[:-1])
+          # 1. Authenticate the complete, disjoint ownership table.
+          git("merge-base", "--is-ancestor", anchor, "HEAD")
+          assert hashlib.sha256(raw).hexdigest() == os.environ["WAVE3B_MANIFEST_SHA256"]
+          assert raw.endswith(b"\n") and all(c == 10 or 32 <= c <= 126 for c in raw)
+          rows = [line.split(" ") for line in raw.decode("ascii").splitlines()]
+          counts = {"W3.2a": 21, "W3.2b": 22, "W3.2c": 22, "W3.2d": 12, "W3.2-join": 2}
+          assert len(rows) == len({p for _, _, p in rows}) == 79
+          assert Counter(pr for pr, _, _ in rows) == counts
+          assert all(op in ("A", "M", "M?") for _, op, _ in rows)
+          # 2. Accept dotted or compact wave branch names. Queue refs carry no PR name.
+          owned = {pr: {p for lane, _, p in rows if lane == pr} for pr in counts}
+          if ref:
+              match = re.fullmatch(r"wave3b/w?3\.?2([a-d]|-?join)(?:[-/_.].*)?", ref, re.I)
+              assert match, f"Unrecognized Wave 3B branch {ref}"
+              WAVE3B_PR = "W3.2-join" if len(match[1]) > 1 else "W3.2" + match[1].lower()
+          else:
+              matches = [pr for pr, paths in owned.items() if diff & paths]
+              if not matches:
+                  skip()
+              assert len(matches) == 1, f"Mixed ownership {matches}"
+              WAVE3B_PR = matches[0]
+
+          # 3. A PR can be incremental. A queue entry must be complete.
+          own_all = owned[WAVE3B_PR] | ({"verification/anti_vacuity/mutants_catalog.json"} if WAVE3B_PR == "W3.2c" else set())
+          own_req = {p for lane, op, p in rows if lane == WAVE3B_PR and op != "M?"}
+          assert diff <= own_all, sorted(diff - own_all)
+          if event == "merge_group":
+              assert own_req <= diff <= own_all, sorted(own_req - diff)
+          (temp / "diff.txt").write_text("".join(p + "\n" for p in sorted(diff)), encoding="ascii")
+          print(WAVE3B_PR, len(diff), "paths")
+
+          # 4. M? is optional in the diff, but must already exist at the anchor.
+          existing = set(git("ls-tree", "-r", "--name-only", anchor).decode().splitlines())
+          for _, op, p in rows:
+              assert (p in existing) == (op != "A"), (op, p)
+          for p in diff:
+              assert Path(p).is_file() and not Path(p).is_symlink(), p
+
+          # 5. G-FROZEN covers blobs, file modes and additions under protected paths.
+          frozen = ["core/recursion_core/_native.py", "core/recursion_core/plugin_host/polyglot_abi.py",
+                    "core/recursion_core/events/db.py", "eval/FROZEN.sha256", "eval/PROTOCOL.md",
+                    "eval/analyze.py", "eval/passk.py", "eval/scorecard/stats.py", "AGENTS.md", "CLAUDE.md",
+                    ".github/workflows/ci.yml", ".claude", ".github/workflows/release*.yml",
+                    ".github/workflows/wave3a-*.yml"]
+          if WAVE3B_PR != "W3.2-join":
+              frozen.append("pyproject.toml")
+          git("diff", "--quiet", f"{base}...HEAD", "--", *frozen)
+          subprocess.run(["sha256sum", "-c", "--strict", "--quiet", "FROZEN.sha256"], cwd="eval", check=True)
+
+          # 6. G-E533 prevents governance rollout through product code.
+          fence = re.compile(r"liaison|(?:agents|claude)\.md\b|\.claude/|governance[-_ ]?rollout", re.I)
+          for p in diff:
+              if p.endswith((".py", ".rs", ".js", ".mjs", ".html", ".json", ".toml")):
+                  assert not fence.search(Path(p).read_text()), f"G-E533 {p}"
+
+          # 7. G5 keeps distribution and ref changes under human control.
+          FORBIDDEN_YML = re.compile("|".join((
+              r"\bgh\s+" + r"release\b", r"\bgit\s+" + r"(?:tag|push)\b",
+              r"\b(?:tw" + r"ine\s+upload|(?:uv|cargo|npm|poetry|maturin)\s+publish)\b",
+              r"pypa/gh-action-" + r"pypi-publish|softprops/action-" + r"gh-release",
+              r"actions/create-" + r"release|ncipollo/" + r"release-action|actions/upload-" + r"release-asset",
+              r"\b(?:contents|id-token|packages):\s*" + r"write\b", r"\btags" + r"(?:-ignore)?:",
+              r"refs/" + r"tags/|create" + r"Release\b|/repos/\S+/" + r"releases\b",
+          )), re.I)
+          changed = (temp / "diff.txt").read_text().splitlines()
+          for p in changed:
+              if p.endswith((".yml", ".yaml")):
+                  assert not FORBIDDEN_YML.search(Path(p).read_text()), f"G5 {p}"
+          blocked = set("subprocess socket requests urllib http httpx aiohttp ftplib git github twine keyring".split())
+          for p in (p for p in changed if p.startswith("tools/release/") and p.endswith(".py")):
+              for node in ast.walk(ast.parse(Path(p).read_bytes(), filename=p)):
+                  if isinstance(node, (ast.Import, ast.ImportFrom)):
+                      names = [alias.name for alias in node.names] + [getattr(node, "module", "") or ""]
+                      assert not blocked.intersection(name.split(".")[0] for name in names), f"G5 {p}:{node.lineno}"
+
+          # 8. G-BAN59 checks the estimator registry and production sources.
+          sys.path.insert(0, os.getcwd())
+          from eval.scorecard import sequential_savi
+          sequential_savi.assert_no_banned_estimators()
+          emit("true")
+          PY
+      - name: G-ASCII, G-LOC and G-PIN
+        if: steps.gown.outputs.wave3b_active == 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --manifest-path native/Cargo.toml --format-version 1 > /dev/null
+          python -I -B - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          # Per-file limits for production code and raw lines including tests.
+          caps = {
+              "__init__.py": (100, 120), "__main__.py": (100, 150),
+              "pq_transport.py": (250, 400), "two_store_sync.py": (500, 800),
+              "storm_rsl.py": (350, 500), "hw_dsse_multisig.py": (350, 500),
+              "bao_iblt.rs": (450, 800), "dsse_multisig.rs": (400, 800),
+              "rsl_fence.rs": (350, 600), "wave3b-w32c-mesh.yml": (550, 550),
+              "native/crates/csl-crypto-jcs/src/lib.rs": (40, 100),
+              "native/crates/csl-ring-verus/src/lib.rs": (60, 100),
+          }
+          for p in (Path(os.environ["RUNNER_TEMP"]) / "diff.txt").read_text().splitlines():
+              path = Path(p)
+              if path.name == "Cargo.lock":
+                  continue
+              raw = path.read_bytes()
+              assert raw.endswith(b"\n") and all(b == 10 or 32 <= b <= 126 for b in raw), p
+              assert all(line == line.rstrip() for line in raw.splitlines()), p
+              code_max, raw_max = caps.get(p, caps.get(path.name, (800, 800)))
+              rust = path.suffix == ".rs"
+              body = raw.split(b"#[cfg(test)]", 1)[0] if rust else raw
+              code = sum(bool(s.strip()) and not s.lstrip().startswith(b"//" if rust else b"#") for s in body.splitlines())
+              assert code <= code_max and len(raw.splitlines()) <= raw_max, (p, code, len(raw.splitlines()))
+              if p.endswith((".yml", ".yaml")):
+                  actions = re.findall(r"(?m)^\s*(?:- )?uses:\s*(\S+)", raw.decode())
+                  assert actions and all(re.fullmatch(r"[\w./-]+@[a-f0-9]{40}", a) for a in actions), p
+          PY
+      - name: G-SCOPE, G-REACH and repository contracts
+        if: steps.gown.outputs.wave3b_active == 'true'
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/check_wheel_reachability.py --json
+          PYTHONPATH=core python -X utf8 -B core/tests/test_core_list.py
+          python -X utf8 -B -m unittest tools/test_claude_publish_share_{0,1,2,3}.py tools/test_ci_scheduling.py
+
+  python-gates:
+    needs: [g-own]
+    if: needs.g-own.outputs.wave3b_active == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python-version: ["3.14t"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.14"
+    steps:
+      - name: Configure Windows checkout
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned dependencies
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+      - name: G-FT and G-NATIVE-DIFF
+        env:
+          PY_VERSION: ${{ matrix.python-version }}
+          WAVE3B_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '64ac7d66803b43377eefe8e7b448510aa1499d96' }}
+        run: |
+          set -euo pipefail
+          if [[ "$PY_VERSION" == 3.14t ]]; then unset PYTHON_GIL; python -B -c 'import sys; assert sys._is_gil_enabled() is False'; fi
+          DIFF_BASE="$WAVE3B_DIFF_BASE"
+          if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          git diff --quiet "$DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
+      - name: AT-W32C-01..12 and existing regression suites
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          python -X utf8 -B -m unittest -v core/recursion_core/mesh/tests/test_*.py
+          python -X utf8 -B core/recursion_core/plugin_security/tests/test_lazy_backend.py
+          python -X utf8 -B core/recursion_core/shown_address/tests/test_shown_address.py
+          python -X utf8 -B tools/test_wheel_reachability.py
+      - name: G-TLS-ZERO-PKT
+        env:
+          PYTHONPATH: core
+        run: |
+          python -X utf8 -B - <<'PY'
+          import sys
+          from recursion_core.mesh import MeshError, E_MESH_OFFLINE_EGRESS, storm_rsl, hw_dsse_multisig
+          from recursion_core.mesh.tests import test_storm_rsl as rsl, test_hw_dsse_multisig as dsse
+
+          attempts = []
+          def offline(event, args):
+              if event.startswith("socket."):
+                  attempts.append(event)
+                  raise MeshError(E_MESH_OFFLINE_EGRESS, event)
+
+          sys.addaudithook(offline)
+          envelope, policy = dsse._quorum()
+          chain = [rsl.GENESIS, rsl.STEP2]
+          store = {policy.policy_rsl_entry: policy}
+          digest = storm_rsl.verify_rsl_chain_offline(chain, egress_guard=lambda: False)
+          assert digest.hex() == rsl.GOLDEN_RSL_STEP2_DIGEST_HEX
+          receipt = hw_dsse_multisig.verify_dsse_multisig(envelope, store, egress_guard=lambda: False)
+          assert len(receipt.verified_principals) >= policy.m
+          for verify, args in ((storm_rsl.verify_rsl_chain_offline, (chain,)),
+                               (hw_dsse_multisig.verify_dsse_multisig, (envelope, store))):
+              try:
+                  verify(*args, egress_guard=lambda: True)
+              except MeshError as exc:
+                  assert exc.code == E_MESH_OFFLINE_EGRESS, exc
+              else:
+                  raise AssertionError(E_MESH_OFFLINE_EGRESS)
+          assert not attempts, attempts
+          PY
+
+  rust-verify:
+    needs: [g-own]
+    if: needs.g-own.outputs.wave3b_active == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Locked native tests, Clippy and dependency policy
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        working-directory: native
+        run: |
+          set -euo pipefail
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          PYO3_PYTHON=$(python -P -c 'import sys; print(sys.executable)')
+          export PYO3_PYTHON
+          cargo test --locked -p csl-crypto-jcs -p csl-ring-verus
+          CSL_BUILD_TAG=cp314 cargo test --locked --workspace --exclude csl-recursion-native
+          CSL_BUILD_TAG=cp314 cargo clippy --locked --workspace --all-targets --features csl-recursion-native/extension-module -- -D warnings
+          (cd "$RUNNER_TEMP" && cargo install --locked cargo-deny --version 0.22.3)
+          cargo deny --locked check bans licenses sources advisories
+          cargo tree --locked -p csl-crypto-jcs -e features -i bao-tree > "$RUNNER_TEMP/bao"
+          cargo tree --locked -p csl-crypto-jcs -e features -i p256 > "$RUNNER_TEMP/p256"
+          cargo tree --locked -p csl-crypto-jcs -e features > "$RUNNER_TEMP/features"
+          for tree in "$RUNNER_TEMP"/{bao,p256,features}; do
+            test -s "$tree"
+            if grep -Ei '\b(async|tokio|hyper|reqwest|quinn|iroh-net|futures|net|network|io-uring|socket2)\b' "$tree"; then exit 1; fi
+          done
+      - name: Verify the RSL fence and Wave 3A ring proofs
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.verus.version' "$lock")
+          [[ "$version" == 0.2026.12.20.7c69201 ]]
+          rustup toolchain install 1.100.1 --profile minimal
+          archive="verus-$version-x86-linux.zip"
+          wget -q -O "$RUNNER_TEMP/$archive" "https://github.com/verus-lang/verus/releases/download/release%2F$version/$archive"
+          check() { printf '%s  %s\n' "$(jq -er "$1" "$lock")" "$2" | sha256sum -c --strict; }
+          check '.verus.archive_sha256' "$RUNNER_TEMP/$archive"
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/verus-x86-linux"
+          check '.verus.binary_sha256' "$bin/verus"
+          check '.verus.z3.sha256' "$bin/z3"
+          chmod +x "$bin"/{verus,rust_verify,z3}
+          export VERUS_Z3_PATH="$bin/z3"
+          "$bin/verus" --version | grep -F "$version"
+          src=native/crates/csl-ring-verus/src
+          "$bin/verus" --crate-type=lib --no-cheating "$src/rsl_fence.rs" 2>&1 | tee "$RUNNER_TEMP/rsl.log"
+          grep -E '[1-9][0-9]* verified, 0 errors' "$RUNNER_TEMP/rsl.log"
+          lib="$RUNNER_TEMP/libcsl_ring_verus.rlib"
+          rustc +1.100.1 --edition=2021 --crate-type=lib --crate-name csl_ring_verus "$src/lib.rs" -o "$lib"
+          "$bin/verus" --compile --test --no-cheating --extern csl_ring_verus="$lib" \
+            verification/verus/src/ring_proofs.rs -o "$RUNNER_TEMP/ring" 2>&1 | tee "$RUNNER_TEMP/ring.log"
+          grep -F '78 verified, 0 errors' "$RUNNER_TEMP/ring.log"
+          "$RUNNER_TEMP/ring"
+      - name: Ephemeral Kani proofs for bao_iblt and dsse_multisig
+        run: |
+          set -euo pipefail
+          lock=verification/toolchains.lock.json
+          version=$(jq -er '.kani.version' "$lock")
+          [[ "$version" == 0.69.0 ]]
+          cargo +1.100.1 install kani-verifier --version 0.69.0 --locked
+          archive="kani-$version-x86_64-unknown-linux-gnu.tar.gz"
+          wget -q -O "$RUNNER_TEMP/$archive" "https://github.com/model-checking/kani/releases/download/kani-$version/$archive"
+          printf '%s  %s\n' "$(jq -er '.kani.archive_sha256' "$lock")" "$RUNNER_TEMP/$archive" | sha256sum -c --strict
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/$archive"
+          dir="$RUNNER_TEMP/kani-w32c"
+          mkdir -p "$dir/src"
+          cp native/Cargo.lock "$dir/"
+          cd "$dir"
+          cat > Cargo.toml <<TOML
+          [package]
+          name = "kani-w32c"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies.csl-crypto-jcs]
+          path = "$GITHUB_WORKSPACE/native/crates/csl-crypto-jcs"
+          TOML
+          cat > src/lib.rs <<'RS'
+          use csl_crypto_jcs::{bao_iblt, dsse_multisig};
+          #[kani::proof]
+          fn bao_bounds() {
+              let n: u64 = kani::any();
+              let size = bao_iblt::expected_outboard_bytes(n);
+              assert!(bao_iblt::check_outboard_ratio(n, size).is_ok());
+              assert_eq!(size == 0, n <= 16384);
+          }
+          #[kani::proof]
+          #[kani::unwind(8)]
+          fn dsse_round_trip() {
+              let bytes: [u8; 2] = kani::any();
+              let text = dsse_multisig::b64url_encode_nopad(&bytes);
+              assert_eq!(dsse_multisig::b64url_decode(&text).unwrap(), bytes);
+          }
+          RS
+          cargo kani --harness bao_bounds
+          cargo kani --harness dsse_round_trip
+      - name: Stage A GIL fuzz smoke
+        run: |
+          set -euo pipefail
+          python -B -c 'import sys; assert sys._is_gil_enabled()'
+          rustup toolchain install nightly --profile minimal
+          (cd "$RUNNER_TEMP" && cargo install --locked cargo-fuzz --version 0.13.2)
+          cp -a native "$RUNNER_TEMP/fuzz-w32c"
+          cd "$RUNNER_TEMP/fuzz-w32c"
+          cp Cargo.lock fuzz/Cargo.lock
+          cat > fuzz/fuzz_targets/bao_iblt.rs <<'RS'
+          #![no_main]
+          use csl_crypto_jcs::bao_iblt::*;
+          libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+              let (key, ob) = bao_create_outboard(data).unwrap();
+              let n = data.len() as u64;
+              let proof = bao_encode_range(data, &key, &ob, 0, n).unwrap();
+              assert_eq!(bao_verify_range(&key, n, &proof, 0, n).unwrap(), data);
+              let sketch = iblt_encode(&[key], 24).unwrap();
+              assert_eq!(iblt_decode(&sketch, &iblt_encode(&[], 24).unwrap()).unwrap().local_only, [key]);
+          });
+          RS
+          cat > fuzz/fuzz_targets/dsse_multisig.rs <<'RS'
+          #![no_main]
+          use csl_crypto_jcs::dsse_multisig::*;
+          libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+              assert_eq!(b64url_decode(&b64url_encode_nopad(data)).unwrap(), data);
+              assert!(dsse_pae("application/json", data).ends_with(data));
+              let _ = b64url_decode(&String::from_utf8_lossy(data));
+          });
+          RS
+          for target in bao_iblt dsse_multisig; do
+            printf '\n[[bin]]\nname = "%s"\npath = "fuzz_targets/%s.rs"\n' "$target" "$target" >> fuzz/Cargo.toml
+            cargo +nightly fuzz run "$target" -- -max_total_time=10 -max_len=32768
+          done
+
+  stage-b-tsan:
+    needs: [g-own]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (needs.g-own.result == 'success' && needs.g-own.outputs.wave3b_active == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+      - name: Stage B ThreadSanitizer
+        working-directory: native
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          RUSTFLAGS: "-Zsanitizer=thread"
+          RUSTDOCFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src
+          sudo sysctl -w vm.mmap_rnd_bits=28 || test "$(sysctl -n vm.mmap_rnd_bits)" -le 28
+          cargo +nightly test --locked -p csl-crypto-jcs -p csl-ring-verus --lib --tests \
+            -Zbuild-std=std,panic_unwind --target x86_64-unknown-linux-gnu 2>&1 | tee "$RUNNER_TEMP/tsan.log" || {
+              if grep -q 'WARNING: ThreadSanitizer' "$RUNNER_TEMP/tsan.log"; then echo "::error::E_TSAN_RACE"; fi
+              exit 1
+            }
+      - name: Concurrent two_store_sync.py peel stress
+        env:
+          PYTHONPATH: core
+        run: |
+          unset PYTHON_GIL
+          python -X gil=0 -B - <<'PY'
+          import sys
+          from concurrent.futures import ThreadPoolExecutor
+          from recursion_core.mesh.two_store_sync import iblt_encode, iblt_decode, IbltDiff
+          assert sys._is_gil_enabled() is False
+          a, b, c = (bytes([i]) * 32 for i in (1, 2, 3))
+          left, right = iblt_encode([a, b]), iblt_encode([b, c])
+          def peel(i):
+              assert iblt_decode(left, right) == IbltDiff((a,), (c,))
+              assert iblt_decode(right, left) == IbltDiff((c,), (a,))
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              list(pool.map(peel, range(1000)))
+          assert sys._is_gil_enabled() is False
+          PY

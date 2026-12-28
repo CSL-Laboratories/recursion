@@ -6,12 +6,25 @@ FILE_SHARE_DELETE, preventing replacement while the leaf is opened and checked.
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import stat
+
+from eval.txtar import TxtarError, check_name
+
+
+def safe_relative(name: str) -> str:
+    try:
+        return check_name(name)
+    except TxtarError:
+        raise ValueError("unsafe_path") from None
 
 
 def plain(info):
     return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def regular_file(info):
+    return plain(info) and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def identity(a, b):
@@ -53,7 +66,7 @@ def _windows_handle(path, directory=False, write=False):
     if directory:
         try:
             after = path.lstat()
-            if not plain(after) or before is None or not identity(before, after):
+            if not plain(after) or not stat.S_ISDIR(after.st_mode) or before is None or not identity(before, after):
                 raise ValueError("unsafe_path")
             yield None
         finally:
@@ -67,7 +80,7 @@ def _windows_handle(path, directory=False, write=False):
         try:
             after = path.lstat()
             opened = os.fstat(fd)
-            if not plain(after) or not identity(after, opened) or not stat.S_ISREG(opened.st_mode):
+            if not plain(after) or not identity(after, opened) or not regular_file(opened):
                 raise ValueError("unsafe_path")
             if before is not None and not identity(before, opened):
                 raise ValueError("unsafe_path")
@@ -78,9 +91,7 @@ def _windows_handle(path, directory=False, write=False):
 
 @contextmanager
 def confined(root, name, *, write=False):
-    parts = Path(name).parts
-    if not parts or Path(name).is_absolute() or any(p in ("..", ".") or ":" in p for p in parts):
-        raise ValueError("unsafe_path")
+    parts = safe_relative(name.as_posix() if isinstance(name, PurePath) else name).split("/")
     root = Path(os.path.realpath(root))
     with ExitStack() as stack:
         if os.name == "nt":
@@ -106,9 +117,10 @@ def confined(root, name, *, write=False):
             flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_WRONLY | os.O_CREAT if write else os.O_RDONLY)
             fd = os.open(parts[-1], flags, 0o600, dir_fd=fd)
             stack.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if not regular_file(os.fstat(fd)):
                 raise ValueError("unsafe_path")
-        with os.fdopen(os.dup(fd), "wb" if write else "rb") as stream:
+        # The stack owns the descriptor even if constructing the stream fails.
+        with os.fdopen(fd, "wb" if write else "rb", closefd=False) as stream:
             if write:
                 stream.truncate(0)
             yield stream

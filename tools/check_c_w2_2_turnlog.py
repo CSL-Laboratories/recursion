@@ -85,7 +85,6 @@ SEPARATOR = '=' * 70
 RULE = '-' * 70
 _RAN = re.compile(r'Ran (\d+) tests? in \d+\.\d+s')
 _FAILED = re.compile(r'FAILED \(failures=(\d+)\)')
-_OK = re.compile(r'OK(?: \(skipped=\d+\))?')
 _HEADER = re.compile(r'(FAIL|ERROR): (test_\w+) \(([\w.]+)\)(?: \(.*\))?')
 _FRAME = re.compile(r'  File "[^"\r\n]+", line [1-9][0-9]*, in .+')
 _CARET = re.compile(r'    [ ~^]*[~^][ ~^]*')
@@ -114,16 +113,21 @@ def copy_tree(dest: Path) -> Path:
     shutil.copy2(CORE / PACKAGE / '__init__.py', core / PACKAGE / '__init__.py')
     shutil.copytree(CORE / PACKAGE / 'events', core / PACKAGE / 'events',
                     ignore=shutil.ignore_patterns('__pycache__'))
+    (dest / 'tools').mkdir()
+    shutil.copy2(__file__, dest / 'tools' / Path(__file__).name)
     return core
 
 
 def apply_cut(core: Path, rel: str, anchor: str, replacement: str) -> None:
     path = core / PACKAGE / rel
     data = path.read_bytes()
-    found = data.count(anchor.encode('ascii'))
+    eol = b'\r\n' if b'\r\n' in data else b'\n'
+    old = anchor.encode('ascii').replace(b'\n', eol)
+    new = replacement.encode('ascii').replace(b'\n', eol)
+    found = data.count(old)
     if found != 1:
         raise SystemExit(f'STOP: anchor occurs {found} times in {rel}: {anchor!r}')
-    mutated = data.replace(anchor.encode('ascii'), replacement.encode('ascii'))
+    mutated = data.replace(old, new, 1)
     if mutated == data:
         raise SystemExit(f'STOP: the cut changed nothing in {rel}')
     path.write_bytes(mutated)
@@ -151,9 +155,10 @@ def _lines(stderr: bytes):
         text = stderr.decode('ascii')
     except UnicodeDecodeError:
         return None
-    if '\r' in text:
-        text = text.replace('\r\n', '\n')
-    return text.split('\n')
+    text = text.replace('\r\n', '\n')
+    if '\r' in text or not text.endswith('\n'):
+        return None
+    return text[:-1].split('\n')
 
 
 def classify_ok(returncode: int, stdout: bytes, stderr: bytes) -> tuple:
@@ -164,13 +169,11 @@ def classify_ok(returncode: int, stdout: bytes, stderr: bytes) -> tuple:
         return 'NOT_OK', 'text on stdout'
     lines = _lines(stderr)
     if lines is None:
-        return 'NOT_OK', 'stderr is not ASCII'
-    while lines and lines[-1] == '':
-        lines.pop()
-    if len(lines) != 5 or not re.fullmatch(r'[.s]+', lines[0]) or lines[1] != RULE or lines[3] != '':
+        return 'NOT_OK', 'invalid stderr encoding or line ending'
+    if len(lines) != 5 or not re.fullmatch(r'\.+', lines[0]) or lines[1] != RULE or lines[3] != '':
         return 'NOT_OK', 'not one complete passing report'
     ran = _RAN.fullmatch(lines[2])
-    if ran is None or not _OK.fullmatch(lines[4]) or int(ran.group(1)) != len(lines[0]):
+    if ran is None or lines[4] != 'OK' or int(ran.group(1)) != len(lines[0]):
         return 'NOT_OK', 'report counts do not match'
     return 'OK', int(ran.group(1))
 
@@ -184,12 +187,10 @@ def classify_kill(returncode: int, stdout: bytes, stderr: bytes, target: str) ->
         return 'NOT_KILLED', 'text on stdout'
     lines = _lines(stderr)
     if lines is None:
-        return 'NOT_KILLED', 'stderr is not ASCII'
-    while lines and lines[-1] == '':
-        lines.pop()
+        return 'NOT_KILLED', 'invalid stderr encoding or line ending'
     if len(lines) < 4:
         return 'NOT_KILLED', 'no complete report'
-    if not re.fullmatch(r'F+', lines[0]) and lines[0] != 'F':
+    if not re.fullmatch(r'F+', lines[0]):
         return 'NOT_KILLED', f'progress line {lines[0][:20]!r}'
     failed = _FAILED.fullmatch(lines[-1])
     ran = _RAN.fullmatch(lines[-3])
@@ -253,6 +254,8 @@ def _check_block(block: list, method: str, cls: str):
     while rest and rest[-1] == '':
         rest.pop()
     for line in rest:
+        if re.match(r'\s*(?:[\w.]*(?:Error|Exception|Warning)|KeyboardInterrupt|SystemExit)(?::|$)', line):
+            return 'another exception after the assertion'
         if any(mark in line for mark in _POISON) or line.lstrip().startswith('File "'):
             return 'stray traceback, chaining or exception group after the assertion'
     return None

@@ -26,6 +26,7 @@ Names keep the rules of ``names``: within a branch two spellings that differ onl
 from __future__ import annotations
 
 import bisect
+import itertools
 import threading
 from dataclasses import dataclass
 
@@ -240,7 +241,8 @@ class _HeadCell:
 
 
 def _changes(changes) -> tuple:
-    items = tuple(changes.items()) if isinstance(changes, dict) else tuple(changes)
+    source = changes.items() if isinstance(changes, dict) else changes
+    items = tuple(itertools.islice(source, MAX_BATCH + 1))
     if len(items) > MAX_BATCH:
         raise VfsError("batch_too_large", "a batch holds at most %d changes" % MAX_BATCH)
     seen = set()
@@ -309,11 +311,15 @@ class Branch:
                     root = avl_insert(root, name, WHITEOUT)
                     continue
                 _check_place(view, name)
-                root = avl_insert(root, name, self.mount.intern(data))
+                # Placement checks only need presence. Keep bytes private until the whole batch passes.
+                root = avl_insert(root, name, data)
                 for spelled in names.ancestors(name) + (name,):
                     key = spelled.lower()
                     if avl_get(case_root, key) != spelled:
                         case_root = avl_insert(case_root, key, spelled)
+            for name, data in items:
+                if data is not None:
+                    root = avl_insert(root, name, self.mount.intern(data))
             new = Head(root, case_root, head.generation + 1)
             self._cell.head = new
         return new.generation
@@ -344,7 +350,7 @@ class Mount:
             raise TypeError("a Mount takes a BaseSnapshot")
         self.base = base
         self._blobs = BlobTable(base.files.values())
-        self._id_lock = threading.Lock()
+        self._id_lock = threading.RLock()
         self._next_id = 1
         self.main = Branch(self, 0, _HeadCell(_EMPTY_HEAD))
         self._branches = {0: self.main}
@@ -376,6 +382,17 @@ class Mount:
         with self._id_lock:
             self._branches[child.id] = child
         return child
+
+    def _fork_with_changes(self, parent: Branch, head: Head, changes) -> Branch:
+        """Keep branch lookups out until the initial commit lands or the fork is discarded."""
+        with self._id_lock:
+            child = self.fork_head(parent, head)
+            try:
+                child.commit(changes, 0)
+            except BaseException:
+                del self._branches[child.id]
+                raise
+            return child
 
     def branch(self, branch_id: int) -> Branch:
         with self._id_lock:

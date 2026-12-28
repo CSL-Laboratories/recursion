@@ -19,7 +19,6 @@ folder away from an engine during a run is the operator's job (PROTOCOL.md says 
 """
 from __future__ import annotations
 
-import json
 import os
 import threading
 from pathlib import Path
@@ -78,7 +77,7 @@ def _plain_input(path: Path, folder: Path, what: str) -> None:
         resolved = path.resolve(strict=True)
     except OSError as exc:
         raise HeldOutDenied(f"{what} cannot be opened: {exc}") from None
-    if resolved != Path(os.path.normpath(path)):
+    if resolved != Path(os.path.normpath(path)) or not _inside(resolved, folder) or _inside(resolved, REPO_ROOT):
         if _inside(resolved, REPO_ROOT.resolve()):
             where = ", inside the repository"
         elif not _inside(resolved, folder):
@@ -89,32 +88,35 @@ def _plain_input(path: Path, folder: Path, what: str) -> None:
                             "are plain files and folders inside the held-out folder")
 
 
-def check_sources(folder: Path, manifest: Path) -> None:
+def check_sources(folder: Path, manifest: Path) -> tuple[bytes, dict]:
     """Every input the held-out loader will read: the manifest and each task file or folder are reached
     through no link, and a task folder holds no link at any depth (the loader refuses one too, so what is
     checked is exactly what is read)."""
     _plain_input(manifest, folder, "suite.json")
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return  # the loader refuses it with its own message
-    entries = data.get("tasks") if isinstance(data, dict) else None
+    raw, data = suite_mod._read_manifest(manifest)
+    entries = data.get("tasks")
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
-        rel = entry.get("file", entry.get("dir"))
-        if not isinstance(rel, str):
-            continue
+        try:
+            kind, rel = suite_mod._task_source(entry)
+        except suite_mod.SuiteError as exc:
+            raise HeldOutDenied(str(exc)) from None
         what = f"task {entry.get('id')!r} ({rel})"
         source = folder / rel
         _plain_input(source, folder, what)
-        if source.is_dir():
+        if not (source.is_file() if kind == "file" else source.is_dir()):
+            raise HeldOutDenied(f"{what} is not a plain {kind}")
+        if kind == "dir":
             for dirpath, dirs, files in os.walk(source):
                 for name in dirs + files:
                     item = Path(dirpath) / name
-                    if item.is_symlink():
+                    if item.is_symlink() or item.is_junction():
                         raise HeldOutDenied(f"{what}: {item.relative_to(source)} is a link; a held-out task folder "
                                             "holds plain files and folders only")
+                    if not item.is_file() and not item.is_dir():
+                        raise HeldOutDenied(f"{what}: {item.relative_to(source)} is not a plain file or folder")
+    return raw, data
 
 
 def open_suite(path, *, purpose: str):
@@ -128,5 +130,5 @@ def open_suite(path, *, purpose: str):
     manifest = folder / "suite.json"
     if not manifest.is_file():
         raise HeldOutDenied(f"no suite.json in {folder}")
-    check_sources(folder, manifest)
-    return suite_mod._load_held_out(manifest)
+    checked = check_sources(folder, manifest)
+    return suite_mod._load_held_out(manifest, checked=checked)

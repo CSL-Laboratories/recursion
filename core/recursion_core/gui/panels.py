@@ -48,6 +48,15 @@ REFUSALS = (
  _BAD_WITHHOLD) = REFUSALS
 
 
+def _panel_value(panel, key, default=None):
+    try:
+        if key in REQUIRED_PANEL_KEYS:
+            return panel[key]
+        return panel.get(key, default)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(_NEEDS_KEYS) from exc
+
+
 def panel_registry(panels):
     registered = {}
     # Each declaration is checked as it is read, so the first defect is refused at once, however long
@@ -64,27 +73,33 @@ def panel_registry(panels):
             break
         except Exception as exc:  # noqa: BLE001 - whatever the iteration raises, the refusal is the first text
             raise ValueError(_NEEDS_KEYS) from exc
-        if not isinstance(panel, Mapping) or not REQUIRED_PANEL_KEYS <= panel.keys():
+        try:
+            keys = set(panel.keys()) if isinstance(panel, Mapping) else set()
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(_NEEDS_KEYS) from exc
+        if not REQUIRED_PANEL_KEYS <= keys:
             raise ValueError(_NEEDS_KEYS)
-        if set(panel) - PANEL_KEYS:
+        if keys - PANEL_KEYS:
             raise ValueError(_ONLY_READS)
-        pid, title, reads = panel["id"], panel["title"], panel["reads"]
+        pid = _panel_value(panel, "id")
         if type(pid) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", pid):
             raise ValueError(_BAD_ID)
+        title = _panel_value(panel, "title")
         if pid in registered or type(title) is not str or not title.strip():
             raise ValueError(_DUPLICATE_OR_TITLE)
         # One copy, taken before any check: what is checked is what is kept.
+        reads = _panel_value(panel, "reads")
         reads = tuple(reads) if type(reads) in (list, tuple) else ()
         if not reads or any(type(r) is not str or r not in READS for r in reads):
             raise ValueError(_BAD_READS)
-        venue = panel.get("venue")
+        venue = _panel_value(panel, "venue")
         if venue is not None and (type(venue) is not str or not re.fullmatch(r"[a-z0-9_]{1,48}", venue)):
             raise ValueError(_BAD_VENUE)
-        venue_use = panel.get("venue_use")
+        venue_use = _panel_value(panel, "venue_use")
         if venue_use is not None and (type(venue_use) is not str
                                       or not re.fullmatch(r"[a-z0-9_]{1,48}:[a-z0-9_]{1,48}", venue_use)):
             raise ValueError(_BAD_VENUE_USE)
-        if type(panel.get("withhold_venue_data", True)) is not bool:
+        if type(_panel_value(panel, "withhold_venue_data", True)) is not bool:
             raise ValueError(_BAD_WITHHOLD)
         # Always use the shared venue-data filter, even if the plugin asks otherwise.
         # O7 reads stay unscoped; venue_use is a label; declared venue filters data after the read.

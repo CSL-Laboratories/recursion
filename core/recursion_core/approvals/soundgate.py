@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import enum
 import itertools
-import math
 import queue
 import threading
 import time
@@ -130,7 +129,7 @@ _DEFAULT_MODES = (
 
 
 def _timeout_ok(value: object) -> bool:
-    return (type(value) in (int, float) and math.isfinite(value) and 0 < value <= MAX_AUDIT_TIMEOUT_S)
+    return type(value) in (int, float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +245,7 @@ class _Ticket:
         self.record = record
         self.done = threading.Event()
         self.ok = False
-        self.override: int | None = None  # the number of the override retire() queued for it
+        self.override: int | None = None  # at most one denial can supersede this record
 
 
 _RETIRE = object()
@@ -288,13 +287,17 @@ class SoundgateBarrier:
 
     def _drain(self) -> None:
         refused: list = []  # stop markers the sink refused, in sequence order
+        last_seq = 0
         while True:
             ticket = self._queue.get()
+            if ticket is not _RETIRE and ticket.record.seq == last_seq:
+                continue  # an interrupted put was retried under the same lock
             # Each refused marker is offered again once ahead of every record taken and once at the end marker:
             # a sink that recovers takes it, and one that never does costs one call per record, never a loop.
             refused = [record for record in refused if not self._deliver(record, queued=False)]
             if ticket is _RETIRE:
                 return
+            last_seq = ticket.record.seq
             ok = self._deliver(ticket.record, queued=True)
             if not ok and ticket.record.kind == "stop":
                 refused.append(ticket.record)
@@ -319,28 +322,63 @@ class SoundgateBarrier:
                 self._failures += 1
         return ok
 
-    def _record(self, kind: str, verdict: Verdict, reason: Reason, effect: object,
-                refers_to: int | None = None, *, keep: bool = False, quiet: bool = False) -> _Ticket:
+    def _new_ticket(self, kind: str, verdict: Verdict, reason: Reason, effect: object,
+                    refers_to: int | None = None) -> _Ticket:
+        seq = next(self._seq)
+        self._last_seq = seq
+        return _Ticket(AuditRecord(seq, kind, verdict, reason, self._principal, effect, refers_to, time.monotonic_ns()))
+
+    def _enqueue(self, ticket: _Ticket, *, replaces: _Ticket | None = None) -> None:
+        pending = self._pending + 1
+
+        def publish():
+            self._pending = pending
+            if replaces is not None:
+                replaces.override = ticket.record.seq
+            self._queue.put(ticket)
+
+        try:
+            publish()
+        except BaseException:
+            # The put may have succeeded. No other writer or delivery accounting can
+            # interleave under _lock, so retry the same sequence and count it once.
+            publish()
+            raise
+
+    def _record(self, kind: str, verdict: Verdict, reason: Reason, effect: object, *,
+                keep: bool = False, quiet: bool = False) -> _Ticket:
         """Number a record and hand it to the audit thread. Call with the lock held: the number and the place
         in the queue are taken together, so the sink sees the numbers in order. Never blocks. Once the barrier
         retired nothing is queued: the audit thread stops at its end marker and would never take it."""
-        seq = next(self._seq)
-        self._last_seq = seq
-        record = AuditRecord(seq, kind, verdict, reason, self._principal, effect, refers_to, time.monotonic_ns())
+        ticket = self._new_ticket(kind, verdict, reason, effect)
         if quiet or self._retired or (self._pending >= self._policy.max_pending_audit and not keep):
             self._dropped += 1
-            return _Ticket(record)
-        self._pending += 1
-        ticket = _Ticket(record)
-        self._queue.put(ticket)
+        else:
+            self._enqueue(ticket)
         return ticket
 
-    def _decide(self, verdict: Verdict, reason: Reason, effect: object,
-                refers_to: int | None = None) -> BarrierDecision:
-        ticket = self._record("decision" if refers_to is None else "override", verdict, reason, effect, refers_to,
-                              keep=refers_to is not None,  # an override names a record already queued
+    def _decide(self, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:
+        ticket = self._record("decision", verdict, reason, effect,
                               quiet=threading.get_ident() == self._worker.ident)  # the sink is not fed its own call
         return BarrierDecision(verdict, reason, ticket.record.seq, self._principal, effect, self._mode)
+
+    def _override(self, ticket: _Ticket, reason: Reason) -> int:
+        """Called under the lock, including during retirement and interrupted finalization."""
+        if ticket.override is not None:
+            return ticket.override
+        denial = self._new_ticket("override", Verdict.DENY, reason, ticket.record.effect, ticket.record.seq)
+        self._enqueue(denial, replaces=ticket)
+        return denial.record.seq
+
+    def _interrupted(self, ticket: _Ticket) -> None:
+        with self._lock:
+            if ticket.record.kind == "release":
+                self._held = True
+            if self._releasing is ticket:
+                self._releasing = None
+            self._waiting.discard(ticket)
+            if not self._retired:
+                self._override(ticket, Reason.STOPPED if self._stopped else Reason.AUDIT_FAILED)
 
     # ----------------------------------------------------------------------------------------- the spine
 
@@ -382,20 +420,20 @@ class SoundgateBarrier:
     def _confirm(self, ticket: _Ticket, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:
         """Wait, with no lock held, for the sink to take the record; deny on a failure, a timeout, a stop or a
         retirement."""
-        taken = ticket.done.wait(self._policy.audit_timeout_s)
-        seq = ticket.record.seq
-        with self._lock:
-            self._waiting.discard(ticket)
-            if ticket.override is not None:  # retire() named it ahead of the end marker; the sink takes that
-                return BarrierDecision(Verdict.DENY, Reason.RETIRED, ticket.override, self._principal, effect,
-                                       self._mode)
-            if self._stopped:
-                return self._decide(Verdict.DENY, Reason.STOPPED, effect, refers_to=seq)
-            if not taken:
-                return self._decide(Verdict.DENY, Reason.AUDIT_TIMEOUT, effect, refers_to=seq)
-            if not ticket.ok:
-                return self._decide(Verdict.DENY, Reason.AUDIT_FAILED, effect, refers_to=seq)
-        return BarrierDecision(verdict, reason, seq, self._principal, effect, self._mode)
+        try:
+            taken = ticket.done.wait(self._policy.audit_timeout_s)
+            with self._lock:
+                self._waiting.discard(ticket)
+                seq = ticket.record.seq
+                if self._retired or self._stopped or not taken or not ticket.ok:
+                    verdict = Verdict.DENY
+                    reason = (Reason.RETIRED if self._retired else Reason.STOPPED if self._stopped
+                              else Reason.AUDIT_TIMEOUT if not taken else Reason.AUDIT_FAILED)
+                    seq = self._override(ticket, reason)
+                return BarrierDecision(verdict, reason, seq, self._principal, effect, self._mode)
+        except BaseException:
+            self._interrupted(ticket)
+            raise
 
     def request_emergency_stop(self) -> BarrierDecision:
         """Set the stop latch now. Never waits on the sink; the stop marker is delivered when the sink can take it.
@@ -417,26 +455,32 @@ class SoundgateBarrier:
         is in flight at a time; one that does not take effect is followed by an override that names it."""
         if threading.get_ident() == self._worker.ident:
             return False
-        with self._lock:
-            if self._stopped or self._retired or self._mode is None or not self._held:
-                return False
-            if self._releasing is not None or self._pending >= self._policy.max_pending_audit:
-                return False
-            ticket = self._releasing = self._record("release", Verdict.ALLOW, Reason.HOLD_RELEASED, None)
-            self._waiting.add(ticket)
-        taken = ticket.done.wait(self._policy.audit_timeout_s)
-        with self._lock:
-            self._waiting.discard(ticket)
-            self._releasing = None
-            if self._retired:  # retire() already named this release in an override
-                return False
-            if self._stopped or not taken or not ticket.ok:
-                reason = (Reason.STOPPED if self._stopped else Reason.AUDIT_TIMEOUT if not taken
-                          else Reason.AUDIT_FAILED)
-                self._record("override", Verdict.DENY, reason, None, ticket.record.seq, keep=True)
-                return False
-            self._held = False
-        return True
+        ticket = None
+        try:
+            with self._lock:
+                if self._stopped or self._retired or self._mode is None or not self._held:
+                    return False
+                if self._releasing is not None or self._pending >= self._policy.max_pending_audit:
+                    return False
+                ticket = self._releasing = self._new_ticket("release", Verdict.ALLOW, Reason.HOLD_RELEASED, None)
+                self._enqueue(ticket)
+                self._waiting.add(ticket)
+            taken = ticket.done.wait(self._policy.audit_timeout_s)
+            with self._lock:
+                self._waiting.discard(ticket)
+                released = not (self._retired or self._stopped) and taken and ticket.ok
+                if released:
+                    self._held = False
+                elif not self._retired:  # retire() already named this release in an override
+                    reason = (Reason.STOPPED if self._stopped else Reason.AUDIT_TIMEOUT if not taken
+                              else Reason.AUDIT_FAILED)
+                    self._override(ticket, reason)
+                self._releasing = None
+                return released
+        except BaseException:
+            if ticket is not None:
+                self._interrupted(ticket)
+            raise
 
     def snapshot(self) -> BarrierSnapshot:
         with self._lock:
@@ -454,8 +498,7 @@ class SoundgateBarrier:
             if not self._retired:
                 waiting = tuple(sorted(self._waiting, key=lambda ticket: ticket.record.seq))
                 for ticket in waiting:  # named before the end marker, so the sink still takes each override
-                    ticket.override = self._record("override", Verdict.DENY, Reason.RETIRED, ticket.record.effect,
-                                                   ticket.record.seq, keep=True).record.seq
+                    self._override(ticket, Reason.RETIRED)
                 self._retired = True  # from here on nothing is queued, so nothing waits behind the end marker
                 self._queue.put(_RETIRE)
         for ticket in waiting:

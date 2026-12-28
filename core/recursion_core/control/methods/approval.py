@@ -27,7 +27,14 @@ __all__ = ["handlers"]
 def _approver(ctx):
     """The caller as an approval names it, ``{"kind", "id"}``, or ``None`` when it may not answer."""
     principal = ctx.principal
-    if principal is None or getattr(principal, "in_run_unit", False):
+    if principal is None:
+        return None
+    try:
+        in_run_unit = (principal.get("in_run_unit", False) if isinstance(principal, dict)
+                       else getattr(principal, "in_run_unit", True))
+    except Exception:
+        return None
+    if in_run_unit is not False:
         return None
     public = principal.public() if hasattr(principal, "public") else principal
     return None if model.principal_refusal(public) is not None else dict(public)

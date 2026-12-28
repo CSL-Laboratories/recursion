@@ -134,7 +134,10 @@ def plan_from_row(row) -> dict:
         if kind is bool:
             plan[key] = {"true": True, "false": False}.get(raw, raw)
         elif kind is int:
-            plan[key] = int(raw) if raw.isascii() and raw.isdigit() else raw
+            try:
+                plan[key] = int(raw) if raw.isascii() and raw.isdigit() else raw
+            except ValueError:
+                plan[key] = raw
         else:
             plan[key] = raw
     for key in row:

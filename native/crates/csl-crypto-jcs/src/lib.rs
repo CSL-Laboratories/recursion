@@ -1,16 +1,20 @@
 //! Signature verification, digests and deterministic encodings.
 
+pub mod bao_iblt;
 pub mod blake3_crc32c;
 pub mod cbor;
+pub mod dsse_multisig;
 pub mod ed25519_strict;
 pub mod jcs;
 
+pub use bao_iblt::{BaoIbltError, IbltCell, IbltDiff, IbltSketch};
 pub use blake3_crc32c::{
     blake3_hash, compute_record_tag, crc32c_masked, crc32c_raw, derive_mac_key, mask_crc32c,
     record_crc32c, unmask_crc32c, verify_record_integrity, verify_record_tag, HashError,
     MAC_CONTEXT,
 };
 pub use cbor::{encode_cbor, CborError};
+pub use dsse_multisig::{verify_quorum, ActivePolicy, DsseEnvelope, DsseError, QuorumReceipt};
 pub use ed25519_strict::{
     verify_ed25519_strict, verify_mldsa65, Ed25519Verifier, MlDsa65Verifier, SigError,
 };

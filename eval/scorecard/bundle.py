@@ -58,8 +58,8 @@ def _csv(header, rows) -> bytes:
 
 
 def comparison_rows(plan: dict, receipts) -> list:
-    primaries = [r for r in receipts if r["attempt_kind"] == "primary"]
-    by_key = {register.attempt_key(r): r["passed"] is True for r in primaries}
+    register.validate_plan(plan)
+    by_key = register.primary_outcomes(plan, receipts)
     tasks = [(t["suite"], t["task_id"]) for t in plan["tasks"]]
     k = plan["k"]
     level = Fraction(plan["bootstrap"]["level"])
@@ -94,6 +94,7 @@ def comparison_rows(plan: dict, receipts) -> list:
 def build_tables(plan: dict, receipts) -> dict:
     """Every table, as bytes, from the plan and the receipts alone."""
     receipts = list(receipts)
+    register.audit(plan, receipts)
     summary = receipt_mod.summary_rows(receipts)
     return {"tables/comparisons.csv": _csv(COMPARISON_COLUMNS, comparison_rows(plan, receipts)),
             "tables/summary.csv": _csv(receipt_mod.SUMMARY_COLUMNS, summary)}
@@ -134,12 +135,12 @@ def bundle_entries(plan: dict, receipts, key: bytes, key_id: str = register.EXAM
     receipts = list(receipts)
     if not register.signature_ok(plan, key, key_id):
         raise register.PlanError("plan_signature")
-    register.audit(plan, receipts)
+    tables = build_tables(plan, receipts)
     entries = {"NOTICE.txt": NOTICE.encode("ascii"), "plan.json": canonical_json(plan) + b"\n",
                "receipts.jsonl": b"".join(canonical_json(r) + b"\n" for r in receipts),
                "merkle.json": canonical_json({"leaf_count": len(receipts),
                                               "root": receipt_mod.merkle_root(receipts)}) + b"\n"}
-    entries.update(build_tables(plan, receipts))
+    entries.update(tables)
     entries["SHA256SUMS"] = sha256sums(entries)
     entries["manifest.json"] = canonical_json(manifest_for(entries, plan, receipts, key, key_id)) + b"\n"
     return entries

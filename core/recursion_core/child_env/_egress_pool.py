@@ -305,17 +305,24 @@ class EgressConnectionPool:
         now: float | None = None,
     ) -> bool:
         """Return a cleanly drained HTTP/1.1 keep-alive socket to the pool, or close it."""
-        if key is None or not is_idle_socket_healthy(sock):
+        try:
+            reusable = key is not None and is_idle_socket_healthy(sock)
+            ctx_ref: weakref.ReferenceType[Any] | None = None
+            if reusable and ssl_context is not None:
+                try:
+                    ctx_ref = weakref.ref(ssl_context)
+                except TypeError:
+                    reusable = False
+            if reusable:
+                ts = self._clock() if now is None else now
+        except BaseException:
+            self.take_open_key(sock)
+            close_socket_quietly(sock)
+            raise
+        if not reusable:
+            self.take_open_key(sock)
             close_socket_quietly(sock)
             return False
-        ctx_ref: weakref.ReferenceType[Any] | None = None
-        if ssl_context is not None:
-            try:
-                ctx_ref = weakref.ref(ssl_context)
-            except TypeError:
-                close_socket_quietly(sock)
-                return False
-        ts = self._clock() if now is None else now
         evicted: list[socket.socket] = []
         stored = False
         with self._lock:

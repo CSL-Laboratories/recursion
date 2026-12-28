@@ -33,6 +33,7 @@ from recursion_core.routing.config import ENGINES, Config, _model_ok
 
 REASONS = ("hand_pick", "config", "default")   # common.v1 route_decision.reason
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")     # common.v1 code_word
+_MISSING = object()
 
 
 class _Refuse(Exception):
@@ -59,16 +60,26 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
     boolean ``routable``, a ``reason`` that is null (or absent) exactly when the entry is routable and
     otherwise a typed code. Other keys are allowed and ignored.
     """
-    if not isinstance(detection, Mapping) or "engines" not in detection:
+    if not isinstance(detection, Mapping):
         return None, "detection_unavailable"
-    engines = detection["engines"]
-    if not isinstance(engines, Mapping):
+    try:
+        engines = detection.get("engines", _MISSING)
+        if engines is _MISSING:
+            return None, "detection_unavailable"
+        if not isinstance(engines, Mapping):
+            return None, "detection_malformed"
+        rows = dict(engines)
+    except (KeyError, RuntimeError):
         return None, "detection_malformed"
     out: dict[str, dict] = {}
-    for eng, entry in dict(engines).items():
+    for eng, row in rows.items():
+        try:
+            entry = {"routable": row.get("routable"), "reason": row.get("reason")} if isinstance(row, Mapping) else None
+        except (KeyError, RuntimeError):
+            return None, "detection_malformed"
         if not _entry_ok(eng, entry):
             return None, "detection_malformed"
-        out[eng] = {"routable": entry["routable"], "reason": entry.get("reason")}
+        out[eng] = entry
     return out, None
 
 
@@ -80,8 +91,8 @@ def _state(config: Config, entries: dict | None, err: str | None, engine: str) -
     if entry is None:
         return "not_detected"
     if not entry["routable"]:
-        return entry["reason"]
-    if config.routes.get(engine) is None:
+        return entry.get("reason") or "detection_malformed"
+    if config._routes.get(engine) is None:
         return "route_not_configured"
     return None
 
@@ -89,24 +100,40 @@ def _state(config: Config, entries: dict | None, err: str | None, engine: str) -
 def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
     if not isinstance(task, Mapping):
         raise _Refuse("bad_task", "task")
-    kind = task.get("task_kind")
-    if kind is not None and not (isinstance(kind, str) and kind):
-        raise _Refuse("bad_task", "task_kind")
-    tags = task.get("tags")
+    try:
+        # Snapshot dicts together. Other mappings may have unrelated keys we cannot read.
+        fields = dict.copy(task) if isinstance(task, dict) else task
+        kind = fields.get("task_kind")
+        tags = fields.get("tags")
+        hand = fields.get("hand_pick")
+    except (KeyError, RuntimeError):
+        raise _Refuse("bad_task", "task changed") from None
     if isinstance(tags, list):
         tags = tags.copy()
+    if kind is not None and not (isinstance(kind, str) and kind):
+        raise _Refuse("bad_task", "task_kind")
     if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) and t for t in tags)):
         raise _Refuse("bad_task", "tags")
-    hand = task.get("hand_pick")
     if hand is None:
+        # Do not silently route by rule if a hand pick arrived while we copied the tags.
+        try:
+            if task.get("hand_pick") is not None:
+                raise _Refuse("bad_hand_pick", "hand_pick changed")
+        except (KeyError, RuntimeError):
+            raise _Refuse("bad_hand_pick", "hand_pick changed") from None
         return kind, frozenset(tags or ()), None
-    if (not isinstance(hand, Mapping) or set(hand) - {"engine", "model"} or not isinstance(hand.get("engine"), str)
-            or hand["engine"] not in ENGINES):
+    if not isinstance(hand, Mapping):
         raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
-    model = hand.get("model")
+    try:
+        hand = dict(hand)
+    except (KeyError, RuntimeError):
+        raise _Refuse("bad_hand_pick", "hand_pick changed") from None
+    engine, model = hand.get("engine"), hand.get("model")
+    if set(hand) - {"engine", "model"} or not isinstance(engine, str) or engine not in ENGINES:
+        raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
     if model is not None and not _model_ok(model):
         raise _Refuse("bad_hand_pick", "hand_pick.model")
-    return kind, frozenset(tags or ()), {"engine": hand["engine"], "model": model}
+    return kind, frozenset(tags or ()), {"engine": engine, "model": model}
 
 
 def _matches(rule, kind: str | None, tags: frozenset) -> bool:
@@ -118,7 +145,7 @@ def _matches(rule, kind: str | None, tags: frozenset) -> bool:
 
 
 def _configured_model(config: Config, engine: str) -> str | None:
-    entry = config.routes.get(engine)
+    entry = config._routes.get(engine)
     route = entry.get("route") if isinstance(entry, Mapping) else None
     model = route.get("model") if isinstance(route, Mapping) else None
     return model if isinstance(model, str) and model else None

@@ -1,65 +1,45 @@
 """Append-only local DSSE log with a FULL-synchronous SQLite index and offline seals."""
 from __future__ import annotations
 
-import base64
+import base64, enum, errno, hashlib, importlib, json, os, re, sqlite3, threading, time
 from contextlib import suppress
 from dataclasses import dataclass
-import enum
-import errno
-import hashlib
-import importlib
-import json
-import os
 from pathlib import Path
-import re
-import sqlite3
-import threading
-import time
 from typing import Mapping, Sequence
 
 from recursion_core.events.db import sqlite_wal_affected
 from recursion_core.plugin_security import signing
 
-E_PLANE_B_SQLITE_WAL_AFFECTED = "E_PLANE_B_SQLITE_WAL_AFFECTED"
-E_PLANE_B_IMMUTABLE = "E_PLANE_B_IMMUTABLE"
-E_PLANE_B_THRESHOLD = "E_PLANE_B_THRESHOLD"
-E_PLANE_B_SEQ = "E_PLANE_B_SEQ"
-E_LEDGER_SEQ = "E_LEDGER_SEQ"
-E_PLANE_B_TRUNCATED = "E_PLANE_B_TRUNCATED"
-E_LEDGER_SEAL_BROKEN = "E_LEDGER_SEAL_BROKEN"
-E_DIO_TAINTED_EIO = "E_DIO_TAINTED_EIO"
-E_PLANE_B_OVERSIZE = "E_PLANE_B_OVERSIZE"
-TAINT_ERRNOS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT})
-TAINT_WINERRORS = frozenset({1117})
+E_PLANE_B_SQLITE_WAL_AFFECTED, E_PLANE_B_IMMUTABLE = "E_PLANE_B_SQLITE_WAL_AFFECTED", "E_PLANE_B_IMMUTABLE"
+E_PLANE_B_THRESHOLD, E_PLANE_B_OVERSIZE = "E_PLANE_B_THRESHOLD", "E_PLANE_B_OVERSIZE"
+E_PLANE_B_SEQ, E_LEDGER_SEQ = "E_PLANE_B_SEQ", "E_LEDGER_SEQ"
+E_PLANE_B_TRUNCATED, E_LEDGER_SEAL_BROKEN = "E_PLANE_B_TRUNCATED", "E_LEDGER_SEAL_BROKEN"
+E_DIO_TAINTED_EIO, _ZERO = "E_DIO_TAINTED_EIO", bytes(32)
+TAINT_ERRNOS, TAINT_WINERRORS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT}), frozenset({1117})
 _SQLITE_TAINT_CODES = frozenset({10, 13, 22})  # IOERR, FULL, NOLFS
 IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
 SCAI_PREDICATE_TYPE = "https://in-toto.io/attestation/scai/attribute-report/v0.3"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 NONHUMAN_PRINCIPAL_RE = re.compile(r"^(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}$")
-_ZERO = bytes(32)
 _ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
 _SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
 _BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
 _SCHEMA = """
-PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
+PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS pb_entry(
-    seq INTEGER PRIMARY KEY CHECK (seq >= 1),
-    prev_sha256 BLOB NOT NULL CHECK (length(prev_sha256) = 32),
+    seq INTEGER PRIMARY KEY CHECK (seq >= 1), prev_sha256 BLOB NOT NULL CHECK (length(prev_sha256) = 32),
     entry_sha256 BLOB NOT NULL UNIQUE CHECK (length(entry_sha256) = 32),
     dsse_envelope BLOB NOT NULL CHECK (length(dsse_envelope) <= 262144),
     payload_type TEXT NOT NULL CHECK (payload_type = 'application/vnd.in-toto+json'),
     principal_a TEXT NOT NULL CHECK (principal_a GLOB 'agent:*' OR principal_a GLOB 'host:*'),
     principal_b TEXT NOT NULL CHECK (principal_b GLOB 'agent:*' OR principal_b GLOB 'host:*'),
-    created_ms INTEGER NOT NULL, CHECK (principal_a <> principal_b)
-) STRICT;
+    created_ms INTEGER NOT NULL, CHECK (principal_a <> principal_b)) STRICT;
 CREATE TABLE IF NOT EXISTS pb_seal(
-    seal_seq INTEGER PRIMARY KEY CHECK (seal_seq >= 1),
-    first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
+    seal_seq INTEGER PRIMARY KEY CHECK (seal_seq >= 1), first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
     line_count INTEGER NOT NULL CHECK (line_count = last_seq - first_seq + 1),
     lines_sha256 BLOB NOT NULL CHECK (length(lines_sha256) = 32),
-    scai_envelope BLOB NOT NULL, bundle_v03 BLOB NOT NULL
-) STRICT;
+    scai_envelope BLOB NOT NULL, bundle_v03 BLOB NOT NULL) STRICT;
 """
 
 
@@ -70,8 +50,7 @@ class PlaneBError(RuntimeError):
 
 
 class _EnvelopeShapeError(PlaneBError):
-    def __init__(self, detail):
-        super().__init__(E_PLANE_B_THRESHOLD, detail)
+    def __init__(self, detail): super().__init__(E_PLANE_B_THRESHOLD, detail)
 
 
 class DioState(enum.Enum):
@@ -96,8 +75,7 @@ class TaintLatch:
         with self._lock:
             self._state = DioState.TAINTED_EIO
 
-    def __enter__(self):
-        self.check_writable()
+    def __enter__(self): self.check_writable()
 
     def __exit__(self, kind, err, tb):
         if isinstance(err, (OSError, sqlite3.Error)):
@@ -117,7 +95,7 @@ def _check_io(err: OSError | sqlite3.Error, latch: TaintLatch) -> None:
 
 
 def _log_grew(fd: int, size: int) -> bool:
-    """Whether the log now holds bytes past ``size``; an fstat that fails counts as grown (fail closed)."""
+    # Whether the log now holds bytes past size; an fstat that fails counts as grown (fail closed).
     try:
         return os.fstat(fd).st_size != size
     except OSError:
@@ -147,8 +125,7 @@ def generate_ed25519_keypair() -> tuple[object, str]:
     return private, raw.hex()
 
 
-def _b64(raw):
-    return base64.b64encode(raw).decode("ascii")
+def _b64(raw): return base64.b64encode(raw).decode("ascii")
 
 
 def _decode(text):
@@ -230,8 +207,7 @@ def _encode(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
-def _broken(detail):
-    return PlaneBError(E_PLANE_B_TRUNCATED, f"{E_LEDGER_SEAL_BROKEN}: {detail}")
+def _broken(detail): return PlaneBError(E_PLANE_B_TRUNCATED, f"{E_LEDGER_SEAL_BROKEN}: {detail}")
 
 
 def _target(first, last, digest):
@@ -246,8 +222,7 @@ def _statement(target):
 
 def _bundle(envelope, key_registry):
     hint = "+".join(signing.key_id(key_registry[s["keyid"]]) for s in envelope["signatures"])
-    material = {"publicKey": {"hint": hint}, "tlogEntries": [],
-                "timestampVerificationData": {"rfc3161Timestamps": []}}
+    material = {"publicKey": {"hint": hint}, "tlogEntries": [], "timestampVerificationData": {"rfc3161Timestamps": []}}
     return {"mediaType": SIGSTORE_BUNDLE_MEDIA_TYPE, "verificationMaterial": material, "dsseEnvelope": envelope}
 
 
@@ -259,7 +234,7 @@ def _unique_object(pairs):
 
 
 def _pinned_keys(path, registry):
-    """Local root format: {"keys": {principal: Ed25519 hex or signing.key_id}}."""
+    # Local root format: {"keys": {principal: Ed25519 hex or signing.key_id}}.
     root = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
     if not isinstance(root, dict) or root.keys() != {"keys"} or not isinstance(root["keys"], dict):
         raise ValueError("invalid root")
@@ -389,10 +364,8 @@ class PlaneBLedger:
     def _stat_size(self):
         with suppress(FileNotFoundError):
             return self.log_path.stat().st_size
-        return None
 
-    def _length(self):
-        return 0 if (size := self._stat_size()) is None else size
+    def _length(self): return 0 if (size := self._stat_size()) is None else size
 
     def _begin_write(self, *, force_audit=False, bundles=None):
         # Reserve the writer slot before sampling either the index or the JSONL length.
@@ -405,16 +378,13 @@ class PlaneBLedger:
             size = self._stat_size()
             if (0 if size is None else size) != self._size:
                 raise _broken("log length changed, reopen and verify")
-            flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
-            if size is None:
-                flags |= os.O_CREAT | os.O_EXCL
+            flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0) | (os.O_CREAT | os.O_EXCL if size is None else 0)
             fds, remaining, written_any = [], memoryview(line), False
             try:
                 fds.append(os.open(self.log_path, flags, 0o600))
                 fd = fds[0]
                 while remaining:
-                    written = os.write(fd, remaining)
-                    if not written:
+                    if not (written := os.write(fd, remaining)):
                         raise OSError(errno.EIO, "short log write")
                     written_any, remaining = True, remaining[written:]
                 fsync_or_taint(fd, latch=self._latch)
@@ -565,8 +535,6 @@ class PlaneBLedger:
         with self._lock:
             self._conn.close()
 
-    def __enter__(self):
-        return self
+    def __enter__(self): return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, *exc): self.close()

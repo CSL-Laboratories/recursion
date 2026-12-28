@@ -55,6 +55,8 @@ import re
 import sqlite3
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Callable, ContextManager
 
 from .approval import SCOPE_FIELDS
@@ -79,16 +81,68 @@ _SCOPE_VALUE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 # ``model@rev``, ``opus[1m]``) can be named in a profile, and nothing else can.
 _PROVIDER_VALUE = re.compile(r"[A-Za-z0-9_.:@/-]{1,128}")
 _KIND = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
+_CURRENCY = re.compile(r"[A-Z]{3}")
 _LEDGER_MAGIC = "csl-authority-ledger/v0"
 _VERIFY_CACHE_SIZE = 256  # positive signature verdicts kept per Authority
+_MISS = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedProfile:
+    """Immutable validated profile cached under a verified (signature, canonical bytes) key."""
+
+    profile_id: str
+    plugin_id: str
+    artifact_sha256: str
+    scope: MappingProxyType
+    provider: str
+    model_version: str
+    actions: frozenset[str]
+    actions_ordered: tuple[str, ...]
+    currency: str
+    max_effect_minor: int
+    total_minor: int
+    not_before: int
+    expires_at: int
+    digest: str
+
+    def to_dict(self) -> dict:
+        return {
+            "schema": PROFILE_SCHEMA, "profile_id": self.profile_id, "issuer": "installer",
+            "plugin_id": self.plugin_id, "artifact_sha256": self.artifact_sha256,
+            "scope": dict(self.scope), "provider": self.provider,
+            "model_version": self.model_version, "actions": list(self.actions_ordered),
+            "permission": "order", "not_before": self.not_before,
+            "expires_at": self.expires_at,
+            "budgets": {"currency": self.currency, "max_effect_minor": self.max_effect_minor,
+                        "total_minor": self.total_minor},
+        }
 
 
 def _int(value: object, low: int = 0) -> bool:
     return type(value) is int and value >= low
 
 
-# Each charge sums prior charges for its profile; index that lookup (no full scan).
+# Each charge sums prior charges for its profile; keep the index and maintain O(1) totals by triggers.
 _CHARGES_INDEX = "CREATE INDEX IF NOT EXISTS charges_by_profile ON charges (profile_id)"
+_TOTALS_TABLE = ("CREATE TABLE IF NOT EXISTS profile_totals"
+                 " (profile_id TEXT PRIMARY KEY, spent_minor INTEGER NOT NULL)")
+_TOTALS_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS charges_total_ai AFTER INSERT ON charges BEGIN"
+    " INSERT INTO profile_totals (profile_id, spent_minor) VALUES (NEW.profile_id, NEW.amount_minor)"
+    " ON CONFLICT(profile_id) DO UPDATE SET spent_minor = spent_minor + excluded.spent_minor; END",
+    "CREATE TRIGGER IF NOT EXISTS charges_total_ad AFTER DELETE ON charges BEGIN"
+    " UPDATE profile_totals SET spent_minor = spent_minor - OLD.amount_minor WHERE profile_id = OLD.profile_id;"
+    " DELETE FROM profile_totals WHERE profile_id = OLD.profile_id AND spent_minor <= 0; END",
+    "CREATE TRIGGER IF NOT EXISTS charges_total_au AFTER UPDATE OF profile_id, amount_minor ON charges BEGIN"
+    " UPDATE profile_totals SET spent_minor = spent_minor - OLD.amount_minor WHERE profile_id = OLD.profile_id;"
+    " DELETE FROM profile_totals WHERE profile_id = OLD.profile_id AND spent_minor <= 0;"
+    " INSERT INTO profile_totals (profile_id, spent_minor) VALUES (NEW.profile_id, NEW.amount_minor)"
+    " ON CONFLICT(profile_id) DO UPDATE SET spent_minor = spent_minor + excluded.spent_minor; END",
+)
+_TOTALS_SCHEMA = frozenset({"profile_totals", "charges_total_ai", "charges_total_ad", "charges_total_au"})
+_TOTALS_QUERY = ("SELECT name FROM sqlite_master WHERE name IN"
+                 " ('profile_totals', 'charges_total_ai', 'charges_total_ad', 'charges_total_au')")
 
 
 def _model_version_ok(value: object) -> bool:
@@ -110,6 +164,9 @@ def create_ledger(path: str, anchor_public_key: str) -> None:
             db.execute("CREATE TABLE charges (idempotency_key TEXT PRIMARY KEY, profile_id TEXT NOT NULL,"
                        " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0))")
             db.execute(_CHARGES_INDEX)
+            db.execute(_TOTALS_TABLE)
+            for trigger in _TOTALS_TRIGGERS:
+                db.execute(trigger)
             db.execute("INSERT INTO meta VALUES ('magic', ?), ('anchor', ?)",
                        (_LEDGER_MAGIC, key_id(anchor_public_key)))
     except BaseException:
@@ -148,21 +205,46 @@ class Authority:
             raise Refused("ledger_anchor_mismatch")
         try:
             self._db.execute(_CHARGES_INDEX)  # ledgers created before the index gain it here
+            self._ensure_totals_schema()
         except sqlite3.Error:
             self._db.close()
             raise Refused("ledger_invalid") from None
         self._lock = threading.Lock()
-        # Positive Ed25519 verdicts for this instance's fixed anchor, keyed by the exact
-        # (signature hex, canonical bytes) pair; LRU, bounded, own lock (free-threaded safe).
-        self._verified: OrderedDict[tuple[str, bytes], None] = OrderedDict()
+        # Positive Ed25519 verdicts (upgraded to immutable _ValidatedProfile once validated) for this
+        # instance's fixed anchor, keyed by (signature hex, canonical bytes); LRU, bounded, own lock.
+        self._verified: OrderedDict[tuple[str, bytes], _ValidatedProfile | None] = OrderedDict()
         self._verified_lock = threading.Lock()
+
+    def _ensure_totals_schema(self) -> None:
+        """Install and backfill trigger-maintained O(1) spend totals for ledgers created before them."""
+        existing = {row[0] for row in self._db.execute(_TOTALS_QUERY).fetchall()}
+        if existing == _TOTALS_SCHEMA:
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = {row[0] for row in self._db.execute(_TOTALS_QUERY).fetchall()}
+            if existing != _TOTALS_SCHEMA:
+                self._db.execute(_TOTALS_TABLE)
+                for trigger in _TOTALS_TRIGGERS:
+                    self._db.execute(trigger)
+                self._db.execute("DELETE FROM profile_totals")
+                self._db.execute(
+                    "INSERT INTO profile_totals (profile_id, spent_minor)"
+                    " SELECT profile_id, SUM(amount_minor) FROM charges GROUP BY profile_id")
+            self._db.execute("COMMIT")
+        except BaseException:
+            if getattr(self._db, "in_transaction", True):
+                with contextlib.suppress(sqlite3.Error):
+                    self._db.execute("ROLLBACK")
+            raise
 
     def _verify(self, signature: object, raw: bytes) -> bool:
         """``verify`` against the anchor, remembering only successes for these exact bytes.
 
-        Only the signature verdict is cached. Parsing, field checks, the window, the
-        call's plugin/scope/model/action/amount, idempotency, the ``profile_id`` binding
-        and spend are still decided per charge from the private parse of ``raw``.
+        Positive signature verdicts are keyed by (signature, canonical bytes); once a signed
+        profile passes static schema checks, its immutable parsed fields and digest are cached
+        under the same key while per-charge checks (window, caller match, replay, spend) run
+        on every call.
         """
         key = (signature, raw) if type(signature) is str else None
         if key is not None:
@@ -174,21 +256,42 @@ class Authority:
             return False
         if key is not None:
             with self._verified_lock:
-                self._verified[key] = None
+                self._verified.setdefault(key, None)
                 self._verified.move_to_end(key)
                 while len(self._verified) > _VERIFY_CACHE_SIZE:
                     self._verified.popitem(last=False)
         return True
 
-    def _check_profile(self, envelope: object) -> tuple[dict, str]:
-        if type(envelope) is not dict or set(envelope) != {"profile", "signature"}:
+    def _check_profile_validated(self, envelope: object) -> _ValidatedProfile:
+        if type(envelope) is not dict or len(envelope) != 2 or "profile" not in envelope or "signature" not in envelope:
             raise Refused("profile_envelope")
         caller_profile = envelope["profile"]
         try:
             raw = canonical(caller_profile)
         except Refused:
             raise Refused("profile_noncanonical") from None
-        if not self._verify(envelope["signature"], raw):
+        signature = envelope["signature"]
+        fast_verify = type(self)._verify is Authority._verify and "_verify" not in self.__dict__
+        key = (signature, raw) if fast_verify and type(signature) is str else None
+        if key is not None:
+            with self._verified_lock:
+                entry = self._verified.get(key, _MISS)
+                if entry is not _MISS:
+                    self._verified.move_to_end(key)
+            if entry is not _MISS:
+                if entry is not None:
+                    if type(caller_profile.get("actions")) is not list:
+                        raise Refused("profile_actions")
+                    return entry
+            else:
+                if not verify(self._anchor, signature, raw):
+                    raise Refused("profile_signature_invalid")
+                with self._verified_lock:
+                    self._verified.setdefault(key, None)
+                    self._verified.move_to_end(key)
+                    while len(self._verified) > _VERIFY_CACHE_SIZE:
+                        self._verified.popitem(last=False)
+        elif not self._verify(signature, raw):
             raise Refused("profile_signature_invalid")
         # Every later check, the result and the ledger read a private parse of the exact
         # signed bytes, never the caller's dict: another plugin thread can still change that
@@ -228,14 +331,33 @@ class Authority:
             raise Refused("profile_actions")
         budgets = profile["budgets"]
         if (type(budgets) is not dict or set(budgets) != _BUDGETS
-                or type(budgets["currency"]) is not str or not re.fullmatch(r"[A-Z]{3}", budgets["currency"])
+                or type(budgets["currency"]) is not str or not _CURRENCY.fullmatch(budgets["currency"])
                 or not _int(budgets["max_effect_minor"], 1) or not _int(budgets["total_minor"], 1)
                 or budgets["max_effect_minor"] > budgets["total_minor"]):
             raise Refused("profile_budgets")
         if not _int(profile["not_before"]) or not _int(profile["expires_at"]) \
                 or profile["expires_at"] <= profile["not_before"]:
             raise Refused("profile_window")
-        return profile, hashlib.sha256(raw).hexdigest()
+        validated = _ValidatedProfile(
+            profile_id=profile["profile_id"], plugin_id=profile["plugin_id"],
+            artifact_sha256=profile["artifact_sha256"], scope=MappingProxyType(scope),
+            provider=profile["provider"], model_version=profile["model_version"],
+            actions=frozenset(actions), actions_ordered=tuple(actions),
+            currency=budgets["currency"], max_effect_minor=budgets["max_effect_minor"],
+            total_minor=budgets["total_minor"], not_before=profile["not_before"],
+            expires_at=profile["expires_at"], digest=hashlib.sha256(raw).hexdigest(),
+        )
+        if key is not None:
+            with self._verified_lock:
+                self._verified[key] = validated
+                self._verified.move_to_end(key)
+                while len(self._verified) > _VERIFY_CACHE_SIZE:
+                    self._verified.popitem(last=False)
+        return validated
+
+    def _check_profile(self, envelope: object) -> tuple[dict, str]:
+        validated = self._check_profile_validated(envelope)
+        return validated.to_dict(), validated.digest
 
     def charge(self, envelope: object, *, plugin_id: str, artifact_sha256: str, scope: dict,
                kind: str, provider: str, model_version: str, currency: str, amount_minor: object,
@@ -259,27 +381,27 @@ class Authority:
         releases the fence; so signature verification never runs under it and a halt never waits
         for one.
         """
-        profile, digest = self._check_profile(envelope)
+        validated = self._check_profile_validated(envelope)
         now = self._clock()
         if type(now) is not int:
             raise Refused("clock_invalid")
-        if now < profile["not_before"]:
+        if now < validated.not_before:
             raise Refused("profile_not_yet_valid")
-        if now >= profile["expires_at"]:
+        if now >= validated.expires_at:
             raise Refused("profile_expired")
-        if (profile["plugin_id"], profile["artifact_sha256"]) != (plugin_id, artifact_sha256):
+        if (validated.plugin_id, validated.artifact_sha256) != (plugin_id, artifact_sha256):
             raise Refused("profile_plugin_mismatch")
-        if profile["scope"] != scope:
+        if not isinstance(scope, dict) or validated.scope != scope:
             raise Refused("profile_scope_mismatch")
-        if (profile["provider"], profile["model_version"]) != (provider, model_version):
+        if (validated.provider, validated.model_version) != (provider, model_version):
             raise Refused("profile_model_mismatch")
-        if kind not in profile["actions"]:
+        if type(kind) is not str or kind not in validated.actions:
             raise Refused("profile_action_not_permitted")
-        if currency != profile["budgets"]["currency"]:
+        if currency != validated.currency:
             raise Refused("profile_currency_mismatch")
         if not _int(amount_minor, 1) or amount_minor > MAX_INT:
             raise Refused("amount_invalid")
-        if amount_minor > profile["budgets"]["max_effect_minor"]:
+        if amount_minor > validated.max_effect_minor:
             raise Refused("budget_max_effect_exceeded")
         if type(idempotency_key) is not str or not _ID.fullmatch(idempotency_key):
             raise Refused("idempotency_key_invalid")
@@ -290,10 +412,10 @@ class Authority:
                 if commit_guard is not None:
                     guarded.enter_context(commit_guard)
                 row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
-                                       (profile["profile_id"],)).fetchone()
+                                       (validated.profile_id,)).fetchone()
                 if row is None:
-                    self._db.execute("INSERT INTO profiles VALUES (?, ?)", (profile["profile_id"], digest))
-                elif row[0] != digest:
+                    self._db.execute("INSERT INTO profiles VALUES (?, ?)", (validated.profile_id, validated.digest))
+                elif row[0] != validated.digest:
                     raise Refused("profile_id_rebound")
                 if self._db.execute("SELECT 1 FROM charges WHERE idempotency_key=?",
                                     (idempotency_key,)).fetchone():
@@ -309,16 +431,17 @@ class Authority:
                     raise Refused("clock_invalid") from None
                 if type(now) is not int:
                     raise Refused("clock_invalid")
-                if now < profile["not_before"]:
+                if now < validated.not_before:
                     raise Refused("profile_not_yet_valid")
-                if now >= profile["expires_at"]:
+                if now >= validated.expires_at:
                     raise Refused("profile_expired")
-                spent = self._db.execute("SELECT COALESCE(SUM(amount_minor), 0) FROM charges"
-                                         " WHERE profile_id=?", (profile["profile_id"],)).fetchone()[0]
-                if spent + amount_minor > profile["budgets"]["total_minor"]:
+                row_spent = self._db.execute("SELECT spent_minor FROM profile_totals WHERE profile_id=?",
+                                             (validated.profile_id,)).fetchone()
+                spent = row_spent[0] if row_spent is not None else 0
+                if spent + amount_minor > validated.total_minor:
                     raise Refused("budget_total_exceeded")
                 self._db.execute("INSERT INTO charges VALUES (?, ?, ?)",
-                                 (idempotency_key, profile["profile_id"], amount_minor))
+                                 (idempotency_key, validated.profile_id, amount_minor))
                 self._db.execute("COMMIT")
             except BaseException as error:
                 failure = error
@@ -332,8 +455,8 @@ class Authority:
                 raise
         if failure is not None:  # only a guard whose exit swallowed it gets here: nothing was written
             raise failure
-        return {"profile_id": profile["profile_id"], "spent_minor": spent + amount_minor,
-                "remaining_minor": profile["budgets"]["total_minor"] - spent - amount_minor}
+        return {"profile_id": validated.profile_id, "spent_minor": spent + amount_minor,
+                "remaining_minor": validated.total_minor - spent - amount_minor}
 
     def close(self) -> None:
         with self._lock:

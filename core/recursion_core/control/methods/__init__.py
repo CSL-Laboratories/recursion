@@ -186,7 +186,6 @@ table, so nothing changes it while calls are served. A second handler for one na
 from __future__ import annotations
 
 import collections
-import copy
 import hashlib
 import json
 import re
@@ -194,14 +193,15 @@ import threading
 from collections.abc import Callable, Mapping
 
 from recursion_core.control._lazy_log import lazy_logger
+from ._fast import (
+    MAX_DEPTH, MAX_INT, _JCS_FAST, _SURROGATE, _copy_answer, _is_jcs_fast, _snap_jcs, _snapshot,
+)
 log = lazy_logger(__name__)
 
 BUILT_IN = ('run.start', 'run.status', 'run.list', 'run.stop', 'route.list', 'plugin.list')
 MANDATORY = (*BUILT_IN, 'methods.list')    # every daemon answers these; none can answer 'unsupported'
 TABLE_VERSION = '1.0-draft.10'              # of the published table these rows are
 INSTALL_TENANT = 'install'                 # the receipt namespace of a method whose target is the whole install
-MAX_INT = 2**53 - 1   # the largest whole number every reader of JSON numbers keeps exact
-MAX_DEPTH = 64        # of params, for the payload digest
 
 
 Row = collections.namedtuple('Row', ('scope', 'mutating', 'idempotency', 'beta', 'service'),
@@ -248,12 +248,9 @@ class NotAccepted(Exception):
 def _typed_answer(answer):
     """An answer the caller may see: a dict whose ``code`` is non-empty text. Anything else is not one."""
     code = answer.get('code') if isinstance(answer, dict) else None
-    if not isinstance(code, str) or not code:
-        return None
-    try:
-        return copy.deepcopy(answer)
-    except Exception:  # noqa: BLE001 - a refusal that cannot be copied is not an answer
-        return None
+    if not isinstance(code, str) or not code: return None
+    try: return _copy_answer(answer)
+    except Exception: return None  # noqa: BLE001 - a refusal that cannot be copied is not an answer
 
 
 class NoCanonicalText(ValueError):
@@ -264,28 +261,20 @@ class _Dispatch:
     """One dispatch that is running. ``command`` is the enclosing dispatch whose command transaction was open
     when this one began, or None; ``root`` is the outermost dispatch, whose admission every nested call shares."""
 
-    __slots__ = ('parent', 'command', 'root', 'callbacks', 'in_transaction', 'ended', 'active', 'succeeded',
-                 'sealed', 'lock')
+    __slots__ = ('parent', 'command', 'root', 'callbacks', 'in_transaction', 'ended', 'active', 'succeeded', 'sealed', 'lock')
 
     def __init__(self, parent) -> None:
-        self.parent = parent
-        self.command = _command_of(parent)
+        self.parent, self.command = parent, _command_of(parent)
         self.root = parent.root if parent is not None else self
         self.callbacks: list = []       # (the dispatch that registered it, fn), in the order of registration
-        self.in_transaction = False
-        self.ended = False
-        self.active = False             # its handler is running: only then may it register a callback
-        self.succeeded = False          # its handler returned an answer; set once, never by a failure
-        self.sealed = False             # its callback list is closed: what it holds is about to run, or never will
+        self.in_transaction = self.ended = self.active = self.succeeded = self.sealed = False
         self.lock = threading.Lock()    # of ``sealed`` and of appending to ``callbacks``
 
 
 def _command_of(scope):
     """The dispatch whose command transaction is open around ``scope``: itself, the one it is nested in, or None."""
-    if scope is None:
-        return None
-    if scope.in_transaction:
-        return scope
+    if scope is None: return None
+    if scope.in_transaction: return scope
     outer = scope.command
     return outer if outer is not None and outer.in_transaction else None
 
@@ -297,13 +286,10 @@ class Context:
 
     def __init__(self, principal, tx, closing, call, scope, owner) -> None:
         self.principal, self.tx, self.closing = principal, tx, closing
-        self._scope = scope             # the dispatch this context is the handler's view of
-        self._owner = owner             # the dispatch whose commit its callbacks wait for: the enclosing
-        self._call = call               # command when this is a read nested in one, else ``scope`` itself
+        self._scope, self._owner, self._call = scope, owner, call
 
     def after_commit(self, fn: Callable[[], object]) -> None:
-        if not callable(fn):
-            raise TypeError('after_commit takes a function of no arguments')
+        if not callable(fn): raise TypeError('after_commit takes a function of no arguments')
         if not self._scope.active:
             raise RuntimeError('after_commit is called by a running handler: not from a callback, and not after '
                                'the handler has returned')
@@ -326,15 +312,11 @@ _SHORT = {0x08: '\\b', 0x09: '\\t', 0x0A: '\\n', 0x0C: '\\f', 0x0D: '\\r', 0x22:
 def _number(number) -> str:
     """A number as ECMAScript writes it (RFC 8785, 3.2.2.3): 1.0 is 1, 1e-7 stays 1e-7, 1e21 is 1e+21."""
     if type(number) is int:
-        if not -MAX_INT <= number <= MAX_INT:
-            raise NoCanonicalText('integer')
+        if not -MAX_INT <= number <= MAX_INT: raise NoCanonicalText('integer')
         return str(number)
-    if number != number or number in (float('inf'), float('-inf')):
-        raise NoCanonicalText('number')
-    if number.is_integer() and not -MAX_INT <= number <= MAX_INT:
-        raise NoCanonicalText('integer')
-    if number == 0:
-        return '0'
+    if number != number or number in (float('inf'), float('-inf')): raise NoCanonicalText('number')
+    if number.is_integer() and not -MAX_INT <= number <= MAX_INT: raise NoCanonicalText('integer')
+    if number == 0: return '0'
     sign = '-' if number < 0 else ''
     mantissa, _, exponent = repr(abs(number)).partition('e')
     whole, _, fraction = mantissa.partition('.')
@@ -343,19 +325,14 @@ def _number(number) -> str:
     point -= len(digits) - len(stripped)
     digits = stripped.rstrip('0') or '0'
     count = len(digits)
-    if count <= point <= 21:
-        return sign + digits + '0' * (point - count)
-    if 0 < point <= 21:
-        return sign + digits[:point] + '.' + digits[point:]
-    if -6 < point <= 0:
-        return sign + '0.' + '0' * (-point) + digits
+    if count <= point <= 21: return sign + digits + '0' * (point - count)
+    if 0 < point <= 21: return sign + digits[:point] + '.' + digits[point:]
+    if -6 < point <= 0: return sign + '0.' + '0' * (-point) + digits
     power = point - 1
     tail = ('.' + digits[1:]) if count > 1 else ''
     return f"{sign}{digits[0]}{tail}e{'+' if power >= 0 else '-'}{abs(power)}"
 
 
-# A lone surrogate has no RFC 8785 text. Searched for only in text that is not ASCII (``str.isascii`` is O(1)).
-_SURROGATE = re.compile('[\ud800-\udfff]')
 # Built once: ``json.dumps`` builds a new encoder on every call that passes a non-default argument. With
 # ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape for
 # every other control, and every other character as itself (DEL, U+2028, U+2029 too). A test holds the two equal.
@@ -363,10 +340,8 @@ _TEXT = json.JSONEncoder(ensure_ascii=False)
 
 
 def _string(text: str) -> str:
-    if type(text) is not str:
-        return _string_by_character(text)
-    if not text.isascii() and _SURROGATE.search(text) is not None:
-        raise NoCanonicalText('surrogate')
+    if type(text) is not str: return _string_by_character(text)
+    if not text.isascii() and _SURROGATE.search(text) is not None: raise NoCanonicalText('surrogate')
     return _TEXT.encode(text)
 
 
@@ -375,8 +350,7 @@ def _string_by_character(text: str) -> str:
     out = ['"']
     for ch in text:
         point = ord(ch)
-        if 0xD800 <= point <= 0xDFFF:
-            raise NoCanonicalText('surrogate')
+        if 0xD800 <= point <= 0xDFFF: raise NoCanonicalText('surrogate')
         out.append(_SHORT.get(point) or ('\\u%04x' % point if point < 0x20 else ch))
     out.append('"')
     return ''.join(out)
@@ -384,27 +358,19 @@ def _string_by_character(text: str) -> str:
 
 def canonical_text(value, depth: int = 0) -> str:
     """``value`` as RFC 8785 writes it. ``NoCanonicalText`` (a ``ValueError``) for a value that has none."""
-    if depth > MAX_DEPTH:
-        raise NoCanonicalText('depth')
-    if value is None:
-        return 'null'
-    if value is True:
-        return 'true'
-    if value is False:
-        return 'false'
-    if type(value) in (int, float):
-        return _number(value)
-    if isinstance(value, str):
-        return _string(value)
+    if depth == 0 and 'sorted' not in globals() and _is_jcs_fast(value): return _JCS_FAST(value)
+    if depth > MAX_DEPTH: raise NoCanonicalText('depth')
+    if value is None: return 'null'
+    if value is True: return 'true'
+    if value is False: return 'false'
+    if type(value) in (int, float): return _number(value)
+    if isinstance(value, str): return _string(value)
     if isinstance(value, (list, tuple)):
         return '[' + ','.join(canonical_text(item, depth + 1) for item in value) + ']'
     if isinstance(value, dict):
-        if not all(isinstance(key, str) for key in value):
-            raise NoCanonicalText('key')
-        if all(type(key) is str and key.isascii() for key in value):
-            keys = sorted(value)  # ASCII text sorts the same by code point as by UTF-16 code unit
-        else:
-            keys = sorted(value, key=lambda key: key.encode('utf-16-be', 'surrogatepass'))
+        if not all(isinstance(key, str) for key in value): raise NoCanonicalText('key')
+        if all(type(key) is str and key.isascii() for key in value): keys = sorted(value)
+        else: keys = sorted(value, key=lambda key: key.encode('utf-16-be', 'surrogatepass'))
         return '{' + ','.join(_string(key) + ':' + canonical_text(value[key], depth + 1) for key in keys) + '}'
     raise NoCanonicalText('type')
 
@@ -413,20 +379,13 @@ def canonical_text(value, depth: int = 0) -> str:
 _COMMAND_ID = re.compile(r'[A-Za-z0-9._:-]{8,128}')
 
 
-def _snapshot(value):
-    if isinstance(value, Mapping):
-        return {key: _snapshot(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_snapshot(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_snapshot(item) for item in value)
-    return value
-
-
 def payload_digest(params: dict) -> str:
     """The digest a receipt keeps: of the params without the command id. ``ValueError`` when they have no text."""
-    text = canonical_text({key: value for key, value in params.items() if key != 'command_id'})
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+    if 'command_id' in params:
+        body = dict(params); body.pop('command_id', None)
+    else: body = params
+    return hashlib.sha256(canonical_text(body).encode('utf-8')).hexdigest()
+_DEFAULT_PAYLOAD_DIGEST = payload_digest
 
 
 # ------------------------------------------------------------------------------------------ the table
@@ -507,26 +466,20 @@ class MethodTable:
         self._registered = _EMPTY_REGISTERED          # registered(), cached until the next register()
         self._needs: dict[str, str] = {}             # method -> the service it needs
         self._tenant: dict[str, object] = {}         # command method -> its tenant_of, or INSTALL_TENANT
-        self._frozen = False
-        self.store = None                            # the event store's transaction helper, or None
+        self._frozen, self.store = False, None       # the event store's transaction helper, or None
         self.service_ready: Callable[[str], bool] = _always_ready
-        self.closing = Signal()
-        self._slots_lock = threading.Lock()
+        self.closing, self._slots_lock = Signal(), threading.Lock()
         self._slots: dict[tuple, list] = {}          # (tenant, method, command_id) -> [lock, waiters]
         self._active = threading.local()             # .scope: the dispatch running on this thread, or None
 
     # -- registration ----------------------------------------------------------------------------
     def register(self, name: str, handler: Callable, *, service: str | None = None, tenant=None) -> None:
-        if self._frozen:
-            raise MethodTableError(f'method {name!r}: the table is closed; register at composition')
+        if self._frozen: raise MethodTableError(f'method {name!r}: the table is closed; register at composition')
         if name in MANDATORY or (isinstance(name, str) and name.startswith('run.')):
             raise MethodTableError(f'method {name!r} is answered by the daemon itself and cannot be replaced')
-        if name not in METHODS:
-            raise MethodTableError(f'method {name!r} is not in the method table')
-        if name in self._handlers:
-            raise MethodTableError(f'method {name!r} already has a handler')
-        if not callable(handler):
-            raise MethodTableError(f'method {name!r}: the handler is not callable')
+        if name not in METHODS: raise MethodTableError(f'method {name!r} is not in the method table')
+        if name in self._handlers: raise MethodTableError(f'method {name!r} already has a handler')
+        if not callable(handler): raise MethodTableError(f'method {name!r}: the handler is not callable')
         if service is not None and not (isinstance(service, str) and service):
             raise MethodTableError(f'method {name!r}: service is a name')
         if service != METHODS[name].service:
@@ -536,8 +489,7 @@ class MethodTable:
                 raise MethodTableError(f'method {name!r} keeps a receipt: register it with tenant=, a function of '
                                        '(principal, params) or INSTALL_TENANT')
             self._tenant[name] = tenant
-        elif tenant is not None:
-            raise MethodTableError(f'method {name!r} keeps no receipt and takes no tenant')
+        elif tenant is not None: raise MethodTableError(f'method {name!r} keeps no receipt and takes no tenant')
         self._handlers[name] = handler; self._registered = None
         if service is not None: self._needs[name] = service
 
@@ -583,8 +535,7 @@ class MethodTable:
         scope = _Dispatch(parent)
 
         def nested(inner, inner_params=None):
-            if scope.root.ended:
-                return {'code': 'request_invalid', 'detail': 'dispatch_ended'}
+            if scope.root.ended: return {'code': 'request_invalid', 'detail': 'dispatch_ended'}
             inner_row = METHODS.get(inner) if isinstance(inner, str) else None
             if inner_row is not None and inner_row.idempotency == 'command_id':
                 return {'code': 'request_invalid', 'detail': 'nested_command'}
@@ -592,30 +543,24 @@ class MethodTable:
                 return {'code': 'request_invalid', 'detail': 'nested_effect'}
             # Params left out by ``ctx.call`` reach a method of this table as an empty mapping; any other value
             # goes on as it is. A built-in, or a name with no row, is the caller's to answer, as before.
-            if inner_params is None and inner_row is not None and inner not in BUILT_IN:
-                inner_params = {}
+            if inner_params is None and inner_row is not None and inner not in BUILT_IN: inner_params = {}
             # The scope travels with the call, whichever thread makes it, so that the dispatch it reaches is
             # nested in this one and a command -> read -> built-in chain keeps the command's restriction.
             before = getattr(self._active, 'scope', None)
             self._active.scope = scope
-            try:
-                return call(inner, inner_params)
-            finally:
-                self._active.scope = before
+            try: return call(inner, inner_params)
+            finally: self._active.scope = before
 
         self._active.scope = scope
         try:
-            if row.idempotency != 'command_id':
-                return self._read(method, params, principal, handler, nested, scope)
+            if row.idempotency != 'command_id': return self._read(method, params, principal, handler, nested, scope)
             return self._command(method, params, principal, handler, nested, scope)
         finally:
             self._active.scope = parent
-            if scope.root is scope:
-                scope.ended = True
+            if scope.root is scope: scope.ended = True
 
     def _read(self, method, params, principal, handler, nested, scope) -> dict:
-        if not isinstance(params, Mapping):
-            return {'code': 'request_invalid', 'detail': 'params'}
+        if not isinstance(params, Mapping): return {'code': 'request_invalid', 'detail': 'params'}
         enclosing = scope.command   # the command this read is nested in, whose transaction is open; or None
         owner = enclosing if enclosing is not None else scope
         ctx = Context(principal, None, self.closing, nested, scope, owner)
@@ -639,11 +584,9 @@ class MethodTable:
         finally:
             scope.active = False
             if enclosing is None:
-                with scope.lock:
-                    scope.sealed = True      # nothing joins this list from here on
+                with scope.lock: scope.sealed = True  # nothing joins this list from here on
         # A nested read's callbacks wait on the enclosing command's list until it commits.
-        if scope.callbacks:
-            answer = copy.deepcopy(answer)   # what the caller gets is not what a callback still holds
+        if scope.callbacks: answer = _copy_answer(answer)  # what the caller gets is not what a callback still holds
         self._run_callbacks(method, scope)
         return answer
 
@@ -656,8 +599,16 @@ class MethodTable:
             command_id = params.get('command_id')
             if not isinstance(command_id, str) or not _COMMAND_ID.fullmatch(command_id):
                 return {'code': 'request_invalid', 'detail': 'command_id'}
-            params = _snapshot(params)
-            digest = payload_digest(params)
+            if payload_digest is _DEFAULT_PAYLOAD_DIGEST and 'sorted' not in globals():
+                state = [True]
+                params = _snap_jcs(params, 0, state)
+                if state[0]:
+                    body = dict(params); body.pop('command_id', None)
+                    digest = hashlib.sha256(_JCS_FAST(body).encode('utf-8')).hexdigest()
+                else: digest = payload_digest(params)
+            else:
+                params = _snapshot(params)
+                digest = payload_digest(params)
         except Exception:  # A broken mapping or recursive payload cannot supply a stable command.
             return {'code': 'request_invalid', 'detail': 'params'}
         tenant = self._tenant[method]
@@ -682,36 +633,32 @@ class MethodTable:
             nonlocal stage, outcome, committed_answer
             try:
                 with store.transaction() as tx:
+                    serializes = getattr(tx, '_RECEIPT_SERIALIZES', False)
                     receipt = tx.receipt_get(tenant, method, command_id)
                     if receipt is not None:
                         kept_digest, kept_answer = receipt
-                        if kept_digest == digest:
-                            outcome = copy.deepcopy(kept_answer)     # a replay: no handler, no callback
-                            return
-                        outcome = {'code': 'conflict', 'detail': 'command_id_reused'}
+                        outcome = (kept_answer if serializes else _copy_answer(kept_answer)) if kept_digest == digest else {'code': 'conflict', 'detail': 'command_id_reused'}
                         return
                     # From here to the end of the transaction this dispatch is a command with its transaction
                     # open: nested calls are restricted, and nested reads' callbacks join this command's.
                     scope.in_transaction = True
                     ctx, stage = Context(principal, tx, self.closing, nested, scope, scope), 'handler'
                     scope.active = True
-                    try:
-                        answer = handler(ctx, params)
-                    finally:
-                        scope.active = False
+                    try: answer = handler(ctx, params)
+                    finally: scope.active = False
                     if not isinstance(answer, dict) or not isinstance(answer.get('code'), str):
                         raise TypeError(f'handler of {method} returned no answer')
                     # An owned snapshot: neither the handler's object nor the store's copy of it.
-                    committed_answer = copy.deepcopy(answer)
+                    committed_answer = _copy_answer(answer)
                     stage = 'store'
-                    tx.receipt_put(tenant, method, command_id, digest, copy.deepcopy(committed_answer))
+                    stored = committed_answer if serializes else _copy_answer(committed_answer)
+                    tx.receipt_put(tenant, method, command_id, digest, stored)
             except NotAccepted as refusal:
                 answer = _typed_answer(refusal.answer)
                 if answer is None:
                     log.error('command %s refused without a typed answer', method)
                     outcome = {'code': 'unavailable', 'detail': 'handler:NotAccepted'}
-                else:
-                    outcome = answer
+                else: outcome = answer
             except Exception as exc:  # noqa: BLE001 - rolled back by the store's own context manager
                 # Whatever failed (the handler, the receipt's write, the commit itself), nothing of this
                 # command is committed and no callback runs, the nested reads' included.
@@ -719,12 +666,10 @@ class MethodTable:
                 outcome = {'code': 'unavailable', 'detail': f'{stage}:{type(exc).__name__}'}
             finally:
                 scope.in_transaction = False
-                with scope.lock:
-                    scope.sealed = True      # committed or rolled back: no callback joins this command any more
+                with scope.lock: scope.sealed = True  # committed or rolled back: no callback joins any more
 
         self._with_slot(key, run_command)
-        if outcome is not None:
-            return outcome
+        if outcome is not None: return outcome
         # Committed, and the slot is released: callbacks run outside every lock of the dispatcher, the ones
         # nested reads registered among them, in the order they were registered.
         scope.succeeded = True
@@ -736,10 +681,8 @@ class MethodTable:
         dispatch succeeded, and every dispatch between it and ``owner``. The list is sealed, so it is whole."""
         for registrant, fn in list(owner.callbacks):
             current = registrant
-            while current is not owner and current is not None and current.succeeded:
-                current = current.parent
-            if current is not owner or not owner.succeeded:
-                continue                     # its own dispatch, or one around it, did not succeed
+            while current is not owner and current is not None and current.succeeded: current = current.parent
+            if current is not owner or not owner.succeeded: continue
             try: fn()
             except Exception as exc:  # noqa: BLE001 - the receipt is committed; a later callback still runs
                 log.error('an after-commit callback of %s failed (%s)', method, type(exc).__name__)

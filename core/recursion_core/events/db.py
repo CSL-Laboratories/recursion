@@ -395,23 +395,61 @@ _LANE = re.compile(r'[a-z][a-z0-9_]{0,31}')
 
 
 def _check_value(value, depth: int = 0) -> None:
-    if depth > MAX_DEPTH:
-        raise ValueError('value_too_deep')
-    if value is None or isinstance(value, (bool, int, str)):
-        return
-    if isinstance(value, float):
-        return                      # a value that is not finite is refused by the serialiser
+    if depth > MAX_DEPTH: raise ValueError('value_too_deep')
+    if value is None or isinstance(value, (bool, int, str, float)): return
     if isinstance(value, dict):
         for key, inner in value.items():
-            if not isinstance(key, str):
-                raise TypeError('an object key is text')
+            if not isinstance(key, str): raise TypeError('an object key is text')
             _check_value(inner, depth + 1)
         return
     if isinstance(value, list):
-        for inner in value:
-            _check_value(inner, depth + 1)
+        for inner in value: _check_value(inner, depth + 1)
         return
     raise TypeError(f'not a JSON value: {type(value).__name__}')
+
+
+_NONFINITE = (float('inf'), float('-inf'))
+_FALLBACK = object()
+_SCALARS = frozenset((str, bool, type(None)))
+
+
+def _clone_checked(value, depth: int = 0):
+    if depth > MAX_DEPTH: raise ValueError('value_too_deep')
+    kind = type(value)
+    if kind in _SCALARS or (kind is int and (value.bit_length() <= 2120 or str(value))): return value
+    if kind is float:
+        if value != value or value in _NONFINITE:
+            raise ValueError('Out of range float values are not JSON compliant')
+        return value
+    if kind is dict:
+        if not value: return {}
+        nd = depth + 1
+        if nd > MAX_DEPTH: raise ValueError('value_too_deep')
+        out = {}
+        for key, inner in value.items():
+            if type(key) is not str:
+                if not isinstance(key, str): raise TypeError('an object key is text')
+                return _FALLBACK
+            if type(inner) in _SCALARS or (type(inner) is int and inner.bit_length() <= 2120): out[key] = inner
+            else:
+                cloned = _clone_checked(inner, nd)
+                if cloned is _FALLBACK: return _FALLBACK
+                out[key] = cloned
+        return out
+    if kind is list:
+        if not value: return []
+        nd = depth + 1
+        if nd > MAX_DEPTH: raise ValueError('value_too_deep')
+        out = []
+        for inner in value:
+            if type(inner) in _SCALARS or (type(inner) is int and inner.bit_length() <= 2120): out.append(inner)
+            else:
+                cloned = _clone_checked(inner, nd)
+                if cloned is _FALLBACK: return _FALLBACK
+                out.append(cloned)
+        return out
+    if isinstance(value, (bool, int, float, str, dict, list)): return _FALLBACK
+    raise TypeError(f'not a JSON value: {kind.__name__}')
 
 
 def _wire(value) -> str:
@@ -424,8 +462,10 @@ def _wire(value) -> str:
     return _dumps(value)
 
 
+_DEFAULT_WIRE = _wire
 # Only the options are shared. Each encode builds its own circular-reference markers.
 _ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+_TS_CACHE = (None, '')
 
 
 def _dumps(value) -> str:
@@ -434,8 +474,13 @@ def _dumps(value) -> str:
 
 
 def _timestamp(seconds: float) -> str:
-    whole = int(seconds * 1000)
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(whole // 1000)) + '.%03dZ' % (whole % 1000)
+    global _TS_CACHE
+    sec, ms = divmod(int(seconds * 1000), 1000)
+    cached_sec, prefix = _TS_CACHE
+    if sec != cached_sec:
+        prefix = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(sec))
+        _TS_CACHE = (sec, prefix)
+    return f'{prefix}.{ms:03d}Z'
 
 
 # The envelope rules of event.v1 (EVENT_SCHEMA): the type list, and per type the sources it allows, the trust
@@ -473,52 +518,45 @@ _TYPE_RULES = {
 }
 _REQUIRED = ('session_id', 'run_id', 'turn_id', 'type', 'source', 'trust', 'payload')
 _OPTIONAL = ('causation_id', 'correlation_id', 'command_id')
+_ALLOWED_FIELDS = frozenset(_REQUIRED) | frozenset(_OPTIONAL)
+_SOURCES = frozenset(('core', 'engine', 'plugin', 'client'))
+_TRUSTS = frozenset(('trusted', 'untrusted'))
+_OPT_RULES = (('causation_id', _TOKEN), ('correlation_id', _TOKEN), ('command_id', _COMMAND_ID))
 
 
 def _envelope(event) -> dict:
     """The event as it will be stored, less ``seq`` and ``time``; ValueError or TypeError when it breaks a rule
     of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
-    if not isinstance(event, dict):
-        raise TypeError('an event is an object')
+    if not isinstance(event, dict): raise TypeError('an event is an object')
     event = dict.copy(event)
-    for key in ('seq', 'time'):
-        if key in event:
-            raise ValueError(f'assigned_by_the_store:{key}')
-    unknown = set(event) - set(_REQUIRED) - set(_OPTIONAL)
-    if unknown:
-        raise ValueError(f'unknown_field:{sorted(unknown)[0]}')
-    missing = [key for key in _REQUIRED if key not in event]
-    if missing:
-        raise ValueError(f'missing_field:{missing[0]}')
+    if 'seq' in event: raise ValueError('assigned_by_the_store:seq')
+    if 'time' in event: raise ValueError('assigned_by_the_store:time')
+    unknown = event.keys() - _ALLOWED_FIELDS
+    if unknown: raise ValueError(f'unknown_field:{sorted(unknown)[0]}')
+    for key in _REQUIRED:
+        if key not in event: raise ValueError(f'missing_field:{key}')
     log, run, turn = event['session_id'], event['run_id'], event['turn_id']
-    if not isinstance(log, str) or not _LOG_ID.fullmatch(log):
-        raise ValueError('session_id_not_a_log_id')
-    if run is not None and (not isinstance(run, str) or not _RUN_ID.fullmatch(run)):
-        raise ValueError('run_id_invalid')
-    if turn is not None and (not isinstance(turn, str) or not _TURN_ID.fullmatch(turn)):
-        raise ValueError('turn_id_invalid')
+    if not isinstance(log, str) or not _LOG_ID.fullmatch(log): raise ValueError('session_id_not_a_log_id')
+    if run is not None and (not isinstance(run, str) or not _RUN_ID.fullmatch(run)): raise ValueError('run_id_invalid')
+    if turn is not None and (not isinstance(turn, str) or not _TURN_ID.fullmatch(turn)): raise ValueError('turn_id_invalid')
     kind, source, trust = event['type'], event['source'], event['trust']
-    if kind not in EVENT_TYPES:
-        raise ValueError('type_unknown')
-    if source not in ('core', 'engine', 'plugin', 'client'):
-        raise ValueError('source_unknown')
-    if trust not in ('trusted', 'untrusted'):
-        raise ValueError('trust_unknown')
-    if source in ('engine', 'plugin') and trust != 'untrusted':
-        raise ValueError('engine_or_plugin_content_is_untrusted')
+    if not isinstance(kind, str) or kind not in EVENT_TYPES: raise ValueError('type_unknown')
+    if not isinstance(source, str) or source not in _SOURCES: raise ValueError('source_unknown')
+    if not isinstance(trust, str) or trust not in _TRUSTS: raise ValueError('trust_unknown')
+    if source in ('engine', 'plugin') and trust != 'untrusted': raise ValueError('engine_or_plugin_content_is_untrusted')
     sources, required_trust, ids = _TYPE_RULES.get(kind, (None, None, ()))
-    if sources is not None and source not in sources:
-        raise ValueError(f'source_not_allowed_for:{kind}')
-    if required_trust is not None and trust != required_trust:
-        raise ValueError(f'trust_not_allowed_for:{kind}')
+    if sources is not None and source not in sources: raise ValueError(f'source_not_allowed_for:{kind}')
+    if required_trust is not None and trust != required_trust: raise ValueError(f'trust_not_allowed_for:{kind}')
     for key in ids:
-        if event[key] is None:
-            raise ValueError(f'{key}_required_for:{kind}')
-    if not isinstance(event['payload'], dict):
-        raise TypeError('a payload is an object')
-    for key, pattern in (('causation_id', _TOKEN), ('correlation_id', _TOKEN), ('command_id', _COMMAND_ID)):
-        if key in event and (not isinstance(event[key], str) or not pattern.fullmatch(event[key])):
-            raise ValueError(f'{key}_invalid')
+        if event[key] is None: raise ValueError(f'{key}_required_for:{kind}')
+    if not isinstance(event['payload'], dict): raise TypeError('a payload is an object')
+    if len(event) > 7:
+        for key, pattern in _OPT_RULES:
+            if key in event and (not isinstance(event[key], str) or not pattern.fullmatch(event[key])):
+                raise ValueError(f'{key}_invalid')
+    if _wire is _DEFAULT_WIRE:
+        cloned = _clone_checked(event)
+        if cloned is not _FALLBACK: return cloned
     return json.loads(_wire(event))          # an owned copy, checked as a stored value
 
 
@@ -544,31 +582,24 @@ def _fatal(exc: BaseException) -> bool:
 class Transaction:
     """One open transaction. Only the thread that opened it may use it, and only until it exits."""
 
-    __slots__ = ('_store', '_owner', '_active', '_events')
+    _RECEIPT_SERIALIZES = True
+    __slots__ = ('_store', '_owner', '_active', '_events', '_seq')
 
     def __init__(self, store: 'EventStore') -> None:
-        self._store = store
-        self._owner = threading.get_ident()
-        self._active = True
-        self._events: list = []
+        self._store, self._owner, self._active, self._events, self._seq = store, threading.get_ident(), True, [], {}
 
     def _use(self) -> None:
-        if not self._active or threading.get_ident() != self._owner:
-            raise StoreError('transaction_not_active_for_caller')
-        if self._store._failed is not None:
-            raise StoreError('store_failed')
+        if not self._active or threading.get_ident() != self._owner: raise StoreError('transaction_not_active_for_caller')
+        if self._store._failed is not None: raise StoreError('store_failed')
 
     def _run(self, sql: str, params=()) -> list:
         """Run one statement and fetch ALL its rows inside the same handler: SQLite can find corruption or an I/O
         error while it steps through rows, after the statement began, and that must fail the store too."""
         conn = self._store._conn
-        if not conn.in_transaction:          # SQLite ended it on its own: nothing more may be written
-            raise StoreError('transaction_aborted')
-        try:
-            return conn.execute(sql, params).fetchall()
+        if not conn.in_transaction: raise StoreError('transaction_aborted')
+        try: return conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
-            if _fatal(exc):
-                self._store._fail(exc)
+            if _fatal(exc): self._store._fail(exc)
             raise
 
     def append(self, event) -> int:
@@ -578,7 +609,10 @@ class Transaction:
         self._use()
         record = _envelope(event)
         log = record['session_id']
-        (highest,), = self._run('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?', (log,))
+        self._store._clear_auth()
+        highest = self._seq.get(log)
+        if highest is None:
+            (highest,), = self._run('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?', (log,))
         seq = highest + 1
         record['seq'] = seq
         record['time'] = _timestamp(self._store._clock())
@@ -586,6 +620,7 @@ class Transaction:
         # ASCII time: the check is not walked again, and the text is _wire's own (the same _dumps).
         text = _dumps(record)
         self._run('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, seq, text))
+        self._seq[log] = seq
         self._events.append(text)
         return seq
 
@@ -593,6 +628,7 @@ class Transaction:
         """None, or ``Receipt(payload_digest, answer)``; the answer is the caller's own copy."""
         self._use()
         _receipt_key(tenant, method, command_id)
+        self._store._clear_auth()
         rows = self._run('SELECT payload_digest, answer FROM receipts WHERE tenant = ? AND method = ? AND command_id = ?',
                          (tenant, method, command_id))
         return None if not rows else Receipt(rows[0][0], json.loads(rows[0][1]))
@@ -604,6 +640,7 @@ class Transaction:
         if not isinstance(payload_digest, str) or not _DIGEST.fullmatch(payload_digest):
             raise TypeError('a payload digest is SHA-256 as 64 lower-case hex digits')
         text = _wire(answer)
+        self._store._clear_auth()
         try:
             self._run('INSERT INTO receipts (tenant, method, command_id, payload_digest, answer) VALUES (?, ?, ?, ?, ?)',
                       (tenant, method, command_id, payload_digest, text))
@@ -614,14 +651,10 @@ class Transaction:
         """One statement on tables a lane declared: rows read, inserted, updated or deleted, and nothing else
         (no helper table, no schema change, no pragma, no attach, no transaction control). Returns the rows."""
         self._use()
-        if not isinstance(sql, str):
-            raise TypeError('sql is text')
-        conn = self._store._conn
-        conn.set_authorizer(self._store._lane_tables_only)
-        try:
-            return self._run(sql, params)
-        finally:
-            conn.set_authorizer(None)
+        if not isinstance(sql, str): raise TypeError('sql is text')
+        self._store._enter_lane()
+        try: return self._run(sql, params)
+        finally: self._store._in_lane = False
 
 
 class _Opening:
@@ -670,10 +703,10 @@ class _Reader:
     reader goes, and ``release`` closes the connection, so a short-lived thread leaves no connection and no
     descriptor behind."""
 
-    __slots__ = ('conn', 'busy', 'release', '__weakref__')
+    __slots__ = ('conn', 'busy', 'lock', 'release', '__weakref__')
 
     def __init__(self, conn) -> None:
-        self.conn, self.busy = conn, False
+        self.conn, self.busy, self.lock = conn, False, threading.Lock()
         self.release = weakref.finalize(self, _close_reader, conn)
         self.release.atexit = False
 
@@ -743,6 +776,7 @@ class EventStore:
         self._readers = threading.local()
         self._reader_conns: list = []                          # a weak reference to each reader, for close()
         self._sqlite_identity = None
+        self._auth_conn, self._auth_dirty, self._in_lane = None, False, False
 
     @staticmethod
     def _private(info, code: str) -> None:
@@ -900,12 +934,9 @@ class EventStore:
         with self._guard:
             probes = tuple(self._probes)
         for name, probe in probes:
-            try:
-                held = probe()
-            except Exception as exc:
-                raise LockOrderError(f'lock_order:{name}') from exc
-            if held:
-                raise LockOrderError(f'lock_order:{name}')
+            try: held = probe()
+            except Exception as exc: raise LockOrderError(f'lock_order:{name}') from exc
+            if held: raise LockOrderError(f'lock_order:{name}')
 
     # -- the transaction
 
@@ -915,8 +946,7 @@ class EventStore:
 
     @staticmethod
     def _rank(priority) -> int:
-        if type(priority) is not str or priority not in PRIORITIES:
-            raise TypeError('priority')
+        if type(priority) is not str or priority not in PRIORITIES: raise TypeError('priority')
         return PRIORITIES.index(priority)
 
     def _admit(self, rank: int) -> None:
@@ -950,16 +980,13 @@ class EventStore:
             raise
 
     def _begin(self, rank: int = 1) -> Transaction:
-        if in_transaction():
-            raise StoreError('nested_transaction')
+        if in_transaction(): raise StoreError('nested_transaction')
         self._check_lock_order()
         self._admit(rank)
         try:
             with self._guard:
-                if self._closed:
-                    raise StoreError('store_closed')
-                if self._failed is not None:
-                    raise StoreError('store_failed')
+                if self._closed: raise StoreError('store_closed')
+                if self._failed is not None: raise StoreError('store_failed')
                 self._open_count += 1
             try:
                 self._statement('BEGIN IMMEDIATE')
@@ -970,11 +997,9 @@ class EventStore:
                 # Whatever ended the opening after BEGIN, an interruption included: roll back what the connection
                 # holds open, so that the next owner does not find this transaction still in it.
                 _HELD.store = None
-                try:
-                    self._rollback(counted=False)
+                try: self._rollback(counted=False)
                 finally:
-                    with self._guard:           # given back even when the rollback itself is interrupted
-                        self._open_count -= 1
+                    with self._guard: self._open_count -= 1  # given back even when the rollback itself is interrupted
                 raise
         except BaseException:
             self._lock.release()
@@ -983,30 +1008,24 @@ class EventStore:
     def _end(self, tx: Transaction, error) -> None:
         committed = False
         try:
-            if error is None:
-                self._commit(tx)
-                committed = True
-            else:
-                self._rollback()
+            if error is None: self._commit(tx); committed = True
+            else: self._rollback()
         finally:
             tx._active = False
             _HELD.store = None
-            with self._guard:
-                self._open_count -= 1
+            with self._guard: self._open_count -= 1
             self._lock.release()
-        if committed:
-            self._publish()
+        if committed: self._publish()
 
     def _before_commit(self) -> None:
         """Where the fake can be told to fail a commit before anything is published."""
 
     def _commit(self, tx: Transaction) -> None:
         try:
-            if self._failed is not None:
-                raise StoreError('store_failed')
-            if not self._conn.in_transaction:   # SQLite ended it on its own: there is nothing to commit
-                raise StoreError('transaction_aborted')
+            if self._failed is not None: raise StoreError('store_failed')
+            if not self._conn.in_transaction: raise StoreError('transaction_aborted')
             self._before_commit()
+            self._clear_auth()
         except BaseException:
             self._rollback()
             raise
@@ -1015,35 +1034,30 @@ class EventStore:
         except BaseException as exc:
             self._fail(exc, 'commit_outcome_unknown')
             with contextlib.suppress(Exception):
-                if self._conn.in_transaction:
-                    self._conn.execute('ROLLBACK')
-            if not isinstance(exc, Exception):
-                raise                           # an interruption stays itself; the store is failed all the same
+                if self._conn.in_transaction: self._conn.execute('ROLLBACK')
+            if not isinstance(exc, Exception): raise
             raise CommitUnknown('commit_outcome_unknown') from exc
         self._commits += 1
         if tx._events:
-            with self._publish_guard:
-                self._pending.append(tuple(tx._events))
+            with self._publish_guard: self._pending.append(tuple(tx._events))
 
     def _rollback(self, counted: bool = True) -> None:
-        if counted:
-            self._rollbacks += 1
+        if counted: self._rollbacks += 1
         try:
-            if self._conn.in_transaction:
-                self._conn.execute('ROLLBACK')
+            self._clear_auth()
+            if self._conn.in_transaction: self._conn.execute('ROLLBACK')
         except sqlite3.Error as exc:
             self._fail(exc, 'rollback_failed')
         except BaseException as exc:            # an interruption during the rollback: it may not have run
             fatal_retry = False
             try:
-                if self._conn.in_transaction:
-                    self._conn.execute('ROLLBACK')
+                self._clear_auth()
+                if self._conn.in_transaction: self._conn.execute('ROLLBACK')
             except BaseException as retry:      # noqa: BLE001 - the first interruption is the one raised
                 fatal_retry = _fatal(retry)
             # A fatal error can arrive after SQLite has already ended the transaction. The page cache is then
             # not to be trusted, so the store fails even though in_transaction is already false.
-            if self._conn.in_transaction or fatal_retry:
-                self._fail(exc, 'rollback_failed')
+            if self._conn.in_transaction or fatal_retry: self._fail(exc, 'rollback_failed')
             raise
 
     def _statement(self, sql: str) -> None:
@@ -1051,11 +1065,10 @@ class EventStore:
 
     def _query(self, sql: str, params=()) -> list:
         """The helper's own statement, outside a lane's transaction: every row fetched under the fatal rule."""
-        try:
-            return self._conn.execute(sql, params).fetchall()
+        self._clear_auth()
+        try: return self._conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
-            if _fatal(exc):
-                self._fail(exc)
+            if _fatal(exc): self._fail(exc)
             raise
 
     def _fail(self, exc: BaseException, why: str | None = None) -> None:
@@ -1063,6 +1076,24 @@ class EventStore:
             if self._failed is None:
                 self._failed = why or getattr(exc, 'sqlite_errorname', None) or type(exc).__name__
         __getattr__('LOG').error('event store failed (%s): %s', self._failed, exc)
+
+    def _enter_lane(self) -> None:
+        conn = self._conn
+        if self._auth_conn is not conn or self._auth_dirty:
+            conn.set_authorizer(self._lane_auth)
+            self._auth_conn, self._auth_dirty = conn, False
+        self._in_lane = True
+
+    def _clear_auth(self) -> None:
+        if self._auth_conn is not None:
+            self._auth_conn.set_authorizer(None)
+            self._auth_conn, self._auth_dirty = None, False
+
+    def _lane_auth(self, action, first, second, database, source) -> int:
+        if not self._in_lane:
+            self._auth_dirty = True
+            return sqlite3.SQLITE_OK
+        return self._lane_tables_only(action, first, second, database, source)
 
     def _lane_tables_only(self, action, first, second, database, source) -> int:
         if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
@@ -1156,22 +1187,24 @@ class EventStore:
             began = False
             try:
                 self._statement('BEGIN IMMEDIATE')
-                began = True
-                outcomes = []
+                began, outcomes, seq_cache = True, [], {}
                 for item in group:
                     seqs = []
                     for record in item.records:
                         record = dict(record)
                         log = record['session_id']
-                        (highest,), = self._query('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?',
-                                                  (log,))
-                        record['seq'] = highest + 1
+                        highest = seq_cache.get(log)
+                        if highest is None:
+                            (highest,), = self._query('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?',
+                                                      (log,))
+                        seq = highest + 1
+                        record['seq'] = seq
                         record['time'] = _timestamp(self._clock())
                         text = _dumps(record)
-                        self._query('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)',
-                                    (log, highest + 1, text))
+                        self._query('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, seq, text))
+                        seq_cache[log] = seq
                         tx._events.append(text)
-                        seqs.append(highest + 1)
+                        seqs.append(seq)
                     outcomes.append(tuple(seqs))
             except BaseException:
                 self._rollback(counted=began)
@@ -1216,18 +1249,14 @@ class EventStore:
         connection (``mode=ro``, ``PRAGMA query_only=ON``). In WAL mode it never waits for the writer and never
         sees an open transaction's rows. Refused inside a transaction of this thread (``read_in_transaction``:
         use tx.execute there), on a closed store (``store_closed``) and on a failed one (``store_failed``)."""
-        if not isinstance(sql, str):
-            raise TypeError('sql is text')
-        if in_transaction():
-            raise StoreError('read_in_transaction')
+        if not isinstance(sql, str): raise TypeError('sql is text')
+        if in_transaction(): raise StoreError('read_in_transaction')
         slot = getattr(self._readers, 'slot', None)
         if slot is None:
             self._refuse_closed_or_failed()
-            try:
-                slot = _Reader(self._reader_connect())
+            try: slot = _Reader(self._reader_connect())
             except sqlite3.Error as exc:        # _reader_connect has let its connection go already
-                if _fatal(exc):
-                    self._fail(exc)
+                if _fatal(exc): self._fail(exc)
                 raise
             with self._guard:
                 closed = self._closed
@@ -1238,44 +1267,37 @@ class EventStore:
                 slot.release()
                 raise StoreError('store_closed')
             self._readers.slot = slot
-        with self._guard:
-            if self._closed or slot.conn is None:
-                raise StoreError('store_closed')
-            if self._failed is not None:
-                raise StoreError('store_failed')
+        with slot.lock:
+            if self._closed or slot.conn is None: raise StoreError('store_closed')
+            if self._failed is not None: raise StoreError('store_failed')
+            conn = slot.conn
             slot.busy = True
-        try:
-            return slot.conn.execute(sql, params).fetchall()
+        try: return conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:            # found as the statement began or while its rows were fetched
-            if _fatal(exc):
-                self._fail(exc)                 # takes the guard: never called while it is held
+            if _fatal(exc): self._fail(exc)     # takes the guard: never called while it is held
             raise
         finally:
-            with self._guard:
+            with slot.lock:
                 slot.busy = False
                 gone = self._closed and slot.conn is not None
-                if gone:
-                    self._reader_conns = [ref for ref in self._reader_conns if ref() not in (None, slot)]
+                if gone: slot.conn = None
             if gone:                            # a reader busy at close() is closed by its own thread
                 slot.release()
-                slot.conn = None
+                with self._guard:
+                    self._reader_conns = [ref for ref in self._reader_conns if ref() not in (None, slot)]
 
     def _refuse_closed_or_failed(self) -> None:
         with self._guard:
-            if self._closed:
-                raise StoreError('store_closed')
-            if self._failed is not None:
-                raise StoreError('store_failed')
+            if self._closed: raise StoreError('store_closed')
+            if self._failed is not None: raise StoreError('store_failed')
 
     def _reader_connect(self):
-        if self._CHECK_SQLITE_WAL_BUG:
-            _refuse_sqlite_wal_bug()
+        if self._CHECK_SQLITE_WAL_BUG: _refuse_sqlite_wal_bug()
         conn = sqlite3.connect(_reader_uri(self._reader_path), uri=True, isolation_level=None, check_same_thread=False,
                                timeout=_READ_TIMEOUT_S)
         try:
             conn.execute('PRAGMA query_only=ON')
-            if conn.execute('PRAGMA query_only').fetchone()[0] != 1:
-                raise StoreError('reader_not_read_only')
+            if conn.execute('PRAGMA query_only').fetchone()[0] != 1: raise StoreError('reader_not_read_only')
             conn.set_authorizer(self._read_rule)
         except BaseException:
             conn.close()
@@ -1283,10 +1305,8 @@ class EventStore:
         return conn
 
     def _read_rule(self, action, first, second, database, source) -> int:
-        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
-            return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_READ and (first == 'event_log' or first in self._lane_tables):
-            return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE): return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ and (first == 'event_log' or first in self._lane_tables): return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
     # -- after the commit
@@ -1298,11 +1318,9 @@ class EventStore:
         raises (``asyncio.CancelledError`` included) except an interruption (KeyboardInterrupt, SystemExit). An
         interruption is raised to the thread that delivers; the rest of that batch is not delivered, and the
         batches still queued go out with the next commit. Returns a function that unsubscribes."""
-        if not callable(fn):
-            raise TypeError('a subscriber is a function of one argument')
+        if not callable(fn): raise TypeError('a subscriber is a function of one argument')
         entry = (object(), fn)       # a registration of its own: the same function may subscribe twice
-        with self._publish_guard:
-            self._subscribers.append(entry)
+        with self._publish_guard: self._subscribers.append(entry)
 
         def unsubscribe() -> None:
             """Remove THIS registration (by identity, not by equality); a second call does nothing."""
@@ -1315,27 +1333,21 @@ class EventStore:
         thread is delivering is delivered by that thread, so the caller of a commit may return before its
         subscribers have run. A subscriber may open a transaction of its own: no lock of the helper is held."""
         with self._publish_guard:
-            if self._publishing:
-                return
+            if self._publishing: return
             self._publishing = True
         try:
             while True:
                 with self._publish_guard:
-                    if not self._pending:
-                        self._publishing = False
-                        return
+                    if not self._pending: self._publishing = False; return
                     batch = self._pending.popleft()
                     subscribers = [entry[1] for entry in self._subscribers]
                 for fn in subscribers:
-                    try:
-                        fn(tuple(json.loads(text) for text in batch))
-                    except (KeyboardInterrupt, SystemExit):
-                        raise
+                    try: fn(tuple(json.loads(text) for text in batch))
+                    except (KeyboardInterrupt, SystemExit): raise
                     except BaseException:    # noqa: BLE001 - a subscriber's failure is its own, CancelledError too
                         with contextlib.suppress(Exception): __getattr__('LOG').exception('an event-store subscriber failed')
         except BaseException:
-            with self._publish_guard:
-                self._publishing = False
+            with self._publish_guard: self._publishing = False
             raise
 
     # -- tables of the lanes
@@ -1349,25 +1361,18 @@ class EventStore:
             raise TypeError('a lane is named by lower-case letters, digits and _')
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise TypeError('a declaration has a version: a whole number from 1')
-        if not isinstance(ddl, str) or not ddl.strip():
-            raise TypeError('a declaration is SQL text')
-        if in_transaction():
-            raise StoreError('nested_transaction')
+        if not isinstance(ddl, str) or not ddl.strip(): raise TypeError('a declaration is SQL text')
+        if in_transaction(): raise StoreError('nested_transaction')
         self._check_lock_order()
         digest = hashlib.sha256(ddl.encode('utf-8')).hexdigest()
         with self._lock:
             with self._guard:
-                if self._closed:
-                    raise StoreError('store_closed')
-                if self._failed is not None:
-                    raise StoreError('store_failed')
-                if lane in self._declared:
-                    raise StoreError('declared_once')
+                if self._closed: raise StoreError('store_closed')
+                if self._failed is not None: raise StoreError('store_failed')
+                if lane in self._declared: raise StoreError('declared_once')
             _HELD.store = self
-            try:
-                tables = self._declare(lane, version, ddl, digest)
-            finally:
-                _HELD.store = None
+            try: tables = self._declare(lane, version, ddl, digest)
+            finally: _HELD.store = None
             self._declared[lane] = tables
             self._lane_tables |= tables
 
@@ -1375,52 +1380,43 @@ class EventStore:
         conn = self._conn
         rows = self._query('SELECT version, ddl_sha256, tables FROM lane_tables WHERE lane = ?', (lane,))
         if rows:
-            if (rows[0][0], rows[0][1]) != (version, digest):
-                raise StoreError('declaration_changed')
+            if (rows[0][0], rows[0][1]) != (version, digest): raise StoreError('declaration_changed')
             return frozenset(json.loads(rows[0][2]))
         taken = {name for (name,) in self._query("SELECT name FROM sqlite_master")}
         rules = _DeclarationRules(taken, lane + '_')
         try:
             self._statement('BEGIN IMMEDIATE')  # inside: an interruption right after it is rolled back below
             for statement in _statements(ddl):
-                if not _has_sql(statement):
-                    continue                    # a comment or blank text after the last statement
+                if not _has_sql(statement): continue  # a comment or blank text after the last statement
                 (before,), = conn.execute('SELECT count(*) FROM sqlite_master').fetchall()
                 conn.set_authorizer(rules)
-                try:
-                    conn.execute(statement)
+                try: conn.execute(statement)
                 finally:
                     conn.set_authorizer(None)
+                    self._auth_conn = None
                 (after,), = conn.execute('SELECT count(*) FROM sqlite_master').fetchall()
-                if after == before:             # CREATE ... IF NOT EXISTS on a name that exists, or a bare SELECT
-                    raise StoreError('declaration_statement_made_nothing')
+                if after == before: raise StoreError('declaration_statement_made_nothing')
             added = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()} - taken
-            if not added:
-                raise StoreError('declaration_made_no_table')
+            if not added: raise StoreError('declaration_made_no_table')
             # CREATE TABLE ... AS SELECT makes rows without an INSERT the authorizer could refuse: a declaration
             # declares, so every table it made must be empty.
             for table in sorted(added):
                 quoted = '"' + table.replace('"', '""') + '"'
-                if conn.execute(f'SELECT 1 FROM {quoted} LIMIT 1').fetchall():
-                    raise StoreError('declaration_wrote_rows')
+                if conn.execute(f'SELECT 1 FROM {quoted} LIMIT 1').fetchall(): raise StoreError('declaration_wrote_rows')
             conn.execute('INSERT INTO lane_tables (lane, version, ddl_sha256, tables) VALUES (?, ?, ?, ?)',
                          (lane, version, digest, json.dumps(sorted(added))))
         except BaseException as exc:
-            if _fatal(exc):
-                self._fail(exc)
+            if _fatal(exc): self._fail(exc)
             self._rollback(counted=False)       # a declaration is not a transaction of the counts
             if rules.misnamed and isinstance(exc, sqlite3.DatabaseError):
                 raise StoreError(f'table_not_named_for_lane:{rules.misnamed[0]}') from exc
             raise
-        try:
-            conn.execute('COMMIT')
+        try: conn.execute('COMMIT')
         except BaseException as exc:
             self._fail(exc, 'commit_outcome_unknown')
             with contextlib.suppress(Exception):
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
-            if not isinstance(exc, Exception):
-                raise                           # an interruption stays itself; the store is failed all the same
+                if conn.in_transaction: conn.execute('ROLLBACK')
+            if not isinstance(exc, Exception): raise
             raise CommitUnknown('commit_outcome_unknown') from exc
         return frozenset(added)
 
@@ -1431,22 +1427,24 @@ class EventStore:
         waited for its turn while the store closed is refused (``store_closed``) when its turn comes. A second
         close does nothing."""
         with self._guard:
-            if self._open_count:
-                raise StoreError('transactions_active')
-            if self._closed:
-                return
+            if self._open_count: raise StoreError('transactions_active')
+            if self._closed: return
             self._closed = True
         with self._lock:              # a thread between taking the lock and reading "closed" finishes first
             if self._conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.close()
+                with contextlib.suppress(sqlite3.Error): self._clear_auth(); self._conn.close()
             with self._guard:         # a busy reader is closed by its own thread when its statement returns
                 live = [(ref, slot) for ref, slot in ((ref, ref()) for ref in self._reader_conns) if slot is not None]
-                idle = [slot for _, slot in live if not slot.busy]
-                self._reader_conns = [ref for ref, slot in live if slot.busy]
-            for slot in idle:
-                slot.release()
-                slot.conn = None
+            keep, idle = [], []
+            for ref, slot in live:
+                with slot.lock:
+                    if slot.busy: keep.append(ref)
+                    elif slot.conn is not None:
+                        slot.conn = None
+                        idle.append(slot)
+            with self._guard:
+                self._reader_conns = [ref for ref in keep if (s := ref()) is not None and s.conn is not None]
+            for slot in idle: slot.release()
             self._release_file_lock()
 
     def _release_file_lock(self) -> None:

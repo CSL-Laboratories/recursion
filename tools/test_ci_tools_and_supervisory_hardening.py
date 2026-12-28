@@ -394,6 +394,7 @@ class PublicScopeHardeningTests(unittest.TestCase):
                 # Directory symlinks and junctions must be removed from dirs to prevent traversal.
                 self.assertEqual(dirs, [])
 
+            orig_os_name = os.name
             saved = scope_gate.ROOT, scope_gate.SELF
             scope_gate.ROOT, scope_gate.SELF = root, self_file.resolve()
             try:
@@ -401,8 +402,9 @@ class PublicScopeHardeningTests(unittest.TestCase):
                         mock.patch.object(Path, "is_symlink", fake_is_symlink), \
                         mock.patch.object(scope_gate.os, "lstat", side_effect=fake_lstat), \
                         mock.patch.object(scope_gate.os, "readlink", side_effect=fake_readlink), \
-                        mock.patch.object(scope_gate.os, "name", "nt"), \
+                        mock.patch.object(scope_gate, "_is_windows", return_value=True), \
                         mock.patch.object(Path, "read_bytes", spy_read_bytes):
+                    self.assertEqual(os.name, orig_os_name)
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         rc = scope_gate.main_working_tree()

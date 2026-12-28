@@ -71,10 +71,14 @@ class GitReadError(Exception):
     """git could not give the gate the commit or its files; the message says why."""
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _is_link_or_junction(path: Path) -> bool:
     if path.is_symlink():
         return True
-    if os.name == "nt":
+    if _is_windows():
         try:
             st = os.lstat(path)
         except OSError:

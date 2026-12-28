@@ -19,6 +19,7 @@ from pathlib import Path
 from ._cua_escrow_guards import (
     atomic_replace_journal as _atomic_replace_journal_impl,
     check_box_match as _check_box_match_impl,
+    check_os_identity_trust as _check_os_identity_trust,
     check_pixels as _check_pixels_impl,
     downscale_box_gray_impl as _downscale_box_gray_impl,
     journal_bytes_match as _journal_bytes_match,
@@ -441,18 +442,7 @@ def enforce_healing_policy(token, *, healing_requested=False) -> bool:
 
 
 def _identity(target, live):
-    raw_os = live.get("os", live.get("platform", live.get("os_name", sys.platform)))
-    system = raw_os.lower() if type(raw_os) is str else ""
-    trusted = live.get("os_trust_verified") is True
-    if system in _WIN_OS:
-        padding = live.get("cert_padding_check_enabled", live.get("enable_cert_padding_check"))
-        trusted = live.get("win_verify_trust_ok", trusted) is True and type(padding) in (int, bool) and padding == 1
-    elif system in _MAC_OS:
-        trusted = live.get("seccode_valid", trusted) is True
-    elif system in _LINUX_OS:
-        trusted = live.get("wp_security_context_ok", trusted) is True
-    else:
-        trusted = False
+    trusted = _check_os_identity_trust(live, sys.platform)
     expected_sha, actual_sha = target.image_sha256, live.get("image_sha256")
     if (not trusted or type(target.pid) is not int or target.pid <= 0
             or type(live.get("pid")) is not int or live["pid"] != target.pid
@@ -508,7 +498,14 @@ def clock_ms():
     return time.time_ns() // 1_000_000
 
 
-def verify_five_layers(token, live_snapshot, *, clock_ms=clock_ms, budget_ms=CHECK_BUDGET_MS):
+def verify_five_layers(
+    token, live_snapshot, *, clock_ms=clock_ms, budget_ms=CHECK_BUDGET_MS, expected_os: str | None = None
+):
+    """Verify L1-L5 bindings within budget.
+
+    Windows hosts always enforce Windows L1 trust; POSIX callers may supply
+    ``expected_os`` to pin L1 verification to one OS family.
+    """
     with _VERIFY_LOCK:
         if type(budget_ms) is not int or budget_ms < 0:
             raise EscrowError("E_CUA_CHECK_BUDGET")
@@ -537,6 +534,10 @@ def verify_five_layers(token, live_snapshot, *, clock_ms=clock_ms, budget_ms=CHE
 
         for check in (_identity, _window, _tree, _bbox, _pixels):
             deadline()
+            if check is _identity and expected_os is not None and not _check_os_identity_trust(
+                live_snapshot, sys.platform, expected_os=expected_os
+            ):
+                raise EscrowError("E_CUA_L1_IDENTITY", layer=1)
             check(token.target, live_snapshot)
             deadline()
 

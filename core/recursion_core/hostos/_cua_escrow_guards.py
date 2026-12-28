@@ -11,14 +11,180 @@ from collections.abc import Mapping
 from pathlib import Path
 
 _ORIG_PATH_READ_BYTES = Path.read_bytes
+_WIN_OS = frozenset({"win32", "windows", "nt"})
+_MAC_OS = frozenset({"darwin", "macos"})
+_LINUX_OS = frozenset({"linux", "linux2"})
+_WIN_DEVICE_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|CLOCK\$|(?:COM|LPT)[0-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$)$")
+_MAX_DOWNSCALE_PIXELS = 33_554_432
+
+
+def _canonical_os(raw: object) -> str:
+    if type(raw) is not str:
+        return ""
+    low = raw.lower()
+    if low in _WIN_OS:
+        return "win32"
+    if low in _MAC_OS:
+        return "darwin"
+    if low in _LINUX_OS:
+        return "linux"
+    return ""
+
+
+def _win_trust_ok(live: Mapping[str, object]) -> bool:
+    has_pad = "cert_padding_check_enabled" in live or "enable_cert_padding_check" in live
+    if not has_pad:
+        return False
+    if "win_verify_trust_ok" in live:
+        return live["win_verify_trust_ok"] is True
+    return live.get("os_trust_verified") is True
+
+
+def check_os_identity_trust(
+    live: Mapping[str, object],
+    host_platform: str,
+    *,
+    expected_os: str | None = None,
+) -> bool:
+    """Validate L1 OS-family trust evidence.
+
+    Windows hosts unconditionally require Windows Authenticode/CertPaddingCheck
+    evidence even if a snapshot claims Linux or macOS. POSIX hosts require
+    native trust evidence for Linux/macOS snapshots and accept an explicit
+    ``expected_os`` pin to refuse cross-family snapshots; omitting
+    ``expected_os`` on POSIX preserves cross-OS verification contracts.
+    """
+    present_os = [live[k] for k in ("os", "platform", "os_name") if k in live]
+    declared_os = ""
+    if present_os:
+        families = [_canonical_os(val) for val in present_os]
+        if any(not fam for fam in families) or len(set(families)) != 1:
+            return False
+        declared_os = families[0]
+    host_os = _canonical_os(host_platform)
+    system = declared_os or host_os
+    if not system:
+        return False
+    if expected_os is not None:
+        pinned = _canonical_os(expected_os)
+        if not pinned or system != pinned:
+            return False
+    for flag_key in ("os_trust_verified", "win_verify_trust_ok", "seccode_valid", "wp_security_context_ok"):
+        if flag_key in live and live[flag_key] is not True:
+            return False
+    for pad_key in ("cert_padding_check_enabled", "enable_cert_padding_check"):
+        if pad_key in live:
+            val = live[pad_key]
+            if not (type(val) in (int, bool) and val == 1):
+                return False
+    if system == "win32":
+        if not _win_trust_ok(live):
+            return False
+    elif system == "darwin":
+        if live.get("seccode_valid") is not True:
+            return False
+    elif system == "linux":
+        if live.get("wp_security_context_ok") is not True:
+            return False
+    else:
+        return False
+    if host_os == "win32" and not _win_trust_ok(live):
+        return False
+    return True
+
+
+def _is_reparse_stat(st: os.stat_result, target: Path) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(callable(isjunction) and isjunction(target))
+
+
+def _taint_and_raise(error_cls, latch=None) -> None:
+    if latch is not None:
+        latch.tainted = True
+    raise error_cls("E_CUA_JOURNAL_TAINTED")
+
+
+def validate_journal_path(path: Path, *, error_cls, latch=None) -> None:
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        _taint_and_raise(error_cls, latch)
+    if type(raw) is not str or not raw or "\x00" in raw:
+        _taint_and_raise(error_cls, latch)
+    if os.name == "nt":
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            _taint_and_raise(error_cls, latch)
+        body = raw
+        if body.startswith("\\\\?\\"):
+            body = body[4:]
+            if body[:4].upper() == "UNC\\":
+                _taint_and_raise(error_cls, latch)
+        elif body.startswith("\\\\") or body.startswith("//"):
+            _taint_and_raise(error_cls, latch)
+        drive, rest = os.path.splitdrive(body)
+        if drive:
+            if len(drive) != 2 or drive[1] != ":" or not drive[0].isascii() or not drive[0].isalpha():
+                _taint_and_raise(error_cls, latch)
+            if not rest.startswith(("\\", "/")):
+                _taint_and_raise(error_cls, latch)
+        for part in re.split(r"[\\/]+", rest):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                _taint_and_raise(error_cls, latch)
+            if part.endswith(".") or part.endswith(" "):
+                _taint_and_raise(error_cls, latch)
+            if any(ch in part for ch in '<>:"|?*'):
+                _taint_and_raise(error_cls, latch)
+            if _WIN_DEVICE_RE.fullmatch(part.partition(".")[0].rstrip(" ").upper()) is not None:
+                _taint_and_raise(error_cls, latch)
+        abs_p = Path(os.path.abspath(raw))
+        chain = list(reversed(abs_p.parents)) + [abs_p]
+        for prefix in chain:
+            try:
+                st = os.lstat(prefix)
+            except FileNotFoundError:
+                break
+            except OSError:
+                _taint_and_raise(error_cls, latch)
+            if _is_reparse_stat(st, prefix):
+                _taint_and_raise(error_cls, latch)
+            if prefix != abs_p and not stat.S_ISDIR(st.st_mode):
+                _taint_and_raise(error_cls, latch)
+    else:
+        try:
+            pst = os.lstat(path.parent)
+        except FileNotFoundError:
+            pst = None
+        except OSError:
+            _taint_and_raise(error_cls, latch)
+        if pst is not None and (stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode)):
+            _taint_and_raise(error_cls, latch)
+        try:
+            lst = os.lstat(path)
+        except FileNotFoundError:
+            lst = None
+        except OSError:
+            _taint_and_raise(error_cls, latch)
+        if lst is not None and stat.S_ISLNK(lst.st_mode):
+            _taint_and_raise(error_cls, latch)
 
 
 def journal_bytes_match(path: Path, expected: bytes) -> bool | None:
     try:
+        validate_journal_path(path, error_cls=ValueError)
+    except ValueError:
+        return False
+    try:
         st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size != len(expected):
+        if _is_reparse_stat(st, path) or not stat.S_ISREG(st.st_mode) or st.st_size != len(expected):
             return False
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(path, flags)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -57,6 +223,7 @@ def atomic_replace_journal(
     from importlib import import_module
 
     latch.check()
+    validate_journal_path(path, error_cls=error_cls, latch=latch)
     try:
         dio = import_module("recursion_core.workspace._durable_io")
     except ModuleNotFoundError as exc:
@@ -87,7 +254,13 @@ def atomic_replace_journal(
         if dio is None and os.name == "posix":
             dir_fd = -1
             try:
-                dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                dir_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                dir_fd = os.open(path.parent, dir_flags)
                 os.fsync(dir_fd)
             finally:
                 if dir_fd >= 0:
@@ -130,6 +303,7 @@ def atomic_replace_journal(
 
 
 def read_journal_payload(path: Path, latch, *, max_bytes: int, error_cls) -> bytes | None:
+    validate_journal_path(path, error_cls=error_cls, latch=latch)
     try:
         st = path.stat(follow_symlinks=False)
     except FileNotFoundError:
@@ -137,7 +311,7 @@ def read_journal_payload(path: Path, latch, *, max_bytes: int, error_cls) -> byt
     except OSError as exc:
         latch.tainted = True
         raise error_cls("E_CUA_JOURNAL_TAINTED") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+    if _is_reparse_stat(st, path) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         latch.tainted = True
         raise error_cls("E_CUA_JOURNAL_TAINTED")
     # Honor patched/overridden Path.read_bytes hooks used by unit tests while preserving normal O_NOFOLLOW reads.
@@ -155,7 +329,7 @@ def read_journal_payload(path: Path, latch, *, max_bytes: int, error_cls) -> byt
         return raw
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
             latch.tainted = True
@@ -302,8 +476,11 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
 
 def downscale_box_gray_impl(pixels: bytes, width: int, height: int, dst_w: int, dst_h: int, *, error_cls) -> bytes:
     if (not isinstance(pixels, (bytes, bytearray, memoryview))
+            or (isinstance(pixels, memoryview) and (pixels.ndim != 1 or pixels.format != "B"))
             or not all(type(v) is int for v in (width, height, dst_w, dst_h))
-            or not (0 < dst_w <= width and 0 < dst_h <= height and len(pixels) == width * height)):
+            or not (0 < dst_w <= width and 0 < dst_h <= height
+                    and width * height <= _MAX_DOWNSCALE_PIXELS
+                    and len(pixels) == width * height)):
         raise error_cls("E_CUA_SCHEMA_INVALID")
 
     def spans(size, dest):

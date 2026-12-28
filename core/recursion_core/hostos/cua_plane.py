@@ -6,6 +6,7 @@ A deployment supplies issuer pins, a trusted verifier, or both.
 from __future__ import annotations
 
 import copy
+import hmac
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
@@ -30,11 +31,15 @@ class PerceptionProcess:
     def cdp_read(self, method, params):
         if method not in READ_ONLY_CDP_DOMAINS or self._read is None:
             raise escrow.EscrowError("E_CUA_PERCEPTION_READONLY")
+        if not isinstance(params, Mapping):
+            raise escrow.EscrowError("E_CUA_SCHEMA_INVALID")
         return self._read(method, dict(params))
 
     def observe(self, action, args):
         if action not in ("screenshot", "accessibility_tree"):
             raise escrow.EscrowError("E_CUA_PERCEPTION_READONLY")
+        if not isinstance(args, Mapping):
+            raise escrow.EscrowError("E_CUA_SCHEMA_INVALID")
         return self._observe(action, dict(args))
 
 
@@ -42,9 +47,10 @@ class ActuatorProcess:
     def __init__(self, ledger: escrow.EscrowLedger,
                  executor: Callable[[str, dict[str, Any]], dict[str, Any]], *,
                  verifier=None, trusted_issuer_pubkeys=None, clock_ms=escrow.clock_ms,
-                 check_budget_ms=escrow.CHECK_BUDGET_MS):
+                 check_budget_ms=escrow.CHECK_BUDGET_MS, expected_os: str | None = None):
         self.ledger, self._executor = ledger, executor
         self._verifier, self._clock, self._budget = verifier, clock_ms, check_budget_ms
+        self._expected_os = expected_os
         self._trusted = (escrow._normalize_trusted_issuers(trusted_issuer_pubkeys)
                          if trusted_issuer_pubkeys is not None else None)
 
@@ -52,8 +58,13 @@ class ActuatorProcess:
                 action_args: Mapping[str, Any], *, healing_requested: bool = False) -> dict[str, Any]:
         if token is None:
             raise escrow.EscrowError("E_CUA_NO_ESCROW_TOKEN")
-        token = copy.deepcopy(token)
-        args = copy.deepcopy(dict(action_args))
+        if not isinstance(action_args, Mapping):
+            raise escrow.EscrowError("E_CUA_SCHEMA_INVALID")
+        try:
+            token = copy.deepcopy(token)
+            args = copy.deepcopy(dict(action_args))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise escrow.EscrowError("E_CUA_SCHEMA_INVALID") from exc
         escrow.verify_token_signature(token, verifier=self._verifier, trusted_issuer_pubkeys=self._trusted)
         escrow.enforce_healing_policy(token, healing_requested=healing_requested)
         key = token.cap_id
@@ -61,9 +72,14 @@ class ActuatorProcess:
             self.ledger.dispatch(key)
             try:
                 digest = escrow.params_digest(args)
-                if token.params_digest not in (digest, digest.removeprefix("sha256:")):
+                bare = digest.removeprefix("sha256:")
+                if not (hmac.compare_digest(token.params_digest, digest)
+                        or hmac.compare_digest(token.params_digest, bare)):
                     raise escrow.EscrowError("E_CUA_BAD_SIGNATURE", "action parameters differ")
-                escrow.verify_five_layers(token, live_snapshot, clock_ms=self._clock, budget_ms=self._budget)
+                escrow.verify_five_layers(
+                    token, live_snapshot, clock_ms=self._clock, budget_ms=self._budget,
+                    expected_os=self._expected_os,
+                )
             except BaseException as exc:
                 reason = getattr(exc, "code", "verification interrupted")
                 if reason == "E_CUA_TOKEN_EXPIRED":
@@ -71,13 +87,18 @@ class ActuatorProcess:
                 else:
                     self.ledger.quarantine(key, reason)
                 raise
-            try:
-                result = self._executor(token.action, args)
-            except BaseException:
-                self.ledger.forfeit(key, "executor interrupted")
-                raise
+        try:
+            result = self._executor(token.action, args)
+        except BaseException:
+            with escrow._VERIFY_LOCK:
+                if self.ledger.state_of(key) is escrow.EscrowState.TRANSIT:
+                    self.ledger.forfeit(key, "executor interrupted")
+            raise
+        # If on_actuator_crash forfeited the token while the executor ran, commit raises
+        # E_CUA_INVALID_TRANSITION so FORFEITED stays terminal instead of reporting success.
+        with escrow._VERIFY_LOCK:
             self.ledger.commit(key)
-            return result
+        return result
 
     def on_actuator_crash(self, cap_id: str, reason: str = "sigkill") -> escrow.EscrowState:
         with escrow._VERIFY_LOCK:

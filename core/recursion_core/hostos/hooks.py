@@ -87,6 +87,89 @@ _SERVICE_LOCKS_LOCK = threading.Lock()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _CONTROL_SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICE_ACTIVE_KEYS: dict[str, HostPersistenceService] = {}
+_WIN32_UNAVAILABLE = frozenset({"platform_unsupported", "localappdata_missing"})
+_WIN32_INVALID = frozenset({"path_refused", "sid_refused"})
+
+
+def _map_win32_error(exc: Exception) -> PersistenceRefused:
+    reason = getattr(exc, "reason", None)
+    if not isinstance(reason, str) or not reason:
+        reason = "state_dir_unavailable"
+    code = "unavailable" if reason in _WIN32_UNAVAILABLE else ("request_invalid" if reason in _WIN32_INVALID else "scope_refused")
+    return PersistenceRefused(code, reason, reason)
+
+
+def _expected_lock_path_safe(backend: Any, state_abs: str, *, api: object | None = None) -> str:
+    from recursion_core.win32.paths import Win32Refused
+
+    try:
+        return backend.expected_lock_path(state_abs, api=api)
+    except Win32Refused as exc:
+        raise _map_win32_error(exc) from None
+
+
+def _require_win32_dir(seen: Any, win32_paths: Any) -> None:
+    if seen.is_reparse:
+        raise win32_paths.Win32Refused("reparse_point")
+    if not seen.is_dir:
+        raise win32_paths.Win32Refused("path_refused")
+
+
+def _ensure_win32_parent_dir(state_abs: str) -> None:
+    """Verify every existing ancestor by handle (refusing reparse points) before creating ``state_abs``."""
+
+    from recursion_core.win32 import paths as win32_paths
+
+    try:
+        normalized = win32_paths.normalize_windows_path(state_abs)
+        root, names = win32_paths.split_root(normalized)
+        if not names:
+            return
+        real = win32_paths.backend(None)
+        sid = real.current_user_sid()
+        sddl = win32_paths.protected_sddl(sid)
+        probe_attrs = getattr(real, "probe_attributes", None)
+        folder_probe = probe_attrs if callable(probe_attrs) else real.describe
+        handle = real.open_root(root)
+        try:
+            _require_win32_dir(folder_probe(handle), win32_paths)
+            for name in names[:-1]:
+                child = real.open_dir(handle, name)
+                previous, handle = handle, child
+                real.release_handle(previous)
+                if handle is None:
+                    raise PersistenceRefused(
+                        "scope_refused", "state_dir_unavailable", f"parent directory missing for {state_abs}",
+                    )
+                _require_win32_dir(folder_probe(handle), win32_paths)
+            leaf = real.open_dir(handle, names[-1])
+            if leaf is not None:
+                try:
+                    _require_win32_dir(folder_probe(leaf), win32_paths)
+                finally:
+                    real.release_handle(leaf)
+                return
+            try:
+                created = real.create_dir(handle, names[-1], sddl)
+            except FileExistsError:
+                created = real.open_dir(handle, names[-1])
+                if created is not None:
+                    try:
+                        _require_win32_dir(folder_probe(created), win32_paths)
+                    finally:
+                        real.release_handle(created)
+                return
+            if created is not None:
+                real.release_handle(created)
+        finally:
+            if handle is not None:
+                real.release_handle(handle)
+    except win32_paths.Win32Refused as exc:
+        raise _map_win32_error(exc) from None
+    except PersistenceRefused:
+        raise
+    except OSError as exc:
+        raise PersistenceRefused("scope_refused", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
 
 
 def _idle_status(
@@ -271,11 +354,24 @@ class HostPersistenceService:
         control = getattr(context, "control", None) if context is not None else None
         with self._lock:
             if raw_state is None:
+                if self._composition_owned and self._lock_handle is not None and self._lock_handle.held:
+                    self._attach_control_locked(control)
+                    raise PersistenceRefused(
+                        "request_invalid",
+                        "composition_lock_active",
+                        "cannot clear state_dir while composition owns the active host persistence lock",
+                    )
                 self._release_locked()
                 self._attach_control_locked(control)
                 return
 
-            state_abs = os.path.abspath(os.fspath(raw_state))
+            try:
+                raw_path = os.fspath(raw_state)
+            except TypeError as exc:
+                raise PersistenceRefused("request_invalid", "path_refused", str(exc)) from None
+            if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+                raise PersistenceRefused("request_invalid", "path_refused", "state_dir must be a non-empty path without NUL")
+            state_abs = os.path.abspath(raw_path)
             raw_plat = sys.platform if self._platform_override is None else self._platform_override
             norm = normalize_platform(raw_plat)
             backend = persistence_for(raw_plat)
@@ -284,6 +380,13 @@ class HostPersistenceService:
             # Off native Windows with no explicitly injected test API (e.g. simulated-Windows
             # POSIX harness), never fabricate a fake lock: stay honestly not ready.
             if norm == "win32" and not is_native_win32() and self._api_factory is None:
+                if self._composition_owned and self._lock_handle is not None and self._lock_handle.held:
+                    self._attach_control_locked(control)
+                    raise PersistenceRefused(
+                        "request_invalid",
+                        "composition_lock_active",
+                        "cannot drop composition-owned lock on unsupported win32 fallback",
+                    )
                 self._release_locked()
                 self._unavailable_reason = "platform_unsupported"
                 self._attach_control_locked(control)
@@ -291,7 +394,7 @@ class HostPersistenceService:
                 return
 
             injected_api = self._api_factory(state_abs) if self._api_factory is not None else None
-            expected_lock_path = backend.expected_lock_path(state_abs, api=injected_api)
+            expected_lock_path = _expected_lock_path_safe(backend, state_abs, api=injected_api)
             lock_key = canonical_lock_key(expected_lock_path)
 
             if (
@@ -305,6 +408,14 @@ class HostPersistenceService:
                 return
 
             if self._lock_key:
+                # Fail closed while composition holds the lock (including after an outer-lock handoff
+                # where _lock_lost is set) without rebinding control or releasing the active lock.
+                if self._composition_owned and self._lock_handle is not None and self._lock_handle.held:
+                    raise PersistenceRefused(
+                        "request_invalid",
+                        "composition_lock_active",
+                        "cannot switch state_dir while composition owns the active host persistence lock",
+                    )
                 self._release_locked()
 
             self._claim_key_or_refuse(lock_key, expected_lock_path)
@@ -320,21 +431,12 @@ class HostPersistenceService:
 
             try:
                 if norm == "win32" and injected_api is None:
-                    # Create the parent folder only when state_abs is a local_appdata parent
-                    # (not the Recursion state root itself); verify_state_root / verify_and_acquire_lock
-                    # creates or tightens the protected owner-only DACL state root inside it.
+                    # Verify every existing ancestor by handle (refusing reparse points) before
+                    # creating a missing local_appdata parent folder; verify_state_root /
+                    # verify_and_acquire_lock then creates or tightens the Recursion state root.
                     base_name = os.path.basename(state_abs.rstrip("\\/"))
                     if base_name.casefold() != WIN32_STATE_NAME.casefold() and not os.path.lexists(state_abs):
-                        try:
-                            os.mkdir(state_abs)
-                        except FileExistsError:
-                            pass
-                        except OSError as exc:
-                            raise PersistenceRefused(
-                                "scope_refused",
-                                "state_dir_unavailable",
-                                f"{type(exc).__name__}: {exc}",
-                            ) from None
+                        _ensure_win32_parent_dir(state_abs)
 
                 # On native Windows, a held LockFileEx handle (FILE_SHARE_NO_DELETE) kernel-pins
                 # the lock file and its directory chain against rename or unlink. When an outer
@@ -352,7 +454,7 @@ class HostPersistenceService:
                     adopted_outer = None
                 if adopted_outer is not None:
                     checked = backend.verify_state_root(state_abs, create=True, repair=True)
-                    expected_lock_path = backend.expected_lock_path(checked.path)
+                    expected_lock_path = _expected_lock_path_safe(backend, checked.path)
                     resolved_key = canonical_lock_key(expected_lock_path)
                     if resolved_key and resolved_key != lock_key:
                         self._claim_key_or_refuse(resolved_key, expected_lock_path)
@@ -404,7 +506,7 @@ class HostPersistenceService:
                             checked = backend.verify_state_root(create=True, repair=True, api=injected_api)
                         else:
                             checked = backend.verify_state_root(state_abs, create=True, repair=True)
-                        expected_lock_path = backend.expected_lock_path(checked.path)
+                        expected_lock_path = _expected_lock_path_safe(backend, checked.path)
                         resolved_key = canonical_lock_key(expected_lock_path)
                         if resolved_key and resolved_key != lock_key:
                             self._claim_key_or_refuse(resolved_key, expected_lock_path)
@@ -419,7 +521,7 @@ class HostPersistenceService:
                         lock_owner = "process"
                         outer_listener = listener
                     else:
-                        expected_lock_path = backend.expected_lock_path(checked.path)
+                        expected_lock_path = _expected_lock_path_safe(backend, checked.path)
                         resolved_key = canonical_lock_key(expected_lock_path)
                         if resolved_key and resolved_key != lock_key:
                             self._claim_key_or_refuse(resolved_key, expected_lock_path)

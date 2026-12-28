@@ -20,13 +20,31 @@ Python stdlib only; no network.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
-import os
+import importlib.util as _ilu
 import re
 import shutil
 import sys
-import tempfile
 from pathlib import Path
+
+
+def _load_common():
+    path = Path(__file__).resolve().with_name('_check_c_common.py')
+    mod = sys.modules.get('_check_c_common')
+    if mod is not None and Path(getattr(mod, '__file__', '')).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f'missing sibling Check-C helper: {path}')
+    spec = _ilu.spec_from_file_location('_check_c_common', path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules['_check_c_common'] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / 'core'
@@ -112,9 +130,8 @@ def copy_tree(dest: Path) -> Path:
     (core / PACKAGE).mkdir(parents=True)
     shutil.copy2(CORE / PACKAGE / '__init__.py', core / PACKAGE / '__init__.py')
     shutil.copytree(CORE / PACKAGE / 'events', core / PACKAGE / 'events',
-                    ignore=shutil.ignore_patterns('__pycache__'))
-    (dest / 'tools').mkdir()
-    shutil.copy2(__file__, dest / 'tools' / Path(__file__).name)
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    _COMMON.copy_tool_pair(__file__, dest / 'tools')
     return core
 
 
@@ -140,17 +157,17 @@ def run_tests(core: Path, targets) -> tuple:
     """(returncode, stdout, stderr) of a child interpreter running ``targets`` on the copy at ``core``."""
     import subprocess
 
-    options = ['-X', f'gil={sys._xoptions["gil"]}'] if 'gil' in sys._xoptions else []
-    env = {key: value for key, value in os.environ.items() if key not in ('PYTHONWARNINGS', 'FORCE_COLOR')}
-    env.update(PYTHONPATH=str(core), PYTHONDONTWRITEBYTECODE='1', PYTHON_COLORS='0', NO_COLOR='1',
-               PYTHONIOENCODING='ascii:backslashreplace')
-    command = [sys.executable, '-B', *options, '-W', 'error::ResourceWarning', '-m', 'unittest', *targets]
-    done = subprocess.run(command, cwd=str(core), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=TIMEOUT_S, check=False)
-    return done.returncode, done.stdout, done.stderr
+    env = _COMMON.child_env(pythonpath=core, io_encoding='ascii:backslashreplace')
+    with _COMMON.temp_dir('cw22-pycache-') as prefix:
+        flags = _COMMON.interpreter_flags(utf8=False, pycache_prefix=prefix)
+        command = [sys.executable, *flags, '-m', 'unittest', *targets]
+        done = subprocess.run(command, cwd=str(core), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=TIMEOUT_S, check=False)
+    return done.returncode, done.stdout, _COMMON.strip_ansi_bytes(done.stderr)
 
 
 def _lines(stderr: bytes):
+    stderr = _COMMON.strip_ansi_bytes(stderr)
     try:
         text = stderr.decode('ascii')
     except UnicodeDecodeError:
@@ -264,31 +281,43 @@ def _check_block(block: list, method: str, cls: str):
 # ------------------------------------------------------------------------------------------- main
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Check-C for slice W2.2 (the TBW1 turn log).')
+    parser.add_argument('--jobs', '-j', type=int, default=None, help='parallel mutant workers')
+    args = parser.parse_args(argv)
+    jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
     before = tree_digest()
-    killed, results, control = 0, [], None
-    with tempfile.TemporaryDirectory(prefix='check-c-w22-') as scratch:
-        for number, (ident, what, rel, anchor, replacement, target) in enumerate(MUTANTS):
-            core = copy_tree(Path(scratch) / f'm{number}')
+    killed, control = 0, None
+
+    def _exec_mutant(number: int, item: tuple):
+        ident, what, rel, anchor, replacement, target = item
+        with _COMMON.temp_dir(f'check-c-w22-m{number}-') as scratch:
+            core = copy_tree(scratch)
             apply_cut(core, rel, anchor, replacement)
             if target is None:
                 returncode, stdout, stderr = run_tests(core, ALL_MODULES)
                 verdict, detail = classify_ok(returncode, stdout, stderr)
-                control = verdict == 'OK'
-                line = (f'{ident} SURVIVED / OK ({detail} tests) - {what}' if control
+                ok = verdict == 'OK'
+                line = (f'{ident} SURVIVED / OK ({detail} tests) - {what}' if ok
                         else f'{ident} NOT OK ({detail}) - {what}')
-            else:
-                returncode, stdout, stderr = run_tests(core, (target,))
-                verdict, detail = classify_kill(returncode, stdout, stderr, target)
-                killed += verdict == 'KILLED'
-                name = target.rsplit('.', 1)[1]
-                line = (f'{ident} KILLED by {name} (failures={detail}) - {what}' if verdict == 'KILLED'
-                        else f'{ident} NOT KILLED by {name}: {detail} - {what}')
-                if verdict != 'KILLED':
-                    sys.stdout.write(stderr.decode('ascii', 'backslashreplace')[-3000:] + '\n')
-            results.append(line)
-            print(line, flush=True)
-            shutil.rmtree(core.parent)
+                return True, ok, line, b''
+            returncode, stdout, stderr = run_tests(core, (target,))
+            verdict, detail = classify_kill(returncode, stdout, stderr, target)
+            is_killed = verdict == 'KILLED'
+            name = target.rsplit('.', 1)[1]
+            line = (f'{ident} KILLED by {name} (failures={detail}) - {what}' if is_killed
+                    else f'{ident} NOT KILLED by {name}: {detail} - {what}')
+            return False, is_killed, line, (b'' if is_killed else stderr)
+
+    ordered = _COMMON.run_parallel_ordered(MUTANTS, _exec_mutant, jobs=jobs)
+    for is_ctrl, passed, line, err_tail in ordered:
+        if is_ctrl:
+            control = passed
+        else:
+            killed += passed
+        if err_tail:
+            sys.stdout.write(err_tail.decode('ascii', 'backslashreplace')[-3000:] + '\n')
+        print(line, flush=True)
     after = tree_digest()
     same = before == after
     total = len(MUTANTS) - 1

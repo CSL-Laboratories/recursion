@@ -2,9 +2,10 @@
 """Check C for wave 3 slice PR-W3.2: physical mutants of the Hand broker and the hand frames.
 
 Each mutant is one physical line of ``core/recursion_core/remote/broker.py`` or ``hand_frames.py``
-changed in a temporary copy of ``core/`` (never in the live tree), and the test that guards that line is
-run against the copy in a fresh interpreter (the one running this check, with its ``-X gil`` setting).
-Deterministic and provider-free; it never touches the network. Run from the repository root:
+changed in a per-worker temporary overlay of ``core/`` (never in the live tree), and the test that guards
+that line is run against the overlay in a fresh isolated interpreter (the one running this check, with its
+effective GIL state and a fresh ``-X pycache_prefix``). Deterministic and provider-free; it never touches
+the network. Run from the repository root:
 
     python -X utf8 -B tools/check_c_w3_2_broker.py
     python -X utf8 -B -X gil=0 tools/check_c_w3_2_broker.py     (free-threaded 3.14t)
@@ -24,13 +25,31 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util as _ilu
 import os
 import re
 import shutil
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def _load_common():
+    path = Path(__file__).resolve().with_name("_check_c_common.py")
+    mod = sys.modules.get("_check_c_common")
+    if mod is not None and Path(getattr(mod, "__file__", "")).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f"missing sibling Check-C helper: {path}")
+    spec = _ilu.spec_from_file_location("_check_c_common", path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules["_check_c_common"] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
 CORE = ROOT / "core"
@@ -222,7 +241,7 @@ def classify(stdout: str, stderr: str, returncode: int, expected: tuple) -> Verd
     """Read one run's report. ``ReportRejected`` when it is not complete and well-formed."""
     if stdout != "":
         raise ReportRejected("stdout is not empty")
-    lines = _lines(stderr)
+    lines = _lines(_COMMON.strip_ansi(stderr))
     for line in lines:
         frame = _FRAME.fullmatch(line)
         structural = line[:frame.start(1)] + line[frame.end(1):] if frame else line
@@ -419,75 +438,81 @@ def mutate(original: bytes, mutant: Mutant) -> bytes:
     return changed.encode("ascii")
 
 
-def child_argv(core: Path, tests: tuple) -> list:
-    argv = [sys.executable, "-I", "-B", "-X", "utf8", "-W", "error::ResourceWarning"]
-    if sys._xoptions.get("gil") is not None:
-        argv += ["-X", f"gil={sys._xoptions['gil']}"]
-    return argv + ["-c", RUNNER, str(core), *tests]
+def child_argv(core: Path, tests: tuple, *, pycache_prefix: str | Path | None = None) -> list:
+    flags = _COMMON.interpreter_flags(isolated=True, pycache_prefix=pycache_prefix)
+    return [sys.executable, *flags, "-c", RUNNER, str(core), *tests]
 
 
 def run_tests(core: Path, tests: tuple):
     """Run ``tests`` against the copy at ``core`` in a fresh interpreter: (stdout, stderr, exit code)."""
     import subprocess
 
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("PYTHON") and key not in ("FORCE_COLOR", "CLICOLOR_FORCE")}
-    env["NO_COLOR"] = "1"
-    done = subprocess.run(child_argv(core, tests), cwd=str(core), env=env, capture_output=True,
-                          timeout=RUN_TIMEOUT_S)
+    env = _COMMON.child_env(strip_all_python=True)
+    with _COMMON.temp_dir("cw32-pycache-") as prefix:
+        done = subprocess.run(child_argv(core, tests, pycache_prefix=prefix), cwd=str(core), env=env,
+                              capture_output=True, timeout=RUN_TIMEOUT_S)
     try:
-        return done.stdout.decode("utf-8"), done.stderr.decode("utf-8"), done.returncode
+        return done.stdout.decode("utf-8"), _COMMON.strip_ansi(done.stderr.decode("utf-8")), done.returncode
     except UnicodeDecodeError:
         return "", "\ufffd", done.returncode
 
 
-def check(*, run=run_tests, mutants=MUTANTS) -> tuple:
+def _stage_remote_overlay(copy: Path, mutant_path: str | None = None) -> Path | None:
+    staged: dict[str, Path] = {}
+    for rel in (BROKER, FRAMES):
+        staged[rel] = _COMMON.stage_overlay_file(copy, CORE, rel)
+    if mutant_path is None:
+        return None
+    if mutant_path in staged:
+        return staged[mutant_path]
+    return _COMMON.stage_overlay_file(copy, CORE, mutant_path)
+
+
+def check(*, run=run_tests, mutants=MUTANTS, jobs: int | None = None) -> tuple:
     """Every mutant run once on a temporary copy. (all good, lines to print)."""
     out = []
     refused, sound = self_test()
     out.append(f"CW32 classifier self-test: {refused} malformed or not-killed reports refused, "
                f"{sound} sound reports read right")
     live_before = tree_digest(ROOT)
-    scratch = Path(tempfile.mkdtemp(prefix="cw32-"))
     good = True
     killed = 0
     noop_ok = False
-    try:
-        copy = scratch / "core"
-        shutil.copytree(CORE, copy, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-        core_live = {path: digest for path, digest in live_before.items() if path.startswith("core/")}
-        if tree_digest(scratch, ("core",)) != core_live:
-            raise RuntimeError("the temporary copy is not the live core")
-        for mutant in mutants:
-            target = copy / mutant.path
+
+    def _exec_mutant(idx: int, mutant: Mutant) -> tuple:
+        with _COMMON.temp_dir(f"cw32-m{idx}-") as scratch:
+            copy = scratch / "core"
+            target = _stage_remote_overlay(copy, mutant.path)
+            assert target is not None
+            staged_before = tree_digest(scratch, ("core",))
             original = target.read_bytes()
             target.write_bytes(mutate(original, mutant))
             try:
                 stdout, stderr, code = run(copy, mutant.tests)
             finally:
                 target.write_bytes(original)
-            if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(original).digest():
-                raise RuntimeError(f"{mutant.ident}: the copy was not restored")
-            try:
-                verdict = classify(stdout, stderr, code, mutant.tests)
-            except ReportRejected as exc:
-                verdict = Verdict("INVALID", f"report refused: {exc}")
-            if mutant.ident == "CW32-M0":
-                ok = verdict.state == "SURVIVED"
-                noop_ok = ok
-                out.append(f"{mutant.ident} {'SURVIVED / OK' if ok else verdict.state + ' / BAD'} "
-                           f"({mutant.title}; {verdict.detail})")
-            else:
-                ok = verdict.state == "KILLED"
-                killed += ok
-                out.append(f"{mutant.ident} {verdict.state} {verdict.detail} ({mutant.title})")
-            good = good and ok
-            if not ok and stderr:
-                out.append("    " + "\n    ".join(stderr.replace("\r\n", "\n").rstrip("\n").split("\n")[-40:]))
-        if tree_digest(scratch, ("core",)) != core_live:
-            raise RuntimeError("the temporary copy did not end as the live core")
-    finally:
-        shutil.rmtree(scratch)
+            if tree_digest(scratch, ("core",)) != staged_before:
+                raise RuntimeError(f"{mutant.ident}: the staged copy did not end identical to before the cut")
+        try:
+            verdict = classify(stdout, stderr, code, mutant.tests)
+        except ReportRejected as exc:
+            verdict = Verdict("INVALID", f"report refused: {exc}")
+        return mutant, verdict, stderr
+
+    ordered = _COMMON.run_parallel_ordered(mutants, _exec_mutant, jobs=jobs)
+    for mutant, verdict, stderr in ordered:
+        if mutant.ident == "CW32-M0":
+            ok = verdict.state == "SURVIVED"
+            noop_ok = ok
+            out.append(f"{mutant.ident} {'SURVIVED / OK' if ok else verdict.state + ' / BAD'} "
+                       f"({mutant.title}; {verdict.detail})")
+        else:
+            ok = verdict.state == "KILLED"
+            killed += ok
+            out.append(f"{mutant.ident} {verdict.state} {verdict.detail} ({mutant.title})")
+        good = good and ok
+        if not ok and stderr:
+            out.append("    " + "\n    ".join(stderr.replace("\r\n", "\n").rstrip("\n").split("\n")[-40:]))
     live_after = tree_digest(ROOT)
     identical = live_after == live_before
     good = good and identical
@@ -502,7 +527,9 @@ def check(*, run=run_tests, mutants=MUTANTS) -> tuple:
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check C for PR-W3.2: physical mutants of the Hand broker.")
     parser.add_argument("--self-test", action="store_true", help="only check the report classifier")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel mutant workers")
     args = parser.parse_args(argv)
+    jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
     gil = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
     print(f"CW32 interpreter: {sys.version.split()[0]} {'GIL' if gil else 'free-threaded, GIL off'} "
           f"({sys.executable})")
@@ -510,7 +537,7 @@ def main(argv: list | None = None) -> int:
         refused, sound = self_test()
         print(f"CW32 classifier self-test: {refused} refused, {sound} sound reports read right")
         return 0
-    good, lines = check()
+    good, lines = check(jobs=jobs)
     for line in lines:
         print(line)
     return 0 if good else 1

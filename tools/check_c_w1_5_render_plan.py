@@ -12,12 +12,12 @@ root:
 
 How a mutant is run:
 
-* ``core/`` is copied once into a temporary folder; every mutant is written there, never in this
-  tree. The live tree (every file under ``core/`` and this file) is hashed before and after, and the
-  check fails if one byte differs.
+* each mutant runs in its own lightweight temporary overlay of ``core/``; every mutant is written there,
+  never in this tree. The live tree (every file under ``core/`` and this file) is hashed before and after,
+  and the check fails if one byte differs.
 * The original line must appear exactly once in the file; the mutated file must differ from it.
-* The named test runs in a fresh interpreter (``-B -W error::ResourceWarning``, ``-X gil=0`` when
-  this one runs with the GIL off) with the copy's ``core/`` as its only added path.
+* The named test runs in a fresh interpreter (``-B -X pycache_prefix=<fresh> -W error::ResourceWarning``,
+  ``-X gil=0/1`` matching this interpreter's GIL state) with the overlay's ``core/`` as its only added path.
 
 How a run is read (the complete verbose unittest report, failures by their traceback):
 
@@ -34,14 +34,31 @@ and the live tree is unchanged. Provider-free and deterministic; nothing here to
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
-import os
+import importlib.util as _ilu
 import pathlib
 import re
 import shutil
 import sys
-import sysconfig
-import tempfile
+
+
+def _load_common():
+    path = pathlib.Path(__file__).resolve().with_name("_check_c_common.py")
+    mod = sys.modules.get("_check_c_common")
+    if mod is not None and pathlib.Path(getattr(mod, "__file__", "")).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f"missing sibling Check-C helper: {path}")
+    spec = _ilu.spec_from_file_location("_check_c_common", path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules["_check_c_common"] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE = ROOT / "core"
@@ -127,6 +144,7 @@ def mutate(text: str, old: str, new: str) -> str:
 
 def classify(returncode: int, report: str, tests: tuple) -> tuple:
     """Read the complete verbose unittest report; anything outside its grammar is INVALID."""
+    report = _COMMON.strip_ansi(report)
     invalid = ("INVALID", f"unrecognized or inconsistent report (exit {returncode})")
     chained = ("During handling of the above exception", "The above exception was the direct cause",
                "ExceptionGroup")
@@ -250,22 +268,26 @@ def self_test() -> bool:
     return good
 
 
-def interpreter_flags() -> list:
-    flags = ["-B", "-X", "utf8", "-W", "error::ResourceWarning"]
-    if sysconfig.get_config_var("Py_GIL_DISABLED") and hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
-        flags += ["-X", "gil=0"]
-    return flags
+def interpreter_flags(*, pycache_prefix: str | pathlib.Path | None = None) -> list:
+    return _COMMON.interpreter_flags(pycache_prefix=pycache_prefix)
 
 
 def run_tests(copy_core: pathlib.Path, tests: tuple) -> tuple:
     import subprocess  # only the runner starts children
 
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
-    env.update(PYTHONPATH=str(copy_core), PYTHONIOENCODING="utf-8", PYTHON_COLORS="0", NO_COLOR="1")
-    done = subprocess.run([sys.executable, *interpreter_flags(), "-m", "unittest", "-v", *tests],
-                          capture_output=True, text=True, encoding="utf-8", errors="strict",
-                          timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core), check=False)
-    return done.returncode, done.stdout, done.stderr
+    env = _COMMON.child_env(pythonpath=copy_core, strip_all_python=True)
+    with _COMMON.temp_dir("cw15-pycache-") as prefix:
+        done = subprocess.run([sys.executable, *interpreter_flags(pycache_prefix=prefix),
+                               "-m", "unittest", "-v", *tests],
+                              capture_output=True, text=True, encoding="utf-8", errors="strict",
+                              timeout=RUN_TIMEOUT_S, env=env, cwd=str(copy_core), check=False)
+    return done.returncode, done.stdout, _COMMON.strip_ansi(done.stderr)
+
+
+def _stage_plan_overlay(copy_core: pathlib.Path) -> None:
+    _COMMON.write_pkg_overlay(copy_core / "recursion_core", CORE / "recursion_core")
+    _COMMON.write_pkg_overlay(copy_core / "recursion_core" / "gui", CORE / "recursion_core" / "gui")
+    shutil.copy2(CORE / PLAN, copy_core / PLAN)
 
 
 def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple:
@@ -276,7 +298,7 @@ def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple:
     try:
         target.write_bytes(mutate(original.decode("utf-8"), old, new).encode("utf-8"))
         for cache in target.parent.glob("__pycache__"):
-            shutil.rmtree(cache, ignore_errors=True)
+            _COMMON.rmtree_safe(cache)
         returncode, stdout, report = run_tests(copy_core, tests)
     finally:
         target.write_bytes(original)
@@ -288,30 +310,38 @@ def run_one(copy_core: pathlib.Path, mutant: tuple) -> tuple:
 
 
 def main(argv) -> int:
-    if argv not in ([], ["--self-test"]):
-        print("usage: check_c_w1_5_render_plan.py [--self-test]")
+    parser = argparse.ArgumentParser(prog="check_c_w1_5_render_plan.py", add_help=False, allow_abbrev=False)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--jobs", "-j", type=int, default=None)
+    try:
+        args = parser.parse_args(argv)
+        jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
+    except SystemExit:
+        print("usage: check_c_w1_5_render_plan.py [--self-test] [--jobs N]")
         return 2
     if not self_test():
         return 1
-    if argv:
+    if args.self_test:
         return 0
     before = tree_digest()
     source = (CORE / PLAN).read_bytes().decode("utf-8")
     for mutant in (CONTROL, *MUTANTS):  # every line is checked before anything runs
         mutate(source, mutant[1], mutant[2])
     print(f"CW15 interpreter: {sys.version.split()[0]} {' '.join(interpreter_flags())}")
-    scratch = pathlib.Path(tempfile.mkdtemp(prefix="cw15-"))
-    results = {}
-    try:
-        copy_core = scratch / "core"
-        shutil.copytree(CORE, copy_core, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for mutant in (CONTROL, *MUTANTS):
+
+    def _exec_mutant(idx: int, mutant: tuple) -> tuple:
+        with _COMMON.temp_dir(f"cw15-m{idx}-") as scratch:
+            copy_core = scratch / "core"
+            _stage_plan_overlay(copy_core)
             verdict, reason = run_one(copy_core, mutant)
-            results[mutant[0]] = verdict
-            target = "all eight named tests" if mutant is CONTROL else mutant[3].rsplit(".", 1)[1]
-            print(f"{mutant[0]:<9} {verdict:<9} {mutant[4]} -> {target}: {reason}")
-    finally:
-        shutil.rmtree(scratch)
+            return mutant, verdict, reason
+
+    ordered = _COMMON.run_parallel_ordered((CONTROL, *MUTANTS), _exec_mutant, jobs=jobs)
+    results = {}
+    for mutant, verdict, reason in ordered:
+        results[mutant[0]] = verdict
+        target = "all eight named tests" if mutant is CONTROL else mutant[3].rsplit(".", 1)[1]
+        print(f"{mutant[0]:<9} {verdict:<9} {mutant[4]} -> {target}: {reason}")
     after = tree_digest()
     killed = sum(1 for mutant in MUTANTS if results.get(mutant[0]) == "KILLED")
     control_ok = results.get(CONTROL[0]) == "SURVIVED"

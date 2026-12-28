@@ -27,12 +27,31 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util as _ilu
 import os
 import re
 import shutil
 import sys
-import tempfile
+import sysconfig
 from pathlib import Path
+
+
+def _load_common():
+    path = Path(__file__).resolve().with_name("_check_c_common.py")
+    mod = sys.modules.get("_check_c_common")
+    if mod is not None and Path(getattr(mod, "__file__", "")).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f"missing sibling Check-C helper: {path}")
+    spec = _ilu.spec_from_file_location("_check_c_common", path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules["_check_c_common"] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
 CORE = ROOT / "core"
@@ -147,13 +166,13 @@ _EXTRA_DIFF = re.compile(r"\nFirst (?:list|tuple) contains [1-9][0-9]* additiona
                          r"First extra element [0-9]+:\n[^\n]+\n\n"
                          r"(?:(?:[-+] [^\n]*\n(?:\? [ ^+\-]*\n\n)?)+|"
                          r"Diff is [1-9][0-9]* characters long\. Set self\.maxDiff to None to see it\.)\n*")
-_CHAINED = ("During handling of the above exception", "The above exception was the direct cause")
 
 
 def classify_report(stdout: str, stderr: str, returncode: int, wanted) -> tuple:
     """``("SURVIVED", n)`` or ``("KILLED", failures)``; ``Unclassifiable`` for anything else."""
     if stdout:
         raise Unclassifiable("the child wrote to stdout")
+    stderr = _COMMON.strip_ansi(stderr)
     found = _SUMMARY.search(stderr)
     if found is None:
         raise Unclassifiable("no unittest summary at the very end of the report")
@@ -277,7 +296,7 @@ def _self_check() -> int:
 def tree_digest(path: Path) -> str:
     digest = hashlib.sha256()
     for dirpath, dirs, files in os.walk(path):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for name in sorted(files):
             full = Path(dirpath) / name
             digest.update(full.relative_to(path).as_posix().encode("utf-8") + b"\0")
@@ -285,13 +304,15 @@ def tree_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def run_mutant(mutant, workdir: Path, show=False) -> tuple:
-    """Write one mutant into a fresh copy, run its tests in a child, classify the report."""
+def _run_mutant_capture(mutant, workdir: Path) -> tuple:
+    """Write one mutant into a fresh copy, run its tests, return (verdict, count, stderr, err_msg)."""
     import subprocess
 
     ident, _, rel, cuts, tests = mutant
     copy = workdir / ident / "vfs"
-    shutil.copytree(VFS, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(VFS, copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    pycache = workdir / ident / "_pycache"
+    pycache.mkdir(parents=True, exist_ok=True)
     target = copy / rel
     raw_bytes = target.read_bytes()
     crlf = b"\r\n" in raw_bytes
@@ -303,31 +324,40 @@ def run_mutant(mutant, workdir: Path, show=False) -> tuple:
         text = text.replace(old, new)
     target.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("ascii"))
     wanted = [TESTS[name] for name in tests]
-    flags = ["-B", "-W", "error::ResourceWarning"]
-    if sys._xoptions.get("gil") == "0":
-        flags += ["-X", "gil=0"]
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON") and key != "FORCE_COLOR"}
-    env.update(PYTHONPATH=str(CORE), PYTHONDONTWRITEBYTECODE="1", PYTHON_COLORS="0", NO_COLOR="1",
-               PYTHONIOENCODING="utf-8")
+    flags = _COMMON.interpreter_flags(utf8=False, pycache_prefix=pycache)
+    env = _COMMON.child_env(pythonpath=CORE, strip_all_python=True)
     child = subprocess.run([sys.executable, *flags, "-c", CHILD, str(copy), *wanted], cwd=str(workdir / ident),
                            env=env, capture_output=True, timeout=TIMEOUT_SECONDS)
     stdout = child.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
-    stderr = child.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
-    if show:
-        print("--- %s report ---\n%s--- end of %s report ---" % (ident, stderr, ident))
+    stderr = _COMMON.strip_ansi(child.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))
     try:
-        return classify_report(stdout, stderr, child.returncode, wanted)
+        verdict, count = classify_report(stdout, stderr, child.returncode, wanted)
     except Unclassifiable as exc:
         tail = stderr[-3000:]
-        raise SystemExit("%s: unclassifiable run (%s)\n--- stdout ---\n%s\n--- stderr tail ---\n%s"
-                         % (ident, exc, stdout[-1000:], tail)) from None
+        err_msg = "%s: unclassifiable run (%s)\n--- stdout ---\n%s\n--- stderr tail ---\n%s" % (
+            ident, exc, stdout[-1000:], tail,
+        )
+        return None, 0, stderr, err_msg
+    return verdict, count, stderr, None
+
+
+def run_mutant(mutant, workdir: Path, show=False) -> tuple:
+    """Write one mutant into a fresh copy, run its tests in a child, classify the report."""
+    verdict, count, stderr, err_msg = _run_mutant_capture(mutant, workdir)
+    if show:
+        print("--- %s report ---\n%s--- end of %s report ---" % (mutant[0], stderr, mutant[0]))
+    if err_msg is not None:
+        raise SystemExit(err_msg)
+    return verdict, count
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--only", action="append", default=[], help="run only these mutant ids")
     parser.add_argument("--show", action="store_true", help="print each child's unittest report")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel mutant workers")
     args = parser.parse_args(argv)
+    jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
     unknown = set(args.only) - {m[0] for m in MUTANTS}
     if unknown:
         parser.error("unknown mutant ids: " + ", ".join(sorted(unknown)))
@@ -336,7 +366,7 @@ def main(argv=None) -> int:
         parser.error("no mutants selected")
     checked = _self_check()
     print("classifier self-check: %d reports classified as expected" % checked)
-    if sys._xoptions.get("gil") == "0" and hasattr(sys, "_is_gil_enabled"):
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and hasattr(sys, "_is_gil_enabled"):
         runtime = "free-threaded, GIL %s" % ("on" if sys._is_gil_enabled() else "off")
     else:
         runtime = "GIL build"
@@ -344,20 +374,29 @@ def main(argv=None) -> int:
     before = tree_digest(VFS)
     killed = 0
     survived_control = False
-    with tempfile.TemporaryDirectory(prefix="check-c-w3-1-") as tmp:
-        for mutant in chosen:
-            ident, what, rel, _, tests = mutant
-            verdict, count = run_mutant(mutant, Path(tmp), args.show)
-            if ident == "CW31-M0":
-                shown = "SURVIVED / OK" if verdict == "SURVIVED" else "KILLED (the control must survive)"
-                survived_control = verdict == "SURVIVED"
-                print("%-9s %-14s %s (%s), %d tests" % (ident, shown, what, rel, count))
-            else:
-                killed += verdict == "KILLED"
-                shown = "KILLED" if verdict == "KILLED" else "SURVIVED"
-                print("%-9s %-14s %s (%s) -> %s, %s" % (ident, shown, what, rel, ", ".join(tests),
-                                                       "%d assertion failure(s)" % count if verdict == "KILLED"
-                                                       else "all passed"))
+
+    def _exec_mutant(idx: int, mutant: tuple) -> tuple:
+        with _COMMON.temp_dir(f"check-c-w3-1-m{idx}-") as workdir:
+            verdict, count, stderr, err_msg = _run_mutant_capture(mutant, workdir)
+        return mutant, verdict, count, stderr, err_msg
+
+    ordered = _COMMON.run_parallel_ordered(chosen, _exec_mutant, jobs=jobs)
+    for mutant, verdict, count, stderr, err_msg in ordered:
+        ident, what, rel, _, tests = mutant
+        if args.show:
+            print("--- %s report ---\n%s--- end of %s report ---" % (ident, stderr, ident))
+        if err_msg is not None:
+            raise SystemExit(err_msg)
+        if ident == "CW31-M0":
+            shown = "SURVIVED / OK" if verdict == "SURVIVED" else "KILLED (the control must survive)"
+            survived_control = verdict == "SURVIVED"
+            print("%-9s %-14s %s (%s), %d tests" % (ident, shown, what, rel, count))
+        else:
+            killed += verdict == "KILLED"
+            shown = "KILLED" if verdict == "KILLED" else "SURVIVED"
+            print("%-9s %-14s %s (%s) -> %s, %s" % (ident, shown, what, rel, ", ".join(tests),
+                                                   "%d assertion failure(s)" % count if verdict == "KILLED"
+                                                   else "all passed"))
     after = tree_digest(VFS)
     identical = before == after
     print("live tree core/recursion_core/vfs sha256 before %s" % before)

@@ -5,11 +5,12 @@ Run from the repository root with the interpreter under test (add ``-X gil=0`` o
 
     python -X utf8 -B tools/check_c_w1_2_120hz.py [--json]
 
-The check copies ``core/recursion_core`` (less ``__pycache__``) to a temporary folder once. For each mutant it
-replaces exactly one line of one module in that copy (the line must occur exactly once), runs the mutant's one
-test there in a child interpreter (the same interpreter and ``-X gil`` setting, ``-B -X utf8 -W
-error::ResourceWarning -m unittest -v``), then puts the copied file's bytes back. The live tree is never
-written; its bytes are hashed before and after and must be the same.
+The check stages isolated per-worker overlays of ``core/recursion_core`` (less ``__pycache__``) in temporary
+folders and runs mutants in parallel. For each mutant it replaces exactly one line of one module in its copy
+(the line must occur exactly once), runs the mutant's one test there in a child interpreter (the same
+interpreter and ``-X gil`` setting, ``-B -X utf8 -X pycache_prefix=<fresh> -W error::ResourceWarning -m
+unittest -v``), then puts the copied file's bytes back. The live tree is never written; its bytes are hashed
+before and after and must be the same.
 
 ``CW12-M0`` changes nothing and runs all twelve tests: it must come back ``SURVIVED / OK``. ``CW12-M1`` to
 ``CW12-M12`` must each be ``KILLED``, and a mutant counts as killed only when the child's complete report is an
@@ -31,14 +32,32 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util as _ilu
 import json
 import os
 import re
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 from typing import NamedTuple
+
+
+def _load_common():
+    path = Path(__file__).resolve().with_name("_check_c_common.py")
+    mod = sys.modules.get("_check_c_common")
+    if mod is not None and Path(getattr(mod, "__file__", "")).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f"missing sibling Check-C helper: {path}")
+    spec = _ilu.spec_from_file_location("_check_c_common", path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules["_check_c_common"] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
 CORE = ROOT / "core"
@@ -110,6 +129,7 @@ def classify(returncode: int | None, report: str, test_id: str, stdout: str = ""
 
     if stdout:
         return "INVALID", "non-empty child stdout"
+    report = _COMMON.strip_ansi(report)
     if any(word in report for word in ("ExceptionGroup", "BaseExceptionGroup", "Exception in thread")):
         return "INVALID", "an exception group or background exception"
     body = report[:-1] if report.endswith("\n") else report
@@ -280,11 +300,8 @@ def tree_digest(root: Path) -> dict[str, str]:
     return out
 
 
-def interpreter_flags() -> list[str]:
-    flags = ["-B", "-X", "utf8", "-W", "error::ResourceWarning"]
-    if sys._xoptions.get("gil") is not None:
-        flags[1:1] = ["-X", f"gil={sys._xoptions['gil']}"]
-    return flags
+def interpreter_flags(*, pycache_prefix: str | Path | None = None) -> list[str]:
+    return _COMMON.interpreter_flags(pycache_prefix=pycache_prefix)
 
 
 def run_tests(tree: Path, tests: list[str]) -> tuple[int | None, str, str]:
@@ -292,15 +309,16 @@ def run_tests(tree: Path, tests: list[str]) -> tuple[int | None, str, str]:
 
     import subprocess  # only the runner starts a child
 
-    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONSTARTUP")}
-    env.update(PYTHONPATH=str(tree), PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
-    argv = [sys.executable, *interpreter_flags(), "-m", "unittest", "-v", *(TESTS + t for t in tests)]
-    try:
-        done = subprocess.run(argv, cwd=tree, env=env, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return None, "timeout", ""
-    return done.returncode, done.stderr, done.stdout
+    env = _COMMON.child_env(pythonpath=tree)
+    with _COMMON.temp_dir("cw12-pycache-") as prefix:
+        argv = [sys.executable, *interpreter_flags(pycache_prefix=prefix),
+                "-m", "unittest", "-v", *(TESTS + t for t in tests)]
+        try:
+            done = subprocess.run(argv, cwd=tree, env=env, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return None, "timeout", ""
+    return done.returncode, _COMMON.strip_ansi(done.stderr), done.stdout
 
 
 def mutate(source: str, mutant: Mutant) -> str:
@@ -313,23 +331,29 @@ def mutate(source: str, mutant: Mutant) -> str:
     return "\n".join(lines)
 
 
-def check() -> dict:
+def _stage_tui_overlay(tree: Path, live: Path) -> None:
+    _COMMON.write_pkg_overlay(tree / PACKAGE, live)
+    shutil.copytree(live / "tui", tree / PACKAGE / "tui", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
+def check(*, jobs: int | None = None) -> dict:
     faults = classifier_faults()
     live = CORE / PACKAGE
     before = tree_digest(live)
-    rows = []
-    with tempfile.TemporaryDirectory(prefix="cw12-") as tmp:
-        tree = Path(tmp)
-        shutil.copytree(live, tree / PACKAGE, ignore=shutil.ignore_patterns("__pycache__"))
-        code, report, stdout = run_tests(tree, [m.test for m in MUTANTS])
-        verdict, detail = classify(code, report, "", stdout)
-        if verdict == "SURVIVED":  # a clean OK report ends with its Ran line, two lines up
-            ran = _RAN.fullmatch(report.rstrip("\n").split("\n")[-3])
-            if int(ran.group(1)) != len(MUTANTS):
-                verdict, detail = "INVALID", "the control did not run every test"
-        rows.append({"id": NOOP, "what": "no change (all 12 tests)", "test": "*", "verdict": verdict,
-                     "detail": detail, "expected": "SURVIVED"})
-        for mutant in MUTANTS:
+    tasks: list[Mutant | None] = [None, *MUTANTS]
+
+    def _run_task(idx: int, mutant: Mutant | None) -> dict:
+        with _COMMON.temp_dir(f"cw12-m{idx}-") as tree:
+            _stage_tui_overlay(tree, live)
+            if mutant is None:
+                code, report, stdout = run_tests(tree, [m.test for m in MUTANTS])
+                verdict, detail = classify(code, report, "", stdout)
+                if verdict == "SURVIVED":  # a clean OK report ends with its Ran line, two lines up
+                    ran = _RAN.fullmatch(report.rstrip("\n").split("\n")[-3])
+                    if not ran or int(ran.group(1)) != len(MUTANTS):
+                        verdict, detail = "INVALID", "the control did not run every test"
+                return {"id": NOOP, "what": "no change (all 12 tests)", "test": "*", "verdict": verdict,
+                        "detail": detail, "expected": "SURVIVED"}
             target = tree / PACKAGE / "tui" / mutant.path
             original = target.read_bytes()
             try:
@@ -340,8 +364,10 @@ def check() -> dict:
                 verdict, detail = "INVALID", str(err)
             finally:
                 target.write_bytes(original)
-            rows.append({"id": mutant.id, "what": mutant.what, "test": mutant.test.rsplit(".", 1)[-1],
-                         "verdict": verdict, "detail": detail, "expected": "KILLED"})
+            return {"id": mutant.id, "what": mutant.what, "test": mutant.test.rsplit(".", 1)[-1],
+                    "verdict": verdict, "detail": detail, "expected": "KILLED"}
+
+    rows = _COMMON.run_parallel_ordered(tasks, _run_task, jobs=jobs)
     after = tree_digest(live)
     killed = sum(1 for row in rows[1:] if row["verdict"] == "KILLED")
     control_ok = rows[0]["verdict"] == "SURVIVED" and rows[0]["detail"] == "OK"
@@ -356,8 +382,10 @@ def check() -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check C for W1.2: physical one-line mutants, each killed.")
     parser.add_argument("--json", action="store_true", help="print the result as one JSON object")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel mutant workers")
     args = parser.parse_args(argv)
-    result = check()
+    jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
+    result = check(jobs=jobs)
     if args.json:
         print(json.dumps(result, sort_keys=True, indent=1))
     else:

@@ -22,14 +22,33 @@ without __pycache__) is hashed before and after; the check fails unless it is by
 
 from __future__ import annotations
 
+import argparse
 import ast
 import hashlib
+import importlib.util as _ilu
 import os
 import re
 import shutil
 import sys
-import tempfile
 from pathlib import Path
+
+
+def _load_common():
+    path = Path(__file__).resolve().with_name("_check_c_common.py")
+    mod = sys.modules.get("_check_c_common")
+    if mod is not None and Path(getattr(mod, "__file__", "")).resolve() == path:
+        return mod
+    if not path.is_file():
+        raise FileNotFoundError(f"missing sibling Check-C helper: {path}")
+    spec = _ilu.spec_from_file_location("_check_c_common", path)
+    assert spec and spec.loader
+    loaded = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    sys.modules["_check_c_common"] = loaded
+    return loaded
+
+
+_COMMON = _load_common()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.join(ROOT, "core")
@@ -107,6 +126,7 @@ def assertion_detail(line: str) -> bool:
 
 def classify_killed(returncode: int, stdout: str, stderr: str, expected: str | None = None) -> str | None:
     """None when the report is one complete, assertion-only failure report; otherwise why not."""
+    stderr = _COMMON.strip_ansi(stderr)
     if returncode != 1:
         return "exit status %d, not 1" % returncode
     if stdout != "":
@@ -197,6 +217,7 @@ def classify_killed(returncode: int, stdout: str, stderr: str, expected: str | N
 
 
 def classify_ok(returncode: int, stdout: str, stderr: str) -> str | None:
+    stderr = _COMMON.strip_ansi(stderr)
     if returncode != 0:
         return "exit status %d" % returncode
     if stdout != "" or "Traceback" in stderr or any(b in stderr for b in _BANNED):
@@ -218,15 +239,14 @@ def classify_ok(returncode: int, stdout: str, stderr: str) -> str | None:
 def run_child(target: str, core: str):
     """One unittest run of ``target`` in a fresh child of this interpreter, build and GIL flag."""
     import subprocess
-    flags = ["-X", "gil=%s" % sys._xoptions["gil"]] if "gil" in sys._xoptions else []
-    with tempfile.TemporaryDirectory(prefix="cw21-pycache-") as prefix:
-        env = dict(os.environ, PYTHONPATH=core, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="ascii:backslashreplace")
-        env.pop("PYTHONWARNINGS", None)
-        command = [sys.executable, *flags, "-B", "-X", "pycache_prefix=" + prefix, "-W", "error::ResourceWarning",
-                   "-m", "unittest", "-v", target]
+
+    with _COMMON.temp_dir("cw21-pycache-") as prefix:
+        env = _COMMON.child_env(pythonpath=core, io_encoding="ascii:backslashreplace")
+        flags = _COMMON.interpreter_flags(utf8=False, pycache_prefix=str(prefix))
+        command = [sys.executable, *flags, "-m", "unittest", "-v", target]
         done = subprocess.run(command, cwd=core, env=env, capture_output=True, text=True, encoding="ascii",
                               errors="replace", timeout=TIMEOUT_S)
-    return done.returncode, done.stdout, done.stderr
+    return done.returncode, done.stdout, _COMMON.strip_ansi(done.stderr)
 
 
 def apply(path: str, original: str, replacement: str) -> bytes:
@@ -247,10 +267,17 @@ def apply(path: str, original: str, replacement: str) -> bytes:
 
 def stage_core(scratch):
     core = os.path.join(scratch, "core")
-    shutil.copytree(CORE, core, ignore=shutil.ignore_patterns("__pycache__"))
-    tool_dir = os.path.join(scratch, "tools")
-    os.mkdir(tool_dir)
-    shutil.copyfile(__file__, os.path.join(tool_dir, os.path.basename(__file__)))
+    src_dst = Path(CORE, "tests", "dst")
+    dst_copy = Path(core, "tests", "dst")
+    dst_copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src_dst, dst_copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    src_tests_init = Path(CORE, "tests", "__init__.py")
+    if src_tests_init.is_file():
+        shutil.copy2(src_tests_init, Path(core, "tests", "__init__.py"))
+    live_pkg = Path(CORE, "recursion_core")
+    if live_pkg.is_dir():
+        _COMMON.write_pkg_overlay(Path(core, "recursion_core"), live_pkg)
+    _COMMON.copy_tool_pair(__file__, Path(scratch, "tools"))
     return core
 
 
@@ -271,8 +298,8 @@ def run_mutant(name, original, replacement, target):
     """Only temporary copies are writable, even if mutation writing fails partway through."""
     before = tree_digest()
     try:
-        with tempfile.TemporaryDirectory(prefix="cw21-mutant-") as scratch:
-            core = stage_core(scratch)
+        with _COMMON.temp_dir("cw21-mutant-") as scratch:
+            core = stage_core(str(scratch))
             apply(os.path.join(core, "tests", "dst", name), original, replacement)
             return run_child(target, core)
     finally:
@@ -280,27 +307,37 @@ def run_mutant(name, original, replacement, target):
             raise RuntimeError("cw21: live tree changed during mutant execution")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check C for the DST harness (core/tests/dst).")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel mutant workers")
+    args = parser.parse_args(argv)
+    jobs = _COMMON.parse_jobs_or_error(parser, args.jobs)
     gil = getattr(sys, "_is_gil_enabled", lambda: True)()
     print("cw21: %s %s gil=%s" % (sys.implementation.name, sys.version.split()[0], "on" if gil else "off"))
     before = tree_digest()
     killed, failures = 0, []
+
+    def _exec_mutant(idx: int, item: tuple):
+        ident, name, original, replacement, test = item
+        target = MODULE if test is None else CASE + test
+        with _COMMON.temp_dir(f"cw21-m{idx}-") as scratch:
+            core = stage_core(str(scratch))
+            code, out, err = run_staged(core, name, original, replacement, target)
+        return ident, name, test, target, code, out, err
+
     try:
-        with tempfile.TemporaryDirectory(prefix="cw21-mutants-") as scratch:
-            core = stage_core(scratch)
-            for ident, name, original, replacement, test in MUTANTS:
-                target = MODULE if test is None else CASE + test
-                code, out, err = run_staged(core, name, original, replacement, target)
-                if test is None:
-                    why = classify_ok(code, out, err)
-                    verdict = "SURVIVED / OK" if why is None else "BROKEN (%s)" % why
-                else:
-                    why = classify_killed(code, out, err, expected=target)
-                    verdict = "KILLED" if why is None else "NOT KILLED (%s)" % why
-                    killed += why is None
-                if why is not None:
-                    failures.append((ident, err))
-                print("%-9s %-15s %-44s %s" % (ident, name, test or "(whole module, control)", verdict), flush=True)
+        ordered = _COMMON.run_parallel_ordered(MUTANTS, _exec_mutant, jobs=jobs)
+        for ident, name, test, target, code, out, err in ordered:
+            if test is None:
+                why = classify_ok(code, out, err)
+                verdict = "SURVIVED / OK" if why is None else "BROKEN (%s)" % why
+            else:
+                why = classify_killed(code, out, err, expected=target)
+                verdict = "KILLED" if why is None else "NOT KILLED (%s)" % why
+                killed += why is None
+            if why is not None:
+                failures.append((ident, err))
+            print("%-9s %-15s %-44s %s" % (ident, name, test or "(whole module, control)", verdict), flush=True)
     finally:
         after = tree_digest()
         if before != after:

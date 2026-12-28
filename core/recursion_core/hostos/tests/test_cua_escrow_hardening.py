@@ -198,6 +198,10 @@ class CuaEscrowHardeningTests(unittest.TestCase):
                 self._refused("E_CUA_JOURNAL_TAINTED", escrow.EscrowLedger, big_path)
                 self._refused("E_CUA_JOURNAL_TAINTED", valid_ledger.mint, 1)
 
+            # Journal existing at stat that vanishes (or swaps to dangling link) at os.open must fail closed.
+            with mock.patch.object(os, "open", side_effect=FileNotFoundError("vanished")):
+                self._refused("E_CUA_JOURNAL_TAINTED", escrow.EscrowLedger, big_path)
+
     def test_future_token_and_invalid_clocks_rejected(self) -> None:
         cap = _signed(issued_at_ms=10_000, ttl_ms=5)
         self._refused("E_CUA_TOKEN_EXPIRED", escrow.verify_five_layers, cap, _live(), clock_ms=lambda: 9999)

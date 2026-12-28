@@ -1,7 +1,6 @@
 """Single-writer capability escrow and atomic desktop target checks."""
 from __future__ import annotations
 
-import contextlib
 import enum
 import errno
 import hashlib
@@ -9,7 +8,6 @@ import hmac
 import json
 import os
 import re
-import stat
 import sys
 import threading
 import time
@@ -17,6 +15,19 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+
+from ._cua_escrow_guards import (
+    atomic_replace_journal as _atomic_replace_journal_impl,
+    check_box_match as _check_box_match_impl,
+    check_pixels as _check_pixels_impl,
+    downscale_box_gray_impl as _downscale_box_gray_impl,
+    journal_bytes_match as _journal_bytes_match,
+    no_dup_pairs as _no_dup_pairs,
+    normalize_trusted_issuers as _normalize_trusted_issuers_impl,
+    parse_journal_data as _parse_journal_data,
+    read_journal_payload as _read_journal_payload,
+    snapshot_value as _snapshot_value,
+)
 
 DEFAULT_TTL_MS = 5000
 CHECK_BUDGET_MS = 150
@@ -73,109 +84,17 @@ def _replace_with_retry(tmp, path):
             time.sleep(0.01 * 2**attempt)
 
 
-def _journal_bytes_match(path: Path, expected: bytes) -> bool | None:
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size != len(expected):
-            return False
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                return handle.read(len(expected) + 1) == expected
-        finally:
-            os.close(fd)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return None
-
-
-def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError("duplicate key")
-        out[k] = v
-    return out
-
-
 def _atomic_replace_journal(path, data, latch, *, committed: list[bool] | None = None):
-    import tempfile
-    from importlib import import_module
-    latch.check()
-    try:
-        dio = import_module("recursion_core.workspace._durable_io")
-    except ModuleNotFoundError as exc:
-        if exc.name != "recursion_core.workspace._durable_io":
-            raise
-        dio = None
-    errors = (OSError, dio.DurableIOError) if dio is not None else (OSError,)
-    tmp = None
-    replaced = False
-    dio_latch = dio.TaintLatch() if dio is not None else None
-    try:
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-        tmp = Path(stream.name)
-        with stream:
-            stream.write(data)
-            stream.flush()
-            if dio is not None:
-                dio.fsync_or_taint(stream.fileno(), latch=dio_latch)
-            else:
-                os.fsync(stream.fileno())
-        if dio is not None:
-            dio.replace_atomic(tmp, path, latch=dio_latch)
-        else:
-            _replace_with_retry(tmp, path)
-        replaced = True
-        if committed is not None:
-            committed[0] = True
-        if dio is None and os.name == "posix":
-            dir_fd = -1
-            try:
-                dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                os.fsync(dir_fd)
-            finally:
-                if dir_fd >= 0:
-                    os.close(dir_fd)
-    except BaseException as exc:
-        if dio_latch is not None and isinstance(getattr(dio_latch, "taint_error", None), BaseException):
-            latch.tainted = True
-        if not replaced and tmp is not None:
-            tmp_gone = False
-            try:
-                os.lstat(tmp)
-            except FileNotFoundError:
-                tmp_gone = True
-            except OSError:
-                tmp_gone = False
-            if tmp_gone:
-                match = _journal_bytes_match(path, data)
-                if match is True:
-                    replaced = True
-                    if committed is not None:
-                        committed[0] = True
-                    latch.tainted = True
-                elif match is None:
-                    latch.tainted = True
-        elif replaced:
-            latch.tainted = True
-        if isinstance(exc, errors):
-            if dio is not None and isinstance(exc, dio.DurableIOError):
-                taint = getattr(exc, "code", None) == "E_DIO_TAINTED_EIO" or latch.tainted
-            else:
-                taint = exc.errno in _TAINT_ERRNOS or getattr(exc, "winerror", None) == 1117 or latch.tainted
-            if taint:
-                latch.tainted = True
-                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
-        raise
-    finally:
-        if tmp and not replaced:
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
+    _atomic_replace_journal_impl(
+        path,
+        data,
+        latch,
+        committed=committed,
+        replace_with_retry=_replace_with_retry,
+        bytes_match=_journal_bytes_match,
+        error_cls=EscrowError,
+        taint_errnos=_TAINT_ERRNOS,
+    )
 
 
 class EscrowLedger:
@@ -190,53 +109,12 @@ class EscrowLedger:
             {},
         )
         if self._path is not None:
-            try:
-                st = os.lstat(self._path)
-            except FileNotFoundError:
+            raw = _read_journal_payload(self._path, self._latch, max_bytes=_MAX_JOURNAL_BYTES, error_cls=EscrowError)
+            if raw is None:
                 return
-            except OSError as exc:
-                self._latch.tainted = True
-                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_JOURNAL_BYTES:
-                self._latch.tainted = True
-                raise EscrowError("E_CUA_JOURNAL_TAINTED")
-            fd = -1
-            try:
-                fd = os.open(self._path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_JOURNAL_BYTES:
-                    self._latch.tainted = True
-                    raise EscrowError("E_CUA_JOURNAL_TAINTED")
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    raw = handle.read(_MAX_JOURNAL_BYTES + 1)
-                if len(raw) > _MAX_JOURNAL_BYTES:
-                    self._latch.tainted = True
-                    raise EscrowError("E_CUA_JOURNAL_TAINTED")
-            except EscrowError:
-                raise
-            except OSError as exc:
-                self._latch.tainted = True
-                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-            try:
-                data = json.loads(raw, object_pairs_hook=_no_dup_pairs)
-                if (not isinstance(data, dict) or not isinstance(data.get("counts"), dict)
-                        or not isinstance(data.get("states"), dict)
-                        or self._counts.keys() != data["counts"].keys()):
-                    raise ValueError
-                states: dict[str, EscrowState] = {}
-                for k, v in data["states"].items():
-                    if type(k) is not str or not k:
-                        raise ValueError
-                    states[k] = EscrowState(v)
-                counts = dict(data["counts"])
-                self._check_snapshot(counts, states)
-                self._snap = (counts, states)
-            except (ValueError, KeyError, TypeError, AttributeError, RecursionError, EscrowError) as exc:
-                self._latch.tainted = True
-                raise EscrowError("E_CUA_JOURNAL_TAINTED") from exc
+            self._snap = _parse_journal_data(
+                raw, self._counts.keys(), EscrowState, self._check_snapshot, self._latch, EscrowError,
+            )
             for key, state in list(self._states.items()):
                 if state is EscrowState.TRANSIT:
                     self.forfeit(key, "interrupted")
@@ -425,42 +303,10 @@ class CapabilityToken:
 
 
 def _snapshot(value, depth=0, proof=False):
-    if depth > 40:
-        raise EscrowError("E_CUA_SCHEMA_INVALID")
-    if isinstance(value, (CapabilityToken, TargetBinding)):
-        raw_items = list(vars(value).items())
-        return {k: _snapshot(v, depth + 1, proof or k in ("crop_digest", "identity")) for k, v in raw_items}
-    if not isinstance(value, Mapping) and hasattr(value, "__dict__"):
-        try:
-            items = list(vars(value).items())
-        except (RuntimeError, TypeError) as exc:
-            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
-        for key, item in items:
-            name = str(key).casefold()
-            if any(word in name for word in _BLOCKED):
-                raise EscrowError("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
-            _snapshot(item, depth + 1, proof or name in ("crop_digest", "identity"))
-        return value
-    if isinstance(value, Mapping):
-        try:
-            items = list(value.items())
-        except (RuntimeError, TypeError) as exc:
-            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
-        out = {}
-        for key, item in items:
-            name = str(key).casefold()
-            if any(word in name for word in _BLOCKED):
-                raise EscrowError("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
-            out[key] = _snapshot(item, depth + 1, proof or name in ("crop_digest", "identity"))
-        return out
-    if isinstance(value, (list, tuple)):
-        try:
-            seq = list(value)
-        except (RuntimeError, TypeError) as exc:
-            raise EscrowError("E_CUA_SCHEMA_INVALID") from exc
-        copied = [_snapshot(item, depth + 1, proof) for item in seq]
-        return tuple(copied) if isinstance(value, tuple) else copied
-    return value
+    return _snapshot_value(
+        value, token_types=(CapabilityToken, TargetBinding), blocked=_BLOCKED,
+        error_cls=EscrowError, depth=depth, proof=proof,
+    )
 
 
 def reject_client_hash(value, depth=0, proof=False):
@@ -537,18 +383,7 @@ _PUBLIC_KEY = re.compile(r"[0-9a-f]{64}|[0-9a-f]{3904}")
 
 
 def _normalize_trusted_issuers(trusted_issuer_pubkeys) -> frozenset[str]:
-    if trusted_issuer_pubkeys is None:
-        return frozenset()
-    try:
-        if isinstance(trusted_issuer_pubkeys, (str, bytes)):
-            raise TypeError
-        keys = frozenset(trusted_issuer_pubkeys)
-    except TypeError as exc:
-        raise EscrowError("E_CUA_UNTRUSTED_ISSUER", "trusted issuers must be an iterable of keys") from exc
-    for key in keys:
-        if type(key) is not str or not (_PUBLIC_KEY.fullmatch(key) or re.fullmatch(r"ed25519:[0-9a-f]{32}", key)):
-            raise EscrowError("E_CUA_UNTRUSTED_ISSUER", "invalid issuer key")
-    return keys
+    return _normalize_trusted_issuers_impl(trusted_issuer_pubkeys, public_key_re=_PUBLIC_KEY, error_cls=EscrowError)
 
 
 def _is_trusted_issuer(pubkey_hex: str, trusted: frozenset[str]) -> bool:
@@ -648,20 +483,8 @@ def _tree(target, live):
         raise EscrowError("E_CUA_L3_TREE", layer=3)
 
 
-def _norm_box(box):
-    if isinstance(box, Mapping) and set(box) == {"x", "y", "width", "height"}:
-        return {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
-    return box
-
-
 def _check_box_match(expected, dpi, actual, scale):
-    expected, actual = _norm_box(expected), _norm_box(actual)
-    if (not all(type(s) is int and 0 < s < 2**31 for s in (dpi, scale))
-            or not all(isinstance(b, Mapping) and set(b) == {"x", "y", "w", "h"}
-                       and all(type(v) is int and abs(v) < 2**31 for v in b.values())
-                       and b["w"] > 0 and b["h"] > 0 for b in (actual, expected))
-            or any(abs(round(actual[k] * dpi / scale) - v) > L4_MAX_PX_DELTA for k, v in expected.items())):
-        raise EscrowError("E_CUA_L4_BBOX", layer=4)
+    _check_box_match_impl(expected, dpi, actual, scale, max_px_delta=L4_MAX_PX_DELTA, error_cls=EscrowError)
 
 
 def _bbox(target, live):
@@ -675,30 +498,10 @@ def _bbox(target, live):
 
 
 def _pixels(target, live):
-    expected, actual = target.crop_digest, live.get("crop_digest")
-    norm_proofs = []
-    for proof in (expected, actual):
-        if not isinstance(proof, Mapping):
-            raise EscrowError("E_CUA_L5_PIXELS", layer=5)
-        if proof.get("alg") not in ("blake3", "sha256"):
-            alg = str(proof.get("alg")).casefold()
-            code = "E_CUA_PERCEPTUAL_ONLY" if any(word in alg for word in _BLOCKED) else "E_CUA_L5_PIXELS"
-            raise EscrowError(code, layer=5)
-        present = [k for k in ("hex", "digest", "value") if k in proof]
-        if not present or not all(type(proof[k]) is str and _HEX64.fullmatch(proof[k]) is not None for k in present):
-            raise EscrowError("E_CUA_L5_PIXELS", layer=5)
-        norm = dict(proof)
-        for k in present:
-            norm[k] = norm[k].lower()
-        norm_proofs.append(norm)
-    if hmac.compare_digest(_canonical(norm_proofs[0]), _canonical(norm_proofs[1])):
-        return
-    score, change = live.get("masked_ssim"), live.get("global_changed_fraction")
-    if not (type(score) in (int, float) and L5_MIN_MASKED_SSIM <= score <= 1
-            and type(change) in (int, float) and 0 <= change < L5_MAX_GLOBAL_CHANGE
-            and type(target.ssim_mask_ref) is str and target.ssim_mask_ref
-            and type(live.get("ssim_mask_ref")) is str and target.ssim_mask_ref == live["ssim_mask_ref"]):
-        raise EscrowError("E_CUA_L5_PIXELS", layer=5)
+    _check_pixels_impl(
+        target, live, hex64_re=_HEX64, blocked=_BLOCKED, canonical_fn=_canonical,
+        min_ssim=L5_MIN_MASKED_SSIM, max_change=L5_MAX_GLOBAL_CHANGE, error_cls=EscrowError,
+    )
 
 
 def clock_ms():
@@ -745,22 +548,4 @@ def validate_downscale_method(method: str) -> str:
 
 
 def downscale_box_gray(pixels: bytes, width: int, height: int, dst_w: int, dst_h: int) -> bytes:
-    if (not isinstance(pixels, (bytes, bytearray, memoryview))
-            or not all(type(v) is int for v in (width, height, dst_w, dst_h))
-            or not (0 < dst_w <= width and 0 < dst_h <= height and len(pixels) == width * height)):
-        raise EscrowError("E_CUA_SCHEMA_INVALID")
-
-    def spans(size, dest):
-        for i in range(dest):
-            lo, hi = i * size, (i + 1) * size
-            yield [(n, min(hi, (n + 1) * dest) - max(lo, n * dest))
-                   for n in range(lo // dest, (hi - 1) // dest + 1)]
-
-    columns = list(spans(width, dst_w))
-    area = width * height
-    out = bytearray()
-    for rows in spans(height, dst_h):
-        for column in columns:
-            total = sum(pixels[y * width + x] * dy * dx for y, dy in rows for x, dx in column)
-            out.append((total + area // 2) // area)
-    return bytes(out)
+    return _downscale_box_gray_impl(pixels, width, height, dst_w, dst_h, error_cls=EscrowError)

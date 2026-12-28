@@ -45,7 +45,7 @@ import struct
 import sys
 import threading
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 CONTRACT = "csl-plugin-host/1"
 MAGIC = b"CSLIPC01"
@@ -56,11 +56,14 @@ MAX_SLOTS = 8
 HEADER = struct.Struct("<8sQQQII")
 # Slot header: epoch, the slot's full sequence, payload length, CRC32 (zlib) of exactly that many bytes.
 SLOT = struct.Struct("<QQII")
+_U64 = struct.Struct("<Q")
 _W_AT = 16
 _R_AT = 24
 MAX_DECLARATION_BYTES = 4096
 MAX_NAMES = 64
 MAX_NAME_CHARS = 64
+_HOST_LAYOUT_LOCK = threading.Lock()
+_HOST_LAYOUT_CACHE: tuple[int, ...] | None = None
 
 # The one name the reader checks a copy through, so a test can watch the moment the check runs.
 _crc32 = zlib.crc32
@@ -133,13 +136,20 @@ FLAT_LAYOUT = _lay_out(REQUEST_FIELDS) + _lay_out(RESPONSE_FIELDS)
 
 def host_layout() -> tuple:
     """The 14 numbers this interpreter's C layout gives the two structs, read through ctypes."""
-    kinds = {"u32": ctypes.c_uint32, "i32": ctypes.c_int32, "u64": ctypes.c_uint64, "ptr": ctypes.c_void_p}
-    numbers: tuple = ()
-    for fields in (REQUEST_FIELDS, RESPONSE_FIELDS):
-        flat = type("Flat", (ctypes.Structure,), {"_fields_": [(name, kinds[kind]) for name, kind in fields]})
-        numbers += (ctypes.sizeof(flat), ctypes.alignment(flat))
-        numbers += tuple(getattr(flat, name).offset for name, _ in fields)
-    return numbers
+    global _HOST_LAYOUT_CACHE
+    cached = _HOST_LAYOUT_CACHE
+    if cached is not None:
+        return cached
+    with _HOST_LAYOUT_LOCK:
+        if _HOST_LAYOUT_CACHE is None:
+            kinds = {"u32": ctypes.c_uint32, "i32": ctypes.c_int32, "u64": ctypes.c_uint64, "ptr": ctypes.c_void_p}
+            numbers: tuple = ()
+            for fields in (REQUEST_FIELDS, RESPONSE_FIELDS):
+                flat = type("Flat", (ctypes.Structure,), {"_fields_": [(name, kinds[kind]) for name, kind in fields]})
+                numbers += (ctypes.sizeof(flat), ctypes.alignment(flat))
+                numbers += tuple(getattr(flat, name).offset for name, _ in fields)
+            _HOST_LAYOUT_CACHE = numbers
+        return _HOST_LAYOUT_CACHE
 
 
 def host_supported() -> bool:
@@ -297,8 +307,9 @@ class Ring:
         # Bytes first, then the slot header, then W: a reader that sees W sees the whole frame.
         self._view[start:start + len(payload)] = payload
         SLOT.pack_into(self._view, at, self.epoch, seq, len(payload), _crc32(payload))
-        self.write_seq = seq + 1
-        struct.pack_into("<Q", self._view, _W_AT, self.write_seq)
+        next_seq = seq + 1
+        _U64.pack_into(self._view, _W_AT, next_seq)
+        self.write_seq = next_seq
         return seq
 
     def confirm(self) -> None:
@@ -317,11 +328,13 @@ class Ring:
         _whole(count, 1, self.slots, "count")
         if self.read_seq > U64 - count:
             raise Refused("cursor_exhausted", "this queue's sequence is used up; start a new epoch")
-        self.write_seq = self.read_seq + count
-        return tuple(self._take_one() for _ in range(count))
+        expected_w = self.read_seq + count
+        frames = tuple(self._take_one(expected_w) for _ in range(count))
+        self.write_seq = expected_w
+        return frames
 
-    def _take_one(self) -> bytes:
-        self._expect(self.write_seq, self.read_seq)
+    def _take_one(self, expected_w: int | None = None) -> bytes:
+        self._expect(self.write_seq if expected_w is None else expected_w, self.read_seq)
         at = self._slot(self.read_seq)
         # One snapshot of the slot header; this endpoint's own geometry alone gives every offset.
         epoch, seq, length, checksum = SLOT.unpack_from(self._view, at)
@@ -334,8 +347,9 @@ class Ring:
         data = bytes(self._view[start:start + length])
         if len(data) != length or _crc32(data) != checksum:
             raise Refused("bad_crc", "the frame's bytes do not match its CRC32")
-        self.read_seq += 1
-        struct.pack_into("<Q", self._view, _R_AT, self.read_seq)
+        next_seq = self.read_seq + 1
+        _U64.pack_into(self._view, _R_AT, next_seq)
+        self.read_seq = next_seq
         return data
 
     def release(self) -> None:
@@ -349,7 +363,7 @@ class Ring:
 # 3. The capability allowlist
 # ---------------------------------------------------------------------------------------------
 
-_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}")
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}", re.ASCII)
 # Tier S0, the host's own: its approvals, its safety marks and its view of the person. A worker never
 # declares one and a host never grants one through this route.
 RESERVED_SPACE = "host"
@@ -359,20 +373,30 @@ RESERVED_MARKS = frozenset({"approved", "air_gapped", "confined", "host_verified
 def _name(value, what: str) -> str:
     if type(value) is not str:
         raise Refused("bad_name", f"{what} must be a str, not {_shown(value)}")
-    if len(value) > MAX_NAME_CHARS or not value.isascii() or not _NAME.fullmatch(value):
+    if len(value) > MAX_NAME_CHARS or _NAME.fullmatch(value) is None:
         raise Refused("bad_name", f"{what} {_shown(value)} is not a lower case dotted name")
     return value
+
+
+def _is_reserved_valid(name: str) -> bool:
+    return name == RESERVED_SPACE or name.startswith(RESERVED_SPACE + ".") or name in RESERVED_MARKS
 
 
 def is_reserved(name) -> bool:
     """Whether a name is in tier S0, the host's own."""
     _name(name, "name")
-    return name == RESERVED_SPACE or name.startswith(RESERVED_SPACE + ".") or name in RESERVED_MARKS
+    return _is_reserved_valid(name)
 
 
 def _names(values, what: str) -> frozenset:
     if type(values) not in (tuple, list, frozenset):
         raise Refused("bad_name", f"{what} must be a tuple, list or frozenset of names")
+    if type(values) is frozenset:
+        if len(values) > MAX_NAMES:
+            raise Refused("bad_name", f"{what} holds more than {MAX_NAMES} names")
+        for item in values:
+            _name(item, what)
+        return values
     items = tuple(values)  # one snapshot
     if len(items) > MAX_NAMES:
         raise Refused("bad_name", f"{what} holds more than {MAX_NAMES} names")
@@ -382,64 +406,92 @@ def _names(values, what: str) -> frozenset:
     return frozenset(checked)
 
 
-def _no_reserved(names: frozenset, code: str, what: str) -> None:
-    reserved = sorted(name for name in names if is_reserved(name))
+def _no_reserved_validated(names: frozenset, code: str, what: str) -> None:
+    reserved = sorted(name for name in names if _is_reserved_valid(name))
     if reserved:
         raise Refused(code, f"{what} names {', '.join(reserved)}, which only the host may hold")
+
+
+def _instance_frozenset(obj: object, attr: str, code: str, what: str) -> frozenset:
+    raw = vars(obj).get(attr, None)
+    if type(raw) is not frozenset:
+        raise Refused(code, f"{what} must be a frozenset of names")
+    return raw
+
+
+def _encode_validated(needs: frozenset, fails: frozenset) -> bytes:
+    fails_part = ",".join(f'"{name}"' for name in sorted(fails)) if fails else ""
+    needs_part = ",".join(f'"{name}"' for name in sorted(needs)) if needs else ""
+    raw = f'{{"contract":"{CONTRACT}","fails":[{fails_part}],"needs":[{needs_part}]}}'.encode("ascii")
+    if len(raw) > MAX_DECLARATION_BYTES:
+        raise Refused("bad_declaration", f"a declaration is at most {MAX_DECLARATION_BYTES} bytes in its "
+                      f"canonical form, and this one is {len(raw)}")
+    return raw
 
 
 @dataclass(frozen=True)
 class Declaration:
     """What a worker says it needs (capabilities) and may report (failures): its static effect row."""
 
-    needs: frozenset = frozenset()
-    fails: frozenset = frozenset()
+    needs: frozenset = field(default_factory=frozenset)
+    fails: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "needs", _names(self.needs, "needs"))
-        object.__setattr__(self, "fails", _names(self.fails, "fails"))
-        _no_reserved(self.needs, "reserved_capability", "the declaration")
-        _canonical(self)
+        needs = _names(self.needs, "needs")
+        fails = _names(self.fails, "fails")
+        _no_reserved_validated(needs, "reserved_capability", "the declaration")
+        _encode_validated(needs, fails)
+        object.__setattr__(self, "needs", needs)
+        object.__setattr__(self, "fails", fails)
 
 
 @dataclass(frozen=True)
 class HostGrant:
     """What the host offers this worker: the capabilities it may hold and the failures the host handles."""
 
-    capabilities: frozenset = frozenset()
-    failures: frozenset = frozenset()
+    capabilities: frozenset = field(default_factory=frozenset)
+    failures: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "capabilities", _names(self.capabilities, "capabilities"))
-        object.__setattr__(self, "failures", _names(self.failures, "failures"))
-        _no_reserved(self.capabilities, "reserved_in_grant", "the grant")
+        caps = _names(self.capabilities, "capabilities")
+        fails = _names(self.failures, "failures")
+        _no_reserved_validated(caps, "reserved_in_grant", "the grant")
+        object.__setattr__(self, "capabilities", caps)
+        object.__setattr__(self, "failures", fails)
 
 
 @dataclass(frozen=True)
 class Admission:
     """What one worker may do: the intersection ``admit`` gave it. Every use is checked against it."""
 
-    capabilities: frozenset = frozenset()
-    failures: frozenset = frozenset()
+    capabilities: frozenset = field(default_factory=frozenset)
+    failures: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "capabilities", _names(self.capabilities, "capabilities"))
-        object.__setattr__(self, "failures", _names(self.failures, "failures"))
-        _no_reserved(self.capabilities, "reserved_capability", "the admission")
+        caps = _names(self.capabilities, "capabilities")
+        fails = _names(self.failures, "failures")
+        _no_reserved_validated(caps, "reserved_capability", "the admission")
+        object.__setattr__(self, "capabilities", caps)
+        object.__setattr__(self, "failures", fails)
 
     def check_use(self, name) -> str:
         """Refuse a capability this worker did not declare and get, and every name of tier S0."""
         _name(name, "capability")
-        if is_reserved(name):
+        if _is_reserved_valid(name):
             raise Refused("reserved_capability", f"{name} is the host's own")
-        if name not in self.capabilities:
+        caps = _instance_frozenset(self, "capabilities", "bad_value", "admission capabilities")
+        _names(caps, "capabilities")
+        _no_reserved_validated(caps, "reserved_capability", "the admission")
+        if name not in caps:
             raise Refused("undeclared_capability", f"{name} was not declared and granted")
         return name
 
     def check_failure(self, name) -> str:
         """Refuse a failure this worker did not declare: the host treats that as a broken contract."""
         _name(name, "failure")
-        if name not in self.failures:
+        fails = _instance_frozenset(self, "failures", "bad_value", "admission failures")
+        _names(fails, "failures")
+        if name not in fails:
             raise Refused("undeclared_failure", f"{name} is not in the worker's declared failures")
         return name
 
@@ -448,28 +500,38 @@ def admit(declaration, grant) -> Admission:
     """Give a worker exactly what it declared, and only if the host grants all of it."""
     if type(declaration) is not Declaration or type(grant) is not HostGrant:
         raise Refused("bad_value", "admit takes a Declaration and a HostGrant")
-    _no_reserved(declaration.needs, "reserved_capability", "the declaration")
-    _no_reserved(grant.capabilities, "reserved_in_grant", "the grant")
-    _canonical(declaration)
-    missing = declaration.needs - grant.capabilities
+    raw_needs = _instance_frozenset(declaration, "needs", "bad_declaration", "declaration needs")
+    raw_fails = _instance_frozenset(declaration, "fails", "bad_declaration", "declaration fails")
+    raw_caps = _instance_frozenset(grant, "capabilities", "bad_value", "grant capabilities")
+    raw_grant_fails = _instance_frozenset(grant, "failures", "bad_value", "grant failures")
+    decl_needs = _names(raw_needs, "needs")
+    decl_fails = _names(raw_fails, "fails")
+    _no_reserved_validated(decl_needs, "reserved_capability", "the declaration")
+    grant_caps = _names(raw_caps, "capabilities")
+    grant_fails = _names(raw_grant_fails, "failures")
+    _no_reserved_validated(grant_caps, "reserved_in_grant", "the grant")
+    _encode_validated(decl_needs, decl_fails)
+    missing = decl_needs - grant_caps
     if missing:
         raise Refused("not_granted", f"the host does not grant {', '.join(sorted(missing))}")
-    unhandled = declaration.fails - grant.failures
+    unhandled = decl_fails - grant_fails
     if unhandled:
         raise Refused("failure_not_handled", f"the host does not handle {', '.join(sorted(unhandled))}")
-    return Admission(capabilities=declaration.needs & grant.capabilities,
-                     failures=declaration.fails & grant.failures)
+    admission = object.__new__(Admission)
+    object.__setattr__(admission, "capabilities", decl_needs)
+    object.__setattr__(admission, "failures", decl_fails)
+    return admission
 
 
 def _canonical(declaration) -> bytes:
-    # The wire form, refused when it is longer than parse_declaration reads: a declaration that is
-    # built, admitted or encoded is always one a worker can send and the host can read back.
-    body = {"contract": CONTRACT, "fails": sorted(declaration.fails), "needs": sorted(declaration.needs)}
-    raw = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("ascii")
-    if len(raw) > MAX_DECLARATION_BYTES:
-        raise Refused("bad_declaration", f"a declaration is at most {MAX_DECLARATION_BYTES} bytes in its "
-                      f"canonical form, and this one is {len(raw)}")
-    return raw
+    # The wire form, refused when forged or longer than parse_declaration reads: every declaration
+    # built, admitted or encoded can cross the wire and read back as itself.
+    raw_needs = _instance_frozenset(declaration, "needs", "bad_declaration", "declaration needs")
+    raw_fails = _instance_frozenset(declaration, "fails", "bad_declaration", "declaration fails")
+    needs = _names(raw_needs, "needs")
+    fails = _names(raw_fails, "fails")
+    _no_reserved_validated(needs, "reserved_capability", "the declaration")
+    return _encode_validated(needs, fails)
 
 
 def encode_declaration(declaration) -> bytes:

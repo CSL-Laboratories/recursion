@@ -23,7 +23,9 @@ cancellation after the open releases every handle taken.
 """
 from __future__ import annotations
 
+import sys
 import threading
+import weakref
 
 from recursion_core.win32.paths import (
     SharingViolation,
@@ -39,83 +41,219 @@ from recursion_core.win32.paths import (
 LOCK_NAME = "recursion-daemon.lock"
 
 
+def _is_trace_hook(frame: object, next_frame: object) -> bool:
+    code = frame.f_code
+    if next_frame.f_code is getattr(sys.gettrace(), "__code__", None):
+        return True
+    for value in next_frame.f_locals.values():
+        if value is frame or value is code:
+            return True
+        if type(value) is tuple and any(item is frame or item is code for item in value):
+            return True
+    return False
+
+
+def _release_once(real: object, box: list[object | None]) -> None:
+    handle = box[0]
+    if handle is None:
+        return
+    release = real.release_handle
+    try:
+        box[0] = (release(handle), None)[1]
+    except Exception:
+        box[0] = None
+        raise
+    except BaseException as exc:
+        tb = exc.__traceback__
+        if tb is not None and tb.tb_next is not None and not _is_trace_hook(tb.tb_frame, tb.tb_next.tb_frame):
+            box[0] = None
+        raise
+
+
+def _finalize_handle(mutex: threading.Lock, real: object, box: list[object | None]) -> None:
+    try:
+        with mutex:
+            _release_once(real, box)
+    finally:
+        if box[0] is not None:
+            with mutex:
+                _release_once(real, box)
+
+
+def _open_lock_in_folder(
+    real: object, folder_box: list[object | None], opened_box: list[object | None],
+) -> tuple[str, str]:
+    try:
+        sid = real.current_user_sid()
+        sddl = protected_sddl(sid)
+        opened_box[0] = real.open_lock(folder_box[0], LOCK_NAME, sddl)
+        return sid, sddl
+    finally:
+        _release_once(real, folder_box)
+
+
+def _lock_opened(real: object, opened: object, held_box: list[object | None]) -> None:
+    try:
+        held_box[0] = real.lock(opened)
+    except SharingViolation:
+        raise Win32Refused("already_running") from None
+
+
+def _open_and_lock(
+    real: object,
+    state: str,
+    folder_box: list[object | None],
+    opened_box: list[object | None],
+    held_box: list[object | None],
+) -> tuple[str, str]:
+    sid, sddl = _open_lock_in_folder(real, folder_box, opened_box)
+    opened = opened_box[0]
+    seen = real.describe(opened)
+    if seen.is_reparse:
+        raise Win32Refused("reparse_point")
+    if seen.is_dir:
+        raise Win32Refused("path_refused")
+    if _sid_key(seen.owner) != _sid_key(sid):
+        raise Win32Refused("owner_mismatch")
+    if real.links(opened) != 1:
+        raise Win32Refused("lock_hard_linked")
+    if not real.local_volume(opened):
+        raise Win32Refused("volume_not_local")
+    check_owned(real, opened, sid, sddl, seen=seen)  # before the lock: taking it needs read, which a narrowed DACL denies
+    _lock_opened(real, opened, held_box)
+    path = _join(state, LOCK_NAME)
+    _release_once(real, opened_box)
+    return sid, path
+
+
+def _rollback_held(real: object, held_box: list[object | None], finalizer: weakref.finalize | None) -> None:
+    try:
+        if finalizer is not None:
+            finalizer.detach()
+    finally:
+        _release_once(real, held_box)
+
+
+def _rollback_acquire(
+    real: object,
+    held_box: list[object | None],
+    opened_box: list[object | None],
+    finalizer: weakref.finalize | None,
+) -> None:
+    try:
+        _rollback_held(real, held_box, finalizer)
+    finally:
+        _release_once(real, opened_box)
+
+
+def _rollback_state(
+    lock: UserLock,
+    real: object,
+    held_box: list[object | None],
+    opened_box: list[object | None],
+    finalizer: weakref.finalize | None,
+) -> None:
+    try:
+        lock._clear_fields()
+    finally:
+        _rollback_acquire(real, held_box, opened_box, finalizer)
+
+
+def _detach_finalizer(lock: UserLock, finalizer: weakref.finalize) -> None:
+    try:
+        finalizer.detach()
+    finally:
+        if not finalizer.alive:
+            lock._finalizer = None
+
+
 class UserLock:
-    def __init__(self, api: object) -> None:
+    def __init__(self, api: object, *, auto_release: bool = False) -> None:
+        if type(auto_release) is not bool:
+            raise TypeError("auto_release must be a bool")
         self._api = api
+        self._auto_release = auto_release
         self._lock = threading.Lock()
         self._real: object | None = None   # the backend that took the lock; release gives it back there
-        self._handle: object | None = None
+        self._held_box: list[object | None] | None = None
+        self._finalizer: weakref.finalize | None = None
         self.path: str | None = None
         self.state_path: str | None = None
         self.owner: str | None = None
         self.state_repaired: bool = False
 
+    @property
+    def _handle(self) -> object | None:
+        return None if self._held_box is None else self._held_box[0]
+
+    def _clear_fields(self) -> None:
+        self._held_box = None
+        self._real = None
+        self._finalizer = None
+        self.path = self.state_path = self.owner = None
+        self.state_repaired = False
+
     def acquire(self) -> UserLock:
         with self._lock:
-            if self._handle is not None:
-                raise Win32Refused("already_running")
-            real = backend(self._api)
-            state, folder, _dir_sid, state_repaired = open_state_dir_checked(real)
-            return self._acquire_in_state_dir(real, state, folder, state_repaired)
+            return self._acquire_locked()
+
+    def _acquire_locked(self) -> UserLock:
+        if self._handle is not None:
+            raise Win32Refused("already_running")
+        real = backend(self._api)
+        folder_box: list[object | None] = [None]
+        try:
+            state, folder_box[0], _dir_sid, state_repaired = open_state_dir_checked(real)
+            return self._acquire_in_state_dir(real, state, folder_box, state_repaired)
+        except BaseException:
+            _release_once(real, folder_box)
+            raise
 
     def acquire_in_state_dir(
         self, real: object, state: str, folder: object, *, state_repaired: bool = False,
     ) -> UserLock:
         """Take the lock inside an already-verified ``folder`` handle (always releases ``folder``)."""
-        handed_off = False
         try:
-            with self._lock:
-                handed_off = True
-                return self._acquire_in_state_dir(real, state, folder, state_repaired)
-        finally:
-            if not handed_off:
-                real.release_handle(folder)
+            folder_box: list[object | None] = [folder]
+            return self._acquire_folder_locked(real, state, folder_box, state_repaired)
+        except BaseException:
+            if "folder_box" not in locals():
+                if folder is not None:
+                    real.release_handle(folder)
+            else:
+                _release_once(real, folder_box)
+            raise
 
-    def _acquire_in_state_dir(self, real: object, state: str, folder: object, state_repaired: bool) -> UserLock:
+    def _acquire_folder_locked(
+        self, real: object, state: str, folder_box: list[object | None], state_repaired: bool,
+    ) -> UserLock:
+        with self._lock:
+            return self._acquire_in_state_dir(real, state, folder_box, state_repaired)
+
+    def _acquire_in_state_dir(
+        self, real: object, state: str, folder_box: list[object | None], state_repaired: bool,
+    ) -> UserLock:
         if self._handle is not None:
-            real.release_handle(folder)
+            _release_once(real, folder_box)
             raise Win32Refused("already_running")
-        opened: object | None = None
-        held: object | None = None
+        opened_box: list[object | None] = [None]
+        held_box: list[object | None] = [None]
+        finalizer: weakref.finalize | None = None
         try:
-            try:
-                sid = real.current_user_sid()
-                sddl = protected_sddl(sid)
-                opened = real.open_lock(folder, LOCK_NAME, sddl)
-            finally:
-                real.release_handle(folder)
-            seen = real.describe(opened)
-            if seen.is_reparse:
-                raise Win32Refused("reparse_point")
-            if seen.is_dir:
-                raise Win32Refused("path_refused")
-            if _sid_key(seen.owner) != _sid_key(sid):
-                raise Win32Refused("owner_mismatch")
-            if real.links(opened) != 1:
-                raise Win32Refused("lock_hard_linked")
-            if not real.local_volume(opened):
-                raise Win32Refused("volume_not_local")
-            check_owned(real, opened, sid, sddl, seen=seen)  # before the lock: taking it needs read, which a narrowed DACL denies
-            try:
-                held = real.lock(opened)
-            except SharingViolation:
-                raise Win32Refused("already_running") from None
-            path = _join(state, LOCK_NAME)
-            temporary, opened = opened, None
-            real.release_handle(temporary)
+            sid, path = _open_and_lock(real, state, folder_box, opened_box, held_box)
+            if self._auto_release:
+                finalizer = weakref.finalize(self, _finalize_handle, self._lock, real, held_box)
             self.path = path
             self.state_path = state
             self.owner = sid
             self.state_repaired = state_repaired
-            self._handle, self._real, held = held, real, None
+            self._finalizer = finalizer
+            self._held_box = held_box
+            self._real = real
             return self
-        finally:
-            try:
-                if held is not None:
-                    real.release_handle(held)
-            finally:
-                if opened is not None:
-                    real.release_handle(opened)
+        except BaseException:
+            _rollback_state(self, real, held_box, opened_box, finalizer)
+            raise
 
     def verify_held(self) -> None:
         """Re-verify owner, link count, local volume, and protected DACL on the live held handle."""
@@ -142,10 +280,21 @@ class UserLock:
 
     def release(self) -> None:
         with self._lock:
-            handle, real = self._handle, self._real
-            self._handle = self._real = None
-            if handle is not None:
-                real.release_handle(handle)
+            self._release_locked()
+
+    def _release_locked(self) -> None:
+        held_box, real, finalizer = self._held_box, self._real, self._finalizer
+        try:
+            if held_box is not None and real is not None:
+                _release_once(real, held_box)
+        finally:
+            if held_box is None or held_box[0] is None:
+                self._held_box = None
+                self._real = None
+                self.path = self.state_path = self.owner = None
+                self.state_repaired = False
+                if finalizer is not None:
+                    _detach_finalizer(self, finalizer)
 
     def __enter__(self) -> UserLock:
         return self.acquire()

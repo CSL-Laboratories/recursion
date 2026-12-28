@@ -118,10 +118,27 @@ def canonical(name) -> str:
     parts = name[1:].split("/")
     if len(parts) > MAX_DEPTH:
         raise NameRefused("depth", "%s has over %d components" % (_shown(name), MAX_DEPTH))
+    if ":" in name or _FORBIDDEN.search(name) is not None:
+        for part in parts:
+            if part == "":
+                raise NameRefused("empty_component", "%s has an empty component" % _shown(name))
+            check_component(part, name)
+        return name
     for part in parts:
         if part == "":
             raise NameRefused("empty_component", "%s has an empty component" % _shown(name))
-        check_component(part, name)
+        if part in (".", ".."):
+            raise NameRefused("traversal", "%s has a %r component" % (_shown(name), part))
+        if len(part) > MAX_COMPONENT_CHARS:
+            raise NameRefused("component_length", "%s has a component over %d characters" %
+                              (_shown(name), MAX_COMPONENT_CHARS))
+        if "." in part or part[-1] == " ":
+            if is_device(part):
+                raise NameRefused("device", "%s names a Windows device" % _shown(name))
+            if part[-1] in ". ":
+                raise NameRefused("trailing", "%s has a component ending in a dot or a space" % _shown(name))
+        elif 3 <= len(part) <= 7 and part.upper() in _DEVICES:
+            raise NameRefused("device", "%s names a Windows device" % _shown(name))
     return name
 
 
@@ -149,8 +166,15 @@ def parent_of(name) -> str:
 
 def ancestors(name) -> tuple:
     """Every proper ancestor directory of ``name`` except the root, shortest first."""
-    parts = components(name)
-    return tuple("/" + "/".join(parts[:i]) for i in range(1, len(parts)))
+    name = canonical(name)
+    if name == ROOT:
+        return ()
+    out = []
+    pos = name.find("/", 1)
+    while pos != -1:
+        out.append(name[:pos])
+        pos = name.find("/", pos + 1)
+    return tuple(out)
 
 
 def case_key(name) -> str:
@@ -164,12 +188,28 @@ def check_case_unique(names) -> None:
 
 
 def _case_index(names) -> dict:
-    seen = {}
+    seen: dict[str, str] = {}
     for name in names:
-        prefixes = ancestors(name) + (name,)  # ancestors already validates the full name
-        for spelled in prefixes:
-            key = spelled.lower()
-            other = seen.setdefault(key, spelled)
-            if other != spelled:
-                raise NameRefused("case_conflict", "%s and %s differ only in case" % (_shown(other), _shown(spelled)))
+        name = canonical(name)
+        if name == ROOT:
+            seen.setdefault(ROOT, ROOT)
+            continue
+        folded = name.lower()
+        parent_end = name.rfind("/")
+        if parent_end > 0 and seen.get(folded[:parent_end]) != name[:parent_end]:
+            pos = name.find("/", 1)
+            while pos != -1:
+                key = folded[:pos]
+                spelled = name[:pos]
+                other = seen.get(key)
+                if other is None:
+                    seen[key] = spelled
+                elif other != spelled:
+                    raise NameRefused("case_conflict", "%s and %s differ only in case" % (_shown(other), _shown(spelled)))
+                pos = name.find("/", pos + 1)
+        other = seen.get(folded)
+        if other is None:
+            seen[folded] = name
+        elif other != name:
+            raise NameRefused("case_conflict", "%s and %s differ only in case" % (_shown(other), _shown(name)))
     return seen

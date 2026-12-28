@@ -12,10 +12,12 @@ Miri and TLA+.
 ## Architecture
 
 - **`csl-recursion` (pure Python, `dependencies = []`)** is the complete reference runtime:
-  the per-user daemon `recursiond`, the local control plane, the replay engine, and the CLI
-  clients `recursion` and `recursion-control`. No third-party runtime packages or Rust
-  build are required for the core package; signed plugins and the Linux systemd daemon use
-  the optional `[plugins]` extra (`cryptography`) and the prerequisites below.
+  the daemon and local-runtime CLI `recursiond` (also installed under the alias `recursion`),
+  the local control plane, the replay engine, and the `recursion-control` client for
+  `list`, `status`, `stop`, `start`, `conditions`, `approval`, and `ping`. No third-party
+  runtime packages or Rust build are required for the core package; signed plugins and the
+  Linux systemd daemon use the optional `[plugins]` extra (`cryptography`) and the
+  prerequisites below.
 - **`csl-recursion-native` (optional Rust companion, planned for a later beta)** lives in
   the `native/` workspace. It accelerates cryptographic, framing and shared-memory hot paths,
   is differentially tested against the Python reference, and by default (`auto`, or when
@@ -180,7 +182,7 @@ hand.
 | `scripts/` | CI workflow helpers (`scripts/ci/`), v3 planning replay (`scripts/v3/`) and release tests (`scripts/tests/`) |
 | `docs/` | Operational and user docs, including extended agent governance (`docs/AGENT-GOVERNANCE.md`) |
 | `contract/PRODUCT.pin.json` | Pin to the product contract in csl-research (repository, full commit, path, SHA-256), checked by `tools/check_product_pin.py` |
-| `pyproject.toml` | The `csl-recursion` distribution and its three commands (`recursion`, `recursiond`, `recursion-control`) |
+| `pyproject.toml` | The `csl-recursion` distribution and its three console scripts (`recursiond`, its alias `recursion`, and `recursion-control`) |
 | `package.json` | Repo-root `npm run test:ui` entrypoint via `tools/run_root_test_ui.mjs` (Node 22+) |
 
 ## Governance and contributing

@@ -6,7 +6,7 @@ zero-dependency pure-Python core paired with an optional, formally checked Rust
 micro-kernel.
 
 This document describes the architecture verified against commit
-`9bc4377c30e9a053f0debbd644ee67d42e040953` (`master`).
+`9e99d3831ba249b1b03e401481853a52c3963bee` (`master`).
 
 ## System Overview
 
@@ -72,8 +72,8 @@ This document describes the architecture verified against commit
     escalation, source-bound agent stories, JHM3 attention verdict evaluation,
     and authenticated loopback HTTP server.
   - `remote/`: SSH stdio relay (`relay.py`, `relay_store.py`), wire codec
-    (`codec.py`), device pairing (`pairing.py`), and rights enforcement
-    (`rights.py`).
+    (`codec.py`), device pairing (`pairing.py`), in-memory device state
+    (`device_state.py`, `DeviceBook`), and rights enforcement (`rights.py`).
   - `mesh/`, `fleet/`: post-quantum transport policy (`pq_transport.py`),
     Bao/IBLT two-store sync (`two_store_sync.py`), STORM/RSL contracts
     (`storm_rsl.py`), hardware-attested DSSE quorum checks (`hw_dsse_multisig.py`),
@@ -83,7 +83,7 @@ This document describes the architecture verified against commit
   tested in-repo and excluded from the shipped pure-Python wheel until wired
   into the live runtime. They include `core/recursion_core/cgroup_leaf/` (Linux
   same-uid cgroup v2 leaf helpers),
-  `core/recursion_core/remote/{broker,device_state,hand_frames,ssh_transport}.py`,
+  `core/recursion_core/remote/{broker,hand_frames,ssh_transport}.py`,
   `core/recursion_core/plugin_host/ring_lease.py`,
   `core/recursion_core/daemon/engine_user.py`, `daemon/host_units.py`,
   `approvals/soundgate.py`, `control/operator_reads*.py`,
@@ -139,7 +139,7 @@ Key boundaries at `v0.1.0b1`:
 6. **Storage:** Event store startup refuses SQLite builds affected by the WAL
    reset bug (`store_sqlite_wal_bug`).
 
-## Assurance Matrix (`9bc4377c3`)
+## Assurance Matrix (`9e99d3831`)
 
 Every claim below distinguishes what is formally proved, model-checked, tested
 in CI, or intentionally scoped for later beta milestones.
@@ -152,5 +152,5 @@ in CI, or intentionally scoped for later beta milestones.
 | Pure-Python runtime, packaging hygiene, zero outbound network on import | -- | -- | `tools/ci_gate.py`, `tools/check_wheel_reachability.py`, `tools/check_beta_packaging.py` | Pure-Python `py3-none-any` wheel (`dependencies = []`); native Rust wheels and `wheel-exclude` staged modules (such as `cgroup_leaf/`) do not ship in `v0.1.0b1` |
 | Control sockets, wire schemas, durable Stop, child-env allowlist, plugin signature/grant loader | -- | -- | `conformance/`, `schemas/` negative/positive corpora, unit and crash-recovery tests | Linux engines run as operator user (no separate engine OS user yet); plugins run in-process without OS sandboxing; `recursion-control` does not yet support Windows loopback |
 | Causal flight recorder and wrong-node replay | -- | -- | `core/recursion_core/workspace/tests/` + live `--demo-wrong-node` CLI check | On-disk WAL replay requires a WAL-safe SQLite (`3.44.6+`, `3.50.7+`, `3.51.3+`, or `3.53.0+`; refuses `3.52.0`); affected builds fall back to an in-memory codec |
-| Supervisory rungs, stories, JHM3, approvals, mobile projection | -- | -- | `core/recursion_core/gui/tests/` and `approvals/tests/` | Default `Workspace` keeps `PrincipalRegistry` in memory without `replay_path` and leaves human `principals` unbound; `device_book` binds in-memory in a source checkout but is unbound (`None`) in the `v0.1.0b1` wheel where `remote/device_state.py` is excluded; `desktop/ui/` is an unshipped shell |
+| Supervisory rungs, stories, JHM3, approvals, mobile projection | -- | -- | `core/recursion_core/gui/tests/` and `approvals/tests/` | Default `Workspace` keeps `PrincipalRegistry` in memory without `replay_path` and leaves human `principals` unbound; `core/recursion_core/remote/device_state.py` ships in the `v0.1.0b1` wheel and `MobileBridge().device_book` binds an in-memory `DeviceBook` instance by default; `desktop/ui/` is an unshipped shell |
 | Mesh PQ transport policy, Bao/IBLT sync, STORM/RSL, DSSE multisig | Narrow ephemeral Kani harnesses in `wave3b-w32c-mesh.yml` (`bao_bounds` and `dsse_round_trip` over a 2-byte base64url input) plus the inline RSL Verus proof above | -- | `core/recursion_core/mesh/tests/` and ephemeral `bao_iblt` / `dsse_multisig` fuzz targets in `wave3b-w32c-mesh.yml` | Offline policy and verification modules on `master`; live multi-host deployment remains operator-configured; `wave3b-w32c-mesh.yml` skips non-`wave3b/` PRs |

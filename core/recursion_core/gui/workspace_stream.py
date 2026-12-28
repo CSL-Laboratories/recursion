@@ -13,6 +13,7 @@ client shows it with ``textContent``. Standard library only; no I/O.
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 __all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_of"]
@@ -20,9 +21,19 @@ __all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_o
 MAX_TEXT = 65536
 MAX_TOOLS = 64
 MAX_TOOL_TEXT = 4096
+MAX_TEXT_CHUNKS = 256
+MAX_DELTA_KEYS = 256
+MAX_INGEST_LINES = 4096
 _TAIL_LINES = 50  # daemon.control_adapter.OUTPUT_TAIL_LINES
 MAX_TAIL_WINDOW = 256
+_MAX_PREV_LINE_CHARS = 512
 _COUNT_MAX = 2 ** 53 - 1
+
+
+def _line_key(raw: str):
+    if len(raw) <= _MAX_PREV_LINE_CHARS:
+        return raw
+    return (len(raw), hashlib.sha256(raw.encode("utf-8", "replace")).digest())
 
 
 def _clip(value, limit=MAX_TOOL_TEXT) -> str:
@@ -47,22 +58,42 @@ def _count(value):
 class _Reader:
     def __init__(self):
         self.text, self.tools, self.by_id, self.usage, self.lines = [], [], {}, {}, 0
-        self.deltas, self.delta_order, self._text_chars = {}, [], 0
+        self.deltas, self._text_chars = {}, 0
+
+    @property
+    def delta_order(self) -> list[str]:
+        return list(self.deltas)
 
     def _append_text(self, chunk: str) -> None:
-        if not chunk or self._text_chars > MAX_TEXT + 4096:
+        if not chunk:
             return
-        self.text.append(chunk)
-        self._text_chars += len(chunk)
+        sep = 2 if self.text else 0
+        room = (MAX_TEXT + 4) - self._text_chars - sep
+        if room <= 0:
+            return
+        piece = chunk if len(chunk) <= room else chunk[:room]
+        self.text.append(piece)
+        self._text_chars += sep + len(piece)
+        if len(self.text) >= MAX_TEXT_CHUNKS:
+            self.text[:] = ["\n\n".join(self.text)]
 
     def _append_delta(self, key: str, chunk: str) -> None:
-        if not chunk or self._text_chars > MAX_TEXT + 4096:
+        if not chunk:
             return
-        if key not in self.deltas:
-            self.deltas[key] = []
-            self.delta_order.append(key)
-        self.deltas[key].append(chunk)
-        self._text_chars += len(chunk)
+        room = (MAX_TEXT + 4) - self._text_chars
+        if room <= 0:
+            return
+        chunks = self.deltas.get(key)
+        if chunks is None:
+            if len(self.deltas) >= MAX_DELTA_KEYS:
+                return
+            chunks = []
+            self.deltas[key] = chunks
+        piece = chunk if len(chunk) <= room else chunk[:room]
+        chunks.append(piece)
+        self._text_chars += len(piece)
+        if len(chunks) >= MAX_TEXT_CHUNKS:
+            chunks[:] = ["".join(chunks)]
 
     def tool(self, ident, name, given):
         if len(self.tools) >= MAX_TOOLS:
@@ -186,8 +217,7 @@ class _Reader:
 
     def full_text(self) -> str:
         parts = [t for t in self.text if t]
-        for key in self.delta_order:
-            chunks = self.deltas.get(key)
+        for chunks in self.deltas.values():
             if chunks:
                 joined = "".join(chunks)
                 if joined:
@@ -271,19 +301,24 @@ class StreamAccumulator:
         size = _byte_count(output)
         complete = type(output) is dict and output.get("complete") is True
         raw_lines = output.get("lines") if type(output) is dict else None
-        lines = [raw for raw in raw_lines if type(raw) is str] if type(raw_lines) is list else []
+        if type(raw_lines) is list:
+            window = raw_lines[-MAX_INGEST_LINES:] if len(raw_lines) > MAX_INGEST_LINES else raw_lines
+            lines = [raw for raw in window if type(raw) is str]
+        else:
+            lines = []
+        line_keys = [raw if len(raw) <= _MAX_PREV_LINE_CHARS else _line_key(raw) for raw in lines]
         overlap = 0
-        if self._prev_lines and lines:
-            max_k = min(len(self._prev_lines), len(lines))
+        if self._prev_lines and line_keys:
+            max_k = min(len(self._prev_lines), len(line_keys))
             if (len(lines) >= _TAIL_LINES and self._line_bytes is not None
                     and size is not None and size > self._line_bytes):
                 fresh = _new_lines(lines, size - self._line_bytes, complete, self._ending)
                 # A partial write can have exactly the size of an old record. The overlap must agree.
                 kept = len(lines) - fresh
-                if fresh and (kept == 0 or self._prev_lines[-kept:] == lines[:kept]):
+                if fresh and (kept == 0 or self._prev_lines[-kept:] == line_keys[:kept]):
                     max_k = kept
             for k in range(max_k, 0, -1):
-                if self._prev_lines[-k:] == lines[:k]:
+                if self._prev_lines[-k:] == line_keys[:k]:
                     overlap = k
                     break
         for raw in lines[overlap:]:
@@ -292,7 +327,7 @@ class StreamAccumulator:
             # Seed the baseline if earlier polls omitted bytes. Otherwise keep it across partial writes.
             if overlap < len(lines) or self._line_bytes is None:
                 self._record_progress(lines, overlap, size)
-            self._prev_lines = lines[-MAX_TAIL_WINDOW:]
+            self._prev_lines = line_keys[-MAX_TAIL_WINDOW:]
         if size is not None:
             self._bytes = size
         if complete:

@@ -84,6 +84,7 @@ TARGET_MAX = 1024
 HEAD_TOKEN_CAP = 450
 HISTORY_MAX = 256
 EVENTS_MAX = 1024
+PENDING_MAX = 1024
 SPOOL_MAX = 256
 
 HUMAN = "human"
@@ -117,6 +118,7 @@ _INVISIBLE = (
 )
 _UNSAFE = re.compile(r"<|javascript\s*:|vbscript\s*:|(?:^|[^a-z0-9_])on[a-z0-9_-]+\s*=", re.ASCII)
 _WORD = re.compile(r"[a-z0-9]+", re.ASCII)
+_PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]*\Z", re.ASCII)
 # Words only the host's S0 chrome may show. Refused in S1 titles, labels and badges.
 S0_PHRASES = ("approved", "air gapped", "confined", "host verified", "sandboxed", "trusted host",
               "s0")
@@ -139,9 +141,9 @@ _STAMP = re.compile(
 
 def displayable(ch: str) -> bool:
     """True when one character may stand in S1 text as itself."""
-    if ch == " ":
-        return True
     cp = ord(ch)
+    if 0x20 <= cp <= 0x7E:
+        return True
     if cp < 0x20 or 0x7F <= cp <= 0x9F:
         return False
     for lo, hi in _INVISIBLE:
@@ -161,10 +163,13 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
         raise AdmissionError(f"{path}: expected text")
     if not (0 if allow_empty else 1) <= len(value) <= max_len:
         raise AdmissionError(f"{path}: text length outside 1..{max_len}")
-    for ch in value:
-        if not displayable(ch):
-            raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
-    folded = _UCD.normalize("NFKC", value).casefold()
+    if _PRINTABLE_ASCII.match(value):
+        folded = value.lower()
+    else:
+        for ch in value:
+            if not displayable(ch):
+                raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
+        folded = _UCD.normalize("NFKC", value).casefold()
     if _UNSAFE.search(folded):
         raise AdmissionError(f"{path}: markup or script text")
     if value and not value.strip(" "):
@@ -176,6 +181,8 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
 
 def escape_text(text: str, *, ascii_only: bool = False) -> str:
     """Visible, reversible escapes for anything not displayable (defense in depth on output)."""
+    if "\\" not in text and _PRINTABLE_ASCII.match(text):
+        return text
     out = []
     for ch in text:
         if ch == "\\":
@@ -879,20 +886,12 @@ def approval_lines(binding, *, human, surface_id, widget_digest, author_run_id, 
     if type(widget_digest) is not str or not _SHA256.fullmatch(widget_digest):
         raise ValueError("invalid widget digest")
     return [
-        LINES_VERSION,
-        f"action={binding.action_id}",
-        f"target={binding.target}",
-        f"required={','.join(binding.capabilities)}",
-        f"effective={','.join(sorted(_host_ids(effective)))}",
-        f"human={_host_id(human)}",
-        f"surface_id={_host_id(surface_id)}",
-        f"widget_digest={widget_digest}",
-        f"author_run_id={_host_id(author_run_id)}",
-        f"mode={mode}",
+        LINES_VERSION, f"action={binding.action_id}", f"target={binding.target}",
+        f"required={','.join(binding.capabilities)}", f"effective={','.join(sorted(_host_ids(effective)))}",
+        f"human={_host_id(human)}", f"surface_id={_host_id(surface_id)}", f"widget_digest={widget_digest}",
+        f"author_run_id={_host_id(author_run_id)}", f"mode={mode}",
         f"hold_ttl_s={hold_ttl_s if mode == 'SESSION_HOLD' else 0}",
-        f"stop_epoch={stop_epoch}",
-        f"state_rev={state_rev}",
-        f"workspace_tree_epoch={workspace_tree_epoch}",
+        f"stop_epoch={stop_epoch}", f"state_rev={state_rev}", f"workspace_tree_epoch={workspace_tree_epoch}",
     ]
 
 
@@ -1382,8 +1381,10 @@ class SurfaceAuthority:
             error = self._valid(item, need_approval=True)
             if error:
                 return {"status": error}
-            del self._pending[ticket]
             with self._fence:
+                if self._epoch != item.epoch:
+                    return {"status": "STOPPED"}
+                del self._pending[ticket]
                 self._inflight += 1
         record = {"event": "effect_intent", "ticket": ticket, "lines": list(item.lines)}
         try:
@@ -1400,8 +1401,7 @@ class SurfaceAuthority:
             with self._fence:
                 if self._epoch != item.epoch:
                     return {"status": "STOPPED"}
-                self._effects[ticket] = {"state": DISPATCHED, "epoch": item.epoch,
-                                         "lines": item.lines}
+                self._effects[ticket] = {"state": DISPATCHED, "epoch": item.epoch, "lines": item.lines}
             return {"status": "COMMITTED", "ticket": ticket}
 
     def settle(self, ticket, outcome) -> dict:
@@ -1453,8 +1453,7 @@ class SurfaceAuthority:
     def audit_state(self) -> dict:
         with self._fence:
             return {"state": AUDIT_DEGRADED if self._degraded else AUDIT_OK,
-                    "stop_records": len(self._stop_records), "spooled": len(self._spool),
-                    "dropped": self._dropped}
+                    "stop_records": len(self._stop_records), "spooled": len(self._spool), "dropped": self._dropped}
 
     def _deliver(self, record) -> bool:
         if self._audit is None:
@@ -1618,12 +1617,13 @@ class SurfaceAuthority:
         effective = self._authorize(s, binding)
         if effective is None:
             return _operate_reply("CAPABILITY_DENIED", s.rev)
+        if len(self._pending) >= PENDING_MAX:
+            return _operate_reply("PENDING_LIMIT", s.rev)
         lines = approval_lines(binding, human=s.human, surface_id=s.surface_id, widget_digest=s.digest,
                                author_run_id=s.run_id, effective=effective, mode=self._mode,
                                hold_ttl_s=self._hold_ttl, stop_epoch=epoch, state_rev=s.rev,
                                workspace_tree_epoch=self._ws_epoch)
-        scope = (s.human, s.digest, s.run_id, s.surface_id, action_id, effective, epoch, s.rev,
-                 self._ws_epoch)
+        scope = (s.human, s.digest, s.run_id, s.surface_id, action_id, effective, epoch, s.rev, self._ws_epoch)
         until = s.holds.get(scope)
         if until is not None and until <= self._clock():
             del s.holds[scope]

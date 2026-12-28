@@ -30,6 +30,7 @@ import hashlib
 import re
 import threading
 import time
+import weakref
 
 from ..tui.frame_budget import FRAME_HZ, INPUT_ECHO, SLOT_NS_120HZ, STOP_CONFIRM, VIEWPORT, FrameScheduler
 from ._surface_project import (
@@ -63,6 +64,17 @@ _FENCE = re.compile(r"```[ \t]*(s1|s1\.widgets)[ \t]*\r?\n(.*?)\r?\n[ \t]*```", 
 _PATH_REASON = re.compile(r"[$A-Za-z0-9_.\[\]]{1,160}", re.ASCII)
 _SESSION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _MAX_COALESCE_BATCH = 64
+_SCHEDULER_LOCKS_MU = threading.Lock()
+_SCHEDULER_LOCKS: weakref.WeakKeyDictionary[FrameScheduler, threading.RLock] = weakref.WeakKeyDictionary()
+
+
+def _frame_lock_for(scheduler: FrameScheduler) -> threading.RLock:
+    with _SCHEDULER_LOCKS_MU:
+        lock = _SCHEDULER_LOCKS.get(scheduler)
+        if lock is None:
+            lock = threading.RLock()
+            _SCHEDULER_LOCKS[scheduler] = lock
+        return lock
 
 
 _KNOWN_DATA_ATTRS = frozenset({
@@ -178,16 +190,12 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
     """Remaining ops in ``scheduler``'s current 120 Hz slot, minus ops already queued ahead of the patch."""
     now_ns = scheduler._clock()
     slot = now_ns // scheduler.period_ns
-    if scheduler._last_slot is None or slot > scheduler._last_slot:
-        available = scheduler.budget_ops
-    else:
-        available = max(0, scheduler.budget_ops - scheduler._slot_spent)
-    if scheduler.cost_ns_per_op:
-        deadline = (slot + 1) * scheduler.period_ns
-        time_ops = max(0, (deadline - now_ns) // scheduler.cost_ns_per_op)
-        available = min(available, time_ops)
     queued_ahead = 0
     with scheduler._lock:
+        if scheduler._last_slot is None or slot > scheduler._last_slot:
+            available = scheduler.budget_ops
+        else:
+            available = max(0, scheduler.budget_ops - scheduler._slot_spent)
         for lane_name in (INPUT_ECHO, STOP_CONFIRM, VIEWPORT):
             for work in scheduler._lanes[lane_name]:
                 if work.epoch <= scheduler._retired_up_to:
@@ -195,6 +203,10 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
                 if lane_name == VIEWPORT and work.run == scheduler._patch:
                     continue  # already counted in the 1-op patch charge
                 queued_ahead += max(0, work.total - work.offset)
+    if scheduler.cost_ns_per_op:
+        deadline = (slot + 1) * scheduler.period_ns
+        time_ops = max(0, (deadline - now_ns) // scheduler.cost_ns_per_op)
+        available = min(available, time_ops)
     return max(0, available - queued_ahead)
 
 
@@ -234,39 +246,41 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
     """
     op_charge = max(1, plan.estimated_ops)
     total_charge = 1 + op_charge
-    with scheduler._lock:
-        start_epoch = scheduler.active
-    if start_epoch is None:
-        scheduler.note_token()
-        return None, "STOPPED"
-    if total_charge > scheduler.budget_ops or _slot_available_ops(scheduler) < total_charge:
+    with _frame_lock_for(scheduler):
+        with scheduler._lock:
+            start_epoch = scheduler.active
+        if start_epoch is None:
+            scheduler.note_token()
+            return None, "STOPPED"
+        if total_charge > scheduler.budget_ops or _slot_available_ops(scheduler) < total_charge:
+            if not scheduler.note_token():
+                return None, "STOPPED"
+            return None, "FRAME_BUDGET_EXHAUSTED"
         if not scheduler.note_token():
             return None, "STOPPED"
-        return None, "FRAME_BUDGET_EXHAUSTED"
-    if not scheduler.note_token():
-        return None, "STOPPED"
-    effective_prev = None if force_full else prev_plan
-    effective_prev_keyed = None if force_full else prev_keyed
-    op_key = object()
-    task = _DiffTask(scheduler, op_key, op_charge, effective_prev, effective_prev_keyed, plan, curr_keyed)
-    scheduler.on_patch = task.on_patch
-    try:
-        scheduler.run_frame()
-    finally:
-        scheduler.on_patch = None
+        effective_prev = None if force_full else prev_plan
+        effective_prev_keyed = None if force_full else prev_keyed
+        op_key = object()
+        task = _DiffTask(scheduler, op_key, op_charge, effective_prev, effective_prev_keyed, plan, curr_keyed)
+        with scheduler._lock:
+            scheduler.on_patch = task.on_patch
+        try:
+            scheduler.run_frame()
+        finally:
+            with scheduler._lock:
+                scheduler.on_patch = None
+                if task.patch is None:
+                    lane = scheduler._lanes[VIEWPORT]
+                    if any(w.key is op_key for w in lane):
+                        kept = [w for w in lane if w.key is not op_key]
+                        lane.clear()
+                        lane.extend(kept)
         if task.patch is None:
             with scheduler._lock:
-                lane = scheduler._lanes[VIEWPORT]
-                if any(w.key is op_key for w in lane):
-                    kept = [w for w in lane if w.key is not op_key]
-                    lane.clear()
-                    lane.extend(kept)
-    if task.patch is None:
-        with scheduler._lock:
-            if scheduler.active != start_epoch:
-                return None, "STOPPED"
-        return None, "FRAME_BUDGET_EXHAUSTED"
-    return task.patch, None
+                if scheduler.active != start_epoch:
+                    return None, "STOPPED"
+            return None, "FRAME_BUDGET_EXHAUSTED"
+        return task.patch, None
 
 
 def _compile_core(doc, viewport, target, scroll_y):
@@ -507,10 +521,6 @@ class WorkspaceWidgets:
             table.move_to_end(key)
         return table[key][0]
 
-    def _record_stopped(self, table: OrderedDict[str, list[int]], key: str, retired_epoch: int) -> int:
-        with self._lock:
-            return self._record_stopped_unlocked(table, key, retired_epoch)
-
     def _stop_entry(self, entry: _SessionSurface) -> int | None:
         with entry.lock:
             entry.prev_plan = None
@@ -529,9 +539,10 @@ class WorkspaceWidgets:
             entry = self._sessions.get(skey)
         if entry is not None:
             retired = self._stop_entry(entry)
+            if retired is not None:
+                self._update_stopped_if_present(self._stopped_sessions, skey, retired)
+                return max(recorded, retired)
             with self._lock:
-                if retired is not None:
-                    return self._record_stopped_unlocked(self._stopped_sessions, skey, retired)
                 cur = self._stopped_sessions.get(skey)
                 if cur is not None:
                     return cur[0]
@@ -582,7 +593,7 @@ class WorkspaceWidgets:
                 stopped_slots += 1
                 max_retired = max(max_retired, retired)
         if max_retired > 1:
-            self._record_stopped(self._stopped_runs, rkey, max_retired)
+            self._update_stopped_if_present(self._stopped_runs, rkey, max_retired)
         return max(1, stopped_slots)
 
     def session_count(self) -> int:
@@ -718,36 +729,34 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
         period_ns=SLOT_NS_120HZ, clock=time.perf_counter_ns, budget_ops=OPS_BUDGET_120HZ,
         quantum=OPS_BUDGET_120HZ, history=MAX_SCHEDULER_HISTORY,
     )
-    with sched._lock:
-        start_epoch = sched.active
-        force_full_flag = sched._force_full
-    if start_epoch is None:
-        sched.note_token()
-        return {
-            "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
-            "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
-        }
-    if scheduler is None:
-        force_full = prev_plan is None
-    else:
-        force_full = prev_plan is None or (force_full_flag and sched.attempts > 0)
-    patch, fail_reason = _schedule_diff(prev_plan, plan, sched, force_full=force_full, curr_keyed=keyed)
-    if patch is None:
-        stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
-        return {
-            "code": "refused", "stage": stage, "detail": fail_reason,
-            "frame_budget": _frame_budget_dict(
-                body if fail_reason == "FRAME_BUDGET_EXHAUSTED" else None, sched, scheduled=False),
-        }
-    with sched._lock:
-        if sched.active != start_epoch:
-            sched.refused += 1
+    with _frame_lock_for(sched):
+        with sched._lock:
+            start_epoch = sched.active
+            force_full_flag = sched._force_full
+        if start_epoch is None:
+            sched.note_token()
             return {
                 "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
                 "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
             }
-        sched._force_full = False
-    return _build_answer(admitted, nodes, plain, body, patch, sched, scheduled=True)
+        force_full = prev_plan is None if scheduler is None else (prev_plan is None or (force_full_flag and sched.attempts > 0))
+        patch, fail_reason = _schedule_diff(prev_plan, plan, sched, force_full=force_full, curr_keyed=keyed)
+        if patch is None:
+            stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
+            return {
+                "code": "refused", "stage": stage, "detail": fail_reason,
+                "frame_budget": _frame_budget_dict(
+                    body if fail_reason == "FRAME_BUDGET_EXHAUSTED" else None, sched, scheduled=False),
+            }
+        with sched._lock:
+            if sched.active != start_epoch:
+                sched.refused += 1
+                return {
+                    "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
+                    "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
+                }
+            sched._force_full = False
+        return _build_answer(admitted, nodes, plain, body, patch, sched, scheduled=True)
 
 
 def extract_documents(text) -> tuple[str, list]:

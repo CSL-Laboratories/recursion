@@ -34,8 +34,8 @@ from contextlib import suppress
 from ..child_env import build_child_env
 from ..plugin_host.polyglot_abi import HostGrant
 from .codemode import (SPANS, SCHEMA, RECEIPT_KEYS, PAYLOAD_CAP, MAX_WIDGET_BYTES,
-                       CellBudget, CellOutcome, SpanStore, canonical_json, check_grant,
-                       _Refusal, refused_outcome, run_cell)
+                       KIT_ARCHETYPES, KIT_KINDS, CellBudget, CellOutcome, SpanStore,
+                       canonical_json, check_grant, _Refusal, refused_outcome, run_cell)
 
 __all__ = ["CodeModeWorker", "MAX_REQUEST_BYTES", "MAX_RESPONSE_BYTES"]
 
@@ -87,8 +87,8 @@ def _write_outcome(stream, outcome, held, limit=MAX_RESPONSE_BYTES):
     _write(stream, frame, limit)
 
 
-def _validated_outcome(reply):
-    """Validate the whole wire schema before exposing any child data or storing spans."""
+def _validated_outcome(reply, *, budget: CellBudget | None = None, grant: HostGrant | None = None):
+    """Validate the whole wire schema, parent budget, and grant before exposing child data."""
     def require(ok):
         if not ok:
             raise ValueError("invalid outcome frame")
@@ -105,29 +105,46 @@ def _validated_outcome(reply):
     require(reply["op"] == "outcome")
     require(type(reply["payload"]) is str and reply["payload"].isascii())
     payload = reply["payload"].encode("ascii")
-    require(len(payload) <= PAYLOAD_CAP and digest(reply["payload_sha256"]))
+    max_payload = PAYLOAD_CAP if budget is None else budget.max_payload_bytes
+    require(len(payload) <= max_payload and digest(reply["payload_sha256"]))
     require(hashlib.sha256(payload).hexdigest() == reply["payload_sha256"])
     refused, widget, receipt = reply["refused"], reply["widget"], reply["receipt"]
     require(refused is None or (type(refused) is str and bool(refused)))
     require(widget is None or type(widget) is dict)
+    caps = None if grant is None else grant.capabilities
     if widget is not None:
         require(len(canonical_json(widget)) <= MAX_WIDGET_BYTES)
+        if caps is not None:
+            kind = widget.get("kind")
+            require(type(kind) is str and kind in KIT_KINDS)
+            archetype = KIT_ARCHETYPES.get(kind)
+            require(archetype is None or "widget." + archetype.lower() in caps)
     require(type(receipt) is dict and set(receipt) == set(RECEIPT_KEYS))
     require(receipt["schema"] == SCHEMA and type(receipt["day"]) is str)
     require(receipt["input_sha256"] is None or digest(receipt["input_sha256"]))
     for key in ("steps", "tool_bytes", "context_bytes"):
         require(natural(receipt[key]))
+    if budget is not None:
+        require(receipt["steps"] <= budget.max_steps)
+        require(refused is not None or receipt["tool_bytes"] <= budget.max_tool_bytes)
     require(receipt["context_bytes"] == len(payload))
     require(receipt["context_sha256"] == reply["payload_sha256"])
     require(type(receipt["refusal_codes"]) is list and
             receipt["refusal_codes"] == ([] if refused is None else [refused]))
     require(refused is None or (payload == b"" and widget is None))
+    require(refused is not None or payload != b"")
     require(type(receipt["calls"]) is list)
+    call_bytes = 0
     for call in receipt["calls"]:
         require(type(call) is dict and set(call) == {
             "tool", "args_sha256", "output_sha256", "output_bytes"})
-        require(type(call["tool"]) is str and digest(call["args_sha256"]) and
+        require(type(call["tool"]) is str and bool(call["tool"]) and digest(call["args_sha256"]) and
                 digest(call["output_sha256"]) and natural(call["output_bytes"]))
+        if caps is not None:
+            require("tool." + call["tool"] in caps)
+        call_bytes += call["output_bytes"]
+    require(call_bytes <= receipt["tool_bytes"])
+    require(refused is not None or call_bytes == receipt["tool_bytes"])
     require(type(receipt["elision_spans"]) is list and len(receipt["elision_spans"]) <= 1)
     require(type(reply["spans"]) is list and len(reply["spans"]) == len(receipt["elision_spans"]))
     held = []
@@ -139,6 +156,8 @@ def _validated_outcome(reply):
         require(pair[0] == span["sha256"] and type(pair[1]) is str and pair[1].isascii())
         raw = pair[1].encode("ascii")
         require(len(raw) == span["end"] and hashlib.sha256(raw).hexdigest() == pair[0])
+        if budget is not None:
+            require(len(raw) <= budget.max_result_bytes)
         held.append((pair[0], raw))
     require(refused is None or not held)
     return CellOutcome(payload, reply["payload_sha256"], receipt, widget, refused), held
@@ -301,7 +320,7 @@ class CodeModeWorker:
                 self._reap(kill=True)
                 return refused_outcome("DEADLINE_EXCEEDED", day=day)
             try:
-                outcome, held = _validated_outcome(reply)
+                outcome, held = _validated_outcome(reply, budget=budget, grant=grant)
             except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, _Refusal):
                 self._reap(kill=True)
                 return refused_outcome("WORKER_LOST", day=day)

@@ -137,31 +137,53 @@ class RuntimeHardeningTests(unittest.TestCase):
             return h
 
         backend1.provision.side_effect = provision_and_close
-        self.refused(
-            "E_COW_TIER_UNAVAILABLE",
-            rt.provision_cow,
-            src,
-            1,
-            platform_override="linux",
-            backends=[backend1],
-        )
+        self.refused("E_COW_TIER_UNAVAILABLE", rt.provision_cow, src, 1, platform_override="linux", backends=[backend1])
         backend1.release.assert_called_once()
+        self.assertEqual(rt._teardown_cbs, [])
 
-        # 2. Transient release failure during shutdown is retried on next shutdown.
+        # 2. Reentrant close + repeated release failures queue once and drain cleanly once release succeeds.
+        rt_re = self.start()
+        backend_re = mock.Mock(tier=cow.CowTier.LINUX_BTRFS_SNAPSHOT)
+        backend_re.probe.return_value = cow.ProbeResult(backend_re.tier, True, "linux", "btrfs", True)
+        backend_re.release.side_effect = [OSError("busy1"), OSError("busy2"), None]
+        re_holder = []
+
+        def provision_close_flaky(s, n):
+            h = cow.CowHandle(backend_re.tier, s, s.parent, cow.Isolation.ADVERSARIAL, n)
+            re_holder.append(h)
+            rt_re.shutdown()
+            return h
+
+        backend_re.provision.side_effect = provision_close_flaky
+        exc = self.refused("E_COW_TIER_UNAVAILABLE", rt_re.provision_cow, src, 1, platform_override="linux", backends=[backend_re])
+        self.assertTrue(getattr(exc, "__notes__", []))
+        self.assertEqual((backend_re.release.call_count, len(rt_re._teardown_cbs)), (1, 1))
+        with self.assertRaisesRegex(OSError, "busy2"):
+            rt_re.shutdown()
+        self.assertEqual((backend_re.release.call_count, len(rt_re._teardown_cbs)), (2, 1))
+        self.assertFalse(re_holder[0].released)
+        rt_re.shutdown()
+        self.assertEqual((backend_re.release.call_count, rt_re._teardown_cbs, re_holder[0].released), (3, [], True))
+
+        # 3. Four consecutive CoW release failures perform 1 attempt per shutdown, 0 duplicates, then drain cleanly.
         rt2 = self.start()
         backend2 = mock.Mock(tier=cow.CowTier.LINUX_BTRFS_SNAPSHOT)
         backend2.probe.return_value = cow.ProbeResult(backend2.tier, True, "linux", "btrfs", True)
         backend2.provision.return_value = cow.CowHandle(
             backend2.tier, cow.Path(src), cow.Path(src).parent, cow.Isolation.ADVERSARIAL, 1
         )
-        backend2.release.side_effect = [OSError("busy"), None]
+        backend2.release.side_effect = [OSError("busy1"), OSError("busy2"), OSError("busy3"), OSError("busy4"), None]
         handle = rt2.provision_cow(src, 1, platform_override="linux", backends=[backend2])
-        with self.assertRaises(OSError):
-            rt2.shutdown()
-        self.assertFalse(handle.released)
+        for attempt in range(1, 5):
+            with self.assertRaisesRegex(OSError, f"busy{attempt}"):
+                rt2.shutdown()
+            self.assertEqual(backend2.release.call_count, attempt)
+            self.assertEqual(len(rt2._teardown_cbs), 1)
+            self.assertFalse(handle.released)
         rt2.shutdown()
-        self.assertTrue(handle.released)
-        self.assertEqual(backend2.release.call_count, 2)
+        self.assertEqual((backend2.release.call_count, rt2._teardown_cbs, handle.released), (5, [], True))
+        rt2.shutdown()
+        self.assertEqual(backend2.release.call_count, 5)
 
     def test_plugin_phase_duplicate_none_rollback_retry_and_replacement_identity(self):
         rt = self.start()
@@ -205,12 +227,7 @@ class RuntimeHardeningTests(unittest.TestCase):
             rt3.shutdown()
             return flaky
 
-        exc = self.refused(
-            "E_PREEXEC_SEAM_MISSING",
-            rt3.plugin_phase,
-            SimpleNamespace(plugin_id="rb"),
-            lease_provider=close_during_acquire,
-        )
+        exc = self.refused("E_PREEXEC_SEAM_MISSING", rt3.plugin_phase, SimpleNamespace(plugin_id="rb"), lease_provider=close_during_acquire)
         self.assertTrue(getattr(exc, "__notes__", []))
         self.assertEqual(flaky.release.call_count, 1)
         rt3.shutdown()
@@ -430,12 +447,7 @@ class BridgeHardeningTests(unittest.TestCase):
         host = SimpleNamespace(plugin_id="fb-leak")
         lease = SimpleNamespace(live=True, epoch=1, release=mock.Mock(side_effect=[OSError("busy"), None]))
         with self.assertRaisesRegex(OSError, "busy"):
-            bridge.attach(
-                host,
-                lease_provider=lambda *a, **kw: lease,
-                seam_binder=lambda **kw: False,
-                fallback_to_pipe=True,
-            )
+            bridge.attach(host, lease_provider=lambda *a, **kw: lease, seam_binder=lambda **kw: False, fallback_to_pipe=True)
         self.assertIsNotNone(host._ring_bridge)
         self.assertIs(host._ring_bridge.lease, lease)
         self.assertEqual(lease.release.call_count, 1)
@@ -443,8 +455,7 @@ class BridgeHardeningTests(unittest.TestCase):
         self.refused(bridge.E_RING_LEASE_REFUSED, bridge.attach, host)
         # Retrying detach releases the lease and frees the host for re-attach.
         bridge.detach(host)
-        self.assertEqual(lease.release.call_count, 2)
-        self.assertIsNone(host._ring_bridge)
+        self.assertEqual((lease.release.call_count, host._ring_bridge), (2, None))
         fresh = bridge.attach(host)
         self.addCleanup(lambda: bridge.detach(host))
         self.assertEqual(fresh.state, bridge.ATTACHED)
@@ -452,21 +463,14 @@ class BridgeHardeningTests(unittest.TestCase):
         # Strict (fallback_to_pipe=False) rollback failure also binds host to block double-attach.
         host2 = SimpleNamespace(plugin_id="strict-leak")
         lease2 = SimpleNamespace(live=True, epoch=1, release=mock.Mock(side_effect=[OSError("busy"), None]))
-        exc = self.refused(
-            bridge.E_RING_LEASE_REFUSED,
-            bridge.attach,
-            host2,
-            lease_provider=lambda *a, **kw: lease2,
-            seam_binder=lambda **kw: False,
-            fallback_to_pipe=False,
-        )
+        exc = self.refused(bridge.E_RING_LEASE_REFUSED, bridge.attach, host2,
+                           lease_provider=lambda *a, **kw: lease2, seam_binder=lambda **kw: False, fallback_to_pipe=False)
         self.assertTrue(getattr(exc, "__notes__", []))
         self.assertIsNone(host2._ring_bridge.fallback_transport)
         self.assertIs(host2._ring_bridge.lease, lease2)
         self.refused(bridge.E_RING_LEASE_REFUSED, bridge.attach, host2)
         bridge.detach(host2)
-        self.assertEqual(lease2.release.call_count, 2)
-        self.assertIsNone(host2._ring_bridge)
+        self.assertEqual((lease2.release.call_count, host2._ring_bridge), (2, None))
 
     def test_existing_region_advanced_epoch_strict_epoch_0d_view_and_fork(self):
         buf = bytearray(SIZE)
@@ -508,16 +512,8 @@ class BridgeHardeningTests(unittest.TestCase):
 
 class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(
-            mock.patch.multiple(
-                dispatch,
-                _GIL_REENABLED=False,
-                _SHADOW_DISABLED=False,
-                _LAST_SHADOW_DIVERGENCE=None,
-                _DIAGNOSTICS={},
-                _CACHE=(None,) * 4,
-            )
-        )
+        self.enterContext(mock.patch.multiple(dispatch, _GIL_REENABLED=False, _SHADOW_DISABLED=False,
+                                              _LAST_SHADOW_DIVERGENCE=None, _DIAGNOSTICS={}, _CACHE=(None,) * 4))
         self.enterContext(mock.patch.multiple(signing, _resolved=None, _chosen=signing.AUTO, _VERIFY_CACHE={}))
         self.enterContext(mock.patch.dict(sys.modules, {_native.MODULE: None}))
         self.enterContext(mock.patch.dict(os.environ, RECURSION_NATIVE="auto", RECURSION_NATIVE_SHADOW="0"))
@@ -680,12 +676,9 @@ class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
             return False
 
         mod4 = _ext(mldsa65_verify=mut_mldsa)
-        with (
-            mock.patch.dict(os.environ, RECURSION_NATIVE="auto", RECURSION_NATIVE_SHADOW="1"),
-            mock.patch.object(dispatch, "_SHADOW_DISABLED", False),
-            mock.patch.object(_native, "probe", return_value=mod4),
-            mock.patch.object(signing, "_load_cryptography", return_value=_py_backend()),
-        ):
+        with (mock.patch.dict(os.environ, RECURSION_NATIVE="auto", RECURSION_NATIVE_SHADOW="1"),
+              mock.patch.object(dispatch, "_SHADOW_DISABLED", False), mock.patch.object(_native, "probe", return_value=mod4),
+              mock.patch.object(signing, "_load_cryptography", return_value=_py_backend())):
             self.assertFalse(dispatch.impl("mldsa65_verify")(bytes(1952), b"", bytes(3309), ctx=ctx_buf))
             self.assertFalse(dispatch._SHADOW_DISABLED)
 
@@ -735,31 +728,22 @@ class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
         had_attr = hasattr(pkg, "_native_dispatch")
         saved_attr = getattr(pkg, "_native_dispatch", None)
         try:
-            if had_attr:
-                delattr(pkg, "_native_dispatch")
-            with (
-                mock.patch.dict(os.environ, RECURSION_NATIVE="1"),
-                mock.patch.dict(sys.modules, {"recursion_core.plugin_security._native_dispatch": None}),
-                mock.patch.object(canonical_mod, "_ND", None),
-            ):
+            if had_attr: delattr(pkg, "_native_dispatch")
+            with (mock.patch.dict(os.environ, RECURSION_NATIVE="1"),
+                  mock.patch.dict(sys.modules, {"recursion_core.plugin_security._native_dispatch": None}),
+                  mock.patch.object(canonical_mod, "_ND", None)):
                 self.assertIsNone(canonical_mod._load_nd())
-                with self.assertRaises(canonical_mod._StrictNativeUnavailable) as caught:
-                    canonical_mod.canonical(0)
+                with self.assertRaises(canonical_mod._StrictNativeUnavailable) as caught: canonical_mod.canonical(0)
                 self.assertEqual(caught.exception.code, "E_NATIVE_REQUIRED")
-                with self.assertRaises(canonical_mod._StrictNativeUnavailable) as caught:
-                    canonical_mod.parse(b"0")
+                with self.assertRaises(canonical_mod._StrictNativeUnavailable) as caught: canonical_mod.parse(b"0")
                 self.assertEqual(caught.exception.code, "E_NATIVE_REQUIRED")
-            with (
-                mock.patch.dict(os.environ, RECURSION_NATIVE="auto"),
-                mock.patch.dict(sys.modules, {"recursion_core.plugin_security._native_dispatch": None}),
-                mock.patch.object(canonical_mod, "_ND", None),
-            ):
-                with self.assertRaises(Refused) as caught:
-                    canonical_mod.canonical(0, profile=canonical_mod.CANONICAL_PROFILE_JCS)
+            with (mock.patch.dict(os.environ, RECURSION_NATIVE="auto"),
+                  mock.patch.dict(sys.modules, {"recursion_core.plugin_security._native_dispatch": None}),
+                  mock.patch.object(canonical_mod, "_ND", None)):
+                with self.assertRaises(Refused) as caught: canonical_mod.canonical(0, profile=canonical_mod.CANONICAL_PROFILE_JCS)
                 self.assertEqual((caught.exception.code, caught.exception.detail), ("noncanonical_value", "E_NATIVE_UNAVAILABLE"))
         finally:
-            if had_attr:
-                setattr(pkg, "_native_dispatch", saved_attr)
+            if had_attr: setattr(pkg, "_native_dispatch", saved_attr)
 
         # Simulate concurrent dict mutation during check_value iteration.
         d = {"a": 1, "b": 2}

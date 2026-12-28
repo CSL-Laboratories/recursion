@@ -383,8 +383,10 @@ class Wave3BRuntime:
     def _drain_teardown(self):
         pending = []
         first_err = None
-        while self._teardown_cbs:
-            cb = self._teardown_cbs.pop()
+        batch = list(self._teardown_cbs)
+        self._teardown_cbs.clear()
+        while batch:
+            cb = batch.pop()
             try:
                 cb()
             except BaseException as exc:
@@ -393,7 +395,7 @@ class Wave3BRuntime:
                     first_err = exc
         if pending:
             pending.reverse()
-            self._teardown_cbs.extend(pending)
+            self._teardown_cbs[:0] = pending
         return first_err
 
     def shutdown(self):
@@ -620,7 +622,7 @@ class Wave3BRuntime:
                 try:
                     h.release()
                 except BaseException:
-                    self._teardown_cbs.append(release_handle)
+                    self._teardown_cbs.append(h.release)
                     raise
 
             if self._closed:

@@ -73,10 +73,8 @@ def _reject(mode, reason, detail):
 
 
 def _poisoned(mod):
-    if not _has_static(mod, "is_fork_poisoned"): return False
-    check = getattr(mod, "is_fork_poisoned", None)
-    if check is None: return False
-    return True if not callable(check) else check() is True
+    if not _has_static(mod, "is_fork_poisoned") or (check := getattr(mod, "is_fork_poisoned", None)) is None: return False
+    return check() is True if callable(check) else True
 
 
 def _admit_native(mod, mode):
@@ -95,22 +93,15 @@ def _gil_guard():
     global _GIL_REENABLED, _GIL_LATCH_FN
     if not _GIL_REENABLED:
         if not _native.free_threaded_build(): return
-        fn = getattr(sys, "_is_gil_enabled", None)
-        if fn is not None and fn() is False: return
+        if (fn := getattr(sys, "_is_gil_enabled", None)) is not None and fn() is False: return
     with _LOCK:
         fn = getattr(sys, "_is_gil_enabled", None)
         if _GIL_REENABLED and _GIL_LATCH_FN is not _REAL_GIL and fn is _REAL_GIL and fn is not None and fn() is False:
-            _GIL_REENABLED = False
-            _GIL_LATCH_FN = None
-        if not _GIL_REENABLED and (not _native.free_threaded_build() or (fn is not None and fn() is False)):
-            return
-        first = not _GIL_REENABLED
-        if first:
-            _GIL_LATCH_FN = fn
-            _GIL_REENABLED = True
+            _GIL_REENABLED, _GIL_LATCH_FN = False, None
+        if not _GIL_REENABLED and (not _native.free_threaded_build() or (fn is not None and fn() is False)): return
+        if (first := not _GIL_REENABLED): _GIL_LATCH_FN, _GIL_REENABLED = fn, True
         _DIAGNOSTICS[E_FT_GIL_REENABLED] = None
-    if first:
-        import logging; logging.getLogger(__name__).error("%s: GIL enabled on free-threaded build", E_FT_GIL_REENABLED)
+    if first: import logging; logging.getLogger(__name__).error("%s: GIL enabled on free-threaded build", E_FT_GIL_REENABLED)
     raise NativeDispatchError(E_FT_GIL_REENABLED, "native backend disabled")
 
 
@@ -120,9 +111,8 @@ def _admit_probed(module, mode=None):
     except NativeDispatchError:
         if mode is not None or dispatch_mode() == "1": raise
         return None
-    if mode is None: mode = dispatch_mode()
-    if _SHADOW_DISABLED: return _reject(mode, E_NATIVE_SHADOW_DIVERGENCE, "native backend disabled")
-    return _admit_native(module, mode)
+    mode = dispatch_mode() if mode is None else mode
+    return _reject(mode, E_NATIVE_SHADOW_DIVERGENCE, "native backend disabled") if _SHADOW_DISABLED else _admit_native(module, mode)
 
 
 def _cached(admitted):
@@ -135,8 +125,7 @@ def _raw_and_mode():
     return raw, (norm if (norm := (raw or "").strip()) in ("0", "1") else "auto")
 
 
-def _cache_key(probe, raw, mod):
-    return (os.getpid(), raw, id(probe), id(mod), _GIL_REENABLED, _SHADOW_DISABLED)
+def _cache_key(probe, raw, mod): return (os.getpid(), raw, id(probe), id(mod), _GIL_REENABLED, _SHADOW_DISABLED)
 
 
 def _select(mode=None, raw=None):
@@ -145,37 +134,26 @@ def _select(mode=None, raw=None):
     if mode == "0": return None
     _gil_guard()
     if _SHADOW_DISABLED: return _reject(mode, E_NATIVE_SHADOW_DIVERGENCE, "native backend disabled")
-    probe = _native.probe
-    cached, _, candidate, admitted = _CACHE
-    if cached == _cache_key(probe, raw, sys.modules.get(_native.MODULE)) and not _poisoned(candidate):
-        return _cached(admitted)
+    probe, (cached, _, candidate, admitted) = _native.probe, _CACHE
+    if cached == _cache_key(probe, raw, sys.modules.get(_native.MODULE)) and not _poisoned(candidate): return _cached(admitted)
     with _LOCK:
-        before_mod = sys.modules.get(_native.MODULE)
-        cached, _, candidate, admitted = _CACHE
-        if cached == _cache_key(probe, raw, before_mod) and not _poisoned(candidate):
-            return _cached(admitted)
-        candidate = probe()
-        after_mod = sys.modules.get(_native.MODULE)
-        if candidate is None and after_mod is not None:
-            tag = getattr(after_mod, "BUILD_TAG", None)
-            if (isinstance(after_mod, types.ModuleType) or _has_static(after_mod, "BUILD_TAG")) and (
-                    type(tag) is not str or tag != _native.build_tag()):
-                candidate = after_mod
+        before_mod, (cached, _, candidate, admitted) = sys.modules.get(_native.MODULE), _CACHE
+        if cached == _cache_key(probe, raw, before_mod) and not _poisoned(candidate): return _cached(admitted)
+        candidate, after_mod = probe(), sys.modules.get(_native.MODULE)
+        if candidate is None and after_mod is not None and (isinstance(after_mod, types.ModuleType) or _has_static(after_mod, "BUILD_TAG")):
+            if type(tag := getattr(after_mod, "BUILD_TAG", None)) is not str or tag != _native.build_tag(): candidate = after_mod
         try: admitted = _admit_probed(candidate, mode)
         except NativeDispatchError as exc: admitted = (exc.code, exc.detail)
         cur_mod = sys.modules.get(_native.MODULE)
-        ok_mod = (
-            (cur_mod is candidate or (probe is not _ORIG_PROBE and before_mod is None and after_mod is None and cur_mod is None))
-            if candidate is not None else (before_mod is None and after_mod is None and cur_mod is None)
-        )
+        all_none = before_mod is None and after_mod is None and cur_mod is None
+        ok_mod = (cur_mod is candidate or (probe is not _ORIG_PROBE and all_none)) if candidate is not None else all_none
         if os.environ.get(_native.SWITCH) == raw and _native.probe is probe and ok_mod:
             _CACHE = (_cache_key(probe, raw, cur_mod), probe, candidate, admitted)
         return _cached(admitted)
 
 
 def resolve() -> str:
-    raw, mode = _raw_and_mode()
-    return MODE_PY if _select(mode, raw) is None else (MODE_NATIVE_STRICT if mode == "1" else MODE_NATIVE_ACCEL)
+    raw, mode = _raw_and_mode(); return MODE_PY if _select(mode, raw) is None else (MODE_NATIVE_STRICT if mode == "1" else MODE_NATIVE_ACCEL)
 
 
 def _probe_for(mode, raw):
@@ -195,8 +173,7 @@ def active_mode() -> str:
 
 
 def _probe_checked():
-    raw, mode = _raw_and_mode()
-    return _probe_for(mode, raw)
+    raw, mode = _raw_and_mode(); return _probe_for(mode, raw)
 
 
 def native_available() -> bool:
@@ -209,24 +186,17 @@ def dispatch_report() -> dict:
         raw, switch = _raw_and_mode()
         try: mode = resolve()
         except NativeDispatchError as exc: _DIAGNOSTICS[exc.code] = None; mode = MODE_PY
-        if switch == "0":
-            mod = None
-        else:
-            cur_mod = sys.modules.get(_native.MODULE)
-            cached, _, cached_cand, _ = _CACHE
-            mod = cached_cand if cached == _cache_key(_native.probe, raw, cur_mod) else (
-                cur_mod if mode != MODE_PY else None)
-        field = lambda name: v if _has_static(mod, name) and type(v := getattr(mod, name, None)) is str else None
+        cur_mod, (cached, _, cached_cand, _) = (None if switch == "0" else sys.modules.get(_native.MODULE)), _CACHE
+        mod = None if switch == "0" else (cached_cand if cached == _cache_key(_native.probe, raw, cur_mod) else (cur_mod if mode != MODE_PY else None))
+        field = lambda n: v if _has_static(mod, n) and type(v := getattr(mod, n, None)) is str else None
         return dict(mode=mode, switch=switch, native_available=mode != MODE_PY, native_version=field("NATIVE_VERSION"),
-                    build_tag=field("BUILD_TAG"), expected_root_version=_effective_root_version(),
-                    gil_reenabled=_GIL_REENABLED, shadow_disabled=_SHADOW_DISABLED, fork_poisoned=_poisoned(mod),
-                    diagnostics=tuple(_DIAGNOSTICS.copy()),
+                    build_tag=field("BUILD_TAG"), expected_root_version=_effective_root_version(), gil_reenabled=_GIL_REENABLED,
+                    shadow_disabled=_SHADOW_DISABLED, fork_poisoned=_poisoned(mod), diagnostics=tuple(_DIAGNOSTICS.copy()),
                     last_shadow_divergence=_LAST_SHADOW_DIVERGENCE and _LAST_SHADOW_DIVERGENCE.copy())
 
 
 def _i64(value):
-    val = operator.index(value)
-    if not -(1 << 63) <= val < (1 << 63): raise OverflowError("int too big to convert")
+    if not -(1 << 63) <= (val := operator.index(value)) < (1 << 63): raise OverflowError("int too big to convert")
     return val
 
 
@@ -237,15 +207,12 @@ def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
 
 
 def _depth(profile, limit=64):
-    _require(isinstance(profile, str) and profile in (RFC, V0), "E_JCS_PROFILE")
-    return min(limit, 32 if profile == V0 else 64)
+    _require(isinstance(profile, str) and profile in (RFC, V0), "E_JCS_PROFILE"); return min(limit, 32 if profile == V0 else 64)
 
 
 def _text(value, profile):
-    _require(type(value) is str, "E_JCS_ID_NOT_STRING")
-    _require(value.isascii() or not re.search(r"[\ud800-\udfff]", value), "E_JCS_LONE_SURROGATE")
-    _require(profile != V0 or value.isascii(), "E_JCS_NON_ASCII")
-    return value
+    _require(type(value) is str, "E_JCS_ID_NOT_STRING"); _require(value.isascii() or not re.search(r"[\ud800-\udfff]", value), "E_JCS_LONE_SURROGATE")
+    _require(profile != V0 or value.isascii(), "E_JCS_NON_ASCII"); return value
 
 
 def _checked(value, profile, left):
@@ -281,65 +248,51 @@ def _decode(raw, profile, depth):
 
 
 def _parse(data, *, profile=RFC, max_bytes=262144, max_depth=64):
-    max_bytes, max_depth = _i64(max_bytes), _i64(max_depth)
-    depth = _depth(profile, max_depth)
-    _require(max_bytes >= 0, "E_JCS_SIZE")
-    raw = _bytes(data, max_bytes, "E_JCS_SIZE")
+    max_bytes, depth = _i64(max_bytes), _depth(profile, _i64(max_depth))
+    _require(max_bytes >= 0, "E_JCS_SIZE"); raw = _bytes(data, max_bytes, "E_JCS_SIZE")
     _require(not raw.startswith(b"\xef\xbb\xbf"), "E_JCS_BOM")
     obj = _decode(raw, profile, depth)
-    _require(profile != V0 or _decoded_canonical(obj) == raw, "E_JCS_NONCANONICAL")
-    return obj
+    _require(profile != V0 or _decoded_canonical(obj) == raw, "E_JCS_NONCANONICAL"); return obj
 
 
 def _ed25519(pubkey, msg, sig):
     from . import signing
     pubkey, msg, sig = _bytes(pubkey, 32, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 64, "E_SIG_LEN")
-    _require(len(pubkey) == 32 and len(sig) == 64, "E_SIG_LEN")
-    _require(int.from_bytes(sig[32:], "little") < signing._L, "E_SIG_S_NONCANONICAL")
-    _require(signing._strict_ok(pubkey, sig), "E_SIG_SMALL_ORDER")
-    return signing._oracle(False)(pubkey, sig, msg)
+    _require(len(pubkey) == 32 and len(sig) == 64, "E_SIG_LEN"); _require(int.from_bytes(sig[32:], "little") < signing._L, "E_SIG_S_NONCANONICAL")
+    _require(signing._strict_ok(pubkey, sig), "E_SIG_SMALL_ORDER"); return signing._oracle(False)(pubkey, sig, msg)
 
 
 def _mldsa(pubkey, msg, sig, ctx=None):
     from . import signing
     context = ctx is not None and _bytes(ctx, 255, "E_SIG_CTX_LEN")
     key, msg, sig = _bytes(pubkey, 1952, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 3309, "E_SIG_LEN")
-    _require(len(key) == 1952 and len(sig) == 3309, "E_SIG_LEN")
-    _require(not context, "E_NATIVE_REQUIRED", "ML-DSA context")
-    return signing._oracle(True)(key, sig, msg)
+    _require(len(key) == 1952 and len(sig) == 3309, "E_SIG_LEN"); _require(not context, "E_NATIVE_REQUIRED", "ML-DSA context"); return signing._oracle(True)(key, sig, msg)
 
 
 def _crc(data):
-    from recursion_core.plugin_host import shm_ring
-    return shm_ring.mask_crc32c(shm_ring.crc32c(_bytes(data)))
+    from recursion_core.plugin_host import shm_ring; return shm_ring.mask_crc32c(shm_ring.crc32c(_bytes(data)))
 
 
 def _hash(data, *, key=None, derive_context=None, out_len=32):
-    _require(key is None or derive_context is None, "E_HASH_ARGS")
-    _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
+    _require(key is None or derive_context is None, "E_HASH_ARGS"); _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
     _require(key is None or len(key := _bytes(key, 32, "E_HASH_KEY_LEN")) == 32, "E_HASH_KEY_LEN")
     try: from blake3 import blake3
     except ImportError as exc: raise NativeDispatchError("E_NATIVE_REQUIRED", "BLAKE3 unavailable") from exc
-    options = {k: v for k, v in (("key", key), ("derive_key_context", derive_context)) if v is not None}
-    return blake3(_bytes(data), **options).digest(length=out_len)
+    return blake3(_bytes(data), **{k: v for k, v in (("key", key), ("derive_key_context", derive_context)) if v is not None}).digest(length=out_len)
 
 
 def _compress(data, *, max_out):
     from recursion_core.events.turn_codec import lz4_block_compress
-    max_out = _i64(max_out)
-    _require(0 < max_out <= _FRAME, "E_LZ4_BOUND")
+    _require(0 < (max_out := _i64(max_out)) <= _FRAME, "E_LZ4_BOUND")
     return _bytes(lz4_block_compress(_bytes(data, _FRAME, "E_LZ4_BOUND")), max_out, "E_LZ4_BOUND")
 
 
 def _decompress(data, *, expected_len, max_out=_FRAME):
     from recursion_core.events.turn_codec import TurnFrameError, lz4_block_decompress
-    expected_len, max_out = _i64(expected_len), _i64(max_out)
-    data = _bytes(data, _FRAME, "E_LZ4_BOUND")
-    _require(0 <= expected_len <= max_out <= _FRAME, "E_LZ4_BOUND")
-    _require(expected_len <= len(data) * 255 + 16, "E_LZ4_RATIO")
+    expected_len, max_out, data = _i64(expected_len), _i64(max_out), _bytes(data, _FRAME, "E_LZ4_BOUND")
+    _require(0 <= expected_len <= max_out <= _FRAME, "E_LZ4_BOUND"); _require(expected_len <= len(data) * 255 + 16, "E_LZ4_RATIO")
     try: return lz4_block_decompress(data, expected_len)
-    except TurnFrameError as exc:
-        raise NativeDispatchError("E_LZ4_LEN" if exc.reason == "lz4_size_mismatch" else "E_LZ4_CORRUPT") from exc
+    except TurnFrameError as exc: raise NativeDispatchError("E_LZ4_LEN" if exc.reason == "lz4_size_mismatch" else "E_LZ4_CORRUPT") from exc
 
 
 def _blake3_256(data):
@@ -377,8 +330,7 @@ def _verify_and_hash(data, profile=RFC):
 
 
 def _ring(buf, role="consumer", mac_key=None, **kwargs):
-    from recursion_core.plugin_host import shm_ring
-    return shm_ring.ShmRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
+    from recursion_core.plugin_host import shm_ring; return shm_ring.ShmRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
 
 
 def _release(lease):
@@ -389,30 +341,24 @@ def _release(lease):
         native, meta = lease._native, None
         try:
             if hasattr(lease, "_meta"): meta = (native.seq, native.epoch, native.kind)
-            if lease.data is not None:
-                lease.data.release(); lease.data = None
+            if lease.data is not None: lease.data.release(); lease.data = None
             native.release()
         except BaseException as exc:
             if lease.data is None:
                 try: lease.data = memoryview(native).toreadonly()
                 except BufferError: pass
-                except BaseException as recovery:
-                    exc.add_note(f"Native lease restore failed: {type(recovery).__name__}")
-            lease._ticket = None
-            raise
+                except BaseException as recovery: exc.add_note(f"Native lease restore failed: {type(recovery).__name__}")
+            lease._ticket = None; raise
         if meta is not None: lease._meta = meta
         lease._native = None; next(lease._ring._released)
 
 
 def _digest(module, args, kwargs):
     try:
-        if len(args) == 1 and not kwargs: v = args[0]
-        elif not args and len(kwargs) == 1 and "data" in kwargs: v = kwargs["data"]
-        else: v = (args, tuple(sorted(kwargs.items())))
+        v = args[0] if len(args) == 1 and not kwargs else (kwargs["data"] if not args and len(kwargs) == 1 and "data" in kwargs else (args, tuple(sorted(kwargs.items()))))
         raw = v if type(v) is bytes else repr(v).encode("utf-8", "backslashreplace")
         try:
-            r = getattr(module, "blake3_hash", _hash)(raw)
-            if type(r) is bytes and len(r) >= 8: return r[:8].hex()
+            if type(r := getattr(module, "blake3_hash", _hash)(raw)) is bytes and len(r) >= 8: return r[:8].hex()
         except Exception: pass
         return _blake3_256(raw)[:8].hex()
     except BaseException: return "0" * 16
@@ -446,14 +392,12 @@ def _same(a, b):
 def _snap_buf(v, cap=_FRAME + 64):
     if type(v) in (bytes, str, int, float, bool, type(None)): return v
     try:
-        with memoryview(v) as mv:
-            return mv.tobytes() if mv.c_contiguous and mv.nbytes <= cap else v
+        with memoryview(v) as mv: return mv.tobytes() if mv.c_contiguous and mv.nbytes <= cap else v
     except (TypeError, ValueError, BufferError): return v
 
 
 def _snap_obj(v, d=0, seen=None):
-    t = type(v)
-    if d > 64 or t not in (list, tuple, dict): return v
+    if d > 64 or (t := type(v)) not in (list, tuple, dict): return v
     seen = set() if seen is None else seen
     if (oid := id(v)) in seen: return v
     seen.add(oid)
@@ -468,50 +412,40 @@ def _snap_call(pure, args, kwargs):
     if pure is _canonicalize:
         return tuple(_snap_obj(a) for a in args), ({k: (_snap_obj(v) if k == "obj" else v) for k, v in kwargs.items()} if kwargs else kwargs)
     if pure in (_parse, _verify_and_hash, _ed25519, _mldsa, _crc, _compress, _decompress):
-        cap = _FRAME + 64
-        if pure is _parse and kwargs and type(mb := kwargs.get("max_bytes")) is int and mb > cap:
-            cap = mb
+        cap = mb if (pure is _parse and kwargs and type(mb := kwargs.get("max_bytes")) is int and mb > _FRAME + 64) else _FRAME + 64
         return tuple(_snap_buf(a, cap) for a in args), ({k: _snap_buf(v, cap) for k, v in kwargs.items()} if kwargs else kwargs)
     return args, kwargs
 
 
 def _resolve_op(name, pure, module, mode):
-    native = getattr(module, name, None)
-    if not callable(native):
-        if mode == "1" and _is_lockstep_module(module):
-            raise NativeDispatchError(E_NATIVE_UNAVAILABLE, name)
+    if not callable(native := getattr(module, name, None)):
+        if mode == "1" and _is_lockstep_module(module): raise NativeDispatchError(E_NATIVE_UNAVAILABLE, name)
         return pure
     if os.environ.get("RECURSION_NATIVE_SHADOW") != "1" or pure is _hash: return native
     if pure in (_ed25519, _mldsa): from . import signing
 
     def compare(*args, **kwargs):
         if _probe_checked() is not module: return impl(name)(*args, **kwargs)
-        cur_native = getattr(module, name, None)
-        if not callable(cur_native):
-            if dispatch_mode() == "1" and _is_lockstep_module(module):
-                raise NativeDispatchError(E_NATIVE_UNAVAILABLE, name)
+        if not callable(cur_native := getattr(module, name, None)):
+            if dispatch_mode() == "1" and _is_lockstep_module(module): raise NativeDispatchError(E_NATIVE_UNAVAILABLE, name)
             return pure(*args, **kwargs)
-        if os.environ.get("RECURSION_NATIVE_SHADOW") != "1": return cur_native(*args, **kwargs)
-        if pure is _ed25519 and not signing.backend_available(): return cur_native(*args, **kwargs)
+        if os.environ.get("RECURSION_NATIVE_SHADOW") != "1" or (pure is _ed25519 and not signing.backend_available()): return cur_native(*args, **kwargs)
         s_args, s_kwargs = _snap_call(pure, args, kwargs)
         if pure is _mldsa:
-            if (s_args[3] if len(s_args) > 3 else s_kwargs.get("ctx")) not in (None, b""):
-                return cur_native(*s_args, **s_kwargs)
+            if (s_args[3] if len(s_args) > 3 else s_kwargs.get("ctx")) not in (None, b""): return cur_native(*s_args, **s_kwargs)
             try: signing.mldsa65_verifier()
             except Refused: return cur_native(*s_args, **s_kwargs)
         result, err = _outcome(cur_native, s_args, s_kwargs)
         if (pure is _compress and (err is None or getattr(err, "code", None) == "E_LZ4_BOUND")
-                and type(s_kwargs.get("max_out", 0)) is int and 0 < s_kwargs.get("max_out", 0) <= _FRAME):
+                and type(mo := s_kwargs.get("max_out", 0)) is int and 0 < mo <= _FRAME):
             with memoryview(s_args[0] if s_args else s_kwargs["data"]) as data:
                 if data.nbytes <= _FRAME:
                     if err is not None: raise err
                     decoded, fault = _outcome(_decompress, (result,), {"expected_len": data.nbytes})
-                    if type(result) is not bytes or fault or decoded != bytes(data) or len(result) > s_kwargs["max_out"]:
-                        _diverge(module, name, s_args, s_kwargs, fault, err)
+                    if type(result) is not bytes or fault or decoded != bytes(data) or len(result) > mo: _diverge(module, name, s_args, s_kwargs, fault, err)
                     return result
         expected, other = _outcome(pure, s_args, s_kwargs)
-        if not isinstance(other, _OracleDepthError) and (
-                getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected)):
+        if not isinstance(other, _OracleDepthError) and (getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected)):
             _diverge(module, name, s_args, s_kwargs, other, err)
         if err is not None: raise err
         return result
@@ -520,21 +454,14 @@ def _resolve_op(name, pure, module, mode):
 
 
 def _native_or_none(name, mode, raw):
-    pure = _PURE[name]
-    module = _probe_for(mode, raw)
+    pure, module = _PURE[name], _probe_for(mode, raw)
     if module is None:
         if mode == "1": raise NativeDispatchError("E_NATIVE_REQUIRED", name)
         return None
-    if pure is _ring: return pure
-    return _resolve_op(name, pure, module, mode)
+    return pure if pure is _ring else _resolve_op(name, pure, module, mode)
 
 
 def impl(name: str):
     if name not in _PURE: raise NativeDispatchError("E_NATIVE_UNKNOWN_OP", name)
     raw, mode = _raw_and_mode()
-    pure, module = _PURE[name], _probe_for(mode, raw)
-    if module is None:
-        if mode == "1": raise NativeDispatchError("E_NATIVE_REQUIRED", name)
-        return pure
-    if pure is _ring: return pure
-    return _resolve_op(name, pure, module, mode)
+    return _PURE[name] if (op := _native_or_none(name, mode, raw)) is None else op

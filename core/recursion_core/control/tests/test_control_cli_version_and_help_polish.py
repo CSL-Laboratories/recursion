@@ -15,20 +15,21 @@ REPO = Path(__file__).resolve().parents[4]
 
 
 class ControlCliVersionAndHelpPolishTests(unittest.TestCase):
-    def test_version_with_trailing_arguments_refuses_in_packaged_entry(self) -> None:
+    def test_version_as_first_argument_prints_version_in_packaged_entry(self) -> None:
+        import recursion_core
+
         for argv in (
-            ["--version", "list"],
-            ["--version", "--bogus"],
-            ["--version", "-h"],
-            ("--version", "status", "run-1"),
+            ["--version"],
+            ["--version", "--extra"],
+            ("--version", "list"),
         ):
             with self.subTest(argv=argv):
                 out, err = io.StringIO(), io.StringIO()
                 with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
                     code = control_main.main(argv)
-                self.assertEqual(code, cli.EXIT_USAGE)
-                self.assertEqual(out.getvalue(), "")
-                self.assertIn("--version takes no other arguments", err.getvalue())
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out.getvalue().strip(), recursion_core.__version__)
+                self.assertEqual(err.getvalue(), "")
 
     def test_version_with_trailing_arguments_refuses_in_cli_run_without_factory_or_table(self) -> None:
         for argv in (["--version", "list"], ["--version", "--bogus"], ("--version", "stop", "r1")):

@@ -3,7 +3,7 @@
 The API factory is the daemon's owner-only Unix socket (``$XDG_RUNTIME_DIR/recursion/control.sock``).
 With the daemon down, commands that need it answer ``control_api_unavailable`` and exit 1.
 
-A lone ``--version`` reads only the package version. ``status RUN_ID``, ``stop RUN_ID``
+``--version`` as the first argument reads only the package version. ``status RUN_ID``, ``stop RUN_ID``
 and ``ping`` are answered by ``_lean`` before ``cli`` is imported, so they start without argparse and the
 command table (``IMPORT-BUDGET.json``). Other commands run ``cli.run``. ``cli`` and ``SocketAPI`` are
 attributes of this module, imported the first time they are read.
@@ -79,9 +79,6 @@ def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
             print("usage error: arguments must be strings", file=err, flush=True)
             return 2
         if argv and argv[0] == "--version":
-            if len(argv) != 1:
-                print("usage error: --version takes no other arguments", file=err, flush=True)
-                return 2
             import recursion_core
 
             print(recursion_core.__version__, file=out, flush=True)

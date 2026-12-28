@@ -263,7 +263,14 @@ class PlaneBTaintHardeningTests(unittest.TestCase):
                 self.assertEqual(second.exception.code, b.E_DIO_TAINTED_EIO)
 
 
+_NEED_LOCK = unittest.skipIf(
+    T.fcntl is None and T.msvcrt is None,
+    "needs POSIX fcntl or Windows msvcrt file locking",
+)
+
+
 class TurnLogHardeningTests(unittest.TestCase):
+    @_NEED_LOCK
     def test_non_bytes_snapshot_state_refuses_and_trips_fault_latch(self) -> None:
         for label, sql in (
             ("text", "UPDATE snapshot SET state = 'not-bytes' WHERE seq = 1"),
@@ -285,6 +292,7 @@ class TurnLogHardeningTests(unittest.TestCase):
                     ("refused", "snapshot_corrupt"),
                 )
 
+    @_NEED_LOCK
     def test_snapshot_nesting_depth_enforced_and_deep_nesting_never_raises_recursion_error(self) -> None:
         log, _ = S.open_log(self, k=1)
         log.append_turn(S.turn("turn-1", d="ok"))
@@ -317,6 +325,7 @@ class TurnLogHardeningTests(unittest.TestCase):
                 self.assertIn(reason, ("snapshot_state_invalid", "snapshot_corrupt"))
                 self.assertIsNotNone(log2.fault)
 
+    @_NEED_LOCK
     def test_resume_holds_snapshot_values_to_the_frame_codec_int64_domain(self) -> None:
         cases = (
             (C.MAX_SEQ, None),
@@ -344,6 +353,7 @@ class TurnLogHardeningTests(unittest.TestCase):
                     self.assertEqual((status, got), ("refused", refusal))
                     self.assertEqual(log.fault, "reader:" + refusal)
 
+    @_NEED_LOCK
     def test_resume_refuses_snapshot_state_no_fold_could_produce(self) -> None:
         base = {"count": 1, "kinds": {"turn": 1}, "latest": {"d": {"v": "ok"}}, "open_approvals": []}
         bad = "snapshot_state_invalid"
@@ -387,6 +397,7 @@ class TurnLogHardeningTests(unittest.TestCase):
             T._check_state({"count": 0, "kinds": {}, "latest": {1: {"v": 1}}, "open_approvals": []})
         self.assertEqual(caught.exception.reason, "snapshot_state_invalid")
 
+    @_NEED_LOCK
     def test_resume_refuses_truncated_tail_and_trips_fault_latch(self) -> None:
         log, _ = S.open_log(self, k=5)
         for i in range(1, 4):

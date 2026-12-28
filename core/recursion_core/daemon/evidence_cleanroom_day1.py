@@ -10,6 +10,7 @@ Lane disposable_host writes to this account's real ~/.config and state folder, s
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import datetime
 import hashlib
 import importlib.util
@@ -18,9 +19,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -144,7 +147,6 @@ RECEIPT_SCHEMA_TEXT = r'''{
 '''
 RECEIPT_SCHEMA = json.loads(RECEIPT_SCHEMA_TEXT)
 
-
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -156,11 +158,9 @@ def _load(name, path):
 e2e = _load("recursion_cleanroom_e2e", HERE / "evidence_e2e.py")
 SOCKET_CALL_WITH_PARAMS = e2e.SOCKET_CALL.replace("{}", "json.loads(sys.argv[2])")
 
-
 def ga_ready():
     """Every pillar landed: the only state in which --gate ga can be green."""
     return all(A55.values())
-
 
 def sandbox_env(root, venv_bin, user, stub_dir=None):
     home = f"{root}/home"
@@ -174,7 +174,6 @@ def sandbox_env(root, venv_bin, user, stub_dir=None):
         env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
     return env
 
-
 def host_env(environ, venv_bin):
     """Lane disposable_host: the real runtime folder and user bus, no PYTHON* or secret name, and no chosen
     XDG_CONFIG_HOME or XDG_STATE_HOME (recursiond install refuses a chosen config home)."""
@@ -184,17 +183,14 @@ def host_env(environ, venv_bin):
                PATH=os.pathsep.join((venv_bin, "/usr/bin", "/bin")))
     return env
 
-
 def runtime_dir(environ):
     """Match LinuxHooks' unset/empty fallback; Windows has no user-id API."""
     return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{getattr(os, 'getuid', lambda: 0)()}")
-
 
 def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
 
 def lock_free(path):
     import fcntl
@@ -211,50 +207,41 @@ def lock_free(path):
     finally:
         os.close(fd)
 
-
 def _endpoint(hexhost):
+    if type(hexhost) is not str or len(hexhost) not in (8, 32) or not re.fullmatch("[0-9a-fA-F]+", hexhost):
+        return None
     raw = b"".join(struct.pack("=I", int(hexhost[i:i + 8], 16)) for i in range(0, len(hexhost), 8))
     ip = ipaddress.ip_address(raw)
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    return ip
-
+    return (ip.ipv4_mapped or ip) if ip.version == 6 else ip
 
 def outside_peers(tables, inodes):
-    """(table, address, port) of every connected inet socket in ``inodes`` whose peer is not loopback.
-
-    ``tables`` maps tcp, tcp6, udp, udp6 to the text of /proc/<pid>/net/<name>; ``inodes`` holds the
-    socket inode numbers (as text) of /proc/<pid>/fd links that read socket:[N]."""
+    """Connected non-loopback peers from the matching /proc socket rows."""
     found = []
     for name in ("tcp", "tcp6", "udp", "udp6"):
         for line in tables.get(name, "").splitlines()[1:]:
             fields = line.split()
             if len(fields) < 10 or fields[9] not in inodes:
                 continue
-            host, port = fields[2].split(":")
-            if int(port, 16) == 0:
+            host, _, port = fields[2].partition(":")
+            if len(host) != (32 if name.endswith("6") else 8) or not re.fullmatch("[0-9a-fA-F]{4}", port):
                 continue
             peer = _endpoint(host)
-            if not peer.is_loopback:
+            if peer is not None and not peer.is_loopback and int(port, 16):
                 found.append((name, str(peer), int(port, 16)))
     return found
 
-
 def verdict_of(checks, gate, lane, stubs):
-    totals = {"pass": 0, "fail": 0, "not_run": 0, "not_applicable": 0}
-    for check in checks:
-        totals[check["verdict"].lower()] += 1
-    if totals["fail"]:
+    totals = {v.lower(): 0 for v in VERDICTS}
+    for check in checks or ():
+        verdict = check.get("verdict") if type(check) is dict else None
+        totals[verdict.lower() if type(verdict) is str and verdict in VERDICTS else "fail"] += 1
+    if totals["fail"] or not any(totals.values()):
         return totals, "red"
-    complete = not totals["not_run"] and not stubs and lane == "disposable_host"
-    if complete:
+    if not totals["not_run"] and not stubs and lane == "disposable_host":
         return totals, "green"
     return totals, "red" if gate == "ga" else "incomplete"
 
-
 def outside_connects(trace_text):
-    """Every AF_INET or AF_INET6 destination in an strace connect/sendto/sendmsg log that is not loopback."""
-    import re
     found = []
     for line in trace_text.splitlines():
         for match in re.finditer(r'inet_addr\("([0-9.]+)"\)|inet_pton\(AF_INET6, "([0-9a-fA-F:.]+)"', line):
@@ -269,34 +256,29 @@ def outside_connects(trace_text):
                 found.append(str(ip))
     return found
 
-
 def _deep_get(value, key):
     """The first ``key`` anywhere in a decoded JSON value, else None."""
-    if isinstance(value, dict):
-        if key in value:
-            return value[key]
-        value = list(value.values())
-    if isinstance(value, list):
-        for item in value:
-            found = _deep_get(item, key)
-            if found is not None:
-                return found
-    return None
-
+    todo = [value]
+    while todo:
+        item = todo.pop()
+        if type(item) is dict:
+            if key in item:
+                return item[key]
+            todo.extend(reversed(item.values()))
+        elif type(item) is list:
+            todo.extend(reversed(item))
 
 def utc_stamp(moment=None):
     moment = moment or datetime.datetime.now(datetime.timezone.utc)
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
-
 def answer_of(text):
     """The one JSON object ``text`` is, else None."""
     try:
         value = json.loads(text)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
-
 
 def last_object(text):
     for line in reversed((text or "").splitlines()):
@@ -305,39 +287,42 @@ def last_object(text):
             return value
     return None
 
+def _processes():
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
+                yield int(entry), fields[0], int(fields[1]), int(fields[3])
+            except (OSError, ValueError, IndexError):
+                continue
 
 def descendants(root_pid):
-    """``root_pid`` and every live process below it, read from /proc (Linux)."""
+    """Each pid once, even across /proc snapshots with recycled pids."""
+    if type(root_pid) is not int or root_pid <= 0:
+        return []
     children = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            stat = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        children.setdefault(int(stat[1]), []).append(int(entry))
-    out, todo = [], [root_pid]
+    for pid, _, parent, _ in _processes():
+        children.setdefault(parent, []).append(pid)
+    visited, out, todo = set(), [], [root_pid]
     while todo:
         pid = todo.pop()
-        out.append(pid)
-        todo.extend(children.get(pid, ()))
+        if pid not in visited:
+            visited.add(pid)
+            out.append(pid)
+            todo.extend(children.get(pid, ()))
     return out
 
-
 def session_members(sid):
-    alive = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            stat = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if int(stat[3]) == sid and stat[0] not in ("Z", "X"):
-            alive.append(int(entry))
-    return alive
+    return [pid for pid, state, _, session in _processes() if session == sid and state not in ("Z", "X")]
 
+def _reap(child):
+    with suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+
+def _private(info, mode):
+    expected = stat.S_ISDIR if mode == 0o700 else stat.S_ISREG
+    return expected(info.st_mode) and stat.S_IMODE(info.st_mode) == mode and info.st_uid == os.getuid()
 
 def inventory(paths):
     """{path: (mtime_ns, size)} of every entry at the top level of each folder in ``paths`` this uid owns."""
@@ -378,33 +363,30 @@ class CleanroomHarness(e2e.Harness):
         self.engine_binaries = dict(engine_binaries or {})
         self.platform = "win32" if sys.platform.startswith("win") else ("darwin" if sys.platform == "darwin"
                                                                           else "linux")
-        self.results = {}
+        self.results, self.started_at = {}, utc_stamp()
         self.stubs = ["loginctl.linger"] if stub_linger else []
-        self.started_at = utc_stamp()
-        self.wheel_sha256 = "0" * 64
-        self.version = None
+        self.wheel_sha256, self.version = "0" * 64, None
         self.python_info = {"tag": "cp314t", "free_threaded": True, "gil_enabled": False}
-        self.daemon_pgid = None
-        self.daemon_log = self.out / "daemon.log"
+        self.daemon_pgid, self.daemon_log = None, self.out / "daemon.log"
         self.peers, self.connects, self.watching = set(), [], False
-        self.use_strace = False
-        self.net_traces = []  # every strace -o file this run wrote, one per traced daemon launch, in order
-        self.ran_daemon = False
-        self.daemon_ok = False
+        self.lock, self.watch_stop = threading.Lock(), threading.Event()
+        self.watcher, self.watch_error = None, False
+        self.use_strace, self.net_traces = False, []
+        self.ran_daemon, self.daemon_ok = False, False
         self.host_started = False  # host lane: install or up ran, and no stop of the unit has succeeded since
         self.unavailable = None   # why the daemon checks did not run (a NOT_RUN code), when they did not
-        self.before_outside = {}
-        self.home = Path(os.path.expanduser("~"))
+        self.before_outside, self.home = {}, Path(os.path.expanduser("~"))
         self.workdir = self.root / "work"
-        self.env = None
-        self.event_inode = None
+        self.env, self.event_inode = None, None
         self.tui_up_ok, self.tui_up_ms = False, 0
-
     # -- recording ---------------------------------------------------------------------------------
+    def step(self, name, **observed):
+        with self.lock:  # systemctl in the watcher also records steps
+            return super().step(name, **observed)
+
     def record(self, cid, verdict, code, ms=0):
         """One check's verdict. H-2: a NOT_APPLICABLE not in PLATFORM_CAPS is a FAIL. H-5: a code is a snake word."""
-        import re
-        if verdict not in VERDICTS:
+        if type(verdict) is not str or verdict not in VERDICTS:
             verdict, code = "FAIL", "verdict_unknown"
         if verdict == "NOT_APPLICABLE":
             allowed = PLATFORM_CAPS.get((cid, self.platform))
@@ -414,8 +396,9 @@ class CleanroomHarness(e2e.Harness):
                 verdict, code = "FAIL", "not_applicable_unlisted"
         if not isinstance(code, str) or not re.fullmatch(CODE_SHAPE, code):
             verdict, code = "FAIL", "code_not_a_snake_word"
-        self.results[cid] = {"id": cid, "verdict": verdict, "code": code, "ms": max(0, int(ms))}
-        self.step("check " + cid, verdict=verdict, code=code, ms=max(0, int(ms)))
+        ms = int(min(ms, 9007199254740991)) if type(ms) in (int, float) and 0 < ms < float("inf") else 0
+        self.results[cid] = {"id": cid, "verdict": verdict, "code": code, "ms": ms}
+        self.step("check " + cid, verdict=verdict, code=code, ms=ms)
 
     def passed(self, cid, ms=0):
         self.record(cid, "PASS", "ok", ms)
@@ -437,7 +420,6 @@ class CleanroomHarness(e2e.Harness):
             for cid in cids:
                 if cid not in self.results:
                     self.failed(cid, "harness_exception")
-
     # -- processes ---------------------------------------------------------------------------------
     def run(self, argv, **kwargs):
         """One child process; the argv, exit, time and the tail of both streams go to steps.jsonl."""
@@ -489,7 +471,6 @@ class CleanroomHarness(e2e.Harness):
     def config_dir(self):
         base = self.env.get("XDG_CONFIG_HOME") or os.path.join(self.env["HOME"], ".config")
         return Path(base) / "recursion"
-
     # -- preparing the clean room ------------------------------------------------------------------
     def interpreter_facts(self, python):
         probe = ("import json, sys, sysconfig; print(json.dumps({'v': list(sys.version_info[:2]), "
@@ -556,7 +537,6 @@ class CleanroomHarness(e2e.Harness):
         return {path: info for path, info in seen.items()
                 if not any(os.path.normpath(path) == m or os.path.normpath(path).startswith(m + os.sep)
                            for m in mine)}
-
     # -- A1 package and install --------------------------------------------------------------------
     def stage_a1(self):
         self.guarded(("A1.1",), self.a1_1)
@@ -564,11 +544,8 @@ class CleanroomHarness(e2e.Harness):
         if self.results.get("A1.2", {}).get("verdict") != "PASS":
             self.not_run(("A1.3", "A1.4", "A1.5", "A1.6", "A1.7"), "install_failed")
             return
-        self.guarded(("A1.3",), self.a1_3)
-        self.guarded(("A1.4",), self.a1_4)
-        self.guarded(("A1.5",), self.a1_5)
-        self.guarded(("A1.6",), self.a1_6)
-        self.guarded(("A1.7",), self.a1_7)
+        for n, action in enumerate((self.a1_3, self.a1_4, self.a1_5, self.a1_6, self.a1_7), 3):
+            self.guarded((f"A1.{n}",), action)
 
     def a1_1(self):
         began = time.monotonic()
@@ -577,11 +554,20 @@ class CleanroomHarness(e2e.Harness):
             src.mkdir(mode=0o700)
             archive = subprocess.run(["git", "-C", str(self.checkout), "archive", "HEAD"], capture_output=True,
                                      timeout=300, stdin=subprocess.DEVNULL)
-            with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-                tar.extractall(src, filter="data")
+            if archive.returncode != 0 or not archive.stdout:
+                return self.failed("A1.1", "archive_failed")
+            try:
+                with tarfile.open(fileobj=io.BytesIO(archive.stdout), errorlevel=2) as tar:
+                    if not tar.firstmember:
+                        return self.failed("A1.1", "archive_failed")
+                    tar.extractall(src, filter="data")
+            except (tarfile.TarError, OSError, ValueError, EOFError):
+                return self.failed("A1.1", "archive_failed")
             env = dict(self.env, UV_CACHE_DIR=str(self.root / "uv-cache"), UV_NO_CONFIG="1")
-            self.run([self.build_uv, "build", "--offline", "--no-config", "--out-dir", str(dist)], env=env,
-                     cwd=str(src), timeout=600)
+            built = self.run([self.build_uv, "build", "--offline", "--no-config", "--out-dir", str(dist)],
+                             env=env, cwd=str(src), timeout=600)
+            if built.returncode != 0:
+                return self.failed("A1.1", "build_failed")
             wheels = sorted(dist.glob("*.whl"))
             if len(wheels) != 1:
                 return self.failed("A1.1", "wheel_missing", (time.monotonic() - began) * 1000)
@@ -589,7 +575,6 @@ class CleanroomHarness(e2e.Harness):
         name = os.path.basename(self.wheel)
         if not os.path.isfile(self.wheel):
             return self.failed("A1.1", "wheel_missing")
-        import re
         if not re.fullmatch(r"csl_recursion-[0-9][0-9A-Za-z.+!_]*-py3-none-any\.whl", name):
             return self.failed("A1.1", "wheel_name_unexpected")
         with open(self.wheel, "rb") as handle:
@@ -614,17 +599,15 @@ class CleanroomHarness(e2e.Harness):
                           "print(recursion_core.__file__); print(m.version('csl-recursion'))"])
         lines = probe.stdout.splitlines()
         ms = (time.monotonic() - began) * 1000
-        if probe.returncode != 0 or len(lines) < 2:
+        if probe.returncode != 0 or len(lines) < 2 or "\0" in lines[0] or not os.path.isabs(lines[0]):
             return self.failed("A1.2", "install_failed", ms)
-        where = os.path.realpath(lines[0])
-        if not where.startswith(os.path.realpath(self.venv) + os.sep) or \
-                where.startswith(os.path.realpath(self.checkout) + os.sep):
+        where, venv, checkout = (Path(os.path.realpath(p)) for p in (lines[0], self.venv, self.checkout))
+        if venv not in where.parents or where == checkout or checkout in where.parents:
             return self.failed("A1.2", "imported_from_checkout", ms)
         self.version = lines[1].strip()
         self.passed("A1.2", ms)
 
     def a1_3(self):
-        import re
         worst = 0
         for tool in (self.recursiond, self.control):
             done = self.run([tool, "--version"])
@@ -668,7 +651,7 @@ class CleanroomHarness(e2e.Harness):
             if "License-Expression: Apache-2.0" not in text.splitlines():
                 return self.failed("A1.5", "license_expression_missing")
             licenses = {n.rsplit("/", 1)[1]: n for n in names if ".dist-info/licenses/" in n}
-            if not {"LICENSE", "NOTICE"} <= set(licenses):
+            if any(n not in licenses or f"recursion_core/{n}" not in names for n in ("LICENSE", "NOTICE")):
                 return self.failed("A1.5", "license_files_missing")
             for name in ("LICENSE", "NOTICE"):
                 root_copy = (self.checkout / name).read_bytes()
@@ -680,7 +663,9 @@ class CleanroomHarness(e2e.Harness):
         import tomllib
         scripts = tomllib.loads((self.checkout / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
         with zipfile.ZipFile(self.wheel) as wheel:
-            name = next(n for n in wheel.namelist() if n.endswith(".dist-info/entry_points.txt"))
+            name = next((n for n in wheel.namelist() if n.endswith(".dist-info/entry_points.txt")), None)
+            if not name:
+                return self.failed("A1.6", "entry_points_drift")
             text = wheel.read(name).decode("utf-8")
         shipped, section = {}, None
         for line in text.splitlines():
@@ -702,7 +687,6 @@ class CleanroomHarness(e2e.Harness):
             if done.returncode != 0 or "Traceback" in done.stdout + done.stderr:
                 return self.failed("A1.7", "help_failed", worst)
         self.passed("A1.7", worst)
-
     # -- A2 runtime and platform honesty -----------------------------------------------------------
     def stage_a2(self):
         if self.platform == "linux":
@@ -735,17 +719,20 @@ class CleanroomHarness(e2e.Harness):
             return self.record("A2.2", "NOT_APPLICABLE", "daemon_build_is_free_threaded")
         if A55["R1_dual_runtime"]:  # the W4c PR: a GIL build serves; A3 then runs on this interpreter
             return self.passed("A2.2")
-        log = open(self.out / "serve-gil.log", "ab")
         began = time.monotonic()
-        child = subprocess.Popen([self.recursiond, "serve", "--gui-port", str(free_port())], env=self.env,
-                                 cwd=str(self.workdir), stdout=subprocess.PIPE, stderr=log, stdin=subprocess.DEVNULL,
-                                 start_new_session=True)
-        try:
-            out, _ = child.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-            return self.failed("A2.2", "serve_exec_on_unsupported_build", (time.monotonic() - began) * 1000)
+        with open(self.out / "serve-gil.log", "ab") as log:
+            child = subprocess.Popen([self.recursiond, "serve", "--gui-port", str(free_port())], env=self.env,
+                                     cwd=str(self.workdir), stdout=subprocess.PIPE, stderr=log,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+        with child.stdout:
+            try:
+                out, _ = child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                _reap(child)
+                return self.failed("A2.2", "serve_exec_on_unsupported_build", (time.monotonic() - began) * 1000)
+            except BaseException:
+                _reap(child)
+                raise
         ms = (time.monotonic() - began) * 1000
         time.sleep(2)
         answer = answer_of(out.decode("utf-8", "replace"))
@@ -766,7 +753,6 @@ class CleanroomHarness(e2e.Harness):
         if not ok:
             return self.failed("A2.3", "platform_refusal_missing", doctor.ms + listed.ms)
         self.passed("A2.3", doctor.ms + listed.ms)
-
     # -- the daemon (Lane S: serve; Lane H: install + up) ------------------------------------------
     def daemon_runs_here(self):
         """None when this interpreter and platform run the daemon; else the NOT_RUN or NOT_APPLICABLE reason."""
@@ -792,23 +778,24 @@ class CleanroomHarness(e2e.Harness):
             self.net_traces.append(self.out / name)
             argv = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg", "-o", str(self.out / name),
                     *argv]
-        log = open(log_path or self.daemon_log, "ab")
-        child = subprocess.Popen(argv, env=env, cwd=str(self.workdir), stdout=log, stderr=log,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
-        self.step("daemon_start", argv=argv[:8], pid=child.pid)
+        with open(log_path or self.daemon_log, "ab") as log:
+            child = subprocess.Popen(argv, env=env, cwd=str(self.workdir), stdout=log, stderr=log,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            self.step("daemon_start", argv=argv[:8], pid=child.pid)
+        except BaseException:
+            _reap(child)
+            raise
         return child
 
     def daemon_stop_s(self, child):
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
         try:
             child.wait(timeout=BUDGET_MS["shutdown"] / 1000)
             return True
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
+            _reap(child)
             return False
 
     def ensure_standin_routes(self):
@@ -838,19 +825,15 @@ class CleanroomHarness(e2e.Harness):
 
     def daemon_pids(self):
         if self.lane == "sandbox":
-            return descendants(self.daemon.pid) if self.daemon is not None and self.daemon.poll() is None else []
+            child = self.daemon
+            return descendants(child.pid) if child is not None and child.poll() is None else []
         main = self.unit_props("recursion-daemon.service").get("MainPID", "0")
         return descendants(int(main)) if main.isdigit() and int(main) else []
 
     def run_service_pids(self):
-        """Every pid of the independent ``recursion-run-*.service`` units on the host lane: each unit's cgroup
-        members and the tree below its MainPID. A6 starts engines in these units outside the daemon's cgroup, so
-        ``daemon_pids`` never reaches them or their helpers. A unit that ends while it is read gives what is still
-        there; a systemctl, cgroup or /proc read that goes wrong gives no pids for that read and never ends the
-        watch that asks."""
+        """Include independent run units and their trees. Units can vanish between any two reads."""
         if self.lane != "disposable_host":
             return []
-        import re
         try:
             listed = self.systemctl("list-units", "--all", "--plain", "--no-legend", "recursion-run-*.service")
             units = sorted({found.group(0) for found in
@@ -906,10 +889,7 @@ class CleanroomHarness(e2e.Harness):
         return stopped
 
     def take_down_host(self):
-        """Best effort: stop the host unit once install or up ran and no stop has succeeded since.
-
-        It never raises, so a stop that goes wrong cannot hide the check that failed first; a step says how it went.
-        """
+        """Stop a host unit after install or up without masking an earlier failure."""
         if not self.host_started:
             return True
         try:
@@ -926,12 +906,12 @@ class CleanroomHarness(e2e.Harness):
             if self.daemon is not None and self.daemon.poll() is None:
                 self.daemon_stop_s(self.daemon)
         finally:
+            self._stop_watch()
             self.take_down_host()
 
     def systemd_reachable(self):
         return self.run(["systemctl", "--user", "is-system-running"], timeout=30).returncode in (0, 1) and \
             "Failed to connect" not in self.run(["systemctl", "--user", "show-environment"], timeout=30).stderr
-
     # -- A3 lifecycle ------------------------------------------------------------------------------
     def stage_a3(self):
         self.guarded(("A3.1",), self.a3_1)
@@ -940,11 +920,8 @@ class CleanroomHarness(e2e.Harness):
         if not self.daemon_ok:
             return
         self.net_watch()
-        self.guarded(("A3.3",), self.a3_3)
-        self.guarded(("A3.4",), self.a3_4)
-        self.guarded(("A3.5",), self.a3_5)
-        self.guarded(("A3.6",), self.a3_6)
-        self.guarded(("A3.7",), self.a3_7)
+        for n, action in enumerate((self.a3_3, self.a3_4, self.a3_5, self.a3_6, self.a3_7), 3):
+            self.guarded((f"A3.{n}",), action)
 
     def a3_1(self):
         done = self.ctl("list")
@@ -966,9 +943,7 @@ class CleanroomHarness(e2e.Harness):
                 self.unavailable = "systemd_user_unavailable"
                 return self.record("A3.2", "NOT_RUN", "systemd_user_unavailable", ms)
             return self.failed("A3.2", "daemon_no_socket", ms)
-        folder = os.stat(self.sock_path.parent)
-        if folder.st_mode & 0o777 != 0o700 or folder.st_uid != os.getuid():
-            self.daemon_ok = True
+        if not _private(os.lstat(self.sock_path.parent), 0o700):
             return self.failed("A3.2", "socket_dir_mode", ms)
         self.daemon_ok = True
         if self.python_info["free_threaded"]:
@@ -1020,9 +995,11 @@ class CleanroomHarness(e2e.Harness):
         try:
             second.wait(timeout=BUDGET_MS["second_daemon"] / 1000)
         except subprocess.TimeoutExpired:
-            os.killpg(second.pid, signal.SIGKILL)
-            second.wait()
+            _reap(second)
             return self.failed("A3.7", "second_daemon_started", (time.monotonic() - began) * 1000)
+        except BaseException:
+            _reap(second)
+            raise
         ms = (time.monotonic() - began) * 1000
         if second.returncode == 0 or self.ctl("list").returncode != 0:
             return self.failed("A3.7", "second_daemon_started", ms)
@@ -1043,7 +1020,6 @@ class CleanroomHarness(e2e.Harness):
         if sid is not None and session_members(sid):
             return self.failed("A3.8", "orphan_after_shutdown", ms)
         self.passed("A3.8", ms)
-
     # -- A4 approvals (#720) -----------------------------------------------------------------------
     def stage_a4(self):
         self.guarded(("A4.1",), self.a4_1)
@@ -1085,29 +1061,33 @@ class CleanroomHarness(e2e.Harness):
                 return self.failed("A4.4", "usage_error", done.ms)
         self.passed("A4.4")
 
-    def a4_5(self):
+    def _store_id(self):
         store = self.state_dir / "events.sqlite3"
+        parent = os.lstat(store.parent)
+        if not _private(parent, 0o700):
+            return None
+        info = os.lstat(store)
+        if _private(info, 0o600) and os.path.samestat(parent, os.lstat(store.parent)):
+            return info.st_dev, info.st_ino
+
+    def a4_5(self):
+        self.event_inode = None
         try:
-            info, parent = os.stat(store), os.stat(store.parent)
-        except FileNotFoundError:
+            self.event_inode = self._store_id()
+        except OSError:
             return self.failed("A4.5", "event_store_missing")
-        self.event_inode = info.st_ino
-        if info.st_mode & 0o777 != 0o600 or info.st_uid != os.getuid() or parent.st_mode & 0o777 != 0o700:
+        if self.event_inode is None:
             return self.failed("A4.5", "event_store_mode")
         self.passed("A4.5")
 
     def a4_6(self):
-        if not self.bring_up():
-            return self.failed("A4.6", "approval_store_replaced")
-        self.approval_list_verdict("A4.6")
-        if self.results["A4.6"]["verdict"] == "PASS":
-            try:
-                same = os.stat(self.state_dir / "events.sqlite3").st_ino == self.event_inode
-            except FileNotFoundError:
-                same = False
-            if not same:
-                self.failed("A4.6", "approval_store_replaced")
-
+        if self.bring_up() and self.event_inode is not None:
+            with suppress(OSError):
+                if self._store_id() == self.event_inode:
+                    self.approval_list_verdict("A4.6")
+                    if self._store_id() == self.event_inode:
+                        return
+        self.failed("A4.6", "approval_store_replaced")
     # -- A5 TUI (#721) -----------------------------------------------------------------------------
     def stage_a5(self):
         self.guarded(("A5.1",), self.a5_1)
@@ -1173,54 +1153,54 @@ class CleanroomHarness(e2e.Harness):
                 os._exit(127)
         seen, status, eof = bytearray(), None, False
 
-        def pump(until, stop_at_alt_screen=False):
-            """Read the pty until ``until``, the child's exit or (when asked) the alternate screen; past the end
-            of the pty's output keep waiting for the exit status (the read ends before the child is reaped)."""
+        def pump(until, opening=False, drain=False):
             nonlocal status, eof
-            while time.monotonic() < until and status is None:
+            while time.monotonic() < until and (not eof if drain else status is None):
                 if eof:
                     time.sleep(0.02)
                 else:
-                    ready, _, _ = select.select([fd], [], [], 0.05)
-                    if ready:
+                    if poller.poll(200 if drain else 50):
                         try:
                             chunk = os.read(fd, 65536)
                         except OSError:  # EIO: the child closed its side
                             chunk = b""
                         seen.extend(chunk)
                         eof = not chunk
-                    if stop_at_alt_screen and ALT_SCREEN_ON in seen:
+                        if len(seen) > 4 * 1024 * 1024:
+                            raise ValueError("excessive terminal output")
+                    elif drain:
                         return
-                done_pid, code = os.waitpid(pid, os.WNOHANG)
+                    if opening and ALT_SCREEN_ON in seen:
+                        return
+                if drain:
+                    continue
+                try:
+                    done_pid, code = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    status = -1
+                    return
                 if done_pid:
                     status = code
         try:
-            pump(began + budget, stop_at_alt_screen=True)
-            if ALT_SCREEN_ON not in seen:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                pump(began + budget, opening=True)
                 verdict = "tui_no_alt_screen"
-            else:
+                if ALT_SCREEN_ON in seen:
+                    if status is None:
+                        with suppress(OSError):
+                            os.write(fd, b"q")
+                    pump(time.monotonic() + budget)
+                    verdict = None if status is not None else "tui_hang"
+            finally:
                 if status is None:
-                    try:
-                        os.write(fd, b"q")
-                    except OSError:  # the TUI already left: judged by its exit below
-                        pass
-                sent = time.monotonic()
-                pump(sent + budget)
-                verdict = None if status is not None else "tui_hang"
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                    with suppress(ChildProcessError):
+                        os.waitpid(pid, 0)
+            pump(time.monotonic() + 1, drain=True)
         finally:
-            if status is None:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(pid, 0)
-            while not eof and select.select([fd], [], [], 0.2)[0]:  # what the TUI wrote on its way out
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    chunk = b""
-                seen.extend(chunk)
-                eof = not chunk
             os.close(fd)
         ms = (time.monotonic() - began) * 1000
         (self.out / "tui-pty.bin").write_bytes(bytes(seen[-65536:]))
@@ -1240,7 +1220,6 @@ class CleanroomHarness(e2e.Harness):
                 "Traceback" in done.stderr:
             return self.failed("A5.4", "tui_bad_flag_untyped", done.ms)
         self.passed("A5.4", done.ms)
-
     # -- A6 Stop under load (Lane H) ---------------------------------------------------------------
     def stage_a6(self):
         if self.lane != "disposable_host":
@@ -1248,8 +1227,7 @@ class CleanroomHarness(e2e.Harness):
         self.guarded(("A6.1", "A6.2", "A6.3", "A6.4", "A6.5", "A6.6"), self.a6)
 
     def a6(self):
-        """A6.1 to A6.6 on four stand-in runs. Every run a start answered with a run id is stopped again on the
-        way out, however A6 ends (``stop_started``)."""
+        """Always stop each run whose start supplied an id, even on a failed check."""
         started = []
         try:
             self.a6_checks(started)
@@ -1257,11 +1235,7 @@ class CleanroomHarness(e2e.Harness):
             self.stop_started(started)
 
     def stop_started(self, run_ids):
-        """Stop each run in ``run_ids``, in start order. The daemon leaves independent run services alive when it
-        stops, so a run A6 left running (a later start, the streaming wait or a Stop check failed or raised) would
-        outlive the acceptance run with its engine and helper. Best effort per run: a stop that fails or raises
-        does not skip the runs after it, records no verdict, and never replaces the error that ended A6. A repeat
-        Stop of a stopped run is a no-op (A6.4), so a run A6 already stopped is only asked again."""
+        """Independent units outlive the daemon. Repeat Stop is safe and one error never skips later runs."""
         for run_id in run_ids:
             try:
                 done = self.ctl("stop", run_id, timeout=60)
@@ -1273,7 +1247,6 @@ class CleanroomHarness(e2e.Harness):
                     pass
 
     def a6_checks(self, started):
-        """The A6 checks; ``started`` gains each run id a start answers with, before any check of that run."""
         installed = _load("recursion_cleanroom_installed", HERE / "evidence_installed.py")
         tag = installed.new_run_tag()
         runs = []
@@ -1365,29 +1338,21 @@ class CleanroomHarness(e2e.Harness):
         self.passed("A6.6", max(empty_ms))
 
     def helper_pid(self, run_id):
-        """The stand-in engine's helper pid, from its ``stand_in_helper`` line in the run's output."""
-        path = self.state_dir / "runs" / run_id / "stdout.jsonl"
-        try:
-            lines = path.read_text().splitlines()
-        except OSError:
-            return None
-        for line in lines:
+        for line in self._output_lines(run_id):
             if "stand_in_helper" in line:
-                found = json.dumps(answer_of(line) or {})
-                value = (answer_of(found) or {}).get("helper_pid")
-                return value if isinstance(value, int) else _deep_get(answer_of(line), "helper_pid")
-        return None
+                value = _deep_get(answer_of(line), "helper_pid")
+                return value if type(value) is int and value > 0 else None
+
+    def _output_lines(self, run_id):
+        path = self.state_dir / "runs" / run_id / "stdout.jsonl"
+        with suppress(OSError):
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return ()
 
     def stream_ticks(self, run_id):
-        """How many ``assistant`` lines the run's output holds after the engine's ``stand_in_stdin_eof`` line; 0
-        while there is none. The init line comes before stdin is read, so only these ticks show streaming."""
-        path = self.state_dir / "runs" / run_id / "stdout.jsonl"
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return 0
+        """Count assistant lines after stdin EOF."""
         ticks, eof = 0, False
-        for line in lines:
+        for line in self._output_lines(run_id):
             value = answer_of(line) or {}
             if value.get("subtype") == "stand_in_stdin_eof":
                 eof = True
@@ -1396,24 +1361,25 @@ class CleanroomHarness(e2e.Harness):
         return ticks
 
     def engine_load(self, run_id, base):
-        """``("ok", helper pid)`` once the run is under load: more ticks than ``base`` (a sample taken before the
-        wait) and a ``stand_in_helper`` line whose pid is alive. Else ``("output_not_growing", None)`` or
-        ``("helper_not_live", None)``: A6.2 fails on a missing helper, it never skips the helper."""
+        """Require both fresh ticks and a live helper before Stop."""
         if self.stream_ticks(run_id) <= base:
             return "output_not_growing", None
         helper = self.helper_pid(run_id)
-        if not isinstance(helper, int) or isinstance(helper, bool) or helper <= 0 or not self.pid_exists(helper):
+        if type(helper) is not int or helper <= 0 or not self.pid_exists(helper):
             return "helper_not_live", None
         return "ok", helper
-
     # -- A7 security and privacy -------------------------------------------------------------------
     def net_watch(self):
-        if self.platform != "linux" or self.watching:
-            return
-        self.watching = True
+        with self.lock:
+            if self.platform == "linux" and self.watcher is None and not self.watch_stop.is_set():
+                self.watching = True
+                watcher = threading.Thread(target=self._sample, daemon=True)
+                watcher.start()
+                self.watcher = watcher
 
-        def sample():
-            while self.watching:
+    def _sample(self):
+        try:
+            while self.watching and not self.watch_stop.is_set():
                 for pid in self.monitored_pids():
                     try:
                         inodes = {link[8:-1] for link in (os.readlink(f"/proc/{pid}/fd/{fd}")
@@ -1423,10 +1389,19 @@ class CleanroomHarness(e2e.Harness):
                                   for name in ("tcp", "tcp6", "udp", "udp6")}
                     except OSError:
                         continue
-                    self.peers.update(outside_peers(tables, inodes))
-                time.sleep(0.1)
-        self.watcher = threading.Thread(target=sample, daemon=True)
-        self.watcher.start()
+                    peers = outside_peers(tables, inodes)
+                    with self.lock:
+                        self.peers.update(peers)
+                self.watch_stop.wait(0.1)
+        except Exception:
+            self.watch_error = True
+
+    def _stop_watch(self):
+        with self.lock:
+            self.watch_stop.set()
+            self.watching, watcher = False, self.watcher
+        if watcher is not None:
+            watcher.join()
 
     def stage_a7_sandboxes(self):
         """A7.1 to A7.3, each in a fresh sandbox of its own whose daemon is started with ``serve``."""
@@ -1503,6 +1478,7 @@ class CleanroomHarness(e2e.Harness):
                 self.daemon_stop_s(child)
 
     def a7_4(self):
+        self._stop_watch()
         if not self.ran_daemon or self.unavailable:
             return self.not_run(("A7.4",), self.unavailable or self.daemon_runs_here() or "daemon_not_started")
         traces = [trace for trace in self.net_traces if trace.exists()]
@@ -1514,6 +1490,8 @@ class CleanroomHarness(e2e.Harness):
             return self.failed("A7.4", "outside_peer")
         if self.connects:
             return self.failed("A7.4", "outside_connect_attempt")
+        if self.watch_error:
+            return self.failed("A7.4", "network_watch_failed")
         if self.strace_mode == "required" and not self.use_strace:
             return self.failed("A7.4", "strace_unavailable")
         self.passed("A7.4")
@@ -1537,17 +1515,36 @@ class CleanroomHarness(e2e.Harness):
         self.passed("A7.6")
 
     def a7_7(self):
-        for top in (self.state_dir, self.config_dir, self.runtime / "recursion"):
-            if not top.exists():
-                continue
-            for folder, dirs, files in os.walk(top):
-                for name in [*dirs, *files]:
-                    path = os.path.join(folder, name)
-                    info = os.lstat(path)
-                    if os.path.islink(path) or info.st_mode & 0o022:
-                        return self.failed("A7.7", "state_mode_open")
-        self.passed("A7.7")
+        def check(info):
+            if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o022 or info.st_uid != os.getuid():
+                raise PermissionError
 
+        def report(error):
+            raise error
+
+        try:
+            for top in (self.state_dir, self.config_dir, self.runtime / "recursion"):
+                try:
+                    root = os.lstat(top)
+                except FileNotFoundError:
+                    continue
+                check(root)
+                if not stat.S_ISDIR(root.st_mode):
+                    raise PermissionError
+                visited = False
+                for _, dirs, files, fd in os.fwalk(top, onerror=report):
+                    current = os.fstat(fd)
+                    check(current)
+                    if not visited and not os.path.samestat(root, current):
+                        raise PermissionError
+                    visited = True
+                    for name in [*dirs, *files]:
+                        check(os.lstat(name, dir_fd=fd))
+                if not visited:
+                    raise PermissionError
+        except OSError:
+            return self.failed("A7.7", "state_mode_open")
+        self.passed("A7.7")
     # -- Stage B hooks (A55) -----------------------------------------------------------------------
     def help_text(self):
         if not hasattr(self, "_help"):
@@ -1629,7 +1626,6 @@ class CleanroomHarness(e2e.Harness):
         else:
             self.passed("B1.4", plan.ms)
         self.not_run(("B1.5",), "pillar_checks_pending")
-
     # -- the run -----------------------------------------------------------------------------------
     def main(self):
         self.prepare()
@@ -1670,7 +1666,6 @@ class CleanroomHarness(e2e.Harness):
                 self.guarded(("A5.1",), self.a5_1)
                 self.not_run([c for c in CHECK_IDS if c[:2] in ("A3", "A4", "A5", "A6")], code)
                 self.not_run(UP_HOOK_CHECKS, code)
-            self.watching = False
             self.guarded(("A7.4",), self.a7_4)
             if self.daemon_ok:
                 self.stage_a7_sandboxes()
@@ -1694,7 +1689,7 @@ class CleanroomHarness(e2e.Harness):
                 "checks": checks, "totals": totals, "verdict": verdict}
 
     def finish(self):
-        self.watching = False
+        self._stop_watch()
         receipt = self.receipt()
         with open(self.out / "steps.jsonl", "w", encoding="utf-8") as handle:
             for step in self.steps:
@@ -1713,15 +1708,11 @@ class CleanroomHarness(e2e.Harness):
                  "| check | verdict | code | ms |", "|:-|:-|:-|-:|"]
         lines += [f"| {c['id']} | {c['verdict']} | {c['code']} | {c['ms']} |" for c in receipt["checks"]]
         (self.out / "evidence.md").write_text("\n".join(lines) + "\n")
-        if self.lane == "sandbox":
-            shutil.rmtree(self.root, ignore_errors=True)
         return EXIT[receipt["verdict"]]
-
 
 def refuse(code, detail):
     print(json.dumps({"code": code, "detail": detail}))
     return EXIT["refused"]
-
 
 def blank_home_problems(environ):
     home = Path(os.path.expanduser("~"))
@@ -1729,7 +1720,6 @@ def blank_home_problems(environ):
     names = [home / ".config" / "recursion", home / ".local" / "state" / "recursion",
              Path(runtime) / "recursion", home / ".config" / "systemd" / "user" / "recursion-daemon.service"]
     return [str(p) for p in names if os.path.lexists(p)]
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -1752,12 +1742,13 @@ def main(argv=None):
         return EXIT["refused"] if exc.code else 0
     for name in ("out", "python", "wheel", "uv", "wheelhouse", "sqlite_bad_python"):
         value = getattr(args, name)
-        if value is not None and not os.path.isabs(value):
+        if value is not None and ("\0" in value or not os.path.isabs(value)):
             return refuse("usage", f"--{name.replace('_', '-')} must be an absolute path")
     engines = {}
     for item in args.engine_binary:
-        engine, _, path = item.partition("=")
-        if not engine or not os.path.isabs(path):
+        engine, sep, path = item.partition("=")
+        if (not sep or not re.fullmatch(r"[^\s\0]+", engine) or engine in engines or
+                "\0" in path or not os.path.isabs(path)):
             return refuse("usage", "--engine-binary is ENGINE=ABS_PATH")
         engines[engine] = path
     if (args.wheel is None) == (not args.build) or (args.build and args.uv is None):
@@ -1775,6 +1766,13 @@ def main(argv=None):
     harness = CleanroomHarness(args.out, args.wheel, args.python, args.lane, args.gate, args.stub_linger,
                                args.strace, args.wheelhouse, build_uv=args.uv,
                                sqlite_bad_python=args.sqlite_bad_python, engine_binaries=engines)
+    try:
+        return _run_harness(harness)
+    finally:
+        if args.lane == "sandbox":
+            shutil.rmtree(harness.root, ignore_errors=True)
+
+def _run_harness(harness):
     try:
         harness.main()
     except Exception as exc:  # noqa: BLE001 - a harness crash fails every check not yet recorded

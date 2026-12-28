@@ -1,43 +1,26 @@
 """Run one plugin on the host end of a daemon channel.
 
-What this host is and is not. Plugin code runs in this very process. Every frame on the channel is the
-plugin's voice: the plugin can read the daemon's next message and write any frame this host may write,
-by the channel's two descriptors, and neither a guard in this module nor a wall around the process can
-keep it from those descriptors. The guards here (one plugin and one load per host, nothing before hello,
-core requests only from the plugin's own thread and one at a time) keep an honest plugin in order; they
-are not a boundary. The boundary is on the daemon's side, which must check every request that arrives on the
-channel against that plugin's grant and must take no result on trust (the daemon's reader of this
-channel is a later draft and that rule is its first requirement), and the wall around the process,
-which limits what the process can do to the machine. With this draft alone, do not run a plugin you
-do not trust.
-
-``wall_linux``: the wall a host applies to itself on Linux (Landlock and one seccomp filter, through
-``ctypes`` and ``os``) and the probe that proves it from inside and returns the record ``wall.v1``.
-Nothing here imports the daemon, and importing this package walls nothing: only a call does.
-
-The wall. Before it reads its first load, the host walls itself in (``wall_linux.apply_wall``, with the
-Python install as the only path it may read) and proves that wall from inside (``wall_linux.probe_wall``,
-with a canary file it writes in its own working folder just before the wall and its starter as the other
-process); its hello carries the record (``wall.v1``). The probe also tries each kind of write on that canary and in a
-write folder made beside it for the purpose; both are gone again before any plugin byte runs, and a host that finds
-either still there after its helper ended refuses every load.
-A host whose record is not proven, or whose wall was refused, answers every load with
-``plugin_wall_unproven`` naming what is missing, loads nothing and runs no plugin byte. Nothing on
-the channel, in a manifest, in a file or in a setting reaches that step: it runs once, before the host
-reads any message, and nothing here offers a way around it. Outside Linux there is no wall, so no load
-is ever taken there.
+Plugin code shares this process and can write any frame. The daemon must check every request
+against the grant and trust no result. Host sequencing keeps honest plugins in order.
+Before reading the channel the host applies and probes the Linux wall, then sends the wall.v1
+record in its hello. Loads require a proven wall and removal of the probe files. Outside Linux
+no load is ever taken. Importing this module applies no wall.
 """
 
 from __future__ import annotations
 
 import base64
+import math
 import os
 import re
 import sys
 import types
 from collections import Counter, deque
+from collections.abc import Mapping
+from contextlib import ExitStack
+from importlib.machinery import PathFinder
 from itertools import count
-from threading import get_ident
+from threading import RLock, get_ident
 
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import HEADER
@@ -52,50 +35,22 @@ from ._channel import _Channel
 DEFAULT_GIL_CHECK = "on"
 
 
-# The restart (POSIX). The host goes on only when the environment block it holds is clean, and it
-# never decides by this marker alone: a starter can set any variable, the marker too. The block is clean
-# when it holds nothing at all, or exactly this one variable with the value 1 and nothing else. Why this
-# one: it is the only variable the restart itself passes on, and it is what the restarted image holds.
-# On Linux the block is read from the kernel's own record (/proc/self/environ), to which the interpreter
-# adds nothing: its locale step (PEP 538) sets LC_CTYPE only inside the running process, never in that
-# record. Where that record cannot be read (no /proc), os.environ is all there is to read, and it can
-# hide a starter's own LC_CTYPE, which the locale step may overwrite. So there an image counts as clean
-# only when this host made it itself (it carries RESTARTED) and os.environ then holds the marker alone;
-# the one name the interpreter itself may add to os.environ is LC_CTYPE, and it is set aside only with
-# a value that locale step writes. On macOS the platform itself writes one more name: CoreFoundation,
-# which the interpreter links there, writes __CF_USER_TEXT_ENCODING into the environment of a process
-# that lacks it, so the image the restart makes holds it although the restart passed the marker alone.
-# It is set aside on macOS only, and only with a value of the form CoreFoundation writes: three numbers
-# joined by colons, the first in hex (the user, the text encoding, the region). Any other name, or that
-# name with any other value or on any other system, still leaves the image not clean.
+# The restart keeps just this marker. Linux records the initial block before locale setup adds
+# LC_CTYPE. Elsewhere require our restart argument and ignore only known interpreter additions.
 RESTART_GUARD = "CSL_PLUGIN_HOST_CLEAN"
 _LOCALE_NAME, _LOCALE_VALUES = "LC_CTYPE", ("C.UTF-8", "C.utf8", "UTF-8")
 _MACOS_NAME = "__CF_USER_TEXT_ENCODING"
 _MACOS_VALUE = re.compile(r"0x[0-9A-Fa-f]{1,8}(?::(?:0x[0-9A-Fa-f]{1,8}|[0-9]{1,10})){2}")
 
-# How many restarts there are is decided by the mechanism, not by a figure: a restart appends this one
-# word to the command line, and an image that carries it never restarts again. A host whose block is
-# still not clean after its one restart ends in one typed refusal. Where the kernel's record can be
-# read, a starter that writes the word itself gets only that refusal, never a host that runs plugin code
-# with the starter's variables. Where it cannot be read, such a starter whose os.environ holds the marker
-# and at most one locale value of the kind the interpreter's locale step writes gets a running host: that
-# one value is the starter's own, and main clears it from os.environ before any plugin code runs. No
-# other variable gets past that check.
+# An image with this final argument never restarts again, even if its environment is still dirty.
 RESTARTED = "--restarted-once"
 
-# A host that cannot start clean says so on the channel (START_REFUSED, with the detail named below) and
-# ends with one of these statuses. They are named parts of this program's interface, not settings:
-# 71 (sysexits EX_OSERR) the restart could not be made; 78 (EX_CONFIG) the environment was not clean
-# after the restart. 0 is a clean end and 1 an internal failure of the host.
-# 66 (EX_NOINPUT) the folder handed for Recursion's own code is not one that holds it, or Recursion's code
-# there fails to import (see START_CODE).
+# Public startup statuses for restart failure, dirty environment and unusable code folder.
 START_REFUSED = "host_start_refused"
 EXIT_RESTART_FAILED = 71
 EXIT_ENVIRONMENT_NOT_CLEAN = 78
 EXIT_FOLDER_REFUSED = 66
 
-# What the daemon reads when a restart could not find this host's own code (the detail begins with the
-# word restart_failed, as for every restart that could not be made).
 RESTART_NOT_FOUND = (
     "restart_failed: the plugin host could not start again without the environment it was started with, "
     "because Recursion's own code was found only through that environment (PYTHONPATH), so no plugin code "
@@ -106,8 +61,6 @@ _FOLDER_TEXT = (
     ": the plugin host could not start because the folder it was given for Recursion's own code is not "
     "an absolute folder that holds that code, so no plugin code ran. Reinstall Recursion by its recipe, or "
     "give the daemon's plugin hosts the folder that holds recursion_core. The folder given: ")
-# What the daemon reads when the folder holds Recursion's code but that code fails to import: the exception's type and
-# the first line of its words stand between the two parts.
 CORE_CODE_FAILED = "core_code_failed"
 _FAILED_TEXT = (
     ": the plugin host could not start because Recursion's own code in the folder it was given failed to import (")
@@ -117,19 +70,8 @@ _FAILED_TAIL = (
 # The channel's own limit on a refusal's detail (host_channel), not a setting.
 _DETAIL_MAX = 1000
 
-# How the daemon starts a host: python -I -c START_CODE <folder>. Isolated mode (-I) reads no variable of
-# the environment, PYTHONPATH among them, and puts neither the working folder nor a script's folder on the
-# import path; so the folder that holds Recursion's own code (the one with recursion_core in it) is handed
-# as the one argument after this code and is never taken from the environment. This code puts that folder
-# first on the import path, in the first image and in the image of the restart alike (the restart keeps
-# the argv). A folder that is not absolute, is not a folder or holds no recursion_core is refused on the
-# channel (START_REFUSED, detail FOLDER_REFUSED and the words above) and the host ends with
-# EXIT_FOLDER_REFUSED; it writes those two frames itself, because the channel's codec is part of the code it
-# could not find. A folder that holds that code but whose code fails to import (an import error inside the tree,
-# a syntax error, any exception) is refused the same way and with the same status, with the detail
-# CORE_CODE_FAILED and words that name the exception's type and the first line of its words; the words above stay
-# for a folder where recursion_core or its plugin_host is not found. The code holds no dollar sign and no percent
-# sign, so no launcher reads a variable or a specifier into it.
+# python -I -c START_CODE <folder> keeps the handed folder across restart. Write refusal frames
+# here too: the channel codec lives in the package we might have failed to import.
 START_CODE = "\n".join((
     "import os, sys",
     "folder = sys.argv[1] if len(sys.argv) > 1 else ''",
@@ -198,6 +140,7 @@ def _canary(close_in_helper=()):
     before the wall), removes only known flat probe entries via dir_fd with device/inode verification (zero
     recursion, zero shutil.rmtree), shuts inherited channel descriptors in the helper, and exits the helper
     via os._exit inside try/finally."""
+    guard, result = RLock(), None
     cwd_fd = folder_fd = None
     canary_name = folder_name = ""
     canary_id = folder_id = None
@@ -212,14 +155,17 @@ def _canary(close_in_helper=()):
             0o600,
             dir_fd=cwd_fd,
         )
-    except OSError:
+    except BaseException as exc:
         if cwd_fd is not None:
             os.close(cwd_fd)
-        return "", "", None, None, None
-    path = os.path.join(cwd, canary_name)
-    folder = os.path.join(cwd, folder_name)
+        if isinstance(exc, OSError):
+            return "", "", None, None, None
+        raise
+
+    read_end = None
     try:
         try:
+            path, folder = os.path.join(cwd, canary_name), os.path.join(cwd, folder_name)
             st = os.fstat(made)
             canary_id = (st.st_dev, st.st_ino)
             os.write(made, b"canary\n")
@@ -237,17 +183,30 @@ def _canary(close_in_helper=()):
         if (lst.st_dev, lst.st_ino) != folder_id:
             raise OSError("write folder changed during setup")
         wall_linux.prepare_write_folder(folder)
-        read_end, write_end = os.pipe()
-    except (OSError, ValueError):
+    except BaseException as exc:
         _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
-        return "", "", None, None, None
-    try:
-        helper = os.fork()
-    except OSError:
+        if isinstance(exc, (OSError, ValueError)):
+            return "", "", None, None, None
+        raise
+
+    def shut_reader():
         os.close(read_end)
+
+    def shut_writer(write_end):
         os.close(write_end)
-        _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
-        return "", "", None, None, None
+
+    try:
+        read_end, write_end = os.pipe2(os.O_CLOEXEC)
+        helper = os.fork()
+    except BaseException as exc:
+        with ExitStack() as cleanup:
+            cleanup.callback(_remove_probe_files, cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+            if read_end is not None:
+                cleanup.callback(shut_reader)
+                cleanup.callback(shut_writer, write_end)
+        if isinstance(exc, (OSError, ValueError)):
+            return "", "", None, None, None
+        raise
     if helper == 0:
         exit_code = 1
         try:
@@ -265,19 +224,53 @@ def _canary(close_in_helper=()):
             exit_code = 1
         finally:
             os._exit(exit_code)
-    os.close(read_end)
-    os.close(folder_fd)
-    os.close(cwd_fd)
 
     def remove():
-        os.close(write_end)
-        _, status = os.waitpid(helper, 0)
-        left = [os.path.basename(name) for name in (path, folder) if os.path.lexists(name)]
-        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-            left.append("helper")
-        return left
+        nonlocal result, write_end
+        with guard:
+            if write_end is not None:
+                result = ["helper"]
+                fd, write_end = write_end, None
+                try:
+                    shut_writer(fd)
+                finally:
+                    status = _reap(helper)
+                if status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+                    result = []
+                result.extend(os.path.basename(name) for name in (path, folder) if os.path.lexists(name))
+            return result.copy()
 
-    return path, folder, remove, helper, write_end
+    try:
+        try:
+            shut_reader()
+        finally:
+            _shut_directories(folder_fd, cwd_fd)
+        return path, folder, remove, helper, write_end
+    except BaseException:
+        remove()
+        raise
+
+
+def _reap(helper):
+    pending = None
+    while True:
+        try:
+            _, status = os.waitpid(helper, 0)
+            break
+        except ChildProcessError:
+            status = None
+            break
+        except InterruptedError:
+            continue
+        except OSError:
+            raise
+        except BaseException as exc:
+            if pending is not None:
+                raise
+            pending = exc
+    if pending is not None:
+        raise pending
+    return status
 
 
 def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id):
@@ -295,8 +288,6 @@ def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, 
                     os.rmdir(name, dir_fd=folder_fd)
                 except OSError:
                     pass
-            os.close(folder_fd)
-            folder_fd = None
         if cwd_fd is not None and canary_name and canary_id is not None:
             try:
                 st = os.lstat(canary_name, dir_fd=cwd_fd)
@@ -312,16 +303,24 @@ def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, 
             except OSError:
                 pass
     finally:
+        _shut_directories(folder_fd, cwd_fd, strict=False)
+
+
+def _shut_directories(folder_fd, cwd_fd, *, strict=True):
+    try:
         if folder_fd is not None:
             try:
                 os.close(folder_fd)
             except OSError:
-                pass
+                if strict:
+                    raise
+    finally:
         if cwd_fd is not None:
             try:
                 os.close(cwd_fd)
             except OSError:
-                pass
+                if strict:
+                    raise
 
 
 # The fcntl command that reads a descriptor's owner for signals together with its kind (struct f_owner_ex: the
@@ -330,15 +329,12 @@ def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, 
 _F_GETOWN_EX = 16
 
 
+def _fd_name(name):
+    return name.isascii() and name.isdigit() and len(name) <= 10 and int(name) < 2**31 - 1
+
+
 def _signal_descriptors(unreadable=None):
-    """The descriptors this process holds that would let the kernel send a signal for it, by number: those with
-    an owner for signals of any kind (a process, a process group or a thread, read with F_GETOWN_EX) or with the
-    asynchronous flag (O_ASYNC) set. Linux only, and read before the wall from /proc/self/fd, the kernel's own
-    list of them, so a descriptor of any number is seen. A descriptor whose flags or owner cannot be read, and
-    "unknown" when the descriptors cannot be listed, go into ``unreadable`` when a list is given, else among the
-    others: either way the start is refused, never taken on trust. The owner is a property of the open file, so
-    whoever shares it (the starter, the other end of a pipe) may have set it; a walled process that sets the
-    asynchronous flag on such a descriptor makes the kernel signal that owner when the descriptor is ready."""
+    """Find signal owners and O_ASYNC on all Linux descriptors. Unreadable entries refuse startup."""
     import errno
     try:
         import fcntl
@@ -351,7 +347,7 @@ def _signal_descriptors(unreadable=None):
 
     found, cannot = [], []
     try:
-        listed = sorted(int(name) for name in os.listdir("/proc/self/fd"))
+        listed = sorted(int(name) for name in os.listdir("/proc/self/fd") if _fd_name(name))
     except OSError:
         listed, cannot = [], ["unknown"]
     for descriptor in listed:
@@ -379,12 +375,10 @@ def _wall(channel=None):
     canary helper pipe across apply_wall, allows only the single canary cleanup helper pid in _children, and
     closes the helper pipe and reaps the helper in finally before returning."""
     channel_fds = channel.descriptors() if channel is not None else ()
+    refused, left, unreadable = "", [], []
+    canary, folder, remove, helper, write_end = "", "", None, None, None
     if sys.platform.startswith("linux"):
         canary, folder, remove, helper, write_end = _canary(close_in_helper=channel_fds)
-    else:
-        canary, folder, remove, helper, write_end = "", "", None, None, None
-    refused, left = "", []
-    unreadable = []
     try:
         signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
         keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
@@ -502,38 +496,25 @@ def _refuse_start(detail, status):
 
 
 def _found_after_restart():
-    """True when the restarted image, which holds no variable but the marker, finds this very package.
-
-    The restarted image has the same argv, so the same flags and the folder START_CODE puts first; what it
-    loses is every variable, and the variable that adds folders to the import path is PYTHONPATH (isolated
-    mode reads none). So its import path is this one without PYTHONPATH's folders, the handed folder kept,
-    and each finder on sys.meta_path is asked with that path, as the restarted image would ask it."""
+    """Look up this package on the restart path without changing any other thread's imports."""
     taken = Counter()
     if not (sys.flags.isolated or sys.flags.ignore_environment):
         taken = Counter(os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry)
     if _handed_folder is not None:
         taken.pop(os.path.abspath(_handed_folder), None)
     path = []
-    for entry in sys.path:
+    for entry in sys.path.copy():
         key = os.path.abspath(entry)
         if taken[key] > 0:
             taken[key] -= 1
             continue
         path.append(entry)
     own = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    saved = sys.path[:]
-    sys.path[:] = path
     try:
-        for finder in sys.meta_path:
-            find = getattr(finder, "find_spec", None)
-            spec = find(__name__.partition(".")[0], None) if find is not None else None
-            if spec is not None:
-                return own in {os.path.realpath(place) for place in spec.submodule_search_locations or ()}
-    except Exception:  # noqa: BLE001 - a finder that cannot answer: the restart cannot be shown to find it
+        spec = PathFinder.find_spec(__name__.partition(".")[0], path)
+        return spec is not None and own in {os.path.realpath(p) for p in spec.submodule_search_locations or ()}
+    except Exception:
         return False
-    finally:
-        sys.path[:] = saved
-    return False
 
 
 def _restart_with_clean_environment():
@@ -581,6 +562,8 @@ def _close_inherited():
             # The directory iterator's fd has already closed. An fd can also
             # be above the current limit if the parent lowered that limit.
             for entry in descriptors:
+                if not _fd_name(entry):
+                    continue
                 fd = int(entry)
                 if fd >= first:
                     os.closerange(fd, fd + 1)
@@ -598,7 +581,7 @@ def _close_inherited():
         pass
     for listing in ("/dev/fd", "/proc/self/fd"):
         try:
-            bounds.extend(int(entry) + 1 for entry in os.listdir(listing) if entry.isdigit())
+            bounds.extend(int(entry) + 1 for entry in os.listdir(listing) if _fd_name(entry))
         except OSError:
             pass
     os.closerange(first, max(bounds, default=first))
@@ -616,22 +599,29 @@ class _Package:
 
 
 def _check_json(value):
-    """Check the return value before the encoder can coerce tuples or keys."""
-    kind = type(value)
-    if value is None or kind is str or kind is bool or kind is int or kind is float:
-        return
-    if kind is list:
-        for item in value:
-            _check_json(item)
-        return
-    if kind is dict:
-        for key, item in value.items():
-            if type(key) is not str:
-                break
-            _check_json(item)
-        else:
+    """Reject cycles, excessive expansion and non-JSON values before encoding."""
+    active, budget = set(), hc.MAX_FRAME_BYTES
+
+    def visit(item, depth):
+        nonlocal budget
+        budget -= 1
+        if depth > 64 or budget < 0 or id(item) in active:
+            raise ValueError("JSON value too large or cyclic")
+        kind = type(item)
+        if kind is float and not math.isfinite(item):
+            raise ValueError("non-finite number")
+        if item is None or kind is str or kind is bool or kind is int or kind is float:
             return
-    raise TypeError("expected a JSON value")
+        if kind is not list and kind is not dict:
+            raise TypeError("expected a JSON value")
+        active.add(id(item))
+        for key in item:
+            if kind is dict and type(key) is not str:
+                raise TypeError("expected a text key")
+            visit(item[key] if kind is dict else key, depth + 1)
+        active.remove(id(item))
+
+    visit(value, 0)
 
 
 def _ran(answer, failure):
@@ -670,6 +660,7 @@ class _Program:
         self._handlers = {}
         self._end = hc.HostEnd(self._handlers)
         self._deferred = deque()
+        self._state = RLock()
         self._core_ids = count()
         self._thread = get_ident()
         self._plugin_id = self._module = None
@@ -681,10 +672,8 @@ class _Program:
     def status(self) -> dict:
         """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
         or "enabled_between_calls" when it was found enabled at the start of a load or call, not after one."""
-        # The policy is set before work begins. Read the result first so a
-        # concurrent hello cannot pair a new result with the default policy.
-        gil = self._gil
-        check = self._gil_check
+        with self._state:
+            gil, check = self._gil, self._gil_check
         accepting = check == "off" or gil not in ("enabled", "enabled_between_calls")
         return {"gil_check": check, "gil": gil, "accepting_work": accepting}
 
@@ -699,11 +688,19 @@ class _Program:
             return self._serve()
         from . import _ring_host_bridge
         try:
+            if self._ring_options is not None and not isinstance(self._ring_options, Mapping):
+                raise TypeError("ring_options must be a mapping")
             if self._ring_bridge is None:
                 _ring_host_bridge.attach(self, **{"fallback_to_pipe": True, **self._ring_options})
-            return self._serve()
-        finally:
-            _ring_host_bridge.detach(self)
+            result = self._serve()
+        except BaseException as exc:
+            try:
+                _ring_host_bridge.detach(self)
+            except Exception as error:
+                exc.add_note(f"ring teardown failed: {type(error).__name__}")
+            raise
+        _ring_host_bridge.detach(self)
+        return result
 
     def _serve(self):
         hello = {"type": "hello", "channel": hc.CHANNEL}
@@ -729,10 +726,11 @@ class _Program:
                     self._closed = True
                     return None
                 if kind == "hello":
-                    if self._greeted:
-                        raise hc.ChannelRefusal("message_invalid", "hello: already received")
-                    self._greeted = True
-                    self._gil_check = message.get("gil_check", DEFAULT_GIL_CHECK)
+                    with self._state:
+                        if self._greeted:
+                            raise hc.ChannelRefusal("message_invalid", "hello: already received")
+                        self._gil_check = message.get("gil_check", DEFAULT_GIL_CHECK)
+                        self._greeted = True
                     continue
                 if not self._greeted and kind != "refusal":
                     raise hc.ChannelRefusal("message_invalid", "expected hello")
@@ -753,31 +751,32 @@ class _Program:
             self._channel.send(answer)
 
     def _read_gil_at_start(self):
-        """True when an enforcing host that is still taking work reads its GIL as enabled before a load or call.
-
-        Read only from the second load or call on: before the first one no plugin code has run in this host, and
-        the read at the end of that first work sees the host's own state as before."""
-        return not self._gil_latched and self._worked and self._gil_check != "off" and self._probe.gil_enabled()
+        with self._state:
+            check = not self._gil_latched and self._worked and self._gil_check != "off"
+        return check and self._probe.gil_enabled()
 
     def _latch(self):
-        self._gil_latched = True
-        self._handlers.clear()
-        self._module = None
+        with self._state:
+            self._gil_latched, held = True, (list(self._handlers.items()), self._module)
+            self._handlers.clear()
+            self._module = None
+        del held
 
     def _work(self, message):
         if message["type"] == "load" and self._wall_missing:
             self._channel.send(self._wall_refusal(message))
             return
-        # The lock found on at the START: it turned on between calls (a thread of the plugin, say), so this work
-        # is not charged with it: it does not run and is answered not_run, and the record says between calls.
         between = self._read_gil_at_start()
+        with self._state:
+            if between:
+                self._gil = "enabled_between_calls"
+            latched = self._gil_latched or between
+            self._worked = True
         if between:
-            self._gil = "enabled_between_calls"
             self._latch()
-        if self._gil_latched:
+        if latched:
             self._channel.send(self._gil_refusal(message, hc.GIL_WORK_NOT_RUN))
             return
-        self._worked = True
         answer = failure = None
         try:
             answer = self._load(message) if message["type"] == "load" else self._end.receive(message)
@@ -788,9 +787,14 @@ class _Program:
         except BaseException as exc:
             # A plugin can raise SystemExit too. Read the GIL before answering.
             failure = exc
-        self._gil = "enabled" if self._probe.gil_enabled() else "disabled"
-        if self._gil == "enabled" and self._gil_check != "off":
+        enabled = self._probe.gil_enabled()
+        with self._state:
+            self._gil = "enabled" if enabled else "disabled"
+            should_latch = enabled and self._gil_check != "off"
+            latched = self._gil_latched or should_latch
+        if should_latch:
             self._latch()
+        if latched:
             answer = self._gil_refusal(message, hc.GIL_WORK_RAN if _ran(answer, failure) else hc.GIL_WORK_NOT_RUN)
         elif failure is not None:
             answer = self._failed(message, failure)
@@ -803,8 +807,8 @@ class _Program:
                 self._channel.send(self._failed(message, exc))
 
     def _wall_refusal(self, message):
-        return hc.refusal(message, hc.ChannelRefusal(WALL_UNPROVEN, _unproven_detail(self._wall_record,
-                                                                                      self._wall_missing)))
+        detail = _unproven_detail(self._wall_record, self._wall_missing)
+        return hc.refusal(message, hc.ChannelRefusal(WALL_UNPROVEN, detail))
 
     @staticmethod
     def _gil_refusal(message, word):
@@ -829,22 +833,21 @@ class _Program:
             exc = hc.ChannelRefusal("message_invalid", "load: expected the channel's inactive plugin and its artifact")
             return hc.refusal(message, exc)
 
-        # Verification and admission already ran. The manifest stays opaque.
-        files = {path: base64.b64decode(data) for path, data in message["files"].items()}
-        # At a load before any plugin code ran in this host (the first, or one retried after artifacts that did not
-        # compile), what compile raises comes from the compiler alone. Once plugin code has run (a load whose module
-        # raised at its top level, or whose bind_core raised, may be retried), plugin code it left behind (a trace
-        # or profile function, say) may run inside compile and raise there: the host cannot tell it from the
-        # compiler, so anything compile raises is then handled as every other failure of plugin code (call_failed,
-        # or ran with the lock on), the safer word: the work may have run.
+        try:
+            files = {}
+            for path, data in message["files"].items():
+                raw = base64.b64decode(data, validate=True) if type(data) is str else None
+                if raw is None or base64.b64encode(raw).decode("ascii") != data:
+                    raise ValueError("base64")
+                files[path] = raw
+        except (TypeError, ValueError):
+            return hc.refusal(message, hc.ChannelRefusal("message_invalid", "load: files"))
+        # After plugin code ran, a trace hook can also raise inside compile. Charge that as work.
         try:
             code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
         except Exception:
             if self._plugin_code_ran:
                 raise
-            # No plugin code ran, whatever compile raised (a SyntaxError, a ValueError for a null byte, a
-            # RecursionError or a MemoryError for an artifact nested too deep): the load cannot be taken
-            # (call_failed is kept for plugin code that ran).
             return hc.refusal(message, hc.ChannelRefusal("message_invalid", _NOT_COMPILED))
         except BaseException as exc:
             if self._plugin_code_ran:
@@ -918,7 +921,11 @@ class _Program:
                 if kind == "refusal" and message["id"] == id_:
                     raise hc._read_refusal(message)
                 if kind in ("call", "load"):
-                    self._deferred.append(message)
+                    if len(self._deferred) >= 64:
+                        error = hc.ChannelRefusal("message_invalid", "core: too many deferred requests")
+                        self._channel.send(hc.refusal(message, error))
+                    else:
+                        self._deferred.append(message)
                 else:
                     self._dispatch(message)
             raise EOFError("plugin channel ended")
@@ -935,17 +942,19 @@ class _Program:
         return False
 
 
-
 def _unproven_detail(record, missing):
-    """The detail of a load refused for the wall: the sentences a person reads (wall_linux.WORDS), as many as
-    fit, then the names of what is missing, which always fit and come last."""
+    """Keep descriptor names first, with explanatory text only where space permits."""
     prefixes = (UNREADABLE_DESCRIPTOR + ".", SIGNAL_DESCRIPTOR + ".")
     parts = [part for item in missing for part in item.split(", ") if part]
     descriptor_parts = [part for part in parts if part.startswith(prefixes)]
     ordered_missing = descriptor_parts + [part for part in parts if not part.startswith(prefixes)]
     if type(record) is not dict:  # no record at all (no Linux, or a probe that could not run): the short form
         return ("the wall around this host is not proven, so it loads nothing and runs no plugin code; "
-                "missing: " + ", ".join(ordered_missing))
+                "missing: " + ", ".join(ordered_missing))[:_DETAIL_MAX]
+    tail = " Missing: " + ", ".join(ordered_missing)
+    room = _DETAIL_MAX - len(tail)
+    if room <= 0:
+        return tail[:_DETAIL_MAX]
     words = wall_linux.why_not_proven(record) or [wall_linux.WORDS["not_loaded"]]
     if CANARY_LEFT in parts:
         words.insert(1, wall_linux.WORDS["canary_left"])
@@ -963,8 +972,6 @@ def _unproven_detail(record, missing):
         words.insert(1, _FILTER_ONLY_TEXT.format(what=what, abi=record.get("landlock_abi")))
     if descriptor_words:
         words = descriptor_words + words
-    tail = " Missing: " + ", ".join(ordered_missing)
-    room = _DETAIL_MAX - len(tail)
     kept = []
     for i, line in enumerate(words):
         rest = len(words) - i - 1
@@ -976,18 +983,11 @@ def _unproven_detail(record, missing):
                 kept.append(wall_linux.WORDS["more"])
             break
         kept.append(line)
-    text = " ".join(kept)
-    return (text[:room] + tail)[-_DETAIL_MAX:] if len(text) > room else text + tail
-
+    return " ".join(kept)[:room] + tail
 
 
 def start(folder):
-    """The entry of START_CODE: run the host with Recursion's own code taken from ``folder``.
-
-    ``folder`` is on the import path already. ``main`` is read here, at the call, so a stand-in for it
-    is the one that runs. Once ``main`` returns (the channel has ended), this entry point ends the process
-    with ``os._exit(0)``, as ``__main__.py`` does, so a plugin's non-daemon thread or ``atexit`` hook cannot
-    outlive the channel; exceptions raised by ``main`` still unwind normally."""
+    """Exit after main returns so plugin threads and exit hooks cannot outlive the channel."""
     global _handed_folder
     _handed_folder = folder
     main()

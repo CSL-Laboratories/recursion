@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 
 from .workspace_assets import APP_JS
 from .workspace_bridge import BadInput, WorkspaceBridge
@@ -44,6 +45,9 @@ CSP_PAGE = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-sr
 CSP_ASSET = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 CSP_JSON = CSP_ASSET
 MAX_BODY = 262144
+_MAX_DEPTH = 64
+_MAX_NODES = 262144
+_MAX_TEXT = 16 * 1024 * 1024
 STOP_PATH = "/api/workspace/stop"
 _STATIC = {
     "/workspace": ("text/html; charset=utf-8", CSP_PAGE, PAGE_HTML),
@@ -64,16 +68,50 @@ class _Refused(Exception):
         self.status, self.code = status, code
 
 
+class _ResponseTooLarge(ValueError):
+    pass
+
+
 def _finite(value, depth=0):
-    if depth > 64:
-        return None
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(k): _finite(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_finite(v, depth + 1) for v in value]
-    return value
+    """Bound the expanded tree before encoding, including repeated visits to shared values."""
+    active = set()
+    nodes, chars = _MAX_NODES, _MAX_TEXT
+
+    def text(s):
+        nonlocal chars
+        chars -= len(s)
+        if chars < 0:
+            raise _ResponseTooLarge
+        return s
+
+    def visit(item, level):
+        nonlocal nodes
+        nodes -= 1
+        if nodes < 0:
+            raise _ResponseTooLarge
+        if level > _MAX_DEPTH or id(item) in active:
+            return None
+        if isinstance(item, str):
+            return text(item)
+        if isinstance(item, float):
+            return item if math.isfinite(item) else None
+        if not isinstance(item, (dict, list, tuple)):
+            return item
+        active.add(id(item))
+        try:
+            if isinstance(item, dict):
+                result = {}
+                for key, child in item.items():
+                    name = text(str(key))
+                    if name in result:
+                        raise ValueError("duplicate response key")
+                    result[name] = visit(child, level + 1)
+                return result
+            return [visit(child, level + 1) for child in item]
+        finally:
+            active.remove(id(item))
+
+    return visit(value, depth)
 
 
 _STRICT_JSON_ENCODE = json.JSONEncoder(
@@ -82,10 +120,7 @@ _STRICT_JSON_ENCODE = json.JSONEncoder(
 
 
 def _json_bytes(value) -> bytes:
-    try:
-        text = _STRICT_JSON_ENCODE(value)
-    except ValueError:
-        text = _STRICT_JSON_ENCODE(_finite(value))
+    text = _STRICT_JSON_ENCODE(_finite(value))
     if "<" in text or ">" in text or "&" in text:
         text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     return text.encode("ascii")
@@ -102,6 +137,53 @@ def _no_constant(_token):
     raise ValueError("not JSON")
 
 
+def _check_depth(text):
+    """Count containers before the recursive decoder runs. Ignore quoted delimiters."""
+    quoted = escaped = False
+    depth = 0
+    for char in text:
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted:
+            if char in "[{":
+                depth += 1
+                if depth > _MAX_DEPTH:
+                    raise ValueError("body too deep")
+            elif char in "]}":
+                depth -= 1
+
+
+def _check_values(value):
+    if type(value) is str:
+        value.encode("utf-8")  # JSON escapes can introduce lone surrogates.
+    elif type(value) is float and not math.isfinite(value):
+        raise ValueError("number out of range")
+    elif type(value) is dict:
+        for key, child in value.items():
+            key.encode("utf-8")
+            _check_values(child)
+    elif type(value) is list:
+        for child in value:
+            _check_values(child)
+
+
+def _json_type(value):
+    if type(value) is not str:
+        return False
+    media, *params = value.split(";")
+    if media.strip().lower() != "application/json":
+        return False
+    for param in params:
+        name, _, arg = param.partition("=")
+        if name.strip().lower() == "charset" and arg.strip().lower() not in ("utf-8", '"utf-8"', "'utf-8'"):
+            return False
+    return True
+
+
 class Workspace:
     """The workspace sub-application. ``serve`` is called by ``Application`` after its door."""
 
@@ -112,7 +194,10 @@ class Workspace:
         return VIEW_MODELS
 
     def supervisory_view_model(self) -> dict:
-        return dict(self.bridge.dispatch("supervisory.snapshot", {}), view="supervisory")
+        snapshot = self.bridge.dispatch("supervisory.snapshot", {})
+        if not isinstance(snapshot, dict):
+            raise ValueError("supervisory snapshot must be a dict")
+        return {**snapshot, "view": "supervisory"}
 
     @staticmethod
     def _headers(content_type: str, csp: str, length: int) -> list:
@@ -127,6 +212,8 @@ class Workspace:
         return [raw]
 
     def serve(self, env: dict, method: str, path: str, start_response) -> list[bytes]:
+        if not isinstance(env, Mapping) or type(method) is not str or type(path) is not str:
+            return self._json(start_response, "400 Bad Request", {"code": "request_invalid", "detail": "request"})
         if (method == "GET" and path not in _GETS) or (method == "POST" and path not in _POSTS) \
                 or method not in ("GET", "POST"):
             return self._json(start_response, "405 Method Not Allowed", {"code": "method_not_allowed"})
@@ -136,9 +223,9 @@ class Workspace:
             start_response("200 OK", self._headers(content_type, csp, len(raw)))
             return [raw]
         try:
+            if env.get("QUERY_STRING"):
+                raise _Refused("400 Bad Request", "query")
             if path == "/api/workspace/bootstrap":
-                if env.get("QUERY_STRING"):
-                    raise _Refused("400 Bad Request", "query")
                 return self._json(start_response, "200 OK", self.bridge.bootstrap())
             body = self._body(env)
             if path == STOP_PATH:
@@ -147,10 +234,13 @@ class Workspace:
                 if type(body["run_id"]) is not str:
                     raise _Refused("400 Bad Request", "run_id")
                 return self._json(start_response, "200 OK", self.bridge.stop(body["run_id"]))
-            if not set(body) <= {"op", "params"} or type(body.get("op")) is not str:
+            op = body.get("op")
+            if not set(body) <= {"op", "params"} or type(op) is not str or not op.strip() or "\0" in op:
                 raise _Refused("400 Bad Request", "op")
             params = body.get("params", {})
-            return self._json(start_response, "200 OK", self.bridge.dispatch(body["op"], params))
+            if type(params) is not dict:
+                raise _Refused("400 Bad Request", "params")
+            return self._json(start_response, "200 OK", self.bridge.dispatch(op, params))
         except _Refused as exc:
             return self._json(start_response, exc.status, {"code": "request_invalid", "detail": exc.code})
         except BadInput as exc:
@@ -163,21 +253,30 @@ class Workspace:
 
     @staticmethod
     def _body(env: dict) -> dict:
+        if "HTTP_TRANSFER_ENCODING" in env:
+            raise _Refused("400 Bad Request", "transfer encoding")
         raw = env.get("CONTENT_LENGTH") or "0"
-        if type(raw) is not str or not raw.isascii() or not raw.isdigit() or len(raw) > len(str(MAX_BODY)):
+        if type(raw) is not str or len(raw) > len(str(MAX_BODY)) or not raw.isascii() or not raw.isdigit():
             raise _Refused("400 Bad Request", "length")
         length = int(raw)
         if not 0 < length <= MAX_BODY:
             raise _Refused("400 Bad Request" if length else "411 Length Required", "length")
-        if (env.get("CONTENT_TYPE") or "").split(";")[0].strip().lower() != "application/json":
+        if not _json_type(env.get("CONTENT_TYPE")):
             raise _Refused("415 Unsupported Media Type", "content type")
         try:
-            data = env["wsgi.input"].read(length)
-            if len(data) != length:
-                raise ValueError("short body")  # never parse the part that arrived
-            body = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates,
-                              parse_constant=_no_constant)
-        except (KeyError, UnicodeError, ValueError, RecursionError):
+            read = env["wsgi.input"].read
+            data = bytearray()
+            while len(data) < length:
+                left = length - len(data)
+                part = read(left)
+                if type(part) is not bytes or not 0 < len(part) <= left:
+                    raise ValueError("invalid body read")
+                data.extend(part)
+            text = data.decode("utf-8")
+            _check_depth(text)
+            body = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+            _check_values(body)
+        except (KeyError, AttributeError, TypeError, OSError, ValueError, RecursionError):
             raise _Refused("400 Bad Request", "body") from None
         if type(body) is not dict:
             raise _Refused("400 Bad Request", "body")

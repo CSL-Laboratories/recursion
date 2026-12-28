@@ -3074,153 +3074,143 @@ EXCLUDED = {
 
 
 def most_specific(answer) -> str | None:
-    """The code that says most: ``start_error.code`` under ``start_failed`` (the daemon facade adds it), and
-    ``platform_unsupported`` under ``control_api_unavailable`` (control/client.py); else the answer's own code.
-    A ``start_error.code`` that is not a string is passed over, so the answer's own code is explained."""
-    if type(answer) is not dict or type(answer.get("code")) is not str:
+    """Prefer a recognized start error or a platform refusal over its envelope."""
+    if type(answer) is not dict:
         return None
-    code, inner = answer["code"], _inner(answer)
-    if code == "start_failed" and _text(inner.get("code")) in CATALOGUE:
-        return inner["code"]
-    if code == "control_api_unavailable" and answer.get("detail") == "platform_unsupported":
+    code, inner = _text(answer.get("code")), _text(_inner(answer).get("code"))
+    if code == "start_failed" and inner and len(inner) <= 64 and inner in CATALOGUE:
+        return inner
+    if code == "control_api_unavailable" and _text(answer.get("detail")) == "platform_unsupported":
         return "platform_unsupported"
     return code
-
 
 def _inner(answer) -> dict:
     inner = answer.get("start_error")
     return inner if type(inner) is dict else {}
 
-
 def _text(value) -> str | None:
-    """``value`` when it is a string, else None. An answer read from stdin may hold any JSON value in any field,
-    and a list or an object cannot be looked up in a table or an allow-list; such a value fills nothing."""
     return value if type(value) is str else None
 
-
 def _values(answer) -> dict:
-    run = answer.get("run") if type(answer.get("run")) is dict else {}
-    inner = _inner(answer)
+    if type(answer) is not dict:
+        return {}
+    run, inner = answer.get("run"), _inner(answer)
+    run = run if type(run) is dict else {}
     run_id = answer.get("run_id", run.get("run_id"))
     engine = _text(answer.get("engine", run.get("engine")))
-    if engine not in _ENGINES:
-        engine = _text(inner.get("detail") if inner.get("code") == "route_not_configured" else answer.get("detail"))
-    out = {}
+    if not engine or len(engine) > 64 or engine not in _ENGINES:
+        source = inner if _text(inner.get("code")) == "route_not_configured" else answer
+        engine = _text(source.get("detail"))
+    out, action = {}, _text(answer.get("action"))
     if type(run_id) is str and _RUN_ID.fullmatch(run_id):
         out["RUN_ID"] = run_id
-    if _text(answer.get("action")) in _ACTIONS:
-        out["ACTION"] = answer["action"]
-    if engine in _ENGINES:
+    if action and len(action) <= 64 and action in _ACTIONS:
+        out["ACTION"] = action
+    if engine and len(engine) <= 64 and engine in _ENGINES:
         out["ENGINE"] = engine
     return out
-
 
 def _fill(text: str, values: dict) -> str:
     for name, value in values.items():  # only allow-listed values; THE_PATH is never one
         text = re.sub(r"\b%s\b" % name, lambda _match, value=value: value, text)
     return text
 
-
 def lookup(code, answer=None) -> dict | None:
-    """The row for ``code`` as shown: placeholders filled from ``answer`` where an allow-list admits the value."""
-    row = CATALOGUE.get(code) if type(code) is str else None
+    row = CATALOGUE.get(code) if type(code) is str and len(code) <= 64 else None
     if row is None:
         return None
     audience, summary, steps = row
-    values = _values(answer) if type(answer) is dict else {}
+    values = _values(answer)
     shown = [_fill(_K[step] if step in _K else step[len("say:"):], values) for step in steps]
     return {"code": code, "summary": _fill(summary, values), "next_steps": shown, "audience_hint": audience}
 
-
 def safe(text, limit=_DETAIL_MAX) -> str:
-    """Printable ASCII only, every other character escaped, so a value can never drive the terminal."""
-    shown = "".join(ch if " " <= ch <= "~" else json.dumps(ch, ensure_ascii=True)[1:-1] for ch in str(text))
-    return shown if limit is None else shown[:limit]
-
+    """Escape only the characters that can fit in the displayed value."""
+    if limit is not None and (type(limit) is not int or limit < 0):
+        limit = _DETAIL_MAX
+    raw = str(text) if text is None or type(text) in (bool, str) else _shown(text)
+    return "".join(ch if " " <= ch <= "~" else json.dumps(ch)[1:-1] for ch in raw[:limit])[:limit]
 
 def color_wanted(stream, environ) -> bool:
     try:
-        tty = bool(stream.isatty())
-    except (AttributeError, OSError, ValueError):
+        term = _text(environ.get("TERM"))
+        return bool(stream.isatty() and term and term != "dumb" and "NO_COLOR" not in environ)
+    except Exception:
         return False
-    return tty and "NO_COLOR" not in environ and environ.get("TERM", "") not in ("", "dumb")
 
+_STRUCT_DEPTH_MAX, _NODE_MAX = 32, 2048
 
-_STRUCT_DEPTH_MAX = 32
+def _bounded(value):
+    """Own a finite JSON tree before sorting or encoding. Charge shared branches on each visit."""
+    active, nodes, room = set(), _NODE_MAX, STDIN_MAX
 
+    def visit(item, depth):
+        nonlocal nodes, room
+        nodes -= 1
+        kind = type(item)
+        if kind is str:
+            part = item[:room]
+            room -= len(part)
+            return part if len(part) == len(item) else part + "..."
+        if (item is None or kind is bool or (kind is int and item.bit_length() <= 2048)
+                or (kind is float and abs(item) < float("inf"))):
+            return item
+        if kind is not dict and kind is not list:
+            return "<invalid>"
+        if id(item) in active or depth >= 2 * _STRUCT_DEPTH_MAX:
+            return "<cycle>" if id(item) in active else "..."
+        active.add(id(item))
+        result = {} if kind is dict else []
+        for key, child in (item.items() if kind is dict else enumerate(item)):
+            if nodes <= 0 or room <= 0:
+                if kind is dict:
+                    result["..."] = "..."
+                else:
+                    result.append("...")
+                break
+            if kind is dict:
+                result[str(visit(key, depth))] = visit(child, depth + 1)
+            else:
+                result.append(visit(child, depth + 1))
+        active.discard(id(item))
+        return result
+
+    try:
+        return visit(value, 0)
+    except RuntimeError:  # concurrent mutation or exhausted interpreter stack
+        return "<invalid>"
 
 def _shown(value) -> str:
-    return value if type(value) is str else json.dumps(value, sort_keys=True, ensure_ascii=True, default=str)
+    if type(value) is str or type(value := _bounded(value)) is str:
+        return value
+    return json.dumps(value, sort_keys=True)
 
+def _render_mapping(mapping, indent, *, skip=(), top_level=False, depth=0):
+    return _lines(_bounded(mapping), indent, depth, skip, top_level)
 
-def _render_mapping(mapping: dict, indent: int, *, skip=(), top_level: bool = False, depth: int = 0) -> list[str]:
-    lines: list[str] = []
-    pad = " " * indent
-    scalar_limit = _DETAIL_MAX if top_level else None
-    for key, value in sorted(mapping.items(), key=lambda pair: str(pair[0])):
+def _render_list(items, indent, *, depth=0):
+    return _lines(_bounded(items), indent, depth)
+
+def _lines(tree, indent, depth, skip=(), top=False):
+    pad, lines = " " * indent, []
+    if type(tree) not in (dict, list):
+        return [pad + safe(tree)]
+    mapping = type(tree) is dict
+    for key, value in (sorted(tree.items()) if mapping else enumerate(tree)):
         if key in skip:
             continue
-        label = safe(key, 64)
-        if type(value) is dict:
-            if not value:
-                lines.append(f"{pad}{label}: {{}}")
-            elif depth >= _STRUCT_DEPTH_MAX:
-                lines.append(f"{pad}{label}: {safe(_shown(value), None)}")
+        lead = pad + (safe(key, 64) + ":" if mapping else "-")
+        if type(value) in (dict, list) and value and depth < _STRUCT_DEPTH_MAX:
+            nested = _lines(value, indent + 2, depth + 1)
+            if not mapping and type(value) is dict:
+                nested[0] = lead + " " + nested[0][indent + 2:]
             else:
-                lines.append(f"{pad}{label}:")
-                lines.extend(_render_mapping(value, indent + 2, depth=depth + 1))
-        elif type(value) is list:
-            if not value:
-                lines.append(f"{pad}{label}: []")
-            elif depth >= _STRUCT_DEPTH_MAX:
-                lines.append(f"{pad}{label}: {safe(_shown(value), None)}")
-            else:
-                lines.append(f"{pad}{label}:")
-                lines.extend(_render_list(value, indent + 2, depth=depth + 1))
+                lines.append(lead)
+            lines.extend(nested)
         else:
-            lines.append(f"{pad}{label}: {safe(_shown(value), scalar_limit)}")
+            limit = _DETAIL_MAX if top and type(value) is str else None
+            lines.append(lead + " " + safe(_shown(value), limit))
     return lines
-
-
-def _render_list(items: list, indent: int, *, depth: int = 0) -> list[str]:
-    lines: list[str] = []
-    pad = " " * indent
-    for item in items:
-        if type(item) is dict:
-            if not item:
-                lines.append(f"{pad}- {{}}")
-            elif depth >= _STRUCT_DEPTH_MAX:
-                lines.append(f"{pad}- {safe(_shown(item), None)}")
-            else:
-                pairs = sorted(item.items(), key=lambda pair: str(pair[0]))
-                first_key, first_val = pairs[0]
-                first_label = safe(first_key, 64)
-                if type(first_val) is dict and first_val:
-                    lines.append(f"{pad}- {first_label}:")
-                    lines.extend(_render_mapping(first_val, indent + 4, depth=depth + 1))
-                elif type(first_val) is list and first_val:
-                    lines.append(f"{pad}- {first_label}:")
-                    lines.extend(_render_list(first_val, indent + 4, depth=depth + 1))
-                elif type(first_val) is dict:
-                    lines.append(f"{pad}- {first_label}: {{}}")
-                elif type(first_val) is list:
-                    lines.append(f"{pad}- {first_label}: []")
-                else:
-                    lines.append(f"{pad}- {first_label}: {safe(_shown(first_val), None)}")
-                for rest_key, rest_val in pairs[1:]:
-                    lines.extend(_render_mapping({rest_key: rest_val}, indent + 2, depth=depth))
-        elif type(item) is list:
-            if not item:
-                lines.append(f"{pad}- []")
-            elif depth >= _STRUCT_DEPTH_MAX:
-                lines.append(f"{pad}- {safe(_shown(item), None)}")
-            else:
-                lines.append(f"{pad}-")
-                lines.extend(_render_list(item, indent + 2, depth=depth + 1))
-        else:
-            lines.append(f"{pad}- {safe(_shown(item), None)}")
-    return lines
-
 
 def render_answer(answer, *, color: bool = False) -> str:
     """One answer, for a person. A producer's own recovery (control/operator_reads.py ``errors``) comes first."""
@@ -3230,16 +3220,17 @@ def render_answer(answer, *, color: bool = False) -> str:
         return _render_doctor(answer)
     top, code = answer.get("code"), most_specific(answer)
     paint = (lambda sgr, text: sgr + text + _SGR_OFF) if color else (lambda sgr, text: text)
-    if type(top) is not str or top in SUCCESS:
+    if type(top) is not str or (len(top) <= 64 and top in SUCCESS):
         lines = [paint(_SGR_GREEN, "OK") + ": " + safe(top, 64)] if type(top) is str else ["Answer:"]
         lines += _render_mapping(answer, 2, skip=("code",), top_level=True)
         return "\n".join(lines) + "\n"
     label = paint(_SGR_YELLOW, "Pending") if top == "pending" else paint(_SGR_RED, "Refused")
     lines = [f"{label}: {safe(top, 64)}" + (f" ({safe(code, 64)})" if code != top else "")]
     errors = answer.get("errors")
-    own = errors[0] if type(errors) is list and errors and type(errors[0]) is dict else None
-    if own is not None and type(own.get("message")) is str and type(own.get("recovery")) is str:
-        hint = {"summary": own["message"], "next_steps": [own["recovery"]], "audience_hint": OPERATOR}
+    own = next(iter(errors), None) if type(errors) is list else None
+    message, step = (own.get("message"), own.get("recovery")) if type(own) is dict else (None, None)
+    if type(message) is str and type(step) is str:
+        hint = {"summary": message, "next_steps": [step], "audience_hint": OPERATOR}
     else:
         hint = lookup(code, answer)
     if hint is None:
@@ -3247,7 +3238,7 @@ def render_answer(answer, *, color: bool = False) -> str:
     else:
         lines.append("  What happened: " + safe(hint["summary"]))
     detail = _inner(answer).get("detail") if top == "start_failed" and code != top else answer.get("detail")
-    if detail not in (None, ""):
+    if detail is not None and _text(detail) != "":
         lines.append("  Detail: " + safe(_shown(detail)))
     if hint is not None:
         lines.append("  Try:")
@@ -3256,74 +3247,88 @@ def render_answer(answer, *, color: bool = False) -> str:
         lines.append("  For: " + hint["audience_hint"])
     return "\n".join(lines) + "\n"
 
-
 def _render_report(report) -> str:
     lines = []
-    for check in report.get("checks") or []:
+    checks = report.get("checks") if type(report) is dict else None
+    checks = checks[:_NODE_MAX] if type(checks) is list else []
+    for raw, check in zip(checks, _bounded(checks)):
         if type(check) is dict:
-            lines.append(f"{safe(check.get('id'), 64)}: {safe(check.get('state'), 16)}  {safe(check.get('detail'))}")
+            head, subject = safe(check.get("id"), 64), _text(raw.get("subject"))
+            if subject:
+                head += f" ({safe(subject)})"
+            lines.append(f"{head}: {safe(check.get('state'), 16)}  {safe(check.get('detail'))}")
             if type(check.get("fix")) is str and check["fix"]:
                 lines.append("  next: " + safe(check["fix"]))
     return "\n".join(lines) + ("\n" if lines else "")
 
-
 def _render_doctor(report) -> str:
-    """A doctor report for a person. A check's line names its ``subject`` when it has one, as ``doctor.text``
-    does (``adapter.telemetry`` has one row per adapter). A ``remediation`` the command was asked for
-    (``--show-remediation``) follows the checks whole: no value is cut, and every key and value is escaped.
-    A ``checks`` value that is not a list adds no check line."""
-    lines = []
-    checks = report.get("checks")
-    for check in checks if type(checks) is list else []:
-        if type(check) is dict:
-            shown = _render_report({"checks": [check]}).splitlines()
-            subject = check.get("subject")
-            if type(subject) is str and subject:
-                head = safe(check.get("id"), 64)
-                shown[0] = f"{head} ({safe(subject)})" + shown[0][len(head):]
-            lines += shown
-    remediation = report.get("remediation")
-    if remediation not in (None, "", {}, []):
+    lines = _render_report(report).splitlines()
+    remediation = report.get("remediation") if type(report) is dict else None
+    if remediation is not None and (type(remediation) not in (str, dict, list) or remediation):
         lines += _render_mapping({"remediation": remediation}, 0)
     return "\n".join(lines) + ("\n" if lines else "")
 
+def _unique(pairs):
+    if len(obj := dict(pairs)) != len(pairs):
+        raise ValueError
+    return obj
 
-def render_output(text: str, *, color: bool = False) -> str:
-    """Every line a command printed: a JSON object line is rendered; any other line is kept, escaped."""
-    out = []
-    for line in text.splitlines():
-        parsed = None
-        if line.startswith("{"):
-            try:
-                parsed = json.loads(line)
-            except (ValueError, RecursionError):
-                parsed = None
-        out.append(render_answer(parsed, color=color).rstrip("\n") if type(parsed) is dict else safe(line, None))
-    return "\n".join(out) + ("\n" if out else "")
+def _finite(token):
+    if abs(number := float(token)) < float("inf"):
+        return number
+    raise ValueError
 
-
-def _last_object(raw: str):
-    for line in reversed(raw.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                parsed = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if type(parsed) is dict:
-                return parsed
+def _object(line):
+    try:
+        if line.lstrip().startswith("{"):
+            return json.loads(line, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite)
+    except (ValueError, RecursionError):
+        pass
     return None
 
+_OUTPUT_LINES_MAX, _OUTPUT_CHARS_MAX = 16384, 4 * 1024 * 1024
+
+def render_output(text: str, *, color: bool = False) -> str:
+    """Render object lines and escape all other output under per-line and total caps."""
+    if type(text) is not str:
+        return safe(text) + "\n"
+    out, chars, pos, end = [], 0, 0, len(text)
+    while pos < end:
+        nl = end if (nl := text.find("\n", pos)) < 0 else nl
+        raw_end = nl - 1 if nl > pos and text[nl - 1] == "\r" else nl
+        if raw_end - pos > STDIN_MAX:
+            shown = safe(text[pos : pos + STDIN_MAX], STDIN_MAX) + "..."
+        else:
+            parsed = _object(line := text[pos:raw_end])
+            shown = render_answer(parsed, color=color).rstrip("\n") if type(parsed) is dict else safe(line, None)
+        pos = nl + 1
+        for piece in shown.split("\n"):
+            if len(out) >= _OUTPUT_LINES_MAX or chars + len(piece) + 1 > _OUTPUT_CHARS_MAX:
+                return "\n".join(out) + ("\n...\n" if out else "...\n")
+            out.append(piece)
+            chars += len(piece) + 1
+    return "\n".join(out) + ("\n" if out else "")
+
+def _last_object(raw: str):
+    if type(raw) is str and len(raw) <= STDIN_MAX:
+        for line in reversed(raw.splitlines()):
+            if type(parsed := _object(line)) is dict:
+                return parsed
+    return None
 
 def explain_command(code, stdin, out, *, human: bool, environ) -> int:
     """``recursiond explain CODE | -``: one JSON object (default) or text (``--human``). 0 known, 1 otherwise."""
     color = bool(human) and color_wanted(out, environ)
     answer = None
-    if code == "-":
-        raw = stdin.read(STDIN_MAX + 1)
+    if _text(code) == "-":
+        try:
+            raw = stdin.read(STDIN_MAX + 1)
+        except Exception:
+            raw = None
+        if type(raw) is not str:
+            return _emit(out, {"code": "request_invalid", "detail": "stdin"}, human, color)
         if len(raw) > STDIN_MAX:
-            return _emit(out, {"code": "request_invalid", "detail": f"stdin is over {STDIN_MAX} characters"},
-                         human, color)
+            return _emit(out, {"code": "request_invalid", "detail": f"stdin is over {STDIN_MAX} characters"}, human, color)
         answer = _last_object(raw)
         if answer is None:
             return _emit(out, {"code": "request_invalid", "detail": "stdin holds no JSON object line"}, human, color)
@@ -3331,23 +3336,16 @@ def explain_command(code, stdin, out, *, human: bool, environ) -> int:
     if type(code) is not str or not _CODE_SHAPE.fullmatch(code):
         return _emit(out, {"code": "request_invalid", "detail": "code"}, human, color)
     if code in SUCCESS:
-        if human:
-            out.write(render_answer(answer if answer is not None else {"code": code}, color=color))
-            return 0
-        out.write(json.dumps({"audience_hint": CONSUMER, "code": "ok", "explained": code, "next_steps": [],
-                              "summary": "The answer is not a refusal; there is nothing to recover."},
-                             sort_keys=True) + "\n")
-        return 0
-    hint = lookup(code, answer)
-    if hint is None:
-        return _emit(out, {"code": "code_unknown", "detail": code}, human, color)
+        hint = {"audience_hint": CONSUMER, "next_steps": [], "summary": "The answer is not a refusal; there is nothing to recover."}
+    else:
+        hint = lookup(code, answer)
+        if hint is None:
+            return _emit(out, {"code": "code_unknown", "detail": code}, human, color)
     if human:
         out.write(render_answer(answer if answer is not None else {"code": code}, color=color))
-        return 0
-    out.write(json.dumps({"audience_hint": hint["audience_hint"], "code": "ok", "explained": code,
-                          "next_steps": hint["next_steps"], "summary": hint["summary"]}, sort_keys=True) + "\n")
+    else:
+        out.write(json.dumps(dict(hint, code="ok", explained=code), sort_keys=True) + "\n")
     return 0
-
 
 def _emit(out, answer, human, color) -> int:
     out.write(render_answer(answer, color=color) if human else json.dumps(answer, sort_keys=True) + "\n")

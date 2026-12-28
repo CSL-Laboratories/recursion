@@ -31,10 +31,12 @@ from pathlib import Path
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
@@ -88,31 +90,38 @@ def require_linux_calls():
                                   f'(missing: {", ".join(missing) or "POSIX"})')
 
 
-def _kill_timeout(value):
+def _seconds(value, name='kill_timeout'):
     """``value`` as seconds: a finite number of 0 or more. A string left the child alive after the context
     exited, and NaN or infinity took the bound off the kill loop (E25)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise LaunchError('kill_timeout must be a finite number of seconds')
+        raise LaunchError(f'{name} must be a finite number of seconds')
     try:
         seconds = float(value)
     except OverflowError:
         seconds = math.inf
     if not math.isfinite(seconds) or seconds < 0:
-        raise LaunchError('kill_timeout must be a finite number of seconds, 0 or more')
+        raise LaunchError(f'{name} must be a finite number of seconds, 0 or more')
     return seconds
 
 
 FD_SETSIZE = 1024
+_POLL_MS = 2**31 - 1
+_STATUS_BYTES = 64 * 1024
 
 
 def _readable(fd, left):
     """Wait up to ``left`` seconds for ``fd`` to be readable. select() cannot take a number of
     FD_SETSIZE (1024 with glibc) or more, so a daemon holding many descriptors used to fail here with ValueError (E26)."""
+    if type(fd) is not int or fd < 0:
+        raise ValueError('invalid descriptor')
+    if type(left) not in (int, float) or (type(left) is float and not math.isfinite(left)):
+        left = 0
+    left = min(max(0, left), _POLL_MS / 1000)
     if fd < FD_SETSIZE:
         return bool(select.select([fd], [], [], left)[0])
     poller = select.poll()
     poller.register(fd, select.POLLIN)
-    return bool(poller.poll(math.ceil(left * 1000)))
+    return bool(poller.poll(min(_POLL_MS, math.ceil(left * 1000))))
 
 
 class CleanupIncomplete(RuntimeError):
@@ -144,28 +153,48 @@ class Cgroup2:
     def open_procs(self, leaf: Path) -> int:
         return os.open(leaf / 'cgroup.procs', os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
 
-    def kill(self, leaf: Path):
-        fd = os.open(leaf / 'cgroup.kill', os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    @staticmethod
+    @contextmanager
+    def _control(path, access):
+        fd = os.open(path, access | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            os.write(fd, b'1')
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError('invalid cgroup control file')
+            yield fd
         finally:
             os.close(fd)
 
+    def kill(self, leaf: Path):
+        with self._control(leaf / 'cgroup.kill', os.O_WRONLY) as fd:
+            os.write(fd, b'1')
+
     def populated(self, leaf: Path) -> bool | None:
         try:
-            text = (leaf / 'cgroup.events').read_text()
-            value = dict(line.split() for line in text.splitlines()).get('populated')
+            with self._control(leaf / 'cgroup.events', os.O_RDONLY) as fd:
+                data = os.read(fd, 4096)
+                if len(data) == 4096 or os.read(fd, 1):
+                    return None
+            rows = [line.split() for line in data.decode('ascii').splitlines()]
+            events = dict(rows)
+            if len(events) != len(rows):
+                return None
+            value = events.get('populated')
         except (OSError, ValueError):
             return None
         return {'0': False, '1': True}.get(value)
 
     def member(self, pid: int) -> Path | None:
         """The cgroup v2 directory holding pid, or None when unreadable."""
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+            return None
         try:
             for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():
                 if line.startswith('0::/'):
-                    return self.mount / line[4:].lstrip('/')
-        except OSError:
+                    path = Path(line[4:].lstrip('/'))
+                    if '..' in path.parts or path.anchor:
+                        return None
+                    return self.mount / path
+        except (OSError, UnicodeError):
             pass
         return None
 
@@ -175,6 +204,14 @@ class Cgroup2:
             for name in dirs:
                 os.rmdir(Path(parent) / name)
         os.rmdir(leaf)
+
+
+def _check_mode(entry, expected_dir: bool, label: str):
+    mode = getattr(entry, 'st_mode', None)
+    if type(mode) is not int:
+        return
+    if stat.S_ISLNK(mode) or (not stat.S_ISDIR(mode) if expected_dir else not stat.S_ISREG(mode)):
+        raise PermissionError(label)
 
 
 class DelegatedRoot:
@@ -194,13 +231,19 @@ class DelegatedRoot:
         if real == self.fs.mount or not real.is_relative_to(self.fs.mount):
             raise PermissionError('Delegated root must be below the cgroup v2 mount')
         info = os.lstat(real)
+        _check_mode(info, True, 'Delegated root must be a directory')
         procs = os.lstat(real / 'cgroup.procs')
+        _check_mode(procs, False, 'cgroup.procs must be a regular file')
         if info.st_uid != os.getuid() or procs.st_uid != os.getuid():
             raise PermissionError('Delegated root is not owned by this uid (same uid only)')
         try:
-            os.stat(real / 'cgroup.kill')
+            kill_stat = os.stat(real / 'cgroup.kill')
+            kill_lstat = os.lstat(real / 'cgroup.kill')
         except FileNotFoundError:
             raise PermissionError('cgroup.kill missing: no kill path, refusing to launch') from None
+        # Delegation does not require ownership of this file at the root.
+        _check_mode(kill_lstat, False, 'cgroup.kill must be a regular file')
+        _check_mode(kill_stat, False, 'cgroup.kill must be a regular file')
         self.path = real
 
     def leaf(self, name: str) -> Path:
@@ -211,12 +254,21 @@ class DelegatedRoot:
     def launch(self, name, argv, *, env=None, cwd=None, stdin=None, stdout=None,
                stderr=None, start_timeout=30.0, kill_timeout=5.0):
         """Start argv inside a new leaf. Returns a LeafRun; use it as a context manager."""
-        if not argv:
+        start_timeout = _seconds(start_timeout, 'start_timeout')
+        kill_timeout = _seconds(kill_timeout)
+        if isinstance(argv, (str, bytes, bytearray)):
+            raise ValueError('argv must be a sequence of arguments')
+        argv = list(argv)
+        if not argv or not argv[0]:
             raise ValueError('Empty launch')
+        for arg in argv:
+            if type(arg) not in (str, bytes) or ('\0' in arg if type(arg) is str else b'\0' in arg):
+                raise ValueError('invalid launch argument')
         leaf = self.leaf(name)
-        kill_timeout = _kill_timeout(kill_timeout)  # before the leaf exists
         existed = os.path.lexists(leaf)
         made = []  # this call's own record of the leaf its make_leaf created
+        run = None
+        spawning = False
         try:
             token = _LEAF_MADE.set(made)
             try:
@@ -229,18 +281,26 @@ class DelegatedRoot:
                 raise PermissionError('Leaf is not an operator-owned directory')
             run = LeafRun(self.fs, leaf, kill_timeout)
             run._pin_leaf()  # the handle holds its own leaf: a later leaf of the same name is never killed by it
+            spawning = True
+            run._spawn(argv, env, cwd, stdin, stdout, stderr, start_timeout)
+            return run
         except BaseException as exc:
-            # make_leaf can create the directory and then be interrupted, before spawn.
-            # Drop only a directory this call created. An OSError from removal is noted on exc.
-            # An interrupt during removal propagates, with exc as its cause.
-            self._drop_leaf_this_call_created(leaf, existed, made, exc)
+            if spawning:
+                try:
+                    run._cleanup_after(exc)
+                finally:
+                    # The caller never receives this handle, even if the sweep must retry.
+                    try:
+                        run._release('pidfd')
+                    finally:
+                        run._unpin()
+            else:
+                try:
+                    if run is not None:
+                        run._unpin()
+                finally:
+                    self._drop_leaf_this_call_created(leaf, existed, made, exc)
             raise
-        try:
-            run._spawn(list(argv), env, cwd, stdin, stdout, stderr, start_timeout)
-        except BaseException as exc:
-            run._cleanup_after(exc)
-            raise
-        return run
 
     def _drop_leaf_this_call_created(self, leaf, existed, made, exc):
         """Remove a leaf this call's mkdir recorded.
@@ -271,12 +331,17 @@ class DelegatedRoot:
         The pid is not this process's child, so its exit can never be seen here; the
         best close() can book is ``empty`` (S5: never terminated without a seen exit).
         """
+        kill_timeout = _seconds(kill_timeout)
         leaf = self.leaf(name)
         if leaf.is_symlink() or not leaf.is_dir() or os.lstat(leaf).st_uid != os.getuid():
             raise PermissionError('Leaf is not an operator-owned directory')
         run = LeafRun(self.fs, leaf, kill_timeout)
-        run._pin_leaf()
-        return run
+        try:
+            run._pin_leaf()
+            return run
+        except BaseException:
+            run._unpin()
+            raise
 
     def sweep(self, keep, kill_timeout=5.0):
         """Kill leftover leaves that the durable run registry does not list.
@@ -288,6 +353,7 @@ class DelegatedRoot:
         (PRODUCT.md 055cc7a5 section 3.1, grill Q38 / O53). Exits of swept leaves are
         unseen, so they are never booked terminated.
         """
+        kill_timeout = _seconds(kill_timeout)
         if isinstance(keep, (str, bytes)):
             raise TypeError('keep must be a collection of leaf names, not a string')
         keep = set(keep)
@@ -302,8 +368,9 @@ class DelegatedRoot:
                 try:
                     try:
                         run._pin_leaf()
-                    except PermissionError:
-                        pass  # gone or not ours since the listing: closed by name, as before
+                    except PermissionError as exc:
+                        outcomes[leaf.name] = Outcome('unknown', None, None, False, (str(exc),))
+                        continue
                     outcomes[leaf.name] = run.close()
                 finally:
                     run._unpin()  # Only caller-owned runs retain a pin for retries.
@@ -313,13 +380,13 @@ class DelegatedRoot:
 class LeafRun:
     def __init__(self, fs: Cgroup2, leaf: Path, kill_timeout: float):
         require_linux_calls()
-        self.fs, self.leaf, self.kill_timeout = fs, leaf, _kill_timeout(kill_timeout)
+        self.fs, self.leaf, self.kill_timeout = fs, leaf, _seconds(kill_timeout)
         self.proc = None
         self.pidfd = None
         self._pin = None  # an adopted handle's open directory: the identity of the leaf it adopted (E02)
         self.outcome = None
         self.removing = self.removed = False
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     @property
     def pid(self):
@@ -336,7 +403,10 @@ class LeafRun:
         try:
             if os.fstat(fd).st_uid != os.getuid():
                 raise PermissionError('Leaf is not an operator-owned directory')
-            self._pin = fd
+            with self.lock:
+                if self._pin is not None:
+                    raise LaunchError('leaf already pinned')
+                self._pin = fd
         except BaseException:
             if self._pin is not fd:
                 os.close(fd)
@@ -363,7 +433,12 @@ class LeafRun:
             errors.setdefault(f'pidfd_send_signal: {exc!r}' if self.pidfd is not None else f'kill: {exc!r}')
 
     def _unpin(self):
-        fd, self._pin = self._pin, None  # detach first, so an interrupt leaks the number rather than closing it twice
+        self._release('_pin')
+
+    def _release(self, name):
+        with self.lock:
+            fd = getattr(self, name)
+            setattr(self, name, None)
         if fd is not None:
             os.close(fd)
 
@@ -410,7 +485,8 @@ class LeafRun:
     @staticmethod
     def _read_status(fd, timeout):
         """EOF without data means exec succeeded (the pipe closed on exec)."""
-        data, deadline = b'', time.monotonic() + timeout
+        timeout = _seconds(timeout, 'start_timeout')
+        data, deadline = bytearray(), time.monotonic() + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0 or not _readable(fd, left) or time.monotonic() > deadline:  # a late EOF is no confirmation
@@ -418,11 +494,15 @@ class LeafRun:
             chunk = os.read(fd, 4096)
             if not chunk:
                 return data.decode(errors='replace')
-            data += chunk
+            if len(data) + len(chunk) > _STATUS_BYTES:
+                raise LaunchError('trampoline status too large')
+            data.extend(chunk)
 
     def wait(self, timeout=None):
         """Wait for the main process. Descendants are handled by close()."""
-        return self.proc.wait(timeout)
+        if self.proc is None:
+            raise LaunchError('no child process to wait for')
+        return self.proc.wait(None if timeout is None else _seconds(timeout, 'timeout'))
 
     def close(self) -> Outcome:
         """Kill the leaf and collect evidence. Never raises for kill errors.
@@ -474,11 +554,8 @@ class LeafRun:
                 break
             time.sleep(0.01)
         seen = self.proc is not None and self.proc.returncode is not None
-        if seen and self.pidfd is not None:
-            # Close only once the exit is seen: until then the pidfd is the kill handle.
-            # Detach first, so an interrupt leaks the fd rather than closing it twice.
-            fd, self.pidfd = self.pidfd, None
-            os.close(fd)
+        if seen:
+            self._release('pidfd')
         if populated is False and seen:
             state = 'leaf_empty'  # not 'terminated': a same-uid escapee would be unseen
         elif populated is False and self.proc is None:
@@ -498,7 +575,7 @@ class LeafRun:
             if self._pin is not None and not self._names_pinned_leaf():
                 self.removed = True
                 self._unpin()
-                return Outcome('empty', None, False, False)
+                return Outcome(state, self.proc.returncode if seen else None, False, seen, tuple(errors))
             self.removing = True
             try:
                 self.fs.remove(self.leaf)

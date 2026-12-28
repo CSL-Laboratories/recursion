@@ -20,8 +20,10 @@ _EXPORTS = {
     "RunRegistry": "registry",
 }
 # The modules the names above come from, which an import of this package used to leave as its attributes. Each is
-# still one when asked for; any other name that is not yet an attribute is an AttributeError, as before.
+# still one when asked for; internal API split helpers load on demand through importlib; any other name that is not
+# yet an attribute is an AttributeError, as before.
 _SUBMODULES = frozenset(_EXPORTS.values())
+_INTERNAL_HELPERS = frozenset({"_api_cgroup", "_api_stop"})
 
 __all__ = [
     "CODES",
@@ -60,6 +62,10 @@ def __getattr__(name):
         return value
     if name in _SUBMODULES:
         return _load(name)
+    if name in _INTERNAL_HELPERS:
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

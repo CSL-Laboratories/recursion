@@ -523,26 +523,59 @@ class FatigueGovernor:
 GAIN_COST_KINDS = frozenset({"files_touched", "tests_delta", "contract_clauses_satisfied",
                              "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"})
 BANNED_AFFORDANCE_KEYS = frozenset({"whatif", "heatmap", "logprob", "logprobs"})
-_BANNED_SINGLE_TOKENS = ("whatif", "heatmap", "logprob")
-_BANNED_TOKEN_PAIRS = frozenset({("what", "if"), ("heat", "map"), ("log", "prob"), ("log", "probs")})
-_TOKEN_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|[^A-Za-z]+")
+_BANNED_TERMS = ("whatif", "heatmap", "logprobs", "logprob")
+_BANNED_TOKEN_PAIRS = (("what", "if"), ("heat", "map"), ("log", "probs"), ("log", "prob"))
+_ALPHA_CHUNK_RE = re.compile(r"[A-Za-z]+")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
 _CONFUSABLES = str.maketrans(
     "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0455\u04bb\u043d\u043c\u0442"
-    "\u0410\u0415\u041e\u0420\u0421\u0423\u0425\u0406\u0405\u04ba\u041d\u041c\u0422",
-    "aeopcyxishhmtAEOPCYXISHHMT",
+    "\u0410\u0415\u041e\u0420\u0421\u0423\u0425\u0406\u0405\u04ba\u041d\u041c\u0422"
+    "\u0391\u0395\u0397\u0399\u039c\u039f\u03a1\u03a4\u0251\u03b1\u03bf\u03c1\u03b9\u0131",
+    "aeopcyxishhmtAEOPCYXISHHMTAEHIMOPTaaopii",
 )
-_DATA_PATH_KEYS = frozenset({"path", "paths", "file_path", "file_paths"})
+_CYRILLIC_CONFUSABLES = {k: v for k, v in _CONFUSABLES.items() if 0x400 <= k < 0x500}
+_ROOT_CTX_MAP = {
+    "effect": "effect", "target": "target", "plan_assumptions": "assumptions", "options": "options",
+    "params": "data", "params_rows": "data", "path": "data", "paths": "data", "file_path": "data", "file_paths": "data",
+}
+_ELEM_CTX_MAP = {"assumptions": "assumption", "options": "option", "gain_cost": "gain_cost_item", "data": "data"}
 _HEM05_MAX_ROWS = 4096
 NARRATION_LABEL = "agent narration (unverified)"
 
 
+def _boundary_start(s: str, pos: int) -> bool:
+    return (pos == 0 or (s[pos - 1].islower() and s[pos].isupper())
+            or (s[pos].isupper() and pos + 1 < len(s) and s[pos + 1].islower()))
+
+
+def _term_in_chunk(chunk: str, low: str, term: str) -> bool:
+    n, m, all_low, pos = len(chunk), len(term), chunk.islower(), low.find(term)
+    while pos != -1:
+        if (all_low or _boundary_start(chunk, pos)) and (all_low or pos + m == n or chunk[pos + m].isupper()):
+            return True
+        pos = low.find(term, pos + 1)
+    return False
+
+
 def _has_banned_affordance_text(text: str) -> bool:
-    norm = unicodedata.normalize("NFKC", text)
-    cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").translate(_CONFUSABLES)
-    tokens = [tok.lower() for tok in _TOKEN_SPLIT_RE.split(cleaned) if tok]
-    if any(banned in tok for tok in tokens for banned in _BANNED_SINGLE_TOKENS):
-        return True
-    return any((tokens[i], tokens[i + 1]) in _BANNED_TOKEN_PAIRS for i in range(len(tokens) - 1))
+    if text.isascii():
+        variants = (text,)
+    else:
+        v1 = "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) not in ("Cf", "Mn")).translate(_CONFUSABLES)
+        v2 = "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf").translate(_CYRILLIC_CONFUSABLES)
+        variants = (v1,) if v1 == v2 else (v1, v2)
+    for cleaned in variants:
+        chunks = _ALPHA_CHUNK_RE.findall(cleaned)
+        lows = [c.lower() for c in chunks]
+        if (any(t in tok.lower() for c in chunks for tok in _CAMEL_SPLIT_RE.split(c) for t in _BANNED_TERMS)
+                or any(_term_in_chunk(c, lo, t) for c, lo in zip(chunks, lows) for t in _BANNED_TERMS)):
+            return True
+        for i in range(len(chunks) - 1):
+            left, right, ll, rl = chunks[i], chunks[i + 1], lows[i], lows[i + 1]
+            if any(ll.endswith(lw) and rl.startswith(rw) and _boundary_start(left, len(left) - len(lw))
+                   and (len(rw) == len(right) or right[len(rw)].isupper()) for lw, rw in _BANNED_TOKEN_PAIRS):
+                return True
+    return False
 
 
 def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> None:
@@ -576,27 +609,15 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
                     k_low = ""
                 if ctx == "data":
                     child_ctx = "data"
-                elif ctx in ("root", "effect"):
-                    if k_low == "effect" and ctx == "root":
-                        child_ctx = "effect"
-                    elif k_low == "target":
-                        child_ctx = "target"
-                    elif k_low == "plan_assumptions":
-                        child_ctx = "assumptions"
-                    elif k_low == "options" and ctx == "root":
-                        child_ctx = "options"
-                    elif k_low in ("params", "params_rows") or k_low in _DATA_PATH_KEYS:
-                        child_ctx = "data"
-                    else:
-                        child_ctx = "strict"
-                elif ctx == "target" and k_low == "ref":
-                    child_ctx = "data"
-                elif ctx == "assumption" and k_low == "subject":
+                elif ctx == "root":
+                    child_ctx = _ROOT_CTX_MAP.get(k_low, "strict")
+                elif ctx == "effect":
+                    child_ctx = "strict" if k_low in ("effect", "options") else _ROOT_CTX_MAP.get(k_low, "strict")
+                elif ((ctx == "target" and k_low == "ref") or (ctx == "assumption" and k_low == "subject")
+                      or (blast_value and k_low == "value")):
                     child_ctx = "data"
                 elif ctx == "option" and k_low in ("gain", "cost"):
                     child_ctx = "gain_cost"
-                elif blast_value and k_low == "value":
-                    child_ctx = "data"
                 else:
                     child_ctx = "strict"
                 pending.append((v, child_ctx))
@@ -605,13 +626,7 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
             if marker in seen:
                 continue
             seen.add(marker)
-            elem_ctx = (
-                "assumption" if ctx == "assumptions"
-                else "option" if ctx == "options"
-                else "gain_cost_item" if ctx == "gain_cost"
-                else "data" if ctx == "data"
-                else "strict"
-            )
+            elem_ctx = _ELEM_CTX_MAP.get(ctx, "strict")
             for item in node:
                 pending.append((item, elem_ctx))
 

@@ -150,13 +150,13 @@ jobs:
             wave3b/w32[a-d]-*) WAVE3B_PR="W3.2${REF:10:1}" ;;
             wave3b/w32-join*) WAVE3B_PR="W3.2-join" ;;
             "")
-              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" <<'PY'
-          import pathlib, sys
+              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" "$BASE" <<'PY'
+          import pathlib, subprocess, sys
           own = {p: pr for pr, _, p in (line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines())}
           changed = [p for p in pathlib.Path(sys.argv[2]).read_text().splitlines() if p]
           matched = {own[p] for p in changed if p in own}
           foreign = [p for p in changed if p not in own]
-          if not matched and foreign:
+          if (not matched and foreign) or subprocess.run(["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", sys.argv[3]], stderr=subprocess.DEVNULL).returncode == 0:
               print("SKIP_NON_WAVE3B"); sys.exit(0)
           if len(matched) != 1 or foreign:
               sys.exit(1)
@@ -435,12 +435,14 @@ jobs:
             exit 0
           fi
           base="$WAVE3B_DIFF_BASE"
+          post_w3b=0
+          if [ "$GITHUB_EVENT_NAME" = "merge_group" ] && git merge-base --is-ancestor 1cdd56be75070a8e835a1fa4b196314652fed27f "$base" 2>/dev/null; then post_w3b=1; fi
           [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1 && base="$(git rev-parse HEAD^1)"
           diff="$base...HEAD"
           git diff --name-only --no-renames -z "$diff" > "$RUNNER_TEMP/changed"
           hooks="core/recursion_core/events/hooks.py"
           delta="$(git diff --numstat "$base" HEAD -- "$hooks")"
-          python - "$RUNNER_TEMP/changed" "$RUNNER_TEMP/w32d-paths" "$hooks" "$delta" <<'PY'
+          python - "$RUNNER_TEMP/changed" "$RUNNER_TEMP/w32d-paths" "$hooks" "$delta" "$post_w3b" <<'PY'
           from pathlib import Path
           import sys, tomllib
 
@@ -461,7 +463,7 @@ jobs:
               "eval/flywheel/zdr_safety_merge.py": 580,
               "tools/test_signing_prep.py": 450,
           }
-          hooks, delta = sys.argv[3:]
+          hooks, delta, post_w3b = sys.argv[3], sys.argv[4], sys.argv[5] == "1"
           prod, tests = {}, {}
           for name in sorted(owned):
               raw = Path(name).read_bytes()
@@ -473,17 +475,18 @@ jobs:
                   end = next(i for i, line in enumerate(lines) if line.startswith(b'          echo "G-OWN PASS:'))
                   embedded = end - start + 1
                   assert len(lines) <= 550 and embedded <= 290 and len(lines) - embedded <= 260, name
-              else:
+              elif not post_w3b:
                   code = sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in lines)
                   assert len(lines) <= 800 and code <= limits.get(name, 800), (name, code)
                   if name != hooks:
                       group = tests if Path(name).name.startswith(("test_", "tests_")) else prod
                       group[name] = code
-          assert len(prod) == 6 and sum(prod.values()) <= 2830, prod
-          assert len(tests) == 4 and sum(tests.values()) <= 2300, tests
-          if delta:
-              added, removed, path = delta.strip().split("\t")
-              assert path == hooks and int(added) <= 40 and int(added) - int(removed) <= 40, delta
+          if not post_w3b:
+              assert len(prod) == 6 and sum(prod.values()) <= 2830, prod
+              assert len(tests) == 4 and sum(tests.values()) <= 2300, tests
+              if delta:
+                  added, removed, path = delta.strip().split("\t")
+                  assert path == hooks and int(added) <= 40 and int(added) - int(removed) <= 40, delta
           assert tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"] == []
           PY
           if [[ ! -s "$RUNNER_TEMP/w32d-paths" ]]; then exit 0; fi

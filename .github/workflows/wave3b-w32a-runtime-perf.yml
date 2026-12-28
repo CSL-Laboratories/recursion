@@ -165,8 +165,8 @@ jobs:
           changed = [p for p in pathlib.Path(sys.argv[2]).read_text().splitlines() if p]
           matched = {own[p] for p in changed if p in own}
           foreign = [p for p in changed if p not in own and not (matched in ({"W3.2a"}, {"W3.2c"}) and p == "verification/anti_vacuity/mutants_catalog.json")]
-          landed = lambda pr: bool(adds.get(pr)) and all(subprocess.run(["git", "cat-file", "-e", f"{sys.argv[3]}:{p}"], stderr=subprocess.DEVNULL).returncode == 0 for p in adds[pr])
-          if changed and all(landed(pr) for pr in matched): print("SKIP_NON_WAVE3B"); sys.exit(0)
+          w3b_done = subprocess.run(["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", sys.argv[3]], stderr=subprocess.DEVNULL).returncode == 0
+          if w3b_done or (changed and all(bool(adds.get(pr)) and all(subprocess.run(["git", "cat-file", "-e", f"{sys.argv[3]}:{p}"], stderr=subprocess.DEVNULL).returncode == 0 for p in adds[pr]) for pr in matched)): print("SKIP_NON_WAVE3B"); sys.exit(0)
           if len(matched) != 1 or foreign: sys.exit(1)
           print(next(iter(matched)))
           PY

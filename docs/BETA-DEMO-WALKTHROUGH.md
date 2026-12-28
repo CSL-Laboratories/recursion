@@ -107,16 +107,19 @@ With the GIL off, an unavailable Ed25519 backend gives
 `plugin_verification_unavailable`. An unsigned package fails signature
 enforcement with `signature_missing`. Both checks precede plugin execution.
 
-**Optional: source-checkout proof.** Switch back to **free-threaded CPython
-3.14t** with `cryptography>=43` from `[plugins]` at the root of a checkout
-for the signed plugin and MCP extension proof. On Linux and macOS, run the
-following command.
+Before continuing to step 3, switch back to your **free-threaded CPython
+3.14t** environment (on Windows, use `python3.14t` for all remaining Python
+commands). Step 3 passes `-X gil=0`, which standard-GIL Python builds reject.
+
+**Optional: source-checkout proof.** With `cryptography>=43` from `[plugins]`
+at the root of a checkout, run the signed plugin and MCP extension proof. On
+Linux and macOS, run the following command.
 
 ```bash
 python -X gil=0 -X utf8 -B tests/test_ext.py
 ```
 
-On Windows, use `python3.14t` here and for the remaining Python commands.
+On Windows, run the PowerShell equivalent.
 
 ```powershell
 python3.14t -X gil=0 -X utf8 -B tests/test_ext.py

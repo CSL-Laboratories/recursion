@@ -54,8 +54,11 @@ def check_seconds(value: float | None, name: str) -> None:
         raise ValueError(f"{name} must be None or a number of seconds from 0 to {MAX_WAIT_S}")
 
 
-def _size(event: dict) -> int:
-    return len(json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr))
+def _snapshot(event: dict) -> tuple[dict, int]:
+    """Detach the event from its caller using the same ASCII JSON we count."""
+
+    encoded = json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
+    return json.loads(encoded), len(encoded)
 
 
 class DiagnosticQueue:
@@ -86,27 +89,33 @@ class DiagnosticQueue:
     def offer(self, event: dict) -> bool:
         """Take one event without waiting; ``False`` when it was dropped (no room, closed, or ``log`` failed)."""
 
-        size = _size(event)
+        item = _snapshot(event)
         with self._cond:
             if self._failed or self._closing:
                 return False
-            if self._bytes and self._bytes + size > self._max_bytes:
-                self._dropped += 1
+            if not self._enqueue(item):
                 return False
-            self._take_dropped_count()
-            self._pending.append((event, size))
-            self._bytes += size
             self._cond.notify_all()
             return True
 
-    def _take_dropped_count(self) -> None:
-        """Under the lock: queue the count of events dropped since the last one taken, if any."""
+    def _enqueue(self, item: tuple[dict, int] | None, *, final: bool = False) -> bool:
+        """Under the lock, admit the drop notice and the event together or neither."""
 
+        size = item[1] if item is not None else 0
+        notice = None
         if self._dropped:
-            note = {"event": "diagnostics_dropped", "dropped": self._dropped}
-            self._pending.append((note, _size(note)))
-            self._bytes += self._pending[-1][1]
+            notice = _snapshot({"event": "diagnostics_dropped", "dropped": self._dropped})
+            size += notice[1]
+        if not final and self._bytes and self._bytes + size > self._max_bytes:
+            self._dropped += 1
+            return False
+        if notice is not None:
+            self._pending.append(notice)
             self._dropped = 0
+        if item is not None:
+            self._pending.append(item)
+        self._bytes += size
+        return True
 
     def _run(self) -> None:
         while True:
@@ -139,10 +148,7 @@ class DiagnosticQueue:
         self.start()  # a queue never started still delivers what it took
         with self._cond:
             if not self._closing and not self._failed:
-                self._take_dropped_count()
-                if last is not None:
-                    self._pending.append((last, _size(last)))
-                    self._bytes += self._pending[-1][1]
+                self._enqueue(_snapshot(last) if last is not None else None, final=True)
             self._closing = True
             self._cond.notify_all()
             return self._cond.wait_for(lambda: not self._pending, timeout)

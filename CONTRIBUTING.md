@@ -43,6 +43,12 @@ For the optional Rust crates in `native/`, see [native/README.md](native/README.
 
 - Branch from an up-to-date `master`. Never commit directly to `master` and
   never force-push a shared review branch.
+- Non-draft pull requests from human contributors currently require an
+  uppercase `CSL-N` Linear key (matching `CSL-[0-9]+`) in the branch name or
+  pull request title (`.github/workflows/pr-lint.yml`). If you do not have
+  Linear access, open a GitHub Issue or a **draft pull request** first; a
+  maintainer will create a linked Linear issue and share the `CSL-N` key to
+  add to your title before marking the pull request ready for review.
 - Keep documentation and workflow files pure 7-bit ASCII with LF line endings
   and no trailing whitespace.
 - Never commit secrets, real credentials, personal paths, or private data.
@@ -79,8 +85,8 @@ are not re-signed.
 
 ## Maintainer workflow
 
-Repository maintainers tracking work in the team issue tracker use branches
-named `csl-<N>-<slug>`, include `CSL-N` in pull request titles, and link
+Maintainers with direct Linear access branch as `csl-<N>-<slug>` (putting the
+uppercase `CSL-N` key in the pull request title so `pr-lint` passes) and link
 completed work with `Fixes CSL-N` in the pull request body. Extended maintainer
 governance and review-loop rules live in
 [docs/AGENT-GOVERNANCE.md](docs/AGENT-GOVERNANCE.md) (including

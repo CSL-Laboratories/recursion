@@ -50,7 +50,13 @@ def _body(doc: dict) -> bytes:
     return canonical_json(body)
 
 
+def _valid_key(key) -> bool:
+    return isinstance(key, (bytes, bytearray)) and len(key) > 0 and bool(bytes(key).strip())
+
+
 def sign(doc: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> dict:
+    if not _valid_key(key):
+        raise PlanError("signing_key")
     doc = {**doc, "signature": {"alg": SIGNATURE_ALG, "key_id": key_id}}
     mac = hmac.new(key, _body(doc), hashlib.sha256).hexdigest()
     return {**{k: v for k, v in doc.items() if k != "signature"},
@@ -58,7 +64,7 @@ def sign(doc: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> dict:
 
 
 def signature_ok(doc: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> bool:
-    if not isinstance(doc, dict):
+    if not _valid_key(key) or not isinstance(doc, dict):
         return False
     signature = doc.get("signature")
     if not isinstance(signature, dict) or sorted(signature) != ["alg", "key_id", "value"]:
@@ -212,7 +218,7 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
         try:
             if os.path.samestat(created, os.stat(path, follow_symlinks=False)):
                 os.unlink(path)
-        except FileNotFoundError:
+        except OSError:
             pass
         raise
     else:

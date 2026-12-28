@@ -9,6 +9,7 @@ no browser or terminal is driven, and the receipt's commit and times are fixed p
 from __future__ import annotations
 
 import json
+import sys
 
 from eval.competition import OFFLINE_FIXTURE_MARKER
 from eval.competition.adapters import FixtureAdapter, Observation, safe_relative, tool_write
@@ -82,8 +83,12 @@ def _store(env, receipt: dict) -> None:
 
 def tool_write_other(env, name: str, text: str) -> Observation:
     # Only run_check and finalize may change the synthetic check record.
-    target = env.workdir / safe_relative(name)
-    if target.exists() and target.samefile(env.workdir / RECEIPT_FILE):
+    rel = safe_relative(name)
+    if rel == RECEIPT_FILE or (sys.platform in ("win32", "darwin") and rel.casefold() == RECEIPT_FILE.casefold()):
+        return Observation(False, "read_only_receipt")
+    target = env.workdir / rel
+    receipt = env.workdir / RECEIPT_FILE
+    if target.exists() and receipt.exists() and target.samefile(receipt):
         return Observation(False, "read_only_receipt")
     return tool_write(env, name, text)
 

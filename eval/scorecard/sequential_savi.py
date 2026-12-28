@@ -134,6 +134,7 @@ class ErtcMonitor:
         self._null = delta_0 if mode == "paired" else p_0
         self._cap = c / (1 + delta_0 if mode == "paired" else p_0)
         self._threshold = 1 / alpha_roll
+        self._log_threshold = math.log(self._threshold) if math.isfinite(self._threshold) else -math.log(alpha_roll)
         self.n = self.sum_d = self._squares = 0
         self._wealth = self.e_value = 1.0
         self._offset = self.log_e = 0.0
@@ -144,11 +145,11 @@ class ErtcMonitor:
         return "ROLLBACK" if self.crossed else "CONTINUE"
 
     def update(self, x_c: int, x_b: int) -> float:
-        _require(self.mode == "paired" and x_c in (0, 1) and x_b in (0, 1))
+        _require(self.mode == "paired" and type(x_c) is int and type(x_b) is int and x_c in (0, 1) and x_b in (0, 1))
         return self._consume((x_c - x_b,), False)[0]
 
     def update_unpaired(self, x: int) -> float:
-        _require(self.mode == "unpaired" and x in (0, 1))
+        _require(self.mode == "unpaired" and type(x) is int and x in (0, 1))
         return self._consume((x,), False)[0]
 
     def consume_diffs(self, diffs: Sequence[int], *, stop_on_cross: bool = True) -> bool:
@@ -158,14 +159,16 @@ class ErtcMonitor:
     def _consume(self, diffs, stop):
         n, total, sq = self.n, self.sum_d, self._squares
         e, offset, crossed = self._wealth, self._offset, self.crossed
-        null, cap, threshold = self._null, self._cap, self._threshold
+        null, cap, threshold, log_threshold = self._null, self._cap, self._threshold, self._log_threshold
         if crossed and stop:
-            _require(all(d in (-1, 0, 1) for d in diffs))
+            _require(all(type(d) is int and d in (-1, 0, 1) for d in diffs))
             return self.e_value, True
         if null == 0 and cap <= 0.8 and stop and not offset and threshold < 1e150:
             # For n=1 the sole positive bet is capped at min(cap, 0.8).
             # Later v + mean^2 = sq/n, and ties never change wealth.
             for n, d in enumerate(diffs, n + 1):
+                if type(d) is not int:
+                    raise SaviError(E_SAVI_INVALID_INPUT)
                 if d == 0:
                     continue
                 if d != 1 and d != -1:
@@ -174,7 +177,7 @@ class ErtcMonitor:
                     bet = total / sq
                     bet = cap if bet > cap else bet
                     e *= 1.0 + bet if d == 1 else 1.0 - bet
-                    if e >= threshold and (not offset or math.log(e) + offset >= math.log(threshold)):
+                    if (e >= threshold) if not offset else (e > 0.0 and math.log(e) + offset >= log_threshold):
                         total, sq, crossed = total + d, sq + 1, True
                         break
                     if e < 1e-150 or e > 1e150:
@@ -182,7 +185,7 @@ class ErtcMonitor:
                 total, sq = total + d, sq + 1
             diffs = ()
         for d in diffs:
-            _require(d in (-1, 0, 1))
+            _require(type(d) is int and d in (-1, 0, 1))
             if n and (diff := total / n - null) > 0:
                 # Form the variance numerator in integer arithmetic to
                 # avoid cancellation on a constant stream near the null.
@@ -190,9 +193,9 @@ class ErtcMonitor:
                 bet = total / sq if n >= 2 and null == 0 else diff / (variance + diff * diff)
                 e *= 1 + min(bet, cap) * (d - null)
             n, total, sq = n + 1, total + d, sq + d * d
-            if e >= threshold:
-                crossed |= not offset or math.log(e) + offset >= math.log(threshold)
-                if crossed and stop:
+            if not crossed and ((e >= threshold) if not offset else (e > 0.0 and math.log(e) + offset >= log_threshold)):
+                crossed = True
+                if stop:
                     break
             if e > 1e150 or e < 1e-150:
                 offset, e = offset + math.log(e), 1.0

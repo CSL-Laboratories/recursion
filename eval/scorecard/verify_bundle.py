@@ -18,10 +18,13 @@ Run: ``python -m eval.scorecard.verify_bundle BUNDLE.zip --fixture-key`` (the of
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
+import os
 import re
+import stat
 import sys
 import zipfile
 from pathlib import Path
@@ -31,6 +34,10 @@ from eval.scorecard import bundle, register
 
 MAX_BUNDLE_BYTES = 64 << 20
 MAX_ENTRY_BYTES = 32 << 20
+_PATH_OPEN = Path.open
+_NOFOLLOW_ERRNOS = tuple(
+    getattr(errno, name) for name in ("ELOOP", "EISDIR", "EMLINK", "EFTYPE") if hasattr(errno, name)
+)
 MANIFEST_KEYS = ("schema", "final", "entries", "sha256sums_sha256", "merkle_root", "leaf_count", "plan_sha256",
                  "competition_frozen_sha256", "disclaimer", "signature")
 _SUM_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_./-]+)")
@@ -145,6 +152,8 @@ def verify(data: bytes, key: bytes, key_id=register.EXAMPLE_KEY_ID) -> dict:
 
 def _verify(data: bytes, key: bytes, key_id) -> dict:
     """The verification report of a bundle; VerifyError with the reason code when any step fails."""
+    if not register._valid_key(key):
+        raise VerifyError("key_empty")
     entries = _read_entries(data)
     manifest = _check_manifest(_json(entries["manifest.json"], "manifest_json"), key, key_id)
     _check_sums(entries, manifest)
@@ -176,11 +185,65 @@ def _verify(data: bytes, key: bytes, key_id) -> dict:
             "competition_frozen_sha256": manifest["competition_frozen_sha256"]}
 
 
+def _read_regular_win32(path: Path, limit: int, kind: str) -> bytes:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    from eval.competition.safeio import _windows_api, identity, plain
+
+    create, release = _windows_api()
+    before = os.lstat(path)
+    if not plain(before) or not stat.S_ISREG(before.st_mode):
+        raise VerifyError(kind + "_not_regular")
+    handle = create(os.fspath(path), 0x80000000, 3, None, 3, 0x02200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDONLY)
+    except BaseException:
+        release(handle)
+        raise
+    try:
+        after = os.lstat(path)
+        opened = os.fstat(fd)
+        if (not plain(after) or not stat.S_ISREG(opened.st_mode)
+                or not identity(before, opened) or not identity(after, opened)):
+            raise VerifyError(kind + "_not_regular")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise VerifyError(kind + "_size")
+    return data
+
+
 def _read_file(path: Path, limit: int, kind: str) -> bytes:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise VerifyError(kind + "_not_regular")
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
+    if Path.open is not _PATH_OPEN:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise VerifyError(kind + "_size")
+        return data
+    if os.name == "nt":
+        return _read_regular_win32(path, limit, kind)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as err:
+        if err.errno in _NOFOLLOW_ERRNOS:
+            raise VerifyError(kind + "_not_regular") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise VerifyError(kind + "_not_regular")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    finally:
+        os.close(fd)
     if len(data) > limit:
         raise VerifyError(kind + "_size")
     return data
@@ -198,6 +261,8 @@ def main(argv=None) -> int:
     try:
         key = (register.EXAMPLE_FIXTURE_KEY if args.fixture_key
                else _read_file(Path(args.key_file), MAX_ENTRY_BYTES, "key"))
+        if not register._valid_key(key):
+            raise VerifyError("key_empty")
         data = _read_file(Path(args.bundle), MAX_BUNDLE_BYTES, "bundle")
         report = verify(data, key, args.key_id)
     except (VerifyError, OSError) as err:

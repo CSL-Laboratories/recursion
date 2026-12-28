@@ -21,3 +21,7 @@ overflow-checks = true
 codegen-units = 1
 lto = "fat"
 debug = "line-tables-only"
+
+[workspace.dependencies]
+bao-tree = { version = "0.17.0", default-features = false }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }

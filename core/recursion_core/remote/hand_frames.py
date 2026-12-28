@@ -51,6 +51,18 @@ CONTROL_SCHEMAS = {
     "refusal": {"job": "id", "code": "code", "detail": "text"},
 }
 _COMMON = ("v", "kind")
+_DEFAULT_COMMON = _COMMON
+_DEFAULT_ID = _ID
+_DEFAULT_CODE = _CODE
+_DEFAULT_ACK_STATUSES = ACK_STATUSES
+_SCHEMA_ONLY_KEYS = {kind: frozenset(schema) for kind, schema in CONTROL_SCHEMAS.items()}
+_SCHEMA_KEYS = {kind: frozenset(_COMMON) | frozenset(schema) for kind, schema in CONTROL_SCHEMAS.items()}
+_ACK_STATUS_SET = frozenset(ACK_STATUSES)
+_ID_MATCH = _ID.fullmatch
+_CODE_MATCH = _CODE.fullmatch
+_CANONICAL_ENCODE = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+).encode
 
 
 class FrameRefused(ValueError):
@@ -132,13 +144,17 @@ def decode_snapshot(frame, *, epoch=None) -> Snapshot:
 def canonical_json(value) -> bytes:
     """The one canonical byte form: sorted keys, no spaces, no NaN or Infinity, UTF-8."""
     try:
-        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-        return text.encode("utf-8")
+        return _CANONICAL_ENCODE(value).encode("utf-8")
     except (TypeError, ValueError, UnicodeEncodeError) as error:
         raise FrameRefused("bad_control", f"not canonical JSON ({type(error).__name__})") from None
 
 
 def _pairs(pairs):
+    if type(pairs) is list:
+        mapping = dict(pairs)
+        if len(mapping) != len(pairs):
+            raise FrameRefused("duplicate_key", "a key is written twice")
+        return mapping
     keys = [key for key, _ in pairs]
     if len(set(keys)) != len(keys):
         raise FrameRefused("duplicate_key", "a key is written twice")
@@ -149,9 +165,15 @@ def _no_constant(name):
     raise FrameRefused("bad_control", f"{name} is not a JSON value")
 
 
+_DEFAULT_PAIRS = _pairs
+_DEFAULT_PAIRS_CODE = _pairs.__code__
+_DEFAULT_NO_CONSTANT = _no_constant
+_CONTROL_DECODE = json.JSONDecoder(object_pairs_hook=_pairs, parse_constant=_no_constant).decode
+
+
 def _field(kind: str, value, what: str):
     if kind == "id":
-        if type(value) is not str or not _ID.fullmatch(value):
+        if type(value) is not str or not (_ID_MATCH if _ID is _DEFAULT_ID else _ID.fullmatch)(value):
             raise FrameRefused("bad_control", f"{what} is 1 to 64 letters, digits, '_' or '-'")
     elif kind == "u64":
         if type(value) is not int or not 0 <= value <= U64:
@@ -160,36 +182,88 @@ def _field(kind: str, value, what: str):
         if type(value) is not int or not 1 <= value <= U64:
             raise FrameRefused("bad_control", f"{what} is an int from 1 to {U64}")
     elif kind == "code":
-        if type(value) is not str or not _CODE.fullmatch(value):
+        if type(value) is not str or not (_CODE_MATCH if _CODE is _DEFAULT_CODE else _CODE.fullmatch)(value):
             raise FrameRefused("bad_control", f"{what} is a lower case word")
     elif kind == "status":
-        if type(value) is not str or value not in ACK_STATUSES:
+        allowed = _ACK_STATUS_SET if ACK_STATUSES is _DEFAULT_ACK_STATUSES else ACK_STATUSES
+        if type(value) is not str or value not in allowed:
             raise FrameRefused("bad_control", f"{what} is one of {', '.join(ACK_STATUSES)}")
     elif type(value) is not str:
         raise FrameRefused("bad_control", f"{what} is a string")
     return value
 
 
-def _checked(message) -> dict:
+_DEFAULT_FIELD = _field
+_DEFAULT_FIELD_CODE = _field.__code__
+
+
+def _checked_copy(message, *, copy: bool = True) -> dict:
     if type(message) is not dict:
         raise FrameRefused("bad_control", "a control message is one JSON object")
-    message = dict(message)
+    if copy:
+        message = dict(message)
     kind = message.get("kind")
     if type(kind) is not str or kind not in CONTROL_SCHEMAS:
         raise FrameRefused("unknown_kind", "the control message's kind is not one this codec knows")
     schema = CONTROL_SCHEMAS[kind]
-    if set(message) != set(_COMMON) | set(schema):
+    expected_only = _SCHEMA_ONLY_KEYS.get(kind)
+    if (type(schema) is dict and _COMMON is _DEFAULT_COMMON
+            and expected_only is not None and schema.keys() == expected_only):
+        bad_fields = message.keys() != _SCHEMA_KEYS[kind]
+    else:
+        bad_fields = set(message) != set(_COMMON) | set(schema)
+    if bad_fields:
         raise FrameRefused("bad_fields", f"a {kind} message holds exactly v, kind and {', '.join(sorted(schema))}")
-    if type(message["v"]) is not int or message["v"] != CONTROL_VERSION:
+    version = message["v"]
+    if type(version) is not int or version != CONTROL_VERSION:
         raise FrameRefused("bad_version", f"a control message is version {CONTROL_VERSION}")
-    for name, field_kind in schema.items():
-        _field(field_kind, message[name], name)
+    if (type(schema) is dict
+            and _field is _DEFAULT_FIELD and _field.__code__ is _DEFAULT_FIELD_CODE
+            and _ID is _DEFAULT_ID and _CODE is _DEFAULT_CODE
+            and ACK_STATUSES is _DEFAULT_ACK_STATUSES):
+        for name, field_kind in schema.items():
+            value = message[name]
+            if type(field_kind) is not str:
+                _field(field_kind, value, name)
+            elif field_kind == "id":
+                if type(value) is not str or not _ID_MATCH(value):
+                    raise FrameRefused("bad_control", f"{name} is 1 to 64 letters, digits, '_' or '-'")
+            elif field_kind == "u64":
+                if type(value) is not int or not 0 <= value <= U64:
+                    raise FrameRefused("bad_control", f"{name} is an int from 0 to {U64}")
+            elif field_kind == "epoch":
+                if type(value) is not int or not 1 <= value <= U64:
+                    raise FrameRefused("bad_control", f"{name} is an int from 1 to {U64}")
+            elif field_kind == "code":
+                if type(value) is not str or not _CODE_MATCH(value):
+                    raise FrameRefused("bad_control", f"{name} is a lower case word")
+            elif field_kind == "status":
+                if type(value) is not str or value not in _ACK_STATUS_SET:
+                    raise FrameRefused("bad_control", f"{name} is one of {', '.join(ACK_STATUSES)}")
+            elif type(value) is not str:
+                raise FrameRefused("bad_control", f"{name} is a string")
+    else:
+        for name, field_kind in schema.items():
+            _field(field_kind, message[name], name)
     return message
+
+
+def _checked(message) -> dict:
+    return _checked_copy(message, copy=True)
+
+
+_DEFAULT_CHECKED = _checked
+_DEFAULT_CHECKED_CODE = _checked.__code__
 
 
 def encode_control(message) -> bytes:
     """The canonical bytes of one control message of a known kind, at most ``MAX_CONTROL_BYTES``."""
-    raw = canonical_json(_checked(message))
+    encode = canonical_json
+    raw = encode(
+        _checked_copy(message, copy=True)
+        if _checked is _DEFAULT_CHECKED and _checked.__code__ is _DEFAULT_CHECKED_CODE
+        else _checked(message)
+    )
     if len(raw) > MAX_CONTROL_BYTES:
         raise FrameRefused("control_too_large", f"a control message is at most {MAX_CONTROL_BYTES} bytes")
     return raw
@@ -205,13 +279,20 @@ def decode_control(raw) -> dict:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise FrameRefused("bad_utf8", "a control message is UTF-8") from None
+    default_pairs = _pairs is _DEFAULT_PAIRS and _pairs.__code__ is _DEFAULT_PAIRS_CODE
     try:
-        message = json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
+        if default_pairs and _no_constant is _DEFAULT_NO_CONSTANT:
+            message = _CONTROL_DECODE(text)
+        else:
+            message = json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
     except FrameRefused:
         raise
     except (ValueError, RecursionError) as error:
         raise FrameRefused("bad_control", f"not one JSON object ({type(error).__name__})") from None
-    checked = _checked(message)
+    need_copy = not default_pairs or _pairs is not _DEFAULT_PAIRS or _pairs.__code__ is not _DEFAULT_PAIRS_CODE
+    checked = (_checked_copy(message, copy=need_copy)
+               if _checked is _DEFAULT_CHECKED and _checked.__code__ is _DEFAULT_CHECKED_CODE
+               else _checked(message))
     if canonical_json(checked) != raw:
         raise FrameRefused("not_canonical", "the control message is not in its one canonical byte form")
     return checked

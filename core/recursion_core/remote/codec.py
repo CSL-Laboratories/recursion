@@ -55,6 +55,122 @@ NOT_ADMITTED_MESSAGE: Message = decode_body(NOT_ADMITTED_FRAME[HEADER.size:])
 
 # A JSON escape in the range \uD800-\uDFFF, as the socket's own reader looks for it (framing.decode_body).
 _SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F]")
+_DEFAULT_ENCODE_FRAME = encode_frame
+_DEFAULT_ENCODE_FRAME_CODE = encode_frame.__code__
+_FRAME_JSON_ENCODE = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode
+_NONE_TYPE = type(None)
+_DEFAULT_RELAY_LAYER = RELAY_LAYER
+_DEFAULT_MAX_FRAME_BYTES = MAX_FRAME_BYTES
+_ERROR_BASE_KEYS = ("code", "layer", "delivered")
+_ERROR_RESERVED_TUPLE = ("code", "layer", "delivered", "detail")
+_ERROR_RESERVED_KEYS = frozenset(_ERROR_RESERVED_TUPLE)
+_UINT32_MAX = 0xFFFFFFFF
+# 2**2000 has 603 decimal digits, safely below CPython's 640-digit minimum int_max_str_digits threshold.
+_MAX_FAST_INT_BITS = 2000
+_MAX_FAST_ASCII_ID_LEN = 65536
+
+
+def _encode_frame_bytes(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
+    """Encode one frame using the module-level JSON encoder when ``encode_frame`` is unpatched."""
+    if encode_frame is not _DEFAULT_ENCODE_FRAME or encode_frame.__code__ is not _DEFAULT_ENCODE_FRAME_CODE:
+        return encode_frame(message, max_bytes=max_bytes)
+    if not isinstance(message, dict):
+        raise FrameError("frame_not_object")
+    try:
+        body = _FRAME_JSON_ENCODE(message).encode("utf-8")
+    except RecursionError:
+        raise FrameError("frame_too_deep") from None
+    if len(body) > max_bytes:
+        raise FrameError("frame_too_large")
+    return HEADER.pack(len(body)) + body
+
+
+def _fits_frame(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> bool:
+    """True when ``message`` encodes into a valid frame of at most ``max_bytes`` body bytes."""
+    if (encode_frame is not _DEFAULT_ENCODE_FRAME
+            or encode_frame.__code__ is not _DEFAULT_ENCODE_FRAME_CODE
+            or frame_refusal is not _DEFAULT_FRAME_REFUSAL
+            or frame_refusal.__code__ is not _DEFAULT_FRAME_REFUSAL_CODE):
+        return frame_refusal(message, max_bytes=max_bytes) is None
+    if not isinstance(message, dict):
+        return False
+    try:
+        body = _FRAME_JSON_ENCODE(message).encode("utf-8")
+    except (RecursionError, ValueError, TypeError):
+        return False
+    if type(max_bytes) is int and max_bytes <= _UINT32_MAX:
+        return len(body) <= max_bytes
+    try:
+        if len(body) > max_bytes:
+            return False
+        HEADER.pack(len(body))
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def _fast_id_bound(value: object) -> int:
+    """Upper bound on JSON-encoded byte length for a guaranteed-encodable ``id``, or ``-1`` for slow path."""
+    if value is None or type(value) is bool:
+        return 5
+    value_type = type(value)
+    if value_type is int and value.bit_length() <= _MAX_FAST_INT_BITS:
+        return 610
+    if value_type is str and len(value) <= _MAX_FAST_ASCII_ID_LEN and value.isascii():
+        return len(value) * 6 + 2
+    return -1
+
+
+def _is_plain_scalar(value: object) -> bool:
+    """True for exact built-in JSON scalars without hashing arbitrary metaclasses."""
+    t = type(value)
+    return t is str or t is int or t is _NONE_TYPE or t is bool or t is float
+
+
+def _default_frame_refusal_cap_ok() -> bool:
+    """True when ``frame_refusal`` retains its default built-in ``MAX_FRAME_BYTES`` cap."""
+    kw = frame_refusal.__kwdefaults__
+    return (type(kw) is dict and len(kw) == 1 and "max_bytes" in kw
+            and type(kw["max_bytes"]) is int and type(MAX_FRAME_BYTES) is int
+            and kw["max_bytes"] == _DEFAULT_MAX_FRAME_BYTES
+            and MAX_FRAME_BYTES == _DEFAULT_MAX_FRAME_BYTES)
+
+
+def _is_plain_fitted_reply(reply: object) -> bool:
+    """True when ``reply`` holds only exact built-in JSON containers/scalars (no custom callbacks)."""
+    if type(reply) is not dict:
+        return False
+    stack: list[object] = [reply]
+    budget = 64
+    while stack:
+        cur = stack.pop()
+        if type(cur) is dict:
+            budget -= len(cur)
+            if budget < 0:
+                return False
+            for k, v in cur.items():
+                if type(k) is not str:
+                    return False
+                vt = type(v)
+                if vt is str or vt is int or vt is _NONE_TYPE or vt is bool or vt is float:
+                    continue
+                if vt is dict or vt is list:
+                    stack.append(v)
+                else:
+                    return False
+        else:
+            budget -= len(cur)
+            if budget < 0:
+                return False
+            for v in cur:
+                vt = type(v)
+                if vt is str or vt is int or vt is _NONE_TYPE or vt is bool or vt is float:
+                    continue
+                if vt is dict or vt is list:
+                    stack.append(v)
+                else:
+                    return False
+    return True
 
 
 class RefusedFrame(dict):
@@ -181,7 +297,7 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
 
 def write_message(stream: BinaryIO, message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> None:
     """Write one frame and flush. Encoding fails before a byte is written (``FrameError``)."""
-    data = memoryview(encode_frame(message, max_bytes=max_bytes))
+    data = memoryview(_encode_frame_bytes(message, max_bytes=max_bytes))
     while data:
         written = stream.write(data)
         if written is None or written <= 0:
@@ -199,7 +315,19 @@ def frame_refusal(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> str 
     or Infinity. Such a frame was readable and cannot be forwarded: it is refused before anything is sent.
     """
     try:
-        encode_frame(message, max_bytes=max_bytes)
+        if encode_frame is not _DEFAULT_ENCODE_FRAME or encode_frame.__code__ is not _DEFAULT_ENCODE_FRAME_CODE:
+            encode_frame(message, max_bytes=max_bytes)
+        else:
+            if not isinstance(message, dict):
+                raise FrameError("frame_not_object")
+            try:
+                body = _FRAME_JSON_ENCODE(message).encode("utf-8")
+            except RecursionError:
+                raise FrameError("frame_too_deep") from None
+            if len(body) > max_bytes:
+                raise FrameError("frame_too_large")
+            if not (type(max_bytes) is int and max_bytes <= _UINT32_MAX):
+                HEADER.pack(len(body))
     except FrameError as exc:
         return str(exc)
     except (ValueError, TypeError) as exc:
@@ -207,8 +335,27 @@ def frame_refusal(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> str 
     return None
 
 
+_DEFAULT_FRAME_REFUSAL = frame_refusal
+_DEFAULT_FRAME_REFUSAL_CODE = frame_refusal.__code__
+
+
 def copyable_id(request: object) -> tuple[bool, Any]:
     """``(True, id)`` when the request carries an ``id`` that can be framed again, else ``(False, None)``."""
+    if (type(request) is dict
+            and encode_frame is _DEFAULT_ENCODE_FRAME
+            and encode_frame.__code__ is _DEFAULT_ENCODE_FRAME_CODE
+            and frame_refusal is _DEFAULT_FRAME_REFUSAL
+            and frame_refusal.__code__ is _DEFAULT_FRAME_REFUSAL_CODE
+            and _default_frame_refusal_cap_ok()):
+        if "id" not in request:
+            return False, None
+        value = request["id"]
+        if _fast_id_bound(value) >= 0:
+            return True, value
+        if _is_plain_scalar(value):
+            if frame_refusal({"id": value}) is not None:
+                return False, None
+            return True, value
     if not isinstance(request, dict) or "id" not in request:
         return False, None
     if frame_refusal({"id": request["id"]}) is not None:
@@ -216,9 +363,25 @@ def copyable_id(request: object) -> tuple[bool, Any]:
     return True, request["id"]
 
 
+_DEFAULT_COPYABLE_ID = copyable_id
+_DEFAULT_COPYABLE_ID_CODE = copyable_id.__code__
+
+
 def ascii_text(text: str, limit: int = 200) -> str:
     """Text the relay writes into its own frames: ASCII, other characters escaped, at most ``limit`` long."""
+    if type(text) is str and type(limit) is int:
+        if limit >= 0:
+            head = text[:limit]
+            if head.isascii():
+                return head
+            return head.encode("ascii", "backslashreplace").decode("ascii")[:limit]
+        if text.isascii():
+            return text[:limit]
     return text.encode("ascii", "backslashreplace").decode("ascii")[:limit]
+
+
+_DEFAULT_ASCII_TEXT = ascii_text
+_DEFAULT_ASCII_TEXT_CODE = ascii_text.__code__
 
 
 # The word an error's detail ends with when the relay left the request's id out so that its answer fits a frame.
@@ -239,13 +402,63 @@ def relay_error(code: str, *, delivered: bool | str, detail: str | None = None,
     """
     if not _is_delivered_value(delivered):
         raise ValueError(f"delivered must be one of {DELIVERED_VALUES!r}")
-    error: dict[str, Any] = {"code": code, "layer": RELAY_LAYER, "delivered": delivered}
+    layer = RELAY_LAYER
+    error: dict[str, Any] = {"code": code, "layer": layer, "delivered": delivered}
+    exact_delivered = delivered is False or delivered is True or (type(delivered) is str and delivered == "unknown")
+    int_cap = type(max_bytes) is int and 0 <= max_bytes <= _UINT32_MAX
+    fast_ok = (exact_delivered and int_cap
+               and type(layer) is str and layer == _DEFAULT_RELAY_LAYER
+               and type(code) is str and len(code) <= 256 and code.isascii())
+    bound = 96 + len(code) * 6 if fast_ok else 0
     if detail:
-        error["detail"] = ascii_text(detail)
-    for name, value in (fields or {}).items():
-        if name not in ("code", "layer", "delivered", "detail"):
-            error[name] = ascii_text(str(value), 64)
+        clean_detail = ascii_text(detail)
+        error["detail"] = clean_detail
+        if fast_ok:
+            if type(clean_detail) is str and clean_detail.isascii():
+                bound += len(clean_detail) * 6
+            else:
+                fast_ok = False
+    if fields:
+        for name, value in fields.items():
+            if (name not in _ERROR_RESERVED_KEYS if type(name) is str
+                    else name not in _ERROR_RESERVED_TUPLE):
+                clean_val = ascii_text(str(value), 64)
+                error[name] = clean_val
+                if fast_ok:
+                    if type(name) is str and name.isascii() and type(clean_val) is str and clean_val.isascii():
+                        bound += (len(name) + len(clean_val)) * 6 + 6
+                    else:
+                        fast_ok = False
     reply: Message = {"ok": False, "error": error}
+    default_hooks = (
+        encode_frame is _DEFAULT_ENCODE_FRAME
+        and encode_frame.__code__ is _DEFAULT_ENCODE_FRAME_CODE
+        and frame_refusal is _DEFAULT_FRAME_REFUSAL
+        and frame_refusal.__code__ is _DEFAULT_FRAME_REFUSAL_CODE
+        and _default_frame_refusal_cap_ok()
+        and copyable_id is _DEFAULT_COPYABLE_ID
+        and copyable_id.__code__ is _DEFAULT_COPYABLE_ID_CODE
+        and without_id is _DEFAULT_WITHOUT_ID
+        and without_id.__code__ is _DEFAULT_WITHOUT_ID_CODE
+    )
+    if default_hooks and type(request) is dict and "id" in request:
+        value = request["id"]
+        if _is_plain_scalar(value):
+            id_bound = _fast_id_bound(value)
+            if (fast_ok
+                    and ascii_text is _DEFAULT_ASCII_TEXT
+                    and ascii_text.__code__ is _DEFAULT_ASCII_TEXT_CODE
+                    and id_bound >= 0 and bound + id_bound <= max_bytes
+                    and bound + id_bound <= MAX_FRAME_BYTES):
+                reply["id"] = value
+                return reply
+            if type(max_bytes) is int and max_bytes <= MAX_FRAME_BYTES:
+                if id_bound < 0 and frame_refusal({"id": value}) is not None:
+                    return reply
+                reply["id"] = value
+                if _fits_frame(reply, max_bytes=max_bytes):
+                    return reply
+                return without_id(reply)
     has_id, value = copyable_id(request)
     if has_id:
         if frame_refusal({**reply, "id": value}, max_bytes=max_bytes) is not None:
@@ -268,6 +481,10 @@ def without_id(reply: Message) -> Message:
     return shorter
 
 
+_DEFAULT_WITHOUT_ID = without_id
+_DEFAULT_WITHOUT_ID_CODE = without_id.__code__
+
+
 def fitted(reply: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> Message | None:
     """``reply`` as it can be written in a frame of at most ``max_bytes``, or ``None`` when it cannot.
 
@@ -275,15 +492,46 @@ def fitted(reply: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> Message | Non
     else without its id (``without_id``), else without the named fields it adds, else with only its code,
     layer and delivered word. Any other reply is written as it is or not at all (``None``).
     """
+    if (type(max_bytes) is int
+            and type(RELAY_LAYER) is str
+            and encode_frame is _DEFAULT_ENCODE_FRAME
+            and encode_frame.__code__ is _DEFAULT_ENCODE_FRAME_CODE
+            and frame_refusal is _DEFAULT_FRAME_REFUSAL
+            and frame_refusal.__code__ is _DEFAULT_FRAME_REFUSAL_CODE
+            and without_id is _DEFAULT_WITHOUT_ID
+            and without_id.__code__ is _DEFAULT_WITHOUT_ID_CODE
+            and relay_error_of is _DEFAULT_RELAY_ERROR_OF
+            and relay_error_of.__code__ is _DEFAULT_RELAY_ERROR_OF_CODE
+            and _is_delivered_value is _DEFAULT_IS_DELIVERED_VALUE
+            and _is_delivered_value.__code__ is _DEFAULT_IS_DELIVERED_VALUE_CODE
+            and _is_plain_fitted_reply(reply)):
+        if _fits_frame(reply, max_bytes=max_bytes):
+            return reply
+        error = relay_error_of(reply)
+        if error is None:
+            return None
+        shorter = without_id(reply) if "id" in reply else reply
+        if _fits_frame(shorter, max_bytes=max_bytes):
+            return shorter
+        kept = {key: value for key, value in shorter["error"].items()
+                if (key in _ERROR_RESERVED_KEYS if type(key) is str
+                    else key in _ERROR_RESERVED_TUPLE)}
+        candidate: Message = {"ok": False, "error": kept}
+        if _fits_frame(candidate, max_bytes=max_bytes):
+            return candidate
+        minimal: Message = {"ok": False, "error": {key: error[key] for key in _ERROR_BASE_KEYS}}
+        if _fits_frame(minimal, max_bytes=max_bytes):
+            return minimal
+        return None
     candidates = [reply]
     error = relay_error_of(reply)
     if error is not None:
         shorter = without_id(reply) if "id" in reply else reply
         candidates.append(shorter)
         kept = {key: value for key, value in shorter["error"].items()
-                if key in ("code", "layer", "delivered", "detail")}
+                if key in _ERROR_RESERVED_TUPLE}
         candidates.append({"ok": False, "error": kept})
-        candidates.append({"ok": False, "error": {key: error[key] for key in ("code", "layer", "delivered")}})
+        candidates.append({"ok": False, "error": {key: error[key] for key in _ERROR_BASE_KEYS}})
     for candidate in candidates:
         if frame_refusal(candidate, max_bytes=max_bytes) is None:
             return candidate
@@ -302,9 +550,17 @@ def relay_error_of(reply: Message) -> dict[str, Any] | None:
     return error if _is_delivered_value(error.get("delivered")) else None
 
 
+_DEFAULT_RELAY_ERROR_OF = relay_error_of
+_DEFAULT_RELAY_ERROR_OF_CODE = relay_error_of.__code__
+
+
 def _is_delivered_value(value: object) -> bool:
     # bool is a subclass of int: compare by identity, so that 0 and 1 are not read as False and True.
     return value is False or value is True or value == "unknown"
+
+
+_DEFAULT_IS_DELIVERED_VALUE = _is_delivered_value
+_DEFAULT_IS_DELIVERED_VALUE_CODE = _is_delivered_value.__code__
 
 
 def daemon_reply(reply: Message) -> Message:

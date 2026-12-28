@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import re
+import subprocess
 import sys
 import tomllib
 import unittest
@@ -94,12 +95,14 @@ class NativeCompanionMetadataTests(unittest.TestCase):
 
     def test_legal_files_readme_and_lf_gitattributes(self) -> None:
         for name in ("LICENSE", "NOTICE"):
-            root_bytes = (REPO / name).read_bytes()
+            # Root legal files are not pinned to LF in .gitattributes; normalize
+            # CRLF checkouts while still asserting pinned LF on native/ copies.
+            root_bytes = (REPO / name).read_bytes().replace(b"\r\n", b"\n")
             native_path = NATIVE / name
             self.assertTrue(native_path.is_file() and not native_path.is_symlink(), name)
             native_bytes = native_path.read_bytes()
-            self.assertEqual(native_bytes, root_bytes, f"native/{name} must match root {name}")
             self.assertTrue(native_bytes.isascii() and b"\r" not in native_bytes and native_bytes.endswith(b"\n"))
+            self.assertEqual(native_bytes, root_bytes, f"native/{name} must match root {name}")
             if name == "LICENSE":
                 self.assertEqual(hashlib.sha256(native_bytes).hexdigest(), APACHE_2_0_SHA256)
 
@@ -115,8 +118,20 @@ class NativeCompanionMetadataTests(unittest.TestCase):
             self.assertRegex(gitattrs, rf"(?m)^{re.escape(rel)}\s+text\s+eol=lf$")
 
     def test_dsse_policy_pae_routes_through_rfc8785_jcs_within_caps(self) -> None:
-        raw = DSSE_RS.read_bytes()
+        # Normalize CRLF checkouts on Windows (core.autocrlf=true) while still
+        # rejecting bare CR and verifying the committed git blob uses LF.
+        raw = DSSE_RS.read_bytes().replace(b"\r\n", b"\n")
         self.assertTrue(raw.isascii() and b"\r" not in raw and raw.endswith(b"\n"))
+        if (REPO / ".git").exists():
+            try:
+                blob = subprocess.check_output(
+                    ["git", "-C", str(REPO), "show", "HEAD:native/crates/csl-crypto-jcs/src/dsse_multisig.rs"],
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                blob = None
+            if blob is not None:
+                self.assertTrue(blob.isascii() and b"\r" not in blob and blob.endswith(b"\n"))
         lines = raw.splitlines()
         self.assertLessEqual(len(lines), 800)
 

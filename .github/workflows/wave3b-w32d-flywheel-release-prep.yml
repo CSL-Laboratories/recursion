@@ -198,7 +198,7 @@ jobs:
           (cd eval && sha256sum -c --strict --quiet FROZEN.sha256) || fail "E_W3B_FROZEN_EVAL_HASH"
           # 6. Entry 533 fence: no governance rollout content rides on Wave 3B code PRs.
           if git diff "$BASE"...HEAD -- . ':(exclude).github/workflows/wave3b-*.yml' \
-             | grep -nE '^\+.*(liaison-alignment|Meta-Governor|Layer-0 rollout)'; then
+             | grep -nE '^\+.*(liaison[-]alignment|Meta[-]Governor|Layer-0[ ]rollout)'; then
             fail "E_W3B_ENTRY533_FENCE: governance rollout tokens in code diff"
           fi
           # 7. Human-gated release lock. Never import candidate release files.
@@ -488,7 +488,7 @@ jobs:
           PY
           if [[ ! -s "$RUNNER_TEMP/w32d-paths" ]]; then exit 0; fi
           git diff "$diff" -- . ':(exclude).github/workflows/wave3b-*.yml' > "$RUNNER_TEMP/patch"
-          if grep -nE '^\+.*(liaison-alignment|Meta-Governor|Layer-0 rollout)' "$RUNNER_TEMP/patch"; then
+          if grep -nE '^\+.*(liaison[-]alignment|Meta[-]Governor|Layer-0[ ]rollout)' "$RUNNER_TEMP/patch"; then
             exit 1
           fi
           python tools/check_public_scope.py

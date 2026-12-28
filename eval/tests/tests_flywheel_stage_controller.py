@@ -11,11 +11,11 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from recursion_core.plugin_security import _native_dispatch
-from recursion_core.plugin_security.canonical import canonical
 from eval.flywheel import stage_controller as stage
 from eval.flywheel import zdr_safety_merge as safety
 from eval.scorecard import sequential_savi
+from recursion_core.plugin_security import _native_dispatch
+from recursion_core.plugin_security.canonical import canonical
 
 
 def _trace(**changes):

@@ -8,11 +8,22 @@ from dataclasses import dataclass, fields
 import hashlib
 import json
 import math
+from pathlib import Path
 import struct
+import sys
 import threading
 
-from recursion_core.plugin_security import _native_dispatch
-from recursion_core.plugin_security.canonical import canonical
+try:
+    from recursion_core.plugin_security import _native_dispatch
+    from recursion_core.plugin_security.canonical import canonical
+except ModuleNotFoundError as _exc:
+    _core = Path(__file__).resolve().parents[2] / "core"
+    if _exc.name != "recursion_core" or not _core.is_dir():
+        raise
+    if str(_core) not in sys.path:
+        sys.path.insert(0, str(_core))
+    from recursion_core.plugin_security import _native_dispatch
+    from recursion_core.plugin_security.canonical import canonical
 from .zdr_safety_merge import ZdrSafetyError, _guard, validate_anchor_replay
 
 E_FLYWHEEL_HARNESS_MISMATCH = "E_FLYWHEEL_HARNESS_MISMATCH"

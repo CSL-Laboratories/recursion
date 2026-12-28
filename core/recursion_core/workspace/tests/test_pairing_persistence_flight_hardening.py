@@ -12,12 +12,18 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from recursion_core.events import turnlog
 from recursion_core.hostos import persistence as host
 from recursion_core.remote import pairing as pair
 from recursion_core.vfs.capture import snapshot_from_files
 from recursion_core.vfs.overlay import Mount, StaleGeneration, View
 from recursion_core.win32.fake import RecordingFake
 from recursion_core.workspace import flight_recorder as flight
+
+_NEED_LOCK = unittest.skipIf(
+    turnlog.fcntl is None and turnlog.msvcrt is None,
+    "needs POSIX fcntl or Windows msvcrt file locking",
+)
 
 
 class UnhashableText(str):
@@ -435,6 +441,7 @@ class FlightTests(unittest.TestCase):
                 self.assertEqual(rec.stats().ssd_bytes_written_today, 199999)
                 self.assertEqual(flight.persist.load_dwpd_ledger(rec.turnlog_path, 0), 199999)
 
+    @_NEED_LOCK
     def test_preexisting_recorder_adds_to_durable_spend(self):
         with tempfile.TemporaryDirectory() as folder:
             with flight.CausalFlightRecorder(turnlog_dir=folder, clock=lambda: 1) as rec:
@@ -445,6 +452,7 @@ class FlightTests(unittest.TestCase):
                 self.assertEqual(rec.stats().ssd_bytes_written_today, expected)
                 self.assertEqual(flight.persist.load_dwpd_ledger(rec.turnlog_path, 0), expected)
 
+    @_NEED_LOCK
     def test_two_recorders_share_durable_total_after_writer_handoff(self):
         with tempfile.TemporaryDirectory() as folder:
             def make_recorder():

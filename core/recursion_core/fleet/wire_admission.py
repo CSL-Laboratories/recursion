@@ -22,31 +22,20 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from recursion_core.approvals.effect_card import EffectApproval
 
-E_WIRE_FINGERPRINT = "E_WIRE_FINGERPRINT"
-E_WIRE_VERSION = "E_WIRE_VERSION"
-E_WIRE_HANDSHAKE = "E_WIRE_HANDSHAKE"
-E_WIRE_SCHEMA_EPOCH = "E_WIRE_SCHEMA_EPOCH"
-E_WIRE_ADMISSION = "E_WIRE_ADMISSION"
-E_WIRE_NOT_ADMITTED = "E_WIRE_NOT_ADMITTED"
-E_WIRE_CROSSOVER = "E_WIRE_CROSSOVER"
-E_WIRE_BACKPRESSURE = "E_WIRE_BACKPRESSURE"
-E_WIRE_NO_TERMINAL_FRAME = "E_WIRE_NO_TERMINAL_FRAME"
-E_WIRE_EXIT_AFTER_TERMINAL = "E_WIRE_EXIT_AFTER_TERMINAL"
-E_WIRE_REMOVED_SURFACE = "E_WIRE_REMOVED_SURFACE"
-E_WIRE_FENCE_PATH = "E_WIRE_FENCE_PATH"
-MAX_FRAME_BYTES = 1_048_576
-Q_MAX = 64
-T_MAX = 8
-EFFECT_CARD_SCHEMA = "csl.effect-card/v1"
-CAUSAL_RING_SCHEMA = "csl.causal-ring/v2"
+E_WIRE_FINGERPRINT, E_WIRE_VERSION = "E_WIRE_FINGERPRINT", "E_WIRE_VERSION"
+E_WIRE_HANDSHAKE, E_WIRE_SCHEMA_EPOCH = "E_WIRE_HANDSHAKE", "E_WIRE_SCHEMA_EPOCH"
+E_WIRE_ADMISSION, E_WIRE_NOT_ADMITTED = "E_WIRE_ADMISSION", "E_WIRE_NOT_ADMITTED"
+E_WIRE_CROSSOVER, E_WIRE_BACKPRESSURE = "E_WIRE_CROSSOVER", "E_WIRE_BACKPRESSURE"
+E_WIRE_NO_TERMINAL_FRAME, E_WIRE_EXIT_AFTER_TERMINAL = "E_WIRE_NO_TERMINAL_FRAME", "E_WIRE_EXIT_AFTER_TERMINAL"
+E_WIRE_REMOVED_SURFACE, E_WIRE_FENCE_PATH = "E_WIRE_REMOVED_SURFACE", "E_WIRE_FENCE_PATH"
+MAX_FRAME_BYTES, Q_MAX, T_MAX = 1_048_576, 64, 8
+EFFECT_CARD_SCHEMA, CAUSAL_RING_SCHEMA = "csl.effect-card/v1", "csl.causal-ring/v2"
 SAVI_DECISION_SCHEMA = "csl.savi-decision/v1"
 ADMITTED_WIRE_SCHEMAS = frozenset({EFFECT_CARD_SCHEMA, CAUSAL_RING_SCHEMA})
 CODEX_TERMINAL = "turn/completed"
 CODEX_APPROVALS = {
-    "execCommandApproval": ("command.exec", "approved", "denied"),
-    "applyPatchApproval": ("file.patch", "approved", "denied"),
-    "item/commandExecution/requestApproval": ("command.exec", "accept", "decline"),
-    "item/fileChange/requestApproval": ("file.patch", "accept", "decline"),
+    "execCommandApproval": ("command.exec", "approved", "denied"), "applyPatchApproval": ("file.patch", "approved", "denied"),
+    "item/commandExecution/requestApproval": ("command.exec", "accept", "decline"), "item/fileChange/requestApproval": ("file.patch", "accept", "decline"),
 }
 
 
@@ -143,19 +132,15 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
     public = base64.urlsafe_b64encode(key.public_key().public_bytes_raw()).decode().rstrip("=")
     proposer = dict(principal_id="agent:wire", principal_kind="agent", key_alg="ed25519", pubkey_b64u=public)
     cid = str(int.from_bytes(os.urandom(8), "big"))
-    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None,
-                tool=action, cwd=None, input=params)
+    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None, tool=action, cwd=None, input=params)
     digest = effect_card.bound_call_digest("engine_tool", call)
+    target = dict(kind="file" if gate_kind == "filesystem" else "process", ref=target_ref or adapter_name)
+    prose = dict(policy="collapsed", line_count=0, lines=[], digest="sha256:" + hashlib.sha256(b"[]").hexdigest())
+    bound = binding or dict(session_id=cid, branch_id="0", epoch_id="0", fork_nonce=os.urandom(16).hex(), verdict_binding_digest=digest)
     card = dict(schema=EFFECT_CARD_SCHEMA, canon=effect_card.CANON_PROFILE, proposer=proposer, card_id=cid,
                 issued_at_ms=time.time_ns() // 1_000_000 if issued_at_ms is None else issued_at_ms,
-                effect=dict(action=action, target=dict(kind="file" if gate_kind == "filesystem" else "process",
-                                                       ref=target_ref or adapter_name),
-                            params=params, call_digest=digest, reversible=False),
-                gate=dict(kind=gate_kind, risk="high"), plan_assumptions=[],
-                prose=dict(policy="collapsed", line_count=0, lines=[],
-                           digest="sha256:" + hashlib.sha256(b"[]").hexdigest()),
-                binding=binding or dict(session_id=cid, branch_id="0", epoch_id="0",
-                                        fork_nonce=os.urandom(16).hex(), verdict_binding_digest=digest))
+                effect=dict(action=action, target=target, params=params, call_digest=digest, reversible=False),
+                gate=dict(kind=gate_kind, risk="high"), plan_assumptions=[], prose=prose, binding=bound)
     raw = effect_card.sign_card(card, key)
     verified = effect_card.verify(raw, expected_call_digest=digest, trusted_proposers={"agent:wire": ("ed25519", public)})
     return json.loads(verified.canonical)
@@ -163,25 +148,20 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
 
 def record_wire_telemetry(plane, table="pa_event", **fields):
     from recursion_core.events import split_plane
-    if isinstance(plane, split_plane.PlaneAWriteHandle):
-        return plane.record(table, **fields)
-    return plane.record_telemetry(table, **fields)
+    return plane.record(table, **fields) if isinstance(plane, split_plane.PlaneAWriteHandle) else plane.record_telemetry(table, **fields)
 
 
 def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
     from recursion_core.hostos import preexec_seam
     from recursion_core.win32 import lpac_pool
-    if (not slot.slot_id or isinstance(argv, (str, bytes))
-            or lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
-        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
+    bad = not slot.slot_id or isinstance(argv, (str, bytes)) or (lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE)
     try:
-        argv, pass_fds = tuple(argv), tuple(pass_fds)
+        argv, pass_fds = (() if bad else tuple(argv)), (() if bad else tuple(pass_fds))
     except TypeError as exc:
         raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot") from exc
-    if not argv or any(type(fd) is not int or fd < 0 for fd in pass_fds):
+    if bad or not argv or any(type(fd) is not int or fd < 0 for fd in pass_fds):
         raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
-    return preexec_seam.TrampolineSpec(argv[0], argv, preexec_seam.scrub_env(slot.env or {}),
-                                        keep_fds=(0, 1, 2, *pass_fds))
+    return preexec_seam.TrampolineSpec(argv[0], argv, preexec_seam.scrub_env(slot.env or {}), keep_fds=(0, 1, 2, *pass_fds))
 
 
 def validate_ring_frame_crc(data: bytes) -> int:
@@ -198,15 +178,11 @@ def _windows_fd(path, ctypes):
     import msvcrt
     from ctypes import wintypes as w
     api = ctypes.WinDLL("kernel32", use_last_error=True)
-    api.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
-    api.CreateFileW.restype = w.HANDLE
-    api.GetFileInformationByHandle.argtypes = [w.HANDLE, w.LPDWORD]
-    api.GetFileInformationByHandle.restype = w.BOOL
-    api.GetFileType.argtypes = [w.HANDLE]
-    api.GetFileType.restype = w.DWORD
     release = getattr(api, "C" + "loseHandle")
-    release.argtypes = [w.HANDLE]
-    release.restype = w.BOOL
+    api.CreateFileW.argtypes, api.CreateFileW.restype = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE
+    api.GetFileInformationByHandle.argtypes, api.GetFileInformationByHandle.restype = [w.HANDLE, w.LPDWORD], w.BOOL
+    api.GetFileType.argtypes, api.GetFileType.restype = [w.HANDLE], w.DWORD
+    release.argtypes, release.restype = [w.HANDLE], w.BOOL
     # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
     handle = w.HANDLE(api.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None))
     if handle.value == w.HANDLE(-1).value:
@@ -303,14 +279,8 @@ def verify_override_approval(override_card, approval, *, expected_action: str, e
                              gate_kind: str = "security", now_ms: int | None = None,
                              card_ttl_ms: int = 300_000) -> EffectApproval:
     from recursion_core.approvals import effect_card as cards
-
-    def raw(value):
-        if isinstance(value, (cards.EffectCard, cards.EffectApproval)):
-            return value.canonical
-        return cards.jcs_bytes(value) if isinstance(value, dict) else value
-
-    if (not trusted_proposers or not trusted_approvers
-            or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
+    raw = lambda v: v.canonical if isinstance(v, (cards.EffectCard, cards.EffectApproval)) else (cards.jcs_bytes(v) if isinstance(v, dict) else v)
+    if not trusted_proposers or not trusted_approvers or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate)):
         raise ValueError("pinned authorities and replay ledger required")
     now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if type(now) is not int or now < 0 or type(card_ttl_ms) is not int or card_ttl_ms < 0:
@@ -322,8 +292,7 @@ def verify_override_approval(override_card, approval, *, expected_action: str, e
             or cards.jcs_bytes(effect["params"]) != cards.jcs_bytes(dict(expected_params))
             or not issued <= now <= issued + card_ttl_ms):
         raise ValueError("override scope or lifetime mismatch")
-    decision = cards.verify_approval(raw(approval), card, trusted_approvers=trusted_approvers,
-                                     replay_ledger=replay_ledger, now_ms=now)
+    decision = cards.verify_approval(raw(approval), card, trusted_approvers=trusted_approvers, replay_ledger=replay_ledger, now_ms=now)
     if decision.decision != "approve" or decision.issued_at_ms < issued:
         raise ValueError("override not approved")
     return decision
@@ -333,35 +302,29 @@ def _require_override(code, action, params, override_card=None, override_approva
                       trusted_proposers=None, trusted_approvers=None, replay_ledger=None):
     try:
         verify_override_approval(override_card, override_approval, expected_action=action, expected_params=params,
-                                 trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
-                                 replay_ledger=replay_ledger)
+                                 trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
     except (RuntimeError, ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
         raise WireAdmissionError(code) from exc
 
 
 def probe_cli_binary(binary_path, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
-                     runner=None, handshake_fn=None, timeout_s=10, override_card=None, override_approval=None,
-                     trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> ProbeReport:
+                     runner=None, handshake_fn=None, timeout_s=10, **override) -> ProbeReport:
     with open_binary_anchored(binary_path) as anchored:
         return _probe_anchored(anchored, adapter_name=adapter_name, pinned_fingerprints=pinned_fingerprints,
                                pinned_schema_epoch=pinned_schema_epoch, runner=runner, handshake_fn=handshake_fn,
-                               timeout_s=timeout_s, override_card=override_card, override_approval=override_approval,
-                               trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
-                               replay_ledger=replay_ledger)
+                               timeout_s=timeout_s, **override)
 
 
 def _probe_anchored(anchored, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
                     runner=None, handshake_fn=None, timeout_s=10, **override) -> ProbeReport:
     from recursion_core.routes.acp_adapter import probe_capabilities
     if anchored.digest not in pinned_fingerprints:
-        params = dict(adapter_name=adapter_name, fingerprint=anchored.digest)
-        _require_override(E_WIRE_FINGERPRINT, "wire.fingerprint_override", params, **override)
+        _require_override(E_WIRE_FINGERPRINT, "wire.fingerprint_override", dict(adapter_name=adapter_name, fingerprint=anchored.digest), **override)
     return probe_capabilities(anchored, adapter_name, pinned_schema_epoch, runner, handshake_fn, timeout_s)
 
 
 def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> TerminalResult:
-    if (type(exit_code) is not int or type(frame_valid) is not bool
-            or terminal_frame is not None and not isinstance(terminal_frame, Mapping)):
+    if type(exit_code) is not int or type(frame_valid) is not bool or (terminal_frame is not None and not isinstance(terminal_frame, Mapping)):
         raise WireAdmissionError(E_WIRE_ADMISSION)
     if terminal_frame is not None and frame_valid:
         if exit_code != 0:
@@ -515,24 +478,19 @@ class FleetAdmissionController:
                    cwnd_sum=1, t_max=None, alpha=0.05, agent_id=None, override_card=None, override_approval=None,
                    trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> AdmissionDecision:
         _validate_crossover_inputs(agent_count, alpha)
-        if type(adapter_name) is not str or not adapter_name.strip():
+        if type(adapter_name) is not str or not adapter_name.strip() or (self._airlock is not None and (type(agent_id) is not str or not agent_id)):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         if self._airlock is not None:
-            if type(agent_id) is not str or not agent_id:
-                raise WireAdmissionError(E_WIRE_ADMISSION)
             self._airlock.check_turn(agent_id)
-        if probe_report is not None and (
-            not isinstance(probe_report, ProbeReport) or probe_report.handshake_ok is not True
-            or probe_report.adapter_name != adapter_name
-            or type(probe_report.tokens_spent) is not int or probe_report.tokens_spent != 0
-        ):
+        if probe_report is not None and (not isinstance(probe_report, ProbeReport) or probe_report.handshake_ok is not True
+                                         or probe_report.adapter_name != adapter_name
+                                         or type(probe_report.tokens_spent) is not int or probe_report.tokens_spent != 0):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         with self._admit_lock, self._rlock(self._quota_broker):
             cap = self._t_max if t_max is None else t_max
             with self._state_lock:
                 cur_queued, cur_inflight = len(self._queue), len(self._active)
-            if (type(cap) is not int or not 1 <= cap <= self._t_max
-                    or cur_queued >= self._q_max or cur_inflight >= cap):
+            if type(cap) is not int or not 1 <= cap <= self._t_max or cur_queued >= self._q_max or cur_inflight >= cap:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             limit = min(cap, self._cwnd(cwnd_sum))
             if self.queued >= self._q_max or cur_inflight >= limit:

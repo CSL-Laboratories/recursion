@@ -119,8 +119,9 @@ On Windows, use `python3.14t` here and for the remaining Python commands.
 python3.14t -X gil=0 -X utf8 -B tests/test_ext.py
 ```
 
-Look for `signature_verified`, `plugin_loaded_from_disk` and
-`real_local_transport` all set to `true`.
+Require exit code `0`, `passed: true` and `p95_ms <= 15.0` for plugin loading.
+Also verify that `signature_verified`, `plugin_loaded_from_disk` and
+`real_local_transport` are all `true`.
 
 ## Step 3. Minutes 3-4 - Replay the wrong-node incident
 
@@ -190,21 +191,26 @@ python -X gil=0 -X utf8 -B tests/test_ui_surface.py
 ```
 
 The suite checks the strict CSP, Trusted Types and the frame budget
-`SLOT_NS_120HZ = 8_333_333` ns. It prints JSON with FPS, frame times and
-`passed`. Compare `value` with the `120.0` Hz minimum for incremental
+`SLOT_NS_120HZ = 8_333_333` ns. Require exit code `0` and `passed: true` in
+each timing report. Check `frame_p99_ms <= 8.333` for the in-process
+frame test. Check `value >= 120.0` Hz and `frame_p95_ms <= 8.333` for incremental
 `surface.compile` updates over HTTP/1.1 keep-alive. Only changed rectangles
 (scissor regions) need repainting. The measured rate can be well above
 120.0 Hz. Report this host's result.
 
 With Node.js 22+ and Chromium, Chrome or Edge available, the suite also verifies
 headless rendering over the Chrome DevTools Protocol (CDP). Run the standalone
-probe without npm dependencies to see its own JSON.
+probe without npm dependencies to see its own JSON. In Windows PowerShell,
+first run `$env:PYTHON = (Get-Command python3.14t.exe).Source` in the same
+terminal so Node uses the prepared interpreter even with a venv active.
 
 ```bash
 node desktop/tests/measure_surface_fps.mjs
 ```
 
-Check `surface_mode`. Only `real_browser_cdp` verifies rendered pixels.
+Require exit code `0`, `passed: true`, `live_server: true` and
+`live_http_verified: true`. Check `surface_mode`. Only `real_browser_cdp`
+with `pixels_verified: true` verifies rendered pixels.
 Without a browser, use `RECURSION_UI_NO_BROWSER=1` for the standalone
 loopback HTTP-only measurement (`live_loopback_http`).
 

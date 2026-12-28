@@ -78,7 +78,8 @@ def page_problem(asked: Mapping, answer: Mapping) -> str | None:
     ``replay.gap`` whose ``seq`` is the last of the positions it covers (``order``). The answer's cursor
     names the log asked for, at the last position represented, or the asked one for an empty page
     (``cursor``); its epoch is the asked one or later, and ``epoch_advanced`` says exactly whether it is later
-    (``epoch``), an empty page included; ``more`` is true or false (``more``). A call whose ``asked`` is not a
+    (``epoch``), an empty page included. The boolean ``more`` may be true only if the page advances the
+    position or epoch (``more``). A call whose ``asked`` is not a
     read's params is ``asked``, and an ``answer`` that is not a mapping is ``answer``: refused, never raised."""
 
     cursor = asked.get("cursor") if isinstance(asked, Mapping) else None
@@ -109,7 +110,8 @@ def page_problem(asked: Mapping, answer: Mapping) -> str | None:
     if not (_is_int(answered.get("epoch")) and answered["epoch"] >= cursor["epoch"]
             and answer.get("epoch_advanced") is (answered["epoch"] > cursor["epoch"])):
         return "epoch"
-    if not isinstance(answer.get("more"), bool):
+    more = answer.get("more")
+    if not isinstance(more, bool) or (more and not lines and not answer["epoch_advanced"]):
         return "more"
     return None
 

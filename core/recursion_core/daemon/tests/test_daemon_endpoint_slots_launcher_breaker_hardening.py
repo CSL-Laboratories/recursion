@@ -24,7 +24,7 @@ from recursion_core.daemon import (
     breaker as breaker_mod,
     launcher as launcher_mod,
 )
-from recursion_core.plugin_security import Refused
+from recursion_core.plugin_security import ConnectionBreaker as StoredBreaker, Refused, create_breaker_store
 from recursion_core.routes import ConnectionBreaker as RouteBreaker, contract as route_contract
 
 
@@ -582,6 +582,66 @@ class TestDurableRouteBreakerHardening(unittest.TestCase):
         self.assertLessEqual(len(durable2._probes), breaker_mod._MAX_PROBES)
         self.assertEqual(len(durable2._probes), 1)
 
+    def test_connection_probe_retains_durable_lease_across_route_expiry_until_superseded_or_store_expiry(self) -> None:
+        clock = _FakeClock()
+        tmp = Path(tempfile.mkdtemp(prefix="rec-brk-lease-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        store_file = tmp / "breaker.sqlite3"
+        create_breaker_store(str(store_file))
+        stored = StoredBreaker(str(store_file), clock=clock, probe_lease_seconds=300.0)
+        self.addCleanup(stored.close)
+
+        conn_a, conn_b, conn_c, conn_d = (
+            "subscription:acct-a", "subscription:acct-b", "subscription:acct-c", "subscription:acct-d",
+        )
+        for conn in (conn_a, conn_b, conn_c, conn_d):
+            stored.report(conn, "plan_limit")
+
+        durable = breaker_mod.DurableRouteBreaker(RouteBreaker(clock, probe_grace_s=1.0), stored)
+        for conn in (conn_a, conn_b, conn_c, conn_d):
+            with self.assertLogs("recursion_core.daemon.breaker", "WARNING"):
+                self.assertFalse(durable.admit(conn, "m", "t", deadline_s=1.0)["admitted"])
+
+        clock.now += 301.0
+        probe_a = durable.admit(conn_a, "m", "t", deadline_s=1.0)
+        self.assertTrue(probe_a["admitted"] and probe_a["probe"])
+        retained_lease_a = durable._probes[(conn_a, probe_a["probe"])][2]
+        self.assertIsNotNone(retained_lease_a)
+
+        # Past the 2s route probe lease, still inside the 300s durable store lease: admitting on conn_b
+        # must not prune conn_a's unsuperseded probe or drop its durable lease token.
+        clock.now += 5.0
+        probe_b1 = durable.admit(conn_b, "m", "t", deadline_s=1.0)
+        self.assertTrue(probe_b1["admitted"] and probe_b1["probe"])
+        self.assertIn((conn_a, probe_a["probe"]), durable._probes)
+        self.assertEqual(durable._probes[(conn_a, probe_a["probe"])][2], retained_lease_a)
+
+        with mock.patch.object(stored, "begin_probe", wraps=stored.begin_probe) as begin_spy:
+            self.assertEqual(durable.record(conn_a, "m", "t", {"code": None}, probe_a["probe"]), "closed")
+            begin_spy.assert_not_called()
+        self.assertEqual(durable.state(conn_a), "closed")
+        self.assertFalse(stored.tripped(conn_a))
+
+        # Superseding conn_b's expired route probe before store expiry must prune probe_b1 and retire
+        # its store lease so probe_b2 acquires a fresh lease and clears the durable trip on success.
+        clock.now += 5.0
+        probe_b2 = durable.admit(conn_b, "m", "t", deadline_s=1.0)
+        self.assertTrue(probe_b2["admitted"] and probe_b2["probe"])
+        self.assertNotIn((conn_b, probe_b1["probe"]), durable._probes)
+        self.assertIsNotNone(durable._probes[(conn_b, probe_b2["probe"])][2])
+        self.assertEqual(durable.record(conn_b, "m", "t", {"code": None}, probe_b2["probe"]), "closed")
+        self.assertEqual(durable.state(conn_b), "closed")
+        self.assertFalse(stored.tripped(conn_b))
+
+        # Once past both route and durable store lease expiry, abandoned probes are pruned cleanly.
+        probe_c = durable.admit(conn_c, "m", "t", deadline_s=1.0)
+        self.assertTrue(probe_c["admitted"] and probe_c["probe"])
+        clock.now += 301.0
+        probe_d = durable.admit(conn_d, "m", "t", deadline_s=1.0)
+        self.assertTrue(probe_d["admitted"] and probe_d["probe"])
+        self.assertNotIn((conn_c, probe_c["probe"]), durable._probes)
+        self.assertEqual(list(durable._probes), [(conn_d, probe_d["probe"])])
+
 
 class TestDaemonWriteEndRecordHardening(unittest.TestCase):
     def setUp(self) -> None:
@@ -652,6 +712,8 @@ class TestDaemonWriteEndRecordHardening(unittest.TestCase):
             d._write_end_record("run-1", {"end_cause": "ended"})
             self.assertFalse(end_file.exists())
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 
 if __name__ == "__main__":
     unittest.main()

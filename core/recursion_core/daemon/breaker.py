@@ -32,6 +32,7 @@ daemon keeps serving reads and Stop, and refuses every start (``breaker_store_un
 from __future__ import annotations
 
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -153,7 +154,7 @@ class DurableRouteBreaker:
         self._lock = threading.RLock()
         self._restored = set()  # connections whose stored trip this process has already taken over
         self._generations = {}  # connection -> current trip generation
-        self._probes = {}       # (connection, route token) -> (scope, generation, lease, expires_at)
+        self._probes = {}       # (connection, route token) -> (scope, generation, lease, route_exp, store_exp)
 
     # -- the store, with its refusals and errors kept out of a route request -------------------
     def tripped(self, connection):
@@ -218,17 +219,64 @@ class DurableRouteBreaker:
         except Exception:
             return None
 
-    def _prune_probes_locked(self, *, connection=None, scope=None, now=None):
+    def _store_now(self, fallback=None):
+        clock_fn = getattr(self._stored, '_clock', None)
+        if callable(clock_fn):
+            try:
+                val = float(clock_fn())
+                if math.isfinite(val):
+                    return val
+            except Exception:
+                pass
+        return fallback
+
+    def _store_lease_expiry(self, store_now):
+        if store_now is None:
+            return None
+        lease_s = getattr(self._stored, '_lease_seconds', None)
+        if isinstance(lease_s, bool) or not isinstance(lease_s, (int, float)):
+            return None
+        try:
+            val = float(lease_s)
+        except OverflowError:
+            return None
+        if not (math.isfinite(val) and val > 0.0):
+            return None
+        exp = store_now + val
+        return exp if math.isfinite(exp) else None
+
+    @staticmethod
+    def _probe_expired(route_exp, store_exp, now, store_now):
+        if route_exp is None and store_exp is None:
+            return False
+        route_done = route_exp is None or (now is not None and now >= route_exp)
+        store_done = store_exp is None or (store_now is not None and store_now >= store_exp)
+        return route_done and store_done
+
+    def _retire_lease_locked(self, connection, lease):
+        try:
+            self._stored.reset_after_probe(connection, lease, False)
+        except (Refused, sqlite3.Error) as exc:
+            log.error('abandoned probe lease was not retired in the breaker store: %s', _code(exc))
+
+    def _prune_probes_locked(self, *, connection=None, scope=None, now=None, store_now=None):
         if now is None:
             now = self._inner_now()
-        stale = [
-            key for key, (p_scope, p_gen, _lease, p_exp) in self._probes.items()
-            if p_gen < self._generations.get(key[0], 0)
-            or (p_exp is not None and now is not None and now >= p_exp)
-            or (connection is not None and key[0] == connection and scope == 'connection' and p_scope == 'connection')
-        ]
-        for key in stale:
+        if store_now is None:
+            store_now = self._store_now(now)
+        stale = []
+        for key, (p_scope, p_gen, p_lease, p_route_exp, p_store_exp) in self._probes.items():
+            stale_gen = p_gen < self._generations.get(key[0], 0)
+            superseded = (connection is not None and key[0] == connection
+                          and scope == 'connection' and p_scope == 'connection')
+            expired = self._probe_expired(p_route_exp, p_store_exp, now, store_now)
+            if stale_gen or superseded or expired:
+                retire = p_lease is not None and not stale_gen and (superseded or p_store_exp is None)
+                stale.append((key, p_lease if retire else None))
+        for key, lease_to_retire in stale:
             self._probes.pop(key, None)
+            if lease_to_retire is not None:
+                self._retire_lease_locked(key[0], lease_to_retire)
         if len(self._probes) > _MAX_PROBES:
             # Evict only non-connection probes under cap; never drop a live current-generation connection probe.
             model_keys = [key for key, (p_scope, *_rest) in self._probes.items() if p_scope != 'connection']
@@ -256,19 +304,21 @@ class DurableRouteBreaker:
         if answer.get('admitted') and probe is not None:
             scope = 'connection' if answer.get('key') == connection else 'model'
             generation = self._generations.get(connection, 0)
+            now = self._inner_now()
+            store_now = self._store_now(now)
+            self._prune_probes_locked(connection=connection, scope=scope, now=now, store_now=store_now)
             lease = None
             if scope == 'connection' and self.tripped(connection):
                 try:
                     lease = self._stored.begin_probe(connection)
                 except (Refused, sqlite3.Error) as exc:
                     log.error('no probe lease from the breaker store: %s', _code(exc))
-            now = self._inner_now()
             lease_fn = getattr(self._inner, 'probe_lease_s', None)
-            expires_at = (now + float(lease_fn(deadline_s))) if (now is not None and callable(lease_fn)) else None
-            self._prune_probes_locked(connection=connection, scope=scope, now=now)
-            self._probes[connection, probe] = scope, generation, lease, expires_at
+            route_exp = (now + float(lease_fn(deadline_s))) if (now is not None and callable(lease_fn)) else None
+            store_exp = self._store_lease_expiry(self._store_now(now)) if lease is not None else None
+            self._probes[connection, probe] = scope, generation, lease, route_exp, store_exp
             if len(self._probes) > _MAX_PROBES:
-                self._prune_probes_locked(now=now)
+                self._prune_probes_locked(now=now, store_now=store_now)
         return answer
 
     def record(self, connection, model, tenant, outcome, probe=None):
@@ -276,7 +326,7 @@ class DurableRouteBreaker:
             return self._record_locked(connection, model, tenant, outcome, probe)
 
     def _record_locked(self, connection, model, tenant, outcome, probe):
-        scope, generation, lease, _exp = self._probes.pop((connection, probe), (None, None, None, None))
+        scope, generation, lease, _rexp, _sexp = self._probes.pop((connection, probe), (None, None, None, None, None))
         effect = self._inner.record(connection, model, tenant, outcome, probe)
         try:
             if effect == 'opened':

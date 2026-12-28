@@ -28,6 +28,7 @@ T_STREAM_S = 120
 GRACE_S = 120
 CACHE_TTL_S = 300
 K_MAX = 1
+_MAX_STICKY = 4096
 assert T_STREAM_S + GRACE_S <= CACHE_TTL_S - 60
 
 
@@ -59,9 +60,13 @@ class QuotaBrokerError(RuntimeError):
 
 
 def forbid_oauth_store_access(path: str | Path):
-    parts = str(path).casefold().replace("\\", "/").split("/")
     stores = (".claude", ".codex", "auth.json", ".credentials", "credentials.json", "oauth", "tokens.json")
-    if any(part.strip().startswith(stores) for part in parts):
+    raw, real = str(path), os.path.realpath(str(path))
+    if not os.path.isabs(raw) and not raw.startswith(("/", "\\")):
+        cwd, norm = os.path.normcase(os.path.realpath(os.getcwd())), os.path.normcase(real)
+        if os.path.splitdrive(cwd)[0] == os.path.splitdrive(norm)[0] and os.path.commonpath((cwd, norm)) == cwd:
+            real = os.path.relpath(norm, cwd)
+    if any(p.strip().startswith(stores) for c in (raw, real) for p in c.casefold().replace("\\", "/").split("/")):
         raise QuotaBrokerError(E_QUOTA_OAUTH_EXTRACTION)
 
 
@@ -99,6 +104,15 @@ class PrefixLeaderGate:
         self._leaders = {}
         self.sticky_until = {}
 
+    def _sync_sticky(self, now: float, key: str | None = None) -> None:
+        if key is not None:
+            self.sticky_until.pop(key, None)
+            self.sticky_until[key] = now + GRACE_S
+        while (evict := next((k for k in self.sticky_until if k not in self._leaders), None)) is not None:
+            if self.sticky_until[evict] > now and len(self.sticky_until) <= _MAX_STICKY:
+                break
+            del self.sticky_until[evict]
+
     def _prune_expired_leader(self, prefix_key):
         leader = self._leaders.get(prefix_key)
         if leader and self._clock() - leader[1] >= T_STREAM_S:
@@ -117,7 +131,7 @@ class PrefixLeaderGate:
                 started = self._clock()
                 self._next_generation += 1
                 self._leaders[prefix_key] = threading.Event(), started, self._next_generation
-                self.sticky_until[prefix_key] = started + GRACE_S
+                self._sync_sticky(started, prefix_key)
                 return PrefixLeaderTicket(prefix_key, self._next_generation)
             if not allow_wait:
                 raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
@@ -128,7 +142,7 @@ class PrefixLeaderGate:
                 self._prune_expired_leader(prefix_key)
                 if not event.is_set():
                     raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "prefix leader timed out")
-            self.sticky_until[prefix_key] = self._clock() + GRACE_S
+            self._sync_sticky(self._clock(), prefix_key)
             return False
 
     @staticmethod
@@ -148,9 +162,9 @@ class PrefixLeaderGate:
             if leader is None or leader[2] != gen:
                 return False
             leader[0].set()
-            self.sticky_until[key] = self._clock() + GRACE_S
             if finish:
                 del self._leaders[key]
+            self._sync_sticky(self._clock(), key)
             self._condition.notify_all()
             return True
 
@@ -165,7 +179,8 @@ class PrefixLeaderGate:
     def is_sticky(self, prefix_key):
         with self._condition:
             self._prune_expired_leader(prefix_key)
-            return prefix_key in self._leaders or self._clock() < self.sticky_until.get(prefix_key, 0)
+            self._sync_sticky(now := self._clock())
+            return prefix_key in self._leaders or now < self.sticky_until.get(prefix_key, 0)
 
 
 class IdleSpendMeter:

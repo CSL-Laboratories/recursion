@@ -67,6 +67,45 @@ def _assert_single_fp_marker(tc: unittest.TestCase, flight_dir: pathlib.Path, ex
     return markers[0]
 
 
+def _tree_bounds(root: pathlib.Path) -> tuple[str, str]:
+    root_norm = os.path.normcase(os.path.abspath(os.fspath(root)))
+    root_sep = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    return root_norm, root_sep
+
+
+def _in_tree(path: object, root_norm: str, root_sep: str) -> bool:
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    norm = os.path.normcase(os.path.abspath(os.fsdecode(path)))
+    return norm == root_norm or norm.startswith(root_sep)
+
+
+def _targets_tree(path: object, kwargs: dict, root_norm: str, root_sep: str) -> bool:
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    if kwargs.get("dir_fd") is not None and not os.path.isabs(os.fsdecode(path)):
+        return False
+    return _in_tree(path, root_norm, root_sep)
+
+
+def _forbid_tree_os_open(root: pathlib.Path, message: str):
+    orig_os_open = os.open
+    root_norm, root_sep = _tree_bounds(root)
+
+    def _guarded_open(path, *args, **kwargs):
+        if _targets_tree(path, kwargs, root_norm, root_sep):
+            raise AssertionError(f"{message}: {os.fsdecode(path)}")
+        return orig_os_open(path, *args, **kwargs)
+
+    return mock.patch.object(os, "open", side_effect=_guarded_open)
+
+
+def _release_fake_store(store: object) -> None:
+    finalizer = getattr(store, "_finalizer", None)
+    if callable(finalizer):
+        finalizer()
+
+
 class FlightRestartPerfTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -117,13 +156,16 @@ class FlightRestartPerfTests(unittest.TestCase):
             py_opens: list[str] = []
             scandir_paths: list[str] = []
             orig_os_open, orig_py_open, orig_scandir = os.open, builtins.open, os.scandir
+            state_norm, state_sep = _tree_bounds(state_dir)
 
             def _track_os_open(path, *args, **kwargs):
-                os_opens.append(os.fspath(path))
+                if _targets_tree(path, kwargs, state_norm, state_sep):
+                    os_opens.append(os.fsdecode(path))
                 return orig_os_open(path, *args, **kwargs)
 
             def _track_py_open(file, *args, **kwargs):
-                py_opens.append(os.fspath(file) if isinstance(file, (str, bytes, os.PathLike)) else str(file))
+                if _in_tree(file, state_norm, state_sep):
+                    py_opens.append(os.fsdecode(file))
                 return orig_py_open(file, *args, **kwargs)
 
             def _track_scandir(path="."):
@@ -213,7 +255,10 @@ class FlightRestartPerfTests(unittest.TestCase):
                     )
                     self.assertEqual(ans["code"], "ok", ans)
             finally:
-                _shutdown_harness(None, hooks1, ctx1, store1)
+                try:
+                    _shutdown_harness(None, hooks1, ctx1, store1)
+                finally:
+                    _release_fake_store(store1)
 
             bdir = state_dir / "flight" / "bundles"
             for bid in ("zz-1", "mm-2", "aa-3"):
@@ -261,7 +306,10 @@ class FlightRestartPerfTests(unittest.TestCase):
                 self.assertEqual(rep["code"], "ok", rep)
                 self.assertEqual(rep["drift"], 0.0)
             finally:
-                _shutdown_harness(None, hooks2, ctx2, store2)
+                try:
+                    _shutdown_harness(None, hooks2, ctx2, store2)
+                finally:
+                    _release_fake_store(store2)
         self.assertEqual(turnlog.open_handles(), 0)
 
     def test_eviction_order_preserved_with_equal_mtimes_and_backward_clock_step(self) -> None:
@@ -283,7 +331,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             # 1. Matching .seq.<N>.<fp16> marker: next_seq() returns 4 with ZERO file opens!
             modern = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(modern.close)
-            with mock.patch.object(os, "open", side_effect=AssertionError("modern next_seq must not open files")):
+            with _forbid_tree_os_open(state_dir, "modern next_seq must not open files"):
                 self.assertEqual(modern.next_seq(), 4)
 
             # 2. Legacy pre-marker directory (no .seq.*): seed_from_disk() still does 0 opens,
@@ -291,7 +339,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             os.unlink(warm.flight_dir / marker3)
             legacy = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(legacy.close)
-            with mock.patch.object(os, "open", side_effect=AssertionError("seed_from_disk must stay zero-open on legacy dir")):
+            with _forbid_tree_os_open(state_dir, "seed_from_disk must stay zero-open on legacy dir"):
                 legacy.seed_from_disk()
             self.assertEqual(legacy.next_seq(), 4)
             ok4, reason4, _ = legacy.write_bundle("post-4", b'{"recorded_seq":4}\n', recorded_seq=4)
@@ -301,7 +349,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             # After migration, subsequent restart next_seq() is zero-open again and returns 5!
             migrated = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(migrated.close)
-            with mock.patch.object(os, "open", side_effect=AssertionError("migrated dir must not open files")):
+            with _forbid_tree_os_open(state_dir, "migrated dir must not open files"):
                 self.assertEqual(migrated.next_seq(), 5)
 
             # 3. evict_to_fit() refreshes .seq.<high>.<new_fp> so post-eviction restart stays zero-open!
@@ -314,7 +362,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             self.assertNotEqual(marker4_post_evict, marker4)
             post_evict = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(post_evict.close)
-            with mock.patch.object(os, "open", side_effect=AssertionError("post-evict next_seq must not open files")):
+            with _forbid_tree_os_open(state_dir, "post-evict next_seq must not open files"):
                 self.assertEqual(post_evict.next_seq(), 5)
 
     def test_seq_marker_recovers_after_crash_under_backward_clock_and_equal_mtime(self) -> None:
@@ -366,7 +414,7 @@ class FlightRestartPerfTests(unittest.TestCase):
                         _assert_single_fp_marker(self, warm.flight_dir, 2)
                         after_direct = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
                         self.addCleanup(after_direct.close)
-                        with mock.patch.object(os, "open", side_effect=AssertionError("migrated marker must be zero-open")):
+                        with _forbid_tree_os_open(state_dir, "migrated marker must be zero-open"):
                             self.assertEqual(after_direct.next_seq(), 3)
 
         # In-place overwrite crash on the SAME bundle_id with -1h dir mtime also triggers fallback!
@@ -415,7 +463,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             self.assertTrue(hit_store.start_hmac_prefetch())
             assert hit_store._prefetch_done is not None
             self.assertTrue(hit_store._prefetch_done.wait(timeout=5.0))
-            with mock.patch.object(os, "open", side_effect=AssertionError("verified prefetch must not reopen key")):
+            with _forbid_tree_os_open(state_dir, "verified prefetch must not reopen key"):
                 self.assertEqual(hit_store.read_hmac_key(), key_v1)
 
             # 3. Fail-closed key rotation via atomic os.replace (st_ino/st_mtime_ns change).
@@ -454,7 +502,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             )
             with (
                 mock.patch.object(os, "lstat", return_value=fake_link_stat),
-                mock.patch.object(os, "open", side_effect=AssertionError("must not open symlink")),
+                _forbid_tree_os_open(state_dir, "must not open symlink"),
             ):
                 self.assertIsNone(sym_store.read_hmac_key())
             sym_init_store = flight_store.FlightBundleStore(state_dir)

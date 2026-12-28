@@ -1,7 +1,7 @@
 """Verified immutable transfers, inventory reconciliation and mutable mesh state."""
 from __future__ import annotations
 
-import hashlib, importlib.util, json, os, re, struct, threading
+import hashlib, importlib.util, json, os, re, struct, sys, threading
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
@@ -9,15 +9,9 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import NamedTuple, Never
 
-from . import (
-    E_BAO_CHUNK_VERIFY, E_BAO_OUTBOARD_RATIO, E_IBLT_DECODE_POISON, E_IBLT_SPEEDUP,
-    E_MESH_BANNED_CRYPTO, E_MESH_CHAR_CRDT_BANNED, E_MESH_PCS_UNAVAILABLE, E_MESH_STORE2_UNAVAILABLE, MeshError,
-)
+from . import E_BAO_CHUNK_VERIFY, E_BAO_OUTBOARD_RATIO, E_IBLT_DECODE_POISON, E_IBLT_SPEEDUP, E_MESH_BANNED_CRYPTO, E_MESH_CHAR_CRDT_BANNED, E_MESH_PCS_UNAVAILABLE, E_MESH_STORE2_UNAVAILABLE, MeshError
 
-BAO_GROUP_BYTES = 16384
-IBLT_HASH_COUNT = 3
-MAX_IBLT_SYMBOLS = 65_536
-_ZERO = bytes(32)
+BAO_GROUP_BYTES, IBLT_HASH_COUNT, MAX_IBLT_SYMBOLS, _ZERO = 16384, 3, 65_536, bytes(32)
 
 
 def probe_store_engines() -> dict[str, bool]:
@@ -25,27 +19,21 @@ def probe_store_engines() -> dict[str, bool]:
 
 
 def _emit(sink, event: str, code: str = "", **fields) -> None:
-    if sink is not None:
-        send = sink if callable(sink) else sink.append
-        send({"event": event, "code": code, "ok": not code, **fields})
+    if sink is not None: (sink if callable(sink) else sink.append)({"event": event, "code": code, "ok": not code, **fields})
 
 
 def _reject(sink, code: str, detail: str) -> Never:
-    _emit(sink, code[2:].lower(), code, detail=detail)
-    raise MeshError(code, detail)
+    _emit(sink, code[2:].lower(), code, detail=detail); raise MeshError(code, detail)
 
 
 # The BLAKE3 hash mode needs only the first eight output words.
-_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-       0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
 _PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
-_MASK = 0xFFFFFFFF
+_MASK, _WORDS = 0xFFFFFFFF, struct.Struct("<8I")
 _START, _END, _PARENT, _ROOT = 1, 2, 4, 8
-_WORDS = struct.Struct("<8I")
 
 
-def _rotate(x: int, n: int) -> int:
-    return (x >> n) | ((x << (32 - n)) & _MASK)
+def _rotate(x: int, n: int) -> int: return (x >> n) | ((x << (32 - n)) & _MASK)
 
 
 def _mix(v, a, b, c, d, x, y):
@@ -68,13 +56,10 @@ def _compress(cv, block: bytes, counter: int, flags: int):
     return tuple(v[i] ^ v[i + 8] for i in range(8))
 
 
-def _parent_cv(pair: bytes, root: bool) -> bytes:
-    return _WORDS.pack(*_compress(_IV, pair, 0, _PARENT | (_ROOT if root else 0)))
+def _parent_cv(pair: bytes, root: bool) -> bytes: return _WORDS.pack(*_compress(_IV, pair, 0, _PARENT | (_ROOT if root else 0)))
 
 
-def _split(size: int) -> int:
-    # Byte width of the largest complete left subtree strictly smaller than size.
-    return 1 << ((size - 1).bit_length() - 1)
+def _split(size: int) -> int: return 1 << ((size - 1).bit_length() - 1)  # largest power of 2 < size
 
 
 def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None = None) -> bytes:
@@ -100,47 +85,68 @@ def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None =
 
 
 _HASH_CACHE: tuple[object, ...] = ()
+_ENV_FAST = (os.environ, os.environ._data, os.environ.encodekey("RECURSION_NATIVE"), os.environ.encodekey("RECURSION_NATIVE_SHADOW")) if hasattr(os.environ, "_data") and callable(getattr(os.environ, "encodekey", None)) else None
 
 
 def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
-    # Lock-free PID-keyed cache so fork children never inherit a poisoned handle or lock.
     global _HASH_CACHE
-    c = _HASH_CACHE
-    if len(c) == 4 and c[0] is probe and c[1] is enabled and c[2] == pid:
-        return c[3]
-    engine = probe() if enabled else None
-    poisoned = getattr(engine, "is_fork_poisoned", None)
-    if callable(getattr(engine, "blake3_hash", None)) and not (callable(poisoned) and poisoned()):
-        fn: Callable[[bytes], bytes] = engine.blake3_hash
-    else:
-        try:
-            from blake3 import blake3
-            fn = lambda data: blake3(data).digest()
-        except ImportError:
+    mods, env, ef = sys.modules, os.environ, _ENV_FAST
+    if (nd := mods.get("recursion_core.plugin_security._native_dispatch")) is None:
+        from recursion_core.plugin_security import _native_dispatch as nd
+    nat = nd._native; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
+    raw, shadow = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
+    p, tag = (nat.probe, None) if probe is None else (probe, bool(enabled))
+    gil = getattr(sys, "_is_gil_enabled", None); gil_on = None if gil is None else gil()
+    m_nat, m_b3, nd_c, ft_b, gil_r, sh_d = mods.get(nat.MODULE), mods.get("blake3"), nd._CACHE, nat.free_threaded_build, nd._GIL_REENABLED, nd._SHADOW_DISABLED
+    if (len(c := _HASH_CACHE) == 14 and c[0] == pid and c[1] == raw and c[2] == shadow and c[3] is p and c[4] is tag and c[5] is m_nat
+            and c[6] is m_b3 and c[7] is nd_c and c[8] is ft_b and c[9] is gil_r and c[10] is sh_d and c[11] == gil_on and (c[12] is None or not nd._poisoned(c[12]))): return c[13]
+    raw_str = None if raw is None else os.fsdecode(raw)
+    norm = raw_str.strip() if raw_str else ""
+    mode, via = (norm if norm in ("0", "1") else "auto"), (probe is None or probe is nat.probe)
+    if probe is None: enabled = mode != "0"
+    engine = fn = None; c_snap, b3_used = nd_c, False
+    if enabled and via:
+        try: engine = nd._select(mode, raw_str); c_snap = nd._CACHE
+        except nd.NativeDispatchError as exc:
+            if exc.code == nd.E_NATIVE_UNAVAILABLE or (mode == "auto" and exc.code == nd.E_FT_GIL_REENABLED):
+                engine, c_snap = None, nd._CACHE
+            else: raise
+        if engine is None:
+            if mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "blake3_hash")
+        elif (fn := getattr(engine, "blake3_hash", None)) is None:
+            if mode == "1" and nd._is_lockstep_module(engine): raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "blake3_hash")
+            engine = None
+        elif c_snap[3] is not engine: return fn
+    elif enabled:
+        engine = nd._admit_probed(p())
+        fn = engine.blake3_hash if callable(getattr(engine, "blake3_hash", None)) else None
+    if fn is None:
+        try: from blake3 import blake3; b3_used, fn = True, lambda data: blake3(data).digest()
+        except ImportError as exc:
+            if via and enabled and mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "BLAKE3 unavailable") from exc
             fn = lambda data: _subtree(memoryview(data), 0, True)
-    _HASH_CACHE = (probe, enabled, pid, fn)
+    cur_env = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
+    m_nat_post, m_b3_post = mods.get(nat.MODULE), mods.get("blake3")
+    if (cur_env == (raw, shadow) and nd._CACHE is c_snap and nat.free_threaded_build is ft_b and nd._GIL_REENABLED is gil_r
+            and nd._SHADOW_DISABLED is sh_d and (None if gil is None else gil()) == gil_on
+            and (m_nat_post is m_nat or (m_nat is None and m_nat_post is engine)) and (m_b3_post is m_b3 or (m_b3 is None and b3_used))):
+        _HASH_CACHE = (pid, raw, shadow, p, tag, m_nat_post, m_b3_post, c_snap, ft_b, gil_r, sh_d, gil_on, engine, fn)
     return fn
 
 
-def _blake3_hash(data: bytes) -> bytes:
-    from recursion_core import _native
-
-    return _hash_engine(_native.probe, os.environ.get(_native.SWITCH) != "0", os.getpid())(data)
+def _blake3_hash(data: bytes) -> bytes: return _hash_engine(None, True, os.getpid())(data)
 
 
-def _u64(*values):
-    return all(type(v) is int and 0 <= v < 1 << 64 for v in values)
+def _u64(*values): return all(type(v) is int and 0 <= v < 1 << 64 for v in values)
 
 
 def _key(k, sink=None):
-    if type(k) is not bytes or len(k) != 32:
-        _reject(sink, E_IBLT_DECODE_POISON, "invalid inventory key")
+    if type(k) is not bytes or len(k) != 32: _reject(sink, E_IBLT_DECODE_POISON, "invalid inventory key")
     return k
 
 
 def expected_outboard_bytes(payload_len: int) -> int:
-    if not _u64(payload_len):
-        raise MeshError(E_BAO_OUTBOARD_RATIO, "invalid payload size")
+    if not _u64(payload_len): raise MeshError(E_BAO_OUTBOARD_RATIO, "invalid payload size")
     return 0 if payload_len <= BAO_GROUP_BYTES else 64 * ((payload_len - 1) // BAO_GROUP_BYTES)
 
 
@@ -192,10 +198,8 @@ def bao_encode_range(payload: bytes, root: bytes, outboard: bytes, start: int, e
     total = len(payload)
     lo, hi = _bounds(root, total, start, end, plane_b_sink)
     check_outboard_ratio(total, len(outboard), plane_b_sink=plane_b_sink)
-    if len(outboard) != expected_outboard_bytes(total):
-        _reject(plane_b_sink, E_BAO_CHUNK_VERIFY, "invalid outboard length")
-    if start == end:
-        return b""
+    if len(outboard) != expected_outboard_bytes(total): _reject(plane_b_sink, E_BAO_CHUNK_VERIFY, "invalid outboard length")
+    if start == end: return b""
     encoded, view = bytearray(), memoryview(payload)
     for pos, size, slot, parent in _nodes(0, total, 0, lo, hi):
         if not parent:
@@ -217,39 +221,32 @@ def bao_stream_verified(root: bytes, total_len: int, encoded: bytes, start: int,
         _reject(plane_b_sink, E_BAO_CHUNK_VERIFY, detail)
 
     lo, hi = _bounds(root, total_len, start, end, plane_b_sink)
-    if not isinstance(encoded, (bytes, bytearray)) or (start == end and encoded):
-        reject("invalid encoding")
-    if start == end:
-        return
+    if not isinstance(encoded, (bytes, bytearray)) or (start == end and encoded): reject("invalid encoding")
+    if start == end: return
     expected, cursor, group = {0: root}, 0, bytearray()
     for pos, size, _, parent in _nodes(0, total_len, 0, lo, hi):
         width = 64 if parent else size
         block = bytes(encoded[cursor:cursor + width])
         cursor += width
-        if len(block) != width:
-            reject("truncated Bao encoding")
+        if len(block) != width: reject("truncated Bao encoding")
         is_root = size == total_len
         if parent:
-            if _parent_cv(block, is_root) != expected.pop(pos):
-                reject("parent pair mismatch")
+            if _parent_cv(block, is_root) != expected.pop(pos): reject("parent pair mismatch")
             expected[pos], expected[pos + _split(size)] = block[:32], block[32:]
         else:
-            if _subtree(memoryview(block), pos // 1024, is_root) != expected.pop(pos):
-                reject("chunk group mismatch")
+            if _subtree(memoryview(block), pos // 1024, is_root) != expected.pop(pos): reject("chunk group mismatch")
             group.extend(block[max(0, start - pos):end - pos])
             if (pos + size) % BAO_GROUP_BYTES == 0 or pos + size >= end:
                 yield bytes(group)
                 group.clear()
-    if cursor != len(encoded):
-        reject("trailing Bao bytes")
+    if cursor != len(encoded): reject("trailing Bao bytes")
 
 
 def bao_verify_range(root: bytes, total_len: int, encoded: bytes, start: int, end: int, *, plane_b_sink=None) -> bytes:
     return b"".join(bao_stream_verified(root, total_len, encoded, start, end, plane_b_sink=plane_b_sink))
 
 
-def iblt_key_checksum(key: bytes) -> int:
-    return int.from_bytes(_blake3_hash(b"csl.iblt.chk.v1\x00" + _key(key))[:8], "little")
+def iblt_key_checksum(key: bytes) -> int: return int.from_bytes(_blake3_hash(b"csl.iblt.chk.v1\x00" + _key(key))[:8], "little")
 
 
 def iblt_cell_indices(key: bytes, symbol_count: int) -> tuple[int, ...]:
@@ -317,8 +314,7 @@ def iblt_encode(keys: Sequence[bytes], symbol_count: int = 24, *, plane_b_sink=N
     return IbltSketch(tuple(cells))
 
 
-def _i64(count: int) -> bool:
-    return -(1 << 63) <= count < 1 << 63
+def _i64(count: int) -> bool: return -(1 << 63) <= count < 1 << 63
 
 
 @_bounded_sketch
@@ -384,8 +380,7 @@ class _MerkleTree:
         return level[index] if index < len(level) else None
 
 
-def merkle_root_keys(keys: Sequence[bytes]) -> bytes:
-    return _MerkleTree(keys).root
+def merkle_root_keys(keys: Sequence[bytes]) -> bytes: return _MerkleTree(keys).root
 
 
 def merkle_walk_diff(local_keys, peer_keys) -> tuple[IbltDiff, bytes, bytes]:
@@ -441,10 +436,7 @@ def check_iblt_speedup(merkle_bytes: int, iblt_bytes: int, *, plane_b_sink=None)
     return merkle_bytes / iblt_bytes
 
 
-SOURCE_CODE_SUFFIXES = frozenset({
-    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".c", ".h", ".cc", ".cpp", ".go", ".java", ".mjs",
-    ".cjs", ".mts", ".cts", ".kt", ".swift", ".rb", ".sh", ".ps1", ".toml", ".json", ".yml", ".yaml", ".sql", ".tla", ".cfg",
-})
+SOURCE_CODE_SUFFIXES = frozenset({".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".c", ".h", ".cc", ".cpp", ".go", ".java", ".mjs", ".cjs", ".mts", ".cts", ".kt", ".swift", ".rb", ".sh", ".ps1", ".toml", ".json", ".yml", ".yaml", ".sql", ".tla", ".cfg"})
 _CODE_DIRS = frozenset({"core", "native", "desktop", "src", "tools", "tests", "schemas"})
 
 
@@ -476,8 +468,7 @@ class Store2ShardManager:
 
     def _shard_lock(self, key) -> threading.Lock:
         # Release the registry before waiting for a shard or calling the binding.
-        with self._lock:
-            return self._shard_locks.setdefault(key, threading.Lock())
+        with self._lock: return self._shard_locks.setdefault(key, threading.Lock())
 
     def apply_mutation(self, project_id: str, doc_kind: str, doc_path: str, *, op_kind: str,
                        valid_time_ms: int, record_time_ms: int, payload: object) -> dict[str, object]:
@@ -563,8 +554,7 @@ class GroupKeyManager:
 
     @property
     def sink_errors(self) -> tuple[tuple[str, Exception], ...]:
-        with self._lock:
-            return tuple(self._sink_errors)
+        with self._lock: return tuple(self._sink_errors)
 
     def select_protocol(self, protocol: str) -> None:
         if type(protocol) is not str:

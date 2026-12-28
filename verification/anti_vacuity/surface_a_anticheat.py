@@ -88,14 +88,16 @@ def _functions(code):
         elif (tail := re.search(r"[{;]", code[m.end():])) and tail[0] == "{":
             outer_end = _end(code, m.end() + tail.start())
 def _predicates(code, top_only=False):
-    chunks = [] if top_only else [code]
-    if top_only:
-        s, i, n = (1, 1, len(code) - 1) if code.startswith("{") else (0, 0, len(code))
+    chunks, pending = ([], [code]) if top_only else ([code], [])
+    while pending:
+        seg = pending.pop(); s = stmt = i = int(seg.startswith("{")); n = len(seg) - s
         while i < n:
-            if code[i] == "{": chunks.append(code[s:i]); s = i = _end(code, i)
-            elif code[i] in "([": i = _end(code, i)
-            else: i += 1
-        chunks.append(code[s:n])
+            if seg[i] == "{":
+                end = _end(seg, i); chunks.append(seg[s:i])
+                if (m := re.fullmatch(r"(?:(?:let\b[^=]+|[\w.]+)\s*=\s*)?(?:'(\w+)\s*:\s*)?(?:unsafe\s*)?", seg[stmt:i].strip())) and not re.search(r"\blet\b" + (rf"|\bbreak\s*'{m[1]}\b" if m[1] else ""), seg[i:end]): pending.append(seg[i:end])
+                s = stmt = i = end
+            else: stmt = i + 1 if seg[i] == ";" else stmt; i = _end(seg, i) if seg[i] in "([" else i + 1
+        chunks.append(seg[s:n])
     for chunk in chunks:
         for m in re.finditer(r"\bkani\s*::\s*(any_where|assume)\s*(?:::\s*<[^>]+>\s*)?\(", chunk):
             expr, params = chunk[m.end():_end(chunk, m.end() - 1) - 1], ""
@@ -105,7 +107,6 @@ def _predicates(code, top_only=False):
 def _safe_path_attr(raw, inner):
     m = re.fullmatch(r'#\s*\[\s*path\s*=\s*"([A-Za-z0-9_][A-Za-z0-9_.-]*\.rs)"\s*\]', _mask(raw, True))
     return (not inner) and bool(m) and ".." not in m[1]
-
 def forbidden_in_source(path, text, allowlist=None):
     code = _mask(text)
     attrs = list(_extract_attributes(code))

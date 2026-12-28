@@ -5,11 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO), str(REPO / "core")]
 
+from verification.anti_vacuity import run_all_surfaces as runner
 from verification.anti_vacuity import surface_a_anticheat as a
 from verification.anti_vacuity import surface_c_mutation_gate as c
 from verification.tla import specular_trace_driver as driver
@@ -305,6 +307,13 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
 
         for kani_body in (
             "let x: u8 = kani::any(); let y: u8 = kani::any(); kani::assume(x < y); kani::assume(y < x);",
+            "let x: u8 = kani::any(); { kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); { { kani::assume(x < 5); } } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); unsafe { kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); 'blk: { kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); 'blk: { loop { break; } kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); let _v = { kani::assume(x < 5); 1 }; kani::assume(x > 10);",
+            "let x: u8 = kani::any(); let _r: &u8 = { kani::assume(x < 5); &x }; kani::assume(x > 10);",
             "let _x: i32 = kani::any_where(|x| x == x + 1);",
         ):
             path = self.write("kani_bad.rs", f"#[kani::proof]\nfn h() {{ {kani_body} kani::cover!(true); }}\n")
@@ -313,6 +322,16 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
         for kani_ok in (
             "let x: u8 = kani::any(); let y: u8 = kani::any(); let c: bool = kani::any();"
             " if c { kani::assume(x < y); } else { kani::assume(y < x); }",
+            "let x: u8 = kani::any(); let cond: bool = kani::any();"
+            " if cond { kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); let cond: bool = kani::any();"
+            " { if cond { kani::assume(x < 5); } kani::assume(x > 10); }",
+            "let x: u8 = kani::any(); let cond: bool = kani::any();"
+            " 'blk: { if cond { break 'blk; } kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); { let x: u8 = kani::any(); kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); let _v = { let x: u8 = kani::any(); kani::assume(x < 5); x }; kani::assume(x > 10);",
+            "let x: u8 = kani::any(); { let y: u8 = kani::any(); let x = y; kani::assume(x < 5); } kani::assume(x > 10);",
+            "let x: u8 = kani::any(); let _f = || { kani::assume(x < 5); }; kani::assume(x > 10);",
             "let n: u8 = kani::any(); let _a: u8 = kani::any_where(|v| *v < n);"
             " let _b: u8 = kani::any_where(|v| *v > n);",
         ):
@@ -367,6 +386,28 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
                 generated = c.run_live_generated_mutations(self.catalog, REPO, tla_jar=fake_jar, scratch=self.root)
                 self.assertTrue(generated.ok, generated.violations)
                 self.assertEqual(tlc.call_count, 6)
+
+    def test_live_runner_forwards_tla_jar_to_generated_mutations(self):
+        fake_jar = self.root / "tla2tools.jar"
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        ok_proc = SimpleNamespace(
+            returncode=0,
+            stdout="test result: ok. 8 passed; 0 failed\npostcondition not satisfied\n29 of 29 cover properties satisfied\n",
+        )
+        ok_res = c.SurfaceCResult(True, [], {"rows": []})
+        metrics = {}
+        with patch.object(runner, "_command", return_value=ok_proc), \
+                patch.object(a, "check_a8_verifier_output_and_argv", return_value=[]), \
+                patch.object(a, "check_rlimit_drift", return_value=[]), \
+                patch.object(a, "check_a4_kani_reachability", return_value=[]), \
+                patch.object(a, "check_a5_ensures_false_probe", return_value=[]), \
+                patch.object(c, "run_live_seeded_mutations", return_value=ok_res) as seeded_call, \
+                patch.object(c, "run_live_generated_mutations", return_value=ok_res) as generated_call:
+            errors = runner._live(self.catalog, fake_jar, scratch, metrics, REPO, run_mutations=True)
+        self.assertEqual(errors, [])
+        seeded_call.assert_called_once_with(self.catalog, REPO, tla_jar=fake_jar, scratch=scratch)
+        generated_call.assert_called_once_with(self.catalog, REPO, tla_jar=fake_jar, scratch=scratch)
 
 
 if __name__ == "__main__":

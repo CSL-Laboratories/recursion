@@ -97,6 +97,7 @@ class _CrossOSStarter:
     def __init__(self, routes: Mapping[str, Any] | None = None, *, kill_tree: _runtime.CrossOSKillTree | None = None,
                  reconciler: _runtime.CrossOSExitReconciler | None = None) -> None:
         self._routes = dict(routes or {})
+        self._wave3b_runtime = None
         self._kill_tree, self._reconciler = kill_tree, reconciler
         self._route_starter = self._state_dir = self._ensure_engine_mcp = self._revoke_grant = self._daemon_registry = None
         self.results: dict[str, dict[str, Any]] = {}
@@ -200,6 +201,8 @@ class _CrossOSStarter:
             self._active_pids.discard(pid)
 
     def __call__(self, params: Mapping[str, Any]) -> dict[str, str]:
+        if self._wave3b_runtime is not None:
+            self._wave3b_runtime.assert_preexec_ready()
         run_id, engine = str(params.get("run_id", "")), str(params.get("engine", ""))
         entry = self._routes.get(engine)
         launcher = entry.get("starter") if isinstance(entry, Mapping) else None
@@ -474,6 +477,7 @@ class CrossOSDaemonRuntime:
         self.store, self.gui, self._door, self._kill_tree = store, gui, door, kill_tree
         self._run_registry, self._reconciler = run_registry, reconciler
         self._plugins, self._host_persistence_handler = plugins, host_persistence_handler
+        self._wave3b_runtime = None
         self._close_lock, self._closed = threading.Lock(), False
         self._engine_mcp_server, self._gc_tuned, self._timer_tuned = None, gc_tuned, timer_tuned
 
@@ -517,11 +521,19 @@ class CrossOSDaemonRuntime:
             "gui_address": list(self.gui_address) if self.gui_address is not None else None,
         }
 
+    def _shutdown_wave3b(self):
+        if self._wave3b_runtime is not None:
+            try:
+                self._wave3b_runtime.shutdown()
+            except Exception:
+                log.warning("Wave 3B shutdown failed", exc_info=True)
+
     def close(self) -> None:
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
+        wave3b_stopped = False
         try:
             self._daemon.close()
             rs = getattr(getattr(self.control, "starter", None), "_route_starter", None)
@@ -552,6 +564,8 @@ class CrossOSDaemonRuntime:
                     except Exception:
                         log.warning("flush_pending failed during shutdown", exc_info=True)
                 teardown_failed = False  # a bool, not the exception: no exc->frame reference cycle
+                self._shutdown_wave3b()
+                wave3b_stopped = True
                 try:  # a StoreError from registry.close() still propagates, after every handle is released
                     _runtime.teardown_composition(
                         hooks=self.hooks, context=self.context, server=self.server, door=self._door,
@@ -565,6 +579,8 @@ class CrossOSDaemonRuntime:
                         with contextlib.suppress(Exception) if teardown_failed else contextlib.nullcontext():
                             self._kill_tree.close()
         finally:
+            if not wave3b_stopped:
+                self._shutdown_wave3b()
             try:
                 if self._timer_tuned:
                     self._timer_tuned = False
@@ -584,7 +600,7 @@ def compose_local_runtime(
     with_gui: bool = False, transport: str = "auto", gui_port: int = 0, confirm_timeout_s: float = 5.0,
     workspace_roots: tuple[str | os.PathLike[str], ...] = (), config_dir: str | os.PathLike[str] | None = None,
     plugin_dirs: Sequence[str | os.PathLike[str]] = (), plugin_options: Mapping[str, Any] | None = None,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.monotonic, wave3b_config: Any = None,
 ) -> CrossOSDaemonRuntime:
     """Boot a live cross-OS Recursion local daemon runtime on Windows, macOS, or Linux."""
     opt_out_win32_ecoqos()
@@ -605,6 +621,7 @@ def compose_local_runtime(
 
     hostos_svc = registry = reconciler = control = None
     door = gui = hp_handler = plugin_host = engine_mcp_server = None
+    wave3b = None
     gc_tuned: tuple[bool, bool] | bool = False
     timer_tuned = False
 
@@ -620,6 +637,8 @@ def compose_local_runtime(
                 with contextlib.suppress(Exception): gui.__exit__(None, None, None)
             if hp_handler is not None and control is not None:
                 with contextlib.suppress(Exception): control.unregister_control_method("host.persistence", hp_handler)
+            if wave3b is not None:
+                with contextlib.suppress(Exception): wave3b.shutdown()
             if hooks is not None:
                 with contextlib.suppress(Exception):
                     _runtime.teardown_composition(hooks=hooks, context=context, server=server, door=door,
@@ -668,8 +687,15 @@ def compose_local_runtime(
             api_cls, control_cls = ControlAPI, _PosixDaemonControl
             wire_crossos_inproc_fastpath = None
         api: ControlAPI = api_cls(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
+        from . import _runtime_wave3b
+        store = hooks.open_store(effective_state)
+        context.store = store
+        wave3b = _runtime_wave3b.compose(wave3b_config, store, lazy=wave3b_config is None)
+        starter._wave3b_runtime = wave3b
+        wave3b.assert_preexec_ready()
         plugin_host = _runtime.build_crossos_plugin_host(
             effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
+            wave3b_runtime=wave3b,
         )
         control = control_cls(
             api, registry, daemon, starter, effective_state,
@@ -694,8 +720,6 @@ def compose_local_runtime(
         context.state_dir, context.registry = effective_state, daemon.registry
         context.control_registry, context.control = registry, control
         reconciler.adopt_on_startup()
-        store = hooks.open_store(effective_state)
-        context.store = store
         hooks.start_services(context)
         _runtime.wire_crossos_plugin_security(hooks, plugin_host=plugin_host)
         reconciler.start()
@@ -730,6 +754,7 @@ def compose_local_runtime(
         _cleanup()
         raise
     runtime._engine_mcp_server = engine_mcp_server
+    runtime._wave3b_runtime = wave3b
     return runtime
 
 def _doctor_platform() -> dict[str, Any]:

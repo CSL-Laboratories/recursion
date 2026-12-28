@@ -5,7 +5,8 @@ Verifies:
   with zero tabs, ``private: true``, Apache-2.0 license, and ``test:ui`` script.
 * ``desktop/tests/e2e/`` retains its exact six contract-pinned files untouched.
 * Live ``npm run test:ui -- --ci`` and ``node tools/run_root_test_ui.mjs --ci`` exit 0
-  with ``passed: true``, ``e2e_checked: 4``, and ``js_suites: 12``.
+  with ``passed: true`` and ``e2e_checked: 4``. The ``js_suites`` count matches the
+  discovered ``desktop/tests/js/check_*.mjs`` suites (at least 12).
 * Unknown flags exit nonzero; ``--python ...`` without ``desktop/tests/run_test_ui.mjs``
   fails closed with exit 1 and ``browser_runner_evaluator_absent``.
 * Delegation path propagates exact args, caller cwd, and nonzero exit status cleanly.
@@ -42,6 +43,11 @@ E2E_PINNED = [
     "package.json",
     "run_ui_e2e.mjs",
 ]
+
+
+def _expected_js_suites() -> int:
+    js_dir = REPO / "desktop" / "tests" / "js"
+    return sum(1 for p in js_dir.glob("check_*.mjs") if p.is_file())
 
 
 def _git_blob(relpath: str) -> bytes | None:
@@ -186,11 +192,13 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
         direct_fps, direct_obj = direct_lines[-2], direct_lines[-1]
         self.assertIs(True, direct_fps["passed"])
         self.assertIs(needs_wal_stub, direct_fps["sqlite_stubbed"])
+        expected_js = _expected_js_suites()
+        self.assertGreaterEqual(expected_js, 12)
         expected_summary = {
             "probe": "interactive_agent_human_surface",
             "mode": "ci",
             "e2e_checked": 4,
-            "js_suites": 12,
+            "js_suites": expected_js,
             "passed": True,
         }
         if needs_wal_stub:
@@ -436,11 +444,13 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
                 ci_lines = _json_lines(ci.stdout)
                 self.assertGreaterEqual(len(ci_lines), 2, ci.stdout)
                 self.assertIs(needs_wal_stub, ci_lines[-2]["sqlite_stubbed"])
+                expected_js = _expected_js_suites()
+                self.assertGreaterEqual(expected_js, 12)
                 expected_ci = {
                     "probe": "interactive_agent_human_surface",
                     "mode": "ci",
                     "e2e_checked": 4,
-                    "js_suites": 12,
+                    "js_suites": expected_js,
                     "passed": True,
                 }
                 if needs_wal_stub:

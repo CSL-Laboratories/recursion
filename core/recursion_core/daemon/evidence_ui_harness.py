@@ -247,7 +247,7 @@ UI_STAGE_CAPS = {
     "APPROVAL_producer": False,
     "UI_3TIER_profiles": False,
     "DESKTOP_tauri_shell": False,
-    "UI_A11Y_WCAG22": False,
+    "UI_A11Y_WCAG22": True,
     "RT4C_desktop_hardening": False,
     "RT7A_gui_threads": False,
     "RT7B_desktop_guards": False,

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import ntpath
 import os
 import stat
 import sys
@@ -126,12 +127,11 @@ def canonical_lock_key(path: str) -> str:
         raw = raw[4:]
     if raw.startswith("\\\\") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
         cleaned = raw.replace("/", "\\")
-        prefix = "\\\\" if cleaned.startswith("\\\\") else ""
-        tail = cleaned[2:] if prefix else cleaned
+        prefix, tail = ("\\\\", cleaned[2:]) if cleaned.startswith("\\\\") else ("", cleaned)
         while "\\\\" in tail:
             tail = tail.replace("\\\\", "\\")
-        cleaned = prefix + tail
-        if len(cleaned) > 3 and cleaned.endswith("\\"):
+        cleaned = ntpath.normpath(prefix + tail)
+        if len(cleaned) > 3:
             cleaned = cleaned.rstrip("\\")
         return cleaned.casefold()
     return os.path.normpath(raw)

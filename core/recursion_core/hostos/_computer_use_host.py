@@ -44,12 +44,37 @@ _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
 def _parse_png_dimensions(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
-    if len(data) < 24 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
+    n = len(data)
+    if n < 33 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
         return None
-    if struct.unpack(">I", data[8:12])[0] < 13:
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    if ihdr_len != 13:
         return None
     w, h = struct.unpack(">II", data[16:24])
-    return (w, h) if (1 <= w <= max_dim and 1 <= h <= max_dim) else None
+    if not (1 <= w <= max_dim and 1 <= h <= max_dim):
+        return None
+    offset = 33
+    saw_idat = False
+    saw_iend = False
+    while offset < n:
+        if offset + 12 > n:
+            return None
+        chunk_len = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        next_offset = offset + 12 + chunk_len
+        if next_offset > n:
+            return None
+        if chunk_type == b"IHDR":
+            return None
+        if chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            if chunk_len != 0 or next_offset != n:
+                return None
+            saw_iend = True
+            break
+        offset = next_offset
+    return (w, h) if (saw_idat and saw_iend) else None
 
 _XDOTOOL_KEYSYMS: dict[str, str] = {
     **{chr(c): chr(c) for c in range(ord("a"), ord("z") + 1)},
@@ -104,6 +129,7 @@ class HostDesktopBackend:
 
         self._bounds_explicit = (width is not None or height is not None)
         self._bounds_synced = False
+        self._bounds_gen = 0
         self._width = min(max(1, int(1920 if width is None else width)), MAX_SCREEN_DIM)
         self._height = min(max(1, int(1080 if height is None else height)), MAX_SCREEN_DIM)
         self._timeout_s = max(0.2, min(float(timeout_s), 30.0))
@@ -154,7 +180,9 @@ class HostDesktopBackend:
         return "unsupported"
 
     def screen_bounds(self) -> tuple[int, int]:
-        if not self._bounds_explicit and not self._bounds_synced and self._native_desktop_enabled():
+        with self._bounds_lock:
+            need_sync = not self._bounds_explicit and not self._bounds_synced
+        if need_sync and self._native_desktop_enabled():
             plat = self._effective_platform()
             if plat in ("win32", "darwin"):
                 from recursion_core.hostos.computer_use import ComputerUseError
@@ -168,34 +196,46 @@ class HostDesktopBackend:
         """Query live OS screen dimensions on Windows/macOS and update cached input bounds."""
 
         plat = self._effective_platform()
-        if plat == "win32":
+        if plat in ("win32", "darwin") and self._native_desktop_enabled():
             from recursion_core.hostos import _desktop_native
 
-            w, h = _desktop_native.win32_screen_size(self._get_native_api("win32"))
+            w, h = (
+                _desktop_native.win32_screen_size(self._get_native_api("win32"))
+                if plat == "win32"
+                else _desktop_native.darwin_screen_size(self._get_native_api("darwin"))
+            )
             with self._bounds_lock:
                 self._width, self._height = w, h
                 self._bounds_synced = True
-            return w, h
-        if plat == "darwin":
-            from recursion_core.hostos import _desktop_native
-
-            w, h = _desktop_native.darwin_screen_size(self._get_native_api("darwin"))
-            with self._bounds_lock:
-                self._width, self._height = w, h
-                self._bounds_synced = True
+                self._bounds_gen += 1
             return w, h
         with self._bounds_lock:
             return self._width, self._height
 
     def _resolve_binary(self, binary: str) -> str | None:
-        if type(binary) is not str or not binary or any(ch in binary for ch in "/\\\x00") or binary in (".", ".."):
+        if (
+            type(binary) is not str
+            or not binary
+            or any(ch in binary for ch in "/\\\x00")
+            or (os.name == "nt" and ":" in binary)
+            or binary in (".", "..")
+        ):
             return None
+        resolved_trusted: list[str] = []
+        if os.name != "nt":
+            for raw_dir in self._trusted_bin_dirs:
+                if type(raw_dir) is not str or "\x00" in raw_dir or not (raw_dir.startswith("/") or os.path.isabs(raw_dir)):
+                    continue
+                try:
+                    resolved_trusted.append(os.path.realpath(raw_dir))
+                except (OSError, ValueError):
+                    continue
         for directory in self._trusted_bin_dirs:
-            if type(directory) is not str or not (directory.startswith("/") or os.path.isabs(directory)):
+            if type(directory) is not str or "\x00" in directory or not (directory.startswith("/") or os.path.isabs(directory)):
                 continue
             try:
                 dir_st = os.stat(directory)
-            except OSError:
+            except (OSError, ValueError):
                 continue
             if not stat.S_ISDIR(dir_st.st_mode):
                 continue
@@ -204,14 +244,24 @@ class HostDesktopBackend:
             full = os.path.join(directory, binary)
             try:
                 st = os.stat(full)
-                resolved_parent = os.stat(os.path.dirname(os.path.realpath(full)))
-            except OSError:
+                real_full = os.path.realpath(full)
+                resolved_parent = os.stat(os.path.dirname(real_full))
+            except (OSError, ValueError):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
             if os.name != "nt":
+                in_trusted = False
+                for tdir in resolved_trusted:
+                    try:
+                        if os.path.commonpath([tdir, real_full]) == tdir:
+                            in_trusted = True
+                            break
+                    except ValueError:
+                        continue
                 if (
-                    (st.st_mode & stat.S_IWOTH)
+                    not in_trusted
+                    or (st.st_mode & stat.S_IWOTH)
                     or (resolved_parent.st_mode & stat.S_IWOTH)
                     or not (st.st_mode & 0o111)
                     or not os.access(full, os.X_OK)
@@ -333,39 +383,45 @@ class HostDesktopBackend:
         cap = MAX_SCREENSHOT_BYTES if max_bytes is None else max(0, int(max_bytes))
         deadline = time.monotonic() + self._timeout_s
         timed_out = threading.Event()
-        try:
-            proc = subprocess.Popen(
-                argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-        except OSError as exc:
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            with contextlib.suppress(OSError, ValueError):
-                while proc.stderr.read(4096):
-                    pass
 
         def _on_timeout() -> None:
             timed_out.set()
-            with contextlib.suppress(OSError):
-                proc.kill()
+            if proc is not None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
 
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-        timer = threading.Timer(self._timeout_s, _on_timeout)
-        timer.daemon = True
-        timer.start()
-        buf = bytearray()
+        proc = None
+        timer = None
         try:
+            try:
+                proc = subprocess.Popen(
+                    argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                )
+            except OSError as exc:
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
+            timer = threading.Timer(self._timeout_s, _on_timeout)
+            timer.daemon = True
+            timer.start()
+            buf = bytearray()
             if proc.stdout is None:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop stdout pipe unavailable")
+            # A descendant can keep the pipe open even after the timer kills the direct child.
+            try:
+                os.set_blocking(proc.stdout.fileno(), False)
+            except (OSError, ValueError) as exc:
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
             while True:
                 if timed_out.is_set() or time.monotonic() >= deadline:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop tool timed out")
                 want = min(_STREAM_CHUNK_BYTES, (cap + 1) - len(buf))
-                chunk = proc.stdout.read(want)
+                try:
+                    chunk = proc.stdout.read(want)
+                except OSError as exc:
+                    raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
+                if chunk is None:  # no bytes yet on the unbuffered, nonblocking pipe
+                    timed_out.wait(min(0.01, max(0.0, deadline - time.monotonic())))
+                    continue
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -382,17 +438,28 @@ class HostDesktopBackend:
                 raise ComputerUseError("engine_error", "host_desktop_failed", f"tool exited {rc}")
             return bytes(buf)
         finally:
-            timer.cancel()
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=2.0)
-            err_thread.join(timeout=1.0)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+            try:
+                if timer is not None:
+                    timer.cancel()
+            finally:
+                if proc is not None:
+                    try:
+                        running = True
+                        try:
+                            running = proc.poll() is None
+                        except OSError:
+                            running = True
+                        if running:
+                            try:
+                                with contextlib.suppress(OSError):
+                                    proc.kill()
+                            finally:
+                                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                                    proc.wait(timeout=2.0)
+                    finally:
+                        if proc.stdout is not None:
+                            with contextlib.suppress(OSError):
+                                proc.stdout.close()
 
     @staticmethod
     def _build_xdotool_argv(xdotool: str, action: str, arguments: Mapping[str, Any]) -> list[str]:
@@ -437,6 +504,8 @@ class HostDesktopBackend:
         plat = self._effective_platform()
         if action != "screenshot":
             raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
+        with self._bounds_lock:
+            bounds_gen = self._bounds_gen
         screen_dims: tuple[int, int] | None = None
         if plat == "win32" and self._native_desktop_enabled():
             from recursion_core.hostos import _desktop_native
@@ -465,8 +534,10 @@ class HostDesktopBackend:
         width, height = dims
         scr_w, scr_h = dims if screen_dims is None else screen_dims
         with self._bounds_lock:
-            self._width, self._height = scr_w, scr_h
-            self._bounds_synced = True
+            if self._bounds_gen == bounds_gen:
+                self._width, self._height = scr_w, scr_h
+                self._bounds_synced = True
+                self._bounds_gen += 1
         return {
             "mime_type": "image/png",
             "width": width,
@@ -479,6 +550,25 @@ class HostDesktopBackend:
             "sha256": hashlib.sha256(raw).hexdigest(),
             "data_base64": base64.b64encode(raw).decode("ascii"),
         }
+
+    def _check_input_coords(self, action: str, arguments: Mapping[str, Any], width: int, height: int) -> None:
+        from recursion_core.hostos.computer_use import ComputerUseError
+
+        pairs: list[tuple[str, str]] = []
+        if action in ("move", "click"):
+            pairs.append(("x", "y"))
+        elif action == "drag":
+            pairs.extend((("x", "y"), ("to_x", "to_y")))
+        elif action == "scroll" and ("x" in arguments or "y" in arguments):
+            pairs.append(("x", "y"))
+        for kx, ky in pairs:
+            xv, yv = arguments.get(kx), arguments.get(ky)
+            if type(xv) is not int or type(yv) is not int or not (0 <= xv < width and 0 <= yv < height):
+                raise ComputerUseError(
+                    "request_invalid",
+                    "coordinate_out_of_bounds",
+                    f"{action} coordinates ({xv!r}, {yv!r}) outside active screen {width}x{height}",
+                )
 
     def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from recursion_core.hostos.computer_use import ComputerUseError
@@ -493,6 +583,8 @@ class HostDesktopBackend:
             if plat == "darwin" and self._native_desktop_enabled():
                 from recursion_core.hostos import _desktop_native
 
+                scr_w, scr_h = self.query_screen_size()
+                self._check_input_coords(action, arguments, scr_w, scr_h)
                 return _desktop_native.darwin_execute_input(
                     action,
                     arguments,
@@ -503,5 +595,7 @@ class HostDesktopBackend:
             xdotool = self._resolve_binary("xdotool")
             if xdotool is None:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {plat}")
+            scr_w, scr_h = self.screen_bounds()
+            self._check_input_coords(action, arguments, scr_w, scr_h)
             self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
             return {"executed": True, "action": action}

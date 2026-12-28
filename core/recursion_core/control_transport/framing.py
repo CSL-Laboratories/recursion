@@ -66,6 +66,19 @@ def decode_body(body: bytes) -> dict[str, Any]:
     return message
 
 
+def _recv_deadline(sock: socket.socket, size: int, deadline: float | None) -> bytes:
+    """Receive up to ``size`` bytes within ``deadline``, rejecting reads completed past ``deadline``."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("frame_deadline")
+        sock.settimeout(remaining)
+    chunk = sock.recv(size)
+    if chunk and deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("frame_deadline")
+    return chunk
+
+
 def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes | None:
     """Read exactly ``n`` bytes; ``None`` on a clean close before the first byte.
 
@@ -75,12 +88,7 @@ def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> b
     chunks: list[bytes] = []
     got = 0
     while got < n:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
-        chunk = sock.recv(n - got)
+        chunk = _recv_deadline(sock, n - got, deadline)
         if not chunk:
             if got == 0:
                 return None
@@ -136,12 +144,7 @@ def read_frame_buffered(
 ) -> dict[str, Any] | None:
     """Read one frame using a caller-owned receive buffer so header + body arrive in one ``recv``."""
     while len(buf) < HEADER.size:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
-        chunk = sock.recv(65536)
+        chunk = _recv_deadline(sock, 65536, deadline)
         if not chunk:
             if not buf:
                 return None
@@ -158,12 +161,7 @@ def read_frame_buffered(
         raise FrameError("frame_too_large")
     total = HEADER.size + length
     while len(buf) < total:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("frame_deadline")
-            sock.settimeout(remaining)
-        chunk = sock.recv(min(65536, max(4096, total - len(buf))))
+        chunk = _recv_deadline(sock, min(65536, max(4096, total - len(buf))), deadline)
         if not chunk:
             raise FrameError("frame_truncated")
         buf.extend(chunk)

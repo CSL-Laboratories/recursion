@@ -25,7 +25,7 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   `cgroup.events` reads `populated 0` and the main process's exit was seen by
   `waitpid`. Otherwise it is `running` (still populated) or `unknown`. This
   launcher never books `terminated`: a same-uid escapee is unseen (see Limits),
-  so an empty leaf does not prove the tree ended (PRODUCT.md 055cc7a5 §3.4 S5 and
+  so an empty leaf does not prove the tree ended (PRODUCT.md 055cc7a5 section 3.4 S5 and
   the Stop bullet, C1-27). Every outcome carries `escape_observable=False`;
   `terminated` is reserved for a launch path that can observe escapes. A populated
   or unobserved leaf is never removed: populated `0` with the main exit unseen is
@@ -36,10 +36,10 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   the registry still owns, including another launcher's on the same root; those
   leaves are untouched. `adopt(name)` returns a handle for a kept leaf so the
   restarted daemon can kill it later; its best outcome is `empty`
-  (PRODUCT.md 055cc7a5 §3.1, Q38/O53).
+  (PRODUCT.md 055cc7a5 section 3.1, Q38/O53).
 - Errors: a cleanup problem never replaces the original exception; it is added
   as a note. On a clean exit, incomplete cleanup raises `CleanupIncomplete`.
-- Interrupted cleanup: `finally` can be interrupted (PRODUCT.md 055cc7a5 §3.4,
+- Interrupted cleanup: `finally` can be interrupted (PRODUCT.md 055cc7a5 section 3.4,
   C2-10), so an exception raised inside cleanup (a second `KeyboardInterrupt`, for example)
   is noted and the kill retried, up to 5 attempts, on every exit path; the
   interrupt still propagates. Only a final outcome (leaf removed) is cached; any
@@ -58,7 +58,7 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   Engine linger plus an operator-owned leaf is not containment. The owner, 2026-11-07,
   recorded on B6 and B9: "linger for the engine user and leaf containment
   conflict ... design the cross-uid path so the engine has no user manager during
-  runs." Owner-reported host evidence (gs-worker-nbg, Ubuntu 26.04.1, kernel 7.0,
+  runs." Owner-reported host evidence (Linux test host, Ubuntu 26.04.1, kernel 7.0,
   systemd 259, 2026-11-07; recorded on CSL-728 and CSL-738, not re-measured here): a
   lingering engine user inside a root-created wrapper unit ran
   `systemd-run --user` (exit 0) and started a process in its own
@@ -71,7 +71,7 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
 - Open for the owner (CSL-738 wiring): the launcher must sit in the delegated
   subtree, so if the daemon unit is the launcher, its runs sit inside the
   daemon's own unit and a default `KillMode=control-group` stop ends them,
-  against §3.1 ("runs live outside the daemon's own unit"). Which process
+  against section 3.1 ("runs live outside the daemon's own unit"). Which process
   launches, and where the delegated root sits, is not decided here.
 - Child environment (B1) is not handled here: `env` is passed through as given.
 

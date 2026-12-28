@@ -210,17 +210,17 @@ def _pick(parsed: dict) -> dict:
 
 
 def _collect_secrets(node, secret: bool, found: set) -> None:
-    if type(node) is dict:
-        for key, value in node.items():
-            hidden = secret or (type(key) is str and key.lower() in _SECRET_KEYS)
-            _collect_secrets(value, hidden, found)
-        return
-    if type(node) is list:
-        for item in node:
-            _collect_secrets(item, secret, found)
-        return
-    if secret and type(node) is str and node:
-        found.add(node)
+    stack = [(node, secret)]
+    while stack:
+        node, secret = stack.pop()
+        if type(node) is dict:
+            for key, value in node.items():
+                hidden = secret or (type(key) is str and key.lower() in _SECRET_KEYS)
+                stack.append((value, hidden))
+        elif type(node) is list:
+            stack.extend((item, secret) for item in node)
+        elif secret and type(node) is str and node:
+            found.add(node)
 
 
 def _model_blocked(parsed: dict, model: str) -> bool:

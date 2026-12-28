@@ -14,6 +14,11 @@
   --core-mono: ui-monospace, monospace;
 }
 
+/* Leave room for the fixed approval region when scrolling to a focused control. */
+html {
+  scroll-padding-bottom: 15rem;
+}
+
 body {
   margin: 0;
   background: var(--core-bg);
@@ -39,6 +44,15 @@ body {
   color: var(--core-fg);
   background: transparent;
   border: 1px solid var(--core-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
+}
+
+.core-bar button:focus-visible {
+  outline: 2px solid var(--core-accent);
+  outline-offset: 2px;
 }
 
 #stop-confirm {
@@ -81,6 +95,25 @@ body {
   color: var(--theme-fg);
   background: transparent;
   border: 1px solid var(--theme-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
+}
+
+[data-theme-scope] input,
+[data-theme-scope] textarea {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.25rem 0.5rem;
+  scroll-margin-bottom: 15rem;
+}
+
+[data-theme-scope] button:focus-visible,
+[data-theme-scope] input:focus-visible,
+[data-theme-scope] textarea:focus-visible {
+  outline: 2px solid var(--theme-accent);
+  outline-offset: 2px;
 }
 
 [data-theme-scope] table.runs td,
@@ -113,6 +146,7 @@ body {
 
 #core-approval {
   position: fixed;
+  contain: layout style;
   left: 0;
   right: 0;
   bottom: 0;
@@ -145,10 +179,81 @@ body {
   color: var(--core-fg);
   background: var(--core-bg);
   border: 1px solid var(--core-accent);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0.35rem 0.65rem;
+  scroll-margin-bottom: 15rem;
   margin-right: 0.5rem;
+}
+
+#core-approval button:focus-visible {
+  outline: 2px solid var(--core-accent);
+  outline-offset: 2px;
 }
 
 footer.core-bar {
   border-top: 1px solid var(--core-border);
   border-bottom: none;
+}
+
+[data-theme-scope] #supervisory-root { max-width: 76rem; overflow-wrap: anywhere; }
+[data-theme-scope] #supervisory-root button { padding: .45rem .75rem; font: inherit; cursor: pointer; }
+[data-theme-scope] #supervisory-root button:disabled { color: var(--theme-muted); cursor: default; }
+[data-theme-scope] #supervisory-root button:focus-visible,
+[data-theme-scope] .story-player:focus-visible { outline: 3px solid var(--theme-accent); outline-offset: 2px; }
+[data-theme-scope] button.supervisory-header {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem;
+  width: 100%; position: sticky; top: 0; background: var(--theme-bg);
+  border: 0; border-block: 1px solid var(--theme-border); text-align: left;
+}
+[data-theme-scope] #supervisory-root .supervisory-header { padding: .85rem 0; font-size: 1.25rem; font-weight: 600; }
+[data-theme-scope] .alarm-count { color: var(--theme-muted); font: .9rem var(--core-mono); }
+.rung-bar, .story-controls, .banner-row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.story-controls[hidden] { display: none; }
+.rung-bar { margin: .75rem 0; }
+.rung-bar strong { margin-right: auto; }
+[data-theme-scope] button.rung, [data-theme-scope] button.ring { border-color: transparent; }
+[data-theme-scope] button.rung[aria-current="true"] { border-bottom-color: var(--theme-accent); }
+[data-theme-scope] button.rung[aria-pressed="true"] { color: var(--theme-bg); background: var(--theme-accent); }
+.story-rings { display: flex; gap: .5rem; list-style: none; overflow-x: auto; margin: 0; padding: .4rem; }
+[data-theme-scope] .ring { display: grid; gap: .25rem; justify-items: center; width: 9rem; height: 100%; }
+[data-theme-scope] .ring[aria-current="true"] { border-color: var(--theme-border); border-radius: .5rem; }
+.ring--needs-you { --ring-color: #d94800; }
+.ring--eureka { --ring-color: #e0a100; }
+.ring--unseen { --ring-color: #3f74ab; }
+.ring--seen { --ring-color: #dedae2; }
+.ring-badge {
+  display: grid; place-items: center; width: 2.6rem; height: 2.6rem; margin: .45rem;
+  border: .28rem solid var(--ring-color); border-radius: 50%; font-size: 1.6rem; font-weight: 800;
+}
+.ring-label { font-weight: 600; }
+[data-theme-scope] .ring-project { color: var(--theme-muted); font-size: .86rem; }
+.eureka-rays { outline: .18rem dashed var(--ring-color); outline-offset: .2rem; animation: eureka-rays 12s linear infinite; }
+@keyframes eureka-rays { to { transform: rotate(360deg); } }
+[data-theme-scope] .supervisory-detail {
+  display: flex; flex-wrap: wrap; gap: 1.5rem; padding-block: 1rem; border-top: 1px solid var(--theme-border);
+}
+.story-player { flex: 3 1 30rem; min-width: 0; touch-action: pan-y; }
+.archetype-card { max-width: 70ch; overflow-x: auto; }
+.archetype-card h3, .helpers-strip h3 { margin: 0; font-size: 1.1rem; }
+[data-theme-scope] .story-sheet { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--theme-border); }
+.story-sheet button { margin-right: .5rem; }
+.story-sheet input, .story-sheet textarea { display: block; box-sizing: border-box; width: 100%; font: inherit; }
+.helpers-strip { flex: 1 1 16rem; margin: 0; min-width: 0; }
+.helpers-strip svg { display: block; max-width: 16rem; width: 100%; margin: .5rem auto; }
+[data-theme-scope] .helpers-strip path { fill: none; stroke: var(--theme-muted); }
+[data-theme-scope] .helpers-strip circle { fill: var(--theme-accent); }
+.helpers-strip ul { padding: 0; }
+.helpers-strip li { display: flex; justify-content: space-between; gap: .5rem; margin-bottom: .4rem; }
+.helpers-strip figcaption { margin-top: .5rem; max-width: 42ch; }
+[data-theme-scope] .fate-pill { border: 1px solid var(--theme-border); border-radius: 1rem; padding: 0 .5rem; font-size: .85rem; }
+[data-theme-scope] .supervisory-banner { position: sticky; bottom: 0; background: var(--theme-bg); }
+[data-theme-scope] .banner-row { border-top: 1px solid var(--theme-accent); padding: .65rem 0; }
+.banner-row strong { margin-right: auto; }
+.gain-cost { border-collapse: collapse; width: 100%; }
+.gain-cost caption { font-weight: 600; text-align: left; margin-bottom: .4rem; }
+.gain-cost th, .gain-cost td { padding: .25rem .6rem; text-align: left; overflow-wrap: anywhere; }
+[data-theme-scope] .gain-cost td { border-top: 1px solid var(--theme-border); }
+@media (prefers-reduced-motion: reduce) {
+  .ring, .ring-badge, .story-player, .supervisory-banner, .eureka-rays { animation: none; transition: none; transform: none; }
 }

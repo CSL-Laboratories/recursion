@@ -331,7 +331,7 @@ def check_private_dir(root: str, path: str, *, required: bool = False) -> None:
 
 def _folders_below(root: str, path: str) -> list[str]:
     rel = os.path.relpath(path, root)
-    if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+    if rel in (".", "..") or rel.startswith(".." + os.sep) or os.path.isabs(rel):
         raise InstallRefused("path_escapes", path)
     folders, cur = [], root
     for part in rel.split(os.sep):
@@ -480,21 +480,44 @@ def file_untrusted(path: str, info: os.stat_result) -> str:
     return ""
 
 
+def _reconcile_published(path: str, mine: tuple[int, int], published) -> bool:
+    """Confirm whether ``mine`` reached ``path`` and notify ``published`` if it did."""
+
+    with contextlib.suppress(OSError):
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino) == mine:
+            if published is not None:
+                published(path)
+            return True
+    return False
+
+
 def write_exclusive(path: str, data: bytes, mode: int, published=None) -> None:
     """Create ``path`` as a new regular file holding ``data``. Anything already there is refused.
     ``published(path)``, if given, is called once the file is at its name, before the temporary name is removed
     and the folder synced: a failure after that call leaves the new file in place."""
 
     tmp = _write_temp(path, data, mode)
+    mine = None
+    calling_published = False
     try:
+        with contextlib.suppress(OSError):
+            info = os.lstat(tmp)
+            mine = (info.st_dev, info.st_ino)
         try:
             os.link(tmp, path, follow_symlinks=False)
         except FileExistsError:
             raise InstallRefused("already_present", path) from None
         if published is not None:
+            calling_published = True
             published(path)
+    except BaseException:
+        if not calling_published and mine is not None:
+            _reconcile_published(path, mine, published)
+        raise
     finally:
-        os.unlink(tmp)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
     _fsync_dir(os.path.dirname(path))
 
 
@@ -512,14 +535,62 @@ def replace_regular(path: str, data: bytes, mode: int, published=None) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise InstallRefused("not_regular", path)
     tmp = _write_temp(path, data, mode)
+    mine = None
+    calling_published = False
     try:
+        with contextlib.suppress(OSError):
+            tinfo = os.lstat(tmp)
+            mine = (tinfo.st_dev, tinfo.st_ino)
         os.replace(tmp, path)
+        if published is not None:
+            calling_published = True
+            published(path)
     except BaseException:
-        os.unlink(tmp)
+        landed = calling_published or (mine is not None and _reconcile_published(path, mine, published))
+        if not landed:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
         raise
-    if published is not None:
-        published(path)
     _fsync_dir(os.path.dirname(path))
+
+
+def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
+    """Remove the file ``name`` of the opened folder ``fd`` only if, at the moment it is removed, it is the very
+    file ``mine`` this run made: the entry is first renamed to a fresh name of this run in the same folder, where
+    no other program puts a file, and the file at that name is compared with ``mine``; only then is it unlinked. A
+    file of another program found so is put back at its name (never over a file put there since) and kept.
+    Returns ("removed", ""), ("gone", "") when nothing is at the name, ("other", "") when another file is there,
+    or ("left", the name the run's file is at) when it could not be removed."""
+
+    aside = f".{name}.{secrets.token_hex(8)}.gone"
+    try:
+        os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
+    except FileNotFoundError:
+        return "gone", ""
+    except OSError:
+        return "left", name
+    try:
+        info = os.stat(aside, dir_fd=fd, follow_symlinks=False)
+    except OSError:
+        return "left", aside
+    if (info.st_dev, info.st_ino) == mine:
+        try:
+            os.unlink(aside, dir_fd=fd)
+        except FileNotFoundError:
+            return "gone", ""
+        except OSError:
+            return "left", aside
+        return "removed", ""
+    try:  # another program's file: back at its name, never over one put there since
+        os.link(aside, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.unlink(aside, dir_fd=fd)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return "other", ""
+        with contextlib.suppress(OSError):
+            os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
+    return "other", ""
 
 
 def unlink_regular(path: str) -> bool:

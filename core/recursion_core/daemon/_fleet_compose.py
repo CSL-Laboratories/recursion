@@ -125,3 +125,87 @@ def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, e
                     launcher_factory(engine), clock, credentials, environ, **_in_process_options(entry),
                 )
     return adapters
+
+
+E_FLEET_QUOTA_LOCK = "E_FLEET_QUOTA_LOCK"
+E_ZDR_LORA_COLOCATION = "E_ZDR_LORA_COLOCATION"
+
+
+class FleetComposeError(RuntimeError):
+    def __init__(self, code, detail=""):
+        self.code, self.detail = code, detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def check_zdr_lora_slot(serving_cfg_or_dict):
+    cfg = serving_cfg_or_dict
+    get = cfg.get if hasattr(cfg, "get") else lambda key: getattr(cfg, key, None)
+    if get("zdr") or get("zdr_tenant") or get("regulated_zdr") or get("zdr_required"):
+        dedicated = get("dedicated_lora_slot") is True or get("lora_slot") == "dedicated"
+        shared = get("shared_lora_slot") or get("lora_slot_shared") or get("colocated")
+        if not dedicated or shared or get("lora_slot") in ("shared", "colocated"):
+            raise FleetComposeError(E_ZDR_LORA_COLOCATION, "dedicated tenant slot required")
+
+
+class FleetBus:
+    def close(self):
+        self.blackboard.close()
+
+
+def compose_fleet(cfg=None) -> FleetBus:
+    from recursion_core.fleet import arbitration, blackboard, quota_broker as quota, taint_airlock, wire_admission
+    from recursion_core.routes import acp_adapter, local_serving_guard as guard
+
+    get = cfg.get if hasattr(cfg, "get") else lambda key, default=None: getattr(cfg, key, default)
+    bus = FleetBus()
+    serving = get("serving_cfg", {"runtime": "vllm"})
+    check_zdr_lora_slot(cfg)
+    check_zdr_lora_slot(serving)
+    if isinstance(serving, dict):
+        serving = guard.ServingConfig(**{k: v for k, v in serving.items() if k in guard.ServingConfig.__dataclass_fields__})
+    bus.guard = guard.check(serving)
+    if not bus.guard.ok:
+        raise FleetComposeError(bus.guard.code, bus.guard.detail)
+    if get("strict_route"):
+        try:
+            guard.check_dual_constraint(serving.response_format, serving.tools)
+        except guard.LocalServingGuardError as exc:
+            raise FleetComposeError(exc.code, exc.detail) from exc
+
+    class LockedBroker(quota.QuotaBroker):
+        def register_credential(self, cred_id, kind):
+            personal = self.policy == quota.PolicyLock.PERSONAL_BYO
+            if (quota.CredKind(kind) == quota.CredKind.CONSUMER_CLI) != personal:
+                raise FleetComposeError(E_FLEET_QUOTA_LOCK, "credential outside policy")
+            super().register_credential(cred_id, kind)
+
+        def rotate_account(self, from_cred_id, to_cred_id):
+            raise FleetComposeError("E_QUOTA_ROTATION")
+
+        failover_credential = rotate_account
+
+    try:
+        broker = LockedBroker(get("policy_lock", get("quota_policy")), state_path=get("quota_state_path"))
+        if any(lock != broker.policy for lock in get("license_classes", ())):
+            raise FleetComposeError(E_FLEET_QUOTA_LOCK, "mixed license classes")
+        k = get("k_max", get("K_max", 1))
+        if broker.policy == quota.PolicyLock.PERSONAL_BYO and (type(k) is not int or k != quota.K_MAX):
+            raise FleetComposeError(E_FLEET_QUOTA_LOCK, "personal K_max must be one")
+        if get("rotation") or get("rotate_account"):
+            raise FleetComposeError("E_QUOTA_ROTATION")
+        if get("oauth_extraction") or get("extract_oauth"):
+            raise FleetComposeError("E_QUOTA_OAUTH_EXTRACTION")
+        credentials = get("credentials", ())
+        for cred_id, kind in credentials.items() if isinstance(credentials, dict) else credentials:
+            broker.register_credential(cred_id, kind)
+    except quota.QuotaBrokerError as exc:
+        codes = {quota.E_QUOTA_POLICY_LOCKED: E_FLEET_QUOTA_LOCK, quota.E_QUOTA_ROTATION: "E_QUOTA_ROTATION"}
+        raise FleetComposeError(codes.get(exc.code, exc.code), exc.detail) from exc
+    except ValueError as exc:
+        raise FleetComposeError(E_FLEET_QUOTA_LOCK, "invalid quota policy or credential") from exc
+    bus.quota_broker, bus.taint_airlock = broker, taint_airlock.TaintAirlock()
+    bus.wire_admission = wire_admission.FleetAdmissionController(quota_broker=broker, airlock=bus.taint_airlock)
+    bus.arbitration = arbitration.FairArbitrationScheduler()
+    bus.acp_adapter = acp_adapter.AcpAdapter()
+    bus.blackboard = blackboard.Blackboard(get("blackboard_path", ":memory:"), airlock=bus.taint_airlock)
+    return bus

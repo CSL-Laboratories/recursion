@@ -75,6 +75,8 @@ WIN32_EXTENDED_KEYS: frozenset[str] = frozenset({
     "delete", "insert", "home", "end", "page_up", "page_down",
     "up", "down", "left", "right", "print_screen", "meta", "cmd",
 })
+WIN32_MODIFIERS: frozenset[str] = frozenset({"shift", "ctrl", "alt", "meta", "cmd"})
+_DISALLOWED_TEXT_CATS: frozenset[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -453,6 +455,8 @@ def _resolve_win32_api(api: object | None) -> Any | None:
 def win32_display_available(api: object | None = None) -> bool:
     """True when an interactive Windows desktop station and non-zero screen are active."""
 
+    from recursion_core.hostos.computer_use import ComputerUseError
+
     real = _resolve_win32_api(api)
     if real is None:
         return False
@@ -461,7 +465,7 @@ def win32_display_available(api: object | None = None) -> bool:
             return False
         w, h = real.screen_size()
         return type(w) is int and type(h) is int and w > 0 and h > 0
-    except (OSError, AttributeError, ValueError, TypeError):
+    except (ComputerUseError, OSError, AttributeError, ValueError, TypeError):
         return False
 
 
@@ -585,12 +589,20 @@ def _send_compensating(send_fn: Any, events: list[Any]) -> bool:
 def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: object | None = None) -> dict[str, Any]:
     """Dispatch one validated mutating input action through Win32 SetCursorPos and SendInput."""
 
-    from recursion_core.hostos.computer_use import ComputerUseError
+    from recursion_core.hostos.computer_use import MAX_CLICKS, MAX_TYPE_TEXT_BYTES, ComputerUseError
 
+    if not isinstance(arguments, Mapping):
+        raise ComputerUseError("request_invalid", "invalid_argument", "arguments must be an object")
     real = _resolve_win32_api(api)
     if real is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: no interactive Windows desktop")
     scr_w, scr_h = _raw_screen_size(real)
+
+    def _require_int_arg(name: str) -> int:
+        val = arguments.get(name)
+        if type(val) is not int:
+            raise ComputerUseError("request_invalid", "invalid_argument", f"{action} requires integer {name}")
+        return val
 
     def _require_cursor(x: int, y: int) -> None:
         if type(x) is not int or type(y) is not int or not (0 <= x < scr_w and 0 <= y < scr_h):
@@ -639,14 +651,14 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
 
     if action == "move":
-        _require_cursor(arguments["x"], arguments["y"])
+        _require_cursor(_require_int_arg("x"), _require_int_arg("y"))
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "click":
         clicks = arguments.get("clicks")
-        if type(clicks) is not int or clicks < 1:
-            raise ComputerUseError("request_invalid", "invalid_argument", "clicks must be a positive integer")
+        if type(clicks) is not int or not (1 <= clicks <= MAX_CLICKS):
+            raise ComputerUseError("request_invalid", "invalid_argument", f"clicks must be an int in [1, {MAX_CLICKS}]")
         down, up = _win32_button_flags(arguments.get("button", ""))
-        _require_cursor(arguments["x"], arguments["y"])
+        _require_cursor(_require_int_arg("x"), _require_int_arg("y"))
         events: list[tuple[int, int]] = []
         for _ in range(clicks):
             events.append((down, 0))
@@ -655,9 +667,9 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "drag":
         down, up = _win32_button_flags(arguments.get("button", ""))
-        x, y, to_x, to_y = arguments["x"], arguments["y"], arguments["to_x"], arguments["to_y"]
+        x, y, to_x, to_y = _require_int_arg("x"), _require_int_arg("y"), _require_int_arg("to_x"), _require_int_arg("to_y")
         for cx, cy in ((x, y), (to_x, to_y)):
-            if type(cx) is not int or type(cy) is not int or not (0 <= cx < scr_w and 0 <= cy < scr_h):
+            if not (0 <= cx < scr_w and 0 <= cy < scr_h):
                 raise ComputerUseError(
                     "request_invalid",
                     "coordinate_out_of_bounds",
@@ -668,8 +680,11 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         drag_err: BaseException | None = None
         try:
             may_be_down = True
-            if real.send_mouse([(down, 0)]) != 1:
+            sent = real.send_mouse([(down, 0)])
+            if type(sent) is int and sent != 1:
                 may_be_down = False
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
+            if sent != 1:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
             _require_cursor(to_x, to_y)
             _require_mouse([(_Win32NativeApi.MOUSEEVENTF_MOVE, 0)])
@@ -693,7 +708,7 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         if type(dy) is not int or type(dx) is not int or (dy == 0 and dx == 0):
             raise ComputerUseError("request_invalid", "invalid_argument", "scroll requires non-zero integer delta")
         if "x" in arguments or "y" in arguments:
-            _require_cursor(arguments.get("x"), arguments.get("y"))
+            _require_cursor(_require_int_arg("x"), _require_int_arg("y"))
         events = []
         if dy != 0:
             notches = max(1, min(abs(dy) // 100 or 1, 20))
@@ -706,9 +721,16 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         _require_mouse(events)
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "key_press":
-        mods = list(arguments.get("modifiers", ()))
+        raw_mods = arguments.get("modifiers", ())
+        if type(raw_mods) not in (list, tuple):
+            raise ComputerUseError("request_invalid", "invalid_argument", "modifiers must be a list or tuple")
+        mods = list(raw_mods)
+        if any(type(m) is not str or m not in WIN32_MODIFIERS for m in mods):
+            raise ComputerUseError("request_invalid", "disallowed_modifier", "unsupported modifier")
+        if len(mods) != len({WIN32_VK_MAP[m] for m in mods}):
+            raise ComputerUseError("request_invalid", "invalid_argument", "duplicate modifiers")
         key = arguments.get("key")
-        if type(key) is not str or key not in WIN32_VK_MAP or any(type(m) is not str or m not in WIN32_VK_MAP for m in mods):
+        if type(key) is not str or key not in WIN32_VK_MAP or key in WIN32_MODIFIERS:
             raise ComputerUseError("request_invalid", "disallowed_key", f"unsupported key {key!r}")
         k_events: list[tuple[int, int, int]] = []
         for mod in mods:
@@ -723,9 +745,17 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         _require_keyboard(k_events)
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "type_text":
+        import unicodedata
+
         text = arguments.get("text")
         if type(text) is not str or not text:
             raise ComputerUseError("request_invalid", "invalid_argument", "type_text requires a non-empty string")
+        try:
+            encoded_utf8 = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ComputerUseError("request_invalid", "invalid_argument", "text must be valid UTF-8") from None
+        if len(encoded_utf8) > MAX_TYPE_TEXT_BYTES:
+            raise ComputerUseError("request_invalid", "invalid_argument", f"text UTF-8 length exceeds {MAX_TYPE_TEXT_BYTES}")
         k_events = []
         for ch in text:
             if ch == "\n":
@@ -735,10 +765,9 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
                 k_events.append((WIN32_VK_MAP["tab"], 0, 0))
                 k_events.append((WIN32_VK_MAP["tab"], 0, _Win32NativeApi.KEYEVENTF_KEYUP))
             else:
-                try:
-                    encoded = ch.encode("utf-16-le")
-                except UnicodeEncodeError:
-                    raise ComputerUseError("request_invalid", "invalid_argument", "invalid unicode character") from None
+                if ch == "\x00" or unicodedata.category(ch) in _DISALLOWED_TEXT_CATS:
+                    raise ComputerUseError("request_invalid", "control_char_refused", f"disallowed character U+{ord(ch):04X}")
+                encoded = ch.encode("utf-16-le")
                 for offset in range(0, len(encoded), 2):
                     code_unit = struct.unpack_from("<H", encoded, offset)[0]
                     k_events.append((0, code_unit, _Win32NativeApi.KEYEVENTF_UNICODE))

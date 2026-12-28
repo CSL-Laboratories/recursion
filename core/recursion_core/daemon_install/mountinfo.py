@@ -12,10 +12,15 @@ a line or a field at each of those, so nothing here decodes the table.
 
 from __future__ import annotations
 
+import errno
+import os
 import re
+import stat
 from typing import Iterator, NamedTuple
 
 MOUNTINFO = "/proc/self/mountinfo"
+MAX_MOUNTINFO_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 _ESCAPE = re.compile(rb"\\([0-3][0-7][0-7])")
 
 
@@ -28,13 +33,52 @@ class MountLine(NamedTuple):
     root: bytes
     mount_point: bytes
     fstype: bytes
+    mount_options: bytes = b""
+    optional_fields: tuple[bytes, ...] = ()
+    mount_source: bytes = b""
+    super_options: bytes = b""
 
 
-def read_mountinfo(source=None) -> bytes:
+def read_mountinfo(source=None, *, max_bytes: int = MAX_MOUNTINFO_BYTES) -> bytes:
     """The table's bytes: ``source`` (a path), or this process's ``/proc/self/mountinfo``. Errors are the caller's."""
 
-    with open(MOUNTINFO if source is None else source, "rb") as handle:
-        return handle.read()
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    target = os.fspath(MOUNTINFO if source is None else source)
+    if os.name == "nt":
+        lst = os.lstat(target)
+        reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        isjunction = getattr(os.path, "isjunction", None)
+        if (
+            stat.S_ISLNK(lst.st_mode)
+            or (isjunction is not None and isjunction(target))
+            or bool(getattr(lst, "st_file_attributes", 0) & reparse_bit)
+        ):
+            raise OSError(errno.ELOOP, "mountinfo source cannot be a link or reparse point", target)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(target, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "mountinfo source must be a regular file", target)
+        buf = bytearray()
+        while True:
+            want = min(_READ_CHUNK_BYTES, (max_bytes + 1) - len(buf))
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise OSError(errno.EFBIG, f"mountinfo exceeds {max_bytes} bytes", target)
+        return bytes(buf)
+    finally:
+        os.close(fd)
 
 
 def mount_lines(raw: bytes) -> Iterator[MountLine]:
@@ -50,7 +94,18 @@ def mount_lines(raw: bytes) -> Iterator[MountLine]:
         except ValueError:
             continue
         if len(fields) > separator + 1 and fields[separator + 1]:
-            yield MountLine(fields[0], fields[1], fields[2], fields[3], fields[4], fields[separator + 1])
+            yield MountLine(
+                fields[0],
+                fields[1],
+                fields[2],
+                fields[3],
+                fields[4],
+                fields[separator + 1],
+                fields[5],
+                tuple(fields[6:separator]),
+                fields[separator + 2] if len(fields) > separator + 2 else b"",
+                fields[separator + 3] if len(fields) > separator + 3 else b"",
+            )
 
 
 def unescape(field: bytes) -> bytes:

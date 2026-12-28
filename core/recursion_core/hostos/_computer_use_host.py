@@ -38,9 +38,63 @@ __all__ = [
 ]
 
 TRUSTED_POSIX_BIN_DIRS: tuple[str, ...] = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+_SAFE_POSIX_ENV_KEYS: tuple[str, ...] = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+)
+_SAFE_WIN32_ENV_KEYS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+)
 _STREAM_CHUNK_BYTES = 16384
 _MAX_INPUT_OUTPUT_BYTES = 65536
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _minimal_desktop_env() -> dict[str, str]:
+    if os.name == "nt":
+        env = {k: v for k in _SAFE_WIN32_ENV_KEYS if (v := os.environ.get(k)) is not None}
+        sysroot = env.get("SYSTEMROOT") or env.get("WINDIR")
+        if sysroot:
+            env["PATH"] = os.pathsep.join((os.path.join(sysroot, "System32"), sysroot))
+        else:
+            env["PATH"] = ""
+        return env
+    env = {k: v for k in _SAFE_POSIX_ENV_KEYS if (v := os.environ.get(k)) is not None}
+    env["PATH"] = ":".join(TRUSTED_POSIX_BIN_DIRS)
+    return env
+
+
+def _has_win32_reparse_component(path: str) -> bool:
+    reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    isjunction = getattr(os.path, "isjunction", None)
+    cur = os.path.abspath(path)
+    while True:
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        st = os.lstat(cur)
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or (isjunction is not None and isjunction(cur))
+            or bool(getattr(st, "st_file_attributes", 0) & reparse_bit)
+        ):
+            return True
+        cur = parent
 
 
 def _parse_png_dimensions(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
@@ -184,7 +238,7 @@ class HostDesktopBackend:
             need_sync = not self._bounds_explicit and not self._bounds_synced
         if need_sync and self._native_desktop_enabled():
             plat = self._effective_platform()
-            if plat in ("win32", "darwin"):
+            if plat in ("win32", "darwin") or plat.startswith("linux"):
                 from recursion_core.hostos.computer_use import ComputerUseError
 
                 with contextlib.suppress(ComputerUseError):
@@ -193,7 +247,7 @@ class HostDesktopBackend:
             return self._width, self._height
 
     def query_screen_size(self) -> tuple[int, int]:
-        """Query live OS screen dimensions on Windows/macOS and update cached input bounds."""
+        """Query live OS screen dimensions on Windows/macOS/Linux X11 and update cached input bounds."""
 
         plat = self._effective_platform()
         if plat in ("win32", "darwin") and self._native_desktop_enabled():
@@ -209,6 +263,22 @@ class HostDesktopBackend:
                 self._bounds_synced = True
                 self._bounds_gen += 1
             return w, h
+        if plat.startswith("linux") and self._native_desktop_enabled() and os.environ.get("DISPLAY"):
+            xdotool = self._resolve_binary("xdotool")
+            if xdotool is not None:
+                from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
+
+                with contextlib.suppress(ComputerUseError, UnicodeDecodeError, ValueError):
+                    raw = self._run_pinned([xdotool, "getdisplaygeometry"], max_bytes=256)
+                    parts = raw.decode("ascii", errors="strict").strip().split()
+                    if len(parts) == 2:
+                        w, h = int(parts[0]), int(parts[1])
+                        if 1 <= w <= MAX_SCREEN_DIM and 1 <= h <= MAX_SCREEN_DIM:
+                            with self._bounds_lock:
+                                self._width, self._height = w, h
+                                self._bounds_synced = True
+                                self._bounds_gen += 1
+                            return w, h
         with self._bounds_lock:
             return self._width, self._height
 
@@ -222,7 +292,11 @@ class HostDesktopBackend:
         ):
             return None
         resolved_trusted: list[str] = []
+        allowed_uids: set[int] = {0}
         if os.name != "nt":
+            geteuid = getattr(os, "geteuid", None)
+            if callable(geteuid):
+                allowed_uids.add(int(geteuid()))
             for raw_dir in self._trusted_bin_dirs:
                 if type(raw_dir) is not str or "\x00" in raw_dir or not (raw_dir.startswith("/") or os.path.isabs(raw_dir)):
                     continue
@@ -239,34 +313,65 @@ class HostDesktopBackend:
                 continue
             if not stat.S_ISDIR(dir_st.st_mode):
                 continue
-            if os.name != "nt" and (dir_st.st_mode & stat.S_IWOTH):
-                continue
+            if os.name == "nt":
+                drive = os.path.splitdrive(directory)[0]
+                if not drive or drive.startswith(("\\\\", "//")) or len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+                    continue
+                try:
+                    if _has_win32_reparse_component(directory):
+                        continue
+                except (OSError, ValueError):
+                    continue
+            else:
+                try:
+                    dir_lst = os.lstat(directory)
+                except (OSError, ValueError):
+                    continue
+                if (
+                    (dir_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                    or (dir_st.st_uid not in allowed_uids)
+                    or (dir_lst.st_uid not in allowed_uids)
+                ):
+                    continue
             full = os.path.join(directory, binary)
             try:
+                if os.name == "nt":
+                    if _has_win32_reparse_component(full):
+                        continue
+                    lst = os.lstat(full)
+                    if not stat.S_ISREG(lst.st_mode):
+                        continue
+                    real_dir = os.path.realpath(directory)
+                    real_full = os.path.realpath(full)
+                    if os.path.normcase(os.path.commonpath([real_dir, real_full])) != os.path.normcase(real_dir):
+                        continue
+                    return full
+                lst = os.lstat(full)
                 st = os.stat(full)
                 real_full = os.path.realpath(full)
                 resolved_parent = os.stat(os.path.dirname(real_full))
             except (OSError, ValueError):
                 continue
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or (lst.st_uid not in allowed_uids):
                 continue
-            if os.name != "nt":
-                in_trusted = False
-                for tdir in resolved_trusted:
-                    try:
-                        if os.path.commonpath([tdir, real_full]) == tdir:
-                            in_trusted = True
-                            break
-                    except ValueError:
-                        continue
-                if (
-                    not in_trusted
-                    or (st.st_mode & stat.S_IWOTH)
-                    or (resolved_parent.st_mode & stat.S_IWOTH)
-                    or not (st.st_mode & 0o111)
-                    or not os.access(full, os.X_OK)
-                ):
+            in_trusted = False
+            for tdir in resolved_trusted:
+                try:
+                    if os.path.commonpath([tdir, real_full]) == tdir:
+                        in_trusted = True
+                        break
+                except ValueError:
                     continue
+            if (
+                not in_trusted
+                or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                or (resolved_parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                or (st.st_uid not in allowed_uids)
+                or (resolved_parent.st_uid not in allowed_uids)
+                or not (st.st_mode & 0o111)
+                or not os.access(full, os.X_OK)
+            ):
+                continue
             return full
         return None
 
@@ -396,7 +501,7 @@ class HostDesktopBackend:
             try:
                 proc = subprocess.Popen(
                     argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    bufsize=0,
+                    bufsize=0, env=_minimal_desktop_env(),
                 )
             except OSError as exc:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None

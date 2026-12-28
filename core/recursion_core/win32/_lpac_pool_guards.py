@@ -210,10 +210,10 @@ class Win32LpacBackendBase:
         return buf, values
 
     def launch(self, slot, attributes, flags):
-        import msvcrt
-        import subprocess
         if not self._argv or type(self._argv[0]) is not str or not PureWindowsPath(self._argv[0]).is_absolute():
             raise LpacRefused("E_LPAC_PLATFORM", "absolute worker executable required")
+        import msvcrt
+        import subprocess
         c, k = self.c, self.k
         ptr, dword = c.c_void_p, c.c_uint
 

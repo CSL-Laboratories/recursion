@@ -182,9 +182,12 @@ class Win32LockAndApiHardeningTests(unittest.TestCase):
 
         with mock.patch.object(ctypes, "get_last_error", return_value=5, create=True):
             err = wapi._last_error("OpenProcessToken")
-        if os.name == "nt":
+        if is_native_win32():
             self.assertIsInstance(err, PermissionError)
             self.assertEqual(err.winerror, 5)
+        else:
+            self.assertIsInstance(err, OSError)
+            self.assertEqual(err.errno, 5)
 
         wapi._kernel32.UnlockFileEx.return_value = 0
         wapi._kernel32.CloseHandle.return_value = 1

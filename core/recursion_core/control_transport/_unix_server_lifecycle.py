@@ -163,10 +163,17 @@ def close_server(server: Any, *, release_lock: bool = True) -> None:
             pass
     if accept_alive or me in workers:
         return
-    drain_deadline = time.monotonic() + server._idle_timeout_s + 1.0
+    drain_budget = server._idle_timeout_s + 1.0
+    drain_deadline: float | None = None
     for worker in workers:
-        if worker.ident is not None:
-            worker.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+        if worker.ident is None:
+            continue
+        if drain_deadline is None:
+            drain_deadline = time.monotonic() + drain_budget
+            remaining = drain_budget
+        else:
+            remaining = max(0.0, drain_deadline - time.monotonic())
+        worker.join(timeout=remaining)
     with server._lock:
         if any(worker.is_alive() for worker in server._workers):
             _defer(server, release_lock)

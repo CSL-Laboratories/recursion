@@ -71,6 +71,62 @@ class SurfaceStopFenceAndPendingCapTests(unittest.TestCase):
         self.assertIn(first, auth._pending)
         self.assertIsNotNone(auth._pending[first].approved_until)
 
+    def test_pending_cap_reclaims_expired_session_hold_tickets_and_preserves_valid(self) -> None:
+        pending_max = getattr(surface_ir, "PENDING_MAX", 1024)
+        now = [100.0]
+        auth = authority(clock=lambda: now[0], mode="SESSION_HOLD", hold_ttl_s=10)
+        sid_a = emitted(auth, run_id="run-a")
+        sid_b = emitted(auth, run_id="run-b")
+
+        first = auth.operate(sid_a, 1, "book")["ticket"]
+        self.assertEqual(auth.approve(first, human=HUMAN), {"status": "READY"})
+        for _ in range(pending_max - 1):
+            self.assertEqual(auth.operate(sid_a, 1, "book")["status"], "READY")
+        self.assertEqual(len(auth._pending), pending_max)
+
+        # Before TTL expires, the pending capacity limit must still hold for unrelated surfaces.
+        now[0] = 109.0
+        self.assertEqual(auth.operate(sid_b, 1, "book")["status"], "PENDING_LIMIT")
+
+        # After TTL expires, commit/approve reflect expiry on the old ticket, and a new operate()
+        # reclaims expired backlog entries instead of failing with PENDING_LIMIT.
+        now[0] = 110.0
+        self.assertEqual(auth.commit(first)["status"], "HOLD_EXPIRED")
+        self.assertEqual(auth.approve(first, human=HUMAN)["status"], "ALREADY_APPROVED")
+        reply_b = auth.operate(sid_b, 1, "book")
+        self.assertEqual(reply_b["status"], "APPROVAL_REQUIRED")
+        self.assertEqual(len(auth._pending), 1)
+        self.assertIn(reply_b["ticket"], auth._pending)
+        self.assertEqual(auth.operate(sid_a, 1, "book")["status"], "APPROVAL_REQUIRED")
+
+        # Mixed backlog at capacity: reclaim only expired entries while keeping valid holds and
+        # unapproved tickets intact.
+        now2 = [100.0]
+        auth2 = authority(clock=lambda: now2[0], mode="SESSION_HOLD", hold_ttl_s=10)
+        s1 = emitted(auth2, run_id="run-1")
+        s2 = emitted(auth2, run_id="run-2")
+        s3 = emitted(auth2, run_id="run-3")
+
+        t1 = auth2.operate(s1, 1, "book")["ticket"]
+        self.assertEqual(auth2.approve(t1, human=HUMAN), {"status": "READY"})
+        for _ in range(pending_max - 3):
+            self.assertEqual(auth2.operate(s1, 1, "book")["status"], "READY")
+
+        now2[0] = 105.0
+        valid_t = auth2.operate(s2, 1, "book")["ticket"]
+        self.assertEqual(auth2.approve(valid_t, human=HUMAN), {"status": "READY"})
+        unapproved_t = auth2.operate(s3, 1, "book")["ticket"]
+        self.assertEqual(len(auth2._pending), pending_max)
+
+        now2[0] = 111.0
+        fresh = auth2.operate(s3, 1, "book")
+        self.assertEqual(fresh["status"], "APPROVAL_REQUIRED")
+        self.assertEqual(len(auth2._pending), 3)
+        self.assertIn(valid_t, auth2._pending)
+        self.assertIn(unapproved_t, auth2._pending)
+        self.assertEqual(auth2.commit(valid_t)["status"], "COMMITTED")
+        self.assertEqual(auth2.approve(unapproved_t, human=HUMAN), {"status": "READY"})
+
     def test_ascii_fast_paths_match_unicode_profile(self) -> None:
         self.assertIsNotNone(getattr(surface_ir, "_PRINTABLE_ASCII", None))
         for cp in range(0x00, 0x100):

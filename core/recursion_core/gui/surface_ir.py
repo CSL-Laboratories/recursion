@@ -1061,20 +1061,12 @@ class SurfaceAuthority:
         if type(reuse_threshold) not in (int, float) or not reuse_threshold >= 0:
             raise ValueError("reuse_threshold is a non-negative number")
         self._policy = _host_ids(allowed_capabilities)
-        self._mode = mode
-        self._hold_ttl = hold_ttl_s
-        self._max = max_surfaces
-        self._reuse = reuse_threshold
-        self._sources = tuple(sorted(_host_ids(sources)))
-        self._audit = audit
+        self._mode, self._hold_ttl, self._max, self._reuse = mode, hold_ttl_s, max_surfaces, reuse_threshold
+        self._sources, self._audit = tuple(sorted(_host_ids(sources))), audit
         self._vetoes = VetoLedger() if veto_ledger is None else veto_ledger
         self._clock = clock
-        self._mu = threading.Lock()
-        self._fence = threading.Lock()
-        self._flush = threading.Lock()
-        self._surfaces = {}
-        self._pending = {}
-        self._dead_runs = set()
+        self._mu, self._fence, self._flush = threading.Lock(), threading.Lock(), threading.Lock()
+        self._surfaces, self._pending, self._dead_runs = {}, {}, set()
         self._next = 0
         self._ws_epoch = 0
         self._events = deque(maxlen=EVENTS_MAX)
@@ -1617,15 +1609,21 @@ class SurfaceAuthority:
         effective = self._authorize(s, binding)
         if effective is None:
             return _operate_reply("CAPABILITY_DENIED", s.rev)
+        now = None
         if len(self._pending) >= PENDING_MAX:
-            return _operate_reply("PENDING_LIMIT", s.rev)
+            now = self._clock()
+            for key, item in tuple(self._pending.items()):
+                if item.approved_until is not None and item.approved_until <= now:
+                    del self._pending[key]
+            if len(self._pending) >= PENDING_MAX:
+                return _operate_reply("PENDING_LIMIT", s.rev)
         lines = approval_lines(binding, human=s.human, surface_id=s.surface_id, widget_digest=s.digest,
                                author_run_id=s.run_id, effective=effective, mode=self._mode,
                                hold_ttl_s=self._hold_ttl, stop_epoch=epoch, state_rev=s.rev,
                                workspace_tree_epoch=self._ws_epoch)
         scope = (s.human, s.digest, s.run_id, s.surface_id, action_id, effective, epoch, s.rev, self._ws_epoch)
         until = s.holds.get(scope)
-        if until is not None and until <= self._clock():
+        if until is not None and until <= (self._clock() if now is None else now):
             del s.holds[scope]
             until = None
         key = secrets.token_hex(16)

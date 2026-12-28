@@ -27,7 +27,7 @@ Include what you can of:
 - what an attacker gains, and what they need first (which user, which access).
 
 We will acknowledge a report within 3 business days and tell you what we decided
-within 90 days. We agree with you on when a vulnerability is made public: unless we
+within 14 days. We agree with you on when a vulnerability is made public: unless we
 agree on another date, that is at most 90 days after your report reached us. If you
 want credit, we name you when the patch is released.
 
@@ -70,7 +70,7 @@ Out of scope:
 
 ## What the code defends, and what it does not yet
 
-Checked against commit `00da11a4a3a857760f6489f62f628d3792387029`.
+Checked against commit `9bc8726f6d4b838067d7cc7890062c139f1c8436`.
 
 - **Linux control socket (`control.sock`, `mcp.sock`).** The daemon serves
   `control.sock` and `mcp.sock` with mode `0600` in the same directory, which it
@@ -112,11 +112,9 @@ Checked against commit `00da11a4a3a857760f6489f62f628d3792387029`.
   `XDG_RUNTIME_DIR`) and loopback TCP does not enforce a peer-cgroup or peer-PID
   check, a same-user engine process on any of these three platforms can read
   `gui-device-token` and call `POST /api/workspace/dispatch` over loopback even
-  though Linux `control.sock` excludes `recursion-run-*` cgroups. On Windows at
-  this commit, `LoopbackGUI` (`core/recursion_core/daemon/gui.py`) inherits
-  `SO_REUSEADDR=1` from Python's `HTTPServer` without setting
-  `SO_EXCLUSIVEADDRUSE`, allowing another same-user local process to dual-bind
-  the active GUI port.
+  though Linux `control.sock` excludes `recursion-run-*` cgroups. On Windows,
+  `LoopbackGUI` (`core/recursion_core/daemon/gui.py`) binds `127.0.0.1` with
+  `SO_EXCLUSIVEADDRUSE` to block dual-bind port hijacking.
 - **Plugins.** The Linux user service starts free-threaded CPython 3.14 with
   `-X gil=0`. The daemon's plugin loaders check that the GIL is off before
   execution. They check ownership and reject group or other write access on
@@ -137,13 +135,18 @@ Checked against commit `00da11a4a3a857760f6489f62f628d3792387029`.
   `device_book` unbound). By default, `supervisory.card.visible` and
   `supervisory.card.decide` (including deny actions) fail closed with
   `E_CARD_AGENT_APPROVER` when no human principal is registered (signed
-  attestations are not enforced on `supervisory.card.visible` or deny once a
-  human principal or `default_human_principal` is configured), whereas
-  `supervisory.feed.post` and `supervisory.story.resolve` currently lack a
-  principal check. Live hardware-backed human-presence sign-off, persistent
-  replay ledgers, and mobile device-book projection are staged for subsequent
-  beta milestones. Pure-Python `v0.1.0b1` ships without native Rust wheels, which
-  are staged as a separate companion beta package.
+  attestations are not enforced on `supervisory.card.visible` or unsigned
+  `deny` once a human principal or `default_human_principal` is configured,
+  though signed `deny` payloads are verified when supplied);
+  `supervisory.story.publish` and `supervisory.story.storm_overlap` enforce
+  registered agent proposers via `_require_registered_agent` once trusted
+  proposers are configured, and `supervisory.story.resolve` refuses
+  `E_CARD_AGENT_APPROVER` once trusted approvers or `default_human_principal`
+  are configured, whereas `supervisory.feed.post` still lacks a principal check.
+  Live hardware-backed human-presence sign-off, persistent replay ledgers, and
+  mobile device-book projection are staged for subsequent beta milestones.
+  Pure-Python `v0.1.0b1` ships without native Rust wheels, which are staged as a
+  separate companion beta package.
 - **Storage and user isolation.** The event store refuses to open on SQLite
   versions it identifies as affected by the WAL reset bug
   (`store_sqlite_wal_bug`). The Linux user service runs engines as the operator

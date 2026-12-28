@@ -33,7 +33,7 @@ from pathlib import Path
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
-from recursion_core.control.methods import INSTALL_TENANT, NotAccepted, payload_digest
+from recursion_core.control.methods import INSTALL_TENANT, NotAccepted, Signal, payload_digest
 from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
@@ -94,12 +94,10 @@ _EXTENSION_METHODS = frozenset({
 SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
 
 _PLUGIN_TRANSIENT_REFUSALS = frozenset({
-    "busy",
-    "rate_limited",
-    "request_invalid",
-    "scope_refused",
-    "timeout",
-    "unavailable",
+    "busy", "rate_limited", "request_invalid", "scope_refused", "timeout", "unavailable",
+})
+_PLUGIN_POST_EXEC_REFUSAL_REASONS = frozenset({
+    "result_too_large", "plugin_fatal_exit", "core_poisoned", "core_poisoned_restart_required",
 })
 
 _SPAWN_SCHEMA: dict[str, Any] = {
@@ -175,36 +173,47 @@ _ADMITTED_HOOKS = threading.local()
 _MAX_PLUGIN_INFLIGHT = 1024
 
 
+class _WakeSignal(Signal):
+    """Lock-free interruption-safe completion signal supporting test attribute hooks."""
+
+
 class _PluginInflight:
     """Per-command_id out-of-transaction execution state for ``plugin.call``."""
 
-    __slots__ = ("digest", "done", "committed", "answer")
+    __slots__ = ("digest", "done", "committed", "persisted", "answer", "error")
 
     def __init__(self, digest: str) -> None:
         self.digest = digest
-        self.done = threading.Event()
-        self.committed = threading.Event()
+        self.done, self.committed, self.persisted = _WakeSignal(), _WakeSignal(), False
         self.answer: dict[str, Any] | None = None
+        self.error: dict[str, Any] | None = None
+
+
+def _signal_event(event: Any) -> None:
+    first_exc: BaseException | None = None
+    while True:
+        try:
+            event.set()
+            break
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
 
 
 def cross_family_descriptors() -> list[dict[str, Any]]:
     """Return tools/list descriptors for the four cross-family orchestration tools."""
-
     from recursion_core.control.mcp import tools as mcp_table
 
-    out: list[dict[str, Any]] = []
-    for entry in CROSS_FAMILY_TOOLS:
-        annotations = {"title": entry["title"], **entry["annotations"]}
-        out.append(
-            {
-                "name": entry["name"],
-                "title": entry["title"],
-                "description": entry["description"],
-                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
-                "annotations": annotations,
-            }
-        )
-    return out
+    return [
+        {
+            "name": entry["name"], "title": entry["title"], "description": entry["description"],
+            "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
+            "annotations": {"title": entry["title"], **entry["annotations"]},
+        }
+        for entry in CROSS_FAMILY_TOOLS
+    ]
 
 
 def _build_cross_family_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
@@ -566,22 +575,29 @@ class MCPOrchestrationService:
         with store.transaction() as tx:
             return tx.receipt_get(INSTALL_TENANT, "plugin.call", command_id)
 
-    def _prune_plugin_inflight_locked(self) -> None:
-        if len(self._plugin_inflight) <= _MAX_PLUGIN_INFLIGHT:
-            return
+    def _prune_plugin_inflight_locked(self) -> bool:
+        if len(self._plugin_inflight) < _MAX_PLUGIN_INFLIGHT:
+            return True
         for key in list(self._plugin_inflight):
-            if self._plugin_inflight[key].done.is_set():
+            if self._plugin_inflight[key].persisted:
                 self._plugin_inflight.pop(key, None)
-                if len(self._plugin_inflight) <= _MAX_PLUGIN_INFLIGHT // 2:
-                    break
+                if len(self._plugin_inflight) < _MAX_PLUGIN_INFLIGHT:
+                    return True
+        return len(self._plugin_inflight) < _MAX_PLUGIN_INFLIGHT
 
-    def _release_plugin_inflight(self, command_id: str, entry: _PluginInflight, *, done: bool = False) -> None:
+    def _release_plugin_inflight(
+        self, command_id: str, entry: _PluginInflight, *, done: bool = False, persisted: bool = False,
+    ) -> None:
         with self._plugin_lock:
+            if persisted:
+                entry.persisted = True
             if self._plugin_inflight.get(command_id) is entry:
                 self._plugin_inflight.pop(command_id, None)
-        if done:
-            entry.done.set()
-        entry.committed.set()
+        try:
+            if done:
+                _signal_event(entry.done)
+        finally:
+            _signal_event(entry.committed)
 
     def _prepare_plugin_call(self, _principal: Any, params: Mapping[str, Any]) -> str:
         """Execute ``plugin.call`` outside any EventStore transaction, then return ``INSTALL_TENANT``."""
@@ -595,11 +611,16 @@ class MCPOrchestrationService:
             with self._plugin_lock:
                 existing = self._plugin_inflight.get(command_id)
                 if existing is None:
-                    self._prune_plugin_inflight_locked()
+                    if not self._prune_plugin_inflight_locked():
+                        raise NotAccepted({"code": "unavailable", "detail": "plugin_inflight_full"})
                     inflight = _PluginInflight(digest)
                     self._plugin_inflight[command_id] = inflight
                     break
             existing.done.wait()
+            if existing.error is not None:
+                if existing.digest != digest:
+                    raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
+                raise NotAccepted(copy.deepcopy(existing.error))
             if existing.answer is None:
                 continue
             if existing.digest == digest:
@@ -611,40 +632,68 @@ class MCPOrchestrationService:
                 return INSTALL_TENANT
             raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
 
+        executed, exec_slot = False, None
         try:
-            answer = self.runtime.plugins.call(params)
-        except BaseException:
-            self._release_plugin_inflight(command_id, inflight, done=True)
+            if self._peek_plugin_receipt(command_id) is not None:
+                self._release_plugin_inflight(command_id, inflight, done=True)
+                return INSTALL_TENANT
+            plugins = self.runtime.plugins
+            tracker = getattr(plugins, "_exec_tracker", None)
+            if tracker is None: answer = plugins.call(params)
+            else:
+                exec_slot, prev_slot = [plugins, False, False], getattr(tracker, "slot", None)
+                tracker.slot = exec_slot
+                try: answer = plugins.call(params)
+                finally: tracker.slot = prev_slot
+            tracked = bool(exec_slot and exec_slot[2])
+            executed = bool(exec_slot[1]) if tracked else True
+            if not isinstance(answer, dict) or not isinstance(answer.get("code"), str):
+                raise TypeError("handler of plugin.call returned no answer")
+            code = answer["code"]
+            if code in _PLUGIN_TRANSIENT_REFUSALS:
+                if executed if tracked else (code == "scope_refused" and answer.get("reason") in _PLUGIN_POST_EXEC_REFUSAL_REASONS):
+                    inflight.error = stored = copy.deepcopy(answer)
+                    try: _signal_event(inflight.done)
+                    finally: _signal_event(inflight.committed)
+                    raise NotAccepted(copy.deepcopy(stored))
+                executed = False
+                raise NotAccepted(answer)
+            inflight.answer = copy.deepcopy(answer)
+        except BaseException as exc:
+            if exec_slot and exec_slot[1]: executed = True
+            if not executed:
+                self._release_plugin_inflight(command_id, inflight, done=True)
+            elif inflight.error is None:
+                inflight.error = {"code": "unavailable", "detail": f"tenant:{type(exc).__name__}"}
+                try: _signal_event(inflight.done)
+                finally: _signal_event(inflight.committed)
             raise
-        if not isinstance(answer, dict) or not isinstance(answer.get("code"), str):
-            self._release_plugin_inflight(command_id, inflight, done=True)
-            raise TypeError("handler of plugin.call returned no answer")
-        if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
-            self._release_plugin_inflight(command_id, inflight, done=True)
-            raise NotAccepted(answer)
-        inflight.answer = copy.deepcopy(answer)
-        inflight.done.set()
+        _signal_event(inflight.done)
         return INSTALL_TENANT
 
     def handle_plugin_call(self, ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         """MethodTable command handler for ``plugin.call`` (receipted under INSTALL_TENANT)."""
+        if ctx is None or not callable(getattr(ctx, "after_commit", None)):
+            raise NotAccepted({"code": "unavailable", "detail": "plugin_requires_transaction"})
         command_id = params.get("command_id") if isinstance(params, Mapping) else None
-        if isinstance(command_id, str) and command_id:
-            with self._plugin_lock:
-                inflight = self._plugin_inflight.get(command_id)
-            if inflight is not None and inflight.answer is not None:
-                if inflight.digest != payload_digest(params):
-                    raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
-                answer = copy.deepcopy(inflight.answer)
-                release = lambda cid=command_id, entry=inflight: self._release_plugin_inflight(cid, entry)
-                if ctx is not None and callable(getattr(ctx, "after_commit", None)):
-                    ctx.after_commit(release)
-                else:
-                    release()
-                return answer
-        answer = self.runtime.plugins.call(params)
-        if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
-            raise NotAccepted(answer)
+        if not isinstance(command_id, str) or not command_id:
+            raise NotAccepted({"code": "unavailable", "detail": "plugin_not_prepared"})
+        with self._plugin_lock:
+            inflight = self._plugin_inflight.get(command_id)
+        if inflight is None:
+            raise NotAccepted({"code": "unavailable", "detail": "plugin_not_prepared"})
+        if inflight.error is not None:
+            if inflight.digest != payload_digest(params):
+                raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
+            raise NotAccepted(copy.deepcopy(inflight.error))
+        if inflight.answer is None:
+            raise NotAccepted({"code": "unavailable", "detail": "plugin_not_prepared"})
+        if inflight.digest != payload_digest(params):
+            raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
+        answer = copy.deepcopy(inflight.answer)
+        ctx.after_commit(
+            lambda cid=command_id, entry=inflight: self._release_plugin_inflight(cid, entry, persisted=True)
+        )
         return answer
 
     def tools(self) -> tuple[Tool, ...]:

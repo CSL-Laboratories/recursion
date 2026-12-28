@@ -69,6 +69,7 @@ _DEFAULT_ADV_SCHEMA: dict[str, Any] = {
 }
 _SCHEMA_KEY_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
 _RESULT_ENCODER = json.JSONEncoder(sort_keys=True, allow_nan=False)
+_EXEC_TRACKER = threading.local()
 
 
 def parse_capabilities(raw: Any) -> tuple[frozenset[str] | None, str | None]:
@@ -263,6 +264,7 @@ def _active_modules_from_host(plugin_host: Any) -> list[tuple[str, Any]]:
 
 class PluginToolRegistry:
     """Admits and dispatches plugin-contributed MCP tools with polyglot_abi & plugin_security gates."""
+    _exec_tracker = _EXEC_TRACKER
 
     def __init__(
         self, *, health: CoreHealth | None = None, gate: ApprovalGate | None = None,
@@ -694,6 +696,8 @@ class PluginToolRegistry:
             return None, self._deny(exc.code, exc.detail)
 
     def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        slot = getattr(_EXEC_TRACKER, "slot", None)
+        if slot is not None and slot[0] is self: slot[2] = True
         if not isinstance(params, Mapping):
             return {"code": "request_invalid", "detail": "params must be an object"}
         try:
@@ -748,9 +752,11 @@ class PluginToolRegistry:
         approval_digest, approval_refusal = self._check_approval(entry, params, arguments, effect)
         if approval_refusal is not None:
             return approval_refusal
-
+        def _invoke(cloned_args: dict[str, Any]) -> Any:
+            if slot is not None and slot[0] is self: slot[1] = True
+            return entry.handler(cloned_args)
         try:
-            raw_result = self._run_host_guarded(entry.handler, mcp_table._clone_json(arguments))
+            raw_result = self._run_host_guarded(_invoke, mcp_table._clone_json(arguments))
         except Exception as exc:  # noqa: BLE001 - plugin errors stay typed
             return {
                 "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,

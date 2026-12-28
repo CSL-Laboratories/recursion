@@ -105,13 +105,13 @@ class DirectLoopConfig:
     ) -> None:
         if type(max_turns) is not int or not 1 <= max_turns <= _MAX_TURNS_CEILING: raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
         if type(keep_recent_history) is not int or keep_recent_history < 0: raise ValueError("keep_recent_history must be a non-negative integer")
-        if not isinstance(tools, (list, tuple, set, frozenset)) or any(not isinstance(t, Mapping) or ("parameters" in t and not isinstance(t["parameters"], Mapping)) for t in tools): raise ValueError("invalid tools")
-        if not isinstance(rules, (list, tuple, set, frozenset)) or any(type(r) is not str for r in rules): raise ValueError("invalid rules")
+        if not isinstance(tools, (list, tuple, set, frozenset)): raise ValueError("invalid tools")
+        if not isinstance(rules, (list, tuple, set, frozenset)): raise ValueError("invalid rules")
         tools, rules = tuple(tools), tuple(rules)
-        if watermarks is None: watermarks = _rt.DEFAULT_WATERMARKS
-        if plan_settings is None: plan_settings = _rt.pcp.DEFAULT_SETTINGS
-        if egress_policy is None: egress_policy = _rt.DEFAULT_POLICY
-        if stream_limits is None: stream_limits = _rt.DEFAULT_LIMITS
+        if any(not isinstance(t, Mapping) or ("parameters" in t and not isinstance(t["parameters"], Mapping)) for t in tools): raise ValueError("invalid tools")
+        if any(type(r) is not str for r in rules): raise ValueError("invalid rules")
+        watermarks, plan_settings = _rt.DEFAULT_WATERMARKS if watermarks is None else watermarks, _rt.pcp.DEFAULT_SETTINGS if plan_settings is None else plan_settings
+        egress_policy, stream_limits = _rt.DEFAULT_POLICY if egress_policy is None else egress_policy, _rt.DEFAULT_LIMITS if stream_limits is None else stream_limits
         values = locals()
         for name in self.__slots__:
             object.__setattr__(self, name, values[name])

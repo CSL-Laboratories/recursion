@@ -491,8 +491,7 @@ class RecursionLoopAndCachePlanHardeningTests(unittest.TestCase):
         )
         self.assertEqual(valid_cfg.rules, ("abc",))
         # Assert LAUNCH_REFUSED across all four entrypoints (run, prepare_run, RouteService.handle, prepare_in_process).
-        clock = FakeClock()
-        svc = RouteService({"recursion_loop": adapter}, ConnectionBreaker(clock), clock)
+        svc = RouteService({"recursion_loop": adapter}, ConnectionBreaker(time.monotonic), time.monotonic)
         for bad_route in ({"tools": [{"name": "x", "parameters": None}]}, {"rules": "abc"}):
             with self.subTest(all_paths=bad_route):
                 req = {
@@ -509,6 +508,56 @@ class RecursionLoopAndCachePlanHardeningTests(unittest.TestCase):
                 early_s, complete = svc.prepare_in_process(req)
                 svc_prep_res = early_s if early_s is not None else complete()
                 self.assertEqual(svc_prep_res["code"], c.LAUNCH_REFUSED)
+
+        # Single-pass / mutating accepted container subclasses materialize once before element validation.
+        class _Once(list):
+            def __iter__(self):
+                if not hasattr(self, "_it"):
+                    self._it = super().__iter__()
+                return self._it
+
+        class _Batch(list):
+            def __iter__(self):
+                return iter(self.pop(0))
+
+        once_cfg = rl.DirectLoopConfig(tools=_Once([{"name": "ok", "parameters": {"type": "object"}}]), rules=_Once(["abc"]))
+        self.assertEqual((once_cfg.tools, once_cfg.rules), (({"name": "ok", "parameters": {"type": "object"}},), ("abc",)))
+        batch_tools = _Batch([[{"name": "ok"}], [None]])
+        batch_cfg = rl.DirectLoopConfig(tools=batch_tools)
+        self.assertEqual((batch_cfg.tools, len(batch_tools)), (({"name": "ok"},), 1))
+        for bad_kw in ({"tools": _Once([None])}, {"tools": _Once([{"name": "x", "parameters": None}])},
+                       {"tools": _Batch([[None], [{"name": "ok"}]])}, {"rules": _Once([123])}):
+            with self.subTest(single_pass_bad=bad_kw), self.assertRaises(ValueError):
+                rl.DirectLoopConfig(**bad_kw)
+
+        # Single-pass containers survive intact into outbound payloads across all four adapter/service entrypoints.
+        seen: list[dict] = []
+        done_chunks = (local_uds.StreamChunk(kind="text_delta", text="ok"), local_uds.StreamChunk(kind="done", finish_reason="stop"))
+        with mock.patch.object(adapter._get_shared_client(), "stream_chat_completion",
+                               side_effect=lambda _ep, payload, **_kw: (seen.append(payload) or (ch for ch in done_chunks))):
+            for mode in ("run", "prepare_run", "handle", "prepare_in_process"):
+                with self.subTest(single_pass_mode=mode):
+                    seen.clear()
+                    req = {
+                        "contract": c.CONTRACT_VERSION, "request_id": f"once-{mode}", "tenant": "t1",
+                        "prompt": "hi", "deadline_s": 5.0,
+                        "route": {"engine": "recursion_loop", "model": "local-qwen",
+                                  "connection": {"kind": "subscription", "id": "local"},
+                                  "endpoint": "http://127.0.0.1:9999",
+                                  "tools": _Once([{"name": "ok", "parameters": {}}]), "rules": _Once(["abc"])},
+                    }
+                    if mode == "run":
+                        out = adapter.run(req, time.monotonic() + 5.0)
+                    elif mode == "prepare_run":
+                        early, exec_fn, _abort = adapter.prepare_run(req, time.monotonic() + 5.0)
+                        out = early if early is not None else exec_fn()
+                    elif mode == "handle":
+                        out = svc.handle(req)
+                    else:
+                        early_s, complete = svc.prepare_in_process(req)
+                        out = early_s if early_s is not None else complete()
+                    self.assertEqual((out["status"], out["code"], len(seen), len(seen[0]["tools"])), ("ok", None, 1, 1))
+                    self.assertIn("abc", seen[0]["messages"][0]["content"])
 
     def test_prompt_cache_plan_blocks_vendor_marks_in_header_names(self) -> None:
         for mark in pcp.VENDOR_CLIENT_MARKS:
@@ -639,10 +688,10 @@ class BreakerLimitsAndMcpFsHardeningTests(unittest.TestCase):
         # clock==1e308 + deadline_s==1e308 through RouteService handle() and prepare_in_process() never raises.
         for use_prepare in (False, True):
             with self.subTest(use_prepare=use_prepare):
-                big_clock = FakeClock(1e308)
+                big_clock = FakeClock(8e307)
                 big_breaker = ConnectionBreaker(big_clock, cooldown_s=1e307, short_fault_s=1e308)
                 big_breaker.record("subscription:B", "m", "t1", limit_outcome)
-                big_clock.now = 1.2e308
+                big_clock.now = 1e308
                 ok_adapter = type(
                     "_Ok", (), {
                         "run": staticmethod(lambda req, _d: c.result(req["request_id"], None, text="ok")),

@@ -1,9 +1,11 @@
 """Security tests for NTFS junctions/reparse points and start-tar extraction/lookup in eval."""
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tarfile
@@ -240,6 +242,245 @@ class JunctionAndReparseHardeningTests(unittest.TestCase):
             scratch._rmtree(sim)
         self.assertFalse(os.path.lexists(sim))
         self.assertNotIn(child, chmod_targets)
+
+    @unittest.skipIf(os.name == "nt", "POSIX descriptor-relative traversal requires POSIX")
+    def test_posix_dirfd_rmtree_blocks_symlink_swap_race_without_deleting_external_sentinel(self) -> None:
+        self.assertTrue(scratch._USE_FD_RMTREE)
+        outside = self.root / "external_victim"
+        outside.mkdir()
+        sentinel = outside / "sentinel.txt"
+        sentinel.write_bytes(b"EXTERNAL_MUST_SURVIVE\n")
+
+        tree = self.root / "race_tree"
+        sub = tree / "sub"
+        sub.mkdir(parents=True)
+        (sub / "inside.txt").write_bytes(b"inside\n")
+        moved_aside = self.root / "moved_sub"
+
+        fd_dir = Path("/proc/self/fd")
+        fds_before = len(os.listdir(fd_dir)) if fd_dir.is_dir() else None
+        swapped = [False]
+        real_open = os.open
+
+        def swap_before_child_open(path, flags, *args, **kwargs):
+            if not swapped[0] and path == "sub" and kwargs.get("dir_fd") is not None:
+                swapped[0] = True
+                os.rename(sub, moved_aside)
+                os.symlink(outside, sub)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(scratch.os, "open", side_effect=swap_before_child_open):
+            with self.assertRaises(OSError) as raised:
+                scratch._rmtree(tree)
+        self.assertTrue(swapped[0])
+        self.assertIn(raised.exception.errno, (errno.ELOOP, errno.ENOTDIR, None))
+        self.assertEqual(sentinel.read_bytes(), b"EXTERNAL_MUST_SURVIVE\n")
+        if fds_before is not None:
+            self.assertEqual(len(os.listdir(fd_dir)), fds_before)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission modes require POSIX")
+    def test_posix_dirfd_rmtree_cleans_nested_readonly_and_zero_mode_dirs_without_fd_leaks(self) -> None:
+        outside = self.root / "ext_ro"
+        outside.mkdir()
+        sentinel = outside / "keep.txt"
+        sentinel.write_bytes(b"RO_SENTINEL\n")
+        os.chmod(sentinel, 0o444)
+
+        tree = self.root / "modes_tree"
+        cur = tree
+        modes = (0o600, 0o500, 0o400, 0o000)
+        dirs: list[tuple[Path, int]] = []
+        for idx, mode in enumerate(modes):
+            cur = cur / f"d_{idx}_{mode:03o}"
+            cur.mkdir(parents=True)
+            f = cur / "secret.txt"
+            f.write_bytes(b"payload\n")
+            os.chmod(f, 0o000)
+            os.symlink(sentinel, cur / "ext_link")
+            dirs.append((cur, mode))
+        for d, mode in reversed(dirs):
+            os.chmod(d, mode)
+
+        fd_dir = Path("/proc/self/fd")
+        fds_before = len(os.listdir(fd_dir)) if fd_dir.is_dir() else None
+        scratch._rmtree(tree)
+        self.assertFalse(os.path.lexists(tree))
+        self.assertEqual(sentinel.read_bytes(), b"RO_SENTINEL\n")
+        self.assertEqual(os.stat(sentinel).st_mode & 0o777, 0o444)
+        if fds_before is not None:
+            self.assertEqual(len(os.listdir(fd_dir)), fds_before)
+
+    def test_rmtree_posix_fd_simulated_symlink_and_inode_swap_fail_closed_with_zero_fd_leaks(self) -> None:
+        def _st(mode: int, ino: int) -> os.stat_result:
+            return os.stat_result((mode, ino, 1, 1, 0, 0, 0, 0, 0, 0))
+
+        for attack in ("symlink_eloop", "inode_swap"):
+            with self.subTest(attack=attack):
+                open_fds: set[int] = set()
+                next_fd = [100]
+                fd_map: dict[int, tuple[str, int]] = {}
+                unlinked: list[tuple[str, int | None]] = []
+                scanned_inodes: list[int] = []
+
+                def fake_open(target, flags, *args, dir_fd=None, **kwargs):
+                    if dir_fd is None:
+                        fd = next_fd[0]
+                        next_fd[0] += 1
+                        open_fds.add(fd)
+                        fd_map[fd] = ("parent", 10)
+                        return fd
+                    if target == "tree":
+                        fd = next_fd[0]
+                        next_fd[0] += 1
+                        open_fds.add(fd)
+                        fd_map[fd] = ("tree", 20)
+                        return fd
+                    if target == "sub":
+                        if attack == "symlink_eloop":
+                            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+                        fd = next_fd[0]
+                        next_fd[0] += 1
+                        open_fds.add(fd)
+                        fd_map[fd] = ("swapped_external", 999)
+                        return fd
+                    raise FileNotFoundError(target)
+
+                def fake_stat(name, *, dir_fd=None, follow_symlinks=True):
+                    self.assertIsNotNone(dir_fd)
+                    self.assertFalse(follow_symlinks)
+                    if name == "tree":
+                        return _st(stat.S_IFDIR | 0o700, 20)
+                    if name == "sub":
+                        return _st(stat.S_IFDIR | 0o700, 30)
+                    raise FileNotFoundError(name)
+
+                def fake_fstat(fd):
+                    _label, ino = fd_map[fd]
+                    return _st(stat.S_IFDIR | 0o700, ino)
+
+                def fake_scandir_fd(fd):
+                    _label, ino = fd_map[fd]
+                    scanned_inodes.append(ino)
+                    return ["sub"] if ino == 20 else ["external_sentinel.txt"]
+
+                def fake_close(fd):
+                    self.assertIn(fd, open_fds)
+                    open_fds.remove(fd)
+
+                with (
+                    mock.patch.object(scratch.os, "open", side_effect=fake_open),
+                    mock.patch.object(scratch.os, "stat", side_effect=fake_stat),
+                    mock.patch.object(scratch.os, "fstat", side_effect=fake_fstat),
+                    mock.patch.object(scratch.os, "close", side_effect=fake_close),
+                    mock.patch.object(scratch.os, "unlink", side_effect=lambda n, dir_fd=None: unlinked.append((n, dir_fd))),
+                    mock.patch.object(scratch, "_scandir_fd", side_effect=fake_scandir_fd),
+                ):
+                    with self.assertRaises(OSError):
+                        scratch._rmtree_posix_fd(self.root / "tree")
+
+                self.assertEqual(open_fds, set(), "leaked file descriptors after race refusal")
+                self.assertNotIn(999, scanned_inodes, "must never scan swapped external directory")
+                self.assertEqual(unlinked, [], "must never unlink inside swapped external directory")
+
+    def test_open_dir_nofollow_prefers_fchmodat_and_never_swallows_missing_proc(self) -> None:
+        st_zero = os.stat_result((stat.S_IFDIR | 0o000, 77, 1, 1, 0, 0, 0, 0, 0, 0))
+        st_suid = os.stat_result((stat.S_IFDIR | 0o4055, 77, 1, 1, 0, 0, 0, 0, 0, 0))
+        st_rwx = os.stat_result((stat.S_IFDIR | 0o700, 77, 1, 1, 0, 0, 0, 0, 0, 0))
+        o_path = 0x200000
+
+        # 1. When both fchmodat(follow_symlinks=False) and O_PATH exist, prefer fchmodat (no /proc needed)
+        #    and pass exact stat.S_IRWXU (never copying setuid/group/other bits such as 0o4055).
+        chmod_calls: list[tuple] = []
+        open_calls = [0]
+
+        def open_after_fchmodat(target, flags, *args, dir_fd=None, **kwargs):
+            self.assertFalse(flags & o_path, "O_PATH must not run when fchmodat succeeds")
+            open_calls[0] += 1
+            if open_calls[0] == 1:
+                raise PermissionError(errno.EACCES, "denied")
+            return 201
+
+        with (
+            mock.patch.object(scratch, "_CHMOD_NOFOLLOW_DIR_FD", True),
+            mock.patch.object(scratch.os, "O_PATH", o_path, create=True),
+            mock.patch.object(scratch.os, "open", side_effect=open_after_fchmodat),
+            mock.patch.object(scratch.os, "chmod", side_effect=lambda *a, **kw: chmod_calls.append((a, kw))),
+            mock.patch.object(scratch.os, "fstat", return_value=st_rwx),
+        ):
+            self.assertEqual(scratch._open_dir_nofollow(10, "z", st_suid), 201)
+        self.assertEqual(len(chmod_calls), 1)
+        self.assertEqual(chmod_calls[0][0], ("z", stat.S_IRWXU))
+        self.assertEqual(chmod_calls[0][1], {"dir_fd": 10, "follow_symlinks": False})
+
+        # 2. If fchmodat raises NotImplementedError/ValueError/EOPNOTSUPP, fall through to O_PATH + /proc/self/fd.
+        for unsup in (
+            NotImplementedError("no AT_SYMLINK_NOFOLLOW"),
+            ValueError("chmod: cannot use dir_fd and follow_symlinks together"),
+            OSError(errno.EOPNOTSUPP, "enotsup"),
+        ):
+            with self.subTest(unsup=type(unsup).__name__):
+                closed: list[int] = []
+                proc_chmod: list[str] = []
+
+                def open_via_opath(target, flags, *args, dir_fd=None, **kwargs):
+                    if isinstance(target, str) and target.startswith("/proc/self/fd/"):
+                        return 203
+                    if flags & o_path:
+                        return 202
+                    raise PermissionError(errno.EACCES, "denied")
+
+                def chmod_fallthrough(target, mode, **kwargs):
+                    if kwargs.get("dir_fd") is not None:
+                        raise unsup
+                    proc_chmod.append(str(target))
+
+                with (
+                    mock.patch.object(scratch, "_CHMOD_NOFOLLOW_DIR_FD", True),
+                    mock.patch.object(scratch.os, "O_PATH", o_path, create=True),
+                    mock.patch.object(scratch.os, "open", side_effect=open_via_opath),
+                    mock.patch.object(scratch.os, "chmod", side_effect=chmod_fallthrough),
+                    mock.patch.object(scratch.os, "fstat", side_effect=lambda fd: st_zero if fd == 202 else st_rwx),
+                    mock.patch.object(scratch.os, "close", side_effect=closed.append),
+                ):
+                    self.assertEqual(scratch._open_dir_nofollow(10, "z", st_zero), 203)
+                self.assertEqual(proc_chmod, ["/proc/self/fd/202"])
+                self.assertEqual(closed, [202])
+
+        # 3. Missing /proc/self/fd must re-raise PermissionError (never FileNotFoundError swallowed as vanished).
+        open_fds: set[int] = set()
+        next_fd = [300]
+        fd_ino: dict[int, int] = {}
+
+        def open_noproc(target, flags, *args, dir_fd=None, **kwargs):
+            if dir_fd is None:
+                fd = next_fd[0]; next_fd[0] += 1; open_fds.add(fd); fd_ino[fd] = 10; return fd
+            if target == "tree":
+                fd = next_fd[0]; next_fd[0] += 1; open_fds.add(fd); fd_ino[fd] = 20; return fd
+            if target == "z":
+                if flags & o_path:
+                    fd = next_fd[0]; next_fd[0] += 1; open_fds.add(fd); fd_ino[fd] = 77; return fd
+                raise PermissionError(errno.EACCES, "zero mode")
+            raise FileNotFoundError(target)
+
+        def chmod_noproc(target, mode, **kwargs):
+            if isinstance(target, str) and target.startswith("/proc/self/fd/"):
+                raise FileNotFoundError(errno.ENOENT, "no procfs", target)
+            raise AssertionError(f"unexpected chmod: {target!r}")
+
+        with (
+            mock.patch.object(scratch, "_CHMOD_NOFOLLOW_DIR_FD", False),
+            mock.patch.object(scratch.os, "O_PATH", o_path, create=True),
+            mock.patch.object(scratch.os, "open", side_effect=open_noproc),
+            mock.patch.object(scratch.os, "stat", side_effect=lambda n, **kw: st_zero if n == "z" else os.stat_result((stat.S_IFDIR | 0o700, 20, 1, 1, 0, 0, 0, 0, 0, 0))),
+            mock.patch.object(scratch.os, "fstat", side_effect=lambda fd: st_zero if fd_ino[fd] == 77 else os.stat_result((stat.S_IFDIR | 0o700, fd_ino[fd], 1, 1, 0, 0, 0, 0, 0, 0))),
+            mock.patch.object(scratch.os, "chmod", side_effect=chmod_noproc),
+            mock.patch.object(scratch.os, "close", side_effect=open_fds.remove),
+            mock.patch.object(scratch, "_scandir_fd", return_value=["z"]),
+        ):
+            with self.assertRaises(PermissionError) as caught:
+                scratch._rmtree_posix_fd(self.root / "tree")
+        self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
+        self.assertEqual(open_fds, set(), "leaked FDs after missing-/proc refusal")
 
 
 class StartTarHardeningTests(unittest.TestCase):

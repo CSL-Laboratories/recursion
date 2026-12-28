@@ -9,6 +9,7 @@ DBUS_SESSION_BUS_ADDRESS is never passed on, so nothing an attempt starts reache
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -127,7 +128,145 @@ def _make_base(base: Path) -> None:
         raise ScratchError(f"{base} is not a folder this user owns")
 
 
+_USE_FD_RMTREE = (
+    os.name != "nt"
+    and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd
+    and os.scandir in os.supports_fd
+    and os.stat in os.supports_follow_symlinks
+)
+_CHMOD_SUPPORTS_FD = os.chmod in os.supports_fd
+_CHMOD_NOFOLLOW_DIR_FD = (
+    os.chmod in os.supports_follow_symlinks and os.chmod in os.supports_dir_fd
+)
+_UNSUPPORTED_ERRNOS = frozenset(
+    e for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS") if (e := getattr(errno, name, None)) is not None
+)
+
+
+def _open_dir_nofollow(parent_fd: int, name: str, orig_st: os.stat_result) -> int:
+    """Open child directory via ``parent_fd`` without following symlinks and verify inode identity."""
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | dir_flag | nofollow | cloexec
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except PermissionError as perm_err:
+        fd = None
+        if _CHMOD_NOFOLLOW_DIR_FD:
+            chmod_ok = False
+            try:
+                os.chmod(name, stat.S_IRWXU, dir_fd=parent_fd, follow_symlinks=False)
+                chmod_ok = True
+            except (NotImplementedError, ValueError):
+                pass
+            except OSError as chmod_err:
+                if chmod_err.errno not in _UNSUPPORTED_ERRNOS:
+                    raise
+            if chmod_ok:
+                fd = os.open(name, flags, dir_fd=parent_fd)
+        if fd is None:
+            o_path = getattr(os, "O_PATH", 0)
+            if not o_path:
+                raise perm_err
+            pfd = os.open(name, o_path | dir_flag | nofollow | cloexec, dir_fd=parent_fd)
+            try:
+                p_st = os.fstat(pfd)
+                if not stat.S_ISDIR(p_st.st_mode) or not os.path.samestat(orig_st, p_st):
+                    raise OSError("Cannot call rmtree on a symbolic link")
+                try:
+                    os.chmod(f"/proc/self/fd/{pfd}", (p_st.st_mode & 0o7777) | stat.S_IRWXU)
+                    fd = os.open(f"/proc/self/fd/{pfd}", os.O_RDONLY | dir_flag | cloexec)
+                except OSError as proc_err:
+                    raise perm_err from proc_err
+            finally:
+                os.close(pfd)
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISDIR(fd_st.st_mode) or not os.path.samestat(orig_st, fd_st):
+            raise OSError("Cannot call rmtree on a symbolic link")
+        if (fd_st.st_mode & stat.S_IRWXU) != stat.S_IRWXU and _CHMOD_SUPPORTS_FD:
+            os.chmod(fd, (fd_st.st_mode & 0o7777) | stat.S_IRWXU)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _scandir_fd(dirfd: int) -> list[str]:
+    """List directory entry names from an open directory descriptor."""
+    with os.scandir(dirfd) as it:
+        return [entry.name for entry in it]
+
+
+def _rmtree_posix_fd(path: Path) -> None:
+    """Descriptor-relative post-order removal on POSIX (immune to symlink-swap TOCTOU)."""
+    target = Path(os.path.abspath(os.fspath(path)))
+    if not target.name or target == target.parent:
+        raise OSError(f"cannot remove root directory {target}")
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_parent_fd = os.open(target.parent, os.O_RDONLY | dir_flag | cloexec)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    open_fds: list[int] = [root_parent_fd]
+    try:
+        try:
+            root_st = os.stat(target.name, dir_fd=root_parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            try:
+                os.unlink(target.name, dir_fd=root_parent_fd)
+            except FileNotFoundError:
+                pass
+            return
+        root_fd = _open_dir_nofollow(root_parent_fd, target.name, root_st)
+        open_fds.append(root_fd)
+        stack: list[tuple[int, str, int, list[str]]] = [
+            (root_parent_fd, target.name, root_fd, _scandir_fd(root_fd))
+        ]
+        while stack:
+            parent_fd, name, dirfd, names = stack[-1]
+            if not names:
+                stack.pop()
+                open_fds.remove(dirfd)
+                os.close(dirfd)
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                continue
+            child_name = names.pop()
+            try:
+                child_st = os.stat(child_name, dir_fd=dirfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(child_st.st_mode) and not stat.S_ISLNK(child_st.st_mode):
+                try:
+                    child_fd = _open_dir_nofollow(dirfd, child_name, child_st)
+                except FileNotFoundError:
+                    continue
+                open_fds.append(child_fd)
+                stack.append((dirfd, child_name, child_fd, _scandir_fd(child_fd)))
+            else:
+                try:
+                    os.unlink(child_name, dir_fd=dirfd)
+                except FileNotFoundError:
+                    continue
+    finally:
+        for fd in reversed(open_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _rmtree(path: Path) -> None:
+    if _USE_FD_RMTREE:
+        _rmtree_posix_fd(path)
+        return
     if _is_link_or_reparse(path):
         _unlink_reparse(path)
         return

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import threading
 from collections import OrderedDict
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +23,14 @@ AGENT_TRAILER, HUMAN_TRAILER = "Agent-Principal:", "Approved-By:"
 _SIGNOFF = b"csl.human-signoff.v1\x00"
 _TTL, _CAP = 300_000, 16_384
 _PRINCIPAL = re.compile(r"(agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+_TX_DEFERRED = threading.local()
+
+
+def defer_post_consume(callback) -> bool:
+    queue = getattr(_TX_DEFERRED, "queue", None)
+    if queue is None: return False
+    queue.append(callback)
+    return True
 
 
 class PrincipalRegistryError(RuntimeError):
@@ -42,13 +50,20 @@ def _kind(principal_id):
     return match.group(1) if match else None
 
 
+class _CallbackAbort(Exception):
+    def __init__(self, exc: BaseException):
+        self.exc = exc
+
+
 class PrincipalRegistry:
     """Private keys stay with the caller. Registration never silently replaces a pin."""
 
     def __init__(self, *, on_plane_b=None, replay_path: Path | None = None):
-        self._lock, self.on_plane_b, self.plane_b_events = threading.Lock(), on_plane_b, []
+        self._lock, self._consume_lock = threading.Lock(), threading.Lock()
+        self.on_plane_b, self.plane_b_events = on_plane_b, []
         self._agent_keys, self._human_keys, self._key_ids, self._pubkeys = {}, {}, {}, {}
         self._consumed_signoffs, self._watermark = OrderedDict(), 0
+        self._expiry_heap: list[tuple[int, str]] = []
         self._path, self._latch = replay_path, TaintLatch()
 
     def _emit_plane_b(self, code, detail, **extra):
@@ -177,40 +192,83 @@ class PrincipalRegistry:
             body["params_digest"] = params_digest
         return _SIGNOFF + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
+    @staticmethod
+    def _merge_disk(entries, watermark, disk, path):
+        if disk is not None and (disk or path.exists()):
+            if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
+                    or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
+                    or any(type(t) is not int for t in disk["entries"].values())):
+                return None, None
+            return OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
+        return (entries.copy() if path else entries), watermark
+
+    def _prune_memory_locked(self, watermark):
+        heap, store = self._expiry_heap, self._consumed_signoffs
+        while heap and heap[0][0] < watermark:
+            exp, old_key = heapq.heappop(heap)
+            if store.get(old_key) == exp:
+                del store[old_key]
+
     def _consume(self, key, now, expiry, before_commit=None):
-        # Never evict live nonces. Persist the high-water mark with any pruning.
-        path, aborted = self._path, []
-        try:
-            with self._lock, (locked_ledger(path, self._latch) if path else nullcontext(None)) as disk:
-                entries, watermark = self._consumed_signoffs, self._watermark
-                if disk is not None and (disk or path.exists()):
-                    if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
-                            or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
-                            or any(type(t) is not int for t in disk["entries"].values())):
+        outer = getattr(_TX_DEFERRED, "queue", None)
+        deferred = [] if outer is None else outer
+        if outer is None: _TX_DEFERRED.queue = deferred
+        failed = False
+        try: return self._consume_locked(key, now, expiry, before_commit)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if outer is None:
+                _TX_DEFERRED.queue = None
+                first_exc = None
+                for cb in deferred:
+                    try: cb()
+                    except BaseException as exc:
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)): raise
+                        if first_exc is None and (not failed or not isinstance(exc, Exception)): first_exc = exc
+                if first_exc is not None: raise first_exc
+
+    def _consume_locked(self, key, now, expiry, before_commit=None):
+        # Hold _consume_lock and ledger lock across before_commit while keeping _lock released.
+        path = self._path
+        with self._consume_lock:
+            if path is None:
+                with self._lock:
+                    watermark = max(now, self._watermark)
+                    if (expiry < watermark or key in self._consumed_signoffs or len(self._consumed_signoffs) >= _CAP
+                            and (not self._expiry_heap or self._expiry_heap[0][0] >= watermark)):
                         return False, None
-                    entries, watermark = OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
-                elif path:
-                    entries = entries.copy()
-                watermark = max(now, watermark)
-                if expiry < watermark or key in entries: return False, None
-                if len(entries) >= _CAP:
+                outcome = before_commit() if before_commit is not None else None
+                with self._lock:
+                    watermark = max(now, self._watermark)
+                    if expiry < watermark or key in self._consumed_signoffs: return False, None
+                    self._watermark = watermark
+                    self._prune_memory_locked(watermark)
+                    if len(self._consumed_signoffs) >= _CAP: return False, None
+                    self._consumed_signoffs[key] = expiry
+                    heapq.heappush(self._expiry_heap, (expiry, key))
+                return True, outcome
+            try:
+                with locked_ledger(path, self._latch) as disk:
+                    with self._lock: base_entries, base_watermark = self._consumed_signoffs.copy(), self._watermark
+                    entries, watermark = self._merge_disk(base_entries, base_watermark, disk, path)
+                    if entries is None: return False, None
+                    watermark = max(now, watermark)
+                    if expiry < watermark or key in entries: return False, None
                     entries = OrderedDict((k, t) for k, t in entries.items() if t >= watermark)
                     if len(entries) >= _CAP: return False, None
-                try:
-                    outcome = before_commit() if before_commit is not None else None
-                except Exception as exc:
-                    aborted.append(exc)
-                    return False, None
-                entries[key] = expiry
-                if path:
+                    try: outcome = before_commit() if before_commit is not None else None
+                    except Exception as exc: raise _CallbackAbort(exc) from None
+                    entries[key] = expiry
                     publish_ledger(path, dict(watermark=watermark, entries=entries), self._latch,
                                    sync=fsync_or_taint, replace=replace_atomic)
-                self._consumed_signoffs, self._watermark = entries, watermark
-                return True, outcome
-        except (ValueError, OSError):
-            return False, None
-        finally:
-            if aborted: raise aborted[0]
+                    heap = [(t, k) for k, t in entries.items()]
+                    heapq.heapify(heap)
+                    with self._lock: self._consumed_signoffs, self._watermark, self._expiry_heap = entries, watermark, heap
+                    return True, outcome
+            except _CallbackAbort as aborted: raise aborted.exc
+            except (ValueError, OSError): return False, None
 
     def verify_human_signoff(self, *, principal_id, card_digest, decision, sig_b64u=None, nonce=None,
                              user_presence_attested=False, message=None, issued_at_ms=None, ttl_ms=_TTL,

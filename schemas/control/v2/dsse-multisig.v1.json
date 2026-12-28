@@ -20,7 +20,7 @@
           "type": "array", "minItems": 2, "maxItems": 16, "uniqueItems": true,
           "items": {"type": "string", "pattern": "^human:[a-z0-9_.-]{1,64}$"}
         },
-        "policy_rsl_entry": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"}
+        "policy_rsl_entry": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "signatures": {

@@ -417,6 +417,12 @@ class HardwareMultisigTests(unittest.TestCase):
         self.assertEqual(set(policy["required"]), set(self.envelope["policy"]))
         self.assertEqual(policy["properties"]["m"]["minimum"], 2)
         self.assertIs(policy["properties"]["principals"]["uniqueItems"], True)
+        entry_pattern = policy["properties"]["policy_rsl_entry"]["pattern"]
+        self.assertEqual(entry_pattern, "^[0-9a-f]{64}$")
+        entry_re = re.compile(entry_pattern)
+        valid_entry = self.envelope["policy"]["policy_rsl_entry"]
+        self.assertIsNotNone(entry_re.fullmatch(valid_entry))
+        self.assertEqual(self._verify(self.envelope).policy_rsl_entry, valid_entry)
         self.assertEqual(signature["if"]["properties"]["authenticator"]["const"], "fido2")
         self.assertEqual(set(signature["then"]["required"]),
                          {"authenticator_data_b64", "client_data_json_b64"})
@@ -425,6 +431,7 @@ class HardwareMultisigTests(unittest.TestCase):
         self.assertIsNotNone(wire)
         rust_fixture = json.loads(wire[1])
         self.assertEqual(rust_fixture, self.envelope)
+        validator = None
         if importlib.util.find_spec("jsonschema") is not None:
             import jsonschema
 
@@ -435,6 +442,16 @@ class HardwareMultisigTests(unittest.TestCase):
             missing = deepcopy(self.envelope)
             del missing["signatures"][0]["client_data_json_b64"]
             self.assertFalse(validator.is_valid(missing))
+
+        for bad_entry in ("a" * 40, "a" * 63, "a" * 65, "A" * 64):
+            with self.subTest(policy_rsl_entry=bad_entry):
+                self.assertIsNone(entry_re.fullmatch(bad_entry))
+                bad_env = deepcopy(self.envelope)
+                bad_env["policy"]["policy_rsl_entry"] = bad_entry
+                if validator is not None:
+                    self.assertFalse(validator.is_valid(bad_env))
+                bad_rec = replace(self.record, policy_rsl_entry=bad_entry)
+                self._refused(E_MULTISIG_THRESHOLD_UNMET, bad_env, bad_rec)
 
         for change in ({"m": 1}, {"m": 6}, {"n": 4}, {"signature_verified": False}):
             with self.subTest(policy=change):

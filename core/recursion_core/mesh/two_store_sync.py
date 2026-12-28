@@ -456,10 +456,10 @@ def check_iblt_speedup(merkle_bytes: int, iblt_bytes: int, *, plane_b_sink=None)
 
 
 SOURCE_CODE_SUFFIXES = frozenset({
-    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".c", ".h", ".cc", ".cpp", ".go", ".java",
+    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".c", ".h", ".cc", ".cpp", ".go", ".java",
     ".mjs", ".cjs", ".mts", ".cts", ".kt", ".swift", ".rb", ".sh", ".ps1", ".toml", ".json", ".yml", ".yaml", ".sql", ".tla", ".cfg",
 })
-_CODE_DIRS = frozenset({"core", "native", "src", "tools", "tests", "schemas"})
+_CODE_DIRS = frozenset({"core", "native", "desktop", "src", "tools", "tests", "schemas"})
 
 
 def _code_path(path: str) -> bool:

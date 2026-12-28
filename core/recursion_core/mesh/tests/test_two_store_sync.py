@@ -369,11 +369,20 @@ class TwoStoreSyncTests(unittest.TestCase):
                 mgr.apply_mutation(p, d, "x", op_kind="set", **fields)
             with self.assertRaises(ValueError):
                 mgr.sync_shard(p, d)
-        for ext in ("mjs", "cjs", "mts", "cts", "sh", "ps1", "sql", "yaml", "yml"):
+        for ext in ("mjs", "cjs", "mts", "cts", "html", "css", "sh", "ps1", "sql", "yaml", "yml"):
             for op in ("Char_CRDT", " Text_CRDT ", " TeXT "):
                 with self._refused(E_MESH_CHAR_CRDT_BANNED):
                     mgr.apply_mutation("p", "d", "x." + ext.upper(), op_kind=op, **fields)
+        for path in ("desktop/ui/index.html", "desktop/ui/style.css", "desktop\\ui\\index.html",
+                     "index.html", "style.css", "desktop/ui/app.js", "desktop/notes.txt"):
+            for op in ("text_crdt", "char_crdt", "text"):
+                with self.subTest(path=path, op=op):
+                    with self._refused(E_MESH_CHAR_CRDT_BANNED):
+                        mgr.apply_mutation("p", "d", path, op_kind=op, **fields)
         self.assertEqual(mgr.shards, {})
+        note = mgr.apply_mutation("p", "d", "docs/notes.md", op_kind="text_crdt", **fields)
+        self.assertEqual(note["doc_path"], "docs/notes.md")
+        self.assertEqual(len(mgr.shards["p/d"]), 1)
 
     def test_concurrent_initial_sync_once(self):
         docs = []

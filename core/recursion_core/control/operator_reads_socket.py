@@ -15,7 +15,8 @@ Security model: no token. Access is the socket owner's user only.
   ``<path>.lock`` (an owner-only regular file it creates) and holds it while it serves; a second server
   for the same path refuses (``SocketUnsafe``) instead of probing, unlinking and binding alongside the
   first. ``close()`` removes the lock file. A crashed holder's lock is dropped by the kernel.
-- Socket file: bound under umask ``0o077``, set to ``0600`` and checked before ``listen``.
+- Socket file: bound inside the owner-only ``0700`` directory (without mutating process-wide umask),
+  set to ``0600`` and checked before ``listen``.
 - Peer: each connection's uid is read with ``SO_PEERCRED`` (Linux) or ``LOCAL_PEERCRED`` (macOS, a
   ``struct xucred`` whose ``cr_version`` must be 0); another uid is answered ``peer_refused`` with no host
   profile (``NO_PROFILE``) and closed unread. Refusals (``peer_refused``, ``busy``) are written without
@@ -90,7 +91,6 @@ if _SO_PEERCRED is None and hasattr(os, "uname") and os.uname().sysname == "Darw
     _SO_PEERCRED = _LOCAL
 # sizeof(sun_path) on macOS: 103 usable bytes and the trailing NUL.
 _DARWIN_SUN_PATH = 104
-_UMASK_LOCK = threading.Lock()  # the umask is process-wide
 _BACKLOG = 32  # waiting to be accepted, not served: the accept loop answers "busy" over the cap
 _LOCK_SUFFIX = ".lock"
 # A refusal is one non-blocking send on the accept thread; past this size it goes without the host profile, so
@@ -98,7 +98,7 @@ _LOCK_SUFFIX = ".lock"
 _REFUSAL_MAX_BYTES = 16384
 # A holder that closes removes the lock file; one who opened it just before may lock the removed file.
 # Such a server opens the path again, this many times at most, then refuses.
-_LOCK_ATTEMPTS = 3
+_LOCK_ATTEMPTS = 8
 
 
 def _unique(pairs):
@@ -147,10 +147,28 @@ class SocketUnsafe(RuntimeError):
 
 
 def _getuid() -> int:
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None:
+        return geteuid()
     getuid = getattr(os, "getuid", None)
     if getuid is None:
         raise PlatformNotSupported("no uids on this platform")
     return getuid()
+
+
+def _send_all_deadline(conn: socket.socket, data: bytes, deadline: float) -> None:
+    """Write all of ``data`` before monotonic ``deadline`` instead of resetting timeout per syscall."""
+    view = memoryview(data)
+    sent, total = 0, len(view)
+    while sent < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("write_deadline_exceeded")
+        conn.settimeout(remaining)
+        written = conn.send(view[sent:])
+        if written <= 0:
+            raise OSError("short_write_eof")
+        sent += written
 
 
 def _runtime_dir(environ: Mapping[str, str] | None = None) -> str:
@@ -254,7 +272,7 @@ def _release_start_lock(path: str, held: tuple[int, tuple[int, int]]) -> None:
     fd, identity = held
     try:
         st = os.lstat(path)
-        if (st.st_dev, st.st_ino) == identity:
+        if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == identity:
             os.unlink(path)
     except OSError:
         pass
@@ -262,7 +280,7 @@ def _release_start_lock(path: str, held: tuple[int, tuple[int, int]]) -> None:
         os.close(fd)
 
 
-def _clear_stale(path: str) -> None:
+def _clear_stale(path: str, uid: int | None = None) -> None:
     """Remove a socket file nobody listens on. A live listener or a non-socket is left alone."""
 
     try:
@@ -271,6 +289,8 @@ def _clear_stale(path: str) -> None:
         return
     if not stat.S_ISSOCK(st.st_mode):
         raise SocketUnsafe("the socket path exists and is not a socket")
+    if uid is not None and st.st_uid != uid:
+        raise SocketUnsafe("the socket path is not owned by this user")
     probe = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
     try:
         probe.settimeout(1.0)
@@ -278,7 +298,18 @@ def _clear_stale(path: str) -> None:
     except FileNotFoundError:
         return  # removed since the lstat: nothing is left to clear
     except ConnectionRefusedError:
-        os.unlink(path)
+        try:
+            now = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(now.st_mode) or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise SocketUnsafe("the socket path changed under this server")
+        if uid is not None and now.st_uid != uid:
+            raise SocketUnsafe("the socket path is not owned by this user")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
         return
     except OSError:
         pass
@@ -301,6 +332,7 @@ class OperatorReadsServer:
         self._peer_uid = peer_uid or _peer_uid
         self._slots = threading.BoundedSemaphore(self._max)
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._conns: set[socket.socket] = set()
         self._workers: list[threading.Thread] = []
         self._stop = threading.Event()
@@ -315,97 +347,117 @@ class OperatorReadsServer:
         return self._path
 
     def start(self) -> OperatorReadsServer:
-        if self._listener is not None or self._stop.is_set():
-            raise RuntimeError("the server was already started")
-        if _AF_UNIX is None or _SO_PEERCRED is None or fcntl is None:
-            raise PlatformNotSupported("AF_UNIX with SO_PEERCRED and flock is needed to serve owner-only")
-        self._uid = _getuid()
-        path = self._path
-        if path is None:
-            runtime = _runtime_dir()
-            _check_runtime_dir(runtime, self._uid)
-            path = os.path.join(runtime, SOCKET_DIR, SOCKET_NAME)
-        if _SO_PEERCRED == _LOCAL:
-            size = len(os.fsencode(path))
-            if size >= _DARWIN_SUN_PATH:  # before _secure_dir: nothing is made for a path that cannot bind
-                raise SocketUnsafe(f"the socket path is {size} bytes; a macOS socket address holds 103 usable bytes")
-        _secure_dir(os.path.dirname(path), self._uid)
-        lock_path = path + _LOCK_SUFFIX
-        held = _take_start_lock(lock_path, self._uid)
-        try:
-            _clear_stale(path)
-            listener = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        with self._lifecycle_lock:
+            if self._listener is not None or self._stop.is_set():
+                raise RuntimeError("the server was already started")
+            if _AF_UNIX is None or _SO_PEERCRED is None or fcntl is None:
+                raise PlatformNotSupported("AF_UNIX with SO_PEERCRED and flock is needed to serve owner-only")
+            self._uid = _getuid()
+            path = self._path
+            if path is None:
+                runtime = _runtime_dir()
+                _check_runtime_dir(runtime, self._uid)
+                path = os.path.join(runtime, SOCKET_DIR, SOCKET_NAME)
+            if _SO_PEERCRED == _LOCAL:
+                size = len(os.fsencode(path))
+                if size >= _DARWIN_SUN_PATH:  # before _secure_dir: nothing is made for a path that cannot bind
+                    raise SocketUnsafe(f"the socket path is {size} bytes; a macOS socket address holds 103 usable bytes")
+            _secure_dir(os.path.dirname(path), self._uid)
+            lock_path = path + _LOCK_SUFFIX
+            held = _take_start_lock(lock_path, self._uid)
             try:
-                with _UMASK_LOCK:
-                    old = os.umask(0o077)
-                    try:
-                        listener.bind(path)
-                    finally:
-                        os.umask(old)
+                _clear_stale(path, self._uid)
+                listener = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
                 try:
-                    os.chmod(path, 0o600)
-                    st = os.lstat(path)
-                    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid or stat.S_IMODE(st.st_mode) != 0o600:
-                        raise SocketUnsafe("the socket file is not an owner-only socket")
-                    listener.listen(_BACKLOG)
-                    listener.settimeout(0.1)
+                    listener.bind(path)
+                    try:
+                        os.chmod(path, 0o600)
+                        st = os.lstat(path)
+                        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid or stat.S_IMODE(st.st_mode) != 0o600:
+                            raise SocketUnsafe("the socket file is not an owner-only socket")
+                        listener.listen(_BACKLOG)
+                        listener.settimeout(0.1)
+                    except BaseException:
+                        try:
+                            now = os.lstat(path)
+                            if stat.S_ISSOCK(now.st_mode) and now.st_uid == self._uid:
+                                os.unlink(path)
+                        except OSError:
+                            pass
+                        raise
                 except BaseException:
-                    os.unlink(path)
+                    listener.close()
                     raise
             except BaseException:
-                listener.close()
+                _release_start_lock(lock_path, held)
                 raise
-        except BaseException:
-            _release_start_lock(lock_path, held)
-            raise
-        self._path, self._identity, self._listener = path, (st.st_dev, st.st_ino), listener
-        self._start_lock = held
-        try:
-            thread = threading.Thread(target=self._accept_loop, name="operator-reads-accept", daemon=True)
-            thread.start()
-        except BaseException:
-            # Nothing serves: undo this start whole, so the next server finds neither our socket nor our lock.
-            self._listener, self._start_lock, self._identity = None, None, None
-            listener.close()
+            thread = threading.Thread(
+                target=self._accept_loop, args=(listener,), name="operator-reads-accept", daemon=True
+            )
+            self._path, self._identity, self._listener = path, (st.st_dev, st.st_ino), listener
+            self._start_lock, self._thread = held, thread
             try:
-                now = os.lstat(path)
-                if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-                    os.unlink(path)
-            except OSError:
-                pass
-            _release_start_lock(lock_path, held)
-            raise
-        self._thread = thread
+                thread.start()
+            except BaseException:
+                # Nothing serves: undo this start whole, so the next server finds neither our socket nor our lock.
+                self._listener, self._start_lock, self._identity, self._thread = None, None, None, None
+                listener.close()
+                try:
+                    now = os.lstat(path)
+                    if stat.S_ISSOCK(now.st_mode) and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                        os.unlink(path)
+                except OSError:
+                    pass
+                _release_start_lock(lock_path, held)
+                raise
         return self
 
     def close(self) -> None:
         """Stop serving and remove this server's own socket file (never another file at the path)."""
 
         self._stop.set()
-        listener, self._listener = self._listener, None
-        if listener is None:
-            return
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-        listener.close()
-        with self._lock:
-            conns, workers = list(self._conns), list(self._workers)
-        for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        for worker in workers:
-            worker.join(timeout=5.0)
-        try:
-            st = os.lstat(self._path)
-            if (st.st_dev, st.st_ino) == self._identity:
-                os.unlink(self._path)
-        except OSError:
-            pass
-        held, self._start_lock = self._start_lock, None
-        if held is not None:  # after the socket is gone, so the next server finds nothing live
-            _release_start_lock(self._path + _LOCK_SUFFIX, held)
+        with self._lifecycle_lock:
+            listener, self._listener = self._listener, None
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5.0)
+            if thread is not None and not thread.is_alive():
+                self._thread = None
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+            with self._lock:
+                conns, workers = list(self._conns), list(self._workers)
+            for conn in conns:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            still_alive: list[threading.Thread] = []
+            join_deadline = time.monotonic() + 5.0
+            for idx, worker in enumerate(workers):
+                if worker.is_alive():
+                    remaining = 5.0 if idx == 0 else max(0.0, join_deadline - time.monotonic())
+                    worker.join(timeout=remaining)
+                if worker.is_alive():
+                    still_alive.append(worker)
+            with self._lock:
+                self._workers = [w for w in self._workers if w.is_alive()]
+            any_live = (self._thread is not None and self._thread.is_alive()) or bool(still_alive)
+            if self._path is not None and self._identity is not None:
+                try:
+                    st = os.lstat(self._path)
+                    if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == self._identity:
+                        os.unlink(self._path)
+                        self._identity = None
+                except OSError:
+                    pass
+            if not any_live:
+                held, self._start_lock = self._start_lock, None
+                if held is not None:  # after all threads exit and socket is gone
+                    _release_start_lock(self._path + _LOCK_SUFFIX, held)
 
     def __enter__(self) -> OperatorReadsServer:
         return self.start()
@@ -413,8 +465,7 @@ class OperatorReadsServer:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _accept_loop(self) -> None:
-        listener = self._listener
+    def _accept_loop(self, listener: socket.socket) -> None:
         while not self._stop.is_set():
             try:
                 conn, _ = listener.accept()
@@ -439,15 +490,20 @@ class OperatorReadsServer:
             with self._lock:
                 self._conns.add(conn)
                 self._workers = [w for w in self._workers if w.is_alive()] + [worker]
+            started = False
             try:
                 worker.start()
+                started = True
             except RuntimeError:
-                with self._lock:
-                    self._conns.discard(conn)
-                    # Never started, so never joinable: ``close`` joins every worker left on this list.
-                    self._workers = [w for w in self._workers if w is not worker]
-                self._slots.release()
-                self._reject(conn, BUSY)
+                pass
+            finally:
+                if not started:
+                    with self._lock:
+                        self._conns.discard(conn)
+                        # Never started, so never joinable: ``close`` joins every worker left on this list.
+                        self._workers = [w for w in self._workers if w is not worker]
+                    self._slots.release()
+                    self._reject(conn, BUSY)
 
     def _reject(self, conn: socket.socket, code: str) -> None:
         """Answer a refused connection on the accept thread, without ever waiting on the peer.
@@ -473,8 +529,7 @@ class OperatorReadsServer:
         try:
             reply = self._answer(conn)
             if reply is not None:
-                conn.settimeout(self._deadline)
-                conn.sendall(self._encode(reply))
+                _send_all_deadline(conn, self._encode(reply), time.monotonic() + self._deadline)
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
@@ -579,7 +634,7 @@ class OperatorReadsClient:
             except (OSError, ValueError, TypeError, struct.error) as exc:
                 return _local(CONTROL_API_UNAVAILABLE, False, f"connect_failed: {type(exc).__name__}")
             try:
-                conn.sendall(line)
+                _send_all_deadline(conn, line, deadline)
             except OSError:
                 pass  # the server may already have answered (busy, peer_refused); read what is there
             buf = bytearray()

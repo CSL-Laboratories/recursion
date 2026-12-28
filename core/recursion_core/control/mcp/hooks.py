@@ -21,6 +21,7 @@ every legacy and GV-2 contract test remains intact. The full live extension tool
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -32,7 +33,7 @@ from pathlib import Path
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
-from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
+from recursion_core.control.methods import INSTALL_TENANT, NotAccepted, payload_digest
 from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
@@ -93,8 +94,11 @@ _EXTENSION_METHODS = frozenset({
 SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
 
 _PLUGIN_TRANSIENT_REFUSALS = frozenset({
+    "busy",
+    "rate_limited",
     "request_invalid",
     "scope_refused",
+    "timeout",
     "unavailable",
 })
 
@@ -112,7 +116,6 @@ _SPAWN_SCHEMA: dict[str, Any] = {
     "required": ["parent_run_id", "thread_id", "target_engine", "role", "prompt"],
     "additionalProperties": False,
 }
-
 _AWAIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -122,16 +125,12 @@ _AWAIT_SCHEMA: dict[str, Any] = {
     "required": ["subagent_id"],
     "additionalProperties": False,
 }
-
 _LIST_AGENTS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {
-        "thread_id": {"type": "string", "minLength": 1, "maxLength": 128},
-    },
+    "properties": {"thread_id": {"type": "string", "minLength": 1, "maxLength": 128}},
     "required": ["thread_id"],
     "additionalProperties": False,
 }
-
 _SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -143,58 +142,49 @@ _SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "required": ["thread_id", "from_agent_id", "to_agent_id", "body"],
     "additionalProperties": False,
 }
-
 _MESSAGE_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": False,
+    "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False,
 }
 
 CROSS_FAMILY_TOOLS: tuple[dict[str, Any], ...] = (
     {
-        "name": "spawn_subagent",
-        "method": "subagent.spawn",
-        "title": "Spawn a cross-family subagent",
-        "description": (
-            "Start a child subagent on any target engine and model family in the current thread lineage."
-        ),
-        "inputSchema": _SPAWN_SCHEMA,
-        "annotations": mcp_tools.START,
+        "name": "spawn_subagent", "method": "subagent.spawn", "title": "Spawn a cross-family subagent",
+        "description": "Start a child subagent on any target engine and model family in the current thread lineage.",
+        "inputSchema": _SPAWN_SCHEMA, "annotations": mcp_tools.START,
     },
     {
-        "name": "await_subagent",
-        "method": "subagent.await",
-        "title": "Await subagent completion",
-        "description": (
-            "Wait for a spawned subagent to reach a terminal state and return its status, family, and output."
-        ),
-        "inputSchema": _AWAIT_SCHEMA,
-        "annotations": mcp_tools.READ,
+        "name": "await_subagent", "method": "subagent.await", "title": "Await subagent completion",
+        "description": "Wait for a spawned subagent to reach a terminal state and return its status, family, and output.",
+        "inputSchema": _AWAIT_SCHEMA, "annotations": mcp_tools.READ,
     },
     {
-        "name": "list_thread_agents",
-        "method": "thread.agents.list",
-        "title": "List thread agents",
-        "description": (
-            "List parent, sibling, and child agents in a thread with engine, model family, depth, and live status."
-        ),
-        "inputSchema": _LIST_AGENTS_SCHEMA,
-        "annotations": mcp_tools.READ,
+        "name": "list_thread_agents", "method": "thread.agents.list", "title": "List thread agents",
+        "description": "List parent, sibling, and child agents in a thread with engine, model family, depth, and live status.",
+        "inputSchema": _LIST_AGENTS_SCHEMA, "annotations": mcp_tools.READ,
     },
     {
-        "name": "send_thread_message",
-        "method": "thread.message.send",
-        "title": "Send a thread message",
-        "description": (
-            "Deliver a typed message between two agents in the same thread lineage across any model family."
-        ),
-        "inputSchema": _SEND_MESSAGE_SCHEMA,
-        "annotations": _MESSAGE_ANNOTATIONS,
+        "name": "send_thread_message", "method": "thread.message.send", "title": "Send a thread message",
+        "description": "Deliver a typed message between two agents in the same thread lineage across any model family.",
+        "inputSchema": _SEND_MESSAGE_SCHEMA, "annotations": _MESSAGE_ANNOTATIONS,
     },
 )
 
 _PROVIDERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PROVIDERS_LOCK = threading.Lock()
+_ADMITTED_HOOKS = threading.local()
+_MAX_PLUGIN_INFLIGHT = 1024
+
+
+class _PluginInflight:
+    """Per-command_id out-of-transaction execution state for ``plugin.call``."""
+
+    __slots__ = ("digest", "done", "committed", "answer")
+
+    def __init__(self, digest: str) -> None:
+        self.digest = digest
+        self.done = threading.Event()
+        self.committed = threading.Event()
+        self.answer: dict[str, Any] | None = None
 
 
 def cross_family_descriptors() -> list[dict[str, Any]]:
@@ -306,6 +296,8 @@ class MCPOrchestrationService:
         self._attached_control: Any = None
         self._orig_answer: Callable[..., Any] | None = None
         self._wrapped_answer: Callable[..., Any] | None = None
+        self._plugin_lock = threading.Lock()
+        self._plugin_inflight: dict[str, _PluginInflight] = {}
 
     @property
     def runtime(self) -> ExtensionRuntime:
@@ -400,8 +392,18 @@ class MCPOrchestrationService:
                 return {"code": "scope_refused", "detail": "relayed"}
             active_hooks = getattr(control, "_hooks", None) or self._hooks
             if active_hooks is not None:
-                if not active_hooks.gate.enter():
-                    return {"code": "unavailable", "detail": "daemon_closing"}
+                admitted_set = getattr(_ADMITTED_HOOKS, "ids", None)
+                if admitted_set is None:
+                    admitted_set = set()
+                    _ADMITTED_HOOKS.ids = admitted_set
+                hooks_id = id(active_hooks)
+                methods_obj = getattr(active_hooks, "methods", None)
+                in_table_dispatch = getattr(getattr(methods_obj, "_active", None), "scope", None) is not None
+                already_admitted = in_table_dispatch or (hooks_id in admitted_set)
+                if not already_admitted:
+                    if not active_hooks.gate.enter():
+                        return {"code": "unavailable", "detail": "daemon_closing"}
+                    admitted_set.add(hooks_id)
                 try:
                     eff = control_hooks.OWNER if principal is None else principal
                     refusal = active_hooks.authorize(eff, method, params)
@@ -409,7 +411,9 @@ class MCPOrchestrationService:
                         return dict(refusal)
                     return self.dispatch_socket_method(method, params)
                 finally:
-                    active_hooks.gate.leave()
+                    if not already_admitted:
+                        admitted_set.discard(hooks_id)
+                        active_hooks.gate.leave()
             return self.dispatch_socket_method(method, params)
 
         with self._lock:
@@ -529,6 +533,12 @@ class MCPOrchestrationService:
             self._pending_host_persistence_set = False
             rt = self._runtime
             self._ready = False
+        with self._plugin_lock:
+            pending = list(self._plugin_inflight.values())
+            self._plugin_inflight.clear()
+        for entry in pending:
+            entry.done.set()
+            entry.committed.set()
         if rt is not None:
             rt.bind_host_persistence(None)
             rt.close()
@@ -547,9 +557,91 @@ class MCPOrchestrationService:
             return self.runtime.dispatch(method, payload)
         return {"code": "method_unknown", "method": str(method)}
 
-    def handle_plugin_call(self, _ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
-        """MethodTable command handler for ``plugin.call`` (receipted under INSTALL_TENANT)."""
+    def _peek_plugin_receipt(self, command_id: str) -> Any:
+        hooks = self._hooks
+        methods = getattr(hooks, "methods", None) if hooks is not None else None
+        store = getattr(methods, "store", None) if methods is not None else None
+        if store is None or not hasattr(store, "transaction"):
+            return None
+        with store.transaction() as tx:
+            return tx.receipt_get(INSTALL_TENANT, "plugin.call", command_id)
 
+    def _prune_plugin_inflight_locked(self) -> None:
+        if len(self._plugin_inflight) <= _MAX_PLUGIN_INFLIGHT:
+            return
+        for key in list(self._plugin_inflight):
+            if self._plugin_inflight[key].done.is_set():
+                self._plugin_inflight.pop(key, None)
+                if len(self._plugin_inflight) <= _MAX_PLUGIN_INFLIGHT // 2:
+                    break
+
+    def _release_plugin_inflight(self, command_id: str, entry: _PluginInflight, *, done: bool = False) -> None:
+        with self._plugin_lock:
+            if self._plugin_inflight.get(command_id) is entry:
+                self._plugin_inflight.pop(command_id, None)
+        if done:
+            entry.done.set()
+        entry.committed.set()
+
+    def _prepare_plugin_call(self, _principal: Any, params: Mapping[str, Any]) -> str:
+        """Execute ``plugin.call`` outside any EventStore transaction, then return ``INSTALL_TENANT``."""
+        command_id = params.get("command_id")
+        if not isinstance(command_id, str) or not command_id:
+            return INSTALL_TENANT
+        digest = payload_digest(params)
+        while True:
+            if self._peek_plugin_receipt(command_id) is not None:
+                return INSTALL_TENANT
+            with self._plugin_lock:
+                existing = self._plugin_inflight.get(command_id)
+                if existing is None:
+                    self._prune_plugin_inflight_locked()
+                    inflight = _PluginInflight(digest)
+                    self._plugin_inflight[command_id] = inflight
+                    break
+            existing.done.wait()
+            if existing.answer is None:
+                continue
+            if existing.digest == digest:
+                return INSTALL_TENANT
+            if self._peek_plugin_receipt(command_id) is not None:
+                return INSTALL_TENANT
+            existing.committed.wait(timeout=1.0)
+            if self._peek_plugin_receipt(command_id) is not None:
+                return INSTALL_TENANT
+            raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
+
+        try:
+            answer = self.runtime.plugins.call(params)
+        except BaseException:
+            self._release_plugin_inflight(command_id, inflight, done=True)
+            raise
+        if not isinstance(answer, dict) or not isinstance(answer.get("code"), str):
+            self._release_plugin_inflight(command_id, inflight, done=True)
+            raise TypeError("handler of plugin.call returned no answer")
+        if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
+            self._release_plugin_inflight(command_id, inflight, done=True)
+            raise NotAccepted(answer)
+        inflight.answer = copy.deepcopy(answer)
+        inflight.done.set()
+        return INSTALL_TENANT
+
+    def handle_plugin_call(self, ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        """MethodTable command handler for ``plugin.call`` (receipted under INSTALL_TENANT)."""
+        command_id = params.get("command_id") if isinstance(params, Mapping) else None
+        if isinstance(command_id, str) and command_id:
+            with self._plugin_lock:
+                inflight = self._plugin_inflight.get(command_id)
+            if inflight is not None and inflight.answer is not None:
+                if inflight.digest != payload_digest(params):
+                    raise NotAccepted({"code": "conflict", "detail": "command_id_reused"})
+                answer = copy.deepcopy(inflight.answer)
+                release = lambda cid=command_id, entry=inflight: self._release_plugin_inflight(cid, entry)
+                if ctx is not None and callable(getattr(ctx, "after_commit", None)):
+                    ctx.after_commit(release)
+                else:
+                    release()
+                return answer
         answer = self.runtime.plugins.call(params)
         if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
             raise NotAccepted(answer)
@@ -557,26 +649,20 @@ class MCPOrchestrationService:
 
     def tools(self) -> tuple[Tool, ...]:
         """Return all eight composed tools (four legacy run tools + four cross-family tools)."""
-
         return composed_tool_table()
 
     def cross_family_tools(self) -> tuple[Tool, ...]:
         """Return only the four cross-family orchestration tools."""
-
         return cross_family_tool_table()
 
     def extension_tools(self) -> tuple[Tool, ...]:
         """Return the full live extension tool table (legacy + cross-family + extensions + plugins)."""
-
         from recursion_core.control.mcp import extension_tools as ext_mod
-
         return ext_mod.composed_extension_tool_table(runtime=self.runtime)
 
     def call_tool(self, api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
         """Dispatch a composed MCP tool call across legacy run verbs and cross-family orchestration."""
-
         from recursion_core.control.mcp.tools import check_arguments
-
         cross_tools = self._cross_tools
         if cross_tools is None:
             with self._lock:
@@ -590,96 +676,42 @@ class MCPOrchestrationService:
         payload: Any = {} if arguments is None else dict(arguments) if isinstance(arguments, Mapping) else arguments
         problem = check_arguments(tool.input_schema, payload)
         if problem is not None:
-            result = {"code": "request_invalid", "detail": problem}
-            return _format_tool_outcome(tool.method, result)
-        if self.orchestrator is not None:
-            result = self.orchestrator.dispatch(tool.method, payload)
-        else:
-            result = api.call(tool.method, payload)
+            return _format_tool_outcome(tool.method, {"code": "request_invalid", "detail": problem})
+        result = self.orchestrator.dispatch(tool.method, payload) if self.orchestrator is not None else api.call(tool.method, payload)
         return _format_tool_outcome(tool.method, result)
 
     def call_extension_tool(self, api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
         """Dispatch across legacy, cross-family, Code-Mode, plugin, and external MCP client tools."""
-
         from recursion_core.control.mcp import extension_tools as ext_mod
-
         dispatcher = ext_mod.make_dispatcher(
-            api,
-            runtime=self.runtime,
-            orchestrator=self.orchestrator,
-            tools=self.extension_tools(),
-            forward_to_api=False,
+            api, runtime=self.runtime, orchestrator=self.orchestrator,
+            tools=self.extension_tools(), forward_to_api=False,
         )
         return dispatcher(api, name, arguments)
 
-    def make_session(
-        self,
-        api: Any,
-        write: Callable[[dict[str, Any]], Any],
-        **kwargs: Any,
-    ) -> server.LegacySession:
+    def make_session(self, api: Any, write: Callable[[dict[str, Any]], Any], **kwargs: Any) -> server.LegacySession:
         """Create a LegacySession wired with the composed eight-tool table and dispatch seam."""
-
         from recursion_core.control.mcp import server
+        return server.LegacySession(api, write, tools=self.tools(), call_tool=self.call_tool, **kwargs)
 
-        return server.LegacySession(
-            api,
-            write,
-            tools=self.tools(),
-            call_tool=self.call_tool,
-            **kwargs,
-        )
-
-    def serve(
-        self,
-        api: Any,
-        instream: BinaryIO,
-        outstream: BinaryIO,
-        **kwargs: Any,
-    ) -> int:
+    def serve(self, api: Any, instream: BinaryIO, outstream: BinaryIO, **kwargs: Any) -> int:
         """Serve MCP stdio with the composed eight-tool table and cross-family dispatch seam."""
-
         from recursion_core.control.mcp import server
+        return server.serve(api, instream, outstream, tools=self.tools(), call_tool=self.call_tool, **kwargs)
 
-        return server.serve(
-            api,
-            instream,
-            outstream,
-            tools=self.tools(),
-            call_tool=self.call_tool,
-            **kwargs,
-        )
-
-    def serve_extensions(
-        self,
-        api: Any,
-        instream: BinaryIO,
-        outstream: BinaryIO,
-        **kwargs: Any,
-    ) -> int:
+    def serve_extensions(self, api: Any, instream: BinaryIO, outstream: BinaryIO, **kwargs: Any) -> int:
         """Serve MCP stdio with the full extension tool table and live local/daemon dispatch."""
-
         from recursion_core.control.mcp import server
-
         return server.serve(
-            api,
-            instream,
-            outstream,
-            tools=self.extension_tools(),
-            call_tool=self.call_extension_tool,
-            **kwargs,
+            api, instream, outstream, tools=self.extension_tools(), call_tool=self.call_extension_tool, **kwargs
         )
 
 
 def install(
-    hooks,
-    orchestrator: CrossFamilyOrchestrator | None = None,
-    *,
-    runtime: ExtensionRuntime | None = None,
-    extensions_config: str | os.PathLike[str] | None = None,
+    hooks, orchestrator: CrossFamilyOrchestrator | None = None, *,
+    runtime: ExtensionRuntime | None = None, extensions_config: str | os.PathLike[str] | None = None,
 ) -> MCPOrchestrationService:
     """Register MCPOrchestrationService and ``plugin.call`` into hooks for provider_of(hooks)."""
-
     if orchestrator is None:
         try:
             orchestrator = session_hooks.orchestrator_of(hooks)
@@ -692,17 +724,19 @@ def install(
     hooks.service(provider)
     methods = getattr(hooks, "methods", None)
     if methods is not None and "plugin.call" not in methods.registered():
-        methods.register("plugin.call", provider.handle_plugin_call, tenant=INSTALL_TENANT)
+        methods.register("plugin.call", provider.handle_plugin_call, tenant=provider._prepare_plugin_call)
     # The composition owns the service. A strong registry value would root its
     # own weak key through provider._hooks (needed for socket authorization).
-    _PROVIDERS[hooks] = weakref.ref(provider)
+    with _PROVIDERS_LOCK:
+        _PROVIDERS[hooks] = weakref.ref(provider)
     return provider
 
 
 def provider_of(hooks) -> MCPOrchestrationService:
     """Return the MCPOrchestrationService registered on hooks, or raise KeyError."""
-
-    provider = _PROVIDERS[hooks]()
+    with _PROVIDERS_LOCK:
+        ref = _PROVIDERS[hooks]
+    provider = ref()
     if provider is None:
         raise KeyError(hooks)
     return provider
@@ -710,5 +744,4 @@ def provider_of(hooks) -> MCPOrchestrationService:
 
 def register(hooks) -> None:
     """Composition entry called once by control.hooks.compose(). Opens nothing."""
-
     install(hooks)

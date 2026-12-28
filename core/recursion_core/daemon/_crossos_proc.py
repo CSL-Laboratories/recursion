@@ -49,7 +49,8 @@ _TH32CS_SNAPPROCESS = 0x00000002
 _ERROR_INVALID_PARAMETER = 87
 _ERROR_ALREADY_EXISTS = 183
 _ERROR_MORE_DATA = 234
-_INVALID_HANDLE_VALUE = -1
+_INVALID_HANDLE_VALUE = (1 << 64) - 1 if sys.maxsize > (1 << 32) else (1 << 32) - 1
+_INVALID_HANDLE_SENTINELS = frozenset((0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF))
 _WIN32_JOB_NAME_RE = re.compile(r"^Local\\recursion-job-[0-9a-f]{32}$")
 _ISOLATED_SENTINEL = object()
 _WAITID_UNAVAILABLE = "unavailable"
@@ -247,8 +248,27 @@ def win32_handle_exit_code(handle: int) -> tuple[bool | None, int | None]:
     return (True, None) if wait != _WAIT_OBJECT_0 and val == _STILL_ACTIVE else (False, val)
 
 
+def _win32_job_dacl_allowed(wapi: Any, sd: Any, dacl: Any, allowed_upper: frozenset[str]) -> bool:
+    """Verify the Job Object has a non-null DACL whose allow ACEs grant access only to allowed owners."""
+    if not getattr(dacl, "value", None):
+        return False
+    from recursion_core.win32 import paths as wpaths
+
+    sddl = wapi._expand_dacl_trustees(wapi._sd_to_sddl(sd))
+    aces = wpaths._ACE.findall(sddl)
+    if not aces:
+        return False
+    for ace in aces:
+        parts = ace.split(";")
+        if len(parts) != 6:
+            return False
+        if parts[0].upper() in ("A", "OA", "XA", "ZA") and parts[5].upper() not in allowed_upper:
+            return False
+    return True
+
+
 def open_win32_job(job_name: str | None) -> int | None:
-    """Reopen an owner-only named Win32 Job Object and verify its owner SID before returning it."""
+    """Reopen an owner-only named Win32 Job Object and verify its owner SID and DACL before returning it."""
     if not is_native_win32() or not isinstance(job_name, str) or not _WIN32_JOB_NAME_RE.fullmatch(job_name):
         return None
     from recursion_core.win32 import _api as wapi
@@ -260,21 +280,23 @@ def open_win32_job(job_name: str | None) -> int | None:
     try:
         real = wapi.Api()
         sid = real.current_user_sid()
-        allowed = win32_allowed_owners(real, sid, is_native=True)
+        allowed_upper = frozenset(s.upper() for s in win32_allowed_owners(real, sid, is_native=True))
         owner = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
         err = wapi._advapi32.GetSecurityInfo(
-            int(h), _SE_KERNEL_OBJECT, wapi.OWNER_SECURITY_INFORMATION,
-            ctypes.byref(owner), None, None, None, ctypes.byref(sd),
+            int(h), _SE_KERNEL_OBJECT, wapi.OWNER_SECURITY_INFORMATION | wapi.DACL_SECURITY_INFORMATION,
+            ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sd),
         )
         if err:
             k32.CloseHandle(h)
             return None
         try:
             owner_sid = wapi._sid_string(owner)
+            dacl_ok = _win32_job_dacl_allowed(wapi, sd, dacl, allowed_upper)
         finally:
             wapi._kernel32.LocalFree(sd)
-        if owner_sid not in allowed:
+        if owner_sid.upper() not in allowed_upper or not dacl_ok:
             k32.CloseHandle(h)
             return None
         return int(h)
@@ -417,7 +439,7 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
 
         # Discover any surviving descendants spawned by verified members (e.g. between shutdown and reboot).
         snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-        if snap and int(snap) != _INVALID_HANDLE_VALUE:
+        if snap and int(snap) not in _INVALID_HANDLE_SENTINELS:
             try:
                 by_parent: dict[int, list[int]] = {}
                 pe = pe_cls()
@@ -707,7 +729,12 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
         try:
             pgid = verify_posix_process_group(proc)
             ct = read_process_create_time(proc.pid)
+            if ct is None:
+                ct = read_process_zombie_create_time(proc.pid)
         except BaseException:
+            if proc.returncode is None and hasattr(os, "killpg"):
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
             with contextlib.suppress(Exception):
                 if proc.returncode is None:
                     proc.kill()

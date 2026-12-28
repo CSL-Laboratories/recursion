@@ -15,7 +15,15 @@ if TYPE_CHECKING:
     from typing import Any
 
 from recursion_core.control._lazy_log import lazy_logger
-from recursion_core.daemon._local_endpoint import win32_allowed_owners, win32_check_or_repair_owned
+from recursion_core.daemon._local_endpoint import win32_check_or_repair_owned
+from ._crossos_store_win32 import (
+    _win32_check_existing_file,
+    _win32_harden_file_dacl,
+    _win32_open_stdout_fd,
+    _win32_open_verified_folder,
+    _win32_owner_security_attrs,
+    _win32_verify_parent_dir,
+)
 if os.name == "nt":
     from recursion_core.daemon._win32_result_publish import (
         RenameCapableTempFile, create_rename_capable_slot_tmp, mark_handle_delete_on_close,
@@ -26,6 +34,7 @@ else:
     # publish functions bypass module __getattr__, including isinstance checks.
     class _LazyPublishImport:
         __slots__ = ("_name",)
+
         def __init__(self, name):
             object.__setattr__(self, "_name", name)
 
@@ -49,142 +58,6 @@ from recursion_core.hostos.persistence import is_native_win32
 
 _STORE_FILE = "events.sqlite3"  # events.hooks.STORE_FILE
 log = lazy_logger("recursion_core.daemon.crossos_store")
-
-def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozenset[str], str]:
-    from recursion_core.win32 import _api as wapi
-    from recursion_core.win32 import paths as wpaths
-
-    real = wapi.Api()
-    try:
-        sid = real.current_user_sid()
-        allowed_owners = win32_allowed_owners(real, sid, is_native=True)
-        sddl = wpaths.protected_sddl(sid)
-        root, names = wpaths.split_root(wpaths.normalize_windows_path(folder))
-    except wpaths.Win32Refused as exc:
-        raise events_db.StoreError("store_unavailable", exc.reason) from None
-    if not names:
-        raise events_db.StoreError("state_dir_not_a_folder")
-    try:
-        handle = real.open_root(root)
-    except OSError as exc:
-        raise events_db.StoreError("store_unavailable", f"state_dir_unavailable:{type(exc).__name__}") from None
-    try:
-        seen = real.probe_attributes(handle)
-        if seen.is_reparse:
-            raise events_db.StoreError("store_unavailable", "reparse_point")
-        if not seen.is_dir:
-            raise events_db.StoreError("state_dir_not_a_folder")
-        for part in names[:-1]:
-            child = real.open_dir(handle, part)
-            real.release_handle(handle)
-            handle = child
-            if handle is None:
-                raise events_db.StoreError("state_dir_not_a_folder")
-            seen = real.probe_attributes(handle)
-            if seen.is_reparse:
-                raise events_db.StoreError("store_unavailable", "reparse_point")
-            if not seen.is_dir:
-                raise events_db.StoreError("state_dir_not_a_folder")
-        parent, handle = handle, None
-        try:
-            handle = real.open_dir(parent, names[-1])
-        finally:
-            real.release_handle(parent)
-        if handle is None:
-            raise events_db.StoreError("state_dir_not_a_folder")
-        seen = real.describe(handle)
-        if seen.is_reparse:
-            raise events_db.StoreError("store_unavailable", "reparse_point")
-        if not seen.is_dir:
-            raise events_db.StoreError("state_dir_not_a_folder")
-        if not real.local_volume(handle):
-            raise events_db.StoreError("store_unavailable", "volume_not_local")
-        win32_check_or_repair_owned(real, handle, sid, allowed_owners, sddl, seen=seen, repair=False)
-        held, handle = handle, None
-        return real, held, sid, allowed_owners, sddl
-    except wpaths.Win32Refused as exc:
-        raise events_db.StoreError("store_unavailable", exc.reason) from None
-    except OSError as exc:
-        raise events_db.StoreError("store_unavailable", f"state_dir_unavailable:{type(exc).__name__}") from None
-    finally:
-        if handle is not None:
-            real.release_handle(handle)
-
-def _win32_check_existing_file(
-    real: Any, dir_h: object, name: str, sid: str, allowed_owners: frozenset[str], sddl: str, code: str,
-) -> None:
-    from recursion_core.win32 import _api as wapi
-    from recursion_core.win32 import paths as wpaths
-
-    try:
-        status, fh = wapi._nt_open(
-            dir_h, name, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL, wapi.FILE_OPEN,
-            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT, share=wapi.FILE_SHARE_ALL,
-        )
-    except (wpaths.Win32Refused, OSError) as exc:
-        raise events_db.StoreError("store_unavailable", getattr(exc, "reason", f"{code}_unreadable")) from None
-    if fh is None:
-        if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
-            return
-        if status == wapi.STATUS_FILE_IS_A_DIRECTORY:
-            raise events_db.StoreError("store_unavailable", f"{code}_not_a_regular_file")
-        raise events_db.StoreError("store_unavailable", f"{code}_unreadable")
-    try:
-        seen = real.describe(fh)
-        if seen.is_reparse or seen.is_dir:
-            raise events_db.StoreError("store_unavailable", f"{code}_not_a_regular_file")
-        if real.links(fh) != 1:
-            raise events_db.StoreError("store_unavailable", f"{code}_hard_linked")
-        if not real.local_volume(fh):
-            raise events_db.StoreError("store_unavailable", "volume_not_local")
-        win32_check_or_repair_owned(real, fh, sid, allowed_owners, sddl, seen=seen, repair=False)
-    except wpaths.Win32Refused as exc:
-        raise events_db.StoreError("store_unavailable", exc.reason) from None
-    except OSError:
-        raise events_db.StoreError("store_unavailable", f"{code}_unreadable") from None
-    finally:
-        real.release_handle(fh)
-
-def _win32_harden_file_dacl(
-    real: Any, dir_h: object, name: str, sid: str, allowed_owners: frozenset[str], sddl: str,
-    *, create_if_missing: bool = False,
-) -> None:
-    from recursion_core.win32 import _api as wapi
-    from recursion_core.win32 import paths as wpaths
-
-    try:
-        sd = wapi._sddl_to_sd(sddl) if create_if_missing else None
-        try:
-            disp = wapi.FILE_OPEN_IF if create_if_missing else wapi.FILE_OPEN
-            status, fh = wapi._nt_open(
-                dir_h, name, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.WRITE_DAC, disp,
-                wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT,
-                sd=sd, attributes=wapi.FILE_ATTRIBUTE_NORMAL if create_if_missing else 0, share=wapi.FILE_SHARE_ALL,
-            )
-        finally:
-            if sd is not None:
-                wapi._kernel32.LocalFree(sd)
-    except (wpaths.Win32Refused, OSError) as exc:
-        raise events_db.StoreError("store_unavailable", getattr(exc, "reason", f"store_dacl_hardening:{type(exc).__name__}")) from None
-    if fh is None:
-        if not create_if_missing and status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
-            return
-        raise events_db.StoreError("store_unavailable", f"store_dacl_hardening_failed:0x{status:08X}")
-    try:
-        seen = real.describe(fh)
-        if seen.is_reparse or seen.is_dir:
-            raise events_db.StoreError("store_unavailable", "store_path_not_a_regular_file")
-        if real.links(fh) != 1:
-            raise events_db.StoreError("store_unavailable", "store_path_hard_linked")
-        if not real.local_volume(fh):
-            raise events_db.StoreError("store_unavailable", "volume_not_local")
-        win32_check_or_repair_owned(real, fh, sid, allowed_owners, sddl, seen=seen, repair=True)
-    except wpaths.Win32Refused as exc:
-        raise events_db.StoreError("store_unavailable", exc.reason) from None
-    except OSError as exc:
-        raise events_db.StoreError("store_unavailable", f"store_dacl_hardening:{type(exc).__name__}") from None
-    finally:
-        real.release_handle(fh)
 
 
 class CrossOSEventStore(events_db.EventStore):
@@ -279,22 +152,25 @@ def open_crossos_event_store(
         return events_db.EventStore(db_path, clock=clock)
     return CrossOSEventStore(db_path, clock=clock)
 
+
 RUNS_DB_FILE = "crossos_runs.sqlite3"
 _RUNS_SCHEMA_VERSION = 1
-_RUNS_SCHEMA_SQL = (
+_RUNS_DDL_STMTS = (
     "CREATE TABLE IF NOT EXISTS crossos_runs ("
-    "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL);"
+    "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS crossos_run_meta ("
     "run_id TEXT PRIMARY KEY NOT NULL, pid INTEGER, process_create_time TEXT, pgid INTEGER, "
     "cgroup TEXT, observed_json TEXT, result_json TEXT, exit_code INTEGER, member_pids_json TEXT, "
-    "updated_at REAL NOT NULL);"
+    "updated_at REAL NOT NULL)",
 )
+_RUNS_SCHEMA_SQL = ";".join(_RUNS_DDL_STMTS) + ";"
+
 
 def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(crossos_run_meta)")}
     if "member_pids_json" not in cols:
         conn.execute("ALTER TABLE crossos_run_meta ADD COLUMN member_pids_json TEXT")
-        conn.commit()
+
 
 def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
     uid = os.geteuid()
@@ -336,6 +212,7 @@ def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
         raise events_db.StoreError("store_unavailable", f"runs_db_open:{type(exc).__name__}") from None
     return db_path
 
+
 def _posix_tighten_sidecars(db_path: str) -> None:
     uid = os.geteuid()
     for suffix in ("", "-wal", "-shm"):
@@ -348,24 +225,66 @@ def _posix_tighten_sidecars(db_path: str) -> None:
             with contextlib.suppress(OSError):
                 os.chmod(cand, 0o600)
 
+
+def _is_memory_sqlite_path(db_path: str) -> bool:
+    low = str(db_path).strip().lower()
+    return low == ":memory:" or "mode=memory" in low
+
+
+def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
-        conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA wal_autocheckpoint=4000")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version >= _RUNS_SCHEMA_VERSION:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if version != _RUNS_SCHEMA_VERSION or not {"crossos_runs", "crossos_run_meta"} <= tables:
-                raise events_db.StoreError("store_corrupt", "runs_db_version_unsupported" if version > _RUNS_SCHEMA_VERSION else "runs_db_schema")
-        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-            conn.execute("PRAGMA journal_mode=WAL")
+                raise events_db.StoreError(
+                    "store_corrupt", "runs_db_version_unsupported" if version > _RUNS_SCHEMA_VERSION else "runs_db_schema",
+                )
+        for attempt in range(8):
+            try:
+                mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                mode = str(mode_row[0]).lower() if mode_row else ""
+                if mode != "wal":
+                    mode_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    mode = str(mode_row[0]).lower() if mode_row else ""
+                break
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_busy(exc) or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        if mode != "wal" and not _is_memory_sqlite_path(db_path):
+            raise events_db.StoreError("store_unavailable", f"runs_db_wal_refused:{mode or 'none'}")
         if version < _RUNS_SCHEMA_VERSION:
-            conn.executescript(_RUNS_SCHEMA_SQL)
-            _ensure_meta_columns(conn)
-            conn.execute(f"PRAGMA user_version={_RUNS_SCHEMA_VERSION}")
-            conn.commit()
+            # Serialize schema initialization across concurrent openers without blocking WAL readers.
+            for attempt in range(8):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                        if cur_ver < _RUNS_SCHEMA_VERSION:
+                            for stmt in _RUNS_DDL_STMTS:
+                                conn.execute(stmt)
+                            _ensure_meta_columns(conn)
+                            conn.execute(f"PRAGMA user_version={_RUNS_SCHEMA_VERSION}")
+                        conn.commit()
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.rollback()
+                        raise
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not _is_sqlite_busy(exc) or attempt == 7:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
     except BaseException:
         conn.close()
         raise
@@ -391,8 +310,12 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
                 _win32_check_existing_file(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, "store_path")
             _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE, sid, allowed_owners, sddl, create_if_missing=True)
             conn = _init_runs_conn(db_path)
-            for suffix in ("", "-wal", "-shm"):
-                _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
+            try:
+                for suffix in ("", "-wal", "-shm"):
+                    _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
+            except BaseException:
+                conn.close()
+                raise
             return conn, db_path
         except events_db.StoreError:
             raise
@@ -449,24 +372,6 @@ def _win32_delete_and_close(handle: Any) -> None:
     if fallback_path:
         with contextlib.suppress(OSError):
             _win32_unlink_tmp(fallback_path)
-
-
-def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
-    import msvcrt
-    from recursion_core.win32 import _api as wapi
-
-    _st, sh = wapi._nt_open(
-        dir_handle, "stdout.jsonl", 0x40100000, wapi.FILE_CREATE,
-        wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-        attributes=0x100, share=wapi.FILE_SHARE_ALL,
-    )
-    if sh is None:
-        return None
-    try:
-        return msvcrt.open_osfhandle(sh, os.O_WRONLY | os.O_APPEND)
-    except OSError:
-        wapi._kernel32.CloseHandle(sh)
-        return None
 
 
 _WIN32_TRANSIENT_NTSTATUS = frozenset({0xC0000056, 0xC0000043, 0xC0000022, 0xC0000035})
@@ -546,11 +451,7 @@ def _win32_unlink_tmp(tmp_path: os.PathLike[str] | str) -> None:
 def _win32_replace_result_file(
     tmp_path: RenameCapableTempFile | os.PathLike[str] | str, dst_path: os.PathLike[str] | str,
 ) -> None:
-    """Rename a live slot without replacement, or replace from a closed conventional temp.
-
-    A RenameCapableTempFile stays in its own directory. Only
-    os.path.basename(os.fspath(dst_path)) is used, ignoring the destination directory.
-    """
+    """Rename a live slot without replacement, or replace from a closed conventional temp."""
     if isinstance(tmp_path, RenameCapableTempFile):
         try:
             leaf = os.path.basename(os.fspath(dst_path))
@@ -627,7 +528,6 @@ def _win32_write_all(k32, ctypes, wintypes, handle: int, payload: bytes) -> bool
 
 
 def _win32_publish_warning(ctypes, phase, tmp_leaf, dst_path, exc: OSError | None = None) -> None:
-    # Read the thread's last error before cleanup can overwrite it.
     err = getattr(ctypes, "get_last_error", lambda: 0)() if exc is None else getattr(exc, "winerror", None)
     log.warning("win32 result publish failed (phase=%s winerror=%s errno=%s error=%s tmp_leaf=%s dst=%s)",
                 phase, err, getattr(exc, "errno", None), type(exc).__name__ if exc is not None else None,
@@ -762,32 +662,50 @@ def _win32_write_then_publish(
 
 
 def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: bool = False) -> bool:
-    """Win32 atomic temp-create, write, close, and publish."""
+    """Win32 atomic temp-create, write, close, and publish with owner-only ACL and reparse guard."""
     fs = _get_win32_fs()
     if fs is None:
         log.warning("win32 result publish failed (phase=fs_unavailable dst=%s)", path)
         return False
-    k32, ctypes = fs["k32"], fs["ctypes"]
-    leaf = "result.json.tmp"
-    tmp_path = path.with_name(leaf)
-    handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
-    if handle in (None, 0, fs["invalid"]):
-        err = getattr(ctypes, "get_last_error", lambda: 0)()
-        for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
-            if err not in _WIN32_CREATE_RETRY_DOS_ERRORS:
-                break
-            if err in (5, 80, 183):
-                leaf = f"result.durable.{attempt}.tmp"
-            if delay:
-                time.sleep(delay)
-            tmp_path = path.with_name(leaf)
-            handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
-            if handle not in (None, 0, fs["invalid"]):
-                break
-            err = getattr(ctypes, "get_last_error", lambda: 0)()
-        if handle in (None, 0, fs["invalid"]):
-            log.warning("win32 result temp create failed (leaf=%s winerror=%s dst=%s)", leaf, err, path)
+    k32, ctypes, wapi = fs["k32"], fs["ctypes"], fs.get("wapi")
+    share_mode, create_flags = 7, 0x80
+    sa_ptr, sd_ptr = None, None
+    if wapi is not None:
+        if not _win32_verify_parent_dir(path):
+            log.warning("win32 result publish refused (phase=parent_reparse_or_missing dst=%s)", path)
             return False
+        try:
+            sa, sd_ptr = _win32_owner_security_attrs(wapi)
+            sa_ptr = ctypes.byref(sa)
+            share_mode = 0
+            create_flags = 0x80 | 0x00200000  # FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT
+        except Exception as exc:  # noqa: BLE001
+            log.warning("win32 result publish failed (phase=owner_sd error=%s dst=%s)", type(exc).__name__, path)
+            return False
+    leaf = "result.json.tmp"
+    try:
+        tmp_path = path.with_name(leaf)
+        handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, share_mode, sa_ptr, 1, create_flags, None)
+        if handle in (None, 0, fs["invalid"]):
+            err = getattr(ctypes, "get_last_error", lambda: 0)()
+            for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
+                if err not in _WIN32_CREATE_RETRY_DOS_ERRORS:
+                    break
+                if err in (5, 80, 183):
+                    leaf = f"result.durable.{attempt}.tmp"
+                if delay:
+                    time.sleep(delay)
+                tmp_path = path.with_name(leaf)
+                handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, share_mode, sa_ptr, 1, create_flags, None)
+                if handle not in (None, 0, fs["invalid"]):
+                    break
+                err = getattr(ctypes, "get_last_error", lambda: 0)()
+            if handle in (None, 0, fs["invalid"]):
+                log.warning("win32 result temp create failed (leaf=%s winerror=%s dst=%s)", leaf, err, path)
+                return False
+    finally:
+        if sd_ptr is not None and wapi is not None:
+            wapi._kernel32.LocalFree(sd_ptr)
     return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink, tmp_leaf=leaf)
 
 

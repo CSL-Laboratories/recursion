@@ -27,6 +27,103 @@ from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
 
 log = lazy_logger(__name__)
 _RESULT_BYTES = 65536
+_UNIT_CACHE_MAX = 8192
+_PIPE_LOCK = threading.Lock()
+_PIPE_APIS: tuple[Any, ...] | None = None
+
+
+def _get_win32_pipe_apis():
+    global _PIPE_APIS
+    cached = _PIPE_APIS
+    if cached is not None:
+        return cached
+    with _PIPE_LOCK:
+        if _PIPE_APIS is not None:
+            return _PIPE_APIS
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        peek = k32.PeekNamedPipe
+        peek.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                         ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+        peek.restype = wintypes.BOOL
+        set_state = k32.SetNamedPipeHandleState
+        set_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p)
+        set_state.restype = wintypes.BOOL
+        get_state = k32.GetNamedPipeHandleStateW
+        get_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+                              ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD)
+        get_state.restype = wintypes.BOOL
+        _PIPE_APIS = (ctypes, msvcrt, wintypes, peek, set_state, get_state)
+        return _PIPE_APIS
+
+
+def _drain_buffered_pipe_win32(pipe, fd: int) -> bytes | None:
+    ctypes, msvcrt, wintypes, peek, set_state, get_state = _get_win32_pipe_apis()
+    handle = msvcrt.get_osfhandle(fd)
+    available = wintypes.DWORD(0)
+    ok = peek(handle, None, 0, None, ctypes.byref(available), None)
+    err = ctypes.get_last_error() if not ok else 0
+    if hasattr(pipe, "read1"):
+        if not ok and err == 109:  # ERROR_BROKEN_PIPE: write end closed, BufferedReader read cannot block.
+            return pipe.read(_RESULT_BYTES) or None
+        prior = wintypes.DWORD(0)
+        had_prior = bool(get_state(handle, ctypes.byref(prior), None, None, None, None, 0))
+        nowait = wintypes.DWORD(0x00000001)  # PIPE_NOWAIT
+        if set_state(handle, ctypes.byref(nowait), None, None):
+            chunks: list[bytes] = []
+            remaining = _RESULT_BYTES
+            try:
+                while remaining > 0:
+                    try:
+                        chunk = pipe.read1(remaining)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                return b"".join(chunks) or None
+            finally:
+                if not had_prior or (prior.value & 0x00000001) == 0:
+                    restore = wintypes.DWORD(prior.value if had_prior else 0)
+                    set_state(handle, ctypes.byref(restore), None, None)
+        if ok and available.value:
+            return pipe.read1(min(_RESULT_BYTES, int(available.value))) or None
+        return None
+    if ok and available.value:
+        return os.read(fd, min(_RESULT_BYTES, int(available.value))) or None
+    return None
+
+
+def _drain_buffered_pipe_posix(pipe, fd: int) -> bytes | None:
+    if hasattr(pipe, "read1") and hasattr(os, "get_blocking") and hasattr(os, "set_blocking"):
+        was_blocking = os.get_blocking(fd)
+        chunks: list[bytes] = []
+        remaining = _RESULT_BYTES
+        try:
+            if was_blocking:
+                os.set_blocking(fd, False)
+            while remaining > 0:
+                try:
+                    chunk = pipe.read1(remaining)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks) or None
+        finally:
+            if was_blocking:
+                with contextlib.suppress(OSError):
+                    os.set_blocking(fd, True)
+    import select
+    if select.select([fd], [], [], 0)[0]:
+        return os.read(fd, _RESULT_BYTES) or None
+    return None
 
 
 def _observed_row_dict(row: CrossOSObservedRow) -> dict[str, Any]:
@@ -45,20 +142,9 @@ def capture_unread_stdout(process) -> bytes | None:
             fd = pipe.fileno()
             if stat.S_ISFIFO(os.fstat(fd).st_mode):
                 if is_native_win32():
-                    import ctypes
-                    import msvcrt
-                    from ctypes import wintypes
-                    available = wintypes.DWORD()
-                    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
-                    peek.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
-                                     ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
-                    peek.restype = wintypes.BOOL
-                    if peek(msvcrt.get_osfhandle(fd), None, 0, None, ctypes.byref(available), None) and available.value:
-                        data = os.read(fd, min(_RESULT_BYTES, available.value))
+                    data = _drain_buffered_pipe_win32(pipe, fd)
                 else:
-                    import select
-                    if select.select([fd], [], [], 0)[0]:
-                        data = os.read(fd, _RESULT_BYTES)
+                    data = _drain_buffered_pipe_posix(pipe, fd)
         except (OSError, ValueError):
             data = None
     for stream_name in ("stdin", "stdout", "stderr"):
@@ -69,13 +155,38 @@ def capture_unread_stdout(process) -> bytes | None:
     return data
 
 
+def _open_regular_no_reparse_fd(path: Path) -> int:
+    if is_native_win32():
+        import msvcrt
+        from recursion_core.win32 import _api as wapi
+
+        k32 = wapi._kernel32
+        handle = k32.CreateFileW(
+            os.path.abspath(os.fspath(path)), wapi.GENERIC_READ, wapi.FILE_SHARE_ALL,
+            None, wapi.OPEN_EXISTING, wapi.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle in (None, 0, wapi._INVALID):
+            raise OSError("open_failed")
+        try:
+            info = wapi._BY_HANDLE_FILE_INFORMATION()
+            if not k32.GetFileInformationByHandle(handle, wapi.ctypes.byref(info)):
+                raise OSError("file_info_failed")
+            if info.dwFileAttributes & (wapi.FILE_ATTRIBUTE_REPARSE_POINT | wapi.FILE_ATTRIBUTE_DIRECTORY):
+                raise OSError("reparse_or_directory")
+            return msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except BaseException:
+            k32.CloseHandle(handle)
+            raise
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.open(path, flags)
+
+
 def _safe_tail(path: Path, *, tail: bool) -> bytes | None:
     try:
         before = path.lstat()
         if not stat.S_ISREG(before.st_mode) or getattr(before, "st_reparse_tag", 0):
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        with os.fdopen(_open_regular_no_reparse_fd(path), "rb") as stream:
             info = os.fstat(stream.fileno())
             if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
                 return None
@@ -117,8 +228,12 @@ def _enriched_result(state_dir, run_id, base_result, stdout_bytes):
     if isinstance(state_dir, (str, os.PathLike)) and RUN_ID.fullmatch(run_id):
         folder = Path(state_dir) / "runs" / run_id
         try:
-            safe = all(stat.S_ISDIR(p.lstat().st_mode) and not getattr(p.lstat(), "st_reparse_tag", 0)
-                       for p in (Path(state_dir), folder.parent, folder))
+            safe = True
+            for p in (Path(state_dir), folder.parent, folder):
+                st = p.lstat()
+                if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_reparse_tag", 0):
+                    safe = False
+                    break
         except OSError:
             safe = False
         if safe:
@@ -367,22 +482,73 @@ class CrossOSProcessManager:
     def __init__(self, registry, kill_tree, reconciler, observations) -> None:
         self._registry, self._kill_tree = registry, kill_tree
         self._reconciler, self._observations = reconciler, observations
+        self._cache_lock = threading.Lock()
+        self._unit_cache: dict[str, str] = {}
+
+    def _meta_unit_fields(self, rid: str) -> tuple[Any, Any] | None:
+        if callable(getattr(type(self._registry), "get_meta_fields", None)):
+            try:
+                return self._registry.get_meta_fields(rid, ("cgroup", "observed"))
+            except KeyError:
+                return None
+        meta = self._registry.get_meta(rid)
+        if not isinstance(meta, dict):
+            return None
+        return meta.get("cgroup"), meta.get("observed")
+
+    def _cache_put(self, key: str | None, rid: str, *, replace: bool = True) -> None:
+        if not key or not rid:
+            return
+        with self._cache_lock:
+            if not replace and key in self._unit_cache:
+                return
+            if len(self._unit_cache) >= _UNIT_CACHE_MAX and key not in self._unit_cache:
+                self._unit_cache.pop(next(iter(self._unit_cache)), None)
+            self._unit_cache[key] = rid
 
     def _run_id(self, unit: str) -> str:
+        kt = self._kill_tree
+        if kt is not None and callable(getattr(kt, "run_id_for_cgroup", None)):
+            hit = kt.run_id_for_cgroup(unit)
+            if hit:
+                return hit
+        with self._cache_lock:
+            cached = self._unit_cache.get(unit)
+        if cached is not None:
+            fields = self._meta_unit_fields(cached)
+            if fields is not None:
+                group, observed = fields
+                if unit == cached or group == unit or (isinstance(observed, dict) and observed.get("unit") == unit):
+                    return cached
+            with self._cache_lock:
+                self._unit_cache.pop(unit, None)
         if callable(getattr(type(self._registry), "meta_run_ids", None)):
+            has_fields = callable(getattr(type(self._registry), "get_meta_fields", None))
             for rid in self._registry.meta_run_ids():
                 if rid == unit:
+                    self._cache_put(unit, rid, replace=False)
                     return rid
-                if callable(getattr(type(self._registry), "get_meta_fields", None)):
+                if has_fields:
                     group, observed = self._registry.get_meta_fields(rid, ("cgroup", "observed"))
                 else:
                     meta = self._registry.get_meta(rid) or {}
                     group, observed = meta.get("cgroup"), meta.get("observed")
-                if group == unit or (isinstance(observed, dict) and observed.get("unit") == unit):
+                obs_unit = observed.get("unit") if isinstance(observed, dict) else None
+                if group:
+                    self._cache_put(group, rid, replace=False)
+                if obs_unit and obs_unit != group:
+                    self._cache_put(obs_unit, rid, replace=False)
+                if group == unit or obs_unit == unit:
                     return rid
         else:
             for rid, meta in self._registry.all_meta().items():
-                if unit in (rid, meta.get("cgroup"), (meta.get("observed") or {}).get("unit")):
+                group = meta.get("cgroup")
+                obs_unit = (meta.get("observed") or {}).get("unit")
+                if group:
+                    self._cache_put(group, rid, replace=False)
+                if obs_unit and obs_unit != group:
+                    self._cache_put(obs_unit, rid, replace=False)
+                if unit in (rid, group, obs_unit):
                     return rid
         name = Path(unit).name
         if name.startswith("recursion-run-") and name.endswith(".service"):
@@ -396,9 +562,14 @@ class CrossOSProcessManager:
         else:
             meta = self._registry.get_meta(rid) or {}
             group, stored_pid = meta.get("cgroup"), meta.get("pid")
-        with self._kill_tree._lock:
-            entry = next((e for e in self._kill_tree._runs.values() if e.run_id == rid or e.cgroup == unit), None)
+        kt = self._kill_tree
+        if callable(getattr(kt, "entry_for", None)):
+            entry = kt.entry_for(unit, rid)
             pid = getattr(entry.process, "pid", 0) if entry is not None else 0
+        else:
+            with kt._lock:
+                entry = next((e for e in kt._runs.values() if e.run_id == rid or e.cgroup == unit), None)
+                pid = getattr(entry.process, "pid", 0) if entry is not None else 0
         return str(group or (entry.cgroup if entry else "")), int(stored_pid or pid or 0)
 
     def pid_alive(self, pid: int) -> bool | None:

@@ -22,6 +22,19 @@ if TYPE_CHECKING:
     from typing import Any
 
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
+from ._crossos_killtree_ops import (
+    TrackedRun,
+    _adopted_posix_can_signal_descendants,
+    _adopted_posix_matches,
+    _adopted_posix_zombie_matches,
+    _posix_killpg,
+    _posix_killpg_zero_gone,
+    _posix_pgroup_alive,
+    _posix_pgroup_session_ok,
+    _reap_own_posix_zombie,
+    _terminate_tree,
+    _win32_or_cb_alive,
+)
 from ._in_process_launcher import in_process_confirm, in_process_request_stop, in_process_run_id
 
 _PUBLIC_PROC_EXPORTS = (
@@ -37,7 +50,9 @@ _PROC_EXPORTS = frozenset((
 ))
 _proc = sys.modules[__name__]  # Resolve through the module to honor patched process helpers.
 
+
 def __dir__(): return sorted(set(globals()) | _PROC_EXPORTS)
+
 
 def __getattr__(name):
     if name not in _PROC_EXPORTS:
@@ -46,254 +61,9 @@ def __getattr__(name):
     key = name[1:] if name in ("_posix_leader_exited_nowait", "_win32_job_active_processes") else name
     return globals().setdefault(name, getattr(_crossos_proc, key))
 
+
 _MAX_TRACKED_RUNS = 4096
 _ASYNC_STOP_ESCALATE_S = 0.25
-
-_FACTORY = object()
-
-class TrackedRun:
-    def __init__(
-        self, run_id: str, cgroup: str, process: Any | None = None, job_handle: int | None = None,
-        job_name: str | None = None, adopted_win32_handles: list[int] = _FACTORY,
-        adopted_leader_handle: int | None = None, crash_unverified_tree: bool = False,
-        unknown_reported: bool = False, pgid: int | None = None, create_time: str | None = None,
-        adopted_posix: bool = False, stop_verified_group: bool = False, stop_requested: bool = False,
-        stop_escalate_at: float | None = None, terminate_fn: Callable[[], None] | None = None,
-        is_alive_fn: Callable[[], bool] | None = None, on_exit: Callable[[], None] | None = None,
-        escalated: bool = False, confirmed_empty: bool = False, leader_reaped: bool = False,
-        confirm_in_flight: int = 0, exit_code: int | None = None, capture_stdout: bool = False,
-        stdout_bytes: bytes | None = None, io_lock: threading.Lock = _FACTORY,
-        adopted_posix_members: tuple[tuple[int, str], ...] = (),
-    ) -> None:
-        if adopted_win32_handles is _FACTORY:
-            adopted_win32_handles = []
-        if io_lock is _FACTORY:
-            io_lock = threading.Lock()
-        values = locals()
-        for name in self.__slots__:
-            setattr(self, name, values[name])
-
-    __annotations__ = __init__.__annotations__.copy()
-    del __annotations__["return"]
-    __slots__ = __match_args__ = tuple(__annotations__)
-
-    def __eq__(self, other):
-        if type(self) is not type(other):
-            return NotImplemented
-        return all(getattr(self, key) == getattr(other, key) for key in self.__slots__)
-
-    def __repr__(self):
-        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k != "io_lock")
-        return f"{type(self).__qualname__}({fields})"
-
-def _posix_killpg_zero_gone(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return False
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return False
-
-def _posix_pgroup_alive(pgid: int) -> bool | None:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        if sys.platform == "darwin":
-            uid = os.geteuid() if hasattr(os, "geteuid") else None
-            if _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
-                return False
-        return True
-    except OSError:
-        return None
-    if sys.platform.startswith("linux"):
-        live = _proc.linux_pgroup_has_live_members(pgid)
-        if live is False:
-            return False
-        if live is None and _posix_killpg_zero_gone(pgid):
-            return False
-    elif sys.platform == "darwin":
-        uid = os.geteuid() if hasattr(os, "geteuid") else None
-        if _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid):
-            return False
-    return True
-
-def _posix_killpg(pgid: int, sig: int) -> bool:
-    """Deliver ``sig`` to ``pgid``; returns True if delivered, group gone, or Darwin zombie-only."""
-    try:
-        os.killpg(pgid, sig)
-        return True
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        if sys.platform == "darwin":
-            uid = os.geteuid() if hasattr(os, "geteuid") else None
-            return _proc.darwin_pgroup_has_no_live_members(pgid, expected_uid=uid) or _posix_killpg_zero_gone(pgid)
-        return False
-    except OSError:
-        return False
-
-def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
-    """Return ``(matches, gone)`` for an adopted POSIX process group leader."""
-    if entry.pgid is None or not entry.create_time:
-        return False, False
-    cur = _proc.read_process_create_time(entry.pgid)
-    if cur is not None:
-        if cur != entry.create_time:
-            return False, False
-        with contextlib.suppress(OSError):
-            return os.getpgid(entry.pgid) == entry.pgid, False
-    # A recycled zombie leader rules out the entire group, even after a verified stop.
-    zombie = _proc.read_process_zombie_create_time(entry.pgid)
-    return False, zombie is None or zombie == entry.create_time
-
-def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
-    """True when ``entry.pgid`` is a zombie (``Z``) whose kernel identity and pgid still match."""
-    if entry.pgid is None or not entry.create_time:
-        return False
-    z_ct = _proc.read_process_zombie_create_time(entry.pgid)
-    if z_ct is None or z_ct != entry.create_time:
-        return False
-    try:
-        return os.getpgid(entry.pgid) == entry.pgid
-    except OSError:
-        return False
-
-def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
-    """Non-blocking reap ONLY for a verified own-child zombie leader (no-op for reparented children)."""
-    wnohang = getattr(os, "WNOHANG", None)
-    if (entry.pgid is None or not entry.create_time or entry.leader_reaped
-            or os.name == "nt" or wnohang is None or not hasattr(os, "waitpid")):
-        return False
-    z_ct = _proc.read_process_zombie_create_time(entry.pgid)
-    if z_ct != entry.create_time:
-        if z_ct is not None or not entry.stop_verified_group:
-            return False
-        try:
-            if os.getpgid(entry.pgid) != entry.pgid:
-                return False
-        except OSError:
-            return False
-    try:
-        wpid, status = os.waitpid(entry.pgid, wnohang)
-    except (ChildProcessError, OSError):
-        return False
-    if wpid == entry.pgid:
-        entry.leader_reaped = True
-        if entry.exit_code is None and hasattr(os, "waitstatus_to_exitcode"):
-            with contextlib.suppress(ValueError):
-                entry.exit_code = int(os.waitstatus_to_exitcode(status))
-        return True
-    return False
-
-def _posix_pgroup_session_ok(pgid: int) -> bool | None:
-    if sys.platform.startswith("linux"):
-        return _proc.linux_pgroup_session_matches(pgid)
-    if sys.platform == "darwin":
-        return _proc.darwin_pgroup_session_matches(pgid)
-    return None
-
-def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
-    """True when verified descendants still pin the original process group."""
-    pgid, members = entry.pgid, entry.adopted_posix_members or None
-    if pgid is None:
-        return False
-    if entry.stop_verified_group and _posix_pgroup_session_ok(pgid) is False:
-        return False
-    if members or not entry.stop_verified_group:
-        verified = _proc.linux_pgroup_has_verified_descendant(pgid, entry.create_time, member_pids=members)
-        if not verified and sys.platform == "darwin":
-            verified = _proc.darwin_pgroup_has_verified_descendant(pgid, entry.create_time, member_pids=members)
-        if not verified:
-            return False
-    return not entry.stop_verified_group or _posix_pgroup_alive(pgid) is True
-
-def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
-    if entry.terminate_fn is not None:
-        entry.terminate_fn()
-        return
-    with entry.io_lock:
-        if entry.confirmed_empty:
-            return
-        if entry.job_handle is not None and not entry.crash_unverified_tree:
-            _proc.terminate_win32_job(entry.job_handle)
-            return
-        if entry.adopted_win32_handles:
-            if entry.job_handle is not None:
-                with contextlib.suppress(OSError):
-                    _proc.terminate_win32_job(entry.job_handle)
-            k32, _ntdll, ctypes = _proc._win32_apis()[:3]
-            for h in entry.adopted_win32_handles:
-                active, _rc = _proc.win32_handle_exit_code(h)
-                if active is not False and not k32.TerminateProcess(h, 1):
-                    still, _rc2 = _proc.win32_handle_exit_code(h)
-                    if still is not False:
-                        raise OSError(ctypes.get_last_error(), "TerminateProcess failed")
-            return
-        if entry.job_handle is not None:
-            _proc.terminate_win32_job(entry.job_handle)
-            return
-        if entry.pgid is not None:
-            sig = getattr(signal, "SIGKILL", 9) if force else signal.SIGTERM
-            if entry.adopted_posix:
-                matches, gone = _adopted_posix_matches(entry)
-                if gone:
-                    if _posix_pgroup_alive(entry.pgid) is False:
-                        return
-                    matches = _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry)
-                if not matches:
-                    raise LookupError(f"adopted_pid_mismatch:{entry.cgroup}")
-                entry.stop_verified_group = True
-            elif entry.leader_reaped:
-                if _posix_pgroup_alive(entry.pgid) is False:
-                    return
-                raise LookupError(f"leader_reaped:{entry.cgroup}")
-            elif entry.process is None or entry.process.returncode is not None:
-                raise LookupError(f"leader_reaped_externally:{entry.cgroup}")
-            if not _posix_killpg(entry.pgid, sig):
-                raise PermissionError(f"killpg_failed:{entry.pgid}")
-            return
-    raise LookupError(f"untracked_cgroup:{entry.cgroup}")
-
-
-def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
-    if entry.is_alive_fn is not None:
-        return bool(entry.is_alive_fn())
-    with entry.io_lock:
-        if entry.adopted_win32_handles:
-            any_active = False
-            any_unknown = False
-            for h in entry.adopted_win32_handles:
-                active, rc = _proc.win32_handle_exit_code(h)
-                if active is None:
-                    any_unknown = True
-                elif active:
-                    any_active = True
-                elif h == entry.adopted_leader_handle and rc is not None and entry.exit_code is None:
-                    entry.exit_code = rc
-            job_active = _proc._win32_job_active_processes(entry.job_handle) if entry.job_handle is not None else 0
-            if job_active is None:
-                return None
-            if any_active or job_active > 0:
-                return True
-            if any_unknown:
-                return None
-            return False
-        if entry.job_handle is not None:
-            active = _proc._win32_job_active_processes(entry.job_handle)
-            if active is None:
-                return None
-            if entry.process is not None:
-                rc = entry.process.poll()
-                if rc is not None and entry.exit_code is None:
-                    entry.exit_code = int(rc)
-                leader_alive = rc is None
-            else:
-                leader_alive = False
-            return active > 0 or leader_alive
-    return None
 
 
 class CrossOSKillTree:
@@ -302,7 +72,9 @@ class CrossOSKillTree:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, TrackedRun] = {}
+        self._by_run_id: dict[str, TrackedRun] = {}
         self._cgroup_owners: dict[str, str] = {}
+        self._escalating: set[str] = set()
         self._natural_exit_cb: Callable[[str, str, int | None], None] | None = None
         self._unverified_exit_cb: Callable[[str, str], None] | None = None
         self._daemon = None
@@ -310,8 +82,36 @@ class CrossOSKillTree:
     def set_daemon(self, daemon) -> None:
         self._daemon = daemon
 
+    def run_id_for_cgroup(self, cgroup: str) -> str | None:
+        """O(1) lookup of ``run_id`` owning ``cgroup`` (active or reserved)."""
+        if not cgroup:
+            return None
+        with self._lock:
+            entry = self._runs.get(cgroup)
+            if entry is not None:
+                return entry.run_id
+            return self._cgroup_owners.get(cgroup)
+
+    def entry_for(self, cgroup: str, run_id: str) -> TrackedRun | None:
+        """O(1) lookup of a tracked run by ``cgroup`` or ``run_id``."""
+        with self._lock:
+            entry = self._runs.get(cgroup)
+            if entry is not None:
+                return entry
+            return self._by_run_id.get(run_id)
+
+    def _bound_cgroup_owners_locked(self) -> None:
+        if len(self._cgroup_owners) < _MAX_TRACKED_RUNS:
+            return
+        for key in list(self._cgroup_owners):
+            if len(self._cgroup_owners) < _MAX_TRACKED_RUNS:
+                break
+            active = self._runs.get(key)
+            if active is not None and active.confirmed_empty:
+                self._cgroup_owners.pop(key, None)
+
     def reserve_cgroup_owner(self, cgroup: str, run_id: str) -> None:
-        """Reserve ``cgroup`` permanently for ``run_id`` (seeded on startup from all durable runs)."""
+        """Reserve ``cgroup`` permanently for ``run_id`` (seeded on startup from durable runs)."""
         if not cgroup or not run_id:
             return
         with self._lock:
@@ -348,10 +148,32 @@ class CrossOSKillTree:
             out[entry.run_id] = members
         return out
 
+    def _try_escalate_entry(self, entry: TrackedRun) -> str | None:
+        """Run forced termination once at a time; mark ``escalated`` only if termination succeeded."""
+        with self._lock:
+            if entry.escalated or entry.confirmed_empty or entry.cgroup in self._escalating:
+                return None
+            self._escalating.add(entry.cgroup)
+        succeeded = False
+        try:
+            _terminate_tree(entry, force=True)
+            succeeded = True
+        except LookupError:
+            return UNKNOWN
+        except OSError:
+            return None
+        finally:
+            with self._lock:
+                self._escalating.discard(entry.cgroup)
+                if succeeded:
+                    entry.escalated = True
+        return None
+
     def _try_prune_posix(self, entry: TrackedRun) -> bool:
         """Finalize a self-exited POSIX run without ever stranding descendants or signalling recycled pgids."""
         sigkill = getattr(signal, "SIGKILL", 9)
         finalize = False
+        escalated_now = False
         with entry.io_lock:
             if entry.confirmed_empty or entry.stop_requested or entry.pgid is None:
                 return False
@@ -361,34 +183,39 @@ class CrossOSKillTree:
                     if _adopted_posix_zombie_matches(entry):
                         if not entry.escalated and _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                         if entry.escalated:
                             _reap_own_posix_zombie(entry)
-                    if _posix_pgroup_alive(entry.pgid) is False:
+                    if _proc._posix_pgroup_alive(entry.pgid) is False:
                         finalize = True
             elif entry.leader_reaped:
-                if _posix_pgroup_alive(entry.pgid) is False:
+                if _proc._posix_pgroup_alive(entry.pgid) is False:
                     finalize = True
             elif entry.process is not None:
                 if entry.process.returncode is not None:
                     if entry.exit_code is None:
                         entry.exit_code = int(entry.process.returncode)
-                    if _posix_pgroup_alive(entry.pgid) is False:
+                    if _proc._posix_pgroup_alive(entry.pgid) is False:
                         finalize = True
                 else:
                     exited = _proc._posix_leader_exited_nowait(entry.process)
                     if exited is True:
                         if not entry.escalated and _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                         if entry.escalated:
                             rc = entry.process.poll()
                             if rc is not None:
                                 entry.exit_code = int(rc)
                                 entry.leader_reaped = True
-                                if _posix_pgroup_alive(entry.pgid) is False:
+                                if _proc._posix_pgroup_alive(entry.pgid) is False:
                                     finalize = True
                     elif exited == _proc._WAITID_ECHILD:
-                        if _posix_pgroup_alive(entry.pgid) is False:
+                        if _proc._posix_pgroup_alive(entry.pgid) is False:
                             finalize = True
+        if escalated_now:
+            with self._lock:
+                entry.escalated = True
         return self._finalize_empty(entry, skip_if_stop_requested=True) if finalize else False
 
     def _emit_natural_exit(self, entry: TrackedRun, rc: int | None) -> None:
@@ -462,9 +289,10 @@ class CrossOSKillTree:
             if entry.confirmed_empty:
                 return True, entry.exit_code
             escalate_at = entry.stop_escalate_at
+            already_escalated = entry.escalated
         if entry.crash_unverified_tree:
             return False, None
-        due_escalate = (not entry.escalated) and escalate_at is not None and time.monotonic() >= escalate_at
+        due_escalate = (not already_escalated) and escalate_at is not None and time.monotonic() >= escalate_at
         if entry.is_alive_fn is not None:
             try:
                 alive = bool(entry.is_alive_fn())
@@ -476,11 +304,7 @@ class CrossOSKillTree:
             return False, None
         if entry.job_handle is not None or entry.adopted_win32_handles:
             if due_escalate:
-                try:
-                    _terminate_tree(entry, force=True)
-                    entry.escalated = True
-                except (LookupError, OSError):
-                    pass
+                self._try_escalate_entry(entry)
             if _win32_or_cb_alive(entry) is False:
                 with entry.io_lock:
                     rc = entry.exit_code
@@ -490,6 +314,7 @@ class CrossOSKillTree:
         if entry.pgid is not None:
             sigkill = getattr(signal, "SIGKILL", 9)
             finalize = False
+            escalated_now = False
             with entry.io_lock:
                 if entry.confirmed_empty:
                     return True, entry.exit_code
@@ -499,18 +324,20 @@ class CrossOSKillTree:
                         entry.stop_verified_group = True
                         if due_escalate and not entry.escalated and _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                     elif gone:
                         if not entry.escalated and (
                             _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry)
                         ):
                             if _posix_killpg(entry.pgid, sigkill):
                                 entry.escalated = True
+                                escalated_now = True
                         if entry.escalated:
                             _reap_own_posix_zombie(entry)
-                        if _posix_pgroup_alive(entry.pgid) is False:
+                        if _proc._posix_pgroup_alive(entry.pgid) is False:
                             finalize = True
                 elif entry.leader_reaped:
-                    if _posix_pgroup_alive(entry.pgid) is False:
+                    if _proc._posix_pgroup_alive(entry.pgid) is False:
                         finalize = True
                 elif entry.process is not None and entry.process.returncode is None:
                     exited = _proc._posix_leader_exited_nowait(entry.process)
@@ -519,14 +346,18 @@ class CrossOSKillTree:
                     if not entry.escalated and (exited is True or due_escalate):
                         if _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                     if entry.escalated:
                         rc = entry.process.poll()
                         if rc is not None:
                             entry.exit_code = int(rc)
                             entry.leader_reaped = True
-                            if _posix_pgroup_alive(entry.pgid) is False:
+                            if _proc._posix_pgroup_alive(entry.pgid) is False:
                                 finalize = True
                 rc_out = entry.exit_code
+            if escalated_now:
+                with self._lock:
+                    entry.escalated = True
             if finalize:
                 self._finalize_empty(entry, skip_if_stop_requested=False)
                 return True, rc_out
@@ -571,12 +402,21 @@ class CrossOSKillTree:
                 for key in list(self._runs):
                     if len(self._runs) < _MAX_TRACKED_RUNS:
                         break
-                    if self._runs[key].confirmed_empty:
+                    old = self._runs[key]
+                    if old.confirmed_empty:
                         self._runs.pop(key, None)
+                        if self._by_run_id.get(old.run_id) is old:
+                            self._by_run_id.pop(old.run_id, None)
+                        self._cgroup_owners.pop(key, None)
             if len(self._runs) >= _MAX_TRACKED_RUNS and entry.cgroup not in self._runs:
                 raise RuntimeError("tracked_runs_limit_reached")
+            if existing is not None and self._by_run_id.get(existing.run_id) is existing:
+                self._by_run_id.pop(existing.run_id, None)
+            if entry.cgroup not in self._cgroup_owners:
+                self._bound_cgroup_owners_locked()
             self._cgroup_owners[entry.cgroup] = entry.run_id
             self._runs[entry.cgroup] = entry
+            self._by_run_id[entry.run_id] = entry
 
     def unregister(self, cgroup: str, *, run_id: str | None = None) -> None:
         """Remove a failed-launch registration so its cgroup name is not stranded."""
@@ -584,6 +424,8 @@ class CrossOSKillTree:
             entry = self._runs.get(cgroup)
             if entry is not None and (run_id is None or entry.run_id == run_id):
                 self._runs.pop(cgroup, None)
+                if self._by_run_id.get(entry.run_id) is entry:
+                    self._by_run_id.pop(entry.run_id, None)
             owner = self._cgroup_owners.get(cgroup)
             if owner is not None and (run_id is None or owner == run_id):
                 self._cgroup_owners.pop(cgroup, None)
@@ -593,6 +435,7 @@ class CrossOSKillTree:
             if entry.confirmed_empty or (skip_if_stop_requested and entry.stop_requested):
                 return False
             entry.confirmed_empty = True
+            self._escalating.discard(entry.cgroup)
             on_exit, entry.on_exit = entry.on_exit, None
             entry.terminate_fn, entry.is_alive_fn = None, None
         with entry.io_lock:
@@ -649,6 +492,7 @@ class CrossOSKillTree:
         sigkill = getattr(signal, "SIGKILL", 9)
         while True:
             finalize = False
+            escalated_now = False
             with entry.io_lock:
                 if entry.confirmed_empty:
                     return EMPTY
@@ -660,15 +504,17 @@ class CrossOSKillTree:
                     if not entry.escalated and time.monotonic() >= escalate_at:
                         if _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                 elif gone:
                     if not entry.escalated and (
                         _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry)
                     ):
                         if _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
+                            escalated_now = True
                     if entry.escalated:
                         _reap_own_posix_zombie(entry)
-                    group_alive = _posix_pgroup_alive(entry.pgid)
+                    group_alive = _proc._posix_pgroup_alive(entry.pgid)
                     if group_alive is False:
                         if entry.stop_verified_group:
                             _reap_own_posix_zombie(entry)
@@ -677,6 +523,9 @@ class CrossOSKillTree:
                         return UNKNOWN
                 else:
                     return UNKNOWN
+            if escalated_now:
+                with self._lock:
+                    entry.escalated = True
             if finalize:
                 self._finalize_empty(entry)
                 return EMPTY
@@ -693,13 +542,14 @@ class CrossOSKillTree:
         sigkill = getattr(signal, "SIGKILL", 9)
         while True:
             finalize = False
+            escalated_now = False
             with entry.io_lock:
                 if entry.confirmed_empty:
                     return EMPTY
                 if entry.pgid is None:
                     return UNKNOWN
                 if entry.leader_reaped:
-                    group_alive = _posix_pgroup_alive(entry.pgid)
+                    group_alive = _proc._posix_pgroup_alive(entry.pgid)
                     if group_alive is False:
                         finalize = True
                     elif group_alive is None:
@@ -714,16 +564,20 @@ class CrossOSKillTree:
                         if exited is True or time.monotonic() >= escalate_at:
                             if _posix_killpg(entry.pgid, sigkill):
                                 entry.escalated = True
+                                escalated_now = True
                     if entry.escalated:
                         rc = entry.process.poll()
                         if rc is not None:
                             entry.exit_code = int(rc)
                             entry.leader_reaped = True
-                            group_alive = _posix_pgroup_alive(entry.pgid)
+                            group_alive = _proc._posix_pgroup_alive(entry.pgid)
                             if group_alive is False:
                                 finalize = True
                             elif group_alive is None:
                                 return UNKNOWN
+            if escalated_now:
+                with self._lock:
+                    entry.escalated = True
             if finalize:
                 self._finalize_empty(entry)
                 return EMPTY
@@ -755,6 +609,8 @@ class CrossOSKillTree:
             if entry.pgid is not None and entry.is_alive_fn is None:
                 return self._confirm_posix(entry, deadline, escalate_at)
             while True:
+                if entry.confirmed_empty:
+                    return EMPTY
                 alive = _win32_or_cb_alive(entry)
                 if alive is False:
                     if entry.crash_unverified_tree:
@@ -764,31 +620,21 @@ class CrossOSKillTree:
                     self._finalize_empty(entry)
                     return EMPTY
                 if alive is None:
-                    return UNKNOWN
+                    return EMPTY if entry.confirmed_empty else UNKNOWN
                 now = time.monotonic()
                 if now >= deadline:
                     return POPULATED
-                do_escalate = False
-                with self._lock:
-                    if not entry.escalated and not entry.confirmed_empty and now >= escalate_at:
-                        entry.escalated = True
-                        do_escalate = True
-                if do_escalate:
-                    try:
-                        _terminate_tree(entry, force=True)
-                    except LookupError:
-                        return UNKNOWN
-                    except OSError:
-                        pass
+                if now >= escalate_at and self._try_escalate_entry(entry) == UNKNOWN:
+                    return UNKNOWN
                 step = min(0.02, max(0.0, deadline - now))
-                proc = entry.process
-                if proc is not None and proc.poll() is None and hasattr(proc, "wait"):
-                    try:
-                        proc.wait(timeout=step)
-                    except Exception:  # noqa: BLE001
-                        pass
-                elif step > 0:
-                    time.sleep(step)
+                if step > 0:
+                    with entry.io_lock:
+                        proc = entry.process
+                        still_running = proc is not None and proc.poll() is None
+                    if still_running:
+                        time.sleep(min(step, 0.01))
+                    else:
+                        time.sleep(step)
         finally:
             with self._lock:
                 entry.confirm_in_flight = max(0, entry.confirm_in_flight - 1)

@@ -203,85 +203,87 @@ jobs:
           fi
           # 7. Human-gated release lock. Never import candidate release files.
           python - <<'PY'
-          import ast, pathlib, re, sys
-          def refuse_automated_release(detail):
-              sys.exit(f"E_RELEASE_HUMAN_GATED: {detail}")
+          import ast, pathlib, re, sys; Path = pathlib.Path
+          def refuse_automated_release(detail): sys.exit(f"E_RELEASE_HUMAN_GATED: {detail}")
           _FORBIDDEN = (
               re.compile(r"(?im)(?:^|[{,])\s*(?:-\s*)?['\"]?uses['\"]?\s*:\s*['\"]?(?:pypa/"
                          r"gh-action-pypi-publish|softprops/" r"action-gh-release|actions/" r"create-release)\b"),
               re.compile(r"(?im)(?:^|[{,])\s*(?:-\s*)?['\"]?[\w-]+['\"]?\s*:\s*['\"]?wri" r"te\b"),
-              re.compile(r"(?i)\b(?:(?:uv|hatch|poetry|flit|pdm)\s+" r"publish\b|tw" r"ine\s+['\"]?up" r"load\b['\"]?"
-                         r"|git\s+(?:tag\b|push\b[^\n]*(?:--tags|--follow-tags|refs/tags))|gh\s+(?:re" r"lease\s+"
-                         r"(?:create|up" r"load)\b|api\b[^\n]*refs/tags)|(?:up" r"load|test)\.py" r"pi\.org)"),
+              (lambda o, c: re.compile(
+                  r"(?i)\b(?:(?:uv|hatch|poetry|flit|pdm|maturin)" + o + r"pub" r"lish\b|tw" r"ine['\"]?" + o
+                  + r"['\"]?up" r"load\b['\"]?|git" + o + r"(?:tag\b|push\b" + c + r"(?:--tags|--follow-tags|refs/tags|\btag\s+\S))"
+                  + r"|gh" + o + r"(?:re" r"lease" + o + r"(?:create|up" r"load)\b|api\b" + c + r"refs/tags)|(?:up" r"load|test)\.py" r"pi\.org)"
+              ))(r"(?:(?:[ \t]|\\\r?\n)+-[\w-]+(?:=(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s;'\"|&]+)|(?:[ \t]|\\\r?\n)+(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s;'\"|&-])(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s;'\"|&])*)?)*(?:[ \t]|\\\r?\n)+",
+                 r"(?:[^;&|\\\r\n]|\\\r?\n|\\[^\r\n])*"),
           )
           _BANNED_MODULES = {"sub" "process", "p" "ty", "asyncio.sub" "process", "import" "lib", "pos" "ix", "n" "t",
                              "sock" "et", "url" "lib", "ht" "tp", "requ" "ests", "htt" "px", "aio" "http", "ftp" "lib", "tw" "ine",
-                             "key" "ring", "cty" "pes", "_win" "api", "_sock" "et", "run" "py", "pkg" "util", "xml" "rpc"}
-          _BUILTIN_OPS = {"__im" "port__", "ev" "al", "ex" "ec", "va" "rs"}
+                             "key" "ring", "cty" "pes", "_win" "api", "_sock" "et", "run" "py", "pkg" "util", "xml" "rpc",
+                             "multi" "processing", "web" "browser", "s" "sl", "sh" "util", "p" "ip", "ensure" "pip",
+                             "co" "de", "code" "op", "concurrent.fut" "ures"}
+          _BUILTIN_OPS = {"__im" "port__", "ev" "al", "ex" "ec", "va" "rs", "comp" "ile", "break" "point", "glo" "bals", "loc" "als"}
           _OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"}
           _OS_OPS.update(p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))
-          _RESTRICTED = {"os": _OS_OPS, "pos" "ix": _OS_OPS, "n" "t": _OS_OPS,
-                         "builtins": _BUILTIN_OPS, "asyncio": {"sub" "process"},
-                         "sys": {"mod" "ules"}, "oper" "ator": {"attr" "getter"}}
+          _RESTRICTED = {"os": _OS_OPS, "pos" "ix": _OS_OPS, "n" "t": _OS_OPS, "builtins": _BUILTIN_OPS, "asyncio": {"sub" "process"},
+                         "sys": {"mod" "ules", "meta_path", "path_hooks", "path_importer_cache", "breakpointhook"}, "oper" "ator": {"attr" "getter"}}
+          _BANNED_ATTRS = {"__sub" "classes__", "__built" "ins__", "__glo" "bals__", "__loa" "der__", "__sp" "ec__", "__co" "de__", "__di" "ct__",
+                           "__clo" "sure__", "__im" "port__", "__get" "attribute__", "sub" "process_exec", "sub" "process_shell", "import" "_module", "f_glo" "bals", "f_built" "ins"}
           _DYNAMIC = {"get" "attr", "builtins.get" "attr"}
           _CREATE = "create_sub" "process_"
           def _scan_python(path, source):
-              def reject(node):
-                  refuse_automated_release(f"{path}:{node.lineno}: forbidden import or operation")
+              mods = set()
+              def reject(node): refuse_automated_release(f"{path}:{node.lineno}: forbidden import or operation")
               def resolve(node, scope):
-                  if isinstance(node, ast.Name):
-                      return scope.get(node.id, node.id)
-                  if isinstance(node, ast.Attribute):
-                      return resolve(node.value, scope) + "." + node.attr
-                  return ""
+                  if isinstance(node, ast.Name): return scope.get(node.id, node.id)
+                  return resolve(node.value, scope) + "." + node.attr if isinstance(node, ast.Attribute) else ""
               def check(node, scope, allow_module=False):
                   if isinstance(node, (ast.Import, ast.ImportFrom)):
                       module = (node.module or "") if isinstance(node, ast.ImportFrom) else ""
                       for item in node.names:
                           name = module + "." + item.name if module else item.name
                           if (any(name == m or name.startswith(m + ".") for m in _BANNED_MODULES)
-                                  or module in _RESTRICTED and (item.name in _RESTRICTED[module] or item.name == "*")
-                                  or item.name.startswith(_CREATE)):
+                                  or item.name == "*" or module and (item.name in _RESTRICTED or item.name in _BANNED_MODULES and item.name != "co" "de")
+                                  or module in _RESTRICTED and item.name in _RESTRICTED[module]
+                                  or item.name.startswith(_CREATE) or item.name in _BANNED_ATTRS):
                               reject(node)
                           root = item.name.split(".")[0]
-                          scope[item.asname or root] = name if module or item.asname else root
+                          bound = name if module or item.asname else root
+                          scope[item.asname or root] = bound
+                          if isinstance(node, ast.Import): mods.update((bound, name))
                   elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                      # Defaults and annotations see the enclosing bindings.
                       local = scope | {a.arg: "" for a in ast.iter_child_nodes(node.args) if isinstance(a, ast.arg)}
-                      for child in ast.iter_child_nodes(node):
-                          check(child, local if isinstance(child, ast.stmt) or child is node.body else scope)
+                      for child in ast.iter_child_nodes(node): check(child, local if isinstance(child, ast.stmt) or child is node.body else scope)
                       return
-                  elif isinstance(node, ast.ClassDef):
-                      scope = scope.copy()
+                  elif isinstance(node, ast.ClassDef): scope = scope.copy()
                   elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
                       targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                       simple = all(isinstance(t, ast.Name) for t in targets) and not isinstance(node, ast.NamedExpr)
-                      for child in ast.iter_child_nodes(node):
-                          check(child, scope, simple and child is node.value)
-                      if node.value is not None:
-                          scope.update({t.id: resolve(node.value, scope) for t in targets if isinstance(t, ast.Name)})
+                      for child in ast.iter_child_nodes(node): check(child, scope, simple and child is node.value)
+                      if node.value is not None: scope.update({t.id: resolve(node.value, scope) for t in targets if isinstance(t, ast.Name)})
                       return
                   elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                       name = resolve(node, scope)
-                      if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or (name in _RESTRICTED and not allow_module):
+                      if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or node.id in _BANNED_ATTRS or (name in _RESTRICTED and not allow_module):
                           reject(node)
                   elif isinstance(node, ast.Attribute):
                       owner = resolve(node.value, scope)
-                      if (node.attr.startswith(_CREATE) or node.attr == "__get" "attribute__"
-                              or owner in _RESTRICTED and (node.attr in _RESTRICTED[owner] or node.attr == "__di" "ct__")):
+                      full = owner + "." + node.attr if owner else ""
+                      is_mod = owner in mods or owner in _BANNED_MODULES or owner in _RESTRICTED
+                      if (node.attr.startswith(_CREATE) or node.attr in _BANNED_ATTRS
+                              or is_mod and (node.attr in _RESTRICTED or (node.attr in _BANNED_MODULES and node.attr != "co" "de") or full in _BANNED_MODULES)
+                              or owner in _RESTRICTED and node.attr in _RESTRICTED[owner]):
                           reject(node)
                       return check(node.value, scope, True)
                   elif isinstance(node, ast.Call) and resolve(node.func, scope) in _DYNAMIC and node.args:
-                      key = getattr(node.args[1], "value", "") if len(node.args) > 1 else ""
-                      if (resolve(node.args[0], scope) in _BANNED_MODULES or isinstance(key, str)
-                              and (key.startswith(_CREATE) or any(key in ops for ops in _RESTRICTED.values()))):
+                      if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str):
                           reject(node)
-                  for child in ast.iter_child_nodes(node):
-                      check(child, scope)
-              try:
-                  check(ast.parse(source, filename=str(path)), {"__builtins__": "builtins"})
-              except (SyntaxError, RecursionError, ValueError):
-                  refuse_automated_release(f"{path}: cannot parse")
+                      key = node.args[1].value
+                      if (resolve(node.args[0], scope) in _BANNED_MODULES or key.startswith(_CREATE) or key in _BANNED_ATTRS
+                              or (key in _BANNED_MODULES and key != "co" "de") or key in _RESTRICTED or any(key in ops for ops in _RESTRICTED.values())):
+                          reject(node)
+                  for child in ast.iter_child_nodes(node): check(child, scope)
+              try: check(ast.parse(source, filename=str(path)), {"__builtins__": "builtins"})
+              except (SyntaxError, RecursionError, ValueError): refuse_automated_release(f"{path}: cannot parse")
           def _read_only(text):
               lines = [s for line in text.splitlines() if (s := line.partition("#")[0].rstrip())]
               top = 0
@@ -289,30 +291,23 @@ jobs:
               for i, match in ((i, m) for i, line in enumerate(lines) if (m := header.fullmatch(line))):
                   indent, value = match.groups()
                   top += not indent
-                  if value == "{}" or (indent and value == "read-all"):
-                      continue
-                  if value or i + 1 == len(lines) or not lines[i + 1].startswith(indent + " "):
-                      return False
+                  if value == "{}" or (indent and value == "read-all"): continue
+                  if value or i + 1 == len(lines) or not lines[i + 1].startswith(indent + " "): return False
                   for row in lines[i + 1:]:
-                      if not row.startswith(indent + " "):
-                          break
-                      if not re.fullmatch(r" +[\w-]+:\s*['\"]?(?:read|none)['\"]?", row):
-                          return False
+                      if not row.startswith(indent + " "): break
+                      if not re.fullmatch(r" +[\w-]+:\s*['\"]?(?:read|none)['\"]?", row): return False
               return top == 1
           def _scan_path(path, workflow):
+              if type(path) is str and path and "\0" not in path: path = Path(path)
+              if not isinstance(path, Path): refuse_automated_release(f"{path!r}: invalid path")
               try:
-                  if path.is_symlink():
-                      refuse_automated_release(f"{path}: symbolic link")
+                  if path.is_symlink(): refuse_automated_release(f"{path}: symbolic link")
                   text = path.read_text(encoding="utf-8")
-              except (OSError, UnicodeError):
-                  refuse_automated_release(f"{path}: cannot read")
+              except (OSError, UnicodeError, ValueError): refuse_automated_release(f"{path}: cannot read")
               for pattern in _FORBIDDEN:
-                  if match := pattern.search(text):
-                      refuse_automated_release(f"{path}: matched {match.group(0)!r}")
-              if workflow and not _read_only(text):
-                  refuse_automated_release(f"{path}: missing explicit read-only permissions")
-              if not workflow:
-                  _scan_python(path, text)
+                  if match := pattern.search(text): refuse_automated_release(f"{path}: matched {match.group(0)!r}")
+              if workflow and not _read_only(text): refuse_automated_release(f"{path}: missing explicit read-only permissions")
+              if not workflow: _scan_python(path, text)
           for path in sorted(pathlib.Path(".github/workflows").glob("wave3b-*.yml")):
               _scan_path(path, True)
           for path in sorted(pathlib.Path("tools/release").glob("*.py")):

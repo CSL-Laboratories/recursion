@@ -260,8 +260,6 @@ class _Output:
         return sum(self.counts(width))
 
 
-
-
 class TuiApp:
     def __init__(self, api, *, clock: Callable[[], float], environ: Mapping[str, str] | None = None,
                  width: int = 100, height: int = 30, stale_after_s: float = 10.0,
@@ -311,7 +309,7 @@ class TuiApp:
         self._out_rows = 10  # rows the output pane had in the last frame (a half page is half of it)
         # Burst input seen since the line was opened, or on any key of the sequence that armed a Stop
         # (review of #372, R1): the next Enter or y does not act on it, however it arrives itself.
-        self._line_burst = self._stop_burst = False
+        self._line_burst = self._stop_burst = self._burst_enter = False
         self._seq_burst = False  # a key of the keymap's pending sequence came with burst input
         self._stop_keys: tuple[str, ...] = ("s",)  # the sequence that armed the Stop, for its notice
         self.notice = ""
@@ -732,12 +730,15 @@ class TuiApp:
         """Show a session's transcript in the output pane, reading it from the cursor (from the start the
         first time; on again from where the last read ended)."""
 
-        transcript = self.transcripts.setdefault(session_id, s.Transcript(session_id))
-        transcript.pages = 1  # this read is the first of at most MAX_PAGES (DeepSeek L5)
-        if self.pane != session_id:  # another pane: start at its newest rows; reading on keeps the view
-            self.pane, self.scroll = session_id, 0
-        self.transcript_rows.setdefault(session_id, _Output(self._output_lines, session_id))
-        self.request(s.READ, transcript.read_params())
+        with self._lock:
+            if self.closed:
+                return
+            transcript = self.transcripts.setdefault(session_id, s.Transcript(session_id))
+            transcript.pages = 1  # this read is the first of at most MAX_PAGES (DeepSeek L5)
+            if self.pane != session_id:  # another pane: start at its newest rows; reading on keeps the view
+                self.pane, self.scroll = session_id, 0
+            self.transcript_rows.setdefault(session_id, _Output(self._output_lines, session_id))
+            self.request(s.READ, transcript.read_params())
 
     def _pane_output(self) -> _Output | None:
         """What the output pane and its pager show: the open transcript, else the attached run's output."""
@@ -829,8 +830,7 @@ class TuiApp:
                 self.close()
                 return
             if key in (":", "/"):
-                self.mode, self.line, self.cursor, self._line_burst = "command", "", 0, burst
-                self.line_kind = "/" if key == "/" else ":"
+                self._open_line("/" if key == "/" else ":", burst)
                 return
             if isinstance(key, str):
                 if self.keymap.feed(key, self.focus) == "app.quit":
@@ -919,11 +919,9 @@ class TuiApp:
         elif action == "help.show":
             self.show_help()
         elif action == "line.command":
-            self.mode, self.line, self.cursor, self._line_burst = "command", "", 0, burst
-            self.line_kind = "/" if key == "/" else ":"
+            self._open_line("/" if key == "/" else ":", burst)
         elif action == "line.start":
-            self.mode, self.line, self.line_kind, self._line_burst = "command", "start ", ":", burst
-            self.cursor = len(self.line)
+            self._open_line(":", burst, "start ")
         elif action in ("runs.next", "runs.prev"):
             self._move(1 if action == "runs.next" else -1)
         elif action == "run.attach":
@@ -950,6 +948,10 @@ class TuiApp:
         elif action.startswith(PLUGIN_PREFIX):
             self._notice(f"{field(action)}: no plugin host in this build; nothing sent")
 
+    def _open_line(self, kind: str, burst: bool, line: str = "") -> None:
+        self.mode, self.line, self.cursor = "command", line, len(line)
+        self.line_kind, self._line_burst, self._burst_enter = kind, burst, False
+
     def _edit(self, key: Key, burst: bool) -> None:
         """The command line (":" or "/", or the pager's search): left, right, Home and End move the cursor;
         Backspace deletes before it and Delete at it; typed and pasted text goes in at it; Esc leaves the
@@ -959,32 +961,31 @@ class TuiApp:
         line, at = self.line, self.cursor
         if isinstance(key, Paste):
             self.keymap.pending = ()  # a paste breaks a pending sequence, as it does in the run list
-            self._line_burst = self._line_burst or burst
+            self._line_burst, self._burst_enter = self._line_burst or burst, False
             text = printable_only(key.text)  # a pasted line break is a space: a paste never sends the line
             self.line, self.cursor = line[:at] + text + line[at:], at + len(text)
             if key.dropped:
                 self._notice(f"paste cut: {key.dropped} characters past the first {len(key.text)} were not kept")
             return
         action = self.keymap.feed(key, "command")
-        if burst and action != "line.submit":
-            self._line_burst = True
+        if action != "line.submit":
+            self._burst_enter, self._line_burst = False, self._line_burst or burst
         if isinstance(action, Unbound) and action.keys[-1] == "esc":
             action = self._cancelled(action.keys, "command")  # and then Esc leaves the line
         if isinstance(action, (Pending, Unbound)):
             return
         if action == "line.submit" and (burst or self._line_burst):
-            self._line_burst = False  # said once; the next Enter, on its own, sends the line
+            rearmed = burst and self._burst_enter
+            self._line_burst, self._burst_enter = rearmed, burst
             send = self._first_key("line.submit", "command")  # the keys that just sent it are bound to it
+            hint = f"press {send} twice on its own to send it" if rearmed else f"press {send} to send it"
             self._notice(f"the command line was not sent: it or its {send} came in one read with other input "
-                         f"(a paste?); press {send} to send it")
+                         f"(a paste?); {hint}")
         elif action == "line.submit":
-            kind, self.mode, self.line, self.cursor = self.line_kind, "keys", "", 0
-            if kind == "search":
-                self._search(line, step=0)
-            else:
-                self.command(line)
+            kind, self.mode, self.line, self.cursor, self._burst_enter = self.line_kind, "keys", "", 0, False
+            self._search(line, step=0) if kind == "search" else self.command(line)
         elif action == "line.cancel":
-            self.mode, self.line, self.cursor = "keys", "", 0  # the next line starts with a fresh mark
+            self.mode, self.line, self.cursor, self._burst_enter = "keys", "", 0, False
         elif action == "line.backspace":
             if at:
                 self.line, self.cursor = line[:at - 1] + line[at:], at - 1
@@ -1027,7 +1028,7 @@ class TuiApp:
         elif action == "pager.bottom":
             self.scroll = 0
         elif action == "pager.search":
-            self.mode, self.line, self.cursor, self.line_kind, self._line_burst = "command", "", 0, "search", burst
+            self._open_line("search", burst)
         elif action in ("pager.next", "pager.prev"):
             if self.search:
                 self._search(self.search, step=1 if action == "pager.next" else -1)
@@ -1440,24 +1441,18 @@ class TuiApp:
         """The inline mode's live region: status, current condition labels, the error that stays,
         the notice and the input line. Each row is clipped one cell short of the width (no autowrap)."""
 
-        self.sync_conditions()
-        w = self.width - 1
-
-        def clip(text: str) -> str:
-            # strictly fewer cells than the terminal, even at widths 1 and 2 (bot review 4511540618)
-            return _clip_inline_row(text, w)
-
-        labels = ",".join(dict.fromkeys(label for label, _ in self.shown.values())) or "none"
-        mode = "watch_only" if self.watch_only else "live"
-        rows: list[Row] = [
-            (clip(f"surface={p.SURFACE} view={mode} runs={len(self.runs)} | {self.status_row()}"), "header"),
-            (clip(f"conditions now: {labels}"), None),
-            (clip(self.error_row()), "error" if self.last_error else None),
-        ]
-        if self.notice:
-            rows.append((clip(self.notice), None))
-        rows.append((clip(self.prompt()), "prompt"))
-        return rows
+        with self._lock:
+            self.sync_conditions()
+            w, clip = self.width - 1, _clip_inline_row  # strictly fewer cells than terminal, even at widths 1-2
+            labels = ",".join(dict.fromkeys(label for label, _ in self.shown.values())) or "none"
+            mode = "watch_only" if self.watch_only else "live"
+            hdr = f"surface={p.SURFACE} view={mode} runs={len(self.runs)} | {self.status_row()}"
+            rows: list[Row] = [(clip(hdr, w), "header"), (clip(f"conditions now: {labels}", w), None),
+                               (clip(self.error_row(), w), "error" if self.last_error else None)]
+            if self.notice:
+                rows.append((clip(self.notice, w), None))
+            rows.append((clip(self.prompt(), w), "prompt"))
+            return rows
 
     def prompt(self) -> str:
         if self.closing and self.mode != "command":
@@ -1689,13 +1684,16 @@ class Loop:
             app.on_event(event)
             if not self._keys.empty():
                 break
-        if self.dropped_events:
-            app.skipped_events = self.dropped_events
+        with self._events_lock:
+            dropped = self.dropped_events
+        if dropped:
+            with app._lock:
+                app.skipped_events = dropped
         if self._size is not None:  # 4. one repaint, at the terminal's size now
             app.resize(*self._size())
-        self.frame = self._render()
-        self.frames += 1
-        if self._sink is not None:
-            with self._paint_lock:
-                if not self._halt.is_set():  # after shutdown() nothing is painted over the restored terminal
-                    self._sink(self.frame)
+        rendered = self._render()
+        with self._paint_lock:
+            self.frame = rendered
+            self.frames += 1
+            if self._sink is not None and not self._halt.is_set():  # after shutdown() nothing is painted
+                self._sink(rendered)

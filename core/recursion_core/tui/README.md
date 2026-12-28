@@ -167,7 +167,8 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   UTF-8 character split over two reads is marked: its first bytes were held from an earlier read. A key
   sequence is burst when any of its keys is. A burst `y`, or any `y` after a Stop armed by a burst `s` or `Ctrl+X k` (either key of it),
   cancels the Stop; a burst Enter, or the first Enter on a line opened, typed or pasted into with burst
-  input, does not send it (the next Enter on its own does). The TUI says so each time. Input that arrives one key per read cannot be told from
+  input, does not send it (the next Enter on its own does, unless consecutive burst Enters re-armed the
+  guard, in which case two Enters on their own do). The TUI says so each time. Input that arrives one key per read cannot be told from
   typing, so a slow unbracketed paste still acts as keys; bracketed paste is the protection.
 - The terminal is in raw input mode while the TUI runs (output processing unchanged): no input
   translation (an inherited IGNCR or INLCR is turned off, then restored) and no control character acts

@@ -59,13 +59,9 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 
-from recursion_core.daemon_install import (InstallRefused, Roots, daemon_exec_args, install, owned_paths, uninstall,
-                                           upgrade)
-from recursion_core.daemon_install.install import ANCHOR_MADE
-from recursion_core.daemon_install.layout import chosen_state_home
+_setup = sys.modules[__name__]
 
 NAMES = ("install", "upgrade", "uninstall")
 EXIT_OK, EXIT_REFUSED = 0, 1
@@ -74,6 +70,54 @@ _HELP = {
     "upgrade": "create any missing store and rewrite the unit for this interpreter and this version",
     "uninstall": "remove the unit `install` wrote; the daemon's state folder and its stores stay",
 }
+_MISSING = object()
+_LAZY_EXPORTS = (
+    "ANCHOR_MADE",
+    "InstallRefused",
+    "Roots",
+    "chosen_state_home",
+    "daemon_exec_args",
+    "install",
+    "owned_paths",
+    "subprocess",
+    "uninstall",
+    "upgrade",
+)
+
+
+def __getattr__(name: str):
+    if name == "subprocess":
+        import subprocess as value
+    elif name == "InstallRefused":
+        from recursion_core.daemon_install.errors import InstallRefused as value
+    elif name == "Roots":
+        from recursion_core.daemon_install.layout import Roots as value
+    elif name == "chosen_state_home":
+        from recursion_core.daemon_install.layout import chosen_state_home as value
+    elif name == "owned_paths":
+        from recursion_core.daemon_install.layout import owned_paths as value
+    elif name == "daemon_exec_args":
+        from recursion_core.daemon_install.unit import daemon_exec_args as value
+    elif name == "ANCHOR_MADE":
+        from recursion_core.daemon_install.install import ANCHOR_MADE as value
+    elif name == "install":
+        from recursion_core.daemon_install.install import install as value
+    elif name == "uninstall":
+        from recursion_core.daemon_install.install import uninstall as value
+    elif name == "upgrade":
+        from recursion_core.daemon_install.install import upgrade as value
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_EXPORTS})
+
+
+def _attr(name: str):
+    value = globals().get(name, _MISSING)
+    return __getattr__(name) if value is _MISSING else value
 
 # Run by the interpreter the unit will run, as the unit runs it. Standard library only.
 _PROBE = r"""
@@ -106,14 +150,14 @@ def dispatch(args, client) -> int:
         return EXIT_REFUSED
     try:
         roots = default_roots()
-    except InstallRefused as exc:  # no password entry for this user, or the lookup failed
+    except _setup.InstallRefused as exc:  # no password entry for this user, or the lookup failed
         _print(out, {"code": exc.kind, "action": args.command, "detail": exc.detail})
         return EXIT_REFUSED
     return run(args.command, out=out, roots=roots, interpreter=sys.executable,
                package=recursion_core.__file__)
 
 
-def default_roots() -> Roots:
+def default_roots() -> _setup.Roots:
     """This user's home as the user manager sees it (``%h``): the password database, not ``$HOME``."""
 
     import pwd  # POSIX only; ``recursiond`` refuses every command elsewhere before this runs
@@ -123,12 +167,15 @@ def default_roots() -> Roots:
     # CPython 3.12 and 3.14 raise KeyError for no entry and for a lookup that failed (NSS, LDAP) alike
     # (Modules/pwdmodule.c); an OSError, from another implementation, is held to the same refusal (DeepSeek F10-2).
     except (KeyError, OSError):
-        raise InstallRefused("home_unknown", "the password database gives no entry for this user (none, or "
-                             "the lookup failed), so the user manager's %h is not known") from None
-    return Roots(home=home)
+        raise _setup.InstallRefused(
+            "home_unknown",
+            "the password database gives no entry for this user (none, or "
+            "the lookup failed), so the user manager's %h is not known",
+        ) from None
+    return _attr("Roots")(home=home)
 
 
-def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe=None, environ=None,
+def run(action: str, *, out, roots: _setup.Roots, interpreter: str, package: str, probe=None, environ=None,
         err=None) -> int:
     probe = probe_interpreter if probe is None else probe
     environ = os.environ if environ is None else environ
@@ -136,18 +183,18 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
     try:
         refuse_elsewhere(action, environ, roots)
         if action == "uninstall":
-            plan = uninstall(roots)
+            plan = _attr("uninstall")(roots)
         elif action in ("install", "upgrade"):
             require_daemon_interpreter(probe(interpreter), interpreter, package)
-            step = install if action == "install" else upgrade
-            chosen = Roots(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
+            step = _attr("install") if action == "install" else _attr("upgrade")
+            chosen = _attr("Roots")(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
             # A key made now is told once it is kept (the step ended made, or the unit is at its name): one line, its
             # path only. A failure before that removes the key with the ledger, and nothing is told.
-            plan = step(chosen, daemon_exec_args(interpreter), make_anchor=True,
+            plan = step(chosen, _attr("daemon_exec_args")(interpreter), make_anchor=True,
                         on_anchor_made=lambda path: _emit_anchor_made(err, path))
         else:
-            raise InstallRefused("action", repr(action))
-    except InstallRefused as exc:
+            raise _setup.InstallRefused("action", repr(action))
+    except _setup.InstallRefused as exc:
         _print(out, {"code": exc.kind, "action": action, "detail": exc.detail})
         return EXIT_REFUSED
     except OSError as exc:
@@ -171,16 +218,17 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
     return EXIT_OK
 
 
-def refuse_elsewhere(action: str, environ, roots: Roots) -> None:
+def refuse_elsewhere(action: str, environ, roots: _setup.Roots) -> None:
     """Refuse an ``XDG_CONFIG_HOME`` (every command) that names another folder than the default under the
     home, an ``XDG_STATE_HOME`` (``install``, ``upgrade``) that is relative (``state_home_relative``,
     from the one resolver), or an ``XDG_STATE_HOME`` (``provision``) that names another folder than the
     default under the home (``state_home_elsewhere``). Unset or empty is the default; a relative
     ``XDG_CONFIG_HOME`` names no folder for sure, so it is refused too."""
 
+    roots_cls = _attr("Roots")
     if action in ("install", "upgrade"):
-        home = roots.home if type(roots) is Roots and type(roots.home) is str else ""
-        chosen_state_home(home, environ.get("XDG_STATE_HOME") or None)
+        home = roots.home if type(roots) is roots_cls and type(roots.home) is str else ""
+        _attr("chosen_state_home")(home, environ.get("XDG_STATE_HOME") or None)
     checks = [("XDG_CONFIG_HOME", ".config", "config_home_elsewhere")]
     if action == "provision":
         checks.append(("XDG_STATE_HOME", ".local/state", "state_home_elsewhere"))
@@ -188,7 +236,7 @@ def refuse_elsewhere(action: str, environ, roots: Roots) -> None:
         value = environ.get(name) or ""
         if not value:
             continue
-        home = roots.home if type(roots) is Roots and type(roots.home) is str else ""
+        home = roots.home if type(roots) is roots_cls and type(roots.home) is str else ""
         expected = os.path.join(home, *default.split("/"))
         if home and os.path.isabs(value) and os.path.realpath(value) == os.path.realpath(expected):
             continue
@@ -203,7 +251,7 @@ def refuse_elsewhere(action: str, environ, roots: Roots) -> None:
                       f"breaker stores, the run registry) in {value}/recursion, and the unit puts it in "
                       "~/.local/state/recursion. Stop that daemon and move the folder there first; if no daemon "
                       f"ran with it, run `env -u XDG_STATE_HOME recursiond {action}`")
-        raise InstallRefused(code, detail)
+        raise _setup.InstallRefused(code, detail)
 
 
 def _emit_anchor_made(err, path: str) -> None:
@@ -212,12 +260,12 @@ def _emit_anchor_made(err, path: str) -> None:
     if err is None:
         return
     try:
-        print(ANCHOR_MADE.format(path=path), file=err)
+        print(_attr("ANCHOR_MADE").format(path=path), file=err)
     except (OSError, ValueError):
         pass
 
 
-def _filesystem_detail(exc: OSError, roots: Roots) -> str:
+def _filesystem_detail(exc: OSError, roots: _setup.Roots) -> str:
     """The error and the path. A call on an open file or folder (``fsync``, ``read``, ``write``) names
     no path, so the unit's folder, where every file these commands write or remove is, is named, under
     the home resolved as every other message names it. The sentences the error carries as notes (``add_note``:
@@ -237,18 +285,23 @@ def probe_interpreter(interpreter: str) -> dict:
     is an error, so the probe refuses instead of loading the extension silently.
     """
 
+    sp = _attr("subprocess")
     try:
-        done = subprocess.run(
+        done = sp.run(
             [interpreter, "-I", "-W", "error::RuntimeWarning", "-c", _PROBE],
             cwd="/", capture_output=True, text=True, timeout=120, check=False)
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
-        raise InstallRefused("interpreter_unknown", f"{interpreter} could not be run: {type(exc).__name__}") from None
+    except (OSError, sp.SubprocessError, UnicodeDecodeError) as exc:
+        raise _setup.InstallRefused(
+            "interpreter_unknown", f"{interpreter} could not be run: {type(exc).__name__}",
+        ) from None
     try:
         info = json.loads(done.stdout) if done.returncode == 0 else None
     except ValueError:
         info = None
     if type(info) is not dict:
-        raise InstallRefused("interpreter_unknown", f"{interpreter} did not answer the probe (exit {done.returncode})")
+        raise _setup.InstallRefused(
+            "interpreter_unknown", f"{interpreter} did not answer the probe (exit {done.returncode})",
+        )
     return info
 
 
@@ -258,19 +311,19 @@ def require_daemon_interpreter(info: dict, interpreter: str, package: str) -> No
             or info.get("free_threaded_build") is not True):
         shown = ".".join(str(part) for part in version) if type(version) is list else "unknown"
         build = "free-threaded" if info.get("free_threaded_build") is True else "with the GIL"
-        raise InstallRefused(
+        raise _setup.InstallRefused(
             "interpreter_not_free_threaded",
             f"the daemon needs free-threaded CPython 3.14 (python3.14t); {interpreter} is "
             f"{info.get('implementation')} {shown} {build}. Install csl-recursion into a python3.14t "
             "environment and run its recursiond.")
     found = info.get("package")
     if type(found) is not str:
-        raise InstallRefused(
+        raise _setup.InstallRefused(
             "not_installed",
             f"{interpreter} cannot import recursion_core without PYTHONPATH, so the unit could not start "
             "the daemon. Install csl-recursion into that interpreter's environment and run its recursiond.")
     if os.path.realpath(os.path.dirname(found)) != os.path.realpath(os.path.dirname(package)):
-        raise InstallRefused(
+        raise _setup.InstallRefused(
             "not_installed",
             f"{interpreter} imports recursion_core from {os.path.dirname(found)}, not the copy running this "
             f"command ({os.path.dirname(package)}). Run the recursiond installed beside that interpreter.")
@@ -292,13 +345,13 @@ def provision_command(out=None) -> int:
         return EXIT_REFUSED
     try:
         roots = default_roots()
-    except InstallRefused as exc:
+    except _setup.InstallRefused as exc:
         _print(out, {"code": exc.kind, "action": "provision", "detail": exc.detail})
         return EXIT_REFUSED
     return provision(out, roots=roots, interpreter=sys.executable, package=recursion_core.__file__)
 
 
-def provision(out, *, roots: Roots, interpreter: str, package: str, probe=None, environ=None) -> int:
+def provision(out, *, roots: _setup.Roots, interpreter: str, package: str, probe=None, environ=None) -> int:
     """Write the unit, the stores and the route homes' custody root. A second call changes nothing.
 
     This is ``install`` (``daemon_install.install``): on this branch that creates the breaker
@@ -312,10 +365,10 @@ def provision(out, *, roots: Roots, interpreter: str, package: str, probe=None, 
     try:
         refuse_elsewhere("provision", environ, roots)
         require_daemon_interpreter(probe(interpreter), interpreter, package)
-        paths = owned_paths(roots)
+        paths = _attr("owned_paths")(roots)
         homes_before = os.path.lexists(paths.homes)
-        plan = install(roots, daemon_exec_args(interpreter))
-    except InstallRefused as exc:
+        plan = _attr("install")(roots, _attr("daemon_exec_args")(interpreter))
+    except _setup.InstallRefused as exc:
         _print(out, {"code": exc.kind, "action": "provision", "detail": exc.detail})
         return EXIT_REFUSED
     except OSError as exc:

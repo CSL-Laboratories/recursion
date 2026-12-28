@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import posixpath
 import re
 
 from .errors import InstallRefused
@@ -30,7 +31,7 @@ from .layout import (
     unlink_regular,
     write_exclusive,
 )
-from .unit import MARKER, render_unit
+from .unit import MARKER, STOP_TIMEOUT_S, render_unit
 
 # Until the release name is cleared, the label is the command name. One token: a slash or a
 # ".." would leave ``~/Library/LaunchAgents``.
@@ -76,6 +77,9 @@ def render_plist(
         "ProcessType": "Standard",
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
+        "Umask": 0o077,
+        "ExitTimeOut": STOP_TIMEOUT_S,
+        "ThrottleInterval": 2,
         "EnvironmentVariables": {
             "XDG_STATE_HOME": folder,
             "PATH": _explicit_path(program[0]),
@@ -188,7 +192,7 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         raise InstallRefused("plist_missing", f"no plist at {plist}; `recursiond install` writes it")
     with held_regular(plist) as read:
         data, info = read
-        why = _state_elsewhere(data, folder)
+        why = _state_elsewhere(data, folder, paths.home)
         if why:
             raise InstallRefused(
                 "plist_state_elsewhere",
@@ -222,7 +226,9 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
     ``plist_not_ours`` and is not removed.
     """
 
-    paths = owned_paths(roots)
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    paths = owned_paths(Roots(home=roots.home))
     checked = _check_label(label)
     user = _check_uid(uid)
     plist = _agent_plist(paths.home, checked)
@@ -251,9 +257,12 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
 def leftovers_agent(roots: Roots, label: str = LABEL) -> tuple[str, ...]:
     """The plist ``uninstall_agent`` removes, if it is present. The stores stay."""
 
-    paths = owned_paths(roots)
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    paths = owned_paths(Roots(home=roots.home))
     checked = _check_label(label)
     plist = _agent_plist(paths.home, checked)
+    check_dirs(paths.home, os.path.dirname(plist))
     return tuple(path for path in (plist,) if os.path.lexists(path))
 
 
@@ -279,13 +288,17 @@ def _program_arguments(exec_args: tuple[str, ...]) -> list[str]:
     program = [arg.replace("%%", "%") for arg in exec_args]
     if not program[0].startswith("/"):
         raise InstallRefused("exec_arg", "the program is an absolute path")
+    if ":" in program[0]:
+        raise InstallRefused("exec_arg", "the program path must not contain ':'")
     return program
 
 
 def _explicit_path(program: str) -> str:
     """The interpreter's directory, then the system directories. Never the process ``PATH``."""
 
-    folder = os.path.dirname(program)
+    if ":" in program:
+        raise InstallRefused("exec_arg", "the program path must not contain ':'")
+    folder = posixpath.dirname(program)
     parts: list[str] = []
     if folder:
         parts.append(folder)
@@ -314,6 +327,26 @@ def _agent_paths(roots: Roots) -> Owned:
     return owned_paths(roots)
 
 
+def _is_abs_path(value: str) -> bool:
+    return posixpath.isabs(value) or os.path.isabs(value)
+
+
+def _norm_path(value: str) -> str | None:
+    if value.startswith("//") or value.startswith("\\\\"):
+        return None
+    parts = value.split("/") if value.startswith("/") else value.replace("\\", "/").split("/")
+    if "." in parts or ".." in parts:
+        return None
+    if value.startswith("/"):
+        return value.rstrip("/") or "/"
+    return value.rstrip("/\\") or value
+
+
+def _same_path(left: str, right: str) -> bool:
+    a, b = _norm_path(left), _norm_path(right)
+    return a is not None and b is not None and a == b
+
+
 def _absolute_value(value: object, kind: str, what: str) -> str:
     _check_xml(value, kind, what)
     if (
@@ -321,7 +354,7 @@ def _absolute_value(value: object, kind: str, what: str) -> str:
         or not value
         or "\n" in value
         or "\r" in value
-        or not os.path.isabs(value)
+        or not _is_abs_path(value)
     ):
         raise InstallRefused(kind, f"{what} is an absolute path on one line")
     return value
@@ -340,8 +373,19 @@ def _check_uid(uid: object) -> int:
 
 
 def _check_plist_path(plist: object) -> str:
-    if type(plist) is not str or not plist or "\x00" in plist or "\n" in plist or "\r" in plist:
-        raise InstallRefused("plist", "the plist path is one line")
+    _check_xml(plist, "plist", "the plist path")
+    if (
+        type(plist) is not str
+        or not plist
+        or "\n" in plist
+        or "\r" in plist
+        or not plist.startswith("/")
+        or plist.startswith("//")
+        or posixpath.normpath(plist) != plist
+        or not plist.endswith(".plist")
+        or posixpath.basename(plist) == ".plist"
+    ):
+        raise InstallRefused("plist", "the plist path must be a normalized absolute .plist path on one line")
     return plist
 
 
@@ -353,7 +397,7 @@ def _agent_plist(home: str, label: str) -> str:
     return os.path.join(home, "Library", "LaunchAgents", label + ".plist")
 
 
-def _state_elsewhere(data: bytes, state_home: str) -> str | None:
+def _state_elsewhere(data: bytes, state_home: str, home: str | None = None) -> str | None:
     try:
         doc = plistlib.loads(data)
     except Exception:
@@ -361,9 +405,22 @@ def _state_elsewhere(data: bytes, state_home: str) -> str | None:
     if type(doc) is not dict:
         return "is not a plist dictionary, so where it keeps the daemon's state cannot be told"
     env = doc.get("EnvironmentVariables")
-    if type(env) is not dict or "XDG_STATE_HOME" not in env:
+    if type(env) is not dict:
         return "does not name XDG_STATE_HOME, so where it keeps the daemon's state cannot be told"
-    if env.get("XDG_STATE_HOME") != state_home:
+    if "HOME" in env:
+        home_val = env.get("HOME")
+        if (
+            type(home_val) is not str
+            or not home_val
+            or not _is_abs_path(home_val)
+            or home is None
+            or not _same_path(home_val, home)
+        ):
+            return "sets HOME in EnvironmentVariables, so where it keeps the daemon's state cannot be told"
+    if "XDG_STATE_HOME" not in env:
+        return "does not name XDG_STATE_HOME, so where it keeps the daemon's state cannot be told"
+    xdg = env.get("XDG_STATE_HOME")
+    if type(xdg) is not str or not xdg or not _is_abs_path(xdg) or not _same_path(xdg, state_home):
         return "names another XDG_STATE_HOME than the folder install prepared"
     return None
 

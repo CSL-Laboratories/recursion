@@ -21,19 +21,298 @@ CSP = {
     "font-src": ["'self'"], "connect-src": ["'none'"], "object-src": ["'none'"], "base-uri": ["'none'"],
     "form-action": ["'none'"],
 }
-MARKUP_SINKS = re.compile(r"\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|document\.write|\beval\s*\(|new\s+Function\b"
-                          r"|createContextualFragment|DOMParser|srcdoc")
+MARKUP_SINKS = re.compile(
+    r"\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|document\s*\.\s*write(?:ln)?\b|"
+    r"\beval\s*(?:\?\.\s*)?\(|\(\s*[^()]*,\s*(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\)\s*(?:\?\.\s*)?\(|"
+    r"new\s+Function\b|createContextualFragment|DOMParser|srcdoc|\bsetHTMLUnsafe\b|\bparseHTMLUnsafe\b"
+)
 NETWORK = re.compile(r"\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|\bimport\s*\(|https?://|"
-                     r"RTCPeerConnection|\bWorker\s*\(|navigator\.serviceWorker|window\.open")
+                     r"RTCPeerConnection|\bWorker\s*\(|navigator\s*\.\s*serviceWorker|window\s*\.\s*open")
 CLOSING = re.compile(r"""addEventListener\(\s*["'](?:beforeunload|unload|pagehide|visibilitychange|freeze)["']"""
                      r"|\bon(?:beforeunload|unload|pagehide|visibilitychange)\b")
+_REGEX_PREV_KEYWORDS = frozenset({
+    "return", "throw", "case", "typeof", "void", "delete", "in", "instanceof", "of",
+    "await", "yield", "else", "do", "default",
+})
+_CTRL_PAREN_KEYWORDS = frozenset({"if", "while", "for", "with"})
+_STMT_BRACE_KEYWORDS = frozenset({"else", "do", "try", "finally", "catch"})
+_EXPR_PREV_KEYWORDS = frozenset({
+    "return", "throw", "yield", "await", "typeof", "void", "delete", "in", "instanceof", "of", "case", "new", "default",
+})
+_REGEX_PREV_CHARS = frozenset("([{,;:=!?&|^~*%<>")
+_MODULE_SPECIFIER = re.compile(
+    r"""(?:^|[;\n}])\s*(?:import\s*["']([^"']+)["']"""
+    r"""|import\b[^;]*?\bfrom\s*["']([^"']+)["']"""
+    r"""|export\s*(?:\*(?:\s+as\s+(?:[A-Za-z_$][\w$]*|["'][^"']*["']))?|\{[^}]*\})\s*from\s*["']([^"']+)["'])""",
+    flags=re.S,
+)
+
+
+def _prev_non_ws_index(out: list[str], end: int | None = None) -> int:
+    idx = (len(out) if end is None else end) - 1
+    while idx >= 0 and out[idx].isspace():
+        idx -= 1
+    return idx
+
+
+def _prev_word_not_prop(out: list[str], end: int | None = None) -> str | None:
+    idx = _prev_non_ws_index(out, end)
+    if idx < 0 or not (out[idx].isalnum() or out[idx] in ("_", "$")):
+        return None
+    start = idx
+    while start > 0 and (out[start - 1].isalnum() or out[start - 1] in ("_", "$")):
+        start -= 1
+    before = _prev_non_ws_index(out, start)
+    if before >= 0 and out[before] == ".":
+        return None
+    return "".join(out[start:idx + 1])
+
+
+def _is_stmt_start(out: list[str], end: int | None = None) -> bool:
+    idx = _prev_non_ws_index(out, end)
+    if idx < 0:
+        return True
+    ch = out[idx]
+    if ch in (";", "{", "}"):
+        return True
+    word = _prev_word_not_prop(out, idx + 1)
+    if word == "async":
+        start = idx
+        while start > 0 and (out[start - 1].isalnum() or out[start - 1] in ("_", "$")):
+            start -= 1
+        return _is_stmt_start(out, start)
+    if word in ("export", "default", "else", "do"):
+        return True
+    if word in _EXPR_PREV_KEYWORDS:
+        return False
+    return ch not in _REGEX_PREV_CHARS and ch not in ("+", "-", "/", ".")
+
+
+def _brace_is_stmt(out: list[str], brace_stmt: list[bool], last_paren: str | None,
+                   pending_decl: bool | None, last_colon_ternary: bool) -> bool:
+    idx = _prev_non_ws_index(out)
+    if idx < 0:
+        return True
+    ch = out[idx]
+    if ch == ")":
+        return last_paren != "func_expr"
+    if (ch == ">" and idx > 0 and out[idx - 1] == "=") or ch in (";", "{", "}"):
+        return True
+    if ch == ":":
+        return False if last_colon_ternary else (not brace_stmt or brace_stmt[-1])
+    if pending_decl is not None:
+        return pending_decl
+    word = _prev_word_not_prop(out)
+    if word in _STMT_BRACE_KEYWORDS:
+        return True
+    if word in _EXPR_PREV_KEYWORDS or ch in _REGEX_PREV_CHARS or ch in ("+", "-", "/", "."):
+        return False
+    return True
+
+
+def _allows_regex(out: list[str], last_close_regex: bool, last_tok_regex: bool) -> bool:
+    if last_tok_regex:
+        return False
+    idx = _prev_non_ws_index(out)
+    if idx < 0:
+        return True
+    ch = out[idx]
+    if ch in (")", "}"):
+        return last_close_regex
+    if ch in _REGEX_PREV_CHARS or ch == "/":
+        return True
+    if ch in ("+", "-"):
+        return idx == 0 or out[idx - 1] != ch
+    word = _prev_word_not_prop(out)
+    return word in _REGEX_PREV_KEYWORDS if word is not None else False
+
+
+def strip_js_comments(text: str) -> str:
+    """Strip JS // and /* */ comments while preserving string, template, and regex literals."""
+    out: list[str] = []
+    n, i = len(text), 0
+    tpl_braces: list[int] = []
+    paren_stack: list[str] = []
+    brace_stmt: list[bool] = []
+    ternary_depth: list[int] = [0]
+    last_close_regex = last_tok_regex = last_colon_ternary = False
+    last_paren: str | None = None
+    pending_decl: bool | None = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == quote:
+                    break
+            last_tok_regex = False
+            continue
+        if ch == "`" or (ch == "}" and tpl_braces and tpl_braces[-1] == 0):
+            if ch == "}":
+                tpl_braces.pop()
+                if len(ternary_depth) > 1:
+                    ternary_depth.pop()
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.extend((c, text[i + 1]))
+                    i += 2
+                elif c == "$" and i + 1 < n and text[i + 1] == "{":
+                    out.extend(("$", "{"))
+                    tpl_braces.append(0)
+                    ternary_depth.append(0)
+                    i += 2
+                    break
+                else:
+                    out.append(c)
+                    i += 1
+                    if c == "`":
+                        break
+            last_tok_regex = False
+            continue
+        if ch in ("(", ")", "[", "]"):
+            if ch == "(":
+                word = _prev_word_not_prop(out)
+                if word in _CTRL_PAREN_KEYWORDS:
+                    paren_stack.append("ctrl")
+                elif word == "catch":
+                    paren_stack.append("catch")
+                elif pending_decl is not None:
+                    paren_stack.append("func_decl" if pending_decl else "func_expr")
+                    pending_decl = None
+                else:
+                    paren_stack.append("other")
+                ternary_depth.append(0)
+            elif ch == ")":
+                last_paren = paren_stack.pop() if paren_stack else "other"
+                last_close_regex = last_paren == "ctrl"
+                if len(ternary_depth) > 1:
+                    ternary_depth.pop()
+            elif ch == "[":
+                ternary_depth.append(0)
+            elif len(ternary_depth) > 1:
+                ternary_depth.pop()
+            last_tok_regex = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("{", "}"):
+            if ch == "{":
+                if tpl_braces:
+                    tpl_braces[-1] += 1
+                brace_stmt.append(_brace_is_stmt(out, brace_stmt, last_paren, pending_decl, last_colon_ternary))
+                ternary_depth.append(0)
+            else:
+                if tpl_braces:
+                    tpl_braces[-1] -= 1
+                last_close_regex = brace_stmt.pop() if brace_stmt else True
+                if len(ternary_depth) > 1:
+                    ternary_depth.pop()
+            pending_decl = last_paren = None
+            last_tok_regex = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("?", ":"):
+            last_tok_regex = False
+            if ch == "?" and (nxt == "?" or (nxt == "." and not (i + 2 < n and text[i + 2].isdigit()))):
+                out.extend((ch, nxt))
+                i += 2
+                continue
+            if ch == "?":
+                ternary_depth[-1] += 1
+            elif ternary_depth[-1] > 0:
+                ternary_depth[-1] -= 1
+                last_colon_ternary = True
+            else:
+                last_colon_ternary = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            if out and out[-1] == "\\":
+                out.append(ch)
+                last_tok_regex = False
+                i += 1
+                continue
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and _allows_regex(out, last_close_regex, last_tok_regex):
+            out.append(ch)
+            i += 1
+            in_class = False
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif (c == "/" and not in_class) or c == "\n":
+                    break
+            while i < n and text[i].isalpha():
+                out.append(text[i])
+                i += 1
+            last_tok_regex = True
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            word = text[start:i]
+            before = _prev_non_ws_index(out)
+            if word in ("function", "class") and not (before >= 0 and out[before] == "."):
+                pending_decl = _is_stmt_start(out)
+            out.extend(word)
+            last_tok_regex = False
+            continue
+        if ch == ";":
+            pending_decl = last_paren = None
+            ternary_depth[-1] = 0
+        if not ch.isspace():
+            last_tok_regex = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def code_of(path: Path) -> str:
-    """The source with comments removed, so a sentence about a rule does not count as breaking it. A '//'
-    right after ':' is kept, so a URL is never taken for a comment."""
-    text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
-    return re.sub(r"(?<!:)//.*$", "", text, flags=re.M)
+    """The source with JS comments removed via a literal-aware scanner."""
+    return strip_js_comments(path.read_text(encoding="utf-8"))
+
+
+def module_import_specifiers(text: str) -> list[str]:
+    """Return every static import or export-from module specifier in JS source."""
+    code = strip_js_comments(text)
+    return [next(g for g in groups if g) for groups in _MODULE_SPECIFIER.findall(code)]
 
 
 class Page(HTMLParser):
@@ -91,8 +370,7 @@ class ScriptTest(unittest.TestCase):
     def test_scripts_import_only_each_other(self) -> None:
         names = {p.name for p in SCRIPTS}
         for path in SCRIPTS:
-            for target in re.findall(r"""^\s*import\b[^;]*?from\s+["']([^"']+)["']""", path.read_text(encoding="utf-8"),
-                                     flags=re.M | re.S):
+            for target in module_import_specifiers(path.read_text(encoding="utf-8")):
                 with self.subTest(f"{path.name} -> {target}"):
                     self.assertTrue(target.startswith("./"))
                     self.assertIn(target[2:], names)

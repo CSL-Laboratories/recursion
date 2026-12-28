@@ -59,6 +59,41 @@ export const INTERNAL_DEADLINE_MS = 82_000;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
 const VALID_SURFACE_MODES = new Set(["real_browser_cdp", "live_loopback_http"]);
+const ACTIVE_READY_DIRS = new Set();
+let readyCleanupInstalled = false;
+
+function removeReadyDirBestEffort(dirPath) {
+  if (!dirPath) return;
+  try {
+    rmSync(dirPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // Best-effort cleanup so transient file locks never mask primary probe errors.
+  }
+}
+
+function cleanupReadyDirsSync() {
+  for (const dirPath of [...ACTIVE_READY_DIRS]) {
+    removeReadyDirBestEffort(dirPath);
+    ACTIVE_READY_DIRS.delete(dirPath);
+  }
+}
+
+function registerReadyDir(dirPath) {
+  ACTIVE_READY_DIRS.add(dirPath);
+  if (readyCleanupInstalled) return;
+  readyCleanupInstalled = true;
+  process.on("exit", cleanupReadyDirsSync);
+  for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+    try {
+      process.on(sig, () => {
+        cleanupReadyDirsSync();
+        process.exit(code);
+      });
+    } catch {
+      // Ignore signals unsupported on the current platform.
+    }
+  }
+}
 
 function canonicalPath(target) {
   const abs = resolve(target);
@@ -111,6 +146,13 @@ function readReadyMeta(readyFile) {
   }
 }
 
+function sqliteStubState(obj) {
+  if (!obj || !Object.hasOwn(obj, "sqlite_stubbed")) return "absent";
+  if (obj.sqlite_stubbed === false) return "false";
+  if (obj.sqlite_stubbed === true) return "true";
+  return "invalid";
+}
+
 export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbed = false, allowSqliteStub = null } = {}) {
   const limit = Number.isFinite(minFps) && minFps >= MIN_FPS ? minFps : MIN_FPS;
   const maxP50 = round3(1000.0 / limit);
@@ -147,7 +189,8 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbe
   const sqliteVersion = typeof measured?.sqlite_version === "string" && measured.sqlite_version
     ? measured.sqlite_version
     : null;
-  const sqliteStubbed = Boolean(measured && measured.sqlite_stubbed === true);
+  const stubState = sqliteStubState(measured);
+  const sqliteStubbed = stubState === "true" || stubState === "invalid";
   const liveServer = Boolean(measured && measured.live_server === true);
   const liveHttpVerified = Boolean(measured && measured.live_http_verified === true);
   const pixelsVerified = Boolean(measured && measured.pixels_verified === true);
@@ -189,7 +232,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbe
   const envAllowsStub = typeof allowSqliteStub === "boolean"
     ? allowSqliteStub
     : String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
-  const stubAllowed = !requireUnstubbed && envAllowsStub;
+  const stubAllowed = stubState === "true" && !requireUnstubbed && envAllowsStub;
   const runtimeOk = runtimeMode === "compose_local_runtime" && (!sqliteStubbed || stubAllowed);
   const ok = Number.isFinite(fps) && fps >= limit
     && Number.isFinite(endToEndFps) && endToEndFps >= limit
@@ -439,7 +482,7 @@ async function runRealBrowserCdp(server, browserInfo, {
       native_views_served: nativeViewsServed,
       runtime_mode: server.ready?.runtime_mode ?? null,
       sqlite_version: server.ready?.sqlite_version ?? null,
-      sqlite_stubbed: Boolean(server.ready?.sqlite_stubbed),
+      sqlite_stubbed: sqliteStubState(server.ready) === "true" || sqliteStubState(server.ready) === "invalid",
       browser_name: browserInfo.name, browser_version: session.browserVersion,
       live_server: true, live_http_verified: true, live_dom_verified: Boolean(data.liveDomVerified),
       pixels_verified: pixelsVerified, ink_pixels: data.inkPixels,
@@ -566,12 +609,15 @@ export async function measureSurfaceFps({
     }, minFps);
   }
   const readyDir = mkdtempSync(join(tmpdir(), "recursion-gui-ready-"));
+  registerReadyDir(readyDir);
   const readyFile = join(readyDir, "ready.json");
   const serverEnv = { ...env, RECURSION_GUI_READY_FILE: readyFile };
   const allowSqliteStub = !mustHaveBrowser && String(env?.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
   const requireUnstubbed = !allowSqliteStub;
   if (mustHaveBrowser) {
-    delete serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB;
+    for (const k of Object.keys(serverEnv)) {
+      if (k.toUpperCase() === "RECURSION_ALLOW_SQLITE_WAL_STUB") delete serverEnv[k];
+    }
   }
   let server = null;
   try {
@@ -608,7 +654,9 @@ export async function measureSurfaceFps({
     if (!server.ready || typeof server.ready !== "object") {
       server.ready = readReadyMeta(readyFile) ?? {};
     }
-    if ((requireUnstubbed && server.ready.sqlite_stubbed === true)
+    const readyStubState = sqliteStubState(server.ready);
+    const readyStubbed = readyStubState === "true" || readyStubState === "invalid";
+    if (readyStubState === "invalid" || (requireUnstubbed && readyStubbed)
         || (mustHaveBrowser && server.ready.runtime_mode !== "compose_local_runtime")) {
       return evaluateSurfaceFps({
         fps: 0, frame_mean_ms: 0, frame_p50_ms: 0, frame_p95_ms: 0, frame_p99_ms: 0,
@@ -618,9 +666,9 @@ export async function measureSurfaceFps({
         native_views_served: false,
         runtime_mode: server.ready.runtime_mode ?? null,
         sqlite_version: server.ready.sqlite_version ?? null,
-        sqlite_stubbed: Boolean(server.ready.sqlite_stubbed),
+        sqlite_stubbed: readyStubbed,
         live_server: true, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
-        reason: server.ready.sqlite_stubbed === true ? "sqlite_wal_stubbed_refused" : "full_runtime_required",
+        reason: readyStubbed ? "sqlite_wal_stubbed_refused" : "full_runtime_required",
       }, minFps, { requireUnstubbed, allowSqliteStub });
     }
     const nativeViewsServed = await verifyLiveServerAssets(server, deadlineAt);
@@ -636,7 +684,8 @@ export async function measureSurfaceFps({
     });
   } finally {
     if (server) await server.close();
-    rmSync(readyDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    removeReadyDirBestEffort(readyDir);
+    ACTIVE_READY_DIRS.delete(readyDir);
   }
 }
 

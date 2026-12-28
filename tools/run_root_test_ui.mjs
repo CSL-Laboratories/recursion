@@ -71,14 +71,20 @@ export function resolveDelegatedRunner(repoRoot = REPO_ROOT, delegatePath = null
 }
 
 export function parseArgs(argv) {
+  const args = argv[0] === "--" ? argv.slice(1) : argv;
   let python = null;
   let browserOnlyFlag = null;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
+  let requireBrowser = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (arg === "--ci") continue;
+    if (arg === "--require-browser") {
+      requireBrowser = true;
+      continue;
+    }
     if (arg === "--python" || arg.startsWith("--python=")) {
       if (python !== null) return { mode: "error", reason: "duplicate_argument", argument: "--python" };
-      const val = arg === "--python" ? argv[(i += 1)] : arg.slice("--python=".length);
+      const val = arg === "--python" ? args[(i += 1)] : arg.slice("--python=".length);
       if (typeof val !== "string" || val.length === 0 || (arg === "--python" && val.startsWith("-"))) {
         return { mode: "error", reason: "missing_argument", argument: "--python" };
       }
@@ -92,7 +98,7 @@ export function parseArgs(argv) {
     const eq = arg.indexOf("=");
     const flag = eq > 0 ? arg.slice(0, eq) : arg;
     if (BROWSER_VALUE_FLAGS.has(flag)) {
-      const val = eq > 0 ? arg.slice(eq + 1) : argv[(i += 1)];
+      const val = eq > 0 ? arg.slice(eq + 1) : args[(i += 1)];
       if (typeof val !== "string" || val.length === 0 || (eq < 0 && val.startsWith("-"))) {
         return { mode: "error", reason: "missing_argument", argument: flag };
       }
@@ -103,7 +109,7 @@ export function parseArgs(argv) {
   }
   if (python !== null) return { mode: "browser", python };
   if (browserOnlyFlag !== null) return { mode: "error", reason: "unknown_argument", argument: browserOnlyFlag };
-  return { mode: "ci" };
+  return { mode: "ci", requireBrowser };
 }
 
 export function listJsSuites(repoRoot = REPO_ROOT) {
@@ -150,8 +156,21 @@ function findDelegatedSummaryLines(rawOut) {
   return { lines, endsWithNl, fpsIdx, fpsObj, summaryIdx, summaryObj };
 }
 
+function isEnvTrue(env, key) {
+  const v = String(env?.[key] ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
+function sqliteStubState(obj) {
+  if (!obj || !Object.hasOwn(obj, "sqlite_stubbed")) return "absent";
+  if (obj.sqlite_stubbed === false) return "false";
+  if (obj.sqlite_stubbed === true) return "true";
+  return "invalid";
+}
+
 export function delegateToRunner(runnerPath, argv, cwd, stdout = process.stdout, stderr = process.stderr) {
-  if (parseArgs(argv).mode !== "ci") {
+  const parsed = parseArgs(argv);
+  if (parsed.mode !== "ci") {
     const res = spawnSync(process.execPath, [runnerPath, ...argv], { cwd, stdio: "inherit", env: process.env });
     if (res.error) {
       stderr.write(`failed to launch delegated runner ${runnerPath}: ${res.error.message}\n`);
@@ -168,8 +187,11 @@ export function delegateToRunner(runnerPath, argv, cwd, stdout = process.stdout,
   const childStatus = typeof res.status === "number" ? res.status : 1;
   const rawOut = String(res.stdout || "");
   const found = findDelegatedSummaryLines(rawOut);
-  if (found.fpsObj && found.fpsObj.sqlite_stubbed === true && found.summaryObj !== null) {
-    const allowSqliteStub = String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
+  const stubState = sqliteStubState(found.fpsObj);
+  if ((stubState === "true" || stubState === "invalid") && found.summaryObj !== null) {
+    const requireBrowser = parsed.requireBrowser === true || isEnvTrue(process.env, "RECURSION_UI_REQUIRE_BROWSER");
+    const allowSqliteStub = stubState === "true" && !requireBrowser
+      && String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
     const rewritten = allowSqliteStub
       ? { ...found.summaryObj, sqlite_stubbed: true }
       : { ...found.summaryObj, sqlite_stubbed: true, passed: false, reason: "fps_probe_sqlite_stubbed" };
@@ -233,7 +255,8 @@ function validateFpsMetrics(raw, options = {}) {
       : failedFpsMetrics(reason);
     return { ok: false, reason, metrics };
   }
-  if (raw.sqlite_stubbed === true && options.allowSqliteStub !== true) {
+  const stubState = sqliteStubState(raw);
+  if (stubState === "invalid" || (stubState === "true" && options.allowSqliteStub !== true)) {
     return {
       ok: false,
       reason: "fps_probe_sqlite_stubbed",
@@ -247,8 +270,15 @@ function validateFpsMetrics(raw, options = {}) {
   return { ok: passed, reason, metrics: normalized };
 }
 
-function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = DEFAULT_FPS_TIMEOUT_MS) {
-  const allowSqliteStub = String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
+function runOfflineSurfaceFps(
+  root,
+  stderr,
+  measureFps = null,
+  timeoutMs = DEFAULT_FPS_TIMEOUT_MS,
+  requireBrowser = false,
+) {
+  const mustHaveBrowser = requireBrowser === true || isEnvTrue(process.env, "RECURSION_UI_REQUIRE_BROWSER");
+  const allowSqliteStub = !mustHaveBrowser && String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
   if (typeof measureFps === "function") {
     return validateFpsMetrics(measureFps(), { allowSqliteStub });
   }
@@ -256,7 +286,8 @@ function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = DEFAU
   if (!existsSync(full)) {
     return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
   }
-  const res = spawnSync(process.execPath, [full], { cwd: root, encoding: "utf8", env: process.env, timeout: timeoutMs });
+  const scriptArgs = mustHaveBrowser ? [full, "--require-browser"] : [full];
+  const res = spawnSync(process.execPath, scriptArgs, { cwd: root, encoding: "utf8", env: process.env, timeout: timeoutMs });
   if (res.error) {
     const reason = res.error.code === "ETIMEDOUT" ? "fps_probe_timeout" : "fps_probe_spawn_error";
     stderr.write(`failed to run surface FPS probe ${full}: ${res.error.message}\n`);
@@ -308,7 +339,13 @@ export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stde
   }
   const requested = options?.fpsTimeoutMs;
   const fpsTimeoutMs = Number.isSafeInteger(requested) && requested > 0 ? requested : DEFAULT_FPS_TIMEOUT_MS;
-  const fpsCheck = runOfflineSurfaceFps(root, stderr, options?.measureFps ?? null, fpsTimeoutMs);
+  const fpsCheck = runOfflineSurfaceFps(
+    root,
+    stderr,
+    options?.measureFps ?? null,
+    fpsTimeoutMs,
+    options?.requireBrowser === true,
+  );
   writeJson(stdout, fpsCheck.metrics);
   if (!fpsCheck.ok) {
     failures.push({ kind: "surface_fps", reason: fpsCheck.reason, fps: fpsCheck.metrics.fps, limit: MIN_SURFACE_FPS });
@@ -344,7 +381,7 @@ export function runRootTestUi(
     });
     return 1;
   }
-  return runOfflineCi(repoRoot, stdout, stderr);
+  return runOfflineCi(repoRoot, stdout, stderr, { requireBrowser: parsed.requireBrowser === true });
 }
 
 if (process.argv[1] && canonicalPath(fileURLToPath(import.meta.url)) === canonicalPath(process.argv[1])) {

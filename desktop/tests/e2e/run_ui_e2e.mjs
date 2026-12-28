@@ -14,7 +14,7 @@
 // A chromium the engine has not downloaded can be named with RECURSION_UI_CHROMIUM_CHANNEL (chrome or msedge, an
 // installed browser) or RECURSION_UI_CHROMIUM_PATH. Nothing is downloaded by this file.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -26,25 +26,38 @@ import * as gui from "./check_e2e_gui.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ENGINES = Object.freeze(["chromium", "webkit"]);
+export const GATES = Object.freeze(["progress", "ga"]);
 export const COUNTERS = Object.freeze(["console_errors", "page_errors", "unhandled_rejections", "csp_violations",
   "d48_blocked_requests", "axe_critical_serious"]);
 
 export function parseArgs(argv) {
   const out = { browsers: ["chromium", "webkit"], gate: "progress", stages: {}, screenshots: false };
+  const valueFlags = new Set(["--python", "--out", "--results", "--browsers", "--gate", "--stages"]);
   for (let i = 0; i < argv.length; i += 1) {
     const name = argv[i];
+    if (name === "--capture-screenshots") { out.screenshots = true; continue; }
+    if (!valueFlags.has(name)) throw new Error(`unknown argument ${name}`);
+    if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) throw new Error(`missing value for ${name}`);
     const value = argv[i + 1];
-    if (name === "--capture-screenshots") out.screenshots = true;
-    else if (name === "--python") { out.python = value; i += 1; }
-    else if (name === "--out") { out.out = value; i += 1; }
-    else if (name === "--results") { out.results = value; i += 1; }
-    else if (name === "--browsers") { out.browsers = value.split(",").filter(Boolean); i += 1; }
-    else if (name === "--gate") { out.gate = value; i += 1; }
-    else if (name === "--stages") { out.stages = JSON.parse(value); i += 1; }
-    else throw new Error(`unknown argument ${name}`);
+    i += 1;
+    if (name === "--python") out.python = value;
+    else if (name === "--out") out.out = value;
+    else if (name === "--results") out.results = value;
+    else if (name === "--browsers") {
+      const parts = value.split(",").map((b) => b.trim());
+      if (parts.length === 0 || parts.some((b) => b.length === 0) || new Set(parts).size !== parts.length) {
+        throw new Error("--browsers takes chromium and webkit");
+      }
+      out.browsers = parts;
+    } else if (name === "--gate") out.gate = value;
+    else if (name === "--stages") out.stages = JSON.parse(value);
   }
   if (!out.python || !out.out || !out.results) throw new Error("--python, --out and --results are required");
-  if (!out.browsers.every((b) => ENGINES.includes(b))) throw new Error("--browsers takes chromium and webkit");
+  if (!GATES.includes(out.gate)) throw new Error("--gate takes progress or ga");
+  if (out.browsers.length === 0 || new Set(out.browsers).size !== out.browsers.length
+      || !out.browsers.every((b) => ENGINES.includes(b))) {
+    throw new Error("--browsers takes chromium and webkit");
+  }
   return out;
 }
 
@@ -72,15 +85,119 @@ export function need(condition, word, message) {
   if (!condition) throw new CheckFailed(word, message);
 }
 
-export function startBridge(python) {
+function waitBridgeExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((res) => {
+    let done = false;
+    const finish = (exited) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.off("close", onClose);
+      child.off("exit", onClose);
+      res(exited);
+    };
+    const onClose = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref?.();
+    child.once("close", onClose);
+    child.once("exit", onClose);
+  });
+}
+
+function signalBridgeTree(child, sig) {
+  const pid = child?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "win32") {
+    try {
+      const res = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        timeout: 3000,
+        windowsHide: true,
+      });
+      if (!res.error) return null;
+    } catch { /* Fall back to direct kill below. */ }
+    try { child.kill("SIGKILL"); } catch { /* Already exited. */ }
+    return null;
+  }
+  let groupErr = null;
+  try { process.kill(-pid, sig); return null; } catch (err) {
+    if (err?.code === "ESRCH") return null;
+    groupErr = err?.code ?? "ERR";
+  }
+  try { process.kill(pid, sig); } catch { /* Already exited. */ }
+  return groupErr;
+}
+
+export async function stopBridge(child, graceMs = 4000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  } catch { /* Ignore broken pipe. */ }
+  if (await waitBridgeExit(child, graceMs)) return;
+  if (process.platform === "win32") {
+    signalBridgeTree(child, "SIGKILL");
+    await waitBridgeExit(child, 1500);
+    return;
+  }
+  if (signalBridgeTree(child, "SIGTERM") === "EPERM" && process.platform === "darwin") {
+    await new Promise((res) => setTimeout(res, 50));
+    signalBridgeTree(child, "SIGTERM");
+  }
+  if (await waitBridgeExit(child, 1200)) return;
+  signalBridgeTree(child, "SIGKILL");
+  await waitBridgeExit(child, 1500);
+}
+
+export function startBridge(python, timeoutMs = 15_000) {
   const child = spawn(python, ["-B", join(HERE, "harness_bridge.py")], {
-    cwd: HERE, stdio: ["pipe", "pipe", "inherit"],
+    cwd: HERE,
+    stdio: ["pipe", "pipe", "inherit"],
+    detached: process.platform !== "win32",
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1" },
   });
+  child.stdin?.on("error", () => {});
   const lines = createInterface({ input: child.stdout });
-  return new Promise((resolve, reject) => {
-    child.once("exit", (code) => reject(new Error(`harness_bridge.py ended (${code}) before it said its ports`)));
-    lines.once("line", (line) => resolve({ child, info: JSON.parse(line) }));
+  return new Promise((res, rej) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      lines.close();
+      child.off("error", onError);
+      child.off("exit", onExit);
+      lines.off("line", onLine);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stopBridge(child, 1000).finally(() => rej(err));
+    };
+    const onError = (err) => fail(new Error(`harness_bridge.py spawn error: ${err.message}`));
+    const onExit = (code, sig) => fail(new Error(`harness_bridge.py ended (code=${code}, sig=${sig}) before it said its ports`));
+    const onLine = (line) => {
+      if (settled) return;
+      let info;
+      try {
+        info = JSON.parse(line);
+      } catch (err) {
+        fail(new Error(`harness_bridge.py returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`));
+        return;
+      }
+      if (!info || typeof info.ui_port !== "number") {
+        fail(new Error("harness_bridge.py startup payload missing ui_port"));
+        return;
+      }
+      settled = true;
+      cleanup();
+      child.stdout.resume();
+      res({ child, info });
+    };
+    const timer = setTimeout(() => fail(new Error(`harness_bridge.py startup timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer.unref?.();
+    child.once("error", onError);
+    child.once("exit", onExit);
+    lines.once("line", onLine);
   });
 }
 
@@ -260,7 +377,7 @@ async function main() {
       if (env.egress.length) process.stderr.write(`${engine}: D48 blocked ${env.egress.join(" ")}\n`);
     }
   } finally {
-    child.stdin.end();
+    await stopBridge(child);
   }
 }
 

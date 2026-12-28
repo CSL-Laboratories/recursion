@@ -22,9 +22,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,6 +38,8 @@ UI = REPO / "desktop" / "ui"
 CORE = REPO / "core"
 LIVE_PAGE, LIVE_SCRIPT = "/ui/__harness_live.html", "/ui/__harness_live.js"
 CSRF_PAGE, STATE, MODE = "/harness/csrf.html", "/harness/state", "/harness/mode"
+MAX_POST_BYTES = 4096
+_ASCII_DIGITS = re.compile(r"[0-9]+\Z", re.ASCII)
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8"}
 APP_TAG = '<script type="module" src="js/app.js"></script>'
@@ -117,6 +122,8 @@ def static_handler(control: ScriptedControl | None, gui_port: int | None):
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -144,8 +151,26 @@ def static_handler(control: ScriptedControl | None, gui_port: int | None):
 
         def do_POST(self):
             path = urlsplit(self.path).path
-            length = int(self.headers.get("Content-Length") or "0")
-            body = self.rfile.read(length) if 0 < length <= 4096 else b""
+            if self.headers.get_all("Transfer-Encoding"):
+                self.close_connection = True
+                return self.send(400, b"transfer-encoding unsupported", "text/plain")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self.close_connection = True
+                return self.send(400, b"duplicate content-length", "text/plain")
+            if not cl_headers:
+                length = 0
+            else:
+                raw_len = cl_headers[0].strip()
+                if not _ASCII_DIGITS.fullmatch(raw_len):
+                    self.close_connection = True
+                    return self.send(400, b"invalid content-length", "text/plain")
+                trimmed = raw_len.lstrip("0") or "0"
+                if len(trimmed) > 5 or int(trimmed) > MAX_POST_BYTES:
+                    self.close_connection = True
+                    return self.send(413, b"payload too large", "text/plain")
+                length = int(trimmed)
+            body = self.rfile.read(length) if length > 0 else b""
             if path == MODE and control is not None:
                 mode = body.decode("ascii", "replace").strip()
                 if mode in ("normal", "offline", "hostile"):
@@ -171,11 +196,29 @@ def start_gui(runtime: Path):
     return gui, door, control
 
 
+def _rmtree_best_effort(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(0.02)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="harness_bridge")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args(argv)
-    with tempfile.TemporaryDirectory(prefix="rc-ui-e2e-") as folder:
+    folder = tempfile.mkdtemp(prefix="rc-ui-e2e-")
+    server = None
+    gui = door = None
+    try:
         runtime = Path(folder)
         os.chmod(runtime, 0o700)
         gui, door, control = (None, None, None) if args.no_gui else start_gui(runtime)
@@ -188,15 +231,16 @@ def main(argv=None) -> int:
             token = (runtime / "recursion" / "gui-device-token").read_text(encoding="ascii").strip()
         print(json.dumps({"ui_port": server.server_address[1], "gui_port": gui_port, "token": token,
                           "platform": sys.platform}), flush=True)
-        try:
-            sys.stdin.read()  # serve until the runner closes stdin
-        finally:
+        sys.stdin.read()  # serve until the runner closes stdin
+    finally:
+        if server is not None:
             server.shutdown()
             server.server_close()
-            if gui is not None:
-                gui.__exit__(None, None, None)
-            if door is not None:
-                door.close()
+        if gui is not None:
+            gui.__exit__(None, None, None)
+        if door is not None:
+            door.close()
+        _rmtree_best_effort(folder)
     return 0
 
 

@@ -16,7 +16,7 @@ import { findBrowserBinary } from "./_cdp_driver.mjs";
 import { CHECKS as A11Y_CHECKS } from "./e2e/check_e2e_a11y.mjs";
 import { CHECKS as DESKTOP_CHECKS } from "./e2e/check_e2e_desktop.mjs";
 import { CHECKS as GUI_CHECKS } from "./e2e/check_e2e_gui.mjs";
-import { COUNTERS, ENGINES } from "./e2e/run_ui_e2e.mjs";
+import { COUNTERS, ENGINES, GATES } from "./e2e/run_ui_e2e.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const E2E_DIR = join(HERE, "e2e");
@@ -39,6 +39,7 @@ export const E2E_SCRIPTS = Object.freeze([
 export const EXPECTED_CHECKS = Object.freeze([...GUI_CHECKS, ...DESKTOP_CHECKS, ...A11Y_CHECKS]);
 const EXPECTED_CHECK_SET = new Set(EXPECTED_CHECKS);
 const COUNTER_SET = new Set(COUNTERS);
+const VALID_GATES = new Set(GATES);
 const VALUE_FLAGS = new Set(["--python", "--out", "--results", "--browsers", "--gate", "--stages"]);
 const GA_LATENCY_BUDGETS = Object.freeze({
   desktop_stop_confirm_p95: 50,
@@ -90,6 +91,7 @@ export function hasPythonArg(argv) {
 
 export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
   const forwarded = [];
+  const invalidArgs = [];
   let outPath = null;
   let resultsPath = null;
   let sawResultsFlag = false;
@@ -98,7 +100,9 @@ export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
 
   const applyFlag = (flag, value) => {
     let effective = value;
-    if (flag === "--python") {
+    if (value.startsWith("--")) {
+      invalidArgs.push({ reason: "missing_flag_value", flag });
+    } else if (flag === "--python") {
       if (value !== "" && (value.includes("/") || value.includes("\\"))) {
         effective = resolve(cwd, value);
       }
@@ -118,9 +122,10 @@ export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
         resultsPath = "";
       }
     } else if (flag === "--browsers") {
-      browsers = value.split(",").filter(Boolean);
+      browsers = value.split(",").map((b) => b.trim());
     } else if (flag === "--gate") {
       gate = value;
+      if (!VALID_GATES.has(value)) invalidArgs.push({ reason: "invalid_gate", gate: value });
     }
     forwarded.push(flag, effective);
   };
@@ -136,11 +141,12 @@ export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
         continue;
       }
     } else if (VALUE_FLAGS.has(token)) {
-      if (i + 1 < argv.length) {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
         applyFlag(token, argv[i + 1]);
         i += 1;
         continue;
       }
+      invalidArgs.push({ reason: "missing_flag_value", flag: token });
       if (token === "--results") {
         sawResultsFlag = true;
         resultsPath = null;
@@ -156,13 +162,16 @@ export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
     injectedResults = true;
   }
 
-  return { forwarded, outPath, resultsPath, browsers, gate, injectedResults };
+  return { forwarded, outPath, resultsPath, browsers, gate, injectedResults, invalidArgs };
 }
 
 export function evaluateResultsContent(text, options = {}) {
   const browsers = Array.isArray(options.browsers) ? options.browsers : [...ENGINES];
   const gate = options.gate ?? "progress";
   const platform = platformWord(options.platform ?? process.platform);
+  if (typeof gate !== "string" || !VALID_GATES.has(gate)) {
+    return { ok: false, reason: "invalid_gate", gate, browsers, platform };
+  }
   const browserSet = new Set(browsers);
   if (browsers.length === 0 || browserSet.size !== browsers.length || !browsers.every((b) => ENGINES.includes(b))) {
     return { ok: false, reason: "invalid_browsers", browsers, platform };
@@ -186,8 +195,13 @@ export function evaluateResultsContent(text, options = {}) {
   const duplicateChecks = [];
   const unexpectedRecords = [];
   const countersSeen = new Set();
+  const latencySeen = new Set();
   const counterViolations = [];
   const latencyViolations = [];
+  const missingLatencyMetrics = [];
+  const requiredGaMetrics = Object.hasOwn(UI_PLATFORM_CAPS, `U1.1:${platform}`)
+    ? ["desktop_stop_confirm_p95"]
+    : Object.keys(GA_LATENCY_BUDGETS);
   let checksPassed = 0;
   let checksNotApplicable = 0;
 
@@ -259,6 +273,7 @@ export function evaluateResultsContent(text, options = {}) {
         unexpectedRecords.push({ line: idx + 1, record: item });
         continue;
       }
+      latencySeen.add(item.engine);
       if (gate === "ga") {
         for (const [metric, budget] of Object.entries(GA_LATENCY_BUDGETS)) {
           if (Object.hasOwn(item.latency, metric)) {
@@ -266,6 +281,8 @@ export function evaluateResultsContent(text, options = {}) {
             if (!Number.isInteger(measured) || measured < 0 || measured > budget) {
               latencyViolations.push({ engine: item.engine, metric, measured, budget });
             }
+          } else if (requiredGaMetrics.includes(metric)) {
+            missingLatencyMetrics.push({ engine: item.engine, metric, budget });
           }
         }
       }
@@ -284,6 +301,7 @@ export function evaluateResultsContent(text, options = {}) {
     }
   }
   const missingCounters = browsers.filter((engine) => !countersSeen.has(engine));
+  const missingLatency = gate === "ga" ? browsers.filter((engine) => !latencySeen.has(engine)) : [];
   const expectedTotal = browsers.length * EXPECTED_CHECKS.length;
   const acceptedChecks = checksPassed + checksNotApplicable;
 
@@ -295,6 +313,8 @@ export function evaluateResultsContent(text, options = {}) {
   else if (missingCounters.length) reason = "missing_engine_counters";
   else if (counterViolations.length) reason = "nonzero_runtime_counter";
   else if (latencyViolations.length) reason = "ga_latency_budget_exceeded";
+  else if (missingLatency.length) reason = "missing_engine_latency";
+  else if (missingLatencyMetrics.length) reason = "missing_ga_latency_metric";
   else if (checksPassed === 0 || acceptedChecks !== expectedTotal) reason = "check_count_mismatch";
 
   return {
@@ -311,6 +331,8 @@ export function evaluateResultsContent(text, options = {}) {
     missing_counters: missingCounters,
     counter_violations: counterViolations,
     latency_violations: latencyViolations,
+    missing_latency: missingLatency,
+    missing_latency_metrics: missingLatencyMetrics,
     unexpected_records: unexpectedRecords,
   };
 }
@@ -344,6 +366,25 @@ export function runBrowserMode(argv, options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const runner = options.runner ?? join(E2E_DIR, "run_ui_e2e.mjs");
   const normalized = normalizeBrowserArgs(stripLeadingSeparator(argv), cwd);
+  const bSet = new Set(normalized.browsers);
+  const badBrowsers = normalized.browsers.length === 0
+    || bSet.size !== normalized.browsers.length
+    || !normalized.browsers.every((b) => ENGINES.includes(b));
+  if (normalized.invalidArgs.length > 0 || !VALID_GATES.has(normalized.gate) || badBrowsers) {
+    const firstErr = normalized.invalidArgs[0]
+      ?? (!VALID_GATES.has(normalized.gate) ? { reason: "invalid_gate", gate: normalized.gate } : { reason: "invalid_browsers" });
+    const report = {
+      probe: "interactive_agent_human_surface",
+      mode: "browser",
+      ok: false,
+      passed: false,
+      browsers: normalized.browsers,
+      gate: normalized.gate,
+      ...firstErr,
+    };
+    if (!options.quiet) process.stderr.write(`${JSON.stringify(report)}\n`);
+    return { exitCode: 1, report, normalized };
+  }
   let startOffset = 0;
   if (normalized.resultsPath) {
     try {
@@ -463,10 +504,18 @@ function parseLastJsonLine(text) {
   return null;
 }
 
+function sqliteStubState(obj) {
+  if (!obj || !Object.hasOwn(obj, "sqlite_stubbed")) return "absent";
+  if (obj.sqlite_stubbed === false) return "false";
+  if (obj.sqlite_stubbed === true) return "true";
+  return "invalid";
+}
+
 export function validateFpsMetrics(raw, options = {}) {
   const requireLiveContract = options.requireLiveContract === true;
   const requireBrowser = options.requireBrowser === true;
   const browserDetected = options.browserDetected === true;
+  const allowSqliteStub = options.allowSqliteStub === true;
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
   }
@@ -539,14 +588,17 @@ export function validateFpsMetrics(raw, options = {}) {
   const meetsModeGates = !hasLiveFields || (raw.surface_mode === "real_browser_cdp"
     ? (raw.pixels_verified === true && raw.live_dom_verified === true && raw.cdp_errors === 0 && browserCountsOk)
     : (raw.pixels_verified === false && raw.live_dom_verified === false && raw.browser_available === false && httpCountsHonest));
+  const stubState = sqliteStubState(raw);
+  const sqliteStubRefused = stubState === "invalid" || (stubState === "true" && (requireBrowser || !allowSqliteStub));
   const passed = meetsFps && meetsServerFetchFps && meetsServerFetchP50 && meetsServerFetchP95
     && meetsEndToEndFps && meetsHeadlineHonest && meetsP50 && meetsP95
-    && meetsRequireBrowser && meetsDetectedBrowser && meetsModeGates && raw.passed === true;
+    && meetsRequireBrowser && meetsDetectedBrowser && meetsModeGates && !sqliteStubRefused && raw.passed === true;
   const normalized = passed ? raw : { ...raw, passed: false };
   let reason = "ok";
   if (!passed) {
     if (!meetsRequireBrowser) reason = "browser_required_but_unavailable";
     else if (!meetsDetectedBrowser) reason = "browser_present_but_fallback_used";
+    else if (sqliteStubRefused) reason = "fps_probe_sqlite_stubbed";
     else if (!meetsFps) reason = "fps_below_budget";
     else if (!meetsServerFetchFps) reason = "server_fetch_fps_below_budget";
     else if (!meetsServerFetchP50) reason = "server_fetch_p50_above_budget";
@@ -565,19 +617,28 @@ export function validateFpsMetrics(raw, options = {}) {
   };
 }
 
+function isEnvTrue(env, key) {
+  const v = String(env?.[key] ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
 export function runSurfaceFpsCheck(options = {}) {
+  const env = options.env ?? process.env;
+  const requireBrowser = options.requireBrowser === true || isEnvTrue(env, "RECURSION_UI_REQUIRE_BROWSER");
+  const allowSqliteStub = typeof options.allowSqliteStub === "boolean"
+    ? (options.allowSqliteStub && !requireBrowser)
+    : (!requireBrowser && String(env?.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1");
   if (typeof options.measureFps === "function") {
     return validateFpsMetrics(options.measureFps(), {
-      requireBrowser: options.requireBrowser === true,
+      requireBrowser,
       browserDetected: options.browserDetected === true,
+      allowSqliteStub,
     });
   }
   const fpsScript = options.fpsScript ?? MEASURE_FPS_SCRIPT;
   if (!fpsScript || !existsSync(fpsScript)) {
     return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
   }
-  const env = options.env ?? process.env;
-  const requireBrowser = options.requireBrowser === true;
   const browserDetected = typeof options.browserDetected === "boolean"
     ? options.browserDetected
     : detectHostBrowser(env);
@@ -601,6 +662,7 @@ export function runSurfaceFpsCheck(options = {}) {
     requireLiveContract: true,
     requireBrowser,
     browserDetected,
+    allowSqliteStub,
   });
   if (run.status !== 0 && checked.ok) {
     return {

@@ -137,7 +137,7 @@ def keyed_conditions(answer: Mapping) -> list[tuple[str, str, str]]:
             found.append((UNRECONCILED, f"run={run.get('run_id')}",
                           f"run={field(run.get('run_id'))} state={field(run.get('state'))} "
                           f"reason={field(reason)}: stop requested, cleanup not confirmed"))
-    if answer.get("reconciliation") == "unreconciled":
+    if "reconciliation" in answer and answer.get("reconciliation") != "reconciled":
         found.append((UNRECONCILED, "api", "API reports unreconciled state"))
     return found
 
@@ -152,21 +152,30 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
     """Read every run: ``run.list``, then ``run.list {"after": next_after}`` until a page has no ``next_after``.
 
     ``call`` is any ``call(method, params) -> dict`` (the in-process API, ``SocketAPI``). An answer with no
-    ``next_after`` is returned as it came, so a list that fits one page reads exactly as before. Otherwise
-    the pages are joined into one ``ok`` answer (the first page's other fields, ``stale`` if any page was
-    stale). A later page that is not ``ok`` is returned as it came: what was read before it is not shown
-    as the list. A cursor that is not the page's last run or does not move forward, a run listed twice,
-    or more than ``LIST_FOLLOW_MAX_PAGES`` pages answers ``list_incomplete`` with a ``detail``, never a
-    short list. Runs started during a walk whose id sorts before the cursor show on the next walk.
+    ``next_after`` is returned as it came unless it carries a non-``"reconciled"`` ``reconciliation`` value,
+    which is normalized to ``"unreconciled"`` so single-page and multi-page reads fail closed identically.
+    Otherwise the pages are joined into one ``ok`` answer (the first page's other fields, ``stale`` if any
+    page was stale, and ``reconciliation`` aggregated across every page so any unreconciled, unknown or
+    missing value surfaces as ``"unreconciled"`` whenever any page reports reconciliation). A later page that
+    is not ``ok`` is returned as it came: what was read before it is not shown as the list. A cursor that is
+    not the page's last run or does not move forward, a run listed twice, or more than
+    ``LIST_FOLLOW_MAX_PAGES`` pages answers ``list_incomplete`` with a ``detail``, never a short list. Runs
+    started during a walk whose id sorts before the cursor show on the next walk.
     """
 
     base = dict(params or {})
     answer = call("run.list", dict(base))
-    if not isinstance(answer, dict) or answer.get("code") != "ok" or "next_after" not in answer:
+    if not isinstance(answer, dict) or answer.get("code") != "ok":
+        return answer
+    if "next_after" not in answer:
+        if "reconciliation" in answer and answer.get("reconciliation") != "reconciled":
+            return {**answer, "reconciliation": "unreconciled"}
         return answer
     joined = {k: v for k, v in answer.items() if k != "next_after"}
     runs: list = []
     seen: set = set()
+    saw_reconciliation = False
+    all_reconciled = True
     cursor, pages = base.get("after"), 1
     while True:
         page = answer.get("runs")
@@ -182,8 +191,16 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
             runs.append(run)
         if answer.get("stale") is True:
             joined["stale"] = True
+        if "reconciliation" in answer:
+            saw_reconciliation = True
+            if answer.get("reconciliation") != "reconciled":
+                all_reconciled = False
+        else:
+            all_reconciled = False
         if "next_after" not in answer:
             joined["runs"] = runs
+            if saw_reconciliation:
+                joined["reconciliation"] = "reconciled" if all_reconciled else "unreconciled"
             return joined
         nxt = answer["next_after"]
         if (not page or not isinstance(nxt, str) or nxt != page[-1].get("run_id")

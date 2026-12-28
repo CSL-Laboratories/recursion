@@ -58,7 +58,7 @@ NONE = "none"
 PLUGIN_PREFIX = "plugin."
 # A plugin action is plugin.<plugin_id>.<command> in SPINE's names (schemas/control/v1/api.v1.json at #368's
 # pin 16dea486: $defs plugin_id and name). A plugin_id may hold dots; a command name holds none, so the last
-# dot separates them (review 1 of #404, R8).
+# dot separates them (review 1 of #404, R8). Keymaps also reserve host and dotted host.* plugin namespaces.
 PLUGIN_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
 PLUGIN_COMMAND = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 # Esc only cancels local UI: alone, and only to the cancel of its context (review 1 of #404, R1).
@@ -332,10 +332,14 @@ class Keymap:
         if action.startswith(PLUGIN_PREFIX):
             if not under_p:
                 return "plugin actions are bound only under <leader> p"
+            if context not in LEADER_CONTEXTS:
+                return f"plugin action {action!r} is not available in {context}"
             plugin_id, _, command = action[len(PLUGIN_PREFIX):].rpartition(".")
-            if not (PLUGIN_ID.fullmatch(plugin_id) and plugin_id != "host" and PLUGIN_COMMAND.fullmatch(command)):
+            first_segment = plugin_id.partition(".")[0]
+            if not (PLUGIN_ID.fullmatch(plugin_id) and first_segment != "host"
+                    and PLUGIN_COMMAND.fullmatch(command)):
                 return (f"plugin action {action!r} must be plugin.<plugin>.<command> in SPINE's names "
-                        f"(api.v1 plugin_id and name)")
+                        f"(api.v1 plugin_id and name; host and host.* are reserved in keymaps)")
             return self._key_refusal(context, seq)
         if under_p:
             return "<leader> p is kept for plugin actions"

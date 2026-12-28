@@ -41,14 +41,17 @@ export function safeField(value) {
   return typeof value === "string" && CLEAN_FIELD_RE.test(value) ? value : field(value);
 }
 
-// Share the display parser's escape states and MAX_SEQ cap. Copy drops sequences
-// silently and keeps formatting such as Makefile tabs and emoji joiners.
-const CLIPBOARD_CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u;
+// Share the display parser's escape states, MAX_SEQ cap, and isMarked classifier.
+// Copy strips every display-marked code point plus Mongolian free variation selectors
+// (U+180B..U+180D, U+180F) silently, keeping only tab, LF, ZWJ, and U+FE0E/U+FE0F
+// from the marked set so formatting such as Makefile tabs and emoji ZWJ joiners survive.
+const CLIPBOARD_KEEP = new Set([0x09, 0x0a, 0x200d, 0xfe0e, 0xfe0f]);
+const CLIPBOARD_EXTRA_STRIP = new Set([0x180b, 0x180c, 0x180d, 0x180f]);
 class ClipboardSanitizer extends OutputSanitizer {
   ground(o, ch, out) {
     if (o === ESC || o === 0x9b || C1_STRING.has(o)) return super.ground(o, ch, out);
-    // Discard CR even before LF, which passes through. The Unicode flag keeps surrogate pairs intact.
-    if (!CLIPBOARD_CONTROL.test(ch)) out.push(ch);
+    // Discard CR even before LF, which passes through.
+    if (CLIPBOARD_KEEP.has(o) || (!isMarked(o, ch) && !CLIPBOARD_EXTRA_STRIP.has(o))) out.push(ch);
   }
 
   end() {

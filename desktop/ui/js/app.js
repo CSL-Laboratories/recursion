@@ -8,7 +8,7 @@
 import { ActionError, HELD, makeActions, makeSupervisoryActions, toWorkspaceSupervisoryDispatch } from "./actions.js";
 import { listAllRuns } from "./model.js";
 import { field } from "./sanitize.js";
-import { createSupervisoryState, renderSupervisoryView } from "./supervisory.js";
+import { createSupervisoryState, renderSupervisoryView, RUNG_NAMES } from "./supervisory.js";
 import { inertTransport, RefusedHere, send } from "./transport.js";
 import {
   renderApproval, renderApprovalList, renderConditions, renderPlugins, renderRoutes, renderRuns, renderSession,
@@ -21,6 +21,41 @@ export function buildAction(actions, supervisoryActions, action, input) {
     if (Object.hasOwn(supervisoryActions, action)) return supervisoryActions[action](input);
   }
   throw new ActionError("unknown action");
+}
+
+export function applySupervisorySnapshot(target, snapshot) {
+  const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  if (!snapshot || typeof snapshot !== "object" || !own(snapshot, "code") || snapshot.code !== "ok") return;
+  if (!own(snapshot, "rung")) return;
+  const rung = snapshot.rung;
+  if (!rung || typeof rung !== "object" || Array.isArray(rung)) return;
+  if (own(rung, "rung") && typeof rung.rung === "string" && RUNG_NAMES.includes(rung.rung)) {
+    target.rung = rung.rung;
+  }
+  if (own(rung, "pinned") && typeof rung.pinned === "boolean") {
+    target.pinned = rung.pinned;
+  }
+  if (own(rung, "n_agents") && typeof rung.n_agents === "number" && Number.isInteger(rung.n_agents) && rung.n_agents >= 0) {
+    target.n_agents = rung.n_agents;
+  }
+  if (own(rung, "visible_nodes") && typeof rung.visible_nodes === "number" && Number.isInteger(rung.visible_nodes) && rung.visible_nodes >= 0) {
+    target.visible_nodes = rung.visible_nodes;
+  }
+  if (own(rung, "alarm_rate_per_hr") && typeof rung.alarm_rate_per_hr === "number"
+      && Number.isFinite(rung.alarm_rate_per_hr) && rung.alarm_rate_per_hr >= 0) {
+    target.alarm_rate_per_hr = rung.alarm_rate_per_hr;
+  }
+  if (own(rung, "escalations_per_agent_hr") && typeof rung.escalations_per_agent_hr === "number"
+      && Number.isFinite(rung.escalations_per_agent_hr) && rung.escalations_per_agent_hr >= 0) {
+    target.escalations_per_agent_hr = rung.escalations_per_agent_hr;
+  }
+  if (own(rung, "telemetryRung") && typeof rung.telemetryRung === "string" && RUNG_NAMES.includes(rung.telemetryRung)) {
+    target.telemetryRung = rung.telemetryRung;
+  }
+  if (own(snapshot, "stories") && Array.isArray(snapshot.stories)) {
+    target.stories = snapshot.stories;
+  }
+  if (!target.pinned) target.telemetryRung = target.rung;
 }
 
 export function startWindow(doc, transport, actions = makeActions(), initialSupervisory = {}) {
@@ -286,10 +321,7 @@ export function startWindow(doc, transport, actions = makeActions(), initialSupe
     if (dispatch) {
       const snapshot = await dispatch({ op: "supervisory.snapshot", params: {} });
       if (!current("supervisory", ticket)) return;
-      if (snapshot?.code === "ok" && snapshot.rung) {
-        Object.assign(supervisory, snapshot.rung, { stories: snapshot.stories });
-        if (!supervisory.pinned) supervisory.telemetryRung = supervisory.rung;
-      }
+      applySupervisorySnapshot(supervisory, snapshot);
     }
     stopPlayer = renderSupervisoryView(doc, $("supervisory-root"), supervisory, {
       async onJump(story, changed) {

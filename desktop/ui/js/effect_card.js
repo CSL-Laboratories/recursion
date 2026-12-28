@@ -2,6 +2,9 @@ import { sanitize } from "./sanitize.js";
 import { assertNoBannedCardFields, elements, NARRATION_LABEL, renderGainCostOptions, validateGainCostOptions } from "./supervisory.js";
 
 const nowMs = () => Date.now();
+const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const APPROVABLE_STATES = Object.freeze(["READY", "ARMED"]);
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function invalidNarration(model, restricted) {
   if (model.card_digest_mismatch || model.narration_substituted || model.narration_replaces_card || model.narration_replaces_options ||
@@ -26,7 +29,8 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   if (typeof rootEl.replaceChildren === "function") rootEl.replaceChildren();
   else while (rootEl.firstChild) rootEl.removeChild(rootEl.firstChild);
   assertNoBannedCardFields(model, callbacks.onPlaneB);
-  const { add, button, table } = elements(document, (value) => sanitize(String(value)));
+  const doc = rootEl.ownerDocument ?? document;
+  const { add, button, table } = elements(doc, (value) => sanitize(String(value)));
   const element = (parent, tag, text) => add(parent, tag, "", text);
   function metadata(parent, pairs) {
     const list = element(parent, "dl");
@@ -35,25 +39,39 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
       add(list, "dd", "text", value);
     }
   }
-  const { gate, target, binding, card_digest, story_id, card_id, decision_id, options = [] } = model;
+  const { gate, target, binding, story_id, card_id, decision_id, options = [] } = model;
   if (!Array.isArray(options) || options.length) validateGainCostOptions(options, callbacks.onPlaneB);
   const kind = typeof gate === "string" ? gate : gate?.kind;
   const restricted = [kind, model.gate_kind].map((value) => typeof value === "string" && value.trim().toLowerCase())
     .find((value) => value === "security" || value === "merge");
-  const prose = model.prose ?? model.prose_state ?? model.narration;
+  const prose = hasOwn(model, "prose") ? model.prose
+    : hasOwn(model, "prose_state") ? model.prose_state
+    : hasOwn(model, "narration") ? model.narration : undefined;
+  const rawCardDigest = hasOwn(model, "card_digest") ? model.card_digest : "";
+  const rawParamsDigest = hasOwn(model, "params_digest") ? model.params_digest : "";
+  const digestsValid = typeof rawCardDigest === "string" && SHA256_DIGEST.test(rawCardDigest)
+    && typeof rawParamsDigest === "string" && SHA256_DIGEST.test(rawParamsDigest);
+  const digests = {
+    card_digest: typeof rawCardDigest === "string" ? rawCardDigest : "",
+    params_digest: typeof rawParamsDigest === "string" ? rawParamsDigest : "",
+  };
   const forged = invalidNarration(model, restricted);
-  if (forged) callbacks.onPlaneB?.({ code: "E_EFFECT_CARD_NARRATION_FORGED", card_digest });
-  const hem05State = model.hem05_state || "READY";
+  if (forged) callbacks.onPlaneB?.({ code: "E_EFFECT_CARD_NARRATION_FORGED", card_digest: digests.card_digest });
+  if (!digestsValid) callbacks.onPlaneB?.({ code: "E_CARD_DIGEST_MISMATCH", card_digest: digests.card_digest });
+  const rawHem05 = hasOwn(model, "hem05_state") ? model.hem05_state : ("hem05_state" in model ? "" : "READY");
+  const hem05State = typeof rawHem05 === "string" ? rawHem05 : "";
+  const allowImmediate = APPROVABLE_STATES.includes(hem05State);
+  const isReread = hem05State === "REREAD";
+  const hem05Blocked = !allowImmediate && !isReread;
   let visibleAtMs, rereadScrolled = false, rereadSuffix = "";
-  const digests = { card_digest: String(card_digest || ""), params_digest: String(model.params_digest || "") };
-  const suffix = digests.params_digest.slice(-6);
-  const blocked = forged || hem05State === "COOLDOWN";
+  const suffix = digestsValid ? digests.params_digest.slice(-6) : "";
+  const blocked = forged || !digestsValid || hem05Blocked;
   function updateApproval() {
-    approve.disabled = blocked || (hem05State === "REREAD" &&
+    approve.disabled = blocked || (isReread &&
       !(rereadScrolled && /^[0-9a-f]{6}$/.test(rereadSuffix) && rereadSuffix === suffix));
   }
 
-  const card = document.createElement("article"), header = element(card, "header");
+  const card = doc.createElement("article"), header = element(card, "header");
   element(header, "h2", model.action);
   element(header, "p", (restricted ?? kind ?? model.gate_kind) + " / " + (gate?.risk ?? "unknown") + " risk / " +
     (model.reversible ? "Reversible" : "Irreversible"));
@@ -64,10 +82,10 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   params.tabIndex = 0;
   Object.assign(params.style, { overflow: "auto", maxHeight: "16rem" });
   table(params, "Parameters", ["Name", "Canonical value"], model.params_rows);
-  metadata(card, [["Parameter digest", model.params_digest]]);
-  if (options.length) renderGainCostOptions(document, card, options);
+  metadata(card, [["Parameter digest", digests.params_digest]]);
+  if (options.length) renderGainCostOptions(doc, card, options);
 
-  if (hem05State === "REREAD") {
+  if (isReread) {
     const markEnd = () => {
       if (params.clientHeight > 0 && params.scrollHeight > 0 &&
           params.scrollTop + params.clientHeight >= params.scrollHeight - 1) rereadScrolled = true;
@@ -91,7 +109,7 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
     (model.plan_assumptions ?? []).map(item => fields.map(key =>
       key === "expected" ? JSON.stringify(item[key]) : item[key])));
   metadata(card, [["Session", binding.session_id], ["Branch", binding.branch_id], ["Epoch", binding.epoch_id],
-    ["Verdict binding", binding.verdict_binding_digest], ["Card digest", card_digest]]);
+    ["Verdict binding", binding.verdict_binding_digest], ["Card digest", digests.card_digest]]);
 
   if (!forged && !restricted && prose && prose.policy !== "redacted") {
     const section = element(card, "section");
@@ -103,7 +121,7 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
       toggle.setAttribute("aria-expanded", String(!lines.hidden));
       if (!lines.hidden) {
         visibleAtMs = nowMs();
-        if (typeof callbacks.onProseExpand === "function") callbacks.onProseExpand(card_digest);
+        if (typeof callbacks.onProseExpand === "function") callbacks.onProseExpand(digests.card_digest);
       }
     });
     toggle.setAttribute("aria-expanded", "false");
@@ -113,8 +131,10 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   }
 
   if (forged) element(card, "p", "Unexpected narration for this gate. Approval is disabled.");
+  if (!digestsValid) element(card, "p", "Card or parameter digest is invalid. Approval is disabled.");
   if (model.narration_conflict) element(card, "p", "Agent text conflicts with the requested action.");
   if (hem05State === "COOLDOWN") element(card, "p", "Approval is paused. You can still deny this request.");
+  else if (hem05Blocked) element(card, "p", "Approval is unavailable for this gate state. You can still deny this request.");
 
   function decide(decision) {
     if (typeof callbacks.onDecision !== "function") return;

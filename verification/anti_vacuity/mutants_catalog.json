@@ -38,7 +38,7 @@
     "tlc": ["java", "-XX:+UseParallelGC", "-Djava.io.tmpdir={scratch}", "-cp", "{tla_jar}", "tlc2.TLC", "-workers", "auto", "-metadir", "{scratch}/tlc-states", "-cleanup", "LeaseCommitPoint"]
   },
   "surface_digests": {
-    "verification/anti_vacuity/surface_a_anticheat.py": "93f6a67ba86ca97675d9793b7f8fd091a0c29fdc934305eb060351e8085ea938",
+    "verification/anti_vacuity/surface_a_anticheat.py": "3be496728aeb07717b55f5f9426cf4a7718c8a5378107fa122c7bc975b6aaab4",
     "verification/anti_vacuity/surface_b_ast_binder.py": "7edc51ebfd2ad21fd475a42cc777cd7df43e68b4d9ca30d1f5f311a4413b3e32",
     "verification/anti_vacuity/surface_c_mutation_gate.py": "855dbe49c11c5dfd6d2462b70a719b4c1ef1482376bb9e253948a0048130c0a9",
     "verification/tla/specular_trace_driver.py": "12aaf91419d6e23d6cbcc63720404fe3fcbc1be2a1216252506f6264ac7bb106"

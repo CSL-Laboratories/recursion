@@ -275,10 +275,10 @@ def _uncond_calls(body):
             if "{" in lm[1]: return True, chunk, True
             shadow.update(re.findall(r"\b(?:r#)?([A-Za-z_]\w*)", re.sub(r":[^,)=]+", "", lm[1])))
         if not had:
-            if cut := re.search(r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", work):
-                work = work[:cut.start()]
             while mm := re.search(r"\b(?:r#)?\w+\s*!\s*[(\[{]", work):
-                work = work[:mm.start()] + " " + work[_end(work, mm.end() - 1):]
+                try: work = work[:mm.start()] + " " + work[_end(work, mm.end() - 1):]
+                except ValueError: work = work[:mm.start()]
+            if cut := re.search(r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", work): work = work[:cut.start()]
             calls.update(set(re.findall(r"(?<![.\w:])(?:self\s*::\s*)?(?:r#)?(\w+)\s*(?:::\s*<[^>]+>\s*)?\(", work)) - shadow)
         return stopped, chunk, had
     while i < n:

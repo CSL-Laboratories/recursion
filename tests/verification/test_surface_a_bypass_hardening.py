@@ -202,6 +202,12 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
             ("witness_param", "proof fn witness_bad(x: int) { lemma_ok(x, x + 1); }\n"),
             ("generic_fn_param", "proof fn witness_bad<F: Fn()>(x: F) { lemma_ok(1, 2); }\n"),
             ("generic_arrow_param", "proof fn witness_bad<F: Fn(u64) -> u64>(x: F) { lemma_ok(1, 2); }\n"),
+            ("flag_and_call", "proof fn witness_dead() { let _ = flag && lemma_ok(1, 2); }\n"),
+            ("flag_or_call", "proof fn witness_dead() { let _ = flag || lemma_ok(1, 2); }\n"),
+            ("macro_and_shortcircuit", "proof fn witness_dead() { let _ = seq![true && true].is_empty() && lemma_ok(1, 2); }\n"),
+            ("macro_or_shortcircuit", "proof fn witness_dead() { let _ = flag || seq![a && b].is_empty() || lemma_ok(1, 2); }\n"),
+            ("macro_return_arg", "proof fn witness_dead() { let _ = foo!(return); lemma_ok(1, 2); }\n"),
+            ("macro_panic_arg", "proof fn witness_dead() { let _ = foo!(panic!(\"x\")); lemma_ok(1, 2); }\n"),
         )
         for label, witness in bad_witnesses:
             with self.subTest(case=label):
@@ -209,6 +215,19 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
                 errors = a.check_a6_requires_witness([path])
                 self.assertTrue(errors, f"expected E_AV_VACUOUS_PRE for {label}")
                 self.assertTrue(all(v.code == "E_AV_VACUOUS_PRE" for v in errors), errors)
+
+        good_macro_witnesses = (
+            ("seq_and", "proof fn witness_ok() { let s = seq![true && true]; lemma_ok(1, 2); }\n"),
+            ("vec_or", "proof fn witness_ok() { let s = vec![a || b]; lemma_ok(1, 2); }\n"),
+            ("format_and", "proof fn witness_ok() { let _ = format!(\"x\", a && b); lemma_ok(1, 2); }\n"),
+            ("nested_macro_tuple", "proof fn witness_ok() { let _ = (seq![(a && b) || c], lemma_ok(1, 2)); }\n"),
+            ("macro_if_block", "proof fn witness_ok() { let _ = my_mac!(if true { 1 } else { 2 }); lemma_ok(1, 2); }\n"),
+            ("assert_by_seq_and", "proof fn witness_ok() { assert(seq![true && true].len() == 1) by { lemma_ok(1, 2); } }\n"),
+        )
+        for label, witness in good_macro_witnesses:
+            with self.subTest(good_macro=label):
+                path = self.write(f"{label}.rs", lemma + witness)
+                self.assertEqual(a.check_a6_requires_witness([path]), [])
 
         relay_dead = lemma + "proof fn relay() { if false { lemma_ok(1, 2); } }\nproof fn witness_ok() { relay(); }\n"
         errors = a.check_a6_requires_witness([self.write("relay_dead.rs", relay_dead)])

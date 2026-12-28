@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -80,9 +81,20 @@ def read_json(path: Path) -> Any:
     def no_constants(name):
         raise ConformanceError(f"{path}: {name} is not JSON")
 
+    def finite_float(token):
+        # parse_constant does not see overflow from an ordinary exponent.
+        value = float(token)
+        if not math.isfinite(value):
+            raise ConformanceError(f"{path}: number outside the finite range")
+        return value
+
     try:
         return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates,
-                          parse_constant=no_constants)
+                          parse_constant=no_constants, parse_float=finite_float)
+    except OSError as exc:
+        raise ConformanceError(f"{path}: cannot read JSON ({type(exc).__name__})") from None
+    except RecursionError:
+        raise ConformanceError(f"{path}: JSON nesting too deep") from None
     except ValueError as exc:
         raise ConformanceError(f"{path}: {exc}") from None
 
@@ -140,7 +152,7 @@ class SchemaSet:
 
 def location_of(error) -> str:
     """Where in the fixture an error is, as a JSON Pointer ('' for the whole value)."""
-    return "".join(f"/{part}" for part in error.absolute_path)
+    return rules._pointer(error.absolute_path)
 
 
 def error_objects(validator: Draft202012Validator, instance: Any) -> list:
@@ -222,7 +234,7 @@ def rules_of(schemas: SchemaSet) -> list[Rule]:
             found.append(Rule("const", file, pointer, schema))
         for key in ("properties", "$defs", "patternProperties", "dependentSchemas"):
             for name, sub in (schema.get(key) or {}).items():
-                walk(sub, file, f"{pointer}/{key}/{name}")
+                walk(sub, file, pointer + rules._pointer((key, name)))
         for key in ("items", "additionalProperties", "propertyNames", "contains", "then", "else"):
             walk(schema.get(key), file, f"{pointer}/{key}")
         for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
@@ -527,8 +539,8 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
             else:
                 request = step["request"]
                 answer = model.call(step["principal"], request["method"], request["params"], step["at"])
-                if answer != step["answer"]:
-                    return f"step {number}: the rule answers {answer}, the vector says {step['answer']}"
+                if _exact(answer) != _exact(step["answer"]):
+                    return f"step {number}: the answer differs from the vector's"
                 misfit = _misfit(schemas, "methods.v1.json#/$defs/exchange", dict(request, answer=answer))
                 if misfit:
                     return f"step {number}: the call and its answer do not fit the method table: {misfit}"
@@ -547,10 +559,21 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
         return None
     if rule == "transcript.projection":
         # A log from its first event, and the lines of its transcript: where a line is not what its event says.
+        position = 0
         for number, event in enumerate(vector["events"], 1):
             misfit = _misfit(schemas, "event.v1.json", event)
             if misfit:
                 return f"event {number} does not fit event.v1: {misfit}"
+            if event["session_id"] != vector["events"][0]["session_id"]:
+                return f"event {number} belongs to a different log"
+            first = event["seq"]
+            if event["type"] == "replay.gap":
+                if rules.gap_problem(event):
+                    return f"event {number} is not a valid replay gap"
+                first = event["payload"]["from"]
+            if first != position + 1:
+                return f"event {number} does not continue the log at position {position + 1}"
+            position = event["seq"]
         for number, line in enumerate(vector["lines"], 1):
             misfit = _misfit(schemas, "transcript.line.v1.json", line)
             if misfit:
@@ -620,12 +643,17 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
         if vector["source"] == "run":
             misfit = _misfit(schemas, "run.view.v1.json", vector["view"])
             wanted = None if misfit else rules.task_of_run(vector["view"], vector["events"], vector["pending_approval_ids"])
-        else:
+        elif vector["source"] == "turn":
             misfit = _misfit(schemas, "session.v1.json", vector["session"])
             wanted = None if misfit else rules.task_of_turn(vector["session"], vector["turn_id"], vector["events"],
                                                             vector["pending_approval_ids"])
+        else:
+            return "the task source must be a run or a turn"
         if misfit:
             return f"the source record does not fit its schema: {misfit}"
+        log_id = wanted["session_id"] or "run:" + wanted["run_id"]
+        if any(event["session_id"] != log_id for event in vector["events"]):
+            return "the task history includes an event from a different log"
         found = rules.task_problems(wanted, vector["task"])
         return None if found == vector["expect"] else f"the rule finds {found}, the vector says {vector['expect']}"
     if rule == "start.intent":
@@ -637,7 +665,7 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
         preimage = rules.start_intent_text(request, declared) if key is not None and declared is not None else None
         if preimage != expect["preimage"]:
             return f"the preimage is {preimage!r}, the vector says {expect['preimage']!r}"
-        if key != expect["start_key"]:
+        if not rules._same(key, expect["start_key"]):
             return f"the start_key is {key}, the vector says {expect['start_key']}"
         if key is not None:
             misfit = _misfit(schemas, "run.record.v1.json#/$defs/start_key", key)
@@ -657,8 +685,16 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
         misfit = _misfit(schemas, "common.v1.json#/$defs/cursor", vector["cursor"])
         if misfit:
             return f"the cursor does not fit common.v1's: {misfit}"
-        answer = rules.cursor_answer(vector["cursor"], vector["log"], vector["epoch"])
-        return None if answer == vector["expect"] else f"the rule answers {answer}, the vector says {vector['expect']}"
+        log = vector["log"]
+        if log is not None and not isinstance(log, dict):
+            return "the log must be an object or null"
+        # The daemon's last position has the same bounds as a client's cursor.
+        current = dict(vector["cursor"], epoch=vector["epoch"], seq=0 if log is None else log.get("high_water"))
+        misfit = _misfit(schemas, "common.v1.json#/$defs/cursor", current)
+        if misfit:
+            return f"invalid daemon epoch or log high-water mark: {misfit}"
+        answer = rules.cursor_answer(vector["cursor"], log, vector["epoch"])
+        return None if rules._same(answer, vector["expect"]) else f"the rule answers {answer}, the vector says {vector['expect']}"
     if rule == "event.page":
         # The request a read was made with and the page it was answered: where the page is not the answer to
         # that request (another projection than the one asked for), or not the continuation of its cursor.
@@ -668,6 +704,8 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
         misfit = _misfit(schemas, "methods.v1.json#/$defs/exchange", exchange)
         if misfit:
             return f"the request and its page do not fit the method table: {misfit}"
+        if vector["method"] not in ("events.read", "events.follow") or vector["page"]["code"] != "ok":
+            return "an event page requires a successful events.read or events.follow answer"
         if "raw" in vector:
             asked_raw = dict(vector["params"], projection="raw")
             misfit = _misfit(schemas, "methods.v1.json#/$defs/exchange", dict(exchange, params=asked_raw, answer=vector["raw"]))

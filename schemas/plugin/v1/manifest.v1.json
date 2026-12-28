@@ -36,7 +36,12 @@
     "network_destinations": {
       "type": "array",
       "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)+(:[0-9]{1,5})?$", "not": {"pattern": "[\\r\\n]"}}
+      "items": {
+        "description": "A lower-case host of at most 253 characters. Each label has 1 to 63 characters and the last starts with a letter. An optional port is 1 to 65535 without leading zeros.",
+        "type": "string",
+        "pattern": "^(?=[^:]{1,253}(?::|$))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$",
+        "not": {"pattern": "[\\r\\n]"}
+      }
     },
     "credential_refs": {
       "description": "Names of credentials the plugin asks to use. A name, never a credential.",
@@ -57,7 +62,19 @@
       "type": "object",
       "minProperties": 1,
       "maxProperties": 4096,
-      "propertyNames": {"pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$", "maxLength": 512, "not": {"pattern": "[\\r\\n]"}},
+      "propertyNames": {
+        "description": "Segments are at most 255 characters. A segment cannot end in a dot or name a Windows device. The package reserves manifest.json and manifest.sig at its root.",
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}(?:/[A-Za-z0-9_][A-Za-z0-9_.-]{0,254})*$",
+        "maxLength": 512,
+        "not": {
+          "anyOf": [
+            {"pattern": "[\\r\\n]"},
+            {"pattern": "\\.(?:/|$)"},
+            {"pattern": "(?:^|/)(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|/|$)"},
+            {"pattern": "^[Mm][Aa][Nn][Ii][Ff][Ee][Ss][Tt]\\.(?:[Jj][Ss][Oo][Nn]|[Ss][Ii][Gg])(?:/|$)"}
+          ]
+        }
+      },
       "additionalProperties": {"$ref": "#/$defs/sha256"}
     }
   },

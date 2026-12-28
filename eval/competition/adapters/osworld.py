@@ -48,6 +48,6 @@ class OsWorldFixture(FixtureAdapter):
             return False
         try:
             state = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return False
         return isinstance(state, dict) and all(state.get(key) == value for key, value in sorted(expected.items()))

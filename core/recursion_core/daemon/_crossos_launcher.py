@@ -27,6 +27,7 @@ from ._in_process_launcher import _prepare_in_process_context
 from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SEND_TIMEOUT_S, _current, refused
 
 _EOF = object()
+_NO_LINE = object()
 _STDIN_CHUNK = 16384
 
 
@@ -150,27 +151,34 @@ class CrossOSEngineProcess:
     def read_line(self, timeout_s):
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
-            limit = self._check_stderr()
-            if limit is not None:
-                raise limit
-            if self._eof.is_set() and self._lines.empty():
-                return None
-            remaining = deadline - time.monotonic()
-            slice_s = max(0.0, min(remaining, 0.05))
             try:
-                item = self._lines.get(timeout=slice_s)
+                item = self._lines.get_nowait()
             except queue.Empty:
+                # Only a blocking wait needs a second check before it starts.
                 limit = self._check_stderr()
                 if limit is not None:
-                    raise limit
-                if self._eof.is_set():
+                    raise OutputLimit(limit.stream, limit.limit, limit.size) from None
+                if self._eof.is_set() and self._lines.empty():
                     return None
+                remaining = deadline - time.monotonic()
+                try:
+                    item = self._lines.get(timeout=max(0.0, min(remaining, 0.05)))
+                except queue.Empty:
+                    item = _NO_LINE
+            limit = self._check_stderr()
+            if limit is not None:
+                # Raising the stored exception would retain and share each reader's traceback.
+                raise OutputLimit(limit.stream, limit.limit, limit.size)
+            if item is _NO_LINE:
+                if self._eof.is_set():
+                    # The producer queues its last line before publishing EOF. It
+                    # may have done both just as our timed wait expired.
+                    if self._lines.empty():
+                        return None
+                    continue
                 if time.monotonic() >= deadline:
                     raise ReadTimeout() from None
                 continue
-            limit = self._check_stderr()
-            if limit is not None:
-                raise limit
             if item is _EOF:
                 return None
             if isinstance(item, Exception):

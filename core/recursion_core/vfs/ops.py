@@ -641,7 +641,7 @@ def search(target, pattern, *, prefix=names.ROOT, ignore_case=False, max_bytes=S
 
 # -- apply_patch ---------------------------------------------------------------------------------------------
 
-_HUNK = re.compile(rb"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+_HUNK = re.compile(rb"@@ -([0-9]{1,19})(?:,([0-9]{1,19}))? \+([0-9]{1,19})(?:,([0-9]{1,19}))? @@")
 _NO_NEWLINE = b"\\ No newline at end of file"
 
 
@@ -708,9 +708,7 @@ def parse_patch(patch) -> tuple:
             found = _HUNK.match(lines[i])
             if not found:
                 raise VfsError("bad_patch", "line %d is not a hunk header" % (i + 1))
-            a, b, c, d = found.groups()
-            old_start, old_count = int(a), 1 if b is None else int(b)
-            new_start, new_count = int(c), 1 if d is None else int(d)
+            old_start, old_count, new_start, new_count = map(int, found.groups(b"1"))
             i += 1
             old, new = [], []
             while i < len(lines) and (len(old) < old_count or len(new) < new_count):
@@ -766,6 +764,8 @@ def _apply_hunks(name: str, data: bytes, hunks) -> bytes:
         out.extend(hunk.new)
         upto = start + hunk.old_count
     out.extend(lines[upto:])
+    if any(not out[i].endswith(b"\n") for i in range(len(out) - 1)):
+        raise VfsError("bad_patch", "%s: only the final line may lack a newline" % name)
     return b"".join(out)
 
 

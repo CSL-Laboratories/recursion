@@ -249,6 +249,8 @@ class ApprovalGate:
                  authenticate: Callable[[object], str | None], clock: Callable[[], int],
                  ttl_seconds: int = APPROVAL_DEADLINE_SECONDS, max_retained: int = TOMBSTONES_KEPT, *,
                  store=None, stall_seconds: int | None = STALL_SECONDS, declare_tables: bool = True) -> None:
+        if type(ttl_seconds) is not int or ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be a positive int")
         if type(max_retained) is not int or max_retained < 1:
             raise ValueError("max_retained must be a positive int")
         if stall_seconds is not None and (type(stall_seconds) is not int or stall_seconds < _STALL_SECONDS_LEAST):
@@ -339,6 +341,7 @@ class ApprovalGate:
 
     def request(self, effect: dict) -> tuple[str, str]:
         raw = check_effect(effect)
+        effect = parse(raw)  # Both storage paths use only the value bound to the drawn bytes.
         digest = hashlib.sha256(raw).hexdigest()
         if self._store is not None:
             return self._request_kept(effect, raw, digest)

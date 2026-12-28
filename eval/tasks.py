@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import tarfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -219,8 +220,12 @@ def _meta(task_id_hint: str, meta: dict) -> dict:
         raise TaskError(f"{task_id}: solution_deletes must be a list of file names")
     for key in ("timeout_s", "grading_timeout_s"):
         value = meta.get(key)
-        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TaskError(f"{task_id}: {key} must be a positive number")
+        if not 0 < value <= threading.TIMEOUT_MAX:
+            raise TaskError(f"{task_id}: {key} must be a finite positive number at most {threading.TIMEOUT_MAX}")
     return meta
 
 

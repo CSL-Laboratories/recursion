@@ -1526,8 +1526,8 @@ _TMP_LOCK = threading.Lock()
 
 def _tmp_bases() -> list[str]:
     """Where a route temp root may be made: the process temp dir, then /tmp. Each is checked before use."""
-
-    return [tempfile.gettempdir(), "/tmp"]
+    try: return [tempfile.gettempdir(), "/tmp"]
+    except OSError: return ["/tmp"]
 
 
 def _private_parent(path: str) -> bool:

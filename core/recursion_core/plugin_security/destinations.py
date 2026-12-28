@@ -170,8 +170,15 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise TypeError("granted and addresses are lists of strings")
 
     asked = _split(destination)
-    if asked is None or asked not in {_split(g) for g in granted} - {None}:
+    # The grammar permits one spelling per port (no leading zeros). For
+    # 443 only, either spelling of the validated host grants the same pair.
+    if asked is None:
         raise Refused("destination_not_granted")
+    if destination not in granted:
+        host, port = asked
+        alternate = host if destination != host else f"{host}:{_DEFAULT_PORT}"
+        if port != _DEFAULT_PORT or alternate not in granted:
+            raise Refused("destination_not_granted")
     if reserved.host_reserved(destination):
         raise Refused("destination_reserved")
     if not addresses:

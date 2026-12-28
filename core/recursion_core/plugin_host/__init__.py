@@ -340,7 +340,13 @@ def _signal_descriptors(unreadable=None):
     whoever shares it (the starter, the other end of a pipe) may have set it; a walled process that sets the
     asynchronous flag on such a descriptor makes the kernel signal that owner when the descriptor is ready."""
     import errno
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        if unreadable is None:
+            return ["unknown"]
+        unreadable.append("unknown")
+        return []
     import struct
 
     found, cannot = [], []
@@ -656,7 +662,8 @@ _NESTED = ("core requests do not nest: an earlier core request of this plugin is
 
 
 class _Program:
-    def __init__(self, channel, probe, wall=(None, "wall_not_applied")):
+    def __init__(self, channel, probe, wall=(None, "wall_not_applied"), *, ring_options=None):
+        self._ring_options, self._ring_bridge = ring_options, None
         self._channel, self._probe = channel, probe
         self._wall_record, refused = wall
         self._wall_missing = _wall_missing(self._wall_record, refused)
@@ -688,6 +695,17 @@ class _Program:
         daemon's hello and while a core request waits: the host then sends nothing more (its own
         hello is already out), reads no later frame and returns, so nothing after a bye is taken.
         """
+        if self._ring_options is None and self._ring_bridge is None:
+            return self._serve()
+        from . import _ring_host_bridge
+        try:
+            if self._ring_bridge is None:
+                _ring_host_bridge.attach(self, **{"fallback_to_pipe": True, **self._ring_options})
+            return self._serve()
+        finally:
+            _ring_host_bridge.detach(self)
+
+    def _serve(self):
         hello = {"type": "hello", "channel": hc.CHANNEL}
         if type(self._wall_record) is dict:
             hello["wall"] = self._wall_record

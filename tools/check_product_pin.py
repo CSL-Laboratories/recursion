@@ -98,7 +98,7 @@ def vault_errors(pin: dict, vault: Path) -> list[str]:
     spec = f"{pin['commit']}:{pin['path']}"
     try:
         blob = subprocess.run(
-            ["git", "-C", str(vault), "show", spec],
+            ["git", "-C", str(vault), "cat-file", "blob", spec],
             check=True,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,

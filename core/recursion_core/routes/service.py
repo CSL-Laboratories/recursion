@@ -84,30 +84,34 @@ class RouteService:
         if not admit["admitted"]:
             denied = c.result(rid, admit["code"], detail=admit["key"], retry_at=admit["retry_at"])
             return self._finish_handle(req, limits, deadline_at, denied), None
+        # Record in finally so even an interrupt releases the probe before propagating.
+        early_res = exec_fn = None
         try:
             early_res, exec_fn, abort_fn = prep_fn(req, deadline_at)
-        except BaseException:
-            self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
-            raise
-        if early_res is not None or exec_fn is None:
-            res = early_res if early_res is not None else c.result(rid, c.ENGINE_ERROR, detail="prepare_failed")
-            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
-            return self._finish_handle(req, limits, deadline_at, res), None
+        except Exception:
+            pass
+        finally:
+            if early_res is None and exec_fn is None:
+                early_res = c.result(rid, c.ENGINE_ERROR, detail="prepare_failed")
+            if early_res is not None:
+                early_res["breaker_effect"] = self._breaker.record(connection, model, tenant, early_res, admit["probe"])
+        if early_res is not None:
+            return self._finish_handle(req, limits, deadline_at, early_res), None
 
         def _complete(*, abort: bool = False) -> dict:
-            if abort:
-                try:
+            res = None
+            try:
+                if abort:
                     if callable(abort_fn):
                         abort_fn()
-                finally:
-                    self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
-                return c.result(rid, c.ENGINE_ERROR, detail="worker_start_failed")
-            try:
-                res = exec_fn()
-            except BaseException:
-                self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
-                raise
-            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
+                else:
+                    res = exec_fn()
+            except Exception:
+                pass
+            finally:
+                if res is None:
+                    res = c.result(rid, c.ENGINE_ERROR, detail="worker_start_failed" if abort else "adapter_failed")
+                res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
             return self._finish_handle(req, limits, deadline_at, res)
 
         return None, _complete
@@ -145,10 +149,13 @@ class RouteService:
         admit = self._breaker.admit(connection, model, tenant, deadline_s=remaining)
         if not admit["admitted"]:
             return c.result(rid, admit["code"], detail=admit["key"], retry_at=admit["retry_at"])
+        res = None
         try:
             res = adapter.run(req, deadline_at)
-        except BaseException:
-            self._breaker.record(connection, model, tenant, {"code": c.ENGINE_ERROR}, admit["probe"])
-            raise
-        res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
+        except Exception:
+            pass
+        finally:
+            if res is None:
+                res = c.result(rid, c.ENGINE_ERROR, detail="adapter_failed")
+            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
         return res

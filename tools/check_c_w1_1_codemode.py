@@ -112,6 +112,8 @@ def classify_killed(code: int, out: str, err: str, test_id: str) -> str | None:
     if head.group(2) != test_id or head.group(1) != test_id.rsplit(".", 1)[1]:
         return f"failed test is {head.group(2)}"
     body = err[head.end():foot.start()].split("\n")
+    if not re.fullmatch(r'  File "[^"\r\n]+", line [1-9][0-9]*, in .+', body[0]):
+        return "invalid first traceback frame"
     frames = 0
     while frames < len(body) and body[frames].startswith("  "):
         if re.match(r"\s*[|+]", body[frames]):
@@ -213,8 +215,6 @@ def main() -> int:
                 code, out, err = run_tests(core, TEST_MODULES if test_id is None else (test_id,))
             finally:
                 path.write_bytes(original)
-                for cache in core.rglob("__pycache__"):
-                    shutil.rmtree(cache, ignore_errors=True)
             if path.read_bytes() != original:
                 raise SystemExit(f"harness: {rel} was not restored in the copy")
             if test_id is None:

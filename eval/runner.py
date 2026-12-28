@@ -31,6 +31,7 @@ import re
 import secrets
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -274,8 +275,25 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def check_plan(suite, arms: list, *, k, attempts, replacements, label: str, artifacts, seed=0) -> None:
+def _materialize_arms(arms: Iterable) -> list:
+    if isinstance(arms, (str, bytes)):
+        raise RunRefused("arms cannot be a string or bytes")
+    try:
+        return list(arms)
+    except TypeError:
+        raise RunRefused("arms must be iterable") from None
+
+
+def check_plan(suite, arms: Iterable, *, k, attempts, replacements, label: str, artifacts, seed=0) -> None:
     """Every plan and label rule, before any arm is asked to do anything (PROTOCOL.md sections 3 and 7)."""
+    arms = _materialize_arms(arms)
+    if not arms:
+        raise RunRefused("select at least one arm")
+    names = [getattr(arm, "name", None) for arm in arms]
+    if any(not isinstance(name, str) or name not in record_mod.ARMS for name in names):
+        raise RunRefused(f"arm name must be one of {record_mod.ARMS}")
+    if len(names) != len(set(names)):
+        raise RunRefused("duplicate arm names are not allowed")
     if not _is_int(seed):
         raise RunRefused(f"seed must be an integer, got {seed!r}")
     if not (_is_int(k) and k >= 1):
@@ -358,10 +376,11 @@ def _collect(submitted: list, done: dict) -> None:
             continue
 
 
-def run(suite, arms: list, *, k: int, attempts: int | None = None, replacements: int = 2, label: str = "dev",
+def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replacements: int = 2, label: str = "dev",
         seed: int = 20261126, jobs: int = 1, out_dir: Path = DEFAULT_OUT, artifacts: Path | None = None,
         tmp_base: Path = scratch_mod.DEFAULT_TMP_BASE, xdg_base: Path = scratch_mod.DEFAULT_XDG_BASE,
         log=print) -> Outcome:
+    arms = _materialize_arms(arms)
     attempts = attempts if attempts is not None else k
     check_plan(suite, arms, k=k, attempts=attempts, replacements=replacements, label=label, artifacts=artifacts,
                seed=seed)

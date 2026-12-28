@@ -35,8 +35,9 @@ def _get_ip_tables():
                 network = ipaddress.ip_network
                 _IP_TABLES = (
                     ipaddress,
-                    (network("169.254.169.254/32"), network("169.254.170.2/32"), network("100.100.100.200/32")),
-                    (network("fd00:ec2::254/128"),),
+                    (network("169.254.169.254/32"), network("169.254.170.2/32"),
+                     network("100.100.100.200/32"), network("168.63.129.16/32")),
+                    (network("fd00:ec2::254/128"), network("fd20:ce::254/128")),
                     network("100.64.0.0/10"),
                     (network("10.0.0.0/8"), network("172.16.0.0/12"), network("192.168.0.0/16")),
                     network("fc00::/7"), network("169.254.0.0/16"), network("fe80::/10"),
@@ -47,11 +48,19 @@ def _get_ip_tables():
 
 def validate_ip_address(raw_ip: str) -> str | None:
     """Return an SSRF refusal cause when ``raw_ip`` is non-public or blocked, else None."""
+    if type(raw_ip) is not str or not raw_ip:
+        return "ip_malformed"
+    bracketed = raw_ip.startswith("[") and raw_ip.endswith("]")
+    text = raw_ip[1:-1] if bracketed else raw_ip
+    if not text or "[" in text or "]" in text or "%" in text:
+        return "ip_malformed"
     (ipaddress, _METADATA_V4, _METADATA_V6, _CGNAT_NET, _RFC1918_NETS, _ULA_NET,
      _LINK_LOCAL_V4, _LINK_LOCAL_V6, _NAT64_NETS) = _get_ip_tables()
     try:
-        addr = ipaddress.ip_address(raw_ip.strip("[]"))
+        addr = ipaddress.ip_address(text)
     except ValueError:
+        return "ip_malformed"
+    if bracketed and not isinstance(addr, ipaddress.IPv6Address):
         return "ip_malformed"
     if isinstance(addr, ipaddress.IPv6Address):
         if any(addr in net for net in _METADATA_V6): return "ssrf_metadata_refused"
@@ -106,13 +115,16 @@ def _parse_host_ip(host: str) -> _url.ipaddress.IPv4Address | _url.ipaddress.IPv
     Recognize short, hexadecimal and octal IPv4 spellings so the broker can reject obfuscated hosts.
     """
 
+    if type(host) is not str or not host:
+        return None
     ipaddress = _get_ip_tables()[0]
+    lower = (host[:-1] if host.endswith(".") else host).lower()
     try:
-        return ipaddress.ip_address(host)
+        return ipaddress.ip_address(lower)
     except ValueError:
         pass
     # One to four dot-separated numbers, decimal, 0x hex or 0-led octal; the last fills the bytes that remain.
-    parts = host.split(".")
+    parts = lower.split(".")
     try:
         numbers = [int(part, 16 if part.startswith("0x") else 8 if part.startswith("0") and part != "0" else 10)
                    for part in parts]
@@ -148,8 +160,13 @@ def _is_canonical_loopback(host: str, *, parsed_ip: _url.ipaddress.IPv4Address |
     ipaddress = _get_ip_tables()[0]
     if lowered.startswith("[") and lowered.endswith("]"):
         inner = lowered[1:-1]
+        if "%" in inner:
+            return False
         addr = parsed_ip if _parsed_bare is not None and inner == _parsed_bare else _parse_ip(inner)
-        return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
+        if not isinstance(addr, ipaddress.IPv6Address):
+            return False
+        mapped = addr.ipv4_mapped
+        return (mapped if mapped is not None else addr).is_loopback
     bare = lowered[:-1] if lowered.endswith(".") else lowered
     if bare == "localhost":
         return True

@@ -147,10 +147,10 @@ def run_process(argv: list, *, cwd: Path, env: dict, stdin: bytes | None, timeou
     threads = [threading.Thread(target=read, args=("stdout", process.stdout), name="stdout", daemon=True),
                threading.Thread(target=read, args=("stderr", process.stderr), name="stderr", daemon=True),
                threading.Thread(target=feed, name="stdin", daemon=True)]
-    for thread in threads:
-        thread.start()
     timed_out = False
     try:
+        for thread in threads:
+            thread.start()
         process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -158,8 +158,17 @@ def run_process(argv: list, *, cwd: Path, env: dict, stdin: bytes | None, timeou
         # An interruption is what is reported; the session is emptied first, as far as it can be.
         try:
             _kill_session(process.pid)
-        except SessionCleanupError as cleanup:
+            process.wait(timeout=CLEANUP_GRACE_S)
+        except (SessionCleanupError, subprocess.TimeoutExpired, OSError) as cleanup:
             exc.add_note(f"cleanup after the interruption: {cleanup}")
+        finally:
+            # A started thread owns its pipe and may still be blocked on it.
+            for thread, pipe in zip(threads, (process.stdout, process.stderr, process.stdin)):
+                if thread.ident is None:
+                    try:
+                        pipe.close()
+                    except OSError as cleanup:
+                        exc.add_note(f"pipe cleanup after the interruption: {cleanup}")
         raise
     _kill_session(process.pid)
     # The session is empty, so its leader, which can leave neither its session nor its process group, has
@@ -333,7 +342,12 @@ def parse_stream_json(stdout: bytes, *, cost_basis: str) -> dict:
             "source": "engine_output",
         })
     cost = result.get("total_cost_usd")
-    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0:
+    if type(cost) is int:
+        try:
+            cost = float(cost)
+        except OverflowError:
+            cost = None
+    if isinstance(cost, float) and math.isfinite(cost) and cost >= 0:
         usage.update({"cost": float(cost), "cost_unit": "USD", "cost_basis": cost_basis, "source": "engine_output"})
     if result.get("subtype") == "success" and result.get("is_error") is not True:
         return {"has_result": True, "claimed_done": True, "failure": None, "detail": None, "usage": usage}
@@ -359,6 +373,7 @@ class Arm:
         if permission_mode is not None and permission_mode not in PERMISSION_MODES:
             raise ArmRefused(f"{self.name} arm: permission mode {permission_mode!r} is not one of "
                              f"{', '.join(PERMISSION_MODES)}")
+        extra_args = list(extra_args)
         overriding = [a for a in extra_args if isinstance(a, str) and a.split("=", 1)[0] in OVERRIDING_ARGS]
         if overriding:
             raise ArmRefused(f"{self.name} arm: extra engine arguments {overriding} would set what a named setting "
@@ -368,7 +383,7 @@ class Arm:
         self.route = route
         self.effort = effort
         self.permission_mode = permission_mode
-        self.extra_args = list(extra_args)
+        self.extra_args = extra_args
 
     def settings(self) -> dict:
         """The settings BOTH arms of a comparison must share. No arm name, binary path or passed
@@ -428,12 +443,20 @@ class DirectArm(Arm):
             argv += ["--permission-mode", self.permission_mode]
         return argv + list(self.extra_args)
 
-    def preflight(self) -> None:
-        refused = sorted(set(self.claude.pass_env) - set(ALLOWED_PASS_ENV))
+    def _checked_env_names(self, *, allow_runtime_pinned: bool = False) -> tuple:
+        names = tuple(self.claude.pass_env)
+        allowed = set(ALLOWED_PASS_ENV)
+        if allow_runtime_pinned:
+            allowed |= {"TMPDIR", "XDG_RUNTIME_DIR", "HOME"}
+        refused = sorted(set(names) - allowed)
         if refused:
             raise ArmRefused(f"direct arm: {', '.join(refused)} may not be passed to the engine (only "
                              f"{', '.join(ALLOWED_PASS_ENV)}): they could override the recorded settings or the "
                              "attempt's own runtime")
+        return names
+
+    def preflight(self) -> None:
+        self._checked_env_names()
         if self.engine == "claude_code":
             if not self.model:
                 raise ArmRefused("direct arm (claude_code): a model is required, the same one the Recursion arm uses")
@@ -492,13 +515,15 @@ class DirectArm(Arm):
         home = None
         if self.engine == "standin":
             plan_path = scratch.tmpdir / "standin-plan.json"
-            plan_path.write_text(json.dumps(task.standin_plan()), encoding="utf-8")
+            plan = dict(task.standin_plan(), modes=task.modes)
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             extra = {"EVAL_STANDIN_PLAN": str(plan_path), "EVAL_STANDIN_TRIAL": str(trial_index)}
             if self.effort:
                 extra["EVAL_STANDIN_EFFORT"] = self.effort
         else:
             home = Path(self.claude.home) if self.claude.home else None
-            extra = {name: os.environ[name] for name in self.claude.pass_env if name in os.environ}
+            extra = {name: os.environ[name] for name in self._checked_env_names(allow_runtime_pinned=True)
+                     if name in os.environ}
         env = scratch_mod.environment(scratch, home=home, extra=extra)
         if self.engine == "claude_code":
             # Again at the attempt, with the environment the engine gets and the task repository it works in:

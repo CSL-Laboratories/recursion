@@ -437,8 +437,7 @@ class TrustStore:
                 generations[kid] = generation
         for kid in revoked_key_ids:
             generations.setdefault(kid, 1)
-        self._generation = MappingProxyType(generations)
-        self._revoked = frozenset(generations)
+        self._revocations = (MappingProxyType(generations), frozenset(generations))
 
     @staticmethod
     def _open_store(path: str) -> sqlite3.Connection:
@@ -449,19 +448,19 @@ class TrustStore:
                 raise Refused(refusal.code) from None
             raise
         try:
-            db.execute("PRAGMA busy_timeout=30000")
-            db.execute("SELECT key_id FROM revoked LIMIT 1").fetchall()
             columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
-        except sqlite3.Error:
+            db.execute("SELECT key_id FROM revoked LIMIT 1").fetchall()
+            if "generation" not in columns:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
+                    if "generation" not in columns:
+                        db.execute("ALTER TABLE revoked ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+        except BaseException as exc:
             db.close()
-            raise Refused("revocation_store_invalid") from None
-        if "generation" not in columns:
-            try:
-                db.execute(
-                    "ALTER TABLE revoked ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
-            except sqlite3.Error:
-                db.close()
+            if isinstance(exc, sqlite3.Error):
                 raise Refused("revocation_store_invalid") from None
+            raise
         return db
 
     @staticmethod
@@ -655,11 +654,11 @@ class TrustStore:
 
     @property
     def revoked(self) -> frozenset:
-        return self._revoked
+        return self._revocations[1]
 
     def generation(self, kid: str) -> int | None:
         """Revocation generation for ``kid``, or ``None`` when that key is not revoked."""
-        return self._generation.get(kid)
+        return self._revocations[0].get(kid)
 
     def revoke(self, kid: str) -> int:
         """Revoke a key id and return its new generation (4.4).
@@ -687,7 +686,7 @@ class TrustStore:
         if type(kid) is not str or not _KEY_ID.fullmatch(kid):
             raise Refused("invalid_key_id")
         with self._lock:
-            generation = self._generation.get(kid, 0) + 1
+            generation = self._revocations[0].get(kid, 0) + 1
             self._remember(kid, generation)
             if self._db is None:
                 raise Refused("revocation_not_durable", kid)
@@ -719,14 +718,13 @@ class TrustStore:
             row = db.execute("SELECT generation FROM revoked WHERE key_id = ?", (kid,)).fetchone()
         except sqlite3.Error:
             return
-        if row is not None and type(row[0]) is int and row[0] + 1 > self._generation.get(kid, 0):
+        if row is not None and type(row[0]) is int and row[0] + 1 > self._revocations[0].get(kid, 0):
             self._remember(kid, row[0] + 1)
 
     def _remember(self, kid: str, generation: int) -> None:
-        updated = dict(self._generation)
+        updated = dict(self._revocations[0])
         updated[kid] = generation
-        self._generation = MappingProxyType(updated)
-        self._revoked = frozenset(updated)
+        self._revocations = (MappingProxyType(updated), frozenset(updated))
 
     def _advance(self, kid: str, floor: int) -> int | None:
         """Write ``kid``'s next generation, at least ``floor``, and return it.
@@ -800,7 +798,7 @@ class TrustStore:
     def classify(self, manifest: Manifest, signature: object) -> tuple[str, str | None, str]:
         """Return ``(trust, signer_key_id, reason)``; trust is ``signed`` or ``unsigned``."""
         kid = key_id(manifest.developer_key)
-        if kid in self._revoked:  # checked first: revocation also holds for an untrusted key
+        if kid in self.revoked:  # checked first: revocation also holds for an untrusted key
             return "unsigned", None, "signer_key_revoked"
         if kid not in self._keys:
             return "unsigned", None, "signer_not_on_trusted_list"

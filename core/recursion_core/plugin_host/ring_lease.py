@@ -135,12 +135,13 @@ def _byte_view(buffer, *, writable: bool) -> memoryview:
 class Lease:
     """One frame held in place: ``data`` is a read-only view of its bytes until the ring releases it."""
 
-    __slots__ = ("seq", "generation", "_raw", "_data", "_ring", "_live")
+    __slots__ = ("seq", "generation", "_raw", "_data", "_ring", "_live", "_length")
 
     def __init__(self, ring, seq: int, generation: int, raw: memoryview) -> None:
         self.seq = seq
         self.generation = generation
         self._raw = raw
+        self._length = raw.nbytes
         self._data = raw.toreadonly()
         self._ring = ring
         self._live = True
@@ -154,7 +155,13 @@ class Lease:
         return self._live
 
     def __len__(self) -> int:
-        return self._raw.nbytes if self._live else 0
+        return self._length if self._live else 0
+
+    def __copy__(self):
+        raise TypeError("a frame lease cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a frame lease cannot be copied")
 
 
 class LeasedRing:
@@ -191,6 +198,7 @@ class LeasedRing:
         self.read_seq = 0
         self._lease_seq = 0
         self._leases = 0
+        self._active: dict[Lease, tuple[int, int]] = {}
         self._owner = create
         self._lock = _SHARED_LOCK
         self._space = _SPACE
@@ -327,7 +335,7 @@ class LeasedRing:
     def _deadline(wait):
         if wait is None:
             return None
-        if type(wait) not in (int, float) or not wait >= 0:
+        if type(wait) not in (int, float) or not 0 <= wait <= threading.TIMEOUT_MAX:
             raise Refused("bad_value", "wait is a number of seconds, 0 or more")
         return time.monotonic() + wait
 
@@ -343,21 +351,29 @@ class LeasedRing:
 
     def put_staged(self, chunks, *, wait=None) -> int:
         """Publish one frame copied from ``chunks`` (bytes-like pieces) in order, sealed only when whole."""
-        return self._guarded(self._put, chunks, self._deadline(wait))
+        deadline = self._deadline(wait)
+        # Iteration and buffer exports may call back into this or another ring.
+        staged = bytearray()
+        for chunk in chunks:
+            with _byte_view(chunk, writable=False) as piece:
+                if piece.nbytes > self.cap - len(staged):
+                    raise Refused("frame_too_large", f"the chunks hold more than this queue's cap of {self.cap}")
+                staged.extend(piece)
+        return self._guarded(self._put, (staged,), deadline)
 
     def _put(self, chunks, deadline) -> int:
-        self._fence()
-        self._sync()
-        if self.write_seq == U64:
-            raise Refused("cursor_exhausted", "this queue's sequence is used up; start a new epoch")
-        while self.write_seq - self.read_seq >= self.slots:
+        while True:
+            self._fence()
+            self._sync()
+            if self.write_seq == U64:
+                raise Refused("cursor_exhausted", "this queue's sequence is used up; start a new epoch")
+            if self.write_seq - self.read_seq < self.slots:
+                break
             left = None if deadline is None else deadline - time.monotonic()
             if left is None or left <= 0:
                 raise Refused("full", "every slot holds a frame the reader has not released")
             self._space.wait(left)
             self._usable()
-            self._fence()
-            self._sync()
         seq = self.write_seq
         slot = seq % self.slots
         if self._count(self._pin_at, slot):
@@ -368,18 +384,12 @@ class LeasedRing:
         # Unsealed while the bytes are copied: payload, then slot header, then commit word, then W.
         COMMIT.pack_into(self._view, word, 0)
         length = 0
-        crc = 0
-        for chunk in chunks:
-            piece = _byte_view(chunk, writable=False)
-            try:
-                count = piece.nbytes
-                if length + count > self.cap:
-                    raise Refused("frame_too_large", f"the chunks hold more than this queue's cap of {self.cap}")
-                self._view[start + length:start + length + count] = piece
-                crc = _crc32(piece, crc)
-                length += count
-            finally:
-                piece.release()
+        for piece in chunks:  # only the checked bytes or the private staging buffer
+            end = length + len(piece)
+            self._view[start + length:start + end] = piece
+            length = end
+        with self._view[start:start + length] as frame:
+            crc = _crc32(frame)
         SLOT.pack_into(self._view, at, self.epoch, seq, length, crc)
         COMMIT.pack_into(self._view, word, seq + 1)
         self.write_seq = seq + 1
@@ -424,11 +434,18 @@ class LeasedRing:
             raw.release()
             raise Refused("bad_crc", "the frame's bytes do not match its CRC32")
         slot = seq % self.slots
+        generation = self._count(self._gen_at, slot)
+        try:
+            lease = Lease(self, seq, generation, raw)
+            self._active[lease] = (seq, generation)
+        except BaseException:
+            raw.release()
+            raise
         self._set_count(self._pin_at, slot, self._count(self._pin_at, slot) + 1)
         self._lease_seq = seq + 1
         self._save_cursors()
         self._leases += 1
-        return Lease(self, seq, self._count(self._gen_at, slot), raw)
+        return lease
 
     def release(self, lease) -> None:
         """Let go of a lease; once every earlier frame is released too, its slot is free for a producer."""
@@ -441,13 +458,25 @@ class LeasedRing:
             self._space.notify_all()
 
     def _unpin(self, lease: Lease) -> None:
-        lease._live = False
+        held = self._active.get(lease)
+        if (held is None or type(lease.seq) is not int or type(lease.generation) is not int
+                or held != (lease.seq, lease.generation)):
+            raise Refused("bad_lease", "the lease does not match a live frame")
+        seq, generation = held
+        slot = seq % self.slots
+        stale_gen = self._owns_epoch() and self._count(self._gen_at, slot) != generation
         lease._data.release()
         lease._raw.release()
+        lease._live = False
+        del self._active[lease]
         self._leases -= 1
+        if stale_gen:
+            self._retired = True
+            self._space.notify_all()
+            self._ready.notify_all()
+            raise Refused("bad_lease", "the slot has changed generation")
         if not self._owns_epoch():
             return
-        slot = lease.seq % self.slots
         self._set_count(self._pin_at, slot, max(self._count(self._pin_at, slot) - 1, 0))
         self._sync()
         while self.read_seq < self._lease_seq:

@@ -105,7 +105,6 @@ wheel-exclude = [
     "recursion_core/plugin_security/hybrid_trust.py",
     "recursion_core/plugin_security/registry_list.py",
     "recursion_core/remote/broker.py",
-    "recursion_core/remote/device_state.py",
     "recursion_core/remote/hand_frames.py",
     "recursion_core/remote/ssh_transport.py",
     "recursion_core/routing/privacy_cost_router.py",

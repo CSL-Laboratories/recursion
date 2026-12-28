@@ -1,7 +1,9 @@
 # Linux user daemon (CSL-738)
 
 One daemon per user on each machine, a durable run registry and a startup sweep.
-Linux only; no Windows (CSL-746) and no cross-uid code.
+This guide covers the Linux systemd user service. The separate foreground command
+`recursiond local-serve` runs on Linux, macOS and Windows. It uses a Unix socket
+where available and authenticated loopback on Windows.
 
 ## Install (operator)
 
@@ -20,7 +22,7 @@ when operator Linger is not `yes`.
 
 Operator linger is not engine linger. The owner (Nov 7, recorded on B6 and B9):
 linger for the engine user conflicts with leaf containment. Owner-reported host
-evidence (gs-worker-nbg, Nov 7, recorded on CSL-728 and CSL-738): a lingering
+evidence (Linux test host, Nov 7, recorded on CSL-728 and CSL-738): a lingering
 engine user inside a root-created wrapper unit ran `systemd-run --user` and
 started a process in its own `user@.service` tree, outside the wrapper. Nov 11 is
 same-uid only, so the daemon refuses to start when `RECURSION_ENGINE_USER` is set.
@@ -166,8 +168,9 @@ survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and s
   again on every request. When all 16 slots are held, four reserved connections each
   serve one `run.stop`; anything else there is `busy`, not delivered. A process that
   left its unit's cgroup passes this check (see Limits). Finer scopes do not exist yet.
-- **CLI.** `python -m recursion_core.control list|status|stop|start|conditions` talks to that
-  socket. Daemon down: `{"code": "control_api_unavailable", "delivered": false}`, exit 1.
+- **CLI.** `python -m recursion_core.control list|status|stop|start|conditions|approval`
+  uses that socket. If the daemon is down, `list` returns `control_api_unavailable` and exits 1.
+  `python -m recursion_core.control.mcp` serves Control MCP over stdio.
 - **Method table (seams S1, S5, S13).** `compose_control` calls `control.hooks.compose()` once,
   after the installed-profile refusal and before any store is opened: every installed lane's
   registrant registers and the tables freeze (a registrant that fails stops the start). The event
@@ -284,14 +287,14 @@ whose key comes from the user's `apiKeyHelper`, `"key_source": "api_key_helper"`
 `launch_refused`, `no credential custody`, before anything is launched, and so is a route whose
 `limits` would switch to one (`"on_limit": "fallback"` with such a route in `fallback`);
 `route.list` names that as the route's blocker; the subscription route is not affected), Pi, Hermes and
-OpenCode, the Control MCP transport, a browser pairing step for the device token, a second
+OpenCode, a browser pairing step for the device token, a second
 launch per run (a fallback route refuses `run_already_launched`), re-attaching the route
 driver to a run that outlived a daemon (its output file keeps growing and is readable; its
 route result is not produced), bar evidence for any route, the O7 interventions, a producer
 that puts a plugin effect or an engine tool call in the approval queue (the daemon answers
 `approval.list`, `approval.open` and `approval.answer` over the socket from the event store in
-the state folder; nothing in production asks yet), and an installer for the plugin files, the
-authority ledger and the breaker store.
+the state folder; nothing in production asks yet), and an installer for the plugin files.
+`recursiond install` creates the authority ledger, breaker store and revocation store.
 
 Also not done: defects found in review on Nov 12, 2026, left as they are on this branch for
 the Stop lane on master.
@@ -411,9 +414,9 @@ An installed operator plugin is a directory (`manifest.json`, `manifest.sig`, `p
 under `$XDG_CONFIG_HOME/recursion/plugins/`, or named with `--plugin <DIR>` (absolute). The
 daemon no longer imports a `MODULE:REGISTRY` factory by name: every plugin goes through the
 plugin loader (see "Plugins" above), and its `registry()` gives the plain `required`/`panels`
-mappings that reach `recursion_core.gui.compose`; the plugin does not import Recursion. A
-plugin that is a package is installed as a small `plugin.py` that imports it, and then only
-that file's bytes are covered by the manifest digest and signature. The cross-repo tests take
+mappings that reach `recursion_core.gui.compose`. For a signed version 1 package the loader
+checks every listed file against the signed manifest before executing `plugin.py`.
+The older `csl-plugin-manifest/vNext` covers only `plugin.py`. The cross-repo tests take
 the real plugin's factory from `RECURSION_CROSS_REPO_PLUGIN=pkg.module:registry` and skip when
 it is unset. `/panel?id=...` renders only the named O7 reads, through the one shared
 venue-data filter (`gui/panels.py` `filter_venue_rows`; the daemon has no copy of it), with

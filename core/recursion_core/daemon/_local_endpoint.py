@@ -427,6 +427,7 @@ def win32_read_verified_endpoint(
 def win32_write_endpoint(
     directory: str, leaf: str, payload: bytes, *, api: object | None = None,
 ) -> tuple[int, int]:
+    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     real, dir_h, _sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     if not is_native:
         real.release_handle(dir_h)
@@ -435,7 +436,6 @@ def win32_write_endpoint(
     from recursion_core.win32 import _api as wapi
     from recursion_core.win32 import paths as wpaths
 
-    tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     tmp_path, final_path = os.path.join(directory, tmp_name), os.path.join(directory, leaf)
     fh: int | None = None
     created_tmp = False
@@ -670,8 +670,8 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
     These ephemeral files are replaced on every boot and unlinked at shutdown,
     so we skip both file fsync (``sync=False``) and parent directory fsync.
     """
-    dir_fd = posix_open_verified_dir(directory, create=True)
     tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+    dir_fd = posix_open_verified_dir(directory, create=True)
     created = False
     try:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)

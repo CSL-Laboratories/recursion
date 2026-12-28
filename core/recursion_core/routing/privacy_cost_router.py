@@ -44,39 +44,19 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import (ROUND_HALF_EVEN, Clamped, Decimal, DecimalException, DivisionByZero, FloatOperation, Inexact,
-                     InvalidOperation, Overflow, Rounded, Subnormal, Underflow, localcontext)
+from decimal import (ROUND_HALF_EVEN, Clamped, Context, Decimal, DecimalException, DivisionByZero, FloatOperation,
+                     Inexact, InvalidOperation, Overflow, Rounded, Subnormal, Underflow, localcontext)
 from enum import Enum
 from itertools import islice
 from threading import Lock
 from types import MappingProxyType
 
 __all__ = [
-    "Breaker",
-    "BudgetLedger",
-    "KvAffinity",
-    "Lane",
-    "LanePrivacy",
-    "NoCompliantLaneError",
-    "Policy",
-    "PrivacyBoundaryError",
-    "PrivacyCostRouter",
-    "Rates",
-    "Rejection",
-    "Request",
-    "RoutingReceipt",
-    "Sensitivity",
-    "admitted_lanes",
-    "boundary_holds",
-    "canonical_usd",
-    "kv_digest",
-    "loads_receipt",
-    "money",
-    "parse_sensitivity",
-    "quote",
-    "utility",
-    "validate_receipt",
-    "validate_rfc3339",
+    "Breaker", "BudgetLedger", "KvAffinity", "Lane", "LanePrivacy", "NoCompliantLaneError",
+    "Policy", "PrivacyBoundaryError", "PrivacyCostRouter", "Rates", "Rejection", "Request",
+    "RoutingReceipt", "Sensitivity",
+    "admitted_lanes", "boundary_holds", "canonical_usd", "kv_digest", "loads_receipt", "money",
+    "parse_sensitivity", "quote", "utility", "validate_receipt", "validate_rfc3339",
 ]
 
 MAX_NS = 2**63 - 1
@@ -214,11 +194,11 @@ def _utc_stamp(wall: object) -> str:
 # ----------------------------------------------------------------------------------------------- money
 
 
-def _exact():
-    # Each operation owns its context, flags and traps; the caller's precision, rounding and limits never count.
-    return localcontext(prec=18, Emax=999999, Emin=-999999, clamp=0, capitals=1, rounding=ROUND_HALF_EVEN,
-                        flags=[], traps=[Clamped, DivisionByZero, FloatOperation, Inexact, InvalidOperation,
-                                         Overflow, Rounded, Subnormal, Underflow])
+# localcontext copies the template's flags and traps for each operation, independent
+# of the caller's context. The template itself never performs arithmetic.
+_EXACT = Context(prec=18, Emax=999999, Emin=-999999, clamp=0, capitals=1, rounding=ROUND_HALF_EVEN,
+                 flags=[], traps=[Clamped, DivisionByZero, FloatOperation, Inexact, InvalidOperation,
+                                  Overflow, Rounded, Subnormal, Underflow])
 
 
 def money(value: object) -> Decimal:
@@ -233,7 +213,7 @@ def money(value: object) -> Decimal:
     if not -12 <= value.adjusted() <= 5:
         raise ValueError("USD magnitude out of bounds")
     try:
-        with _exact() as ctx:
+        with localcontext(_EXACT) as ctx:
             bounded = ctx.create_decimal(value)
     except DecimalException as exc:
         raise ValueError("USD precision out of bounds") from exc
@@ -245,7 +225,7 @@ def money(value: object) -> Decimal:
 def canonical_usd(value: object) -> str:
     """The shortest exact plain spelling, ``0`` for zero."""
     amount = money(value)
-    with _exact():
+    with localcontext(_EXACT):
         text = format(amount, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
 
@@ -277,7 +257,7 @@ def quote(rates: Rates, input_tokens: int, kv_tokens: int, output_tokens: int, h
     check_int(output_tokens, 0, 1_000_000)
     cached = kv_tokens if hit else 0
     # The sum is below 2e11 with at most six fractional digits: 18 digits, exact.
-    with _exact():
+    with localcontext(_EXACT):
         total = ((input_tokens - cached) * rates.input_per_million + cached * rates.cached_per_million
                  + output_tokens * rates.output_per_million)
         return total.scaleb(-6)
@@ -289,8 +269,12 @@ def utility(cost_usd: object, p95_ms: int, usd_per_ms: object) -> int:
     check_int(p95_ms, 0, 1_000_000)
     if weight > Decimal("0.1"):
         raise ValueError("latency weight exceeds 0.1 USD/ms")
-    with _exact():
-        return int(cost.scaleb(12)) + p95_ms * int(weight.scaleb(12))
+    with localcontext(_EXACT):
+        return _score(cost, p95_ms, weight)
+
+
+def _score(cost: Decimal, p95_ms: int, weight: Decimal) -> int:
+    return int(cost.scaleb(12)) + p95_ms * int(weight.scaleb(12))
 
 
 class BudgetLedger:
@@ -319,13 +303,15 @@ class BudgetLedger:
         return None
 
     def rejection(self, cost: object, per_request_max_usd: object) -> str | None:
-        cost, cap = money(cost), money(per_request_max_usd)
-        with self._lock, _exact():
+        return self._rejection(money(cost), money(per_request_max_usd))
+
+    def _rejection(self, cost: Decimal, cap: Decimal) -> str | None:
+        with self._lock, localcontext(_EXACT):
             return self._reason(cost, cap)
 
     def try_charge(self, cost: object, per_request_max_usd: object) -> bool:
         cost, cap = money(cost), money(per_request_max_usd)
-        with self._lock, _exact():
+        with self._lock, localcontext(_EXACT):
             if self._reason(cost, cap) is not None:
                 return False
             self._spent += cost
@@ -333,7 +319,7 @@ class BudgetLedger:
 
     def refund(self, amount: object) -> None:
         amount = money(amount)
-        with self._lock, _exact():
+        with self._lock, localcontext(_EXACT):
             if amount > self._spent:
                 raise ValueError("refund exceeds the charged total")
             self._spent -= amount
@@ -880,7 +866,9 @@ class PrivacyCostRouter:
                 if candidate.lane.lane_id > self._cursor:
                     return candidate
             return candidates[0]
-        return min(candidates, key=lambda p: (utility(p.price, p.p95, self._weight), p.lane.lane_id))
+        # Predictions use exact quotes, validated latencies and the router's checked weight.
+        with localcontext(_EXACT):
+            return min(candidates, key=lambda p: (_score(p.price, p.p95, self._weight), p.lane.lane_id))
 
     def route(self, request: Request) -> RoutingReceipt:
         if type(request) is not Request:
@@ -908,7 +896,8 @@ class PrivacyCostRouter:
                     if prediction.p95 > request.max_p95_ms:
                         reason = "LATENCY_SLA"
                     else:
-                        reason = self._ledger.rejection(prediction.reserve, request.per_request_max_usd)
+                        # Quotes are below 200000 USD at scale <= 12. Request already checked its cap.
+                        reason = self._ledger._rejection(prediction.reserve, request.per_request_max_usd)
                 if reason is None:
                     candidates.append(prediction)
                 else:
@@ -924,7 +913,7 @@ class PrivacyCostRouter:
                                      tuple(sorted(r for r in rejected if r.lane_id != winner)), chosen.price,
                                      chosen.hit, chosen.p95, stamp)
             health = self._health[winner]
-            with _exact():
+            with localcontext(_EXACT):
                 discount = chosen.reserve - chosen.price
             reservation = _Reservation(receipt, health.generation, self._key(request, chosen.lane), chosen.reserve,
                                        discount, now + self._reservation_ttl)

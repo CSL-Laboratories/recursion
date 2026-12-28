@@ -371,6 +371,8 @@ def _create(path, magic: str, factory) -> None:
                 os.unlink(leftover)
             except FileNotFoundError:
                 pass
+    if os.name == "nt" and not hasattr(os, "O_DIRECTORY"):
+        return  # Native Windows cannot open a directory for fsync with os.open.
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)

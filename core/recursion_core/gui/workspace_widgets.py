@@ -59,7 +59,7 @@ _TAGS = frozenset({"section", "h2", "p", "table", "tr", "th", "td", "li", "block
                    "figure", "figcaption", "output", "option"})
 _DATA_ATTR = re.compile(r"data-[a-z][a-z0-9-]{0,31}", re.ASCII)
 _ARIA = frozenset({"live", "label"})
-_FENCE = re.compile(r"```[ \t]*(s1|s1\.widgets)[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL)
+_FENCE = re.compile(r"```[ \t]*(s1|s1\.widgets)[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.DOTALL)
 _PATH_REASON = re.compile(r"[$A-Za-z0-9_.\[\]]{1,160}", re.ASCII)
 _SESSION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _MAX_COALESCE_BATCH = 64
@@ -153,13 +153,17 @@ def _patch_dict(patch: DamagePatch) -> dict:
     }
 
 
+def _fits_120hz(body: dict | None, budget_ops: int = OPS_BUDGET_120HZ) -> bool:
+    return body is not None and (1 + max(1, body["estimated_ops"])) <= min(OPS_BUDGET_120HZ, budget_ops)
+
+
 def _frame_budget_dict(body: dict | None, scheduler: FrameScheduler, *, scheduled: bool) -> dict:
     return {
         "hz": FRAME_HZ,
         "slot_ns": scheduler.period_ns,
         "ops_budget": scheduler.budget_ops,
         "estimated_ops": body["estimated_ops"] if body is not None else 0,
-        "fits_120hz_budget": body["fits_120hz_budget"] if body is not None else False,
+        "fits_120hz_budget": _fits_120hz(body, scheduler.budget_ops),
         "scheduled": scheduled,
         "epoch": scheduler.active,
         "frame_attempts": scheduler.attempts,
@@ -186,7 +190,7 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
     with scheduler._lock:
         for lane_name in (INPUT_ECHO, STOP_CONFIRM, VIEWPORT):
             for work in scheduler._lanes[lane_name]:
-                if work.epoch in scheduler._retired:
+                if work.epoch <= scheduler._retired_up_to:
                     continue
                 if lane_name == VIEWPORT and work.run == scheduler._patch:
                     continue  # already counted in the 1-op patch charge
@@ -228,15 +232,14 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
     complete per-slot op charge (1 patch op + ``plan_ops`` draw charge) BEFORE publishing any
     patch, returning ``(None, "FRAME_BUDGET_EXHAUSTED")`` if the full charge does not fit.
     """
-    max_charge = max(1, scheduler.budget_ops - 1)
-    op_charge = min(max(1, plan.estimated_ops), max_charge)
+    op_charge = max(1, plan.estimated_ops)
     total_charge = 1 + op_charge
     with scheduler._lock:
         start_epoch = scheduler.active
     if start_epoch is None:
         scheduler.note_token()
         return None, "STOPPED"
-    if _slot_available_ops(scheduler) < total_charge:
+    if total_charge > scheduler.budget_ops or _slot_available_ops(scheduler) < total_charge:
         if not scheduler.note_token():
             return None, "STOPPED"
         return None, "FRAME_BUDGET_EXHAUSTED"
@@ -296,7 +299,7 @@ def _build_answer(admitted, nodes, plain, body: dict, patch: DamagePatch,
         "nodes": cleaned, "plain": plain,
         "plan": {"schema": body["schema"], "target": body["target"], "viewport": body["viewport"],
                  "digest": body["plan_digest"], "commands": body["commands"], "counts": body["counts"],
-                 "estimated_ops": body["estimated_ops"], "fits_120hz_budget": body["fits_120hz_budget"]},
+                 "estimated_ops": body["estimated_ops"], "fits_120hz_budget": _fits_120hz(body, OPS_BUDGET_120HZ)},
         "render_patch": _patch_dict(patch),
         "frame_budget": _frame_budget_dict(body, scheduler, scheduled=scheduled),
     }
@@ -424,7 +427,7 @@ class WorkspaceWidgets:
     @staticmethod
     def _retired_epoch_of(scheduler: FrameScheduler) -> int | None:
         with scheduler._lock:
-            return max(scheduler._retired, default=None)
+            return scheduler._retired_up_to or None
 
     def _retire_entry_under_lock(self, entry: _SessionSurface, fence_table: OrderedDict[str, list[int]],
                                  fence_key: str, *, record_refusal: bool) -> dict:
@@ -649,7 +652,8 @@ class WorkspaceWidgets:
                 stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
                 return {
                     "code": "refused", "stage": stage, "detail": fail_reason,
-                    "frame_budget": _frame_budget_dict(None, entry.scheduler, scheduled=False),
+                    "frame_budget": _frame_budget_dict(
+                        body if fail_reason == "FRAME_BUDGET_EXHAUSTED" else None, entry.scheduler, scheduled=False),
                 }
             if self._revalidate_fence(fence_table, fence_key) is not None:
                 return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
@@ -732,7 +736,8 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
         stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
         return {
             "code": "refused", "stage": stage, "detail": fail_reason,
-            "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
+            "frame_budget": _frame_budget_dict(
+                body if fail_reason == "FRAME_BUDGET_EXHAUSTED" else None, sched, scheduled=False),
         }
     with sched._lock:
         if sched.active != start_epoch:
@@ -757,7 +762,7 @@ def extract_documents(text) -> tuple[str, list]:
             return ""
         return match.group(0)
 
-    return _FENCE.sub(take, text).strip("\n"), docs
+    return _FENCE.sub(take, text).strip("\r\n"), docs
 
 
 def widgets_for(result, viewport=None) -> tuple[str, list]:

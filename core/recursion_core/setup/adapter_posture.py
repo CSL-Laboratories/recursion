@@ -227,7 +227,7 @@ def _load(path: str, root: str, home: str, read, kind: str):
             parsed = tomllib.loads(text)
         else:
             text = _strip_comments(text) if kind == "jsonc" else text
-            parsed = json.loads(text, object_pairs_hook=_no_repeats)
+            parsed = json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         raise _Unreadable("malformed") from None
     if type(parsed) is not dict:
@@ -284,10 +284,14 @@ def _no_repeats(pairs) -> dict:
     return found
 
 
+def _no_constant(_name: str) -> None:
+    raise ValueError("NaN and Infinity are not JSON values")
+
+
 def _table(mapping: dict, key: str) -> dict:
-    value = mapping.get(key)
-    if value is None:
+    if key not in mapping:
         return {}
+    value = mapping[key]
     if type(value) is not dict:
         raise _Unreadable("wrong_type")
     return value
@@ -438,8 +442,9 @@ def _opencode(home, env, which, read):
     # The config folder is a sign-in path (deny.py): it is not opened, not listed and not stat'ed.
     if not _on_path(which, "opencode"):
         return _posture("opencode", "not_detected", [], None)
-    signals = [f"{name}={'on' if _truthy(env.get(name)) else 'unset'}" for name in _OPENCODE_ENV]
-    status = "partial" if any(_truthy(env.get(name)) for name in _OPENCODE_ENV) else "default_enabled"
+    switches = tuple(_truthy(env.get(name)) for name in _OPENCODE_ENV)
+    signals = [f"{name}={'on' if enabled else 'unset'}" for name, enabled in zip(_OPENCODE_ENV, switches)]
+    status = "partial" if any(switches) else "default_enabled"
     note = ("opencode.json is in a sign-in folder this report does not open, so it is never hardened here; "
             "which switches a release reads varies by version, and a hosted plan's own data terms apply "
             "apart from client-side switches")
@@ -514,7 +519,7 @@ def remediation(report) -> dict:
             continue
         adapter = check.get("subject")
         detail = check.get("detail")
-        if adapter not in _REMEDY or adapter in seen or type(detail) is not str:
+        if type(adapter) is not str or adapter not in _REMEDY or adapter in seen or type(detail) is not str:
             continue
         matched = _DETAIL.match(detail)
         if matched is None or matched.group(1) in ("hardened", "not_detected"):

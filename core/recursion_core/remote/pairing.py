@@ -46,6 +46,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import math
 import re
 import secrets
 import threading
@@ -73,6 +74,8 @@ OFFER_TTL_S = 120.0
 CODE_BYTES = 16
 MAX_WRONG_CODES = 5
 MAX_OPEN_OFFERS = 8
+_MAX_RETAINED_OFFERS = 1024
+_MAX_RETAINED_ASSERTIONS = 4096
 
 OPEN, REDEEMED, EXPIRED, LOCKED, CANCELLED = "open", "redeemed", "expired", "locked", "cancelled"
 # Printable ASCII, no leading or trailing space: no control or bidirectional characters in a label.
@@ -143,16 +146,23 @@ def split_grant(scopes: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]
             tuple(word for word in checked if word in METHOD_RIGHTS))
 
 
+def _finite_time(value: float) -> bool:
+    try:
+        return not isinstance(value, bool) and math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
     """True at the 30-day cap, or at 7 days with no accepted call since pairing or since the last one.
 
     ``last_accepted_at is None`` means there has been no accepted call since pairing, so the
     unused bound is measured from ``paired_at``. At the bound the pairing has lapsed.
     """
-    if now >= paired_at + PAIRING_MAX_AGE_S:
-        return True
     idle_from = paired_at if last_accepted_at is None else last_accepted_at
-    return now >= idle_from + PAIRING_UNUSED_AGE_S
+    if not all(_finite_time(value) for value in (paired_at, idle_from, now)):
+        return True
+    return now >= paired_at + PAIRING_MAX_AGE_S or now >= idle_from + PAIRING_UNUSED_AGE_S
 
 
 def device_label(label: object) -> str:
@@ -302,6 +312,8 @@ class OfferBook:
     limiter: AttemptLimiter = field(default_factory=AttemptLimiter)
 
     def __post_init__(self) -> None:
+        if not _finite_time(self.ttl_s) or self.ttl_s <= 0:
+            raise ValueError("ttl_s must be finite and positive")
         self._lock = threading.Lock()
         self._offers: dict[str, _Offer] = {}
 
@@ -317,6 +329,12 @@ class OfferBook:
             code = _urlsafe(self.random_bytes(CODE_BYTES))
             if offer_id in self._offers:
                 raise PairingRefused("pairing_busy", "offer id collision")
+            if len(self._offers) >= _MAX_RETAINED_OFFERS:
+                # Dict order is issue order. Never evict a still-redeemable offer.
+                oldest = next((key for key, offer in self._offers.items() if self._state(offer, now) != OPEN), None)
+                if oldest is None:
+                    raise PairingRefused("pairing_busy", "offer book full")
+                del self._offers[oldest]
             self._offers[offer_id] = _Offer(offer_id, _digest(code), checked, name, now, now + self.ttl_s)
             return IssuedOffer(offer_id, code, checked, name, now + self.ttl_s)
 
@@ -417,6 +435,12 @@ class AssertionBook:
             assertion_id = _urlsafe(self.random_bytes(9))
             if assertion_id in self._by_id:
                 raise PairingRefused("assertion_busy", "assertion id collision")
+            if len(self._by_id) >= _MAX_RETAINED_ASSERTIONS:
+                oldest = next((key for key, record in self._by_id.items()
+                               if record.used or now >= record.issued_at + DANGEROUS_ASSERTION_TTL_S), None)
+                if oldest is None:
+                    raise PairingRefused("assertion_busy", "assertion book full")
+                del self._by_id[oldest]
             self._by_id[assertion_id] = _Assertion(assertion_id, action, now)
             return assertion_id
 

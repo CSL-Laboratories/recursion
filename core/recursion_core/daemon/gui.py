@@ -27,7 +27,7 @@ from collections.abc import Mapping
 import io
 import re
 import socket
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 import time
 from urllib.parse import unquote
 
@@ -580,10 +580,11 @@ def _ensure_wsgi():
             client gone) or was evicted to make room is not drained at all.
             """
             daemon_threads = True
+            _shutting_down = False
             request_queue_size = LISTEN_BACKLOG
 
             def __init__(self, *args):
-                self._gate = Lock()
+                self._gate = Condition(Lock())
                 self._live = 0        # connection threads started and not yet ended (MAX_LIVE_THREADS)
                 self._reading = {}    # connections still sending headers, oldest first
                 self._working = {}    # connections whose request is being answered -> is it a Stop
@@ -604,7 +605,7 @@ def _ensure_wsgi():
                     # A connection closed to make room keeps its thread until that thread sees the end of its read.
                     # Past MAX_LIVE_THREADS a new connection is refused at once, so a flood of connects never grows the
                     # threads without bound, whatever the platform does with a read on a shut socket.
-                    spare = self._live < MAX_LIVE_THREADS
+                    spare = not self._shutting_down and self._live < MAX_LIVE_THREADS
                     # Readers fill what answering leaves free, and never fewer than Stop's reserve.
                     readers = max(MAX_REQUEST_THREADS - len(self._working), STOP_RESERVED_THREADS)
                     full = not spare or len(self._reading) >= readers
@@ -649,7 +650,7 @@ def _ensure_wsgi():
                 path_info = unquote(path.split("?", 1)[0], encoding="iso-8859-1")
                 stop = method == "POST" and path_info in STOP_PATHS
                 with self._gate:
-                    if request not in self._reading and not stop:
+                    if (self._shutting_down or request not in self._reading) and not stop:
                         return False  # evicted: never dispatch a buffered GET/POST past the thread cap
                     limit = MAX_REQUEST_THREADS + STOP_RESERVED_THREADS if stop else MAX_REQUEST_THREADS
                     if len(self._working) >= limit:
@@ -657,6 +658,16 @@ def _ensure_wsgi():
                     self._reading.pop(request, None)  # an evicted Stop is no longer there
                     self._working[request] = stop
                     return True
+
+            def _release_working(self, request):
+                # Called under _gate on every path out of a handler.
+                self._working.pop(request, None)
+                if self._shutting_down and not self._working:
+                    self._gate.notify_all()
+
+            def wait_for_handlers(self):
+                with self._gate:
+                    self._gate.wait_for(lambda: not self._working, timeout=2.0)
 
             def begin_drain(self, request):
                 """The answer is out: give up the connection's slot. True: its thread may drain it now.
@@ -669,7 +680,7 @@ def _ensure_wsgi():
                 """
                 with self._gate:
                     self._reading.pop(request, None)
-                    self._working.pop(request, None)
+                    self._release_working(request)
                     if self._shutting_down or request in self._evicted or len(self._draining) >= MAX_DRAIN_THREADS:
                         return False
                     self._draining.add(request)
@@ -688,7 +699,7 @@ def _ensure_wsgi():
             def park_keepalive(self, request):
                 """Release the working slot and return an HTTP/1.1 connection to the evictable reader pool."""
                 with self._gate:
-                    self._working.pop(request, None)
+                    self._release_working(request)
                     if self._shutting_down or request in self._evicted:
                         return False
                     if len(self._reading) + len(self._working) >= MAX_REQUEST_THREADS:
@@ -713,7 +724,7 @@ def _ensure_wsgi():
                 """Once for each connection given a thread: when that thread ends, or when it could not be started."""
                 with self._gate:
                     self._reading.pop(request, None)
-                    self._working.pop(request, None)
+                    self._release_working(request)
                     self._draining.discard(request)
                     self._evicted.discard(request)
                     self._live -= 1
@@ -783,3 +794,4 @@ class LoopbackGUI:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        self.server.wait_for_handlers()

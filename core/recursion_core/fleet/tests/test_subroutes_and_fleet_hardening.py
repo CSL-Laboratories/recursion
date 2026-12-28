@@ -1,11 +1,14 @@
 """Hardening tests for subscription route policy, fleet brokers, and settings."""
 from __future__ import annotations
 
+import collections
 import contextlib
+import gc
 import os
 import stat
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -216,6 +219,103 @@ class FleetQuotaBrokerHardeningTests(unittest.TestCase):
             self.assertIn("live-leader", gate.sticky_until)
             self.assertIn("burst-9", gate.sticky_until)
             self.assertTrue(gate.finish_prefix_write(active))
+
+    def test_concurrent_leader_elections_scale_linearly_and_prune_abandoned_leaders(self) -> None:
+        now = 100.0
+        gate = quota.PrefixLeaderGate(clock=lambda: now)
+        t0 = time.perf_counter()
+        for idx in range(8000):
+            gate.begin_prefix_write(f"active-{idx}")
+        elapsed_s = time.perf_counter() - t0
+        self.assertEqual(len(gate._leaders), 8000)
+        self.assertEqual(len(gate._idle_sticky), 0)
+        self.assertLess(elapsed_s, 0.5, f"8000 distinct leader elections took {elapsed_s:.3f}s")
+
+        # Mixed active + idle eviction must evict only idle entries without scanning active leaders.
+        with mock.patch.object(quota, "_MAX_STICKY", 8002):
+            for idx in range(100):
+                ticket = gate.begin_prefix_write(f"burst-{idx}")
+                self.assertTrue(gate.finish_prefix_write(ticket))
+            self.assertEqual(len(gate._leaders), 8000)
+            self.assertLessEqual(len(gate._idle_sticky), 2)
+            self.assertEqual(set(gate._idle_sticky), set(gate.sticky_until) - set(gate._leaders))
+            # Re-electing an idle-sticky key promotes it out of _idle_sticky cleanly.
+            promoted_key = next(iter(gate._idle_sticky))
+            promoted = gate.begin_prefix_write(promoted_key)
+            self.assertNotIn(promoted_key, gate._idle_sticky)
+            self.assertIn(promoted_key, gate._leaders)
+            self.assertTrue(gate.finish_prefix_write(promoted))
+            self.assertEqual(set(gate._idle_sticky), set(gate.sticky_until) - set(gate._leaders))
+
+        # Advancing past T_STREAM_S prunes all abandoned leaders in one amortized sweep.
+        now += quota.T_STREAM_S
+        fresh = gate.begin_prefix_write("after-expiry")
+        self.assertEqual(list(gate._leaders), ["after-expiry"])
+        self.assertEqual(len(gate._idle_sticky), 0)
+        self.assertEqual(list(gate.sticky_until), ["after-expiry"])
+        self.assertTrue(gate.finish_prefix_write(fresh))
+        self.assertEqual(list(gate._idle_sticky), ["after-expiry"])
+
+        # Marked-then-abandoned leader with remaining grace transitions cleanly to _idle_sticky on expiry.
+        now = 500.0
+        gate2 = quota.PrefixLeaderGate(clock=lambda: now)
+        marked = gate2.begin_prefix_write("marked-key")
+        now += 50.0
+        self.assertTrue(gate2.mark_cache_written(marked))
+        now = 500.0 + quota.T_STREAM_S
+        self.assertTrue(gate2.is_sticky("marked-key"))
+        self.assertNotIn("marked-key", gate2._leaders)
+        self.assertIn("marked-key", gate2._idle_sticky)
+        now = 550.0 + quota.GRACE_S
+        self.assertFalse(gate2.is_sticky("marked-key"))
+        self.assertEqual(gate2.sticky_until, {})
+        self.assertEqual(gate2._idle_sticky, {})
+
+    def test_mass_expiry_head_sweep_scales_linearly(self) -> None:
+        now = 100.0
+        gate = quota.PrefixLeaderGate(clock=lambda: now)
+        self.assertIs(type(gate._leaders), collections.OrderedDict)
+        self.assertIs(type(gate._idle_sticky), collections.OrderedDict)
+        cpu_clock = getattr(time, "thread_time", time.process_time)
+
+        def _measure_sweep(count: int) -> float:
+            nonlocal now
+            g = quota.PrefixLeaderGate(clock=lambda: now)
+            for idx in range(count):
+                g.begin_prefix_write(f"sweep-{idx}")
+            self.assertEqual(len(g._leaders), count)
+            now += quota.T_STREAM_S
+            t0 = cpu_clock()
+            self.assertFalse(g.is_sticky("probe"))
+            elapsed = cpu_clock() - t0
+            self.assertEqual(len(g._leaders), 0)
+            self.assertEqual(len(g.sticky_until), 0)
+            self.assertEqual(len(g._idle_sticky), 0)
+            return elapsed
+
+        # Compare equal total swept leaders (8 x 8000 vs 2 x 32000) using per-thread CPU time
+        # with GC paused: O(N) OrderedDict sweeps stay near 1.0x even under 2x CPU oversubscription,
+        # while O(N^2) plain-dict scans exceed 2.5x. Retry up to 3 attempts for noisy CI runners.
+        ratios: list[float] = []
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(3):
+                small_cpu = sum(_measure_sweep(8000) for _ in range(8))
+                large_cpu = sum(_measure_sweep(32000) for _ in range(2))
+                if small_cpu <= 0.0:
+                    continue
+                ratio = large_cpu / small_cpu
+                ratios.append(ratio)
+                if ratio < 2.1:
+                    break
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+        self.assertTrue(
+            ratios and min(ratios) < 2.1,
+            f"equal-work 2x32000 / 8x8000 CPU sweep ratios {ratios} exceeded linear bound 2.1x",
+        )
 
 
 class SettingsHardeningTests(unittest.TestCase):

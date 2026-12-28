@@ -291,11 +291,18 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
         if files:
             return f"reads EnvironmentFile={files[0]}, which can set HOME"
         home_val = assigned.get("HOME")
+        is_unset = False
         if home_val is not None:
             is_unset, indet = _unset_exact("HOME", home_val, unset_pairs, home)
             if indet is not None:
                 return (f"has UnsetEnvironment={indet}, which uses an unexpanded specifier, "
                         "so where it keeps the daemon's state cannot be told")
+        if "HOME" in passed and (
+            (home_val is not None and not is_unset)
+            or (expected != default and os.path.realpath(expected) != os.path.realpath(default))
+        ):
+            return "passes the user manager's own HOME to the daemon (PassEnvironment)"
+        if home_val is not None:
             if not is_unset:
                 expanded_home = _expand_specifiers(home_val, home)
                 if expanded_home is None or not os.path.isabs(expanded_home):
@@ -303,6 +310,10 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
                 if os.path.realpath(expanded_home) != os.path.realpath(home):
                     effective_home = expanded_home
                     home_from_unit = home_val
+        elif any(pair.startswith("HOME=") for pair in unset_pairs):
+            shown = min(pair for pair in unset_pairs if pair.startswith("HOME="))
+            return (f"has UnsetEnvironment={shown}, which may remove the user manager's own value, "
+                    "so where it keeps the daemon's state cannot be told")
     effective_default = default_state_home(effective_home)
     if os.path.realpath(expected) == os.path.realpath(effective_default):
         return None

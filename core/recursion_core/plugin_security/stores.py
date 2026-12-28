@@ -68,6 +68,7 @@ on Windows too, where non-reparse stores continue to open as before.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -96,12 +97,51 @@ KINDS = {
 _SIDE_FILES = ("-wal", "-shm", "-journal")
 _UNSAFE_BITS = stat.S_IWGRP | stat.S_IWOTH
 _MAX_LINKS = 40  # Linux's MAXSYMLINKS: the links one path lookup follows before ELOOP
+_NT_DRIVE_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_NT_INVALID_CHARS = '<>"|?*'
+_NT_DEVICE_NAME = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$)$",
+    re.IGNORECASE,
+)
 
 
 def _prefix(magic: object) -> str:
     if type(magic) is not str or magic not in KINDS:  # str first: a list or a dict is not hashable
         raise ValueError(f"not a store this module knows: {magic!r}")
     return KINDS[magic]
+
+
+def _validate_nt_path(text: str, prefix: str) -> None:
+    """Refuse Windows ADS colons, UNC/device roots, control chars, '..', trailing dots/spaces, and device names."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise Refused(f"{prefix}_untrusted", "the path has a control character in it")
+    normalized = text.replace("/", "\\")
+    if normalized.startswith("\\\\"):
+        raise Refused(f"{prefix}_untrusted", "UNC and device namespace paths are refused")
+    if len(normalized) >= 3 and normalized[0] in _NT_DRIVE_LETTERS and normalized[1] == ":" and normalized[2] == "\\":
+        rest = normalized[3:]
+    elif os.sep == "/" and normalized.startswith("\\"):
+        # Simulated-Windows tests on POSIX pass POSIX paths with os.name patched to "nt".
+        rest = normalized[1:]
+    else:
+        raise Refused(f"{prefix}_untrusted", "the path must use a local drive root")
+    parts = [part for part in rest.split("\\") if part]
+    if not parts:
+        raise Refused(f"{prefix}_untrusted", "the path names no store file")
+    for part in parts:
+        if part == ".":
+            continue
+        if part == "..":
+            raise Refused(f"{prefix}_untrusted", "the path contains a '..' segment")
+        if ":" in part:
+            raise Refused(f"{prefix}_untrusted", "the path contains a colon or alternate data stream")
+        if any(ch in _NT_INVALID_CHARS for ch in part):
+            raise Refused(f"{prefix}_untrusted", "the path contains an invalid Windows character")
+        if part.endswith(".") or part.endswith(" "):
+            raise Refused(f"{prefix}_untrusted", "a path component ends with a dot or space")
+        stem = part.partition(".")[0].rstrip(" ")
+        if _NT_DEVICE_NAME.fullmatch(stem):
+            raise Refused(f"{prefix}_untrusted", f"{part} is a reserved Windows device name")
 
 
 def _absolute(path: object, prefix: str) -> str:
@@ -117,13 +157,13 @@ def _absolute(path: object, prefix: str) -> str:
         os.fsencode(text)  # a lone surrogate no file name can hold would make os.lstat raise
     except UnicodeEncodeError:
         raise Refused(f"{prefix}_untrusted", "the path cannot be written as a file name") from None
+    if os.name == "nt":
+        _validate_nt_path(text, prefix)
     return text
 
 
 def _is_reparse(info: os.stat_result) -> bool:
-    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not flag:
-        return False
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return bool(getattr(info, "st_file_attributes", 0) & flag)
 
 
@@ -180,8 +220,9 @@ def _check_ancestors(folder: str, prefix: str) -> None:
     _trusted_folder("/", _lstat("/", prefix), trusted, prefix)
     while names:
         # ``current`` holds no link, so ``current/..`` and ``current/.`` name what the kernel's own
-        # resolution reaches there, and they are checked like any other name.
-        candidate = os.path.join(current, names.pop(0))
+        # resolution reaches there, and they are checked like any other name before collapsing.
+        part = names.pop(0)
+        candidate = os.path.join(current, part)
         info = _lstat(candidate, prefix)
         if stat.S_ISLNK(info.st_mode):
             if info.st_uid not in trusted:
@@ -197,12 +238,18 @@ def _check_ancestors(folder: str, prefix: str) -> None:
                 raise Refused(f"{prefix}_invalid", f"{candidate}: {type(exc).__name__}") from None
             if target.startswith("/"):
                 current = "/"
-            names[:0] = [part for part in target.split("/") if part]
+            names[:0] = [item for item in target.split("/") if item]
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise Refused(f"{prefix}_untrusted", f"{candidate} is not a folder")
-        _trusted_folder(candidate, info, trusted, prefix)
-        current = candidate
+        if part == ".":
+            resolved = current
+        elif part == "..":
+            resolved = os.path.dirname(current)
+        else:
+            resolved = candidate
+        _trusted_folder(resolved, info, trusted, prefix)
+        current = resolved
 
 
 def _check_nt_ancestors(folder: str, prefix: str) -> None:
@@ -225,7 +272,7 @@ def _check_nt_ancestors(folder: str, prefix: str) -> None:
         if not hasattr(info, "st_file_attributes"):
             current = parent
             continue
-        if _is_reparse(info):
+        if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
             raise Refused(f"{prefix}_untrusted", f"{current} is a reparse point")
         if not stat.S_ISDIR(info.st_mode):
             raise Refused(f"{prefix}_untrusted", f"{current} is not a folder")

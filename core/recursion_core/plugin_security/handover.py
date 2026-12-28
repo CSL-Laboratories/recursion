@@ -62,7 +62,9 @@ Every refusal is the package's ``Refused``: ``platform_unsupported`` with the wo
 from __future__ import annotations
 
 import array
+import contextlib
 import errno
+import math
 import os
 import select
 import socket
@@ -233,11 +235,29 @@ class HandoverTable:
         self._lock = threading.Lock()
         self._hosts: dict[str, dict[int, int]] = {}
         self._host_locks: dict[str, threading.Lock] = {}
+        self._host_lock_waiters: dict[str, int] = {}
         self._next = 1
 
-    def _host_lock(self, host_id: str) -> threading.Lock:
+    @contextlib.contextmanager
+    def _host_lock(self, host_id: str):
         with self._lock:
-            return self._host_locks.setdefault(host_id, threading.Lock())
+            lock = self._host_locks.get(host_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_locks[host_id] = lock
+            self._host_lock_waiters[host_id] = self._host_lock_waiters.get(host_id, 0) + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                remaining = self._host_lock_waiters[host_id] - 1
+                if remaining > 0:
+                    self._host_lock_waiters[host_id] = remaining
+                else:
+                    self._host_lock_waiters.pop(host_id, None)
+                    if host_id not in self._hosts:
+                        self._host_locks.pop(host_id, None)
 
     def handed(self, host_id: str) -> tuple[int, ...]:
         """The handles of the sockets this table keeps for ``host_id``."""
@@ -373,7 +393,10 @@ class HandoverTable:
             return False
         with self._host_lock(host_id):  # a cut_host of this host waits until the shutdown is done
             with self._lock:
-                fd = self._hosts.get(host_id, {}).pop(handle, None)
+                host_map = self._hosts.get(host_id)
+                fd = host_map.pop(handle, None) if host_map is not None else None
+                if host_map is not None and not host_map:
+                    self._hosts.pop(host_id, None)
             if fd is None:
                 return False
             _cut_fd(fd)
@@ -421,7 +444,7 @@ def _sender(channel: socket.socket) -> socket.socket:
 def _wait_writable(channel: socket.socket, timeout: float) -> None:
     poller = select.poll()
     poller.register(channel.fileno(), select.POLLOUT)
-    poller.poll(max(0, int(timeout * 1000)))
+    poller.poll(max(0, math.ceil(timeout * 1000)))
 
 
 def receive_handover(channel: socket.socket, bufsize: int, *, timeout: float | None):

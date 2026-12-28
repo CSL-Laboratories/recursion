@@ -85,7 +85,7 @@ def owned_paths(roots: Roots) -> Owned:
     home = _directory_root(roots.home)
     unit_dir = os.path.join(home, ".config", "systemd", "user")
     chosen = chosen_state_home(home, roots.state_home)
-    base = state_home(home, roots.state_home)
+    base = chosen if chosen is not None else default_state_home(home)
     state = os.path.join(base, STATE_FOLDER)
     store_dir = os.path.join(state, STORE_FOLDER)
     config = os.path.join(home, ".config", CONFIG_FOLDER)
@@ -120,21 +120,32 @@ def chosen_state_home(home: str, value: str | None) -> str | None:
     """The place the person chose with ``XDG_STATE_HOME``, or None when the default applies.
 
     Unset or empty is the default, as the standard and the daemon read it; so is a value naming the
-    default itself (links followed). A relative value is refused ``state_home_relative``: it would name
-    a folder relative to wherever a process starts, so the stores could be made in one place and the
-    daemon look in another. The text names the value and the way out."""
+    default itself (links followed through ``_real_folder`` / ``_directory_root`` before comparison).
+    A value holding a NUL byte is refused ``state_home_invalid``. A relative value is refused
+    ``state_home_relative``: it would name a folder relative to wherever a process starts, so the
+    stores could be made in one place and the daemon look in another. The text names the value and
+    the way out."""
 
-    if not value:
+    if value is None or value == "":
         return None
+    if type(value) is not str:
+        raise InstallRefused("roots")
+    if "\0" in value:
+        raise InstallRefused("state_home_invalid", "XDG_STATE_HOME holds a NUL character")
     default = default_state_home(home)
     if not os.path.isabs(value):
         raise InstallRefused(
             "state_home_relative",
             f"XDG_STATE_HOME is {value}, a relative path, which names no folder for sure. Set it to an "
             f"absolute path, or unset it to keep the state in {default}")
-    if os.path.realpath(value) == os.path.realpath(default):
+    real_value = _real_folder(value)
+    try:
+        real_default = _real_folder(default)
+    except InstallRefused:
+        real_default = None
+    if real_default is not None and real_value == real_default:
         return None
-    return value
+    return real_value
 
 
 def state_home(home: str, value: str | None) -> str:
@@ -145,7 +156,7 @@ def state_home(home: str, value: str | None) -> str:
     refused ``folder_untrusted``, and a link of the person's own is followed to the real folder."""
 
     chosen = chosen_state_home(home, value)
-    return _real_folder(chosen) if chosen is not None else default_state_home(home)
+    return chosen if chosen is not None else default_state_home(home)
 
 
 def _real_folder(path: str) -> str:
@@ -155,6 +166,10 @@ def _real_folder(path: str) -> str:
     nearest = path
     while not os.path.lexists(nearest) and os.path.dirname(nearest) != nearest:
         nearest = os.path.dirname(nearest)
+    tail = path[len(nearest):].lstrip(os.sep)
+    if ".." in tail.split(os.sep):
+        raise InstallRefused("folder_untrusted", f"{path} climbs out of {nearest}, the nearest folder there, "
+                             "through folders that are not there yet; name the folder without '..'")
     real = _directory_root(nearest)
     rest = os.path.relpath(path, nearest)
     if rest != "." and ".." in rest.split(os.sep):
@@ -232,12 +247,15 @@ def _directory_root(path: object) -> str:
     _refuse_without_geteuid()
     if type(path) is not str or not os.path.isabs(path):
         raise InstallRefused("relative_path", "a root is an absolute path")
+    if "\0" in path:
+        raise InstallRefused("folder_untrusted", "a root holds a NUL character")
     trusted = (0, os.geteuid())
     names = [name for name in path.split("/") if name]
     current, links = "/", 0
     _trusted_folder("/", os.lstat("/"), trusted)
     while names:
-        candidate = os.path.join(current, names.pop(0))
+        part = names.pop(0)
+        candidate = os.path.join(current, part)
         try:
             info = os.lstat(candidate)
         except FileNotFoundError:
@@ -256,12 +274,18 @@ def _directory_root(path: object) -> str:
                 raise InstallRefused("folder_untrusted", f"{candidate}: {type(exc).__name__}") from None
             if target.startswith("/"):
                 current = "/"
-            names[:0] = [part for part in target.split("/") if part]
+            names[:0] = [item for item in target.split("/") if item]
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise InstallRefused("root", f"{path} is not a folder")
-        _trusted_folder(candidate, info, trusted)
-        current = candidate
+        if part == ".":
+            resolved = current
+        elif part == "..":
+            resolved = os.path.dirname(current)
+        else:
+            resolved = candidate
+        _trusted_folder(resolved, info, trusted)
+        current = resolved
     home = os.lstat(current)
     if home.st_uid != os.geteuid():
         raise InstallRefused("folder_untrusted", f"{current} is owned by another user")

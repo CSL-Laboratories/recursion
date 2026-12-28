@@ -464,6 +464,10 @@ class TrustStore:
         return db
 
     @staticmethod
+    def _is_reparse(info: os.stat_result) -> bool:
+        return bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+    @staticmethod
     def _check_optional_regular_file(src: str) -> None:
         try:
             info = os.lstat(src)
@@ -471,22 +475,14 @@ class TrustStore:
             return
         except OSError:
             raise Refused("revocation_store_invalid") from None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        if stat.S_ISLNK(info.st_mode) or TrustStore._is_reparse(info) or not stat.S_ISREG(info.st_mode):
             raise Refused("revocation_store_invalid")
 
     @staticmethod
-    def _read_regular_file(
-        src: str, dst: str | None = None, *, missing_ok: bool
-    ) -> tuple[int, int, int, int, int, bytes] | None:
-        read_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NOINHERIT", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
-        if not hasattr(os, "O_NOFOLLOW"):
+    def _read_regular_file(src: str, dst: str | None = None, *, missing_ok: bool) -> tuple[int, int, int, int, int, bytes] | None:
+        read_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                      | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_BINARY", 0))
+        if not hasattr(os, "O_NOFOLLOW") or os.name == "nt":
             try:
                 info = os.lstat(src)
             except FileNotFoundError:
@@ -495,7 +491,7 @@ class TrustStore:
                 raise Refused("revocation_store_missing") from None
             except OSError:
                 raise Refused("revocation_store_invalid") from None
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            if stat.S_ISLNK(info.st_mode) or TrustStore._is_reparse(info) or not stat.S_ISREG(info.st_mode):
                 raise Refused("revocation_store_invalid")
         try:
             src_fd = os.open(src, read_flags)
@@ -893,7 +889,7 @@ class ReservedEffects:
         object.__setattr__(self, "credential_prefixes", prefixes)
 
     def host_reserved(self, destination: str) -> bool:
-        host = destination.split(":", 1)[0]
+        host = destination.split(":", 1)[0].lower().rstrip(".")
         return any(host == r or host.endswith("." + r) for r in self.hosts)
 
     def credential_reserved(self, ref: str) -> bool:

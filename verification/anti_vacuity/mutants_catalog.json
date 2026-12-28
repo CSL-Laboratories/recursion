@@ -38,9 +38,9 @@
     "tlc": ["java", "-XX:+UseParallelGC", "-Djava.io.tmpdir={scratch}", "-cp", "{tla_jar}", "tlc2.TLC", "-workers", "auto", "-metadir", "{scratch}/tlc-states", "-cleanup", "LeaseCommitPoint"]
   },
   "surface_digests": {
-    "verification/anti_vacuity/surface_a_anticheat.py": "18e8670002ecd692eb0bc37f7e2421d93a8abb4e4b3f8ed328e8423e8b785a0b",
+    "verification/anti_vacuity/surface_a_anticheat.py": "a5cfb9a57f884746106fc4e51e85f8565f8e74fccca6d61bba43edc594165852",
     "verification/anti_vacuity/surface_b_ast_binder.py": "7edc51ebfd2ad21fd475a42cc777cd7df43e68b4d9ca30d1f5f311a4413b3e32",
-    "verification/anti_vacuity/surface_c_mutation_gate.py": "8df19c08fce28e6cb9773bd5c0893bc3b47186005aad6b805b09ad36ae517c7a",
+    "verification/anti_vacuity/surface_c_mutation_gate.py": "855dbe49c11c5dfd6d2462b70a719b4c1ef1482376bb9e253948a0048130c0a9",
     "verification/tla/specular_trace_driver.py": "12aaf91419d6e23d6cbcc63720404fe3fcbc1be2a1216252506f6264ac7bb106"
   },
   "module_spec_hashes": {

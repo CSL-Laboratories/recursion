@@ -26,6 +26,8 @@ set, is called with that path after each open or create returns a handle.
 """
 from __future__ import annotations
 
+import threading
+
 from recursion_core.win32.paths import (
     Probe,
     SharingViolation,
@@ -35,6 +37,8 @@ from recursion_core.win32.paths import (
     protected_sddl,
     split_root,
 )
+
+_TREE_LOCK = threading.RLock()
 
 
 class _Object:
@@ -73,24 +77,26 @@ class RecordingFake:
         self._handles: dict[int, tuple[_Object, str]] = {}
         self._next = 1
         root, names = split_root(normalize_windows_path(local_appdata))
-        node = self.tree.setdefault(root, self._folder())
-        for name in names:  # the folders above the state directory, the user's own unless planted otherwise
-            found = node.child(name)
-            if found is None:
-                found = node.children[name] = self._folder()
-            node = found
+        with _TREE_LOCK:
+            node = self.tree.setdefault(root, self._folder())
+            for name in names:  # the folders above the state directory, the user's own unless planted otherwise
+                found = node.child(name)
+                if found is None:
+                    found = node.children[name] = self._folder()
+                node = found
 
     @property
     def objects(self) -> dict[str, _Object]:
         """Every object by its current path."""
 
-        out: dict[str, _Object] = {}
-        stack = list(self.tree.items())
-        while stack:
-            path, obj = stack.pop()
-            out[path] = obj
-            stack.extend((_join(path, name), child) for name, child in obj.children.items())
-        return out
+        with _TREE_LOCK:
+            out: dict[str, _Object] = {}
+            stack = list(self.tree.items())
+            while stack:
+                path, obj = stack.pop()
+                out[path] = obj
+                stack.extend((_join(path, name), child) for name, child in obj.children.items())
+            return out
 
     def plant(
         self,
@@ -105,105 +111,127 @@ class RecordingFake:
     ) -> None:
         """Put a new object at ``path`` in place of what stood there (folders above are made as needed)."""
 
-        self._attach(path, _Object(is_dir, is_reparse, owner, dacl, links, local))
+        with _TREE_LOCK:
+            self._attach(path, _Object(is_dir, is_reparse, owner, dacl, links, local))
 
     def move(self, path: str, to: str) -> None:
         """Rename the object at ``path`` to ``to``; handles already open on it stay bound to it."""
 
-        parent, name = self._parent(path)
-        obj = parent.children.pop(next(key for key in parent.children if key.casefold() == name.casefold()))
-        self._attach(to, obj)
+        with _TREE_LOCK:
+            parent, name = self._parent(path)
+            key = next(key for key in parent.children if key.casefold() == name.casefold())
+            obj = parent.children[key]
+            if obj.exclusive:
+                raise SharingViolation(path)
+            del parent.children[key]
+            self._attach(to, obj)
 
     def open_handles(self) -> list[str]:
         """The paths named by the handles still open, in the order they were opened."""
 
-        return [self._handles[handle][1] for handle in sorted(self._handles)]
+        with _TREE_LOCK:
+            return [self._handles[handle][1] for handle in sorted(self._handles)]
 
     def kill(self) -> None:
         """This process ends: every handle it holds closes and its byte locks drop, with no release call."""
 
-        for handle in list(self._handles):
-            self._close(handle)
+        with _TREE_LOCK:
+            for handle in list(self._handles):
+                self._close(handle)
 
     def current_user_sid(self) -> str:
-        self.calls.append(("current_user_sid",))
-        return self.user_sid
+        with _TREE_LOCK:
+            self.calls.append(("current_user_sid",))
+            return self.user_sid
 
     def local_appdata(self) -> str:
-        self.calls.append(("local_appdata",))
-        return self._local_appdata
+        with _TREE_LOCK:
+            self.calls.append(("local_appdata",))
+            return self._local_appdata
 
     def open_root(self, path: str) -> int:
-        self.calls.append(("open_root", path))
-        obj = self.tree.get(path)
-        if obj is None:
-            raise FileNotFoundError(path)
+        with _TREE_LOCK:
+            self.calls.append(("open_root", path))
+            obj = self.tree.get(path)
+            if obj is None:
+                raise FileNotFoundError(path)
         return self._opened(obj, path)
 
     def open_dir(self, parent: int, name: str) -> int | None:
-        folder, path = self._named(parent, name)
-        self.calls.append(("open_dir", path))
-        obj = folder.child(name)
-        if obj is None:
-            return None
-        if not obj.is_reparse and not obj.is_dir:
-            raise Win32Refused("path_refused")
+        with _TREE_LOCK:
+            folder, path = self._named(parent, name)
+            self.calls.append(("open_dir", path))
+            obj = folder.child(name)
+            if obj is None:
+                return None
+            if not obj.is_reparse and not obj.is_dir:
+                raise Win32Refused("path_refused")
         return self._opened(obj, path)
 
     def create_dir(self, parent: int, name: str, sddl: str) -> int:
-        folder, path = self._named(parent, name)
-        self.calls.append(("create_dir", path, sddl))
-        if folder.child(name) is not None:
-            raise FileExistsError(path)
-        obj = folder.children[name] = _Object(True, False, self.user_sid, sddl)
+        with _TREE_LOCK:
+            folder, path = self._named(parent, name)
+            self.calls.append(("create_dir", path, sddl))
+            if folder.child(name) is not None:
+                raise FileExistsError(path)
+            obj = folder.children[name] = _Object(True, False, self.user_sid, sddl)
         return self._opened(obj, path)
 
     def open_lock(self, parent: int, name: str, sddl: str) -> int:
-        folder, path = self._named(parent, name)
-        self.calls.append(("open_lock", path, sddl))
-        obj = folder.child(name)
-        if obj is None:
-            obj = folder.children[name] = _Object(False, False, self.user_sid, sddl)
-        elif obj.is_dir and not obj.is_reparse:
-            raise Win32Refused("path_refused")
+        with _TREE_LOCK:
+            folder, path = self._named(parent, name)
+            self.calls.append(("open_lock", path, sddl))
+            obj = folder.child(name)
+            if obj is None:
+                obj = folder.children[name] = _Object(False, False, self.user_sid, sddl)
+            elif obj.is_dir and not obj.is_reparse:
+                raise Win32Refused("path_refused")
         return self._opened(obj, path)
 
     def describe(self, handle: int) -> Probe:
-        obj, path = self._handles[handle]
-        self.calls.append(("describe", path))
-        if obj.is_reparse:
-            return Probe(obj.is_dir, True, None, None)
-        return Probe(obj.is_dir, False, obj.owner, obj.dacl)
+        with _TREE_LOCK:
+            obj, path = self._handles[handle]
+            self.calls.append(("describe", path))
+            if obj.is_reparse:
+                return Probe(obj.is_dir, True, None, None)
+            return Probe(obj.is_dir, False, obj.owner, obj.dacl)
 
     def apply_handle(self, handle: int, sddl: str) -> None:
-        obj, path = self._handles[handle]
-        self.calls.append(("apply_handle", path, sddl))
-        if obj.is_reparse or self.hold_dacl:
-            return
-        obj.dacl = sddl
+        with _TREE_LOCK:
+            obj, path = self._handles[handle]
+            self.calls.append(("apply_handle", path, sddl))
+            if obj.is_reparse:
+                raise Win32Refused("reparse_point")
+            if self.hold_dacl:
+                return
+            obj.dacl = sddl
 
     def links(self, handle: int) -> int:
-        obj, path = self._handles[handle]
-        self.calls.append(("links", path))
-        return obj.links
+        with _TREE_LOCK:
+            obj, path = self._handles[handle]
+            self.calls.append(("links", path))
+            return obj.links
 
     def local_volume(self, handle: int) -> bool:
-        obj, path = self._handles[handle]
-        self.calls.append(("local_volume", path))
-        return obj.local
+        with _TREE_LOCK:
+            obj, path = self._handles[handle]
+            self.calls.append(("local_volume", path))
+            return obj.local
 
     def lock(self, handle: int) -> int:
-        obj, path = self._handles[handle]
-        self.calls.append(("lock", path))
-        if obj.locked_by is not None:
-            raise SharingViolation(path)
-        held = self._new_handle(obj, path)
-        obj.locked_by = (id(self), held)
-        return held
+        with _TREE_LOCK:
+            obj, path = self._handles[handle]
+            self.calls.append(("lock", path))
+            if obj.locked_by is not None:
+                raise SharingViolation(path)
+            held = self._new_handle(obj, path)
+            obj.locked_by = (id(self), held)
+            return held
 
     def release_handle(self, handle: int) -> None:
-        self.calls.append(("release_handle", self._handles[handle][1]))
-        self._close(handle)
+        with _TREE_LOCK:
+            self.calls.append(("release_handle", self._handles[handle][1]))
+            self._close(handle)
 
     def _folder(self) -> _Object:
         return _Object(True, False, self.user_sid, protected_sddl(self.user_sid))
@@ -231,15 +259,28 @@ class RecordingFake:
         parent.children[name] = obj
 
     def _named(self, parent: int, name: str) -> tuple[_Object, str]:
-        if not name or "\\" in name or "/" in name:
+        if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
             raise Win32Refused("path_refused")
+        try:
+            if len(name.encode("utf-16-le")) + 2 > 0xFFFF:
+                raise Win32Refused("path_refused")
+        except UnicodeEncodeError:
+            raise Win32Refused("path_refused") from None
         folder, path = self._handles[parent]
         return folder, _join(path, name)
 
     def _opened(self, obj: _Object, path: str) -> int:
-        handle = self._new_handle(obj, path)
-        if self.on_open is not None:
-            self.on_open(path)
+        with _TREE_LOCK:
+            handle = self._new_handle(obj, path)
+            hook = self.on_open
+        if hook is not None:
+            try:
+                hook(path)
+            except BaseException:
+                with _TREE_LOCK:
+                    if handle in self._handles:
+                        self._close(handle)
+                raise
         return handle
 
     def _close(self, handle: int) -> None:

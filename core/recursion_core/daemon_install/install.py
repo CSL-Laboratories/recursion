@@ -46,7 +46,7 @@ from .layout import (BREAKER_FILE, LEDGER_FILE, REVOCATION_FILE, STATE_FOLDER, S
                      check_dirs, check_private_dir, check_state_root, default_state_home, ensure_dir,
                      ensure_state_root, file_untrusted, held_regular, owned_paths, read_regular_and_stat,
                      replace_regular, still_holds, still_names, unlink_regular, write_exclusive)
-from .layout import _MAX_LINKS, _existing_folder, _folders_below, _fsync_dir, _nearest_trusted
+from .layout import _MAX_LINKS, _existing_folder, _folders_below, _fsync_dir, _nearest_trusted, _take_away
 from .unit import MARKER, UNIT_NAME, _expand_specifiers, render_unit, state_elsewhere
 from recursion_core.daemon_install.mountinfo import MOUNTINFO, mount_lines, read_mountinfo
 
@@ -602,25 +602,22 @@ def _lock_profile(paths: Owned, held: contextlib.ExitStack) -> str:
         fd = os.open(paths.home, _FOLDER_OPEN | getattr(os, "O_NONBLOCK", 0))  # the resolved home, never a link
     except OSError as exc:
         return _UNLOCKED.format(home=_shown(paths.home), why=errno.errorcode.get(exc.errno, str(exc.errno)))
+    owned = [fd]
+    held.callback(lambda: owned and os.close(owned.pop()))
     deadline = None if INSTALL_LOCK_WAIT is None else time.monotonic() + INSTALL_LOCK_WAIT
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if deadline is not None and time.monotonic() >= deadline:
-                os.close(fd)
                 raise InstallRefused("install_running", _RUNNING.format(home=_shown(paths.home))) from None
-            try:
-                time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
-                                                                                    deadline - time.monotonic())))
-            except BaseException:  # an interrupt while it waits (Ctrl+C) gives the folder back, as a refusal does
-                os.close(fd)
-                raise
+            time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
+                                                                                deadline - time.monotonic())))
             continue
         except OSError as exc:
-            os.close(fd)
+            if owned:
+                os.close(owned.pop())
             return _UNLOCKED.format(home=_shown(paths.home), why=errno.errorcode.get(exc.errno, str(exc.errno)))
-        held.callback(os.close, fd)  # closing the folder lets the lock go, after everything else the step holds
         return ""
 
 
@@ -669,45 +666,6 @@ def _remove_entry(fd: int, name: str, mine: tuple[int, int]) -> None:
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if (info.st_dev, info.st_ino) == mine:
             os.unlink(name, dir_fd=fd)
-
-
-def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
-    """Remove the file ``name`` of the opened folder ``fd`` only if, at the moment it is removed, it is the very
-    file ``mine`` this run made: the entry is first renamed to a fresh name of this run in the same folder, where
-    no other program puts a file, and the file at that name is compared with ``mine``; only then is it unlinked. A
-    file of another program found so is put back at its name (never over a file put there since) and kept.
-    Returns ("removed", ""), ("gone", "") when nothing is at the name, ("other", "") when another file is there,
-    or ("left", the name the run's file is at) when it could not be removed."""
-
-    aside = f".{name}.{secrets.token_hex(8)}.gone"
-    try:
-        os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileNotFoundError:
-        return "gone", ""
-    except OSError:
-        return "left", name
-    try:
-        info = os.stat(aside, dir_fd=fd, follow_symlinks=False)
-    except OSError:
-        return "left", aside
-    if (info.st_dev, info.st_ino) == mine:
-        try:
-            os.unlink(aside, dir_fd=fd)
-        except FileNotFoundError:
-            return "gone", ""
-        except OSError:
-            return "left", aside
-        return "removed", ""
-    try:  # another program's file: back at its name, never over one put there since
-        os.link(aside, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        os.unlink(aside, dir_fd=fd)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.stat(name, dir_fd=fd, follow_symlinks=False)
-            return "other", ""
-        with contextlib.suppress(OSError):
-            os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
-    return "other", ""
 
 
 def _open_store(path: str, magic: str, *, check_only: bool = False) -> None:
@@ -958,14 +916,24 @@ class _Run:
             while view:
                 view = view[os.write(out, view):]
             os.fsync(out)
+            recorded = False
             try:
-                os.link(part, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
-                raise InstallRefused(f"{prefix}_exists", f"{path}: {name}") from None
-            except OSError as exc:
-                raise InstallRefused("store_not_created", f"{path}: cannot link the new store: {type(exc).__name__}: "
-                                     f"{exc}") from None
-            self.made.append(("file", fd, name, mine, path))
+                try:
+                    os.link(part, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    raise InstallRefused(f"{prefix}_exists", f"{path}: {name}") from None
+                except OSError as exc:
+                    raise InstallRefused("store_not_created", f"{path}: cannot link the new store: {type(exc).__name__}: "
+                                         f"{exc}") from None
+                self.made.append(("file", fd, name, mine, path))
+                recorded = True
+            except BaseException:
+                if not recorded:
+                    with contextlib.suppress(OSError):
+                        now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if (now.st_dev, now.st_ino) == mine:
+                            self.made.append(("file", fd, name, mine, path))
+                raise
             os.fsync(fd)
         except OSError as exc:
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
@@ -1080,11 +1048,22 @@ class _Run:
         """Remove what this step made, newest first; the paths it could not remove."""
 
         left = []
+        ledger_kept = False
         for what, fd, name, mine, path in reversed(self.made):
             if what == "file":  # proven to be the very file made at the moment it is removed
                 status, at = _take_away(fd, name, mine)
                 if status == "left":
                     left.append(os.path.join(os.path.dirname(path), at))
+                    if name == LEDGER_FILE and at == name:
+                        try:
+                            cur = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            ledger_kept = True
+                        else:
+                            if (cur.st_dev, cur.st_ino) == mine:
+                                ledger_kept = True
                 continue
             try:
                 info = os.stat(name, dir_fd=fd if fd >= 0 else None, follow_symlinks=False)
@@ -1102,14 +1081,18 @@ class _Run:
             except OSError:
                 left.append(path)
         if self.pem is not None:  # the key made now, with the ledger made for it (removed above, newest first)
-            removed, kept = self._key_by_path()
-            left += kept
-            for fd in self.key_dirs:
-                found, kept = self._key_in(fd)
-                removed = removed or found
-                left += [where for where in kept if where not in left]
-            if self.key_written and not removed:
-                self.notes.append(_KEY_MOVED.format(path=_shown(self.key_path)))
+            if ledger_kept:
+                if self.key_path and self.key_path not in left:
+                    left.append(self.key_path)
+            else:
+                removed, kept = self._key_by_path()
+                left += kept
+                for fd in self.key_dirs:
+                    found, kept = self._key_in(fd)
+                    removed = removed or found
+                    left += [where for where in kept if where not in left]
+                if self.key_written and not removed:
+                    self.notes.append(_KEY_MOVED.format(path=_shown(self.key_path)))
         return left
 
     def undone(self, exc: BaseException) -> BaseException:
@@ -1592,6 +1575,7 @@ def install(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
                 run.made_at(paths.homes)
             check_private_dir(paths.state_root, paths.homes, required=True)  # as made, or as another caller made it
             if present:
+                _fsync_dir(paths.unit_dir)
                 still_holds(paths.unit, read)  # the bytes read, first: an in-place rewrite shows here
                 still_names(paths.unit, info)  # last: the path still names the file that was read
             else:
@@ -1668,7 +1652,9 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
             # after it was judged above (``state_elsewhere``) is refused, never written over.
             still_holds(paths.unit, read)
             still_names(paths.unit, info)
-            if not current:
+            if current:
+                _fsync_dir(paths.unit_dir)
+            else:
                 replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append)
         except BaseException as exc:
             if published:  # the new unit replaced the old: what it needs stays with it

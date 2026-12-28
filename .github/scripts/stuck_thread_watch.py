@@ -725,6 +725,7 @@ class Pull:
     head_sha: str = ""
     reviews: tuple[Comment, ...] = ()
     required_checks_green: bool = False
+    is_fork: bool = False
 
 
 @dataclass(frozen=True)
@@ -2026,7 +2027,27 @@ def is_approved_on_head_with_green_checks(pull: Pull) -> bool:
     return True
 
 
+def _is_cross_repo(pr_node: dict[str, Any], repo: str) -> bool:
+    """Return True unless a GraphQL pullRequest node positively proves same-repo origin."""
+    if not isinstance(pr_node, dict):
+        return True
+    if pr_node.get("isCrossRepository") is not False:
+        return True
+    head = pr_node.get("headRepository")
+    if not isinstance(head, dict):
+        return True
+    name_with_owner = head.get("nameWithOwner")
+    if not isinstance(name_with_owner, str):
+        return True
+    name_with_owner = name_with_owner.strip()
+    if not name_with_owner or name_with_owner.casefold() != repo.casefold():
+        return True
+    return False
+
+
 def skip_pr_reason(pull: Pull) -> str:
+    if pull.is_fork:
+        return "fork"
     if pull.is_draft:
         return "draft"
     state = (pull.state or "").upper()
@@ -2187,7 +2208,12 @@ class GitHubClient:
           repository(owner: $owner, name: $name) {
             pullRequests(first: 50, states: OPEN, after: $cursor) {
               pageInfo { hasNextPage endCursor }
-              nodes { number isDraft }
+              nodes {
+                number
+                isDraft
+                isCrossRepository
+                headRepository { nameWithOwner }
+              }
             }
           }
         }
@@ -2200,7 +2226,7 @@ class GitHubClient:
             )
             conn = ((data.get("repository") or {}).get("pullRequests") or {})
             for node in conn.get("nodes") or []:
-                if node and not node.get("isDraft"):
+                if node and not node.get("isDraft") and not _is_cross_repo(node, self.cfg.repo):
                     numbers.append(int(node["number"]))
             page = conn.get("pageInfo") or {}
             if not page.get("hasNextPage"):
@@ -2216,6 +2242,8 @@ class GitHubClient:
               number
               url
               isDraft
+              isCrossRepository
+              headRepository { nameWithOwner }
               state
               headRefOid
               reviewDecision
@@ -2340,6 +2368,7 @@ class GitHubClient:
             head_sha=head_sha or normalize_sha(head_oid),
             reviews=reviews,
             required_checks_green=checks_green,
+            is_fork=_is_cross_repo(pr_meta, self.cfg.repo),
         )
 
     def _thread_comment_page(self, thread_id: str, cursor: str) -> dict[str, Any]:
@@ -3291,6 +3320,9 @@ def scan(
             continue
         seen_prs.add(pull.number)
         skip = skip_pr_reason(pull)
+        if skip == "fork":
+            log(said("skip (fork): PR #{}", pull.number))
+            continue
         rollup = stuck_threads(pull, cfg, for_rollup=True)
         if skip in {"draft", "closed", "not-open"}:
             if skip == "closed" and linear is not None:
@@ -3477,6 +3509,8 @@ def scan(
                     if (issue.state_type or "").lower() in {"canceled", "completed"}:
                         continue
                     extra = github.load_pr(pr_number)
+                    if extra and skip_pr_reason(extra) == "fork":
+                        continue
                     if extra and skip_pr_reason(extra) == "draft" and open_failure_handoffs(extra, issue):
                         continue
                     if extra is None or skip_pr_reason(extra) in {"closed", "not-open", "draft"}:

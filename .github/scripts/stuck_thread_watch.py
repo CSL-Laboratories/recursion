@@ -2009,55 +2009,23 @@ def existing_author_notes(description: str, marker: str) -> str:
     return text.replace(marker, "").strip()
 
 
-def is_approved_on_head_with_green_checks(pull: Pull) -> bool:
-    """Skip only when the first query and the later head/checks snapshot agree."""
-    if (pull.review_decision or "").upper() != "APPROVED":
-        return False
-    if (pull.checks_state or "").upper() != "SUCCESS":
-        return False
-    if not pull.head_oid or pull.head_oid not in pull.approved_head_oids:
-        return False
-    # load_pr reads review_decision/checks_state/head_oid first, then
-    # _load_head_state. A push or check restart between those calls must
-    # not skip stuck threads on the newer head.
-    if not pull.head_sha or pull.head_sha != pull.head_oid:
-        return False
-    if not pull.required_checks_green:
-        return False
-    return True
+def _load_fork_guard():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().with_name("_stuck_thread_fork_guard.py")
+    spec = importlib.util.spec_from_file_location("_stuck_thread_fork_guard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _is_cross_repo(pr_node: dict[str, Any], repo: str) -> bool:
-    """Return True unless a GraphQL pullRequest node positively proves same-repo origin."""
-    if not isinstance(pr_node, dict):
-        return True
-    if pr_node.get("isCrossRepository") is not False:
-        return True
-    head = pr_node.get("headRepository")
-    if not isinstance(head, dict):
-        return True
-    name_with_owner = head.get("nameWithOwner")
-    if not isinstance(name_with_owner, str):
-        return True
-    name_with_owner = name_with_owner.strip()
-    if not name_with_owner or name_with_owner.casefold() != repo.casefold():
-        return True
-    return False
-
-
-def skip_pr_reason(pull: Pull) -> str:
-    if pull.is_fork:
-        return "fork"
-    if pull.is_draft:
-        return "draft"
-    state = (pull.state or "").upper()
-    if state in {"MERGED", "CLOSED"}:
-        return "closed"
-    if state and state != "OPEN":
-        return "not-open"
-    if is_approved_on_head_with_green_checks(pull):
-        return "approved-green"
-    return ""
+_fork_guard = _load_fork_guard()
+_is_cross_repo = _fork_guard._is_cross_repo
+is_approved_on_head_with_green_checks = _fork_guard.is_approved_on_head_with_green_checks
+skip_pr_reason = _fork_guard.skip_pr_reason
 
 
 def stuck_threads(
@@ -2208,12 +2176,7 @@ class GitHubClient:
           repository(owner: $owner, name: $name) {
             pullRequests(first: 50, states: OPEN, after: $cursor) {
               pageInfo { hasNextPage endCursor }
-              nodes {
-                number
-                isDraft
-                isCrossRepository
-                headRepository { nameWithOwner }
-              }
+              nodes { number isDraft isCrossRepository headRepository { nameWithOwner } }
             }
           }
         }
@@ -2225,9 +2188,7 @@ class GitHubClient:
                 self.cfg.github_token,
             )
             conn = ((data.get("repository") or {}).get("pullRequests") or {})
-            for node in conn.get("nodes") or []:
-                if node and not node.get("isDraft") and not _is_cross_repo(node, self.cfg.repo):
-                    numbers.append(int(node["number"]))
+            numbers.extend(_fork_guard.open_same_repo_pr_numbers(conn.get("nodes"), self.cfg.repo))
             page = conn.get("pageInfo") or {}
             if not page.get("hasNextPage"):
                 break

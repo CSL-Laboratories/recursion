@@ -25,6 +25,7 @@ on:
       - "tools/test_fixer_failure_escalation.py"
       - "tools/test_fixer_failure_watcher.py"
       - ".github/scripts/stuck_thread_watch.py"
+      - ".github/scripts/_stuck_thread_fork_guard.py"
       - "scripts/ci/claude_conflict_scan.py"
       - "scripts/ci/codex_gate.py"
       - "tools/test_claude_pr_fixer.py"

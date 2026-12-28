@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 STUCK_SCRIPT = ROOT / ".github" / "scripts" / "stuck_thread_watch.py"
+FORK_GUARD_SCRIPT = ROOT / ".github" / "scripts" / "_stuck_thread_fork_guard.py"
 
 PINNED_SHA_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([0-9a-f]{40})$")
 USES_LINE_RE = re.compile(r"""^\s*(?:-\s*)?uses:\s*(?:["']([^"'\s#]+)["']|([^\s#]+))\s*(?:#.*)?$""")
@@ -277,6 +279,41 @@ class StuckThreadWatchForkGuardTests(unittest.TestCase):
         }
         client.graphql = lambda *_a, **_kw: payload
         self.assertEqual(client.list_open_pr_numbers(), [10])
+
+    def test_fork_guard_extraction_keeps_watcher_size_bounded_and_importable(self) -> None:
+        watcher_lines = len(STUCK_SCRIPT.read_text(encoding="utf-8").splitlines())
+        guard_lines = len(FORK_GUARD_SCRIPT.read_text(encoding="utf-8").splitlines())
+        self.assertLessEqual(watcher_lines, 3558)
+        self.assertLessEqual(guard_lines, 800)
+
+        watch_wf = (WORKFLOWS / "stuck-thread-watch.yml").read_text(encoding="utf-8")
+        sparse = watch_wf.split("          sparse-checkout: |\n", 1)[1].split(
+            "          sparse-checkout-cone-mode:", 1
+        )[0]
+        self.assertIn("            .github/scripts/_stuck_thread_fork_guard.py\n", sparse)
+        claude_wf = (WORKFLOWS / "claude.yml").read_text(encoding="utf-8")
+        self.assertIn('".github/scripts/_stuck_thread_fork_guard.py"', claude_wf)
+
+        # Direct CLI script invocation works without altering sys.path.
+        help_res = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(STUCK_SCRIPT), "--help"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--dry-run", help_res.stdout)
+
+        # Standard script-directory import exposes the same fork validation.
+        probe = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import stuck_thread_watch as m; "
+            "assert m._is_cross_repo({'isCrossRepository': True, 'headRepository': {'nameWithOwner': 'x/y'}}, 'a/b'); "
+            "assert not m._is_cross_repo({'isCrossRepository': False, 'headRepository': {'nameWithOwner': 'a/b'}}, 'a/b')"
+        )
+        imp_res = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-c", probe, str(STUCK_SCRIPT.parent)],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertEqual(imp_res.returncode, 0, imp_res.stderr)
 
 
 if __name__ == "__main__":

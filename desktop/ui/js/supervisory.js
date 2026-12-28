@@ -19,6 +19,14 @@ const storyId = (story) => story.id ?? story.story_id;
 const project = (story) => story.project_id ?? storyId(story);
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const MAX_RENDERED_STORIES = 200;
+const MAX_NOTE_CHARS = 4096;
+
+function clampNote(value) {
+  const text = typeof value === "string" ? value : "";
+  if (text.length <= MAX_NOTE_CHARS) return text;
+  const code = text.charCodeAt(MAX_NOTE_CHARS - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_NOTE_CHARS - 1 : MAX_NOTE_CHARS);
+}
 
 function remember(map, key, value, limit) {
   map.set(key, value);
@@ -86,11 +94,13 @@ export function assertNoBannedCardFields(payload, onPlaneB, options = false) {
 
 const nonempty = (s) => typeof s === "string" && s.trim();
 const shape = (obj, ...keys) => isRecord(obj) && Object.keys(obj).length === keys.length && keys.every((k) => Object.hasOwn(obj, k));
+const validGainCostValue = (v) => (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean" ||
+  Boolean(nonempty(v)) || (Array.isArray(v) && v.length > 0 && v.length <= 64 && Array.from(v).every(nonempty));
 
 export function validateGainCostOptions(options, onPlaneB) {
   assertNoBannedCardFields(options, onPlaneB, true);
   const row = (r) => shape(r, "kind", "value", "source_event_id") && GAIN_COST_KINDS.includes(r.kind) &&
-    r.value !== undefined && nonempty(r.source_event_id);
+    validGainCostValue(r.value) && nonempty(r.source_event_id);
   const side = (rows) => Array.isArray(rows) && Array.from(rows).every(row);
   const valid = (o) => shape(o, "option_id", "params_digest", "gain", "cost") && nonempty(o.option_id) &&
     nonempty(o.params_digest) && side(o.gain) && side(o.cost);
@@ -104,7 +114,8 @@ function* optionRows(options) {
   for (const { option_id: id, params_digest, gain, cost } of options) {
     yield [id, "Parameters", "params_digest", params_digest, ""];
     for (const [side, rows] of [["Gain", gain], ["Cost", cost]])
-      for (const row of rows) yield [id, side, row.kind, row.value, row.source_event_id];
+      for (const row of rows)
+        yield [id, side, row.kind, Array.isArray(row.value) ? JSON.stringify(row.value) : row.value, row.source_event_id];
   }
 }
 
@@ -160,15 +171,24 @@ const bannerId = (banner) => banner.id ?? banner.banner_id ?? banner.story_id;
 const bannerStoryId = (entry) => entry.story_id ?? bannerId(entry);
 
 export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB = null } = {}) {
+  if (typeof burst !== "number" || !Number.isFinite(burst) || burst < 0 ||
+      typeof ratePerHr !== "number" || !Number.isFinite(ratePerHr) || ratePerHr < 0)
+    refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
   const queue = new Map(), digests = new Map(), displayed = new Map();
   let tokens = burst, last = null, headerNeedsYou = [];
   const isBusy = (uiState = {}) => Boolean(uiState.sheet_open || uiState.typing || uiState.story_held ||
     uiState.inspecting_card || uiState.scrolled_in_diff);
 
   function refill(nowMs) {
-    last ??= nowMs;
-    tokens = Math.min(burst, tokens + Math.max(0, nowMs - last) * ratePerHr / 3600000);
-    last = Math.max(nowMs, last);
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
+    const prev = last ?? nowMs;
+    const elapsed = nowMs > prev ? nowMs - prev : 0;
+    const gained = ratePerHr === 0 ? 0 : (elapsed / 3600000) * ratePerHr;
+    const next = Math.min(burst, tokens + gained);
+    if (!Number.isFinite(elapsed) || !Number.isFinite(gained) || !Number.isFinite(next))
+      refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
+    tokens = next;
+    last = nowMs > prev ? nowMs : prev;
   }
 
   function show(banner) {
@@ -178,9 +198,13 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
   }
 
   function enqueue(banner, uiState = {}, nowMs = Date.now()) {
-    if (!isRecord(banner) || !isRecord(uiState) || !Number.isFinite(nowMs)) refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
-    const id = bannerId(banner), key = banner.project_id;
+    if (!isRecord(banner) || !isRecord(uiState) || typeof nowMs !== "number" || !Number.isFinite(nowMs))
+      refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
+    const id = bannerId(banner);
     if (!nonempty(id)) refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
+    const hasProject = Boolean(nonempty(banner.project_id));
+    const projectLabel = hasProject ? banner.project_id : id;
+    const key = hasProject ? `p:${banner.project_id}` : `i:${id}`;
     refill(nowMs);
     const busy = isBusy(uiState);
     if (!busy && tokens >= 1) return show(banner);
@@ -193,17 +217,20 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
       remember(queue, key, prior ? { ...prior, count: prior.count + 1 } : { ...banner, count: 1 }, 256);
       refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
     }
-    const digest = digests.get(key) ?? { id: `digest-${key}`, kind: "digest", project_id: key, ring_state: "unseen",
+    const digestId = hasProject ? `digest-p:${banner.project_id}` : `digest-i:${id}`;
+    const digest = digests.get(key) ?? { id: digestId, kind: "digest", project_id: projectLabel, ring_state: "unseen",
       created_at_ms: nowMs, archetype: "digest_list", count: 0, body: { items: [] } };
     digest.count += 1;
     const { items } = digest.body;
-    items.push({ event_id: banner.event_id ?? id, label: banner.title ?? banner.text ?? banner.message ?? key });
+    items.push({ event_id: banner.event_id ?? id, label: banner.title ?? banner.text ?? banner.message ?? projectLabel });
     if (items.length > 7) items.splice(0, items.length - 7);
     remember(digests, key, digest, 256);
     refuse("E_UX_ALARM_BUDGET", onPlaneB);
   }
 
-  function flush(uiState, nowMs = Date.now()) {
+  function flush(uiState = {}, nowMs = Date.now()) {
+    if (!isRecord(uiState) || typeof nowMs !== "number" || !Number.isFinite(nowMs))
+      refuse("E_BANNER_QUIET_WINDOW", onPlaneB);
     if (isBusy(uiState) || !queue.size) return;
     refill(nowMs);
     for (const [key, banner] of queue) {
@@ -235,7 +262,8 @@ export function createQuietWindowScheduler({ burst = 2, ratePerHr = 6, onPlaneB 
 
 export function createSupervisoryState(initial = {}) {
   const telemetry = isRecord(initial.rung) ? initial.rung : initial, source = initial.localAnnotations;
-  const localAnnotations = new Map((source instanceof Map ? [...source] : Object.entries(source ?? {})).slice(-1024));
+  const localAnnotations = new Map((source instanceof Map ? [...source] : Object.entries(source ?? {}))
+    .slice(-1024).map(([k, v]) => [k, clampNote(v)]));
   const rung = RUNG_NAMES.includes(telemetry.rung) ? telemetry.rung : RUNG_NAMES[0];
   return { rung, telemetryRung: telemetry.telemetryRung ?? rung, pinned: telemetry.pinned ?? false,
     n_agents: telemetry.n_agents ?? 0, alarm_rate_per_hr: telemetry.alarm_rate_per_hr ?? 0,
@@ -356,11 +384,21 @@ function renderSheet(doc, sheet, story, state, callbacks, close) {
   const send = (action, data = {}) => callbacks.onAction?.(action, { story_id, ...data });
   button(sheet, "", story.pinned ? "Unpin story" : "Pin story", () => send("story.pin", { pinned: !story.pinned }), "sheet:pin");
   button(sheet, "", "Save", () => send("feed.save"), "sheet:save");
-  const note = attrs(add(add(sheet, "label", "", "Local note"), "input"), { "data-focus-key": "sheet:note" });
+  const note = attrs(add(add(sheet, "label", "", "Local note"), "input"),
+    { "data-focus-key": "sheet:note", maxlength: MAX_NOTE_CHARS });
   note.value = state.localAnnotations.get(story_id) ?? "";
-  note.addEventListener("input", () => remember(state.localAnnotations, story_id, note.value, 1024));
-  const reply = attrs(add(add(sheet, "label", "", "Reply with a new message"), "textarea"), { "data-focus-key": "sheet:reply" });
-  button(sheet, "", "Send reply", () => send("story.reply", { text: reply.value }), "sheet:send");
+  note.addEventListener("input", () => {
+    const clamped = clampNote(String(note.value ?? ""));
+    if (note.value !== clamped) note.value = clamped;
+    remember(state.localAnnotations, story_id, clamped, 1024);
+  });
+  const reply = attrs(add(add(sheet, "label", "", "Reply with a new message"), "textarea"),
+    { "data-focus-key": "sheet:reply", maxlength: MAX_NOTE_CHARS });
+  button(sheet, "", "Send reply", () => {
+    const clamped = clampNote(String(reply.value ?? "").trim()).trim();
+    if (String(reply.value ?? "").length > MAX_NOTE_CHARS && reply.value !== clamped) reply.value = clamped;
+    if (clamped) return send("story.reply", { text: clamped });
+  }, "sheet:send");
   button(sheet, "", "Close", close, "sheet:close");
 }
 

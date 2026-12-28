@@ -60,10 +60,27 @@ SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".codex-tmp", "node_modules"}
 SKIP_SUFFIX = {
     ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".pdf", ".zip",
 }
+GIT_TIMEOUT_SECONDS = 60
+GIT_BASE = ["git", "-c", "core.longpaths=true", "-c", "core.quotePath=false"]
+
+
+_REPARSE_ATTR = 0x400
 
 
 class GitReadError(Exception):
     """git could not give the gate the commit or its files; the message says why."""
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
+    return False
 
 
 def iter_files(unread: list[str] | None = None):
@@ -72,23 +89,39 @@ def iter_files(unread: list[str] | None = None):
             raise error
         unread.append(f"{error.filename or ROOT}: {type(error).__name__}")
 
-    for dirpath, dirs, files in os.walk(ROOT, topdown=True, onerror=onerror):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+    for dirpath, dirs, files in os.walk(ROOT, topdown=True, followlinks=False, onerror=onerror):
+        kept_dirs: list[str] = []
+        dir_links: list[Path] = []
+        for name in dirs:
+            if name in SKIP_DIRS:
+                continue
+            cand = Path(dirpath) / name
+            if _is_link_or_junction(cand):
+                dir_links.append(cand)
+            else:
+                kept_dirs.append(name)
+        dirs[:] = kept_dirs
+        for link in dir_links:
+            yield link
         for name in files:
             path = Path(dirpath) / name
-            if path.resolve() == SELF:
+            is_link = _is_link_or_junction(path)
+            if not is_link and path.resolve() == SELF:
                 continue
-            if path.suffix.lower() in SKIP_SUFFIX:
+            if not is_link and path.suffix.lower() in SKIP_SUFFIX:
                 continue
             yield path
 
 
 def git_output(args: list[str], stdin: bytes | None = None) -> bytes:
     try:
-        result = subprocess.run(["git", *args], cwd=ROOT, input=stdin, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, check=False)
+        result = subprocess.run([*GIT_BASE, *args], cwd=ROOT, input=stdin, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=GIT_TIMEOUT_SECONDS, check=False)
     except FileNotFoundError as error:
         raise GitReadError("git was not found on PATH") from error
+    except subprocess.TimeoutExpired as error:
+        cmd = args[0] if args else "git"
+        raise GitReadError(f"git {cmd} timed out after {GIT_TIMEOUT_SECONDS}s") from error
     if result.returncode != 0:
         said = result.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} exited {result.returncode}"
         raise GitReadError(said)
@@ -170,6 +203,14 @@ def main_working_tree() -> int:
     for path in iter_files(unread):
         rel = path.relative_to(ROOT).as_posix()
         scan_path(rel, violations)
+        if _is_link_or_junction(path):
+            try:
+                target = os.readlink(path)
+            except OSError as error:
+                unread.append(f"{rel}: {type(error).__name__}")
+                continue
+            scan_text(rel, target, violations)
+            continue
         try:
             data = path.read_bytes()
         except OSError as error:

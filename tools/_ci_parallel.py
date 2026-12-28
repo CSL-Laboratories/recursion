@@ -240,6 +240,7 @@ if sys.platform == "win32":
     from ctypes.wintypes import HANDLE, UINT
 
     _kernel32 = ctypes.WinDLL("kernel32")
+    _kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
     _kernel32.CreateJobObjectW.restype = HANDLE
     _kernel32.AssignProcessToJobObject.argtypes = (HANDLE, HANDLE)
     _kernel32.TerminateJobObject.argtypes = (HANDLE, UINT)
@@ -253,8 +254,12 @@ if sys.platform == "win32":
         if not raw:
             return None
         job = subprocess.Handle(raw)
-        if _kernel32.AssignProcessToJobObject(job, handle):
-            return job
+        try:
+            if _kernel32.AssignProcessToJobObject(job, handle):
+                return job
+        except BaseException:
+            job.Close()
+            raise
         job.Close()
         return None
 
@@ -291,6 +296,16 @@ class _TrackedProc:
     def is_reaped(self) -> bool:
         with self.lock:
             return self.reaped
+
+    def close_job(self) -> None:
+        """Close the Win32 Job Object handle deterministically after the child exits."""
+        with self.lock:
+            job, self.job = self.job, None
+        if job is not None:
+            try:
+                job.Close()
+            except OSError:
+                pass
 
     def begin_posix_abort_locked(self) -> bool:
         """Acquire POSIX abort ownership (or immediately taskkill on Windows) under self.lock."""
@@ -374,6 +389,26 @@ class _TrackedProc:
                 interval = min(interval * 1.5, 0.05)
 
 
+_TRACKED_PROC_CLS = _TrackedProc
+
+
+def _close_tracked_job(tracked: _TrackedProc) -> None:
+    """Close a real _TrackedProc job handle without perturbing mocked test doubles."""
+    if isinstance(tracked, _TRACKED_PROC_CLS):
+        tracked.close_job()
+
+
+def _kill_untracked(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=REAP_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def run_bounded_tree(
     display: str, args: list[str], cwd: Path, timeout: int, env: Mapping[str, str] | None
 ) -> subprocess.CompletedProcess[bytes]:
@@ -382,20 +417,39 @@ def run_bounded_tree(
     if subprocess.run is not _DEFAULT_RUN:
         return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
     proc = subprocess.Popen(args, cwd=cwd, env=env, **_spawn_kwargs())
-    tracked = _TrackedProc(proc)
+    tracked: _TrackedProc | None = None
     try:
+        tracked = _TrackedProc(proc)
         if not tracked.wait_and_reap(time.monotonic() + timeout):
             raise timeout_error(display, timeout)
     except BaseException:
-        tracked.kill_tree()
-        tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+        if tracked is not None:
+            try:
+                tracked.kill_tree()
+            finally:
+                tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+        else:
+            _kill_untracked(proc)
         raise
+    finally:
+        if tracked is not None:
+            _close_tracked_job(tracked)
     return subprocess.CompletedProcess(args, proc.returncode)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
     """Terminate proc and all descendants (process group on POSIX, taskkill /T on Windows)."""
-    _TrackedProc(proc).kill_tree(grace=grace)
+    tracked: _TrackedProc | None = None
+    try:
+        tracked = _TrackedProc(proc)
+        tracked.kill_tree(grace=grace)
+    except BaseException:
+        if tracked is None:
+            _kill_untracked(proc)
+        raise
+    finally:
+        if tracked is not None:
+            _close_tracked_job(tracked)
 
 
 class ProcTracker:
@@ -491,9 +545,10 @@ def execute_test_subprocess(
                 stderr=err_f,
                 **_spawn_kwargs(),
             )
-        tracked = _TrackedProc(proc)
+        tracked: _TrackedProc | None = None
         registered = False
         try:
+            tracked = _TrackedProc(proc)
             if tracker is not None:
                 if not tracker.register(step_index, tracked):
                     tracked.kill_tree()
@@ -511,11 +566,22 @@ def execute_test_subprocess(
                     error=timeout_error(display, timeout),
                 )
         finally:
-            if not tracked.is_reaped():
-                tracked.kill_tree()
-                tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
-            if registered and tracker is not None:
-                tracker.unregister(step_index)
+            try:
+                if tracked is not None:
+                    if not tracked.is_reaped():
+                        try:
+                            tracked.kill_tree()
+                        finally:
+                            tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+                else:
+                    _kill_untracked(proc)
+            finally:
+                try:
+                    if registered and tracker is not None:
+                        tracker.unregister(step_index)
+                finally:
+                    if tracked is not None:
+                        _close_tracked_job(tracked)
         stdout = _decode_output(_read_file_bytes(out_path))
         stderr = _decode_output(_read_file_bytes(err_path))
         counts = read_counts(counts_path) if counts_path is not None else None

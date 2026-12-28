@@ -14,6 +14,7 @@ import ast
 import json
 import os
 import re
+import stat
 import sys
 import tomllib
 from collections import deque
@@ -220,6 +221,47 @@ class WheelReachabilityReport(NamedTuple):
         }
 
 
+def _is_link_or_reparse_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _walk_py_files(pkg_abs: str, core_lead: str, patterns: tuple[re.Pattern[str], ...]) -> dict[str, str]:
+    root_st = os.lstat(pkg_abs)
+    if _is_link_or_reparse_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        raise OSError(f"package root must be a real directory: {pkg_abs}")
+    seen_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)} if root_st.st_ino else set()
+    sources: dict[str, str] = {}
+    stack: list[str] = [pkg_abs]
+    while stack:
+        base = stack.pop()
+        rel_dir = base[len(core_lead):].replace(os.sep, "/")
+        with os.scandir(base) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        subdirs: list[str] = []
+        for entry in entries:
+            name = entry.name
+            if name == "__pycache__":
+                continue
+            rel_path = f"{rel_dir}/{name}"
+            st = entry.stat(follow_symlinks=False)
+            if is_excluded(rel_path, patterns):
+                continue
+            if _is_link_or_reparse_stat(st):
+                raise OSError(f"symlink or reparse point not allowed in package tree: {entry.path}")
+            if stat.S_ISDIR(st.st_mode):
+                key = (st.st_dev, st.st_ino)
+                if st.st_ino and key in seen_dirs:
+                    raise OSError(f"directory cycle detected in package tree: {entry.path}")
+                if st.st_ino:
+                    seen_dirs.add(key)
+                subdirs.append(entry.path)
+            elif stat.S_ISREG(st.st_mode) and name.endswith(".py"):
+                with open(entry.path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                    sources[rel_path] = fh.read()
+        stack.extend(reversed(subdirs))
+    return sources
+
+
 def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS) -> WheelReachabilityReport:
     """Read pyproject.toml wheel-exclude and verify AST reachability of all shipped .py files."""
     repo_abs = os.path.abspath(repo_dir)
@@ -230,15 +272,8 @@ def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS)
     pkg_abs = os.path.abspath(os.path.join(core_abs, backend.get("module-name", "recursion_core")))
     if not os.path.isdir(pkg_abs):
         raise FileNotFoundError(f"package directory not found: {pkg_abs}")
-    core_lead, sources = core_abs.rstrip("/\\") + os.sep, {}
-    for base, dirs, files in os.walk(pkg_abs):
-        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
-        rel_dir = base[len(core_lead):].replace(os.sep, "/")
-        for name in sorted(files):
-            rel_path = f"{rel_dir}/{name}"
-            if name.endswith(".py") and not is_excluded(rel_path, patterns):
-                with open(os.path.join(base, name), "r", encoding="utf-8", errors="replace", newline="") as fh:
-                    sources[rel_path] = fh.read()
+    core_lead = core_abs.rstrip("/\\") + os.sep
+    sources = _walk_py_files(pkg_abs, core_lead, patterns)
     path_info = {p: path_to_module(p) for p in sorted(sources)}
     mod_to_path = {mod: p for p, (mod, _) in path_info.items() if mod}
     trees, pkg_all, pkg_shadowed, unparseable = {}, {}, {}, []

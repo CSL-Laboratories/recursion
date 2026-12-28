@@ -88,12 +88,15 @@ def _dotted(version) -> str:
 
 
 def _pattern(glob: str) -> re.Pattern:
-    """A wheel-exclude glob as a regular expression over posix paths: '**/' is any folders, '*' and '?'
-    stay inside one path segment."""
+    """A wheel-exclude glob as a regular expression over posix paths: '**/' is any folders, trailing '/**'
+    matches the directory and anything under it, '*' and '?' stay inside one path segment."""
     out, i = [], 0
     while i < len(glob):
         if glob.startswith("**/", i):
             out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("/**", i) and i + 3 == len(glob):
+            out.append("(?:/.*)?")
             i += 3
         elif glob[i] == "*":
             out.append("[^/]*")

@@ -219,17 +219,14 @@ jobs:
           _BANNED_MODULES = {"sub" "process", "p" "ty", "asyncio.sub" "process", "import" "lib", "pos" "ix", "n" "t",
                              "sock" "et", "url" "lib", "ht" "tp", "requ" "ests", "htt" "px", "aio" "http", "ftp" "lib", "tw" "ine",
                              "key" "ring", "cty" "pes", "_win" "api", "_sock" "et", "run" "py", "pkg" "util", "xml" "rpc",
-                             "multi" "processing", "web" "browser", "s" "sl", "sh" "util", "p" "ip", "ensure" "pip",
-                             "co" "de", "code" "op", "concurrent.fut" "ures"}
+                             "multi" "processing", "web" "browser", "s" "sl", "sh" "util", "p" "ip", "ensure" "pip", "co" "de", "code" "op", "concurrent.fut" "ures"}
           _BUILTIN_OPS = {"__im" "port__", "ev" "al", "ex" "ec", "va" "rs", "comp" "ile", "break" "point", "glo" "bals", "loc" "als"}
-          _OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"}
-          _OS_OPS.update(p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))
+          _OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"} | {p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}
           _RESTRICTED = {"os": _OS_OPS, "pos" "ix": _OS_OPS, "n" "t": _OS_OPS, "builtins": _BUILTIN_OPS, "asyncio": {"sub" "process"},
                          "sys": {"mod" "ules", "meta_path", "path_hooks", "path_importer_cache", "breakpointhook"}, "oper" "ator": {"attr" "getter"}}
           _BANNED_ATTRS = {"__sub" "classes__", "__built" "ins__", "__glo" "bals__", "__loa" "der__", "__sp" "ec__", "__co" "de__", "__di" "ct__",
                            "__clo" "sure__", "__im" "port__", "__get" "attribute__", "sub" "process_exec", "sub" "process_shell", "import" "_module", "f_glo" "bals", "f_built" "ins"}
-          _DYNAMIC = {"get" "attr", "builtins.get" "attr"}
-          _CREATE = "create_sub" "process_"
+          _DYNAMIC, _CREATE = {"get" "attr", "builtins.get" "attr"}, "create_sub" "process_"
           def _scan_python(path, source):
               mods = set()
               def reject(node): refuse_automated_release(f"{path}:{node.lineno}: forbidden import or operation")
@@ -244,10 +241,8 @@ jobs:
                           if (any(name == m or name.startswith(m + ".") for m in _BANNED_MODULES)
                                   or item.name == "*" or module and (item.name in _RESTRICTED or item.name in _BANNED_MODULES and item.name != "co" "de")
                                   or module in _RESTRICTED and item.name in _RESTRICTED[module]
-                                  or item.name.startswith(_CREATE) or item.name in _BANNED_ATTRS):
-                              reject(node)
-                          root = item.name.split(".")[0]
-                          bound = name if module or item.asname else root
+                                  or item.name.startswith(_CREATE) or item.name in _BANNED_ATTRS): reject(node)
+                          root = item.name.split(".")[0]; bound = name if module or item.asname else root
                           scope[item.asname or root] = bound
                           if isinstance(node, ast.Import): mods.update((bound, name))
                   elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -263,40 +258,49 @@ jobs:
                       return
                   elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                       name = resolve(node, scope)
-                      if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or node.id in _BANNED_ATTRS or (name in _RESTRICTED and not allow_module):
-                          reject(node)
+                      if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or node.id in _BANNED_ATTRS or (name in _RESTRICTED and not allow_module): reject(node)
                   elif isinstance(node, ast.Attribute):
-                      owner = resolve(node.value, scope)
-                      full = owner + "." + node.attr if owner else ""
+                      owner = resolve(node.value, scope); full = owner + "." + node.attr if owner else ""
                       is_mod = owner in mods or owner in _BANNED_MODULES or owner in _RESTRICTED
                       if (node.attr.startswith(_CREATE) or node.attr in _BANNED_ATTRS
                               or is_mod and (node.attr in _RESTRICTED or (node.attr in _BANNED_MODULES and node.attr != "co" "de") or full in _BANNED_MODULES)
-                              or owner in _RESTRICTED and node.attr in _RESTRICTED[owner]):
-                          reject(node)
+                              or owner in _RESTRICTED and node.attr in _RESTRICTED[owner]): reject(node)
                       return check(node.value, scope, True)
                   elif isinstance(node, ast.Call) and resolve(node.func, scope) in _DYNAMIC and node.args:
-                      if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str):
-                          reject(node)
+                      if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str): reject(node)
                       key = node.args[1].value
                       if (resolve(node.args[0], scope) in _BANNED_MODULES or key.startswith(_CREATE) or key in _BANNED_ATTRS
-                              or (key in _BANNED_MODULES and key != "co" "de") or key in _RESTRICTED or any(key in ops for ops in _RESTRICTED.values())):
-                          reject(node)
+                              or (key in _BANNED_MODULES and key != "co" "de") or key in _RESTRICTED or any(key in ops for ops in _RESTRICTED.values())): reject(node)
                   for child in ast.iter_child_nodes(node): check(child, scope)
               try: check(ast.parse(source, filename=str(path)), {"__builtins__": "builtins"})
               except (SyntaxError, RecursionError, ValueError): refuse_automated_release(f"{path}: cannot parse")
           def _read_only(text):
               lines = [s for line in text.splitlines() if (s := line.partition("#")[0].rstrip())]
-              top = 0
-              header = re.compile(r"( *)['\"]?per" r"missions['\"]?\s*:\s*(.*)")
+              top, header = 0, re.compile(r"( *)['\"]?per" r"missions['\"]?\s*:\s*(.*)")
               for i, match in ((i, m) for i, line in enumerate(lines) if (m := header.fullmatch(line))):
-                  indent, value = match.groups()
-                  top += not indent
+                  indent, value = match.groups(); top += not indent
                   if value == "{}" or (indent and value == "read-all"): continue
                   if value or i + 1 == len(lines) or not lines[i + 1].startswith(indent + " "): return False
                   for row in lines[i + 1:]:
                       if not row.startswith(indent + " "): break
                       if not re.fullmatch(r" +[\w-]+:\s*['\"]?(?:read|none)['\"]?", row): return False
               return top == 1
+          def _fold_yaml(text):
+              groups, buf, base, mode, odd, qs = [], [], -1, "", lambda p: (len(p) - len(p.rstrip("\\"))) % 2, {'"': r'(?:[^"\\]|\\.)*"(?:\s*#.*)?', "'": r"(?:[^']|'')*'(?:\s*#.*)?"}
+              for ln in text.splitlines():
+                  s, ind = ln.strip(), len(ln) - len(ln.lstrip(" \t"))
+                  if mode == "|" and (not s or ind > base): continue
+                  if mode in (">", "p", '"', "'") and (mode in qs or not s or ind > base and (mode == ">" or not (s.startswith(("- ", "#")) or re.match(r"['\"]?[\w-]+['\"]?\s*:(?:\s|$)", s)))):
+                      op = bool(s and mode == "p" and not buf and s[0] in qs and not re.fullmatch(s[0] + qs[s[0]], s))
+                      if s: mode = s[0] if op else mode; buf.append(s)
+                      if (not s and buf) or (s and mode in qs and not op and re.fullmatch(qs[mode], s)): groups.append((mode == '"', buf)); buf, mode = [], ("" if s else mode)
+                      continue
+                  if buf: groups.append((mode == '"', buf)); buf = []
+                  m = re.match(r"([ \t]*(?:-[ \t]+)?)['\"]?[\w-]+['\"]?\s*:[ \t]*(.*)", ln) or re.match(r"([ \t]*)-[ \t]+(.*)", ln)
+                  v = m.group(2).strip() if m else ""
+                  mode = "|" if re.fullmatch(r"\|[+-]?\d*[+-]?(?:\s*#.*)?", v) else (">" if re.fullmatch(r">[+-]?\d*[+-]?(?:\s*#.*)?", v) else (v[0] if m and v and v[0] in qs and not re.fullmatch(v[0] + qs[v[0]], v) else ("p" if m and not v.startswith(("{", "[")) else "")))
+                  base, buf = (len(m.group(1)) if mode else -1), ([v] if mode in ("p", '"', "'") and v else [])
+              return "\n".join(x for q, b in groups + ([(mode == '"', buf)] if buf else []) for x in (" ".join(b), *([re.sub(r"(?<!\\)((?:\\\\)*)\\\n((?:\\[ \tt]|[ \t])*)", lambda m: m.group(1) + (" " if m.group(2) else ""), "\n".join(b)).replace("\n", " "), " ".join(p[:-1] if odd(p) else p for p in b)] if q and any(odd(p) for p in b[:-1]) else ())))
           def _scan_path(path, workflow):
               if type(path) is str and path and "\0" not in path: path = Path(path)
               if not isinstance(path, Path): refuse_automated_release(f"{path!r}: invalid path")
@@ -304,8 +308,9 @@ jobs:
                   if path.is_symlink(): refuse_automated_release(f"{path}: symbolic link")
                   text = path.read_text(encoding="utf-8")
               except (OSError, UnicodeError, ValueError): refuse_automated_release(f"{path}: cannot read")
+              folded = _fold_yaml(text) if workflow else ""
               for pattern in _FORBIDDEN:
-                  if match := pattern.search(text): refuse_automated_release(f"{path}: matched {match.group(0)!r}")
+                  if match := (pattern.search(text) or (folded and pattern.search(folded))): refuse_automated_release(f"{path}: matched {match.group(0)!r}")
               if workflow and not _read_only(text): refuse_automated_release(f"{path}: missing explicit read-only permissions")
               if not workflow: _scan_python(path, text)
           for path in sorted(pathlib.Path(".github/workflows").glob("wave3b-*.yml")):

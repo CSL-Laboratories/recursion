@@ -95,12 +95,8 @@ def validate_windows_sac(
             raise SigningPrepError(E_RELEASE_UNSIGNED_SHIM, _SHIM_REFUSAL)
         if any(_INTERPRETER.fullmatch(n) for n in names) and artifact.get("source") != "python.org":
             raise SigningPrepError(E_RELEASE_UNSIGNED_SHIM, "Require the signed python.org interpreter")
-    return {
-        "launch_command": launch_command,
-        "interpreter": "signed python.org Python",
-        "unsigned_shims": False,
-        "artifacts_checked": len(bundle_artifacts),
-    }
+    return {"launch_command": launch_command, "interpreter": "signed python.org Python",
+            "unsigned_shims": False, "artifacts_checked": len(bundle_artifacts)}
 
 
 def select_authenticode_route(
@@ -131,24 +127,14 @@ def select_authenticode_route(
     if type(days) is not int or not 1 <= days <= 460:
         raise SigningPrepError(E_SIGN_CERT_VALIDITY, "CA/B Ballot CSC-31 requires 1 to 460 days")
     if azure:
-        return {
-            "route": "route_a",
-            "provider": "Azure Artifact Signing",
-            "auth": "Entra OIDC",
-            "smartscreen_probe": {
-                "name": "SmartScreen regression across CA rotation",
-                "before": "Record signer chain and warning state on a clean Windows image",
-                "after": "Repeat on the same image with the rotated CA and compare warnings",
-            },
-        }
+        return {"route": "route_a", "provider": "Azure Artifact Signing", "auth": "Entra OIDC",
+                "smartscreen_probe": {
+                    "name": "SmartScreen regression across CA rotation",
+                    "before": "Record signer chain and warning state on a clean Windows image",
+                    "after": "Repeat on the same image with the rotated CA and compare warnings"}}
     if route not in ("route_b", "cloud_kms_ov") or kms_provider not in ("DigiCert", "SSL.com"):
         raise SigningPrepError(E_SIGN_ROUTE_INELIGIBLE, "Unknown signing route or Cloud KMS provider")
-    return {
-        "route": "route_b",
-        "provider": kms_provider,
-        "certificate": "Cloud KMS OV",
-        "cert_validity_days": days,
-    }
+    return {"route": "route_b", "provider": kms_provider, "certificate": "Cloud KMS OV", "cert_validity_days": days}
 
 
 def prepare_msix_manifest(
@@ -159,14 +145,8 @@ def prepare_msix_manifest(
         raise SigningPrepError(E_SIGN_ROUTE_INELIGIBLE, "Invalid MSIX identity")
     if not isinstance(authenticode_route, Mapping) or authenticode_route.get("route") not in ("route_a", "route_b"):
         raise SigningPrepError(E_SIGN_ROUTE_INELIGIBLE, "MSIX requires a selected Authenticode route")
-    return {
-        "version": version,
-        "publisher": publisher,
-        "authenticode_route": dict(authenticode_route),
-        "dry_run": True,
-        "submitted": False,
-        "store_up" "load": False,
-    }
+    return {"version": version, "publisher": publisher, "authenticode_route": dict(authenticode_route),
+            "dry_run": True, "submitted": False, "store_up" "load": False}
 
 
 _SANDBOX = "com.apple.security.app-sandbox"
@@ -214,14 +194,11 @@ def validate_macos_notarization(
             or (perception.keys() & actuator.keys()) - _SANDBOX_SHARED):
         raise SigningPrepError(E_ENTITLEMENT_MERGE, "Incompatible XPC entitlement")
     return {
-        "artifacts": list(artifacts),
-        "staple_targets": list(staple_targets),
-        "signing": "Developer ID",
-        "notarization": "Notarize and staple the Developer ID targets before distribution",
+        "artifacts": list(artifacts), "staple_targets": list(staple_targets),
+        "signing": "Developer ID", "notarization": "Notarize and staple the Developer ID targets before distribution",
         "perception": {"binary": "App-Sandboxed XPC service", "entitlements": perception},
         "actuator": {"binary": "separate Developer ID binary", "entitlements": actuator},
-        "warm_up": {"tool": "xcrun notarytool", "schedule": "2-3 weeks", "weeks": [2, 3]},
-        "submitted": False,
+        "warm_up": {"tool": "xcrun notarytool", "schedule": "2-3 weeks", "weeks": [2, 3]}, "submitted": False,
     }
 
 
@@ -248,81 +225,55 @@ _PRE_FLAG = re.compile(
 _PIP_CMD = re.compile(r"(?:pip(?:\d+(?:\.\d+)*)?|uv)(?:\.exe)?", re.ASCII | re.IGNORECASE)
 _PY_CMD = re.compile(r"(?:pyw?|python(?:\d+(?:\.\d+)*)?(?:t?w?|wt)?(?:-(?:32|64|arm64))?(?:_d)?)(?:\.exe)?", re.ASCII | re.IGNORECASE)
 _ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
-_WRAP_CMDS = frozenset({"env", "sudo", "command", "exec", "time"})
+_WRAP_OPTS = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+                       "-r", "--role", "-t", "--type", "-C", "--close-from", "-D", "--chdir",
+                       "-R", "--chroot", "-T", "--command-timeout", "-U", "--other-user"}),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-o", "--output", "-f", "--format"}),
+}
 
 
 def _shell_commands(text: str):
     """Split text into simple shell commands in O(n) time without failing on stray quotes."""
     cmd: list[str] = []
     buf: list[str] = []
-    i, n = 0, len(text)
-    no_close: set[str] = set()
+    i, n, no_close = 0, len(text), set()
     while i < n:
         ch = text[i]
         if ch in ";|&\r\n()`":
-            if buf:
-                cmd.append("".join(buf))
-                buf.clear()
-            if cmd:
-                yield cmd
-                cmd = []
+            if buf: cmd.append("".join(buf)); buf.clear()
+            if cmd: yield cmd; cmd = []
             i += 1
         elif ch in " \t":
-            if buf:
-                cmd.append("".join(buf))
-                buf.clear()
+            if buf: cmd.append("".join(buf)); buf.clear()
             i += 1
         elif ch == "\\" and i + 1 < n:
-            if text[i + 1] in "\r\n":
-                i += 3 if text[i + 1] == "\r" and i + 2 < n and text[i + 2] == "\n" else 2
-            elif text[i + 1] in " \t'\"":
-                buf.append(text[i + 1])
-                i += 2
-            else:
-                buf.append(ch)
-                i += 1
+            if text[i + 1] in "\r\n": i += 3 if text[i + 1] == "\r" and i + 2 < n and text[i + 2] == "\n" else 2
+            elif text[i + 1] in " \t'\"": buf.append(text[i + 1]); i += 2
+            else: buf.append(ch); i += 1
         elif ch in ("'", '"') and ch not in no_close:
             j = i + 1
             if ch == "'":
                 end = text.find("'", j)
-                if end == -1:
-                    no_close.add("'")
-                    buf.append(ch)
-                    i += 1
-                else:
-                    buf.append(text[j:end])
-                    i = end + 1
+                if end == -1: no_close.add("'"); buf.append(ch); i += 1
+                else: buf.append(text[j:end]); i = end + 1
             else:
-                parts: list[str] = []
-                closed = False
+                parts, closed = [], False
                 while j < n:
-                    if text[j] == "\\" and j + 1 < n and text[j + 1] in ('"', "\\", "$", "`"):
-                        parts.append(text[j + 1])
-                        j += 2
-                    elif text[j] == '"':
-                        closed = True
-                        j += 1
-                        break
-                    else:
-                        parts.append(text[j])
-                        j += 1
-                if closed:
-                    buf.extend(parts)
-                    i = j
-                else:
-                    no_close.add('"')
-                    buf.append(ch)
-                    i += 1
+                    if text[j] == "\\" and j + 1 < n and text[j + 1] in ('"', "\\", "$", "`"): parts.append(text[j + 1]); j += 2
+                    elif text[j] == '"': closed = True; j += 1; break
+                    else: parts.append(text[j]); j += 1
+                if closed: buf.extend(parts); i = j
+                else: no_close.add('"'); buf.append(ch); i += 1
         elif ch == "#" and not buf:
-            nl = text.find("\n", i)
-            i = n if nl == -1 else nl
+            nl = text.find("\n", i); i = n if nl == -1 else nl
         else:
-            buf.append(ch)
-            i += 1
-    if buf:
-        cmd.append("".join(buf))
-    if cmd:
-        yield cmd
+            buf.append(ch); i += 1
+    if buf: cmd.append("".join(buf))
+    if cmd: yield cmd
 
 
 _UV_BOOL_OPTS = frozenset(
@@ -343,11 +294,52 @@ def _uv_opt_step(cmd: Sequence[str], pos: int) -> int:
     return pos + 2 if pos + 1 < len(cmd) and not cmd[pos + 1].startswith("-") else pos + 1
 
 
-def _cmd_has_installer_short_flag(cmd: Sequence[str]) -> bool:
+def _env_split_has_short_flag(val: str, tail: Sequence[str], depth: int) -> bool:
+    if depth >= 4: return True
+    subs = list(_shell_commands(val))
+    if not subs: return bool(tail) and _cmd_has_installer_short_flag(["env", *tail], depth + 1)
+    return any(_cmd_has_installer_short_flag(["env", *sub, *(tail if k + 1 == len(subs) else ())], depth + 1) for k, sub in enumerate(subs))
+
+
+def _skip_wrapper(cmd: Sequence[str], idx: int, depth: int) -> tuple[int, bool]:
+    while idx < len(cmd):
+        if _ENV_ASSIGN.match(cmd[idx]): idx += 1; continue
+        wrap = cmd[idx].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower().removesuffix(".exe")
+        val_opts = _WRAP_OPTS.get(wrap)
+        if val_opts is None: return idx, False
+        idx += 1
+        while idx < len(cmd):
+            tok = cmd[idx]
+            if tok == "--": idx += 1; break
+            if tok == "-":
+                if wrap != "env": break
+                idx += 1; continue
+            if not tok.startswith("-"): break
+            if tok.startswith("--") and "=" in tok:
+                opt, val = tok.split("=", 1)
+                if wrap == "env" and opt == "--split-string" and _env_split_has_short_flag(val, cmd[idx + 1:], depth): return idx, True
+                idx += 1; continue
+            if tok in val_opts:
+                if wrap == "env" and tok in ("-S", "--split-string") and idx + 1 < len(cmd) and _env_split_has_short_flag(cmd[idx + 1], cmd[idx + 2:], depth): return idx, True
+                idx += 2 if idx + 1 < len(cmd) else 1; continue
+            if not tok.startswith("--") and len(tok) > 2:
+                step = 1
+                for pos, ch in enumerate(tok[1:], 1):
+                    if f"-{ch}" in val_opts:
+                        rest = tok[pos + 1:]
+                        if wrap == "env" and ch == "S" and _env_split_has_short_flag(rest or (cmd[idx + 1] if idx + 1 < len(cmd) else ""), cmd[idx + (1 if rest else 2):], depth): return idx, True
+                        step = 1 if rest else (2 if idx + 1 < len(cmd) else 1); break
+                idx += step; continue
+            idx += 1
+    return idx, False
+
+
+def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
     idx = 0
     while idx < len(cmd):
-        while idx < len(cmd) and (_ENV_ASSIGN.match(cmd[idx]) or cmd[idx].lower() in _WRAP_CMDS):
-            idx += 1
+        idx, flagged = _skip_wrapper(cmd, idx, depth)
+        if flagged:
+            return True
         if idx >= len(cmd):
             return False
         leaf = cmd[idx].rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
@@ -410,19 +402,14 @@ def _check_pre_flag(value: object, _seen: set[int] | None = None) -> None:
             raise SigningPrepError(E_RELEASE_PRE_FLAG_BANNED, "Use an exact version pin")
         return
     is_map = isinstance(value, Mapping)
-    if not (is_map or (isinstance(value, Collection) and not isinstance(value, (bytes, bytearray, memoryview)))):
-        return
+    if not (is_map or (isinstance(value, Collection) and not isinstance(value, (bytes, bytearray, memoryview)))): return
     seen = set() if _seen is None else _seen
-    if id(value) in seen:
-        return
+    if id(value) in seen: return
     seen.add(id(value))
     if is_map:
-        for key, item in value.items():
-            _check_pre_flag(key, seen)
-            _check_pre_flag(item, seen)
+        for key, item in value.items(): _check_pre_flag(key, seen); _check_pre_flag(item, seen)
     else:
-        for item in value:
-            _check_pre_flag(item, seen)
+        for item in value: _check_pre_flag(item, seen)
 
 
 def _norm_dist(name: str) -> str:
@@ -477,12 +464,8 @@ def validate_wheels_and_install_text(
     delimiter = r"""[\s'"\x60]"""
     if not expected_pin or expected_pin not in re.split(delimiter, install_text):
         raise SigningPrepError(E_RELEASE_METADATA_DRIFT, "Missing exact installation pin")
-    return {
-        "pin": expected_pin,
-        "install_text": install_text,
-        "metadata_sha256": hashlib.sha256(wheel_metadata_blobs[0]).hexdigest(),
-        "wheel_count": 2,
-    }
+    return {"pin": expected_pin, "install_text": install_text,
+            "metadata_sha256": hashlib.sha256(wheel_metadata_blobs[0]).hexdigest(), "wheel_count": 2}
 
 
 def refuse_automated_release(operation: str) -> None:
@@ -504,17 +487,14 @@ _FORBIDDEN = (
 _BANNED_MODULES = {"sub" "process", "p" "ty", "asyncio.sub" "process", "import" "lib", "pos" "ix", "n" "t",
                    "sock" "et", "url" "lib", "ht" "tp", "requ" "ests", "htt" "px", "aio" "http", "ftp" "lib", "tw" "ine",
                    "key" "ring", "cty" "pes", "_win" "api", "_sock" "et", "run" "py", "pkg" "util", "xml" "rpc",
-                   "multi" "processing", "web" "browser", "s" "sl", "sh" "util", "p" "ip", "ensure" "pip",
-                   "co" "de", "code" "op", "concurrent.fut" "ures"}
+                   "multi" "processing", "web" "browser", "s" "sl", "sh" "util", "p" "ip", "ensure" "pip", "co" "de", "code" "op", "concurrent.fut" "ures"}
 _BUILTIN_OPS = {"__im" "port__", "ev" "al", "ex" "ec", "va" "rs", "comp" "ile", "break" "point", "glo" "bals", "loc" "als"}
-_OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"}
-_OS_OPS.update(p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))
+_OS_OPS = {"sys" "tem", "po" "pen", "posix_sp" "awn", "posix_sp" "awnp", "start" "file"} | {p + s for p in ("ex" "ec", "spa" "wn") for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}
 _RESTRICTED = {"os": _OS_OPS, "pos" "ix": _OS_OPS, "n" "t": _OS_OPS, "builtins": _BUILTIN_OPS, "asyncio": {"sub" "process"},
                "sys": {"mod" "ules", "meta_path", "path_hooks", "path_importer_cache", "breakpointhook"}, "oper" "ator": {"attr" "getter"}}
 _BANNED_ATTRS = {"__sub" "classes__", "__built" "ins__", "__glo" "bals__", "__loa" "der__", "__sp" "ec__", "__co" "de__", "__di" "ct__",
                  "__clo" "sure__", "__im" "port__", "__get" "attribute__", "sub" "process_exec", "sub" "process_shell", "import" "_module", "f_glo" "bals", "f_built" "ins"}
-_DYNAMIC = {"get" "attr", "builtins.get" "attr"}
-_CREATE = "create_sub" "process_"
+_DYNAMIC, _CREATE = {"get" "attr", "builtins.get" "attr"}, "create_sub" "process_"
 
 
 def _scan_python(path, source):
@@ -531,10 +511,8 @@ def _scan_python(path, source):
                 if (any(name == m or name.startswith(m + ".") for m in _BANNED_MODULES)
                         or item.name == "*" or module and (item.name in _RESTRICTED or item.name in _BANNED_MODULES and item.name != "co" "de")
                         or module in _RESTRICTED and item.name in _RESTRICTED[module]
-                        or item.name.startswith(_CREATE) or item.name in _BANNED_ATTRS):
-                    reject(node)
-                root = item.name.split(".")[0]
-                bound = name if module or item.asname else root
+                        or item.name.startswith(_CREATE) or item.name in _BANNED_ATTRS): reject(node)
+                root = item.name.split(".")[0]; bound = name if module or item.asname else root
                 scope[item.asname or root] = bound
                 if isinstance(node, ast.Import): mods.update((bound, name))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -550,24 +528,19 @@ def _scan_python(path, source):
             return
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             name = resolve(node, scope)
-            if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or node.id in _BANNED_ATTRS or (name in _RESTRICTED and not allow_module):
-                reject(node)
+            if name in _BUILTIN_OPS or node.id.startswith(_CREATE) or node.id in _BANNED_ATTRS or (name in _RESTRICTED and not allow_module): reject(node)
         elif isinstance(node, ast.Attribute):
-            owner = resolve(node.value, scope)
-            full = owner + "." + node.attr if owner else ""
+            owner = resolve(node.value, scope); full = owner + "." + node.attr if owner else ""
             is_mod = owner in mods or owner in _BANNED_MODULES or owner in _RESTRICTED
             if (node.attr.startswith(_CREATE) or node.attr in _BANNED_ATTRS
                     or is_mod and (node.attr in _RESTRICTED or (node.attr in _BANNED_MODULES and node.attr != "co" "de") or full in _BANNED_MODULES)
-                    or owner in _RESTRICTED and node.attr in _RESTRICTED[owner]):
-                reject(node)
+                    or owner in _RESTRICTED and node.attr in _RESTRICTED[owner]): reject(node)
             return check(node.value, scope, True)
         elif isinstance(node, ast.Call) and resolve(node.func, scope) in _DYNAMIC and node.args:
-            if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str):
-                reject(node)
+            if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str): reject(node)
             key = node.args[1].value
             if (resolve(node.args[0], scope) in _BANNED_MODULES or key.startswith(_CREATE) or key in _BANNED_ATTRS
-                    or (key in _BANNED_MODULES and key != "co" "de") or key in _RESTRICTED or any(key in ops for ops in _RESTRICTED.values())):
-                reject(node)
+                    or (key in _BANNED_MODULES and key != "co" "de") or key in _RESTRICTED or any(key in ops for ops in _RESTRICTED.values())): reject(node)
         for child in ast.iter_child_nodes(node): check(child, scope)
     try: check(ast.parse(source, filename=str(path)), {"__builtins__": "builtins"})
     except (SyntaxError, RecursionError, ValueError): refuse_automated_release(f"{path}: cannot parse")
@@ -575,17 +548,33 @@ def _scan_python(path, source):
 
 def _read_only(text):
     lines = [s for line in text.splitlines() if (s := line.partition("#")[0].rstrip())]
-    top = 0
-    header = re.compile(r"( *)['\"]?per" r"missions['\"]?\s*:\s*(.*)")
+    top, header = 0, re.compile(r"( *)['\"]?per" r"missions['\"]?\s*:\s*(.*)")
     for i, match in ((i, m) for i, line in enumerate(lines) if (m := header.fullmatch(line))):
-        indent, value = match.groups()
-        top += not indent
+        indent, value = match.groups(); top += not indent
         if value == "{}" or (indent and value == "read-all"): continue
         if value or i + 1 == len(lines) or not lines[i + 1].startswith(indent + " "): return False
         for row in lines[i + 1:]:
             if not row.startswith(indent + " "): break
             if not re.fullmatch(r" +[\w-]+:\s*['\"]?(?:read|none)['\"]?", row): return False
     return top == 1
+
+
+def _fold_yaml(text):
+    groups, buf, base, mode, odd, qs = [], [], -1, "", lambda p: (len(p) - len(p.rstrip("\\"))) % 2, {'"': r'(?:[^"\\]|\\.)*"(?:\s*#.*)?', "'": r"(?:[^']|'')*'(?:\s*#.*)?"}
+    for ln in text.splitlines():
+        s, ind = ln.strip(), len(ln) - len(ln.lstrip(" \t"))
+        if mode == "|" and (not s or ind > base): continue
+        if mode in (">", "p", '"', "'") and (mode in qs or not s or ind > base and (mode == ">" or not (s.startswith(("- ", "#")) or re.match(r"['\"]?[\w-]+['\"]?\s*:(?:\s|$)", s)))):
+            op = bool(s and mode == "p" and not buf and s[0] in qs and not re.fullmatch(s[0] + qs[s[0]], s))
+            if s: mode = s[0] if op else mode; buf.append(s)
+            if (not s and buf) or (s and mode in qs and not op and re.fullmatch(qs[mode], s)): groups.append((mode == '"', buf)); buf, mode = [], ("" if s else mode)
+            continue
+        if buf: groups.append((mode == '"', buf)); buf = []
+        m = re.match(r"([ \t]*(?:-[ \t]+)?)['\"]?[\w-]+['\"]?\s*:[ \t]*(.*)", ln) or re.match(r"([ \t]*)-[ \t]+(.*)", ln)
+        v = m.group(2).strip() if m else ""
+        mode = "|" if re.fullmatch(r"\|[+-]?\d*[+-]?(?:\s*#.*)?", v) else (">" if re.fullmatch(r">[+-]?\d*[+-]?(?:\s*#.*)?", v) else (v[0] if m and v and v[0] in qs and not re.fullmatch(v[0] + qs[v[0]], v) else ("p" if m and not v.startswith(("{", "[")) else "")))
+        base, buf = (len(m.group(1)) if mode else -1), ([v] if mode in ("p", '"', "'") and v else [])
+    return "\n".join(x for q, b in groups + ([(mode == '"', buf)] if buf else []) for x in (" ".join(b), *([re.sub(r"(?<!\\)((?:\\\\)*)\\\n((?:\\[ \tt]|[ \t])*)", lambda m: m.group(1) + (" " if m.group(2) else ""), "\n".join(b)).replace("\n", " "), " ".join(p[:-1] if odd(p) else p for p in b)] if q and any(odd(p) for p in b[:-1]) else ())))
 
 
 def _scan_path(path, workflow):
@@ -595,8 +584,9 @@ def _scan_path(path, workflow):
         if path.is_symlink(): refuse_automated_release(f"{path}: symbolic link")
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError, ValueError): refuse_automated_release(f"{path}: cannot read")
+    folded = _fold_yaml(text) if workflow else ""
     for pattern in _FORBIDDEN:
-        if match := pattern.search(text): refuse_automated_release(f"{path}: matched {match.group(0)!r}")
+        if match := (pattern.search(text) or (folded and pattern.search(folded))): refuse_automated_release(f"{path}: matched {match.group(0)!r}")
     if workflow and not _read_only(text): refuse_automated_release(f"{path}: missing explicit read-only permissions")
     if not workflow: _scan_python(path, text)
 
@@ -660,16 +650,9 @@ def build_prep_manifest(
         wheel_metadata_blobs, install_text, expected_pin=f"csl-recursion=={version}",
     )
     manifest = {
-        "dry_run": True,
-        "example_metadata": example,
-        "auto_tag": False,
-        "auto_pub" "lish": False,
-        "release_gate": E_RELEASE_HUMAN_GATED,
-        "windows_sac": windows,
-        "authenticode": route,
-        "msix": msix,
-        "macos": macos,
-        "wheels": wheels,
+        "dry_run": True, "example_metadata": example, "auto_tag": False, "auto_pub" "lish": False,
+        "release_gate": E_RELEASE_HUMAN_GATED, "windows_sac": windows, "authenticode": route,
+        "msix": msix, "macos": macos, "wheels": wheels,
     }
     _check_pre_flag(manifest)
     return manifest

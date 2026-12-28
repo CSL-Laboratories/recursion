@@ -6,6 +6,7 @@ from collections import UserList, UserString, deque
 import importlib.util
 from pathlib import Path
 import tempfile
+import textwrap
 import time
 from types import MappingProxyType
 import unittest
@@ -396,6 +397,97 @@ class SigningPrepHardeningTests(unittest.TestCase):
                 prep.build_prep_manifest,
                 actuator_entitlements={"x": bad_val},
             )
+
+    def test_workflow_fence_blocks_folded_and_multiline_yaml_commands(self):
+        folded_traps = (
+            "jobs:\n  t:\n    steps:\n      - run: >-\n          git\n          tag v1.2.3\n",
+            "jobs:\n  t:\n    steps:\n      - run: >\n          git\n          -c user.name=bot\n          push\n          origin\n          --tags\n",
+            "jobs:\n  t:\n    steps:\n      - run: >2- # comment\n          gh\n          re" "lease\n          create v1.0.0\n",
+            "jobs:\n  t:\n    steps:\n      - run: >+\n          tw" "ine\n          up" "load dist/*\n",
+            "jobs:\n  t:\n    steps:\n      - run: >-\n\n          uv\n          --frozen\n          pub" "lish\n",
+            "jobs:\n  t:\n    steps:\n      - run: git\n          tag v1.2.3\n",
+            "jobs:\n  t:\n    steps:\n      - run:\n          git\n          tag v1.2.3\n",
+            'jobs:\n  t:\n    steps:\n      - run: "git\n          push origin https://example.com --tags"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "gh\n          re' 'lease \\\n          create v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "gh\n        re' 'lease \\\n        create v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          tag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "g\\\n          it tag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          \\ tag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          \\ \\ tag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          \\  \\ tag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          \\t\\ttag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "git\\\n          \\\ttag v1.2.3"\n',
+            'jobs:\n  t:\n    steps:\n      - run:\n          "gh\n          re' 'lease \\\n          create v1.2.3"\n',
+            "jobs:\n  t:\n    steps:\n      - run: 'gh\n        re" "lease create v1.2.3'\n",
+        )
+        literal_safe = "jobs:\n  t:\n    steps:\n      - run: |\n          git push origin main\n          echo --tags\n"
+        safe_folded = (
+            "jobs:\n  t:\n    steps:\n      - run: >-\n          git push origin main\n\n          echo --tags\n",
+            literal_safe,
+            "jobs:\n  t:\n    steps:\n      - run: >-\n          git status\n        env:\n          NOTE: tag\n",
+            'jobs:\n  t:\n    steps:\n      - run: "git status \\\n          && echo --tags"\n',
+            'jobs:\n  t:\n    steps:\n      - run: "echo git \\\n          status"\n',
+        )
+        wf_text = WORKFLOW.read_text(encoding="utf-8")
+        step7 = wf_text.split("# 7. Human-gated", 1)[1].split("python - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+        step7_ns: dict[str, object] = {}
+        exec(textwrap.dedent(step7.split("\n          for path in sorted(", 1)[0]), step7_ns)
+        step7_scan = step7_ns["_scan_path"]
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = Path(tmp) / "folded.yml"
+            for body in folded_traps:
+                with self.subTest(body=body):
+                    yml.write_bytes((READ_ONLY + body).encode("ascii"))
+                    self.refused(prep.E_RELEASE_HUMAN_GATED, prep.scan_human_gate_fence, workflow_paths=[yml])
+                    with self.assertRaises(SystemExit) as step7_exc:
+                        step7_scan(yml, True)
+                    self.assertIn(prep.E_RELEASE_HUMAN_GATED, str(step7_exc.exception))
+            yml.write_bytes((READ_ONLY + literal_safe.replace("run: |", "run: >")).encode("ascii"))
+            self.refused(prep.E_RELEASE_HUMAN_GATED, prep.scan_human_gate_fence, workflow_paths=[yml])
+            with self.assertRaises(SystemExit) as step7_exc:
+                step7_scan(yml, True)
+            self.assertIn(prep.E_RELEASE_HUMAN_GATED, str(step7_exc.exception))
+            for body in safe_folded:
+                with self.subTest(safe=body):
+                    yml.write_bytes((READ_ONLY + body).encode("ascii"))
+                    self.assertTrue(prep.scan_human_gate_fence(workflow_paths=[yml])["ok"])
+                    step7_scan(yml, True)
+
+    def test_wrapper_options_consumed_before_installer_short_flag_check(self):
+        traps = (
+            f"env -u PIP_PRE pip install -i https://mirror.example/simple {PIN}",
+            f"/usr/bin/env -u PIP_PRE pip install -i https://mirror.example/simple {PIN}",
+            f"env --unset=PIP_PRE pip install -i https://mirror.example/simple {PIN}",
+            f"env --unset PIP_PRE -C /tmp pip install -f ./wheels {PIN}",
+            f"env -iu PIP_PRE -C/tmp -- pip install -i https://mirror.example/simple {PIN}",
+            f"env -i -0 -- FOO=1 pip install -f ./wheels {PIN}",
+            f"env - pip install -i https://mirror.example/simple {PIN}",
+            f'env -S "pip install -i https://mirror.example/simple {PIN}"',
+            f'env --split-string="pip install -f ./wheels {PIN}"',
+            f'env -S "pip install" -i https://mirror.example/simple {PIN}',
+            f'env -S "-u PIP_PRE pip install" -f ./wheels {PIN}',
+            f'env "-Spip install -i https://mirror.example/simple {PIN}"',
+            f'env "-iSpip install -f ./wheels {PIN}"',
+            f"sudo -E -u root pip install -i https://mirror.example/simple {PIN}",
+            f"command -p env -u PIP_PRE python -m pip install -i https://mirror.example/simple {PIN}",
+            f"exec -a mypip pip install -f ./wheels {PIN}",
+            f"time -p env -u PIP_PRE uv pip install -i https://mirror.example/simple {PIN}",
+        )
+        safe = (
+            f"env -u PIP_PRE pip install {PIN}",
+            f"env --unset=PIP_PRE -C /tmp -- pip install {PIN}",
+            f"env -u PIP_PRE test -f approved.txt && pip install {PIN}",
+            f'env -S "pip install" {PIN}',
+            f'env "-Spip install {PIN}"',
+            f"sudo -E -u root pip install {PIN}",
+        )
+        for cmd in traps:
+            with self.subTest(trap=cmd):
+                self.refused(prep.E_RELEASE_PRE_FLAG_BANNED, prep.validate_wheels_and_install_text, WHEELS, cmd)
+                self.refused(prep.E_RELEASE_PRE_FLAG_BANNED, prep.build_prep_manifest, install_text=cmd)
+        for cmd in safe:
+            with self.subTest(safe=cmd):
+                self.assertEqual(prep.validate_wheels_and_install_text(WHEELS, cmd)["pin"], PIN)
 
 
 if __name__ == "__main__":

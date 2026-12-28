@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import stat
@@ -53,8 +54,10 @@ from types import MappingProxyType
 
 from recursion_core.routes import contract
 from recursion_core.routes import limits as route_limits
+from recursion_core.subscription_routes.policy import _norm as _normalize_sign_in
 
 _MAX_ROUTING_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 64
 CONFIG_FILE = "routing.json"            # beside routes.json: $XDG_CONFIG_HOME/recursion/routing.json
 VERSION = 1
 SCHEMA_FILE = Path(__file__).resolve().parent / "schema" / "routing_config.v1.json"
@@ -100,11 +103,45 @@ class Login:
     engines: tuple[str, ...]
 
 
+def _copy_document(value):
+    """Materialize JSON containers, including mapping proxies at any depth."""
+    if isinstance(value, Mapping):
+        return {key: _copy_document(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_document(item) for item in value]
+    return copy.deepcopy(value)
+
+
+class _DetachedMapping:
+    """Keep the public dataclass field for replace and matching, but copy on read."""
+
+    def __init__(self, *, default=..., readonly=False):
+        self.default = default
+        self.readonly = readonly
+
+    def __set_name__(self, owner, name):
+        self.storage = "_" + name
+
+    def __get__(self, instance, owner=None):
+        if instance is None:  # Dataclasses ask the descriptor for the constructor default.
+            if self.default is ...:
+                raise AttributeError(self.storage)
+            return self.default
+        document = _copy_document(getattr(instance, self.storage))
+        return MappingProxyType(document) if self.readonly else document
+
+    def __set__(self, instance, value):
+        object.__setattr__(instance, self.storage, value)
+
+
 @dataclass(frozen=True)
 class Route:
     engine: str
     model: str | None = None              # None: the model routes.json configures for the engine
-    limits: Mapping | None = None         # None: the limits routes.json configures for the engine
+    limits: Mapping | None = _DetachedMapping(default=None)
+
+    def __deepcopy__(self, memo):
+        return Route(self.engine, self.model, self.limits)
 
 
 @dataclass(frozen=True)
@@ -122,7 +159,33 @@ class Config:
     default: Route
     rules: tuple
     undetected_rule: str
-    routes: Mapping                       # engine -> the routes.json entry (load_routes' shape), copied
+    routes: Mapping = _DetachedMapping(readonly=True)
+
+    def __deepcopy__(self, memo):
+        # The two login proxies contain only immutable values and cannot be pickled.
+        return Config(self.logins, self.engine_login, copy.deepcopy(self.default, memo),
+                      copy.deepcopy(self.rules, memo), self.undetected_rule, self.routes)
+
+
+def _validate_json(value: object, where: str) -> None:
+    """Bound nesting even in opaque profile and connection metadata."""
+    pending = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ConfigError("bad_config", f"{where}: nesting too deep")
+        if isinstance(item, Mapping):
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise ConfigError("bad_config", f"{where}: non-string member name")
+                pending.append((child, depth + 1))
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ConfigError("bad_config", f"{where}: non-finite number")
+        elif item is not None and not isinstance(item, (str, int, bool)):
+            raise ConfigError("bad_config", f"{where}: invalid JSON value")
 
 
 def _id(value: object) -> bool:
@@ -151,6 +214,15 @@ def _connection(route: object) -> tuple[str, str] | None:
     if not isinstance(kind, str) or not isinstance(ident, str):
         return None
     return kind, ident
+
+
+def _sign_in_vendor(engine: object, route: Mapping) -> str | None:
+    vendor = SIGN_IN_VENDOR.get(engine) if isinstance(engine, str) else None
+    if vendor is not None:
+        return vendor
+    profile = route.get("profile")
+    label = profile.get("provider") if isinstance(profile, Mapping) else None
+    return PROFILE_SIGN_IN_VENDOR.get(_normalize_sign_in(label)) if isinstance(label, str) else None
 
 
 def catalog(routes: object, keys: object) -> dict:
@@ -193,11 +265,7 @@ def catalog(routes: object, keys: object) -> dict:
             if conn is None or conn[0] != "subscription":
                 continue
             eng = candidate.get("engine", engine) if candidate is not route else engine
-            vendor = SIGN_IN_VENDOR.get(eng) if isinstance(eng, str) else None
-            if vendor is None:
-                profile = candidate.get("profile")
-                label = profile.get("provider") if isinstance(profile, Mapping) else None
-                vendor = PROFILE_SIGN_IN_VENDOR.get(label) if isinstance(label, str) else None
+            vendor = _sign_in_vendor(eng, candidate)
             if vendor is not None:
                 put(conn[1], vendor, "subscription", f"routes.json {engine}")
     return out
@@ -218,9 +286,12 @@ def _route(raw: object, where: str) -> Route:
             # The validator copies a route and its connection one level deep only; a profile or any other
             # nested value would still be the caller's. The loaded config owns a copy of all of it.
             limits = copy.deepcopy(route_limits.validate_limits(raw["limits"]))
+            _validate_json(limits, f"{where}.limits")
+        except ConfigError:
+            raise
         except contract.RouteError as err:
             raise ConfigError("bad_limits", f"{where}.limits: {err.detail}") from None
-        except (TypeError, ValueError, AttributeError):  # a value the limits validator could not read
+        except (TypeError, ValueError, AttributeError, RecursionError):
             raise ConfigError("bad_limits", f"{where}.limits") from None
     return Route(engine, model, limits)
 
@@ -270,6 +341,14 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     ``keys`` is the key store's metadata (key id -> ``{"provider", ...}``), an empty mapping when there is
     none. Nothing of the config is used until all of it has passed.
     """
+    if not isinstance(routes, Mapping):
+        raise ConfigError("no_routes", "the loaded routes are required (an empty mapping when none)")
+    try:
+        routes = copy.deepcopy(dict(routes))
+    except (TypeError, ValueError, RecursionError):
+        raise ConfigError("bad_config", "cannot copy routes.json") from None
+    _validate_json(routes, "routes.json")
+    _validate_json(raw, "routing.json")
     cat = catalog(routes, keys)
     if not isinstance(raw, Mapping):
         raise ConfigError("bad_config", "the routing config is not an object")
@@ -328,10 +407,13 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     if not isinstance(raw_rules, list):
         raise ConfigError("bad_config", "rules must be a list")
     rules = []
+    seen_rule_ids = set()
     for i, item in enumerate(raw_rules):
         rule = _rule(item, i)
-        if any(r.id == rule.id for r in rules):
-            raise ConfigError("duplicate_rule_id", rule.id)
+        rule_key = str.__str__(rule.id)
+        if rule_key in seen_rule_ids:
+            raise ConfigError("duplicate_rule_id", rule_key)
+        seen_rule_ids.add(rule_key)
         rules.append(rule)
     for where, route in (("default", default), *((f"rule {r.id}", r.route) for r in rules)):
         if route.engine not in engine_login:
@@ -340,9 +422,7 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     policy = raw.get("undetected_rule", "skip")
     if policy not in UNDETECTED_RULES:
         raise ConfigError("bad_undetected_rule", "undetected_rule")
-    copied = {eng: json.loads(json.dumps(entry)) for eng, entry in routes.items()}
-    return Config(MappingProxyType(logins), MappingProxyType(engine_login), default, tuple(rules), policy,
-                  MappingProxyType(copied))
+    return Config(MappingProxyType(logins), MappingProxyType(engine_login), default, tuple(rules), policy, routes)
 
 
 def _fallbacks_are_logins(default: Route, rules: list, routes: Mapping, logins: Mapping, engine_login: Mapping) -> None:
@@ -354,21 +434,27 @@ def _fallbacks_are_logins(default: Route, rules: list, routes: Mapping, logins: 
     """
     seen: list[tuple[str, Mapping]] = []
     for where, route in (("default", default), *((f"rule {r.id}", r.route) for r in rules)):
-        if route.limits is not None:
-            seen.append((where, route.limits))
+        if route._limits is not None:
+            seen.append((where, route._limits))
     for eng in engine_login:
         entry = routes.get(eng)
         route = entry.get("route") if isinstance(entry, Mapping) else None
-        lim = route.get("limits") if isinstance(route, Mapping) else None
-        if isinstance(lim, Mapping):
+        if isinstance(route, Mapping) and "limits" in route:
+            try:
+                lim = route_limits.validate_limits(route["limits"])
+            except contract.RouteError as err:
+                raise ConfigError("bad_limits", f"routes.json {eng}.limits: {err.detail}") from None
+            except RecursionError:
+                raise ConfigError("bad_limits", f"routes.json {eng}.limits") from None
             seen.append((f"routes.json {eng}", lim))
     for where, lim in seen:
-        fallback = lim.get("fallback")
-        for place, other in enumerate(fallback if isinstance(fallback, list) else (), 1):
-            engine = other.get("engine") if isinstance(other, Mapping) else None
-            login_id = engine_login.get(engine) if isinstance(engine, str) else None
+        for place, other in enumerate(lim["fallback"], 1):
+            engine = other["engine"]
+            login_id = engine_login.get(engine)
             lg = logins.get(login_id) if login_id is not None else None
             if lg is None or _connection(other) != (lg.kind, lg.connection_id):
+                raise ConfigError("fallback_not_a_login", f"{where}: fallback {place}")
+            if lg.kind == "subscription" and _sign_in_vendor(engine, other) != lg.vendor:
                 raise ConfigError("fallback_not_a_login", f"{where}: fallback {place}")
 
 
@@ -388,7 +474,7 @@ def read_routing_file(path: os.PathLike | str) -> object | None:
         fd = os.open(os.fspath(path), flags)
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise RoutingUnreadable(f"routing file unreadable: {type(exc).__name__}") from None
     try:
         info = os.fstat(fd)
@@ -406,6 +492,7 @@ def read_routing_file(path: os.PathLike | str) -> object | None:
         os.close(fd)
     if parsed is None:
         raise ConfigError("bad_config", "the routing file holds null, not an object; remove the file to turn routing off")
+    _validate_json(parsed, CONFIG_FILE)
     return parsed
 
 

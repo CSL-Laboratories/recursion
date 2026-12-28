@@ -10,10 +10,13 @@ without one, and it says plainly at the end what it does not do.
 
 ## What you need
 
-- A Linux machine where the Recursion daemon is running for your user and reachable at
-  its control socket (`$XDG_RUNTIME_DIR/recursion/control.sock`). The daemon and that
-  socket are Linux only at this commit. How to install and start the daemon is in
-  [core/recursion_core/daemon/README.md](../core/recursion_core/daemon/README.md).
+- A daemon reachable through your user's private Unix socket. The Linux systemd
+  example uses `$XDG_RUNTIME_DIR/recursion/control.sock`. See the
+  [Linux user daemon instructions](../core/recursion_core/daemon/README.md).
+  `recursiond local-serve` also runs natively on Linux, macOS and Windows.
+  The `recursion-control` client in this script needs a POSIX Unix socket at
+  the path it expects. It cannot use the authenticated loopback transport
+  (`loopback_auth`) that Windows uses.
 - An engine set up for the daemon. A `start` can only succeed when the engine it names
   (`claude_code` or `codex`) is set up, so check that by hand once before you schedule it.
 - The control command. It is reached as `python -m recursion_core.control`.
@@ -92,10 +95,10 @@ The file is read by the shell, so put the prompt on one line inside single quote
 prompt that holds a single quote needs it written as `'\''`). Put only text you trust in
 it: the file is run as shell text with your rights.
 
-The script's default command, `python3 -m recursion_core.control`, finds the package
-only when `PYTHONPATH` points at it. The systemd service below sets it. Any other way
-of calling the script (launchd, Task Scheduler, a shell) must set it in the routine file,
-which the script reads, for example with these lines at the end of the file:
+For a source install, the script's default command, `python3 -m recursion_core.control`,
+needs `PYTHONPATH` to locate the copied package. The systemd service below sets it.
+For other schedulers, you can export the same settings in the routine file. Skip these
+exports if the selected interpreter already has `csl-recursion` installed.
 
 ```
 export PYTHONPATH="$HOME/.local/lib/recursion/core"
@@ -143,11 +146,11 @@ while :; do
   if [ -n "${RECURSION_CONTROL:-}" ]; then
     out=$("$RECURSION_CONTROL" start \
       --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
-      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+      --prompt="$ROUTINE_PROMPT" --client-key="$name-$slot") || rc=$?
   else
     out=$("${RECURSION_PYTHON:-python3}" -m recursion_core.control start \
       --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
-      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+      --prompt="$ROUTINE_PROMPT" --client-key="$name-$slot") || rc=$?
   fi
   if [ "$rc" -ne 1 ]; then
     if [ -n "$out" ]; then printf '%s\n' "$out"; fi
@@ -177,8 +180,10 @@ while :; do
 done
 ```
 
-The key is `NAME-SLOT`, for example `nightly-review-20261120`. Run it twice by hand
-and, when the first `start` launched, the second answer carries `"duplicate": true`.
+The key is `NAME-SLOT`, for example `nightly-review-20261120`. The `=` after
+`--prompt` and `--client-key` keeps a leading dash in either value from being read
+as an option. Run the script twice by hand. If the first `start` launched, the
+second answer carries `"duplicate": true`.
 
 The script retries `start` only when the command exits 1 with `control_api_unavailable`,
 for up to `ROUTINE_WAIT` seconds with `ROUTINE_PAUSE` seconds between tries (`ROUTINE_WAIT`
@@ -256,10 +261,15 @@ the service ending does not stop the run.
 
 ## macOS: launchd (beta, not run)
 
-This form is written from launchd's documented format and has not been run. At this
-commit the daemon and its control socket are Linux only, so on a Mac the command answers
-`control_api_unavailable` unless it reaches a daemon on a Linux machine by some route of
-your own. The form below is the scheduling half only. Set `PYTHONPATH` (and
+This launchd example has not been run. On macOS, use `recursiond local-serve` with
+the Unix transport. Give the daemon and the launchd job the same `XDG_RUNTIME_DIR`,
+an absolute path to a private directory you own (mode 0700). With the default
+runtime settings, both then use the Unix socket `$XDG_RUNTIME_DIR/recursion/control.sock`.
+Check the daemon's `endpoint_path` before scheduling. Without `XDG_RUNTIME_DIR`, the
+daemon defaults to a folder under Application Support and the client looks under
+`/tmp/recursion-<uid>`. An unreachable socket gives `control_api_unavailable`.
+
+For the source layout, set `PYTHONPATH` (and
 `RECURSION_PYTHON` with `PYTHON_GIL=0` to name the interpreter, or `RECURSION_CONTROL`
 for a single control binary or wrapper) in the routine file, as described under
 the routine file above.

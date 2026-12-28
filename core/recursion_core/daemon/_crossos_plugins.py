@@ -257,8 +257,29 @@ def _refusal(source, code, detail):
 def build_crossos_plugin_host(
     state_dir: str | os.PathLike[str], *, config_dir: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None, plugin_dirs: Sequence[str | os.PathLike[str]] = (),
-    plugin_options: Mapping[str, Any] | None = None,
+    plugin_options: Mapping[str, Any] | None = None, wave3b_runtime=None,
 ) -> PluginHost | _LazyEmptyLinuxPluginHost | CrossOSPluginLoaderHost | None:
+    """Attach optional ring resources only after the signed host has been built."""
+    from . import _runtime_wave3b
+    options = dict(plugin_options or {})
+    ring_options = options.pop("ring_options", None)
+    host = _build_crossos_plugin_host(state_dir, config_dir=config_dir, environ=environ,
+                                      plugin_dirs=plugin_dirs, plugin_options=options)
+    if host is None:
+        return None
+    try:
+        if isinstance(host, _LazyEmptyLinuxPluginHost):
+            if ring_options is None and (wave3b_runtime is None or wave3b_runtime.cfg.get("ring_options") is None):
+                return host
+            host = host._ensure_host()
+        _runtime_wave3b.plugin_phase(wave3b_runtime, plugin_host=host, **(ring_options or {}))
+        return host
+    except BaseException:
+        host.close()
+        raise
+
+
+def _build_crossos_plugin_host(state_dir, *, config_dir, environ, plugin_dirs, plugin_options):
     """Linux ``PluginHost``; native Windows/macOS ``CrossOSPluginLoaderHost`` (fail-closed on refusal) or ``None``."""
     if not sys.platform.startswith("linux"):
         if (sys.platform == "win32" or os.name == "nt") and not is_native_win32():
@@ -423,13 +444,22 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
                                      "registry_labels": dict(labels)}
     return parsed
 
+def _win32_refusal_type():
+    try:
+        from recursion_core.win32.paths import Win32Refused
+    except ImportError as exc:
+        from recursion_core.plugin_security import Refused
+        raise Refused("plugin_directory_untrusted", "Windows path validation unavailable") from exc
+    return Win32Refused
+
+
 def _win32_read_plugin_file(
     real: Any, dir_h: object, leaf: str, sid: str, allowed_owners: frozenset[str],
     max_bytes: int, *, label: str, missing_ok: bool = False, vol_serial: int | None = None,
 ) -> bytes | None:
     from recursion_core.daemon._local_endpoint_win32 import win32_read_verified_file_in_dir
     from recursion_core.plugin_security import Refused as SecurityRefused
-    from recursion_core.win32.paths import Win32Refused
+    Win32Refused = _win32_refusal_type()
 
     try:
         return win32_read_verified_file_in_dir(
@@ -456,7 +486,7 @@ def _win32_verify_and_read_package_files(
     from recursion_core.plugin_security import Refused as SecurityRefused
     from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES
     from recursion_core.plugin_security.loader import _Win32PackageSnapshot
-    from recursion_core.win32.paths import Win32Refused
+    Win32Refused = _win32_refusal_type()
 
     artifact_bytes: bytes | None = None
     files_bytes: dict[str, bytes] = {}
@@ -532,7 +562,7 @@ def _win32_prepare_one_plugin(
     from recursion_core.daemon.plugins import MANIFEST, SIGNATURE
     from recursion_core.plugin_security import Refused as SecurityRefused
     from recursion_core.plugin_security.limits import MAX_MANIFEST_BYTES
-    from recursion_core.win32.paths import Win32Refused
+    Win32Refused = _win32_refusal_type()
 
     try:
         pkg_h = win32_open_verified_subdir(
@@ -566,7 +596,7 @@ def _load_plugins_win32(
     from recursion_core.daemon.plugins import INSTALL_FILE, MAX_INSTALL_BYTES
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
     from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
-    from recursion_core.win32.paths import Win32Refused
+    Win32Refused = _win32_refusal_type()
 
     try:
         real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root, list_dir=True)
@@ -765,10 +795,11 @@ def load_crossos_signed_plugins(
             "cross-OS signed plugin loading requires free-threaded Python (-X gil=0)",
         )
     if not signing.backend_available():
-        raise SecurityRefused("plugin_verification_unavailable", signing.unavailable_reason())
-
+        exe = sys.executable or ""
+        python = f'"{exe}"' if any(c.isspace() for c in exe) else exe or "<the Python that runs Recursion>"
+        fallback = f'cryptography missing. Run {python} -m pip install "cryptography>=43"'
+        raise SecurityRefused("plugin_verification_unavailable", signing.unavailable_reason() or fallback)
     rev_path = _mod.open_crossos_revocation_store(state_dir, config_dir) if state_dir is not None else None
-
     plugins_root = os.path.join(os.fspath(config_dir), PLUGINS_DIR)
     if is_native_win32():
         loader, loaded_by_id, trust = _load_plugins_win32(plugins_root, health, probe, revocation_store=rev_path)

@@ -15,8 +15,9 @@ plugin whose run faulted cannot borrow another healthy run's id.
 
 Runs outlive a daemon restart (grill Q38), so bindings, faults and trips are kept in a
 SQLite store (WAL, ``synchronous=FULL``) and survive a restart; losing them would remove
-a refusal. Probe leases stay in memory: a restart only means probing again. This class never
-creates the store and refuses a missing one; ``create_breaker_store`` is the installer's step.
+a refusal. Probe tokens stay in memory. A separate table coordinates their owners and trip
+revisions across handles. Closing a handle releases its claims, and an abandoned claim expires.
+This class refuses a missing store; ``create_breaker_store`` is the installer's step.
 The daemon itself still makes a missing one at start (``daemon/breaker.py``,
 ``open_breaker_store``) until PLUGIN-HOST's half of the handoff lands. The store is opened through
 ``stores.open_store``, which also refuses a store, a folder or a ``-wal``, ``-shm`` or
@@ -29,10 +30,12 @@ This is the domain-neutral half; any consumer's own breakers stay with the consu
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from typing import Callable
@@ -53,6 +56,8 @@ _ID = re.compile(r"[A-Za-z0-9_.:@/-]{1,128}")
 # package imports the other, and ``tests/test_model_rule.py`` holds the two rules together.
 _MODEL = re.compile(r"[\x21-\x7e]{1,128}")
 _STORE_MAGIC = "csl-breaker-store/v0"
+_PROBES = ("CREATE TABLE IF NOT EXISTS probes (connection TEXT PRIMARY KEY,"
+           " revision INTEGER NOT NULL, owner TEXT, issued REAL, expires REAL)")
 
 
 def _check_id(value: object, code: str) -> str:
@@ -80,6 +85,7 @@ def create_breaker_store(path: str) -> None:
                    " plugin_id TEXT NOT NULL, provider TEXT NOT NULL, model_version TEXT NOT NULL)")
         db.execute("CREATE TABLE faulted (run_id TEXT PRIMARY KEY)")
         db.execute("CREATE TABLE tripped (connection TEXT PRIMARY KEY, event_type TEXT NOT NULL)")
+        db.execute(_PROBES)
         db.execute("INSERT INTO meta VALUES ('magic', ?)", (_STORE_MAGIC,))
     finally:
         db.close()
@@ -88,6 +94,9 @@ def create_breaker_store(path: str) -> None:
 class ConnectionBreaker:
     def __init__(self, store_path: str, *, clock: Callable[[], float] = time.monotonic,
                  probe_lease_seconds: float = 300.0) -> None:
+        if (isinstance(probe_lease_seconds, bool) or not isinstance(probe_lease_seconds, (int, float))
+                or not 0 < probe_lease_seconds <= sys.float_info.max):
+            raise ValueError("probe_lease_seconds must be a finite positive number")
         # ``open_store`` checks the store, opens it (WAL as created, ``synchronous=FULL``, a 30 s busy
         # timeout) and checks its magic, refusing with this store's codes. The two codes this class has
         # always raised are raised again here, unchanged, because the frozen contract test
@@ -104,7 +113,16 @@ class ConnectionBreaker:
         self._lock = threading.Lock()
         self._clock = clock
         self._lease_seconds = probe_lease_seconds
-        self._leases: dict[str, tuple[str, float]] = {}
+        self._owner = secrets.token_hex(16)
+        self._leases: dict[str, tuple[str, int]] = {}
+        try:
+            if not self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='probes'").fetchone():
+                self._db.execute(_PROBES)  # Legacy store. Another opener may have created it meanwhile.
+        except BaseException as exc:
+            self._db.close()
+            if isinstance(exc, sqlite3.Error):
+                raise Refused("breaker_store_invalid") from None
+            raise
 
     @staticmethod
     def model_recordable(model_version: object) -> bool:
@@ -143,12 +161,19 @@ class ConnectionBreaker:
     def report(self, connection: str, event_type: str) -> bool:
         """Report a typed event. Returns True when it tripped the connection."""
         connection = _check_id(connection, "invalid_connection")
+        if type(event_type) is not str:
+            raise Refused("untyped_breaker_event")
         if event_type in _NOT_ENGINE_FAULTS:
             return False
         if event_type not in TYPED_LIMITS:
             raise Refused("untyped_breaker_event")
         with self._lock:
-            self._db.execute("INSERT OR REPLACE INTO tripped VALUES (?, ?)", (connection, event_type))
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                self._db.execute("INSERT OR REPLACE INTO tripped VALUES (?, ?)", (connection, event_type))
+                self._db.execute("INSERT INTO probes (connection, revision) VALUES (?, 1)"
+                                 " ON CONFLICT(connection) DO UPDATE SET revision=revision+1, owner=NULL",
+                                 (connection,))
             self._leases.pop(connection, None)
         return True
 
@@ -157,32 +182,66 @@ class ConnectionBreaker:
         with self._lock:
             self._db.execute("INSERT OR IGNORE INTO faulted VALUES (?)", (run_id,))
 
+    def _now(self) -> float:
+        now = self._clock()
+        if isinstance(now, (int, float)) and not isinstance(now, bool):
+            try:
+                now = float(now)
+            except OverflowError:
+                pass
+            else:
+                if math.isfinite(now):
+                    return now
+        raise ValueError("probe clock must return a finite number")
+
     def begin_probe(self, connection: str) -> str:
         """Lease the one probe allowed on a tripped connection. Returns the lease id."""
         connection = _check_id(connection, "invalid_connection")
         with self._lock:
-            if not self._is_tripped(connection):
-                raise Refused("connection_not_tripped")
-            now = self._clock()
-            held = self._leases.get(connection)
-            if held is not None and held[1] > now:
-                raise Refused("probe_lease_held")
-            lease = secrets.token_hex(16)
-            self._leases[connection] = (lease, now + self._lease_seconds)
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                if not self._is_tripped(connection):
+                    raise Refused("connection_not_tripped")
+                now = self._now()
+                deadline = now + self._lease_seconds
+                if not math.isfinite(deadline):
+                    raise ValueError("probe deadline must be finite")
+                # A trip written before the probes table existed starts at revision zero.
+                self._db.execute("INSERT OR IGNORE INTO probes (connection, revision) VALUES (?, 0)", (connection,))
+                revision, owner, issued, expires = self._db.execute(
+                    "SELECT revision, owner, issued, expires FROM probes WHERE connection=?", (connection,)).fetchone()
+                if owner is not None and issued is not None and expires is not None and issued <= now < expires:
+                    raise Refused("probe_lease_held")
+                lease = secrets.token_hex(16)
+                self._db.execute("UPDATE probes SET owner=?, issued=?, expires=? WHERE connection=?",
+                                 (self._owner, now, deadline, connection))
+            self._leases[connection] = (lease, revision)
             return lease
 
     def reset_after_probe(self, connection: str, lease: object, probe_ok: bool) -> bool:
         """Spend the probe lease. The trip clears only for a live lease and ``probe_ok is True``."""
         connection = _check_id(connection, "invalid_connection")
+        if type(lease) is not str or not lease.isascii():
+            return False
         with self._lock:
             held = self._leases.get(connection)
-            if held is None or type(lease) is not str or not secrets.compare_digest(held[0], lease):
+            if held is None or not secrets.compare_digest(held[0], lease):
                 return False
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                now = self._now()
+                row = self._db.execute("SELECT issued, expires FROM probes"
+                                       " WHERE connection=? AND revision=? AND owner=?",
+                                       (connection, held[1], self._owner)).fetchone()
+                reset = False
+                if row is not None:
+                    issued, expires = row
+                    self._db.execute("UPDATE probes SET owner=NULL WHERE connection=?", (connection,))
+                    reset = probe_ok is True and issued is not None and expires is not None and issued <= now < expires
+                    if reset:
+                        self._db.execute("DELETE FROM tripped WHERE connection=?", (connection,))
             del self._leases[connection]
-            if held[1] <= self._clock() or probe_ok is not True:
-                return False
-            self._db.execute("DELETE FROM tripped WHERE connection=?", (connection,))
-            return True
+            return reset
 
     def _is_tripped(self, connection: str) -> bool:
         return self._db.execute("SELECT 1 FROM tripped WHERE connection=?", (connection,)).fetchone() is not None
@@ -213,4 +272,10 @@ class ConnectionBreaker:
 
     def close(self) -> None:
         with self._lock:
-            self._db.close()
+            try:
+                self._db.execute("UPDATE probes SET owner=NULL WHERE owner=?", (self._owner,))
+            except sqlite3.Error:
+                pass  # Already closed or unable to write. Abandoned claims expire.
+            finally:
+                self._leases.clear()
+                self._db.close()

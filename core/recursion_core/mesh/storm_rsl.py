@@ -12,11 +12,8 @@ from dataclasses import dataclass
 from typing import Never
 
 from recursion_core.mesh import (
-    E_CACHE_POISON_REFUSED,
-    E_MESH_OFFLINE_EGRESS,
-    E_RSL_FENCE_STALE,
-    E_STORM_MERGE_TREE_CONFLICT,
-    MeshError,
+    E_CACHE_POISON_REFUSED, E_MESH_OFFLINE_EGRESS, E_RSL_FENCE_STALE,
+    E_STORM_MERGE_TREE_CONFLICT, MeshError,
 )
 
 RSL_DOMAIN_PREFIX = b"csl.rsl.v1\x00"
@@ -42,6 +39,13 @@ def _emit(sink, event: str, code: str = "", **fields) -> None:
     if sink is not None:
         send = sink if callable(sink) else sink.append
         send({"event": event, "code": code, "ok": not code, **fields})
+
+
+def _record_sink_error(lock: threading.Lock, errors: deque, event: str, exc: BaseException) -> None:
+    with lock:
+        evicted = errors.popleft() if errors.maxlen and len(errors) >= errors.maxlen else None
+        errors.append((event, exc))
+    del evicted
 
 
 def _check_offline(egress_guard, sink, event: str) -> None:
@@ -197,9 +201,15 @@ def _norm_path(path: str) -> str:
 class StormCoordinator:
     """Report overlaps at write time and refuse conflicting merges before push."""
 
-    def __init__(self):
-        self._active = {}
-        self._lock = threading.Lock()
+    def __init__(self, *, max_active: int = 4096):
+        if type(max_active) is not int or max_active < 1:
+            raise ValueError("invalid max_active")
+        self._active, self._lock, self._max_active = {}, threading.Lock(), max_active
+        self._sink_errors: deque[tuple[str, BaseException]] = deque(maxlen=64)
+
+    @property
+    def sink_errors(self) -> tuple[tuple[str, BaseException], ...]:
+        with self._lock: return tuple(self._sink_errors)
 
     def acquire_hard_lock(self, *args, **kwargs):
         raise ValueError("STORM contracts are advisory")
@@ -217,12 +227,11 @@ class StormCoordinator:
             now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
             if doc["expires_at_ms"] <= now:
                 return {"accepted": False, "expired": True, "overlap": False, "conflict_overlap_decision": None}
-            for key, other in list(self._active.items()):
-                if other["expires_at_ms"] <= now:
-                    del self._active[key]
-                    continue
-                if other["agent_principal"] == principal:
-                    continue
+            for key in [k for k, v in self._active.items() if v["expires_at_ms"] <= now]: del self._active[key]
+            if (principal, contract_id) not in self._active and len(self._active) >= self._max_active:
+                return {"accepted": False, "capacity_exceeded": True, "overlap": False, "conflict_overlap_decision": None}
+            for other in self._active.values():
+                if other["agent_principal"] == principal: continue
                 common_paths = paths.intersection(_norm_path(p) for p in other["paths"])
                 common_symbols = symbols.intersection(other["symbols"])
                 if common_paths or common_symbols:
@@ -234,14 +243,16 @@ class StormCoordinator:
         decision = None
         if hits:
             decision = {
-                "schema": "csl.conflict-overlap-decision/v1",
-                "contract_id": contract_id,
-                "overlapping_contracts": sorted(hits),
-                "overlapping_paths": sorted(shared_paths),
+                "schema": "csl.conflict-overlap-decision/v1", "contract_id": contract_id,
+                "overlapping_contracts": sorted(hits), "overlapping_paths": sorted(shared_paths),
                 "overlapping_symbols": sorted(shared_symbols),
                 "overlay": os.environ.get("WAVE3B_CONTRACT_OVERLAY") == "1",
             }
-            _emit(plane_b_sink, "storm_overlap", conflict_overlap_decision=decision)
+            # Post-insertion Exception failures are isolated; BaseException propagates with the contract active.
+            try: _emit(plane_b_sink, "storm_overlap", conflict_overlap_decision=decision)
+            except BaseException as exc:
+                _record_sink_error(self._lock, self._sink_errors, "storm_overlap", exc)
+                if not isinstance(exc, Exception): raise
         return {"accepted": True, "overlap": bool(hits), "conflict_overlap_decision": decision}
 
     def preflight_merge_tree(
@@ -272,14 +283,10 @@ class InMemoryEtcdCas:
     """A single transaction compares mod_revision and returns the new store revision."""
 
     def __init__(self, *, mtls_verified: bool = True):
-        self.mtls_verified = mtls_verified
-        self._lock = threading.Lock()
-        self._revision = 0
-        self._refs = {}
+        self.mtls_verified, self._lock, self._revision, self._refs = mtls_verified, threading.Lock(), 0, {}
 
     def read(self, ref_key: str) -> tuple[int, bytes | None]:
-        with self._lock:
-            return self._refs.get(ref_key, (0, None))
+        with self._lock: return self._refs.get(ref_key, (0, None))
 
     def mod_revision(self, ref_key: str) -> int:
         return self.read(ref_key)[0]
@@ -327,13 +334,18 @@ class RslRefFence:
 
     @property
     def rsl_entries(self) -> tuple[RslEntry, ...]:
-        with self._lock:
-            return tuple(self._rsl_entries)
+        with self._lock: return tuple(self._rsl_entries)
 
     @property
-    def sink_errors(self) -> tuple[tuple[str, Exception], ...]:
-        with self._lock:
-            return tuple(self._sink_errors)
+    def sink_errors(self) -> tuple[tuple[str, BaseException], ...]:
+        with self._lock: return tuple(self._sink_errors)
+
+    def _emit_rsl(self, code: str = "", *, suppress_base: bool = False, **fields) -> None:
+        # Post-commit Exception failures are isolated; BaseException propagates except during primary refusals.
+        try: _emit(self.plane_b_sink, "rsl_append", code, **fields)
+        except BaseException as exc:
+            _record_sink_error(self._lock, self._sink_errors, "rsl_append", exc)
+            if not suppress_base and not isinstance(exc, Exception): raise
 
     def append_ref_update(
         self, ref_key: str, seen_rev: int, next_entry: RslEntry, *, mtls_verified: bool = True,
@@ -374,13 +386,9 @@ class RslRefFence:
                 with self._lock:
                     self._in_flight = False
         except MeshError as exc:
-            _emit(self.plane_b_sink, "rsl_append", exc.code)
+            self._emit_rsl(exc.code, suppress_base=True)
             raise
-        try:
-            _emit(self.plane_b_sink, "rsl_append", seq=next_entry.seq, revision=revision, digest=digest.hex())
-        except Exception as exc:
-            with self._lock:
-                self._sink_errors.append(("rsl_append", exc))
+        self._emit_rsl(seq=next_entry.seq, revision=revision, digest=digest.hex())
         return revision, digest
 
 
@@ -390,8 +398,7 @@ class ActionCacheStore:
     TRUSTED_WRITER_REF = "trusted-main"
 
     def __init__(self):
-        self._values = {}
-        self._lock = threading.Lock()
+        self._values, self._lock = {}, threading.Lock()
 
     def put(self, key: str, value: bytes, *, caller_ref: str, plane_b_sink=None) -> None:
         if type(caller_ref) is not str or caller_ref != self.TRUSTED_WRITER_REF:

@@ -126,10 +126,24 @@ class PqTransportSession:
         self._plane_b_sink = plane_b_sink
         self._lock = threading.Lock()
         self._pending: deque[dict[str, object]] = deque()
-        self._notifying = False
+        self._notifier: object | None = None
         self.state = PeerState.PROBING
-        self.sent_frames: list[bytes] = []
-        self.plane_b_events: list[dict[str, object]] = []
+        self._sent_frames: list[bytes] = []
+        self._plane_b_events: list[dict[str, object]] = []
+
+    @property
+    def _notifying(self) -> bool:
+        return self._notifier is not None
+
+    @property
+    def sent_frames(self) -> list[bytes]:
+        with self._lock:
+            return list(self._sent_frames)
+
+    @property
+    def plane_b_events(self) -> list[dict[str, object]]:
+        with self._lock:
+            return [record.copy() for record in self._plane_b_events]
 
     # Publish one state so readers never see a partially updated tunnel or path.
     @property
@@ -145,45 +159,53 @@ class PqTransportSession:
 
     @contextmanager
     def _transition(self):
+        failed = False
         try:
             with self._lock:
                 yield
+        except BaseException:
+            failed = True
+            raise
         finally:
             if self._plane_b_sink is not None:
-                self._drain_plane_b()
+                self._drain_plane_b(suppress_exc=failed)
 
-    def _drain_plane_b(self) -> None:
+    def _drain_plane_b(self, *, suppress_exc: bool = False) -> None:
         # One caller delivers in commit order. A sink may itself trigger a transition.
-        with self._lock:
-            if self._notifying or not self._pending:
-                return
-            self._notifying = True
-        first_err: BaseException | None = None
+        token, first_err = object(), None
         try:
+            with self._lock:
+                if self._notifier is not None or not self._pending: return
+                self._notifier = token
             while True:
                 with self._lock:
                     if not self._pending:
-                        self._notifying = False
+                        self._notifier = None
                         break
                     record = self._pending.popleft()
                 try:
                     self._plane_b_sink(record)
                 except BaseException as exc:
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                        raise
-                    if first_err is None or (isinstance(first_err, Exception) and not isinstance(exc, Exception)):
+                    if (first_err is None
+                            or (isinstance(first_err, Exception) and not isinstance(exc, Exception))
+                            or (isinstance(exc, (KeyboardInterrupt, SystemExit))
+                                and not isinstance(first_err, (KeyboardInterrupt, SystemExit)))):
                         first_err = exc
+                finally:
+                    record = None
         except BaseException:
-            with self._lock:
-                self._notifying = False
-            raise
-        if first_err is not None:
+            if not suppress_exc: raise
+        finally:
+            if self._notifier is token:
+                with self._lock:
+                    if self._notifier is token: self._notifier = None
+        if first_err is not None and not suppress_exc:
             raise first_err
 
     def _emit_plane_b(self, event: str, code: str, ok: bool, detail: str) -> None:
         record = {"event": event, "peer_id": self.peer_id, "state": self.state.value,
                   "code": code, "ok": ok, "detail": detail}
-        self.plane_b_events.append(record)
+        self._plane_b_events.append(record)
         if self._plane_b_sink is not None:
             self._pending.append(record.copy())
 
@@ -246,7 +268,7 @@ class PqTransportSession:
                 raise MeshError(E_RELAY_FIRST_STALL, detail)
 
             self.state = PeerState.RELAY_UP
-            self.sent_frames.append(payload)
+            self._sent_frames.append(payload)
             self._emit_plane_b("relay_up", "", True, "first frame sent")
             key = path.direct_peer_key_hex
             if key is not None and not _canonical_key(key):
@@ -270,4 +292,4 @@ class PqTransportSession:
                 self._close_locked("invalid frame")
             if self.state not in _UP:
                 self._close_locked("no authenticated path")
-            self.sent_frames.append(payload)
+            self._sent_frames.append(payload)

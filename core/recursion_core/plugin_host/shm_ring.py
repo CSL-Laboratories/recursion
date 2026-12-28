@@ -59,11 +59,8 @@ def _crc_slices():
 _CRC_SLICES, _CRC_BLOCK = _crc_slices(), struct.Struct("<I4B")
 _ORIG_NATIVE, _ORIG_PROBE, _ORIG_FT, _ORIG_GIL, _IS_FT = _native, _native.probe, _native.free_threaded_build, getattr(sys, "_is_gil_enabled", None), _native.free_threaded_build()
 _CRC_FAST = (None, None, None)  # (key, module, is_fork_poisoned)
-# Read CPython's live environment without re-encoding both keys on every CRC.
-_CRC_ENV = os.environ if type(os.environ) is getattr(os, "_Environ", None) and hasattr(os.environ, "_data") else None
-if _CRC_ENV is not None:
-    _SWITCH_KEY, _SHADOW_KEY = map(_CRC_ENV.encodekey, (_native.SWITCH, "RECURSION_NATIVE_SHADOW"))
-    _SHADOW_ON = _CRC_ENV.encodevalue("1")
+_CRC_LOCK = threading.RLock()
+if hasattr(os, "register_at_fork"): os.register_at_fork(after_in_child=_CRC_LOCK._at_fork_reinit)
 
 def crc32c(data, crc=0):
     crc ^= _U32
@@ -90,10 +87,10 @@ def _backend():
 
 def crc32c_masked(data):
     global _CRC_FAST
-    if _nd is not None and _native is _ORIG_NATIVE and _native.probe is _ORIG_PROBE and os.environ is _CRC_ENV:
-        k = (os.getpid(), _CRC_ENV._data.get(_SWITCH_KEY), id(_native.probe), id(sys.modules.get(_native.MODULE)))
+    if _nd is not None and _native is _ORIG_NATIVE and _native.probe is _ORIG_PROBE:
+        k = (os.getpid(), os.environ.get(_native.SWITCH), id(_native.probe), id(sys.modules.get(_native.MODULE)))
         ck, cmod, cpoison = _CRC_FAST
-        if (k == ck and _CRC_ENV._data.get(_SHADOW_KEY) != _SHADOW_ON and not (_nd._GIL_REENABLED or _nd._SHADOW_DISABLED)
+        if (k == ck and os.environ.get("RECURSION_NATIVE_SHADOW") != "1" and not (_nd._GIL_REENABLED or _nd._SHADOW_DISABLED)
                 and _native.free_threaded_build is _ORIG_FT and getattr(sys, "_is_gil_enabled", None) is _ORIG_GIL
                 and (not _IS_FT or (_ORIG_GIL is not None and _ORIG_GIL() is False))
                 and getattr(cmod, "is_fork_poisoned", None) is cpoison and not cpoison()):
@@ -105,8 +102,9 @@ def crc32c_masked(data):
     if not (fn := getattr(mod, "crc32c_masked", None)): return mask_crc32c(crc32c(data))
     if (is_module and k is not None and callable(poison := getattr(mod, "is_fork_poisoned", None))
             and not poison() and _native.free_threaded_build is _ORIG_FT and getattr(sys, "_is_gil_enabled", None) is _ORIG_GIL):
-        now = (os.getpid(), _CRC_ENV._data.get(_SWITCH_KEY), id(_native.probe), id(sys.modules.get(_native.MODULE)))
-        if k[:3] == now[:3] and now[3] in (k[3], id(mod)): _CRC_FAST = now, mod, poison
+        now = (os.getpid(), os.environ.get(_native.SWITCH), id(_native.probe), id(sys.modules.get(_native.MODULE)))
+        if k[:3] == now[:3] and now[3] in (k[3], id(mod)):
+            with _CRC_LOCK: _CRC_FAST = now, mod, poison
     return fn(data if type(data) is bytes else bytes(data))
 
 def _lz4(data, max_out, expected_len=None):

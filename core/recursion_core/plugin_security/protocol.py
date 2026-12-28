@@ -64,12 +64,13 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Iterator
 
 from .approval import ApprovalGate, check_effect
 from .authority import Authority
-from .breaker import ConnectionBreaker
+from .breaker import ConnectionBreaker, TYPED_LIMITS
 from .canonical import canonical, parse
 from .errors import Refused
 from .loader import CoreHealth, PluginLoader
@@ -82,6 +83,31 @@ PROTOCOL_VERSION = PROTOCOL["protocol"]
 HOST = "host"
 if HOST not in RESERVED_PLUGIN_IDS:  # no plugin manifest may name itself the host
     raise RuntimeError("host caller name must be a reserved plugin id")
+
+
+class _TripTransition:
+    """Exception-safe per-call guard for one in-flight breaker trip or reset transition."""
+
+    __slots__ = ("_fence", "_connection", "changed")
+
+    def __init__(self, fence: "CommitFence", connection: str) -> None:
+        self._fence = fence
+        self._connection = connection
+        self.changed = False
+
+    def __enter__(self) -> "_TripTransition":
+        try:
+            self._fence._enter_trip_transition(self._connection, self)
+            return self
+        except BaseException:
+            self._fence._leave_trip_transition(self._connection, self, changed=self.changed)
+            raise
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        uncertain = exc is not None and not isinstance(exc, Refused)
+        self._fence._leave_trip_transition(
+            self._connection, self, changed=bool(self.changed) or uncertain,
+        )
 
 
 class CommitFence:
@@ -103,27 +129,67 @@ class CommitFence:
     running core, so the recheck of the current state already holds for them.
     """
 
-    __slots__ = ("_lock", "_holder", "_marks_lock", "_position", "_trip_changes")
+    __slots__ = (
+        "_lock", "_holder", "_marks_lock", "_position", "_trip_changes",
+        "_evicted_position", "_max_trip_entries", "_in_flight_trips",
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_trip_entries: int = 4096) -> None:
+        if type(max_trip_entries) is not int or max_trip_entries < 1:
+            raise ValueError("max_trip_entries must be a positive int")
         self._lock = threading.RLock()  # Only the acquiring thread can unwind an interrupted entry.
         self._holder: int | None = None  # the thread holding a commit section, set and cleared under _lock
         self._marks_lock = threading.Lock()  # a leaf lock: nothing is taken while it is held
         self._position = 0
-        self._trip_changes: dict[str, int] = {}
+        self._trip_changes: OrderedDict[str, int] = OrderedDict()
+        self._evicted_position = 0
+        self._max_trip_entries = max_trip_entries
+        self._in_flight_trips: dict[str, set[object]] = {}
 
     def position(self) -> int:
         with self._marks_lock:
             return self._position
 
+    def _record_trip_change_locked(self, connection: str) -> None:
+        self._position += 1
+        self._trip_changes[connection] = self._position
+        self._trip_changes.move_to_end(connection)
+        while len(self._trip_changes) > self._max_trip_entries:
+            _, evicted_pos = self._trip_changes.popitem(last=False)
+            if evicted_pos > self._evicted_position:
+                self._evicted_position = evicted_pos
+
     def mark_trip_change(self, connection: str) -> None:
         with self._marks_lock:
-            self._position += 1
-            self._trip_changes[connection] = self._position
+            self._record_trip_change_locked(connection)
+
+    def _enter_trip_transition(self, connection: str, token: object) -> None:
+        with self._marks_lock:
+            holders = self._in_flight_trips.get(connection)
+            if holders is None:
+                self._in_flight_trips[connection] = {token}
+            else:
+                holders.add(token)
+
+    def _leave_trip_transition(self, connection: str, token: object, *, changed: bool) -> None:
+        with self._marks_lock:
+            if changed:
+                self._record_trip_change_locked(connection)
+            holders = self._in_flight_trips.get(connection)
+            if holders is not None:
+                holders.discard(token)
+                if not holders:
+                    del self._in_flight_trips[connection]
+
+    def trip_transition(self, connection: str) -> _TripTransition:
+        return _TripTransition(self, connection)
 
     def trip_changed_since(self, connection: str, position: int) -> bool:
         with self._marks_lock:
-            return self._trip_changes.get(connection, 0) > position
+            if self._in_flight_trips.get(connection):
+                return True
+            last = self._trip_changes.get(connection)
+            return (last if last is not None else self._evicted_position) > position
 
     def __enter__(self) -> "CommitFence":
         me = threading.get_ident()
@@ -315,6 +381,13 @@ class CoreService:
 
         # An event that does not trip (the core's own timeouts and deadlines) changes nothing, so it
         # neither marks nor waits for a commit section. One that trips is acknowledged as a halt.
+        if type(connection) is str and type(event_type) is str and event_type in TYPED_LIMITS:
+            with self.commit_fence.trip_transition(connection) as tx:
+                tripped = self._breaker.report(connection, event_type)
+                tx.changed = bool(tripped)
+            if tripped:
+                self.commit_fence.drain()
+            return {"tripped": tripped}
         tripped = self._breaker.report(connection, event_type)
         if tripped:
             self.commit_fence.mark_trip_change(connection)
@@ -328,9 +401,17 @@ class CoreService:
     def _op_breaker_probe_reset(self, caller: str, connection: str, lease: object,
                                 probe_ok: object) -> dict:
         self._require_host(caller)
+        if type(connection) is str and probe_ok is True:
+            with self.commit_fence.trip_transition(connection) as tx:
+                reset = self._breaker.reset_after_probe(connection, lease, True)
+                tx.changed = bool(reset)
+            if reset:
+                self.commit_fence.drain()
+            return {"reset": reset}
         reset = self._breaker.reset_after_probe(connection, lease, probe_ok is True)
         if reset:
             # A reset is a change of the trip state too: an authorization in flight across it,
             # such as one racing the trip's own acknowledgement, is refused, never revived.
             self.commit_fence.mark_trip_change(connection)
+            self.commit_fence.drain()
         return {"reset": reset}

@@ -178,33 +178,64 @@ class _ConnWorkerPool:
     def __init__(self, *, max_idle: int = 4, idle_timeout_s: float = 30.0, name: str = "local-control-conn") -> None:
         self._max_idle, self._idle_timeout_s, self._name = max_idle, idle_timeout_s, name
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._idle: list[list[Any]] = []
         self._threads: set[threading.Thread] = set()
+        self._pending: set[threading.Thread] = set()
         self._closed = False
 
+    @property
+    def _starting(self) -> int:
+        return len(self._pending)
+
     def submit(self, fn: Any, *args: Any) -> threading.Thread | None:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("conn_worker_pool_closed")
-            if self._idle:
-                slot = self._idle.pop()
-                slot[1] = (fn, args)
-                slot[0].release()
-                return None
-            worker = threading.Thread(target=self._run, args=(fn, args), name=self._name, daemon=True)
-            self._threads.add(worker)
+        worker: threading.Thread | None = None
+        launch = [False, False, False]  # [entered_run, exited_run, cancelled]
+        started = False
         try:
+            with self._cond:
+                if self._closed:
+                    raise RuntimeError("conn_worker_pool_closed")
+                if self._idle:
+                    slot = self._idle.pop()
+                    slot[1] = (fn, args)
+                    slot[0].release()
+                    return None
+                worker = threading.Thread(
+                    target=self._run, args=(fn, args, launch), name=self._name, daemon=True,
+                )
+                self._pending.add(worker)
+                self._threads.add(worker)
             worker.start()
-        except BaseException:
-            with self._lock:
-                self._threads.discard(worker)
-            raise
+            started = True
+        finally:
+            if worker is not None:
+                with self._cond:
+                    launched = started or launch[0] or worker.is_alive()
+                    if not launched:
+                        launch[2] = True
+                        self._threads.discard(worker)
+                    elif launch[1]:
+                        self._threads.discard(worker)
+                    self._pending.discard(worker)
+                    if not self._pending:
+                        self._cond.notify_all()
         return worker
 
-    def _run(self, first_fn: Any, first_args: tuple[Any, ...]) -> None:
+    def _run(self, first_fn: Any, first_args: tuple[Any, ...], launch: list[bool]) -> None:
         me, fn, args = threading.current_thread(), first_fn, first_args
-        slot: list[Any] = [threading.Semaphore(0), None]
         try:
+            with self._cond:
+                if launch[2]:
+                    launch[1] = True
+                    self._threads.discard(me)
+                    self._pending.discard(me)
+                    if not self._pending:
+                        self._cond.notify_all()
+                    return
+                launch[0] = True
+                self._threads.add(me)
+            slot: list[Any] = [threading.Semaphore(0), None]
             _apply_worker_qos()  # once per worker lifetime, never per connection
             while True:
                 try:
@@ -228,14 +259,18 @@ class _ConnWorkerPool:
                         self._idle.remove(slot)
                     return
         finally:
-            with self._lock:
+            with self._cond:
+                launch[1] = True
                 self._threads.discard(me)
 
     def close_and_list(self) -> list[threading.Thread]:
-        with self._lock:
+        with self._cond:
             self._closed = True
-            idle, threads = list(self._idle), list(self._threads)
+            idle = list(self._idle)
             self._idle.clear()
         for slot in idle:
             slot[0].release()
-        return threads
+        with self._cond:
+            while self._pending:
+                self._cond.wait()
+            return list(self._threads)

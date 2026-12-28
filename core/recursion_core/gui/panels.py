@@ -244,7 +244,7 @@ def filter_venue_rows(value, venue):
             else:
                 rest.append((key, item))
         entries = rest
-    kept = _venue_only_entries(entries, venue, False, withheld, 0)
+    kept = _collect_owned_entries(entries, venue, False, withheld, 0)
     return {**({} if kept is _DROP else kept), **passed}, bool(withheld)
 
 
@@ -280,7 +280,7 @@ def _without_other_venues(value, owned, withheld, depth=0):
     return _DROP
 
 
-def _venue_only_entries(entries, venue, scoped, withheld, depth):
+def _collect_owned_entries(entries, venue, scoped, withheld, depth):
     owned = _owned_labels(venue)
     for key, label in entries:
         if _is_venue_key(key):
@@ -308,7 +308,7 @@ def _venue_only(value, venue, scoped, withheld, depth=0):
         if _mapping_venue_rejected(value, _owned_labels(venue)):
             withheld.append(value)
             return _DROP
-        return _venue_only_entries(list(value.items()), venue, scoped, withheld, depth)
+        return _collect_owned_entries(list(value.items()), venue, scoped, withheld, depth)
     if isinstance(value, (list, tuple)):
         out = [item for item in (_venue_only(v, venue, scoped, withheld, depth + 1) for v in value)
                if item is not _DROP]

@@ -51,6 +51,8 @@ STORE_FILE = 'breaker.sqlite3'
 HOST = 'host'  # plugin_security.protocol.HOST: reserved, so no plugin manifest can carry it
 RESTORED_SOURCE = 'recursion.breaker_store'
 STORE_PROBE_LEASE_S = 300.0  # plugin_security.ConnectionBreaker's default probe_lease_seconds
+_MAX_PROBES = 64
+_SIDE_SUFFIXES = ('-wal', '-shm', '-journal')
 
 
 def store_path(state_dir):
@@ -82,27 +84,49 @@ def open_breaker_store(state_dir, *, clock, probe_lease_seconds=None):
     created = False
     if not os.path.lexists(path):
         tmp = path.with_name(f'{STORE_FILE}.{os.getpid()}.tmp')
-        for leftover in (tmp, Path(f'{tmp}-wal'), Path(f'{tmp}-shm')):
+        for leftover in (tmp, *(Path(f'{tmp}{s}') for s in _SIDE_SUFFIXES)):
             try:
                 os.unlink(leftover)
             except FileNotFoundError:
                 pass
-        create_breaker_store(str(tmp))
-        os.replace(tmp, path)
+        for orphan in (Path(f'{path}{s}') for s in _SIDE_SUFFIXES):
+            _require_own_file(orphan, required=False, mode_mask=0o022)
+        try:
+            create_breaker_store(str(tmp))
+            for orphan in (Path(f'{path}{s}') for s in _SIDE_SUFFIXES):
+                try:
+                    os.unlink(orphan)
+                except FileNotFoundError:
+                    pass
+            os.replace(tmp, path)
+        except BaseException:
+            for leftover in (tmp, *(Path(f'{tmp}{s}') for s in _SIDE_SUFFIXES)):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+            raise
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
         created = True
-    for item in (path, Path(f'{path}-wal'), Path(f'{path}-shm')):
-        _require_own_file(item, required=item == path)
-    lease_s =STORE_PROBE_LEASE_S if probe_lease_seconds is None else float(probe_lease_seconds)
-    return StoredBreaker(str(path), clock=clock, probe_lease_seconds=lease_s), created
+    for item in (path, *(Path(f'{path}{s}') for s in _SIDE_SUFFIXES)):
+        _require_own_file(item, required=item == path, mode_mask=0o022)
+    lease_s = STORE_PROBE_LEASE_S if probe_lease_seconds is None else float(probe_lease_seconds)
+    store = StoredBreaker(str(path), clock=clock, probe_lease_seconds=lease_s)
+    try:
+        for item in (path, *(Path(f'{path}{s}') for s in _SIDE_SUFFIXES)):
+            _require_own_file(item, required=item == path)
+    except BaseException:
+        store.close()
+        raise
+    return store, created
 
 
-def _require_own_file(path, *, required):
-    """Refuse a store file that is a symlink, not a regular file, or not ours (ADV2-8).
+def _require_own_file(path, *, required, mode_mask=0o077):
+    """Refuse a store file that is a symlink, not a regular file, not ours, or accessible by others (ADV2-8).
 
     SQLite opens by path, so a symlink here would silently read another store. ``private_dir``
     already refuses a symlinked directory. Same-uid code can still swap the file after this check
@@ -114,8 +138,9 @@ def _require_own_file(path, *, required):
         if required:
             raise Refused('breaker_store_missing') from None
         return
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-        raise Refused('breaker_store_untrusted', f'{path.name} must be an operator-owned regular file, not a symlink')
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & mode_mask):
+        raise Refused('breaker_store_untrusted',
+                      f'{path.name} must be an operator-only regular file (0600), not a symlink or shared file')
 
 
 class DurableRouteBreaker:
@@ -128,16 +153,17 @@ class DurableRouteBreaker:
         self._lock = threading.RLock()
         self._restored = set()  # connections whose stored trip this process has already taken over
         self._generations = {}  # connection -> current trip generation
-        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease)
+        self._probes = {}       # (connection, route token) -> (scope, generation, lease, expires_at)
 
     # -- the store, with its refusals and errors kept out of a route request -------------------
     def tripped(self, connection):
         """True, False, or None when the store could not be read."""
-        try:
-            return self._stored.tripped(connection)
-        except (Refused, sqlite3.Error) as exc:
-            log.error('breaker store could not be read for a connection: %s', _code(exc))
-            return None
+        with self._lock:
+            try:
+                return self._stored.tripped(connection)
+            except (Refused, sqlite3.Error) as exc:
+                log.error('breaker store could not be read for a connection: %s', _code(exc))
+                return None
 
     def representable(self, connection):
         """Whether the store can key this connection at all. An id it refuses could never be durable.
@@ -145,13 +171,14 @@ class DurableRouteBreaker:
         ``core_timeout`` is an event the store checks the connection id for and then ignores by
         contract (the core's own timeouts never trip), so this asks without writing anything.
         """
-        try:
-            self._stored.report(connection, 'core_timeout')
-        except Refused:
-            return False
-        except sqlite3.Error:
-            pass
-        return True
+        with self._lock:
+            try:
+                self._stored.report(connection, 'core_timeout')
+            except Refused:
+                return False
+            except sqlite3.Error:
+                pass
+            return True
 
     def model_representable(self, model):
         """Whether the store can record this model with a run's binding (``bind_run`` would take it).
@@ -166,19 +193,49 @@ class DurableRouteBreaker:
     # -- runs -----------------------------------------------------------------------------------
     def bind_run(self, run_id, connection, provider, model_version):
         """Record the run's connection, engine and model for the approval path. Returns a refusal code or None."""
-        try:
-            self._stored.bind_run(run_id, connection, HOST, provider, model_version)
-        except (Refused, sqlite3.Error) as exc:
-            # Not bound: an effect citing this run is refused ``run_unknown``, which fails closed.
-            log.error('run %s was not bound in the breaker store: %s', run_id, _code(exc))
-            return _code(exc)
-        return None
+        with self._lock:
+            try:
+                self._stored.bind_run(run_id, connection, HOST, provider, model_version)
+            except (Refused, sqlite3.Error) as exc:
+                # Not bound: an effect citing this run is refused ``run_unknown``, which fails closed.
+                log.error('run %s was not bound in the breaker store: %s', run_id, _code(exc))
+                return _code(exc)
+            return None
 
     def fault_run(self, run_id):
+        with self._lock:
+            try:
+                self._stored.fault_run(run_id)
+            except (Refused, sqlite3.Error) as exc:
+                log.error('fault of run %s was not recorded in the breaker store: %s', run_id, _code(exc))
+
+    def _inner_now(self):
+        clock_fn = getattr(self._inner, '_clock', None)
+        if not callable(clock_fn):
+            return None
         try:
-            self._stored.fault_run(run_id)
-        except (Refused, sqlite3.Error) as exc:
-            log.error('fault of run %s was not recorded in the breaker store: %s', run_id, _code(exc))
+            return float(clock_fn())
+        except Exception:
+            return None
+
+    def _prune_probes_locked(self, *, connection=None, scope=None, now=None):
+        if now is None:
+            now = self._inner_now()
+        stale = [
+            key for key, (p_scope, p_gen, _lease, p_exp) in self._probes.items()
+            if p_gen < self._generations.get(key[0], 0)
+            or (p_exp is not None and now is not None and now >= p_exp)
+            or (connection is not None and key[0] == connection and scope == 'connection' and p_scope == 'connection')
+        ]
+        for key in stale:
+            self._probes.pop(key, None)
+        if len(self._probes) > _MAX_PROBES:
+            # Evict only non-connection probes under cap; never drop a live current-generation connection probe.
+            model_keys = [key for key, (p_scope, *_rest) in self._probes.items() if p_scope != 'connection']
+            for key in model_keys:
+                if len(self._probes) <= _MAX_PROBES:
+                    break
+                self._probes.pop(key, None)
 
     # -- routes.ConnectionBreaker interface ---------------------------------------------------------
     def admit(self, connection, model, tenant, *, deadline_s=None):
@@ -205,7 +262,13 @@ class DurableRouteBreaker:
                     lease = self._stored.begin_probe(connection)
                 except (Refused, sqlite3.Error) as exc:
                     log.error('no probe lease from the breaker store: %s', _code(exc))
-            self._probes[connection, probe] = scope, generation, lease
+            now = self._inner_now()
+            lease_fn = getattr(self._inner, 'probe_lease_s', None)
+            expires_at = (now + float(lease_fn(deadline_s))) if (now is not None and callable(lease_fn)) else None
+            self._prune_probes_locked(connection=connection, scope=scope, now=now)
+            self._probes[connection, probe] = scope, generation, lease, expires_at
+            if len(self._probes) > _MAX_PROBES:
+                self._prune_probes_locked(now=now)
         return answer
 
     def record(self, connection, model, tenant, outcome, probe=None):
@@ -213,21 +276,27 @@ class DurableRouteBreaker:
             return self._record_locked(connection, model, tenant, outcome, probe)
 
     def _record_locked(self, connection, model, tenant, outcome, probe):
-        scope, generation, lease = self._probes.pop((connection, probe), (None, None, None))
+        scope, generation, lease, _exp = self._probes.pop((connection, probe), (None, None, None, None))
         effect = self._inner.record(connection, model, tenant, outcome, probe)
         try:
             if effect == 'opened':
                 limit = outcome.get('limit')
                 if isinstance(limit, dict) and limit.get('scope') == 'connection':
                     self._generations[connection] = self._generations.get(connection, 0) + 1
+                    self._prune_probes_locked(connection=connection)
                     self._stored.report(connection, c.PLAN_LIMIT)  # also drops any lease the store held
-            elif effect == 'closed' and scope == 'connection':
-                if self._stored.tripped(connection) and not self._clear_stored_trip(connection, generation, lease):
-                    if generation != self._generations.get(connection, 0):
+            elif effect == 'closed' and (
+                scope == 'connection' or (scope is None and self._inner.state(connection) == 'closed')
+            ):
+                active_gen = self._generations.get(connection, 0) if generation is None else generation
+                if self._stored.tripped(connection) and not self._clear_stored_trip(connection, active_gen, lease):
+                    if active_gen != self._generations.get(connection, 0):
                         return 'none'  # a newer trip already owns the cooldown and any new probe
                     # The store still calls the connection tripped: do not show it closed (ADV2-2).
                     log.error('a successful probe could not clear the trip in the breaker store; the '
                               'connection is fenced again for the cooldown')
+                    self._generations[connection] = self._generations.get(connection, 0) + 1
+                    self._prune_probes_locked(connection=connection)
                     self._inner.record(connection, model, tenant, {
                         'code': c.PLAN_LIMIT, 'limit': c.limit_signal('connection', RESTORED_SOURCE)})
                     return 'none'
@@ -279,6 +348,7 @@ class DurableRouteBreaker:
             self._restored.add(connection)
             if tripped and self._inner.state(connection) == 'closed':
                 self._generations[connection] = self._generations.get(connection, 0) + 1
+                self._prune_probes_locked(connection=connection)
                 log.warning('connection is tripped in the breaker store from an earlier daemon; it stays '
                             'fenced for the cooldown, then one probe is admitted')
                 self._inner.record(connection, model, tenant, {
@@ -286,7 +356,8 @@ class DurableRouteBreaker:
             return True
 
     def close(self):
-        self._stored.close()
+        with self._lock:
+            self._stored.close()
 
 
 def _code(exc):

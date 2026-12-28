@@ -72,10 +72,14 @@ def auth_proof(token_bytes: bytes, domain: bytes, nonce: str) -> str:
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\:]*\]?:\d+$")
 _WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_EXT_ABS = re.compile(r"^\\\\\?\\[A-Za-z]:\\")
+_WIN_DEVICE_NAME = re.compile(r"^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$)$", re.I)
 _ENDPOINT_KEYS = frozenset({"v", "transport", "host", "port", "token", "pid", "started_ns"})
 _VALIDATED_PATH_CACHE: dict[tuple[str, str], str] = {}
 _VALIDATED_PATH_LOCK = threading.Lock()
 _VALIDATED_PATH_MAX = 64
+_FILE_DISPOSITION_INFORMATION_EX = 64
+_DISPOSITION_EX_FALLBACK = frozenset({0xC0000003, 0xC000000D, 0xC00000BB})
 
 
 def is_native_win32() -> bool:
@@ -105,15 +109,23 @@ def select_transport_kind(transport: str = "auto", *, platform: str | None = Non
     return TRANSPORT_UNIX if has_unix_transport() else TRANSPORT_LOOPBACK_AUTH
 
 
-def validate_single_name(name: object) -> str:
-    if not isinstance(name, str) or not name or name in (".", "..") or any(c in name for c in "/\\\x00"):
+def validate_single_name(name: object, *, windows: bool | None = None) -> str:
+    if not isinstance(name, str):
         raise InsecureSocketPath("endpoint name must be a single safe path component")
-    return name
+    text = str.__str__(name)
+    win = (os.name == "nt") if windows is None else bool(windows)
+    if (not text or text in (".", "..")
+            or any(ch in "/\\\x00" or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+            or (win and (":" in text or text.endswith((".", " "))
+                         or _WIN_DEVICE_NAME.fullmatch(text.partition(".")[0].rstrip(" ")) is not None))):
+        raise InsecureSocketPath("endpoint name must be a single safe path component")
+    return text
 
 
 def validate_local_path(raw: object, *, label: str = "path") -> str:
     if type(raw) is str:
-        cached = _VALIDATED_PATH_CACHE.get((raw, label))
+        with _VALIDATED_PATH_LOCK:
+            cached = _VALIDATED_PATH_CACHE.get((raw, label))
         if cached is not None:
             return cached
     if isinstance(raw, (tuple, list, int, bool)):
@@ -127,17 +139,35 @@ def validate_local_path(raw: object, *, label: str = "path") -> str:
             raise InsecureSocketPath(f"local {label} is not UTF-8") from exc
     if not isinstance(raw, str):
         raise RemoteBindRefused(f"remote_bind_refused: {type(raw).__name__} is not a local {label}")
+    raw = str.__str__(raw)
     if _URL_SCHEME.match(raw):
         raise RemoteBindRefused(f"remote_bind_refused: URL address refused for local {label}")
-    if (raw.startswith("\\\\") and not raw.startswith("\\\\?\\")) or raw.upper().startswith("\\\\?\\UNC\\"):
-        raise RemoteBindRefused(f"remote_bind_refused: UNC network path refused for local {label}")
-    if not _WIN_ABS.match(raw) and (_HOST_PORT.match(raw) or _is_host(raw) or _is_bare_ipv6(raw)):
+    on_win = os.name == "nt"
+    ext_win = _WIN_EXT_ABS.match(raw) is not None
+    check_unc = raw.replace("/", "\\") if on_win else raw
+    if check_unc.startswith("\\\\") and not ext_win:
+        if check_unc.startswith("\\\\?\\") and (check_unc[4:11].upper() == "VOLUME{" or _WIN_ABS.match(raw[4:]) is not None):
+            raise InsecureSocketPath(f"local {label} uses unsupported Win32 extended path form")
+        raise RemoteBindRefused(f"remote_bind_refused: UNC or device path refused for local {label}")
+    if ext_win and "/" in raw:
+        raise InsecureSocketPath(f"local {label} must not mix slashes in an extended Win32 path")
+    win_abs = ext_win or _WIN_ABS.match(raw) is not None
+    if not win_abs and (_HOST_PORT.match(raw) or _is_host(raw) or _is_bare_ipv6(raw)):
         raise RemoteBindRefused(f"remote_bind_refused: network address refused for local {label}")
-    if not raw or "\x00" in raw:
-        raise InsecureSocketPath(f"local {label} must be non-empty and contain no NUL bytes")
-    if not (os.path.isabs(raw) or _WIN_ABS.match(raw) or raw.startswith("\\\\?\\")):
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise InsecureSocketPath(f"local {label} must be non-empty and contain no control characters")
+    if not (os.path.isabs(raw) or win_abs):
         raise InsecureSocketPath(f"local {label} must be absolute")
-    if type(raw) is str and len(raw) <= 512:
+    body = raw[6:] if ext_win else raw[2:] if win_abs else raw
+    win_rules = win_abs or on_win
+    if win_rules and ":" in body:
+        raise InsecureSocketPath(f"local {label} must not contain alternate data stream colons")
+    parts = [p for p in (body.replace("/", "\\") if win_rules else body).split("\\" if win_rules else "/") if p]
+    if ext_win and ".." in parts:
+        raise InsecureSocketPath(f"local {label} must not contain parent traversal")
+    if win_rules and any(_WIN_DEVICE_NAME.fullmatch(p.partition(".")[0].rstrip(" ")) is not None for p in parts):
+        raise InsecureSocketPath(f"local {label} must not contain reserved device names")
+    if len(raw) <= 512:
         key = (raw, label)
         with _VALIDATED_PATH_LOCK:
             if key not in _VALIDATED_PATH_CACHE and len(_VALIDATED_PATH_CACHE) >= _VALIDATED_PATH_MAX:
@@ -175,11 +205,9 @@ def parse_endpoint_payload(raw: bytes) -> dict[str, Any]:
         raise InsecureSocketPath("endpoint descriptor transport invalid")
     if doc["host"] != "127.0.0.1":
         raise RemoteBindRefused("remote_bind_refused: endpoint host must be 127.0.0.1")
-    port = doc["port"]
-    if type(port) is not int or not (1 <= port <= 65535):
+    if type(doc["port"]) is not int or not (1 <= doc["port"] <= 65535):
         raise InsecureSocketPath("endpoint descriptor port invalid")
-    token = doc["token"]
-    if type(token) is not str or _HEX64.fullmatch(token) is None:
+    if type(doc["token"]) is not str or _HEX64.fullmatch(doc["token"]) is None:
         raise InsecureSocketPath("endpoint descriptor token invalid")
     if type(doc["pid"]) is not int or doc["pid"] <= 0:
         raise InsecureSocketPath("endpoint descriptor pid invalid")
@@ -360,10 +388,27 @@ def win32_open_verified_dir(
             real.release_handle(handle)
 
 
+def _win32_mark_delete_posix(handle: int, wapi: Any) -> bool:
+    import ctypes
+    from recursion_core.daemon._win32_result_publish import ensure_nt_set_information_file, mark_handle_delete_on_close
+
+    info = ctypes.c_ulong(0x3)  # FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS
+    iosb = wapi._IO_STATUS_BLOCK()
+    try:
+        status = int(ensure_nt_set_information_file(wapi)(
+            handle, ctypes.byref(iosb), ctypes.byref(info), ctypes.sizeof(info), _FILE_DISPOSITION_INFORMATION_EX,
+        ))
+    except OSError:
+        return False
+    if (status & 0x80000000) == 0:
+        return True
+    return mark_handle_delete_on_close(handle) if status in _DISPOSITION_EX_FALLBACK else False
+
+
 def win32_read_verified_endpoint(
     path: str, *, api: object | None = None,
 ) -> tuple[dict[str, Any], tuple[int, int]]:
-    directory, leaf = os.path.dirname(path), validate_single_name(os.path.basename(path))
+    directory, leaf = os.path.dirname(path), validate_single_name(os.path.basename(path), windows=True)
     if api is None and is_native_win32():
         fast = _endpoint.fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
         if fast is not None:
@@ -394,18 +439,12 @@ def win32_read_verified_endpoint(
             raise InsecureSocketPath(f"endpoint_open_failed:0x{status:08X}")
         file_h = fh
         seen = real.describe(file_h)
-        if seen.is_reparse:
-            raise InsecureSocketPath("reparse_point")
-        if seen.is_dir:
-            raise InsecureSocketPath("endpoint_not_a_file")
-        if (seen.owner or "").upper() not in allowed_owners:
-            raise InsecureSocketPath("owner_mismatch")
-        if real.links(file_h) != 1:
-            raise InsecureSocketPath("hard_linked")
-        if not real.local_volume(file_h):
-            raise InsecureSocketPath("volume_not_local")
-        if not wpaths.user_only_dacl(seen.dacl, sid):
-            raise InsecureSocketPath("dacl_refused")
+        if seen.is_reparse: raise InsecureSocketPath("reparse_point")
+        if seen.is_dir: raise InsecureSocketPath("endpoint_not_a_file")
+        if (seen.owner or "").upper() not in allowed_owners: raise InsecureSocketPath("owner_mismatch")
+        if real.links(file_h) != 1: raise InsecureSocketPath("hard_linked")
+        if not real.local_volume(file_h): raise InsecureSocketPath("volume_not_local")
+        if not wpaths.user_only_dacl(seen.dacl, sid): raise InsecureSocketPath("dacl_refused")
         fd = msvcrt.open_osfhandle(file_h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         file_h = None
         try:
@@ -427,79 +466,68 @@ def win32_read_verified_endpoint(
 def win32_write_endpoint(
     directory: str, leaf: str, payload: bytes, *, api: object | None = None,
 ) -> tuple[int, int]:
+    leaf = validate_single_name(leaf, windows=True)
     tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     real, dir_h, _sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     if not is_native:
         real.release_handle(dir_h)
         raise PlatformNotSupported("platform_unsupported: native Win32 required to publish endpoint file")
     import msvcrt
-    from recursion_core.win32 import _api as wapi
-    from recursion_core.win32 import paths as wpaths
+    from recursion_core.daemon._win32_result_publish import rename_temp_handle_in_place
+    from recursion_core.win32 import _api as wapi, paths as wpaths
 
-    tmp_path, final_path = os.path.join(directory, tmp_name), os.path.join(directory, leaf)
     fh: int | None = None
-    created_tmp = False
     try:
         sd = wapi._sddl_to_sd(sddl)
         try:
             status, fh = wapi._nt_open(
-                dir_h, tmp_name,
-                wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | 0x40000000 | wapi.SYNCHRONIZE,
+                dir_h, tmp_name, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | 0x40010000 | wapi.SYNCHRONIZE,
                 wapi.FILE_CREATE,
                 wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-                sd=sd, attributes=wapi.FILE_ATTRIBUTE_NORMAL, share=wapi.FILE_SHARE_ALL,
+                sd=sd, attributes=wapi.FILE_ATTRIBUTE_NORMAL, share=wapi.FILE_SHARE_NO_DELETE,
             )
         finally:
             wapi._kernel32.LocalFree(sd)
         if fh is None:
             raise InsecureSocketPath(f"endpoint_write_failed:0x{status:08X}")
-        created_tmp = True
+        raw_h = fh
         fd = msvcrt.open_osfhandle(fh, os.O_WRONLY | getattr(os, "O_BINARY", 0))
         fh = None
+        renamed = False
         try:
             _write_all_fd(fd, payload)
             st = os.fstat(fd)
             ident = (st.st_dev, st.st_ino)
+            if not rename_temp_handle_in_place(raw_h, leaf, replace_if_exists=True):
+                raise InsecureSocketPath("endpoint_write_failed:rename_failed")
+            renamed = True
+            return ident
         finally:
+            if not renamed:
+                _win32_mark_delete_posix(raw_h, wapi)
             os.close(fd)
-        os.replace(tmp_path, final_path)
-        created_tmp = False
-        return ident
     except wpaths.Win32Refused as exc:
         if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+            _win32_mark_delete_posix(fh, wapi); real.release_handle(fh)
         raise InsecureSocketPath(f"win32_endpoint_refused:{exc.reason}") from None
     except OSError as exc:
         if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+            _win32_mark_delete_posix(fh, wapi); real.release_handle(fh)
         raise InsecureSocketPath(f"endpoint_write_failed:{type(exc).__name__}") from None
     except BaseException:
         if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+            _win32_mark_delete_posix(fh, wapi); real.release_handle(fh)
         raise
     finally:
         real.release_handle(dir_h)
 
 
 def win32_unlink_owned_file(
-    directory: str,
-    leaf: str,
-    expected_ident: tuple[int, int],
-    *,
-    expected_payload: bytes | None = None,
-    api: object | None = None,
+    directory: str, leaf: str, expected_ident: tuple[int, int], *,
+    expected_payload: bytes | None = None, api: object | None = None,
 ) -> bool:
     """Remove ``directory/leaf`` on native Win32 ONLY when owner, DACL, inode, and payload match."""
-    leaf = validate_single_name(leaf)
+    leaf = validate_single_name(leaf, windows=True)
     try:
         real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
     except TransportRefused:
@@ -508,15 +536,13 @@ def win32_unlink_owned_file(
         real.release_handle(dir_h)
         return False
     import msvcrt
-    from recursion_core.win32 import _api as wapi
-    from recursion_core.win32 import paths as wpaths
+    from recursion_core.win32 import _api as wapi, paths as wpaths
 
     allowed_owners = win32_allowed_owners(real, sid, is_native=True)
     file_h: object | None = None
     try:
         _status, fh = wapi._nt_open(
-            dir_h, leaf,
-            wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
+            dir_h, leaf, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | 0x00010000 | wapi.SYNCHRONIZE,
             wapi.FILE_OPEN,
             wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
             share=wapi.FILE_SHARE_ALL,
@@ -525,30 +551,25 @@ def win32_unlink_owned_file(
             return False
         file_h = fh
         seen = real.describe(file_h)
-        if (
-            seen.is_reparse
-            or seen.is_dir
-            or (seen.owner or "").upper() not in allowed_owners
-            or real.links(file_h) != 1
-            or not real.local_volume(file_h)
-            or not wpaths.user_only_dacl(seen.dacl, sid)
-        ):
+        if (seen.is_reparse or seen.is_dir or (seen.owner or "").upper() not in allowed_owners
+                or real.links(file_h) != 1 or not real.local_volume(file_h)
+                or not wpaths.user_only_dacl(seen.dacl, sid)):
             return False
+        raw_h = file_h
         fd = msvcrt.open_osfhandle(file_h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         file_h = None
         try:
             st = os.fstat(fd)
             raw = _read_bounded_fd(fd)
+            if (st.st_dev, st.st_ino) != expected_ident:
+                return False
+            if expected_payload is not None:
+                import hmac
+                if not hmac.compare_digest(raw, expected_payload):
+                    return False
+            return _win32_mark_delete_posix(raw_h, wapi)
         finally:
             os.close(fd)
-        if (st.st_dev, st.st_ino) != expected_ident:
-            return False
-        if expected_payload is not None:
-            import hmac
-            if not hmac.compare_digest(raw, expected_payload):
-                return False
-        os.unlink(os.path.join(directory, leaf))
-        return True
     except (wpaths.Win32Refused, OSError):
         return False
     finally:
@@ -560,6 +581,7 @@ def win32_unlink_owned_file(
 def win32_acquire_endpoint_lock(
     directory: str, lock_leaf: str, *, api: object | None = None,
 ) -> tuple[Any, object]:
+    lock_leaf = validate_single_name(lock_leaf, windows=True)
     real, dir_h, sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     from recursion_core.win32 import paths as wpaths
 
@@ -571,16 +593,11 @@ def win32_acquire_endpoint_lock(
         finally:
             real.release_handle(dir_h)
         seen = real.describe(opened)
-        if seen.is_reparse:
-            raise InsecureSocketPath("reparse_point")
-        if seen.is_dir:
-            raise InsecureSocketPath("lock_is_directory")
-        if (seen.owner or "").upper() not in allowed_owners:
-            raise InsecureSocketPath("owner_mismatch")
-        if real.links(opened) != 1:
-            raise InsecureSocketPath("lock_hard_linked")
-        if not real.local_volume(opened):
-            raise InsecureSocketPath("volume_not_local")
+        if seen.is_reparse: raise InsecureSocketPath("reparse_point")
+        if seen.is_dir: raise InsecureSocketPath("lock_is_directory")
+        if (seen.owner or "").upper() not in allowed_owners: raise InsecureSocketPath("owner_mismatch")
+        if real.links(opened) != 1: raise InsecureSocketPath("lock_hard_linked")
+        if not real.local_volume(opened): raise InsecureSocketPath("volume_not_local")
         win32_check_or_repair_owned(real, opened, sid, allowed_owners, sddl, seen=seen, repair=True)
         try:
             held = real.lock(opened)
@@ -622,12 +639,9 @@ def posix_open_verified_dir(directory: str, *, create: bool) -> int:
         raise InsecureSocketPath(f"endpoint_dir_unavailable:{type(exc).__name__}") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise InsecureSocketPath("endpoint_dir_not_a_directory")
-        if st.st_uid != os.geteuid():
-            raise InsecureSocketPath("endpoint_dir_foreign_owner")
-        if st.st_mode & 0o077:
-            raise InsecureSocketPath(f"endpoint_dir_mode:{stat.S_IMODE(st.st_mode):04o}")
+        if not stat.S_ISDIR(st.st_mode): raise InsecureSocketPath("endpoint_dir_not_a_directory")
+        if st.st_uid != os.geteuid(): raise InsecureSocketPath("endpoint_dir_foreign_owner")
+        if st.st_mode & 0o077: raise InsecureSocketPath(f"endpoint_dir_mode:{stat.S_IMODE(st.st_mode):04o}")
         return fd
     except BaseException:
         os.close(fd)
@@ -649,14 +663,10 @@ def posix_read_verified_endpoint(path: str) -> tuple[dict[str, Any], tuple[int, 
             raise InsecureSocketPath(f"endpoint_unreadable:{type(exc).__name__}") from None
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise InsecureSocketPath("endpoint_not_a_file")
-            if st.st_uid != os.geteuid():
-                raise InsecureSocketPath("endpoint_foreign_owner")
-            if st.st_mode & 0o077:
-                raise InsecureSocketPath(f"endpoint_mode:{stat.S_IMODE(st.st_mode):04o}")
-            if st.st_nlink != 1:
-                raise InsecureSocketPath("endpoint_hard_linked")
+            if not stat.S_ISREG(st.st_mode): raise InsecureSocketPath("endpoint_not_a_file")
+            if st.st_uid != os.geteuid(): raise InsecureSocketPath("endpoint_foreign_owner")
+            if st.st_mode & 0o077: raise InsecureSocketPath(f"endpoint_mode:{stat.S_IMODE(st.st_mode):04o}")
+            if st.st_nlink != 1: raise InsecureSocketPath("endpoint_hard_linked")
             return parse_endpoint_payload(_read_bounded_fd(fd)), (st.st_dev, st.st_ino)
         finally:
             os.close(fd)

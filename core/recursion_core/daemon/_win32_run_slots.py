@@ -134,7 +134,7 @@ class _Win32RunSlotPool:
         self._publishing = 0
         self._publish_waiters = 0
         self._publish_started = self._last_publish_end = self._last_acquire = 0.0
-        self._activated = self._closed = False
+        self._activated = self._closed = self._closing = False
         self._thread: threading.Thread | None = None
 
     def activate(self) -> None:
@@ -217,27 +217,35 @@ class _Win32RunSlotPool:
             if res and res[2] is not None: _hook("_win32_close_handle")(_unwrap_slot_handle(res[2]))
             return None
         run_dir, dir_h = Path(res[0]), res[2]
+        cleaned = False
         # Publication may have started while the directory was being created.
-        with self._cond:
-            self._publish_waiters += 1
-            try:
-                while not self._closed and self._publishing > 0:
-                    rem = (self._publish_started + self._publish_defer_s) - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    self._cond.wait(rem)
-            finally:
-                self._publish_waiters -= 1
-            closed = self._closed
-        if closed:
-            self._cleanup_slot(run_dir, dir_h, None)
-            return None
-        try: tmp_h = _hook("_win32_create_slot_tmp")(dir_h)
-        except Exception: tmp_h = None  # noqa: BLE001
-        if tmp_h is None:
-            self._cleanup_slot(run_dir, dir_h, None)
-            return None
-        return run_id, run_dir, dir_h, tmp_h
+        try:
+            with self._cond:
+                self._publish_waiters += 1
+                try:
+                    while not self._closed and self._publishing > 0:
+                        rem = (self._publish_started + self._publish_defer_s) - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._cond.wait(rem)
+                finally:
+                    self._publish_waiters -= 1
+                closed = self._closed
+            if closed:
+                cleaned = True
+                self._cleanup_slot(run_dir, dir_h, None)
+                return None
+            try: tmp_h = _hook("_win32_create_slot_tmp")(dir_h)
+            except Exception: tmp_h = None  # noqa: BLE001
+            if tmp_h is None:
+                cleaned = True
+                self._cleanup_slot(run_dir, dir_h, None)
+                return None
+            return run_id, run_dir, dir_h, tmp_h
+        except BaseException:
+            if not cleaned:
+                self._cleanup_slot(run_dir, dir_h, None)
+            raise
 
     def _refill_loop(self) -> None:
         try:
@@ -256,10 +264,21 @@ class _Win32RunSlotPool:
                     else: break
                 if self._closed: return
             slot = self._mint()  # one slot, outside _cond; pacing is re-evaluated before the next
-            with self._cond:
-                closed = self._closed
-                if slot is not None and not closed: self._ready.append(slot)
-            if slot is not None and closed: self._cleanup_slot(*slot[1:])
+            owned = slot
+            try:
+                with self._cond:
+                    closed = self._closed
+                    if owned is not None and not closed:
+                        self._ready.append(owned)
+                        owned = None
+                if owned is not None:
+                    pending, owned = owned, None
+                    self._cleanup_slot(*pending[1:])
+            except BaseException:
+                if owned is not None:
+                    pending, owned = owned, None
+                    self._cleanup_slot(*pending[1:])
+                raise
             if closed: return
             delay = 0.0 if slot is not None else min(2.0, max(0.05, delay * 2))
 
@@ -317,25 +336,40 @@ class _Win32RunSlotPool:
         if first_error is not None:
             raise first_error
 
-    def close(self, timeout_s: float = 5.0) -> None:
+    def close(self, timeout_s: float = 5.0, *, defer_claimed: bool = False) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._cond:
             self._closed, worker = True, self._thread
             self._cond.notify_all()
-        if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, float(timeout_s)))
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(max(0.0, deadline - time.monotonic()))
         with self._cond:
+            while self._closing:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0: return
+                self._cond.wait(rem)
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
             if self._thread is None: self._creator = None
-            slots = [slot[1:] for slot in self._ready] + list(self._claimed.values())
+            slots = [slot[1:] for slot in self._ready]
             self._ready.clear()
-            self._claimed.clear()
-            self._in_flight.clear()
+            if not defer_claimed:
+                slots.extend(self._claimed.values())
+                self._claimed.clear()
+                self._in_flight.clear()
+            if not slots: return
+            self._closing = True
         first_error: BaseException | None = None
-        for slot in slots:
-            try:
-                self._cleanup_slot(*slot)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+        try:
+            for slot in slots:
+                try:
+                    self._cleanup_slot(*slot)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            with self._cond:
+                self._closing = False
+                self._cond.notify_all()
         if first_error is not None:
             raise first_error
 

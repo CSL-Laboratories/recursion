@@ -295,27 +295,52 @@ class Daemon:
         if not daemon.RUN_ID.fullmatch(run_id):
             return
         run_dir = Path(self.registry.directory) / 'runs' / run_id
+        dir_flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+                     | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
         try:
-            info = os.lstat(run_dir)
+            dir_fd = os.open(run_dir, dir_flags)
         except OSError:
             return
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return
-        tmp = run_dir / (daemon.END_RECORD + '.tmp')
+        tmp_name = None
+        created = replaced = False
         try:
+            info = os.fstat(dir_fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o022):
+                _override("log", log).warning('the end record of %s was not written (untrusted run directory)', run_id)
+                return
+            tmp_name = f'.{daemon.END_RECORD}.{os.getpid()}.{os.urandom(6).hex()}.tmp'
+            flags = (os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                     | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            created = True
             try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle = os.fdopen(fd, 'w', encoding='utf-8')
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 _override("json", json).dump(end, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, run_dir / daemon.END_RECORD)
-            _override("_fsync_dir", _fsync_dir)(run_dir)  # the rename is durable only once the run's folder is
+            os.replace(tmp_name, daemon.END_RECORD, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+            fsync_dir = _override("_fsync_dir", _fsync_dir)
+            if fsync_dir is _fsync_dir:
+                os.fsync(dir_fd)
+            else:
+                fsync_dir(run_dir)
         except (OSError, TypeError, ValueError) as exc:
             _override("log", log).error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
+        finally:
+            if created and not replaced and tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
     def _recorded_cgroup_clear(self, run, cgroup=None):
         """``(clear, why)``. ``clear`` is True when every cgroup known for ``run`` is absent or

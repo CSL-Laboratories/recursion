@@ -674,15 +674,14 @@ class UnitEngineProcess:
         return _read_unit_exit_code(self._daemon, self.run_id, self._run_dir) if self._ended() else None
 
     def close(self):
-        self.close_stdin()
-        for name in ('_out', '_pidfd', '_err'):
-            fd = getattr(self, name)
-            setattr(self, name, None)
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+        try: self.close_stdin()
+        finally:
+            with self._lock:
+                fds = (self._out, self._pidfd, self._err)
+                self._out = self._pidfd = self._err = None
+            for fd in (f for f in fds if f is not None):
+                try: os.close(fd)
+                except OSError: pass
 
 
 class ProductionLauncher:

@@ -373,7 +373,8 @@ mod runtime {
         let mut prev = first;
         let mut digest = rsl_entry_digest(first);
         for next in rest {
-            digest = rsl_fence_check(prev, next)?;
+            rsl_fence_check_with_digest(prev, next, &digest)?;
+            digest = rsl_entry_digest(next);
             prev = next;
         }
         Ok(digest)
@@ -512,5 +513,23 @@ mod tests {
                 Err(RslFenceError::DigestMismatch)
             );
         }
+    }
+
+    #[test]
+    fn long_chain_cached_digest_parity() -> Result<(), RslFenceError> {
+        let (first, _) = pair();
+        let mut chain = vec![first];
+        let mut prev_digest = rsl_entry_digest(&first);
+        for seq in 2..=64u64 {
+            let mut oid = [0u8; 32];
+            oid[..8].copy_from_slice(&seq.to_be_bytes());
+            let entry = RslEntry { seq, epoch: 7 + seq / 8, target_oid: oid, prev_digest, ..first };
+            prev_digest = rsl_fence_check(&chain[chain.len() - 1], &entry)?;
+            chain.push(entry);
+        }
+        assert_eq!(rsl_verify_chain(&chain)?, prev_digest);
+        chain[32].target_oid[0] ^= 1;
+        assert_eq!(rsl_verify_chain(&chain), Err(RslFenceError::DigestMismatch));
+        Ok(())
     }
 }

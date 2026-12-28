@@ -1,26 +1,15 @@
 """Offline verification of hardware-backed DSSE quorums against a signed RSL policy."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
-import os
-import re
-import time
+import base64, hashlib, json, os, re, time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 
 from recursion_core import _native
 from recursion_core.mesh import (
-    E_DSSE_DUPLICATE_PRINCIPAL,
-    E_DSSE_JCS_CANONICAL_MISMATCH,
-    E_DSSE_KEY_NOT_HW_ATTESTED,
-    E_MULTISIG_BACKEND_UNAVAILABLE,
-    E_MULTISIG_BANNED_THRESHOLD,
-    E_MULTISIG_THRESHOLD_UNMET,
-    E_PERF_DSSE_MULTISIG,
-    MeshError,
+    E_DSSE_DUPLICATE_PRINCIPAL, E_DSSE_JCS_CANONICAL_MISMATCH, E_DSSE_KEY_NOT_HW_ATTESTED,
+    E_MULTISIG_BACKEND_UNAVAILABLE, E_MULTISIG_BANNED_THRESHOLD, E_MULTISIG_THRESHOLD_UNMET,
+    E_PERF_DSSE_MULTISIG, MeshError,
 )
 from recursion_core.mesh.storm_rsl import _check_offline, _emit
 
@@ -31,9 +20,8 @@ DSSE_PERF_BUDGET_US = 250.0
 
 _B64 = re.compile(r"[A-Za-z0-9_-]*")
 _HUMAN = re.compile(r"human:[a-z0-9_.-]{1,64}")
-_KEYID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-_ENTRY = re.compile(r"[0-9a-f]{64}")
-_ATTESTATION_HASH = re.compile(r"[0-9a-f]{64}")
+_KEYID = re.compile(r"[A-Za-z0-9_.:-]{8,128}")
+_ENTRY = _ATTESTATION_HASH = re.compile(r"[0-9a-f]{64}")
 _ENVELOPE = frozenset({"payloadType", "payload_jcs_b64", "policy", "signatures"})
 _POLICY = frozenset({"m", "n", "principals", "policy_rsl_entry"})
 _REQUIRED = frozenset({"principal", "keyid", "authenticator", "alg", "sig_b64"})
@@ -74,6 +62,11 @@ class PinnedHardwareKey:
     alg: str = "ed25519"
     authenticator: str = "fido2"
 
+    def __post_init__(self) -> None:
+        if self.alg == "ed25519" and type(self.ed25519_pubkey_b64) is str:
+            try: _ed25519_valid_point(b64url_decode(self.ed25519_pubkey_b64))
+            except ValueError: pass
+
     @classmethod
     def from_policy_dict(cls, rec: Mapping[str, object]) -> PinnedHardwareKey:
         site = rec[_WEBAUTHN_SITE_KEY] if _WEBAUTHN_SITE_KEY in rec else rec["expected_site"]
@@ -106,30 +99,38 @@ class QuorumVerifyReceipt:
     elapsed_us: float
 
 
+_SCREEN_FIELDS = frozenset({"payloadType", "payload_type", "threshold_scheme", "scheme", "alg", "threshold"})
+_SKIP_BANNED = frozenset({"principal", "principals", "keyid", "policy_rsl_entry"})
+
+
+def _is_map(value) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
+
+
 def dsse_policy_pae(payload_type: str, payload_jcs: bytes, policy) -> bytes:
     # Valid policy fields contain only ASCII strings, arrays and small integers.
-    fields = {k: policy[k] if isinstance(policy, Mapping) else getattr(policy, k) for k in _POLICY}
+    fields = {k: policy[k] if _is_map(policy) else getattr(policy, k) for k in _POLICY}
     policy_jcs = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return dsse_pae("csl.dsse.policy-bound.v1", policy_jcs) + dsse_pae(payload_type, payload_jcs)
 
 
 def _reject_banned(envelope) -> None:
-    fields = {"payloadType", "payload_type", "threshold_scheme", "scheme", "alg", "threshold"}
     stack, visited = [(envelope, False)], set()
     while stack:
         item, screen = stack.pop()
         if isinstance(item, str):
-            if screen and _BANNED.search(item.lower()):
-                raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
-        elif isinstance(item, (Mapping, list, tuple)) and (id(item), screen) not in visited:
+            if screen:
+                low = item.lower()
+                if ("frost" in low or "bls" in low) and _BANNED.search(low):
+                    raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
+        elif ((is_map := _is_map(item)) or isinstance(item, (list, tuple))) and (id(item), screen) not in visited:
             visited.add((id(item), screen))
-            if isinstance(item, Mapping):
+            if is_map:
                 for key, value in item.items():
                     stack.append((key, True))
-                    if isinstance(key, str) and (key.endswith("_b64") or key in
-                                                 {"principal", "principals", "keyid", "policy_rsl_entry"}):
+                    if isinstance(key, str) and (key.endswith("_b64") or key in _SKIP_BANNED):
                         continue
-                    stack.append((value, key in fields))
+                    stack.append((value, key in _SCREEN_FIELDS))
             else:
                 stack.extend((value, screen) for value in item)
 
@@ -143,7 +144,7 @@ def _encoded(value, minimum: int, maximum: int) -> bool:
 
 
 def _validate_signature(sig) -> None:
-    if not isinstance(sig, Mapping) or not _SIGNATURE.issuperset(sig):
+    if not _is_map(sig) or not _SIGNATURE.issuperset(sig):
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected signature fields")
     if not _matches(sig.get("keyid"), _KEYID):
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid key id")
@@ -153,7 +154,7 @@ def _validate_signature(sig) -> None:
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature structure")
     if sig["authenticator"] == "fido2" and not _ASSERTION.issubset(sig):
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "missing assertion")
-    for name, minimum, maximum in (("authenticator_data_b64", 48, 4096),
+    for name, minimum, maximum in (("authenticator_data_b64", 50, 4096),
                                    ("client_data_json_b64", 32, 4096),
                                    ("attestation_b64", 16, 8192)):
         if name in sig and not _encoded(sig[name], minimum, maximum):
@@ -161,7 +162,7 @@ def _validate_signature(sig) -> None:
 
 
 def _validate_envelope(envelope) -> None:
-    if not isinstance(envelope, Mapping):
+    if not _is_map(envelope):
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "expected an envelope")
     pt = envelope.get("payloadType")
     if (type(pt) is not str or not 1 <= len(pt) <= 128
@@ -170,7 +171,7 @@ def _validate_envelope(envelope) -> None:
     if set(envelope) != _ENVELOPE:
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected envelope fields")
     policy = envelope["policy"]
-    if not isinstance(policy, Mapping) or set(policy) != _POLICY:
+    if not _is_map(policy) or set(policy) != _POLICY:
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid policy fields")
     principals = policy["principals"]
     if (not _matches(policy["policy_rsl_entry"], _ENTRY)
@@ -188,7 +189,7 @@ def _validate_envelope(envelope) -> None:
 
 def _signed_policy(policy, policy_store) -> PolicyRslRecord:
     entry = policy["policy_rsl_entry"]
-    record = policy_store.get(entry) if isinstance(policy_store, Mapping) else None
+    record = policy_store.get(entry) if _is_map(policy_store) else None
     if (not isinstance(record, PolicyRslRecord) or record.signature_verified is not True
             or record.policy_rsl_entry != entry or type(record.m) is not int or type(record.n) is not int
             or record.m != policy["m"] or record.n != policy["n"]
@@ -198,14 +199,24 @@ def _signed_policy(policy, policy_store) -> PolicyRslRecord:
     return record
 
 
-@lru_cache(maxsize=1)
-def _resolve_native(probe, enabled: bool):
-    """Resolve once per probe and runtime switch, including an absent extension."""
-    return probe() if enabled else None
+_NATIVE_CACHE: tuple[object, ...] = ()
+
+
+def _resolve_native(probe, enabled: bool, pid: int):
+    """Lock-free per-PID probe cache so fork children reject poisoned handles."""
+    global _NATIVE_CACHE
+    cached = _NATIVE_CACHE
+    if len(cached) == 4 and cached[0] is probe and cached[1] is enabled and cached[2] == pid:
+        return cached[3]
+    engine = probe() if enabled else None
+    poisoned = getattr(engine, "is_fork_poisoned", None)
+    selected = None if (callable(poisoned) and poisoned()) else engine
+    _NATIVE_CACHE = (probe, enabled, pid, selected)
+    return selected
 
 
 def _engine():
-    return _resolve_native(_native.probe, os.environ.get(_native.SWITCH) != "0")
+    return _resolve_native(_native.probe, os.environ.get(_native.SWITCH) != "0", os.getpid())
 
 
 def _pae_digest(envelope) -> bytes:
@@ -250,12 +261,30 @@ def _verify_ed25519_default(pub_bytes: bytes, sig_bytes: bytes, signed_msg: byte
 
 _P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 _P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, -1, _ED_P)) % _ED_P
+_ED_Y8 = 0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7
+_ED_SMALL_Y = frozenset({0, 1, _ED_P - 1, _ED_Y8, _ED_P - _ED_Y8})
+_ED_POINT_CACHE: dict[bytes, bool] = {}
+
+
+def _ed25519_valid_point(raw: bytes) -> bool:
+    if len(raw) != 32: return False
+    cache = _ED_POINT_CACHE
+    if (cached := cache.get(raw)) is not None: return cached
+    p, y = _ED_P, int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    y2 = (y * y) % p
+    ok = (y < p and y not in _ED_SMALL_Y
+          and pow(((y2 - 1) * (_ED_D * y2 + 1)) % p, (p - 1) // 2, p) == 1)
+    if len(cache) >= 1024: globals()["_ED_POINT_CACHE"] = {raw: ok}
+    else: cache[raw] = ok
+    return ok
 
 
 def _canonical_key(pin):
     try:
         raw = b64url_decode(pin.ed25519_pubkey_b64)
-        if pin.alg == "ed25519" and len(raw) == 32:
+        if pin.alg == "ed25519" and _ed25519_valid_point(raw):
             return raw
         if pin.alg == "p256":
             p = _P256_P
@@ -348,13 +377,8 @@ def _verify_signature(sig, pub_bytes: bytes, signed_msg: bytes, verify) -> bool:
 
 
 def verify_dsse_multisig(
-    envelope: Mapping[str, object],
-    policy_store: Mapping[str, PolicyRslRecord],
-    *,
-    ed25519_verify=None,
-    egress_guard=None,
-    plane_b_sink=None,
-    enforce_perf_budget=False,
+    envelope: Mapping[str, object], policy_store: Mapping[str, PolicyRslRecord], *,
+    ed25519_verify=None, egress_guard=None, plane_b_sink=None, enforce_perf_budget=False,
 ) -> QuorumVerifyReceipt:
     """Verify every assertion, counting distinct hardware signers in wire order."""
     start = time.perf_counter_ns()

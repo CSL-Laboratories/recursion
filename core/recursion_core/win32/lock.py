@@ -62,8 +62,14 @@ class UserLock:
         self, real: object, state: str, folder: object, *, state_repaired: bool = False,
     ) -> UserLock:
         """Take the lock inside an already-verified ``folder`` handle (always releases ``folder``)."""
-        with self._lock:
-            return self._acquire_in_state_dir(real, state, folder, state_repaired)
+        handed_off = False
+        try:
+            with self._lock:
+                handed_off = True
+                return self._acquire_in_state_dir(real, state, folder, state_repaired)
+        finally:
+            if not handed_off:
+                real.release_handle(folder)
 
     def _acquire_in_state_dir(self, real: object, state: str, folder: object, state_repaired: bool) -> UserLock:
         if self._handle is not None:
@@ -104,10 +110,12 @@ class UserLock:
             self._handle, self._real, held = held, real, None
             return self
         finally:
-            if held is not None:
-                real.release_handle(held)
-            if opened is not None:
-                real.release_handle(opened)
+            try:
+                if held is not None:
+                    real.release_handle(held)
+            finally:
+                if opened is not None:
+                    real.release_handle(opened)
 
     def verify_held(self) -> None:
         """Re-verify owner, link count, local volume, and protected DACL on the live held handle."""
@@ -136,8 +144,8 @@ class UserLock:
         with self._lock:
             handle, real = self._handle, self._real
             self._handle = self._real = None
-        if handle is not None:
-            real.release_handle(handle)
+            if handle is not None:
+                real.release_handle(handle)
 
     def __enter__(self) -> UserLock:
         return self.acquire()

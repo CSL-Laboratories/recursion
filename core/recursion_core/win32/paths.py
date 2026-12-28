@@ -25,7 +25,7 @@ import re
 from recursion_core.control._lazy_record import lazy_dataclass
 
 STATE_NAME = "Recursion"
-_SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
+_SID = re.compile(r"^S-[0-9]+(-[0-9]+)+$", re.IGNORECASE)
 # MCP reads group 1 at successive offsets. user_only_dacl uses fullmatch for the entire DACL body.
 _ACE = re.compile(r"\(([^()]+)\)")
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
@@ -105,10 +105,9 @@ def normalize_windows_path(path: str) -> str:
     if drive not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz":
         raise Win32Refused("path_refused")
     rest = body[2:]
-    if rest.startswith("\\"):
-        rest = rest[1:]
-    elif rest != "":
+    if not rest.startswith("\\"):
         raise Win32Refused("path_refused")
+    rest = rest[1:]
     parts: list[str] = []
     for part in rest.split("\\"):
         if part == "":
@@ -307,8 +306,8 @@ def open_state_dir_checked(api: object | None = None) -> tuple[str, object, str,
         _folder(real, handle)
         for name in names[:-1]:
             child = real.open_dir(handle, name)
-            real.release_handle(handle)
-            handle = child
+            previous, handle = handle, child
+            real.release_handle(previous)
             if handle is None:
                 raise Win32Refused("localappdata_missing")
             _folder(real, handle)

@@ -69,6 +69,8 @@ class HostTests(unittest.TestCase):
         for bad in (math.nan, math.inf, -math.inf):
             with self.assertRaises(ValueError):
                 host._check_json({"values": [1.2, bad]})
+        with self.assertRaisesRegex(TypeError, "^expected a JSON value$"):
+            host._check_json({1: "x"})
 
     def test_json_cycles_and_depth_are_value_errors(self):
         part = {"numbers": [1, True, None]}

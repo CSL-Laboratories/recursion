@@ -617,7 +617,7 @@ def _check_json(value):
         active.add(id(item))
         for key in item:
             if kind is dict and type(key) is not str:
-                raise TypeError("expected a text key")
+                raise TypeError("expected a JSON value")
             visit(item[key] if kind is dict else key, depth + 1)
         active.remove(id(item))
 

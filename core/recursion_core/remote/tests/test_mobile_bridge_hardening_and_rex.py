@@ -324,6 +324,85 @@ class MobileBridgeHardeningTests(unittest.TestCase):
         self.assertEqual(len(book._revoked), 0)
         self.assertEqual(len(book._revoked_heap), 0)
 
+    def test_digest_keyed_banner_deduplication_and_delayed_suppression(self):
+        def decision_story(num: int, blocking_ref: str, card_ref: str = "card-ref") -> dict:
+            options = [
+                {
+                    "option_id": name, "params_digest": "sha256:" + digit * 64,
+                    "gain": [{"kind": "tests_delta", "value": tests, "source_event_id": "a1"}],
+                    "cost": [{"kind": "files_touched", "value": files, "source_event_id": "a2"}],
+                }
+                for name, digit, tests, files in (("apply", "1", 3, 2), ("keep", "2", 0, 0))
+            ]
+            return {
+                "id": f"st_{num:016x}", "project_id": "proj", "author_principal": "agent:a1",
+                "archetype": "conflict_overlap_decision", "ring_state": "needs_you",
+                "blocking_decision_ref": blocking_ref, "created_at_ms": num,
+                "body": {"effect_card_ref": card_ref, "options": options},
+            }
+
+        digest = "sha256:" + "d" * 64
+        other_digest = "sha256:" + "e" * 64
+        bridge = WorkspaceBridge(None, clock=lambda: 10.0)
+        bridge._principals.register_human("human:reader", "A" * 43)
+
+        # Pending digest-keyed banner without story_id must not double-count the same story decision.
+        story = decision_story(1, digest, card_ref="card-001")
+        bridge.dispatch("supervisory.story.publish", {"story": story})
+        bridge.dispatch("supervisory.quiet.schedule", {
+            "banner": {"id": digest, "blocking": True}, "ui_state": {"typing": True}, "now_s": 1,
+        })
+        snap = bridge.dispatch("supervisory.snapshot", {})
+        self.assertEqual(snap["header"], "One thing needs you")
+        self.assertEqual(len(snap["header_needs_you"]), 1)
+
+        # A banner keyed by effect_card_ref also deduplicates, while an unrelated banner increments to 2.
+        bridge.dispatch("supervisory.quiet.schedule", {
+            "banner": {"id": "card-001", "blocking": True}, "ui_state": {"typing": True}, "now_s": 2,
+        })
+        self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "One thing needs you")
+        bridge.dispatch("supervisory.quiet.schedule", {
+            "banner": {"id": other_digest, "blocking": True}, "ui_state": {"typing": True}, "now_s": 3,
+        })
+        self.assertEqual(bridge.dispatch("supervisory.snapshot", {})["header"], "2 things need you")
+
+        # Denying the card retires both digest/card-ref banners and suppresses delayed copies without story_id.
+        bridge.dispatch("supervisory.card.decide", dict(
+            principal_id="human:reader", card_digest=digest, params_digest=digest, decision="deny",
+        ))
+        bridge.dispatch("supervisory.card.decide", dict(
+            principal_id="human:reader", card_digest=other_digest, params_digest=other_digest, decision="deny",
+        ))
+        snap_after = bridge.dispatch("supervisory.snapshot", {})
+        self.assertEqual((snap_after["header"], snap_after["header_needs_you"]), ("Nothing needs you", []))
+
+        for idx, late_id in enumerate((digest, "card-001", other_digest), start=4):
+            bridge.dispatch("supervisory.quiet.schedule", {
+                "banner": {"id": late_id, "blocking": True}, "ui_state": {"typing": True}, "now_s": idx,
+            })
+        snap_late = bridge.dispatch("supervisory.snapshot", {})
+        self.assertEqual((snap_late["header"], snap_late["header_needs_you"]), ("Nothing needs you", []))
+
+        # Partial resolution of one story sharing a ref must not suppress a still-pending sibling story.
+        bridge2 = WorkspaceBridge(None, clock=lambda: 20.0)
+        s1 = decision_story(10, "shared-ref", card_ref="shared-card")
+        s2 = decision_story(11, "shared-ref", card_ref="shared-card")
+        bridge2.dispatch("supervisory.story.publish", {"story": s1})
+        bridge2.dispatch("supervisory.story.publish", {"story": s2})
+        bridge2.dispatch("supervisory.quiet.schedule", {
+            "banner": {"id": "shared-ref", "blocking": True}, "ui_state": {"typing": True}, "now_s": 1,
+        })
+        bridge2.dispatch("supervisory.story.resolve", {"story_id": s1["id"]})
+        snap_partial = bridge2.dispatch("supervisory.snapshot", {})
+        self.assertEqual(snap_partial["header"], "One thing needs you")
+        self.assertEqual(len(snap_partial["header_needs_you"]), 1)
+        bridge2.dispatch("supervisory.story.resolve", {"story_id": s2["id"]})
+        bridge2.dispatch("supervisory.quiet.schedule", {
+            "banner": {"id": "shared-ref", "blocking": True}, "ui_state": {"typing": True}, "now_s": 2,
+        })
+        snap_done = bridge2.dispatch("supervisory.snapshot", {})
+        self.assertEqual((snap_done["header"], snap_done["header_needs_you"]), ("Nothing needs you", []))
+
 
 if __name__ == "__main__":
     unittest.main()

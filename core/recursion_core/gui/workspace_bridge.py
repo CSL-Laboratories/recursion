@@ -164,9 +164,8 @@ class WorkspaceBridge:
         self._lock = threading.RLock()
         self._hem05_lock = threading.RLock()
         self._hem05_events = threading.local()
-        self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
-        self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
-        self._streams: OrderedDict = OrderedDict()    # run_id -> bounded StreamAccumulator
+        self._sessions, self._runs, self._streams = OrderedDict(), OrderedDict(), OrderedDict()
+        self._resolved_refs: OrderedDict = OrderedDict()
         self._widgets = WorkspaceWidgets()
         self._default_human_principal = default_human_principal
         self._provenance = dict(convergence_records=set() if convergence_records is None else convergence_records,
@@ -277,19 +276,40 @@ class WorkspaceBridge:
         if self._principals.trusted_proposers() and self._principals.get_agent(author) is None:
             self._principals.refuse("E_CARD_AGENT_APPROVER", "registered agent required")
 
+    def _banner_sets(self, stories=None):
+        stories = self._stories.stories if stories is None else stories
+        story_needs, pending_refs, resolved_refs, resolved = set(), set(), set(), self._stories.resolved_ids()
+        for s in stories:
+            refs = [r for r in agent_stories.decision_refs(s) if type(r) is str and r.strip()]
+            if s["ring_state"] == "needs_you": story_needs.add(s["id"]); pending_refs.update(refs)
+            elif s["id"] in resolved: resolved_refs.update(refs)
+        with self._lock: remembered = frozenset(self._resolved_refs)
+        return story_needs, pending_refs, (resolved | resolved_refs | remembered) - pending_refs
+
+    def _retire_resolved(self, sids, extra=()) -> None:
+        refs = [r for sid in sids if (st := self._stories.get(sid)) for r in agent_stories.decision_refs(st)]
+        ref_targets = tuple(dict.fromkeys(r for r in (*refs, *extra) if type(r) is str and r.strip()))
+        if ref_targets:
+            with self._lock:
+                for ref in ref_targets:
+                    self._resolved_refs[ref] = True; self._resolved_refs.move_to_end(ref)
+                    if len(self._resolved_refs) > 1024: self._resolved_refs.popitem(last=False)
+        pending = self._banner_sets()[1]
+        for ref in dict.fromkeys((*sids, *ref_targets)):
+            if ref not in pending: self._quiet_window.retire_header(ref)
+
     def _supervisory(self, op, params, *, authenticated_conn_id=None) -> dict:
         if op == "supervisory.observe":
             return {"code": "ok", **self._rungs.observe(**params)}
         if op == "supervisory.quiet.schedule":
             item = self._quiet_window.admit(**params)
-            if item.get("state") == "HEADER_COUNT" and agent_stories.banner_identity(item) in self._stories.resolved_ids():
-                self._quiet_window.retire_header(agent_stories.banner_identity(item))
+            if item.get("state") == "HEADER_COUNT" and (ident := agent_stories.banner_identity(item)) in self._banner_sets()[2]:
+                self._quiet_window.retire_header(ident)
             return {"code": "ok", **item}
         if op == "supervisory.mobile.action":
             call = dict(params)
             conn_id = self._mobile_conn_id(params, authenticated_conn_id)
-            if conn_id is not None:
-                call["conn_id"] = conn_id
+            if conn_id is not None: call["conn_id"] = conn_id
             return {"code": "ok", **self._mobile.handle_phone_action(**call)}
         if op == "supervisory.story.storm_overlap":
             self._require_registered_agent(params.get("author_principal"))
@@ -306,17 +326,14 @@ class WorkspaceBridge:
         if op == "supervisory.mobile.project":
             conn_id = self._mobile_conn_id(params, authenticated_conn_id)
             target = self._mobile.peek_device(params.get("device_id"), "read", conn_id=conn_id)
-            stories = self._stories.stories
             return {"code": "ok", **self._mobile.project_for_phone(
-                target, stories, cards=params.get("cards", ()), conn_id=conn_id)}
+                target, self._stories.stories, cards=params.get("cards", ()), conn_id=conn_id)}
         if op == "supervisory.snapshot":
             stories = self._stories.stories
-            resolved_ids = self._stories.resolved_ids()
+            story_needs, pending_refs, resolved_ids = self._banner_sets(stories)
             pending_banners = [b for b in self._quiet_window.header_needs_you_snapshot()
                                if agent_stories.banner_identity(b) not in resolved_ids]
-            story_needs = {s["id"] for s in stories if s["ring_state"] == "needs_you"}
-            extra_needs = {agent_stories.banner_identity(b) for b in pending_banners} - story_needs
-            count = len(story_needs) + len(extra_needs)
+            count = len(story_needs) + len({agent_stories.banner_identity(b) for b in pending_banners} - story_needs - pending_refs)
             return dict(code="ok", rung=self._rungs.snapshot(), header=agent_stories.calm_exception_header(count),
                         stories=stories, exception_header_visible=True, header_needs_you=pending_banners,
                         quiet_queue=self._quiet_window.queue, quiet_digests=self._quiet_window.digest_stories)
@@ -341,8 +358,7 @@ class WorkspaceBridge:
                 if self._principals.trusted_approvers() or self._default_human_principal is not None:
                     self._principals.refuse("E_CARD_AGENT_APPROVER", "verified card decision required")
                 resolved_sids = self._stories.resolve_decision_ids(sid)
-                for rsid in resolved_sids:
-                    self._quiet_window.retire_header(rsid)
+                self._retire_resolved(resolved_sids)
                 return dict(code="ok", story_id=sid, resolved=bool(resolved_sids))
             pinned = params.get("pinned")
             if type(pinned) is not bool:
@@ -418,8 +434,7 @@ class WorkspaceBridge:
             seq = seq_holder[-1]
             try:
                 resolved_sids = self._stories.resolve_decision_ids(sid, decision_ref=binding["card_digest"])
-                for rsid in ((*resolved_sids, binding["card_digest"]) if resolved_sids else ()):
-                    self._quiet_window.retire_header(rsid)
+                self._retire_resolved(resolved_sids, (binding["card_digest"],))
                 result["story_resolved"] = bool(resolved_sids)
                 audit = dict(code="E_CARD_DECIDED", seq=seq, principal_id=pid, card_digest=binding["card_digest"],
                              params_digest=binding["params_digest"], decision=decision, state=result.get("state"),

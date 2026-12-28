@@ -17,12 +17,13 @@ from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
 from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import ConnectionBreaker, RouteService
+from ._crossos_mcp_scope import _BoundScopedMcpAPI, _ScopedMcpAPI, _build_engine_mcp_admit
 from ._crossos_store import _get_win32_fs, _win32_atomic_write_result, _win32_atomic_write_result_rel, _win32_publish_result_file
 from ._in_process_launcher import InProcessHandle, InProcessLoopLauncher, _win32_delete_and_close, in_process_run_id, is_in_process_engine
 from ._local_transport import LocalControlServer
 from ._mcp_grants import RunCallerGrantStore
 from ._win32_qos import apply_win32_worker_qos
-from .control_adapter import RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp, _wire_size
+from .control_adapter import RouteStarter, RoutesUnreadable, StartRefused, _clear_result_temp, _discard_opened_result_temp
 
 log = lazy_logger(__name__)
 
@@ -254,91 +255,6 @@ class _LazyRouteAdapter:
             raise AttributeError(name)
         return getattr(self._ensure(), name)
 
-class _BoundScopedMcpAPI:
-    """Per-run bound facade forwarding in-process MCP calls under a verified ``caller_run_id``."""
-
-    __slots__ = ("_parent", "_run_id")
-
-    def __init__(self, parent: _ScopedMcpAPI, run_id: str) -> None:
-        self._parent, self._run_id = parent, run_id
-
-    @property
-    def _mcp_provider(self):
-        return self._parent._mcp_provider
-
-    def call(self, method: str, params=None) -> dict[str, Any]:
-        return self._parent.call_as(self._run_id, method, params)
-
-class _ScopedMcpAPI:
-    """Local MCP capabilities with daemon-authoritative per-run grant lineage enforcement."""
-
-    def __init__(self, control, *, lineage: Any = None,
-                 grants: RunCallerGrantStore | None = None) -> None:
-        self._control, self._grants, self._initial_lineage = control, grants, lineage
-        self._handler, self._lock = None, threading.Lock()
-
-    @property
-    def _engine_handler(self):
-        from ._mcp_endpoint import EngineMcpHandler, RunLineageStore
-        with self._lock:
-            if self._handler is None:
-                lineage = self._initial_lineage
-                if lineage is None:
-                    lineage = RunLineageStore(grants=self._grants)
-                self._handler = EngineMcpHandler(self._control, lineage=lineage)
-            return self._handler
-
-    @property
-    def _lineage(self):
-        return self._engine_handler.lineage
-
-    @property
-    def _mcp_provider(self):
-        return getattr(self._control, "_mcp_provider", None)
-
-    def for_run(self, run_id: str) -> _BoundScopedMcpAPI:
-        return _BoundScopedMcpAPI(self, run_id)
-
-    def call(self, method, params=None):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
-        if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
-            return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
-        return self._control._answer(method, dict(params or {}), 0, control_hooks.OWNER)
-
-    def call_as(self, caller_run_id: str, method: str, params=None) -> dict[str, Any]:
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
-        if type(caller_run_id) is not str or not caller_run_id:
-            return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
-        if self._grants is not None and not self._grants.is_active(caller_run_id):
-            return {"code": "scope_refused", "detail": "caller_grant_revoked"}
-        if method not in ENGINE_MCP_ALLOWED_METHODS:
-            return {"code": "scope_refused", "detail": "method_not_admitted_on_engine_mcp_socket"}
-        resp = self._engine_handler._handle_run_scoped(caller_run_id, method, dict(params or {}), 0)
-        if resp.get("ok"):
-            return resp["result"]
-        detail = str((resp.get("error") or {}).get("detail") or "scope_refused")
-        return {"code": "scope_refused", "detail": detail}
-
-    def handle(self, message, _conn):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
-        if not isinstance(message, Mapping) or message.get("op") != "control" or "relayed_for" in message:
-            return {"ok": False, "error": {"code": "scope_refused"}}
-        method, params = message.get("method"), message.get("params")
-        if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
-            return {"ok": False, "error": {"code": "request_invalid"}}
-        raw_grant = message.get("caller_grant")
-        if raw_grant is not None:
-            caller_run_id = self._grants.resolve(raw_grant) if self._grants is not None else None
-            if caller_run_id is None:
-                return {"ok": False, "error": {"code": "scope_refused", "detail": "caller_grant_invalid_or_revoked"}}
-            if method not in ENGINE_MCP_ALLOWED_METHODS:
-                return {"ok": False, "error": {"code": "scope_refused", "detail": "method_not_admitted_on_engine_mcp_socket"}}
-            reserved = _wire_size(message["id"]) + len(',"id":') if "id" in message else 0
-            return self._engine_handler._handle_run_scoped(caller_run_id, method, params, reserved)
-        if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
-            return {"ok": False, "error": {"code": "scope_refused", "detail": "caller_lineage_unavailable"}}
-        return {"ok": True, "result": self.call(method, params)}
-
 def _clone_json_value(value: Any) -> Any:
     t = type(value)
     if t is str or t is int or t is float or t is bool or value is None:
@@ -384,22 +300,51 @@ class _RouteWorkerPool:
         fn, args = first_fn, first_args
         slot = _WorkerSlot()
         while True:
-            fn(*args)
+            try:
+                fn(*args)
+            except Exception:  # noqa: BLE001
+                log.exception("route worker task failed")
             fn, args = None, ()
             with self._lock:
                 if self._closed or len(self._idle) >= self._max_idle:
                     return
                 slot.task = None
                 self._idle.append(slot)
-            slot.wake.acquire(timeout=self._idle_timeout_s)
+            acquired: Any = None
+            wake_exc: BaseException | None = None
+            try:
+                acquired = slot.wake.acquire(timeout=self._idle_timeout_s)
+            except BaseException as exc:
+                wake_exc = exc
             with self._lock:
                 if slot.task is not None:
                     fn, args = slot.task
                     slot.task = None
-                    continue
-                if slot in self._idle:
-                    self._idle.remove(slot)
-                return
+                    if wake_exc is None and acquired is False:
+                        # submit() assigned a task and released wake after our timeout; drain the permit.
+                        try:
+                            slot.wake.acquire(blocking=False)
+                        except TypeError:
+                            pass
+                        except BaseException as exc:
+                            wake_exc = exc
+                    if wake_exc is None:
+                        continue
+                else:
+                    if slot in self._idle:
+                        self._idle.remove(slot)
+                    if wake_exc is not None:
+                        raise wake_exc
+                    return
+            try:
+                fn(*args)
+            except Exception:  # noqa: BLE001
+                log.exception("route worker task failed")
+            finally:
+                fn, args = None, ()
+            if wake_exc is not None:
+                raise wake_exc
+            return
 
     def close(self) -> None:
         with self._lock:
@@ -493,10 +438,10 @@ class _CrossOSRouteStarter(RouteStarter):
     def is_inproc_publishing(self, run_id: str) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        if ctx is None or bool(getattr(ctx, "_publish_failed_marked", False)):
-            return False
-        proc = getattr(ctx, "process", None)
-        return isinstance(proc, InProcessHandle) and not bool(getattr(proc, "_result_written", False))
+            if ctx is None or bool(getattr(ctx, "_publish_failed_marked", False)):
+                return False
+            proc = getattr(ctx, "process", None)
+            return isinstance(proc, InProcessHandle) and not bool(getattr(proc, "_result_written", False))
 
     def _query_durable_inproc(self, run_id) -> bool:
         try:
@@ -537,8 +482,8 @@ class _CrossOSRouteStarter(RouteStarter):
             if marked:
                 with self._lock:
                     ctx = self._active.get(run_id)
-                if ctx is not None:
-                    ctx._publish_failed_marked = True  # only after sticky failure is observable (Dekker order)
+                    if ctx is not None:
+                        ctx._publish_failed_marked = True  # only after sticky failure is observable
         finally:
             try:
                 if self._grants is not None:
@@ -617,7 +562,8 @@ class _CrossOSRouteStarter(RouteStarter):
                     if ok and not dir_closed:
                         log.warning("result for %s committed but directory close failed", ctx.run_id)
                         if close_exc is not None:
-                            ctx.process._result_written = ctx._publish_ok = True
+                            with self._lock:
+                                ctx.process._result_written = ctx._publish_ok = True
                     if close_exc is not None:
                         raise close_exc
             return ok
@@ -685,7 +631,8 @@ class _CrossOSRouteStarter(RouteStarter):
                         os.close(folder)
                 ok = True
             if ok:
-                ctx.process._result_written = True
+                with self._lock:
+                    ctx.process._result_written = True
                 return True
             log.error("route result for %s was not written (Win32PublishError)", run_id)
         except Exception as exc:  # An in-process publication error must never trigger a retry by pathname.
@@ -719,8 +666,16 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     scoped_api = _ScopedMcpAPI(control, grants=grants)
     mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
     socket_path = os.path.join(os.path.abspath(os.fspath(runtime_dir)), mcp_name)
-    server = _LazyEngineMcpServer(lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
-                                  socket_path, grants=grants)
+    server = _LazyEngineMcpServer(
+        lambda: LocalControlServer(
+            runtime_dir,
+            with_ping_health(scoped_api.handle),
+            name=mcp_name,
+            admit=_build_engine_mcp_admit(),
+        ),
+        socket_path,
+        grants=grants,
+    )
     try:
         if credentials is None:
             def credentials(_connection, _name):

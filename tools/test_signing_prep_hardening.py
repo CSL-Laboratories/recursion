@@ -489,6 +489,297 @@ class SigningPrepHardeningTests(unittest.TestCase):
             with self.subTest(safe=cmd):
                 self.assertEqual(prep.validate_wheels_and_install_text(WHEELS, cmd)["pin"], PIN)
 
+    def test_shell_keywords_and_wrappers_skipped_before_installer_short_flag_check(self):
+        traps = (
+            f"if true; then pip install -i https://mirror.example/simple {PIN} ; fi",
+            f"if pip install -i https://mirror.example/simple {PIN}; then echo ok; fi",
+            f"if ! pip install -f ./wheels {PIN}; then echo fail; fi",
+            f"if false; then echo no; elif uv pip install -i https://mirror.example/simple {PIN}; then echo ok; fi",
+            f"if false; then echo no; else pip install -f ./wheels {PIN}; fi",
+            f"while true; do uv pip install -i https://mirror.example/simple {PIN}; break; done",
+            f"until ! python -m pip install -i https://mirror.example/simple {PIN}; do sleep 1; done",
+            f"{{ pip install -i https://mirror.example/simple {PIN}; }}",
+            f"if true; then ! nohup command -p env -u PIP_PRE pip install -i https://mirror.example/simple {PIN}; fi",
+            f"if true; then builtin env -u PIP_PRE uv pip install -f ./wheels {PIN}; fi",
+        )
+        safe = (
+            f"if test -f approved.txt; then pip install {PIN} ; fi",
+            f"if command -v pip; then pip install {PIN} ; fi",
+            f"if true; then {{ uv pip install {PIN} ; }}; fi",
+            f"while test -f lock; do sleep 1; done && pip install {PIN}",
+        )
+        for cmd in traps:
+            with self.subTest(trap=cmd):
+                self.refused(prep.E_RELEASE_PRE_FLAG_BANNED, prep.validate_wheels_and_install_text, WHEELS, cmd)
+                self.refused(prep.E_RELEASE_PRE_FLAG_BANNED, prep.build_prep_manifest, install_text=cmd)
+        for cmd in safe:
+            with self.subTest(safe=cmd):
+                self.assertEqual(prep.validate_wheels_and_install_text(WHEELS, cmd)["pin"], PIN)
+
+    def test_workflow_fence_preserves_quoted_separators_in_command_tail(self):
+        quoted_traps = (
+            'run: git push "https://example.com/repo?x=1&y=2" --tags\n',
+            "run: git push 'https://example.com/repo?x=1&y=2' --tags\n",
+            "run: git push 'https://example.com/repo;a=b' refs/tags/v0.1.0b1\n",
+            'run: git push "https://example.com/repo|alt" --follow-tags\n',
+            'run: git push "https://example.com/repo\\"a=1&b=2" --tags\n',
+            r"run: git push https://example.com/repo?x=1\&y=2 --tags" + "\n",
+            'run: git push "https://example.com/repo?x=1&y=2" "refs/tags/v0.1.0b1"\n',
+            "run: git push origin 'HEAD:refs/tags/v0.1.0b1'\n",
+            "run: git push origin '--tags'\n",
+            'run: git push origin "--tags"\n',
+            'run: git push "https://example.com/repo?x=1&y=2" tag v0.1.0b1\n',
+            'run: gh api "repos/o/r/git/refs/tags"\n',
+            'run: gh api "repos/o/r/git?a=1&b=2" -f ref=refs/tags/v0.1.0b1\n',
+            '- run: "git push origin \\"--tags\\""\n',
+            '- run: "git push origin \\"--follow-tags\\""\n',
+            "- run: 'git push origin ''--tags'''\n",
+            "- run: 'git push origin ''--follow-tags'''\n",
+            '- run: git push origin --tags>push.log\n',
+            '- run: git push origin --follow-tags>/dev/null\n',
+            '- run: git push origin --tags>>push.log\n',
+            '- run: git push origin --tags&>push.log\n',
+            '- run: |\n    git push origin --tags\\\n      --quiet\n',
+            '- run: |\n    git push origin --ta\\\n    gs\n',
+            '- {name: push, run: "git push origin \\"--tags\\"", if: always()}\n',
+            "- {name: push, run: 'git push origin ''--tags''', if: always()}\n",
+            'steps: [{run: "git push origin \\"--tags\\""}]\n',
+            'steps: [{run: "git push origin \\"--follow-tags\\""}]\n',
+            "steps: [{run: 'git push origin ''--tags'''}]\n",
+            "steps: [{run: 'git push origin ''--follow-tags'''}]\n",
+            'steps: [{run: git push origin --tags}]\n',
+            'steps: [{run: git push origin --follow-tags}]\n',
+            'steps: [{run: git push origin --tags, name: ok}]\n',
+            'steps:\n  - {run: "git push origin\n      \\"--tags\\""}\n',
+            "steps:\n  - {run: 'git push origin\n      ''--tags'''}\n",
+            'steps:\n  - {\n      run: "git push origin\n        \\"--tags\\""\n    }\n',
+            'steps: [{run: git\n    tag v1.2.3}]\n',
+            'steps: [{run: git push\n    origin --tags}]\n',
+            'steps:\n  - {name: "a", run: git push\n      origin --tags}\n',
+            'steps:\n  - {name: ok, run: git push\n      origin --tags, if: always()}\n',
+            'steps:\n  - {\n      run: git push\n      origin --tags\n    }\n',
+            'steps:\n  - {\n      run:\n      git push\n      origin --tags\n    }\n',
+            'cmds: [\n  git\n  tag v1.2.3\n]\n',
+            'steps: [\n  {\n    run: git push\n    origin --tags\n  }\n]\n',
+            'steps:\n  - {"run":git push\n      origin --tags}\n',
+            'steps:\n  - {run: git push https://example.com#frag\n      --tags}\n',
+            'steps:\n  - {run: "g\\\n      it tag v1.2.3"}\n',
+            'run: echo "$(git push origin --tags)"\n',
+            'run: echo "`git push origin --tags`"\n',
+            'run: echo "`git push "origin" --tags`"\n',
+            'run: echo "`git push origin "--tags"`"\n',
+            'run: echo "`git push \\"origin\\" --tags`"\n',
+            'run: echo "`git push origin \\"--tags\\"`"\n',
+            'run: echo "don\'t $(git push origin --tags)"\n',
+            "run: echo '\\' && git push origin --tags\n",
+            "run: sh -c 'git push origin --tags'\n",
+            "run: sh -c 'echo git push origin main $(git push origin --tags)'\n",
+            "run: bash -lc 'echo git push origin main $(git push origin --tags)'\n",
+            "run: ssh host 'echo git push origin main $(git push origin --tags)'\n",
+            "run: sh -c 'echo git push origin main `git push origin --tags`'\n",
+            "run: sh -c 'echo git push origin main \"$(git push origin --tags)\"'\n",
+            'run: sh -c "echo git push origin main \\`git push origin --tags\\`"\n',
+            'run: sh -c "echo \\`git push origin main\\` ; git push origin --tags"\n',
+            'run: sh -c "echo \'x git push origin main\' ; git push origin --tags ; echo \'y\'"\n',
+            "steps: [{run: echo 'a', cmd: sh -c 'git push origin --tags'}]\n",
+            "run: git push &>push.log origin --tags\n",
+            "run: bash -lc 'git push origin --tags'\n",
+            "run: env -S 'git push origin --tags'\n",
+            "run: env -S 'git push' origin --tags\n",
+            'run: env -S "git push origin" "foo" --tags\n',
+            "run: eval 'git push origin --tags'\n",
+            "run: python -c 'import os; os.system(\"git push origin --tags\")'\n",
+            'run: python -c "import os; os.system(\'git push origin --tags\')"\n',
+            "run: echo 'git push origin --tags' && sh -c 'git push origin --tags'\n",
+            'run: echo "$(sh -c \'git push origin --tags\')"\n',
+            'run: echo git push origin main "$(git push origin --tags)"\n',
+            'run: echo "git push origin main $(git push origin --tags)"\n',
+            'run: env FOO="git push origin main" git push origin --tags\n',
+            'run: echo $(git push origin main) $(git push origin --tags)\n',
+            "run: env X={a:echo sh -c 'git push origin --tags'\n",
+            'run: git push $(git remote) --tags\n',
+            'run: git push `git remote` --tags\n',
+            'run: git push origin $(git rev-parse HEAD):refs/tags/v0.1.0b1\n',
+            'run: git push <(cat) origin --tags\n',
+            'run: cat <(git push origin --tags)\n',
+            'run: |\n  2>log git push origin --tags\n',
+            'run: |\n  2>log 1>/dev/null git push origin --tags\n',
+            'run: |\n  git push 2>log origin --tags\n',
+            'run: git push origin --tags 2>&1\n',
+            'run: sudo --user root git push origin --tags\n',
+            'run: /usr/bin/time -f %e git push origin --tags\n',
+            'run: env -iu FOO git push origin --tags\n',
+            'run: nohup -- git push origin --tags\n',
+            'run: env -S "git push" origin --tags\n',
+            'run: env -S "git push origin" --tags\n',
+            'run: env -S "git push origin \\"--tags\\""\n',
+            'run: sh -c "git push origin \\"--tags\\""\n',
+            'run: uv run git push origin --tags\n',
+            'run: |\n  C:\\Python313\\python.exe -m twine upload dist/*\n',
+            'run: |\n  C:\\Python313\\python.exe -m twine --verbose upload dist/*\n',
+            'run: C:\\Git\\bin\\git.exe -C C:\\repo push origin --tags\n',
+            'run: _CI=1 git push origin --tags\n',
+            'run: gh api repos/o/r/git/refs -F ref=refs/tags/v0.1.0b1\n',
+            'run: gh api repos/o/r/git/refs --field ref=refs/tags/v0.1.0b1\n',
+            'run: gh api repos/o/r/git/refs --raw-field=ref=refs/tags/v0.1.0b1\n',
+        )
+        safe_separated = (
+            'run: git push "https://example.com/repo?x=1&y=2" main && echo --tags\n',
+            'run: git push "https://example.com/repo?x=1&y=2" main && echo "--tags"\n',
+            "run: git push origin 'HEAD:refs/heads/r&d--tags'\n",
+            "run: git push -o 'merge_request.title=Build & tag cleanup' origin main\n",
+            "run: git push origin 'HEAD:refs/heads/r&d/refs/tags-docs'\n",
+            "run: git push -o 'merge_request.title=Build & document refs/tags cleanup' origin main\n",
+            "- {name: push, run: \"git push origin 'HEAD:refs/heads/r&d/refs/tags-docs'\", if: always()}\n",
+            'steps: [{run: "git push origin main", name: "echo --tags"}]\n',
+            'steps: [{run: git push origin main, name: --tags}]\n',
+            "steps: [{run: \"git push origin 'HEAD:refs/heads/r&d/refs/tags-docs'\", name: ok}]\n",
+            "steps: [{run: 'git push origin ''HEAD:refs/heads/r&d/refs/tags-docs''', name: ok}]\n",
+            "steps:\n  - {\n      run: git push origin main,\n      name: --tags\n    }\n",
+            "steps:\n  - {run: git push origin main\n\n      echo --tags}\n",
+            "run: echo '$(git push origin --tags)'\n",
+            "run: echo '`git push origin --tags`'\n",
+            "run: echo 'git push origin --tags'\n",
+            "run: echo 'echo git push origin main $(git push origin --tags)'\n",
+            'run: echo "`git push "origin" main`" && echo --tags\n',
+            "run: echo 'gh api repos/o/r/git/refs/tags'\n",
+            "run: printf '%s\\n' 'git push origin --tags'\n",
+            "run: echo ok # git push origin --tags\n",
+            'run: echo "$(git push origin main)" && echo --tags\n',
+            'run: git push origin $(git remote) main && echo --tags\n',
+            'run: git push origin main & echo --tags\n',
+            'run: git push origin main ; echo --tags\n',
+            'run: git push origin main | grep --tags\n',
+            'run: git push origin main > refs/tags/out.txt\n',
+            'run: git push origin main # --tags\n',
+            'run: git push origin refs/tags/v0.1.0b1:refs/heads/main\n',
+            'run: gh api "repos/o/r?a=1&b=2" && echo refs/tags/v0.1.0b1\n',
+            'run: gh api repos/o/r/issues -f "title=R&D/refs/tags/v1"\n',
+            'run: gh api repos/o/r/issues -f title="document refs/tags cleanup"\n',
+            'run: gh api repos/o/r/issues -F "body=@refs/tags/notes.md"\n',
+            'run: gh api repos/o/r/issues --input refs/tags/payload.json\n',
+        )
+        python_cmd_traps = (
+            'cmd = "git push origin --tags"\n',
+            'cmd = "git push origin \\"--tags\\""\n',
+            'cmd = "git " "push origin --tags"\n',
+            'cmd = "git -C repo tag v1"\n',
+            'cmd = "gh api repos/o/r/git/refs/tags"\n',
+            'cmd = "twine --verbose upload dist/*"\n',
+            'cmd = \'echo "`git push "origin" --tags`"\'\n',
+            'cmd = \'echo "`git push origin "--tags"`"\'\n',
+            'cmd = "sh -c \'echo git push origin main $(git push origin --tags)\'"\n',
+        )
+        wf_text = WORKFLOW.read_text(encoding="utf-8")
+        step7 = wf_text.split("# 7. Human-gated", 1)[1].split("python - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+        step7_ns: dict[str, object] = {}
+        exec(textwrap.dedent(step7.split("\n          for path in sorted(", 1)[0]), step7_ns)
+        step7_scan = step7_ns["_scan_path"]
+        # Preserve Windows executable path backslashes during argument scanning.
+        self.assertEqual(
+            prep._scan_cmd_args(r" C:\Python313\python.exe -m twine --verbose upload dist/*", 0, "", "", False, 0, False)[0],
+            r"C:\Python313\python.exe",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = Path(tmp) / "quoted.yml"
+            py_file = Path(tmp) / "candidate.py"
+            for body in quoted_traps:
+                with self.subTest(trap=body):
+                    yml.write_bytes((READ_ONLY + body).encode("ascii"))
+                    self.refused(prep.E_RELEASE_HUMAN_GATED, prep.scan_human_gate_fence, workflow_paths=[yml])
+                    with self.assertRaises(SystemExit) as step7_exc:
+                        step7_scan(yml, True)
+                    self.assertIn(prep.E_RELEASE_HUMAN_GATED, str(step7_exc.exception))
+            for body in safe_separated:
+                with self.subTest(safe=body):
+                    yml.write_bytes((READ_ONLY + body).encode("ascii"))
+                    self.assertTrue(prep.scan_human_gate_fence(workflow_paths=[yml])["ok"])
+                    step7_scan(yml, True)
+            for src in python_cmd_traps:
+                with self.subTest(py_trap=src):
+                    py_file.write_bytes(src.encode("ascii"))
+                    self.refused(prep.E_RELEASE_HUMAN_GATED, prep.scan_human_gate_fence, release_py_paths=[py_file])
+                    with self.assertRaises(SystemExit) as step7_exc:
+                        step7_scan(py_file, False)
+                    self.assertIn(prep.E_RELEASE_HUMAN_GATED, str(step7_exc.exception))
+
+            # Individual-scanner < 100 ms ceiling and deterministic O(n) scaling across 16/32/64 KiB inputs.
+            diag_chunk = "git push origin main " + ("word " * 47)
+            linear_probes = (
+                ("rep_quoted", "run: git push " + '"a&b;c|d" ' * 6550 + "main\n"),
+                ("git_push_ws", "run: git push origin" + " " * (65536 - 16) + "x\n"),
+                ("gh_api_ws", "run: gh api" + " " * (65536 - 8) + "x\n"),
+                ("gh_ws", "run: gh " + " " * (65536 - 44) + "status\n"),
+                ("esc_quotes", 'run: git push origin "' + r'\"' * 32750 + '"\n'),
+                ("unclosed_esc", 'run: git push origin "' + r'\"' * 32750 + '\n'),
+                ("rep_seps", "run: " + "echo a; " * 8192 + "\n"),
+                ("mpython", "run: python " + "-mpython " * 7280 + "-V\n"),
+                ("flow_map_64k", "{" + ", ".join(f'k{i}: "v{i}"' for i in range(4400)) + "}\n"),
+                ("flow_steps_64k", "steps: [" + ", ".join('{run: "echo ok"}' for _ in range(3850)) + "]\n"),
+                ("diag_unquoted_64k", "run: echo " + (diag_chunk * 256) + "\n"),
+                ("diag_dquoted_64k", 'run: echo "' + (diag_chunk * 256) + '"\n'),
+                ("diag_squoted_64k", "run: echo " + ("'git push origin main' " * 2848) + "\n"),
+                ("diag_gh_api_64k", "run: echo " + (("gh api repos/o/r " + "word " * 48) * 256) + "\n"),
+            )
+            for label, body in linear_probes:
+                with self.subTest(probe=label):
+                    payload = READ_ONLY + body
+                    self.assertGreaterEqual(len(payload), 65536)
+                    yml.write_bytes(payload.encode("ascii"))
+                    for pattern in prep._FORBIDDEN:
+                        self.assertIsNone(pattern.search(payload))
+                    for scanner in (lambda p=yml: prep.scan_human_gate_fence(workflow_paths=[p]),
+                                    lambda p=yml: step7_scan(p, True)):
+                        scanner()
+                        cpu_t, wall_t = [], []
+                        for _ in range(5):
+                            c0, w0 = time.process_time(), time.perf_counter()
+                            scanner()
+                            cpu_t.append(time.process_time() - c0)
+                            wall_t.append(time.perf_counter() - w0)
+                        self.assertLess(min(cpu_t), 0.1)
+                        self.assertLess(min(wall_t), 0.5)
+
+            # Deterministic token-visit and call-count O(n) proof across 16/32/64 KiB overlapping triggers.
+            class _CountMatch:
+                def __init__(self, rx):
+                    self._rx, self.visits = rx, 0
+                def match(self, *args, **kwargs):
+                    self.visits += 1
+                    return self._rx.match(*args, **kwargs)
+
+            for name, target in (("python", prep.__dict__), ("step7", step7_ns)):
+                orig_rx, orig_fn, orig_in = target["_ARG_TOK"], target["_scan_cmd_args"], target["_is_inert"]
+                counts, sq_chars = [], []
+                try:
+                    for kb in (16, 32, 64):
+                        q_chunk = 'git push "origin" main ' + ("word " * 46)
+                        n_chunks = (kb * 1024 - len(READ_ONLY) - 11 + len(q_chunk) - 1) // len(q_chunk)
+                        raw_diag = (READ_ONLY + "run: echo " + (q_chunk * n_chunks) + "\n").encode("ascii")
+                        self.assertGreaterEqual(len(raw_diag), kb * 1024)
+                        yml.write_bytes(raw_diag)
+                        counter, calls = _CountMatch(orig_rx), [0]
+                        target["_ARG_TOK"] = counter
+                        target["_scan_cmd_args"] = lambda *a, _f=orig_fn, _c=calls, **kw: (_c.__setitem__(0, _c[0] + 1), _f(*a, **kw))[1]
+                        target["_scan_path"](yml, True)
+                        self.assertEqual(calls[0], 1, (name, kb))
+                        counts.append(counter.visits)
+                        sq_item = "'git push origin main' "
+                        n_sq = (kb * 1024 - len(READ_ONLY) - 11 + len(sq_item) - 1) // len(sq_item)
+                        raw_sq = (READ_ONLY + "run: echo " + (sq_item * n_sq) + "\n").encode("ascii")
+                        self.assertGreaterEqual(len(raw_sq), kb * 1024)
+                        yml.write_bytes(raw_sq)
+                        ic = [0, 0]
+                        target["_is_inert"] = lambda s, c, q, w, _f=orig_in, _ic=ic: (_ic.__setitem__(0, _ic[0] + 1), _ic.__setitem__(1, _ic[1] + max(0, q - c)), _f(s, c, q, w))[2]
+                        target["_scan_path"](yml, True)
+                        self.assertEqual(ic[0], 1, (name, kb))
+                        sq_chars.append(ic[1])
+                finally:
+                    target["_ARG_TOK"], target["_scan_cmd_args"], target["_is_inert"] = orig_rx, orig_fn, orig_in
+                self.assertLess(counts[1] / counts[0], 2.2, (name, counts))
+                self.assertLess(counts[2] / counts[1], 2.2, (name, counts))
+                self.assertEqual(sq_chars[0], sq_chars[2], (name, sq_chars))
+
 
 if __name__ == "__main__":
     unittest.main()

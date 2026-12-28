@@ -116,17 +116,16 @@ def _deserialize_bundle_envelope(
         pre_prov = persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings, provenance=prov_obj) if prov_obj is not None else None
         pre_plain = persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings)
         pre_hash, post_hash = braw.get("boundary_pre_hash"), braw.get("boundary_post_hash")
-        _need(type(pre_hash) is str and pre_hash in ((pre_prov, pre_plain) if prov_obj is not None else (pre_plain,)), "boundary_pre_hash_mismatch")
-        _need(type(post_hash) is str, "boundary_post_hash_mismatch")
-        modes = [m for m, h in (((prov_obj, pre_prov), (None, pre_plain)) if prov_obj is not None else ((None, pre_plain),)) if h == pre_hash]
-        _need(any((pre_hash if post_map == pre_map else
-                   persist.compute_touched_tree_digest(post_map, all_blobs, dir_listings, provenance=m)) == post_hash
-                  for m in modes), "boundary_post_hash_mismatch")
+        cand = ((prov_obj, pre_prov), (None, pre_plain)) if prov_obj is not None else ((None, pre_plain),)
+        _need(type(pre_hash) is str and any(h == pre_hash for _, h in cand), "boundary_pre_hash_mismatch")
+        _need(type(post_hash) is str and any(
+            (pre_hash if post_map == pre_map else
+             persist.compute_touched_tree_digest(post_map, all_blobs, dir_listings, provenance=m)) == post_hash
+            for m, h in cand if h == pre_hash), "boundary_post_hash_mismatch")
         boundary_blobs = dict(content_blobs)
         if prov_obj is not None:
-            for sha in (*read_pre.values(), *write_pre.values(), *write_post.values()):
-                if sha is not None and sha not in boundary_blobs and sha in all_blobs:
-                    boundary_blobs[sha] = all_blobs[sha]
+            boundary_blobs.update({s: all_blobs[s] for s in (*read_pre.values(), *write_pre.values(), *write_post.values())
+                                   if s is not None and s not in boundary_blobs and s in all_blobs})
         _need(isinstance(raw_steps := zdr.get("steps"), list), "steps_invalid")
         steps: list[ToolStep] = []
         for s in raw_steps:
@@ -163,13 +162,12 @@ def _deserialize_bundle_envelope(
             partial_workspace=True, evidence_provenance=prov_obj,
         )
         _need((rubric_raw := doc.get("rubric")) is None or _parse_rubric(rubric_raw)[1] is None, "stored_rubric_invalid")
-        meta = {
+        return bundle, rubric_raw, {
             "bundle_id": expected_bundle_id, "source": str(doc.get("source", "unknown")),
             "recorded_seq": int(doc.get("recorded_seq", 0)), "recorded_at": float(doc.get("recorded_at", 0.0)),
             "promoted": bool(doc.get("promoted", False)), "promotion_reason": str(doc.get("promotion_reason", "")),
             "size_bytes": len(raw_bytes),
         }
-        return bundle, rubric_raw, meta
     except ValueError:
         raise
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
@@ -177,15 +175,12 @@ def _deserialize_bundle_envelope(
 
 
 def _open_readonly_retry(path: Path, flags: int) -> int:
-    if os.name != "nt":
-        return os.open(os.fspath(path), flags)
-    for attempt in range(5):
-        try:
-            return os.open(os.fspath(path), flags)
-        except PermissionError:
-            if attempt >= 4:
-                raise
-            time.sleep(0.002 * (attempt + 1))
+    if os.name == "nt":
+        for attempt in range(4):
+            try:
+                return os.open(os.fspath(path), flags)
+            except PermissionError:
+                time.sleep(0.002 * (attempt + 1))
     return os.open(os.fspath(path), flags)
 
 
@@ -202,17 +197,22 @@ def _replace_atomic_retry(src: Path, dst: Path, *, latch: TaintLatch | None = No
 
 def _parse_hmac_hex(raw: bytes) -> bytes | None:
     try:
-        hex_text = raw.strip().decode("ascii")
-        return bytes.fromhex(hex_text) if _HEX64_RE.fullmatch(hex_text) else None
+        return bytes.fromhex(h) if _HEX64_RE.fullmatch(h := raw.strip().decode("ascii")) else None
     except (ValueError, UnicodeDecodeError):
         return None
 
 
-def _parse_seq_marker(name: str) -> int:
-    raw = name[5:] if name.startswith(".seq.") else ""
-    if (1 <= len(raw) <= 18) and raw.isascii() and raw.isdigit() and raw[0] != "0":
-        return int(raw)
-    return 0
+def _parse_seq_marker(name: str) -> tuple[int, str]:
+    if not name.startswith(".seq."):
+        return 0, ""
+    parts = name[5:].split(".")
+    raw = parts[0]
+    if len(parts) > 2 or not (1 <= len(raw) <= 18 and raw.isascii() and raw.isdigit() and raw[0] != "0"):
+        return 0, ""
+    if len(parts) == 2:
+        fp = parts[1]
+        return (int(raw), fp) if (len(fp) == 16 and all(c in "0123456789abcdef" for c in fp)) else (0, "")
+    return int(raw), ""
 
 
 def _valid_bundle_name(name: str) -> str | None:
@@ -229,7 +229,6 @@ def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
 def _read_regular_file_bounded_stat(
     path: Path, max_bytes: int, *, _lstat_checked: bool = False,
 ) -> tuple[bytes, tuple[int, int, int, int, int]]:
-    """Open ``path`` without following symlinks and return ``(data, stat_identity)``."""
     if not _lstat_checked and _is_link_or_reparse(path):
         raise ValueError("symlink_refused")
     fd = _open_readonly_retry(path, _READ_FLAGS)
@@ -241,8 +240,7 @@ def _read_regular_file_bounded_stat(
             raise ValueError("bundle_file_too_large")
         chunks, total = [], 0
         while (chunk := os.read(fd, 65536)):
-            total += len(chunk)
-            if total > max_bytes:
+            if (total := total + len(chunk)) > max_bytes:
                 raise ValueError("bundle_file_too_large")
             chunks.append(chunk)
         return b"".join(chunks), _stat_identity(info)
@@ -250,7 +248,7 @@ def _read_regular_file_bounded_stat(
         os.close(fd)
 
 
-def _write_exclusive_synced(path: Path, payload: bytes, latch: TaintLatch) -> None:
+def _write_exclusive_synced(path: Path, payload: bytes, latch: TaintLatch) -> os.stat_result:
     fd = os.open(os.fspath(path), _CREATE_FLAGS, 0o600)
     try:
         try:
@@ -258,6 +256,7 @@ def _write_exclusive_synced(path: Path, payload: bytes, latch: TaintLatch) -> No
             while view:
                 view = view[os.write(fd, view):]
             fsync_or_taint(fd, latch=latch)
+            return os.fstat(fd)
         finally:
             os.close(fd)
     except BaseException:
@@ -281,24 +280,24 @@ def _read_bundle_recorded_seq(path: Path) -> int:
 class FlightBundleStore:
     """Bounded, symlink-safe, HMAC-authenticated ring store for ``<state_dir>/flight/``.
 
-    Trust boundary note: ``.flight_hmac.key`` is stored ``0600`` under ``<state_dir>/flight/``
-    (never exposed via workspace capture) to detect accidental corruption or tampering by
-    processes that cannot read ``flight/``. Processes with full local read+write access inside
-    ``<state_dir>/flight/`` share the daemon's local host trust boundary.
+    ``.flight_hmac.key`` (``0600``, excluded from workspace capture) detects tampering outside
+    the daemon's local ``<state_dir>/flight/`` trust boundary.
     """
 
     def __init__(self, state_dir: Path | None, *, budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES) -> None:
         if type(budget_bytes) is not int or not (MIN_FLIGHT_BUDGET_BYTES <= budget_bytes <= MAX_FLIGHT_BUDGET_BYTES):
             raise ValueError(f"budget_bytes must be an int in [{MIN_FLIGHT_BUDGET_BYTES}, {MAX_FLIGHT_BUDGET_BYTES}]")
-        self._state_dir = state_dir
-        self._budget_bytes = budget_bytes
+        self._state_dir, self._budget_bytes = state_dir, budget_bytes
         self._flight_dir = (state_dir / FLIGHT_SUBDIR) if state_dir is not None else None
-        self._bundles_dir = (self._flight_dir / BUNDLES_SUBDIR) if self._flight_dir is not None else None
-        self._key_path = (self._flight_dir / HMAC_KEY_FILENAME) if self._flight_dir is not None else None
+        self._bundles_dir, self._key_path = (
+            (self._flight_dir / BUNDLES_SUBDIR, self._flight_dir / HMAC_KEY_FILENAME)
+            if self._flight_dir is not None else (None, None)
+        )
         self._hmac_key: bytes | None = None if self._flight_dir is not None else os.urandom(32)
         self._evicted_count = self._seq_counter = self._seq_marker_val = 0
-        # bundle_id -> (gen, recorded_seq | None, mtime_ns, size_bytes)
-        self._index: dict[str, tuple[int, int | None, int, int]] = {}
+        self._seq_marker_names: set[str] = set()
+        # bundle_id -> (gen, recorded_seq | None, mtime_ns, size_bytes, ino)
+        self._index: dict[str, tuple[int, int | None, int, int, int]] = {}
         self._tracked_bytes: int | None = None
         self._verified_dirs: dict[Path, tuple[int, int, int]] = {}
         self._indexed = self._seq_seeded = self._swept_temps = self._prefetch_started = self._closed = False
@@ -323,12 +322,11 @@ class FlightBundleStore:
     def next_seq(self) -> int:
         with self._io_lock:
             if not self._seq_seeded:
-                self._seq_seeded = True
-                if self._is_valid_dir(self._flight_dir):
-                    has_bdir = self._bundles_dir is not None and self._is_valid_dir(self._bundles_dir)
-                    _bytes, fresh = self._apply_flight_meta_locked(empty_bundles=not has_bdir)
-                    if has_bdir and not fresh:
-                        self._seq_counter = max(self._seq_counter, self._max_recorded_seq_from_bundles_locked())
+                if not self._indexed:
+                    self.seed_from_disk()
+                if not self._seq_seeded:
+                    self._seq_counter = max(self._seq_counter, self._max_recorded_seq_from_bundles_locked())
+                    self._seq_seeded = True
             self._seq_counter += 1
             return self._seq_counter
 
@@ -343,12 +341,10 @@ class FlightBundleStore:
         except FileNotFoundError:
             self._verified_dirs.pop(folder, None)
             return False
-        if self._stat_is_link_or_reparse(info):
+        if self._stat_is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
             self._verified_dirs.pop(folder, None)
-            raise PermissionError(f"refused symlink at {folder}")
-        if not stat.S_ISDIR(info.st_mode):
-            self._verified_dirs.pop(folder, None)
-            raise NotADirectoryError(f"expected directory at {folder}")
+            raise (PermissionError(f"refused symlink at {folder}") if self._stat_is_link_or_reparse(info)
+                   else NotADirectoryError(f"expected directory at {folder}"))
         self._verified_dirs[folder] = (info.st_dev, info.st_ino, info.st_mode)
         return True
 
@@ -373,12 +369,7 @@ class FlightBundleStore:
     def _is_valid_dir(self, folder: Path | None) -> bool:
         if folder is None:
             return False
-        try:
-            info = os.lstat(folder)
-            if self._stat_is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
-                self._verified_dirs.pop(folder, None)
-                return False
-        except OSError:
+        if (info := self._lstat_kind(folder, stat.S_ISDIR)) is None:
             self._verified_dirs.pop(folder, None)
             return False
         self._verified_dirs[folder] = (info.st_dev, info.st_ino, info.st_mode)
@@ -389,30 +380,23 @@ class FlightBundleStore:
             raise RuntimeError("flight store has no state_dir")
         if not self._is_valid_dir(self._state_dir):
             raise OSError(errno.ENOENT, "state_dir unavailable")
-        if not self._check_dir_not_link(self._flight_dir):
-            os.mkdir(self._flight_dir, 0o700)
-            self._check_dir_not_link(self._flight_dir)
-        if not self._check_dir_not_link(self._bundles_dir):
-            os.mkdir(self._bundles_dir, 0o700)
-            self._check_dir_not_link(self._bundles_dir)
-            self._swept_temps = True
-        elif _sweep_temps and not self._swept_temps:
+        for folder in (self._flight_dir, self._bundles_dir):
+            if not self._check_dir_not_link(folder):
+                os.mkdir(folder, 0o700)
+                self._check_dir_not_link(folder)
+                if folder is self._bundles_dir:
+                    self._swept_temps = True
+        if _sweep_temps and not self._swept_temps:
             self._sweep_stale_temps(self._bundles_dir)
             self._swept_temps = True
         return self._bundles_dir
 
     def start_hmac_prefetch(self) -> bool:
         """Prefetch an already-existing ``.flight_hmac.key`` on a daemon thread (zero eager creation)."""
-        key_path, flight_dir = self._key_path, self._flight_dir
-        if key_path is None or flight_dir is None or self._hmac_key is not None:
-            return False
-        try:
-            finfo = os.lstat(flight_dir)
-            if self._stat_is_link_or_reparse(finfo) or not stat.S_ISDIR(finfo.st_mode):
-                return False
-        except OSError:
-            return False
-        if (info := self._lstat_reg(key_path)) is None or info.st_size > 128:
+        key_path = self._key_path
+        if (key_path is None or self._hmac_key is not None
+                or self._lstat_kind(self._flight_dir, stat.S_ISDIR) is None
+                or (info := self._lstat_reg(key_path)) is None or info.st_size > 128):
             return False
         with self._prefetch_lock:
             if self._closed or self._hmac_key is not None or self._prefetch_started:
@@ -420,8 +404,7 @@ class FlightBundleStore:
             cancel_ev, done_ev = threading.Event(), threading.Event()
             thread = threading.Thread(
                 target=self._run_hmac_prefetch, args=(key_path, cancel_ev, done_ev),
-                name="workspace-flight-key-prefetch", daemon=True,
-            )
+                name="workspace-flight-key-prefetch", daemon=True)
             self._prefetch_started = True
             self._prefetch_cancel, self._prefetch_done, self._prefetch_thread = cancel_ev, done_ev, thread
             try:
@@ -456,10 +439,10 @@ class FlightBundleStore:
             self._prefetch_result, thread = None, self._prefetch_thread
         if thread is not None and thread.ident is not None and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, float(timeout_s)))
-        if thread is not None and not thread.is_alive():
-            with self._prefetch_lock:
-                if self._prefetch_thread is thread:
-                    self._prefetch_thread = None
+            if not thread.is_alive():
+                with self._prefetch_lock:
+                    if self._prefetch_thread is thread:
+                        self._prefetch_thread = None
 
     def read_hmac_key(self) -> bytes | None:
         if (cached := self._hmac_key) is not None:
@@ -485,8 +468,7 @@ class FlightBundleStore:
                 key = _parse_hmac_hex(_read_regular_file_bounded_stat(self._key_path, 128, _lstat_checked=True)[0])
             except (OSError, ValueError):
                 return None
-            if key is not None:
-                self._hmac_key = key
+            self._hmac_key = key
             return key
 
     def get_or_create_hmac_key(self) -> bytes:
@@ -522,40 +504,49 @@ class FlightBundleStore:
         return (stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
                 or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT))
 
-    def _lstat_reg(self, path: Path) -> os.stat_result | None:
+    def _lstat_kind(self, path: Path | None, check) -> os.stat_result | None:
+        if path is None:
+            return None
         try:
             info = os.lstat(path)
         except OSError:
             return None
-        return None if (self._stat_is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode)) else info
+        return None if (self._stat_is_link_or_reparse(info) or not check(info.st_mode)) else info
 
-    def _scan_flight_meta(self, folder: Path | None) -> tuple[int, int, int]:
+    def _lstat_reg(self, path: Path) -> os.stat_result | None:
+        return self._lstat_kind(path, stat.S_ISREG)
+
+    def _bundles_fingerprint_locked(self) -> str:
+        raw = "\n".join(f"{b}:{e[3]}:{e[2]}:{e[4]}" for b, e in sorted(self._index.items()))
+        return hashlib.sha256(raw.encode("ascii")).hexdigest()[:16]
+
+    def _scan_flight_meta(self, folder: Path | None) -> tuple[int, int, set[str], set[str]]:
         if folder is None:
-            return 0, 0, 0
-        total = best_seq = best_mtime = 0
+            return 0, 0, set(), set()
+        total, best_seq, best_fps, marker_names = 0, 0, set(), set()
         try:
             for entry, info in self._iter_regular_entries(folder):
                 if info.st_size > 0:
                     total += info.st_size
-                if (seq := _parse_seq_marker(entry.name)) > 0:
-                    mtime = int(info.st_mtime_ns)
-                    if seq > best_seq or (seq == best_seq and mtime > best_mtime):
-                        best_seq, best_mtime = seq, mtime
+                seq, fp = _parse_seq_marker(entry.name)
+                if seq > 0:
+                    marker_names.add(entry.name)
+                    if seq > best_seq:
+                        best_seq, best_fps = seq, ({fp} if fp else set())
+                    elif seq == best_seq and fp:
+                        best_fps.add(fp)
         except OSError:
-            return 0, 0, 0
-        return total, best_seq, best_mtime
+            return 0, 0, set(), set()
+        return total, best_seq, best_fps, marker_names
 
-    def _apply_flight_meta_locked(self, *, empty_bundles: bool = False) -> tuple[int, bool]:
-        flight_bytes, marker_seq, marker_mtime = self._scan_flight_meta(self._flight_dir)
+    def _apply_flight_meta_locked(self, *, empty_bundles: bool = False) -> int:
+        flight_bytes, marker_seq, marker_fps, marker_names = self._scan_flight_meta(self._flight_dir)
         self._seq_marker_val = max(self._seq_marker_val, marker_seq)
+        self._seq_marker_names.update(marker_names)
         self._seq_counter = max(self._seq_counter, marker_seq)
-        fresh = empty_bundles
-        if not fresh and marker_seq > 0 and self._bundles_dir is not None:
-            with contextlib.suppress(OSError):
-                fresh = marker_mtime >= int(os.lstat(self._bundles_dir).st_mtime_ns)
-        if fresh:
+        if empty_bundles or (marker_seq > 0 and self._bundles_fingerprint_locked() in marker_fps):
             self._seq_seeded = True
-        return flight_bytes, fresh
+        return flight_bytes
 
     def _max_recorded_seq_from_bundles_locked(self) -> int:
         if self._bundles_dir is None:
@@ -569,27 +560,31 @@ class FlightBundleStore:
                 max_seq = max(max_seq, seq)
                 cur = self._index.get(valid)
                 if cur is not None and cur[0] == 0 and cur[1] is None:
-                    self._index[valid] = (0, seq, cur[2], max(0, int(info.st_size)))
+                    self._index[valid] = (0, seq, cur[2], max(0, int(info.st_size)), cur[4])
         return max_seq
 
     def _persist_seq_marker(self, seq: int) -> None:
-        if self._flight_dir is None or seq <= 0 or seq < self._seq_marker_val:
+        if self._flight_dir is None:
             return
-        target = self._flight_dir / f".seq.{seq}"
+        if not self._seq_seeded:
+            self._seq_counter = max(self._seq_counter, self._max_recorded_seq_from_bundles_locked())
+            self._seq_seeded = True
+        if (high := max(seq, self._seq_counter, self._seq_marker_val)) <= 0:
+            return
+        new_name = f".seq.{high}.{self._bundles_fingerprint_locked()}"
+        target = self._flight_dir / new_name
         try:
             os.close(os.open(os.fspath(target), _CREATE_FLAGS, 0o600))
         except FileExistsError:
             if self._lstat_reg(target) is None:
                 return
-            with contextlib.suppress(OSError):
-                os.utime(target, None)
         except OSError:
             return
-        old = self._seq_marker_val
-        if old > 0 and old != seq and self._lstat_reg(old_path := self._flight_dir / f".seq.{old}") is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(old_path)
-        self._seq_marker_val = seq
+        for old_name in list(self._seq_marker_names):
+            if old_name != new_name and self._lstat_reg(old_path := self._flight_dir / old_name) is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(old_path)
+        self._seq_marker_val, self._seq_marker_names = high, {new_name}
 
     def total_flight_bytes(self, *, _dirs_verified: bool = False) -> int:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
@@ -607,32 +602,35 @@ class FlightBundleStore:
         """Zero-open stat scan of existing bundles to seed eviction index and tracked bytes."""
         with self._io_lock:
             self._index.clear()
-            self._tracked_bytes, self._indexed = None, True
-            if self._bundles_dir is None or (
-                not _dirs_verified and (not self._is_valid_dir(self._flight_dir) or not self._is_valid_dir(self._bundles_dir))
-            ):
-                self.total_flight_bytes()
+            self._seq_marker_names.clear()
+            self._tracked_bytes, self._indexed, self._seq_seeded = None, True, False
+            flight_ok = self._flight_dir is not None and (_dirs_verified or self._is_valid_dir(self._flight_dir))
+            if self._bundles_dir is None or not flight_ok or (not _dirs_verified and not self._is_valid_dir(self._bundles_dir)):
+                self._tracked_bytes = self._apply_flight_meta_locked(empty_bundles=True) if flight_ok else 0
+                self._seq_seeded = True
                 return
-            bundles_bytes = 0
+            bundles_bytes, saw_tmp, is_nt = 0, False, os.name == "nt"
             try:
                 for entry, info in self._iter_regular_entries(self._bundles_dir):
                     fname = entry.name
-                    if _sweep_temps and fname.startswith(".") and fname.endswith(".tmp"):
-                        try:
-                            os.unlink(entry.path)
-                            continue
-                        except OSError:
-                            pass
+                    if fname.startswith(".") and fname.endswith(".tmp"):
+                        if _sweep_temps:
+                            try:
+                                os.unlink(entry.path)
+                                continue
+                            except OSError:
+                                pass
+                        saw_tmp = True
                     sz = max(0, int(info.st_size))
                     bundles_bytes += sz
                     if (valid := _valid_bundle_name(fname)) is not None:
-                        self._index[valid] = (0, None, int(info.st_mtime_ns), sz)
+                        self._index[valid] = (0, None, int(info.st_mtime_ns), sz, 0 if is_nt else int(info.st_ino))
             except OSError:
                 self._index.clear()
                 return
-            if _sweep_temps:
+            if _sweep_temps or not saw_tmp:
                 self._swept_temps = True
-            self._tracked_bytes = self._apply_flight_meta_locked(empty_bundles=not self._index)[0] + bundles_bytes
+            self._tracked_bytes = self._apply_flight_meta_locked(empty_bundles=not self._index) + bundles_bytes
 
     def bundle_count(self) -> int:
         with self._io_lock:
@@ -649,17 +647,18 @@ class FlightBundleStore:
             return [], 0
         evictable: list[tuple[int, int, int, str, Path, int]] = []
         evictable_bytes = 0
-        for old_id, (gen, old_seq, old_mtime, _cached_sz) in list(self._index.items()):
+        for old_id, (gen, old_seq, old_mtime, _cached_sz, old_ino) in list(self._index.items()):
             if old_id == exclude_id:
                 continue
             old_path = self._bundles_dir / f"{old_id}.json"
             if (old_info := self._lstat_reg(old_path)) is None:
                 self._index.pop(old_id, None)
                 continue
-            old_sz = max(0, int(old_info.st_size))
+            old_sz, old_mtime = max(0, int(old_info.st_size)), int(old_info.st_mtime_ns)
             if old_seq is None:
                 old_seq = _read_bundle_recorded_seq(old_path)
-                self._index[old_id] = (gen, old_seq, old_mtime, old_sz)
+                self._seq_counter = max(self._seq_counter, old_seq)
+                self._index[old_id] = (gen, old_seq, old_mtime, old_sz, old_ino)
             evictable.append((gen, old_seq, old_mtime, old_id, old_path, old_sz))
             evictable_bytes += old_sz
         evictable.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
@@ -693,6 +692,8 @@ class FlightBundleStore:
             if used + need <= self._budget_bytes:
                 return 0
             self._tracked_bytes, evicted_now = self._evict_candidates(self._collect_evictable()[0], used, need, on_evict)
+            if evicted_now > 0:
+                self._persist_seq_marker(self._seq_counter)
             return evicted_now
 
     def write_bundle(self, bundle_id: str, payload: bytes, *, recorded_seq: int, on_evict=None) -> tuple[bool, str, int]:
@@ -700,10 +701,8 @@ class FlightBundleStore:
         with self._io_lock:
             self._taint_latch.check_writable()
             new_size = len(payload)
-            if new_size > MAX_BUNDLE_FILE_BYTES:
-                return False, "bundle_exceeds_max_file_bytes", 0
-            if new_size > self._budget_bytes:
-                return False, "bundle_exceeds_budget", 0
+            if new_size > MAX_BUNDLE_FILE_BYTES or new_size > self._budget_bytes:
+                return False, ("bundle_exceeds_max_file_bytes" if new_size > MAX_BUNDLE_FILE_BYTES else "bundle_exceeds_budget"), 0
             was_indexed = self._indexed
             bundles_dir = self.ensure_dirs(_sweep_temps=was_indexed)
             if not was_indexed:
@@ -719,6 +718,8 @@ class FlightBundleStore:
                 if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                     return False, "bundle_target_refused", 0
                 existing_size = max(0, target_info.st_size)
+                if not self._seq_seeded:
+                    self._seq_counter = max(self._seq_counter, _read_bundle_recorded_seq(target))
             total_used = self._tracked_bytes if (not was_indexed and self._tracked_bytes is not None) else self.total_flight_bytes(_dirs_verified=True)
             used, evicted_now = max(0, total_used - existing_size), 0
             if used + new_size > self._budget_bytes:
@@ -730,14 +731,14 @@ class FlightBundleStore:
                     return False, "flight_ring_budget_exhausted", evicted_now
             tmp_path = bundles_dir / f".{bundle_id}.{os.urandom(6).hex()}.tmp"
             try:
-                _write_exclusive_synced(tmp_path, payload, self._taint_latch)
+                written_info = _write_exclusive_synced(tmp_path, payload, self._taint_latch)
                 _replace_atomic_retry(tmp_path, target, latch=self._taint_latch)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
                 raise
             seq_val = int(recorded_seq)
-            self._index[bundle_id] = (1, seq_val, time.time_ns(), new_size)
+            self._index[bundle_id] = (1, seq_val, int(written_info.st_mtime_ns), new_size, 0 if os.name == "nt" else int(written_info.st_ino))
             self._tracked_bytes = used + new_size
             self._seq_counter = max(self._seq_counter, seq_val)
             self._persist_seq_marker(seq_val)
@@ -755,9 +756,8 @@ class FlightBundleStore:
         import hmac
 
         with self._io_lock:
-            if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
-                return []
-            if (hmac_key := self.read_hmac_key()) is None:
+            if (self._bundles_dir is None or not os.path.isdir(self._bundles_dir)
+                    or _is_link_or_reparse(self._bundles_dir) or (hmac_key := self.read_hmac_key()) is None):
                 return []
             try:
                 names = os.listdir(self._bundles_dir)
@@ -770,30 +770,27 @@ class FlightBundleStore:
                 try:
                     raw = _read_regular_file_bounded(self._bundles_dir / fname, MAX_BUNDLE_FILE_BYTES)
                     doc = json.loads(raw.decode("ascii"))
-                    stored_mac = doc.get("envelope_hmac") if isinstance(doc, dict) else None
                     if (not isinstance(doc, dict) or doc.get("envelope_schema") != FLIGHT_ENVELOPE_SCHEMA
-                            or type(stored_mac) is not str or not _HEX64_RE.fullmatch(stored_mac)
-                            or doc.get("bundle_id") != valid):
+                            or doc.get("bundle_id") != valid or type(stored_mac := doc.get("envelope_hmac")) is not str
+                            or not _HEX64_RE.fullmatch(stored_mac)):
                         continue
-                    body = {k: v for k, v in doc.items() if k != "envelope_hmac"}
                     zdr = doc.get("bundle")
-                    if (not hmac.compare_digest(_compute_envelope_hmac(hmac_key, body), stored_mac)
+                    if (not hmac.compare_digest(_compute_envelope_hmac(hmac_key, {k: v for k, v in doc.items() if k != "envelope_hmac"}), stored_mac)
                             or not isinstance(zdr, dict) or zdr.get("schema") != BUNDLE_SCHEMA):
                         continue
                     outcome, braw, steps = zdr.get("outcome"), zdr.get("boundary"), zdr.get("steps")
-                    read_set, write_set = (braw.get("read_set", []), braw.get("write_set", [])) if isinstance(braw, dict) else (None, None)
                     if (outcome not in _VALID_OUTCOMES or not isinstance(braw, dict) or not isinstance(steps, list)
-                            or not isinstance(read_set, list) or not isinstance(write_set, list)):
+                            or not isinstance(read_set := braw.get("read_set", []), list)
+                            or not isinstance(write_set := braw.get("write_set", []), list)):
                         continue
                     summaries.append({
                         "bundle_id": valid, "run_id": str(zdr.get("run_id", valid)), "outcome": outcome,
                         "hard_task": bool(zdr.get("hard_task", False)), "source": str(doc.get("source", "unknown")),
-                        "step_count": len(steps), "touched_paths": sorted({str(p) for p in read_set} | {str(p) for p in write_set}),
+                        "step_count": len(steps), "touched_paths": sorted({str(p) for p in (*read_set, *write_set)}),
                         "pre_state_hash": str(braw.get("pre_state_hash", "")), "post_state_hash": str(braw.get("post_state_hash", "")),
                         "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")), "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
                         "size_bytes": len(raw), "promoted": bool(doc.get("promoted", False)),
                     })
                 except (OSError, ValueError, UnicodeDecodeError, TypeError, KeyError, RecursionError):
                     continue
-            summaries.sort(key=lambda row: row["bundle_id"])
-            return summaries
+            return sorted(summaries, key=lambda row: row["bundle_id"])

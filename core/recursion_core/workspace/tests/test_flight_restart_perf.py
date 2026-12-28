@@ -7,8 +7,11 @@ Verifies:
 * Eviction order across service restarts preserves true stored ``recorded_seq`` ordering
   under equal mtimes and backward clock steps (-1h), lazily parsing disk-seeded entries
   only on budget pressure while keeping cold restarts zero-open.
-* ``next_seq()`` stays strictly monotonic across restarts both with the 0-byte sequence
-  marker (0 bundle opens) and on legacy pre-marker or post-crash stale-marker directories.
+* ``next_seq()`` stays strictly monotonic across restarts with a clock-independent
+  0-byte ``.seq.<N>.<fp16>`` directory-state fingerprint marker (0 bundle opens on hit),
+  falls back to envelope scanning on legacy/pre-marker or post-crash stale-marker
+  directories even under backward clock steps (-1h) or equal timestamps, and refreshes
+  the marker after ``evict_to_fit()`` so post-eviction restarts stay zero-open.
 * Fail-closed ``.flight_hmac.key`` background prefetch performs zero eager creation on fresh
   state dirs, consumes verified prefetches with 0 foreground ``open()`` calls, does not hold
   ``_io_lock`` across prefetch wait, and discards stale prefetches on rotation, overwrite,
@@ -48,6 +51,22 @@ def _live_prefetch_threads() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name == "workspace-flight-key-prefetch" and t.is_alive()]
 
 
+def _seq_markers(flight_dir: pathlib.Path) -> list[str]:
+    return sorted(p.name for p in flight_dir.iterdir() if p.name.startswith(".seq."))
+
+
+def _assert_single_fp_marker(tc: unittest.TestCase, flight_dir: pathlib.Path, expected_seq: int) -> str:
+    markers = _seq_markers(flight_dir)
+    tc.assertEqual(len(markers), 1, f"expected single seq marker, got {markers}")
+    prefix = f".seq.{expected_seq}."
+    tc.assertTrue(markers[0].startswith(prefix), markers)
+    fp = markers[0][len(prefix):]
+    tc.assertEqual(len(fp), 16, markers)
+    tc.assertTrue(all(c in "0123456789abcdef" for c in fp), markers)
+    tc.assertEqual(os.lstat(flight_dir / markers[0]).st_size, 0)
+    return markers[0]
+
+
 class FlightRestartPerfTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -65,7 +84,7 @@ class FlightRestartPerfTests(unittest.TestCase):
                 self.assertTrue(ok, reason)
 
             assert warm.bundles_dir is not None and warm.flight_dir is not None
-            self.assertTrue((warm.flight_dir / ".seq.29").is_file())
+            m29 = _assert_single_fp_marker(self, warm.flight_dir, 29)
             # Plant non-bundle regular files, invalid IDs, subdir, orphan .tmp, and a symlink/junction.
             (warm.bundles_dir / "external.bin").write_bytes(b"E" * 333)
             (warm.bundles_dir / ".hidden.json").write_bytes(b"{}\n")
@@ -90,9 +109,6 @@ class FlightRestartPerfTests(unittest.TestCase):
                         capture_output=True, check=False,
                     )
                     link_created = res.returncode == 0
-
-            # Refresh marker mtime after planting test fixture files into bundles/.
-            os.utime(warm.flight_dir / ".seq.29", None)
 
             # 1. Cold seed_from_disk(): ZERO os.open / builtins.open calls across 20 bundles!
             cold = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
@@ -128,12 +144,13 @@ class FlightRestartPerfTests(unittest.TestCase):
             self.assertEqual(scandir_paths.count(bdir_norm), 1, scandir_paths)
             self.assertEqual(scandir_paths.count(fdir_norm), 1, scandir_paths)
 
-            # All 20 pre-existing bundles indexed as (gen=0, seq=None, mtime_ns, size); invalid entries excluded.
+            # All 20 pre-existing bundles indexed as (gen=0, seq=None, mtime_ns, size, ino); invalid entries excluded.
             self.assertEqual(set(cold._index.keys()), {f"pre-{idx:03d}" for idx in range(20)})
+            is_nt = os.name == "nt"
             for idx in range(20):
                 bid = f"pre-{idx:03d}"
                 st = os.lstat(warm.bundles_dir / f"{bid}.json")
-                self.assertEqual(cold._index[bid], (0, None, int(st.st_mtime_ns), int(st.st_size)))
+                self.assertEqual(cold._index[bid], (0, None, int(st.st_mtime_ns), int(st.st_size), 0 if is_nt else int(st.st_ino)))
             for skipped in ("external", ".hidden", "bad..id", "subdir"):
                 self.assertNotIn(skipped, cold._index)
             if link_created:
@@ -141,25 +158,38 @@ class FlightRestartPerfTests(unittest.TestCase):
             self.assertTrue(orphan_tmp.is_file())
             self.assertEqual(cold._tracked_bytes, cold.total_flight_bytes())
 
-            # 2. Cold next_seq() + write_bundle() on brand-new store: 0 bundle opens, monotonic seq=30,
-            #    single bundles scandir, and orphan .tmp swept in the same walk!
-            cold_writer = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
-            self.addCleanup(cold_writer.close)
+            # 2a. Direct cold write_bundle() on brand-new store: single bundles scandir,
+            #     0 pre-existing bundle opens, orphan .tmp swept in the same walk, marker updated!
+            cold_direct = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+            self.addCleanup(cold_direct.close)
             os_opens.clear()
             scandir_paths.clear()
             with (
                 mock.patch.object(os, "open", side_effect=_track_os_open),
                 mock.patch.object(os, "scandir", side_effect=_track_scandir),
             ):
-                seq = cold_writer.next_seq()
-                self.assertEqual(seq, 30)
-                ok_w, reason_w, _ev_w = cold_writer.write_bundle("post-001", b'{"recorded_seq":30}\n', recorded_seq=seq)
-            self.assertTrue(ok_w, reason_w)
+                ok_d, reason_d, _ev_d = cold_direct.write_bundle("post-001", b'{"recorded_seq":30}\n', recorded_seq=30)
+            self.assertTrue(ok_d, reason_d)
             self.assertFalse(orphan_tmp.exists(), "cold write_bundle must sweep stale .tmp files")
-            self.assertTrue((warm.flight_dir / ".seq.30").is_file())
-            self.assertFalse((warm.flight_dir / ".seq.29").exists())
+            m30 = _assert_single_fp_marker(self, warm.flight_dir, 30)
+            self.assertNotEqual(m30, m29)
+            self.assertFalse((warm.flight_dir / m29).exists())
             self.assertEqual(scandir_paths.count(bdir_norm), 1, f"duplicate bundles scandir: {scandir_paths}")
-            # Zero pre-existing bundles/*.json opened!
+            bundle_opens = [p for p in os_opens if os.path.normcase(os.path.dirname(p)) == bdir_norm and p.endswith(".json")]
+            self.assertEqual(bundle_opens, [], f"unexpected pre-existing bundle opens: {bundle_opens}")
+            self.assertEqual(cold_direct._tracked_bytes, cold_direct.total_flight_bytes())
+
+            # 2b. Cold next_seq() + write_bundle() on brand-new store: 0 pre-existing bundle opens and monotonic seq=31!
+            cold_writer = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+            self.addCleanup(cold_writer.close)
+            os_opens.clear()
+            with mock.patch.object(os, "open", side_effect=_track_os_open):
+                seq = cold_writer.next_seq()
+                self.assertEqual(seq, 31)
+                ok_w, reason_w, _ev_w = cold_writer.write_bundle("post-002", b'{"recorded_seq":31}\n', recorded_seq=seq)
+            self.assertTrue(ok_w, reason_w)
+            _assert_single_fp_marker(self, warm.flight_dir, 31)
+            self.assertFalse((warm.flight_dir / m30).exists())
             bundle_opens = [p for p in os_opens if os.path.normcase(os.path.dirname(p)) == bdir_norm and p.endswith(".json")]
             self.assertEqual(bundle_opens, [], f"unexpected pre-existing bundle opens: {bundle_opens}")
             self.assertEqual(cold_writer._tracked_bytes, cold_writer.total_flight_bytes())
@@ -248,10 +278,9 @@ class FlightRestartPerfTests(unittest.TestCase):
                 ok, reason, _ = warm.write_bundle(bid, f'{{"recorded_seq":{idx}}}\n'.encode("ascii"), recorded_seq=idx)
                 self.assertTrue(ok, reason)
             assert warm.flight_dir is not None and warm.bundles_dir is not None
-            marker = warm.flight_dir / ".seq.3"
-            self.assertTrue(marker.is_file())
+            marker3 = _assert_single_fp_marker(self, warm.flight_dir, 3)
 
-            # 1. Modern marker path: next_seq() returns 4 with ZERO bundle opens!
+            # 1. Matching .seq.<N>.<fp16> marker: next_seq() returns 4 with ZERO file opens!
             modern = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(modern.close)
             with mock.patch.object(os, "open", side_effect=AssertionError("modern next_seq must not open files")):
@@ -259,7 +288,7 @@ class FlightRestartPerfTests(unittest.TestCase):
 
             # 2. Legacy pre-marker directory (no .seq.*): seed_from_disk() still does 0 opens,
             #    and next_seq() falls back to scanning bundles/*.json and returns 4!
-            os.unlink(marker)
+            os.unlink(warm.flight_dir / marker3)
             legacy = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(legacy.close)
             with mock.patch.object(os, "open", side_effect=AssertionError("seed_from_disk must stay zero-open on legacy dir")):
@@ -267,7 +296,7 @@ class FlightRestartPerfTests(unittest.TestCase):
             self.assertEqual(legacy.next_seq(), 4)
             ok4, reason4, _ = legacy.write_bundle("post-4", b'{"recorded_seq":4}\n', recorded_seq=4)
             self.assertTrue(ok4, reason4)
-            self.assertTrue((warm.flight_dir / ".seq.4").is_file())
+            marker4 = _assert_single_fp_marker(self, warm.flight_dir, 4)
 
             # After migration, subsequent restart next_seq() is zero-open again and returns 5!
             migrated = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
@@ -275,12 +304,85 @@ class FlightRestartPerfTests(unittest.TestCase):
             with mock.patch.object(os, "open", side_effect=AssertionError("migrated dir must not open files")):
                 self.assertEqual(migrated.next_seq(), 5)
 
-            # 3. Post-crash stale marker (bundle written after marker without updating .seq.*):
-            #    bundles_dir mtime > marker mtime triggers fallback scan -> returns 6!
-            m4 = warm.flight_dir / ".seq.4"
-            old_ns = os.lstat(m4).st_mtime_ns - 10_000_000_000
-            os.utime(m4, ns=(old_ns, old_ns))
-            (warm.bundles_dir / "post-5.json").write_bytes(b'{"recorded_seq":5}\n')
+            # 3. evict_to_fit() refreshes .seq.<high>.<new_fp> so post-eviction restart stays zero-open!
+            key_sz = os.lstat(warm.flight_dir / flight_schema.HMAC_KEY_FILENAME).st_size
+            evictor = flight_store.FlightBundleStore(state_dir, budget_bytes=max(flight_schema.MIN_FLIGHT_BUDGET_BYTES, key_sz + 64))
+            self.addCleanup(evictor.close)
+            evicted = evictor.evict_to_fit(evictor.budget_bytes - key_sz - 30)
+            self.assertGreater(evicted, 0)
+            marker4_post_evict = _assert_single_fp_marker(self, warm.flight_dir, 4)
+            self.assertNotEqual(marker4_post_evict, marker4)
+            post_evict = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+            self.addCleanup(post_evict.close)
+            with mock.patch.object(os, "open", side_effect=AssertionError("post-evict next_seq must not open files")):
+                self.assertEqual(post_evict.next_seq(), 5)
+
+    def test_seq_marker_recovers_after_crash_under_backward_clock_and_equal_mtime(self) -> None:
+        """Crash after os.replace before marker update recovers exact next_seq regardless of mtime."""
+        for clock_mode in ("backward_1h", "equal_mtime"):
+            for marker_style in ("legacy_no_fp", "modern_fp", "simulated_crash_hook"):
+                with self.subTest(clock_mode=clock_mode, marker_style=marker_style):
+                    with tempfile.TemporaryDirectory(prefix="flight-seq-crash-") as tmp:
+                        state_dir = pathlib.Path(tmp)
+                        warm = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+                        self.addCleanup(warm.close)
+                        warm.get_or_create_hmac_key()
+                        ok1, reason1, _ = warm.write_bundle("b-1", b'{"recorded_seq":1}\n', recorded_seq=1)
+                        self.assertTrue(ok1, reason1)
+                        assert warm.flight_dir is not None and warm.bundles_dir is not None
+                        m1 = _assert_single_fp_marker(self, warm.flight_dir, 1)
+
+                        if marker_style == "legacy_no_fp":
+                            os.unlink(warm.flight_dir / m1)
+                            marker_path = warm.flight_dir / ".seq.1"
+                            marker_path.write_bytes(b"")
+                            (warm.bundles_dir / "b-2.json").write_bytes(b'{"recorded_seq":2}\n')
+                        elif marker_style == "modern_fp":
+                            marker_path = warm.flight_dir / m1
+                            (warm.bundles_dir / "b-2.json").write_bytes(b'{"recorded_seq":2}\n')
+                        else:
+                            marker_path = warm.flight_dir / m1
+                            with mock.patch.object(warm, "_persist_seq_marker", side_effect=InterruptedError("crash")):
+                                with self.assertRaises(InterruptedError):
+                                    warm.write_bundle("b-2", b'{"recorded_seq":2}\n', recorded_seq=2)
+                            self.assertTrue((warm.bundles_dir / "b-2.json").is_file())
+
+                        # Step bundles/ mtime -1h backward (or equal) relative to marker mtime.
+                        marker_ns = os.lstat(marker_path).st_mtime_ns
+                        dir_ns = (marker_ns - 3_600_000_000_000) if clock_mode == "backward_1h" else marker_ns
+                        os.utime(warm.bundles_dir, ns=(dir_ns, dir_ns))
+
+                        # Restarted store MUST detect fingerprint mismatch and return 3 (NOT 2)!
+                        restarted = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+                        self.addCleanup(restarted.close)
+                        self.assertEqual(restarted.next_seq(), 3)
+
+                        # Direct write_bundle() without prior next_seq() on stale-marker dir must also
+                        # scan before certifying a new marker so sequence never regresses to 1!
+                        direct = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+                        self.addCleanup(direct.close)
+                        ok_d, reason_d, _ = direct.write_bundle("b-direct", b'{"recorded_seq":1}\n', recorded_seq=1)
+                        self.assertTrue(ok_d, reason_d)
+                        _assert_single_fp_marker(self, warm.flight_dir, 2)
+                        after_direct = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+                        self.addCleanup(after_direct.close)
+                        with mock.patch.object(os, "open", side_effect=AssertionError("migrated marker must be zero-open")):
+                            self.assertEqual(after_direct.next_seq(), 3)
+
+        # In-place overwrite crash on the SAME bundle_id with -1h dir mtime also triggers fallback!
+        with tempfile.TemporaryDirectory(prefix="flight-seq-overwrite-") as tmp:
+            state_dir = pathlib.Path(tmp)
+            warm = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
+            self.addCleanup(warm.close)
+            warm.get_or_create_hmac_key()
+            self.assertTrue(warm.write_bundle("same-id", b'{"recorded_seq":1}\n', recorded_seq=1)[0])
+            assert warm.flight_dir is not None and warm.bundles_dir is not None
+            m1 = _assert_single_fp_marker(self, warm.flight_dir, 1)
+            with mock.patch.object(warm, "_persist_seq_marker", side_effect=InterruptedError("crash")):
+                with self.assertRaises(InterruptedError):
+                    warm.write_bundle("same-id", b'{"recorded_seq":5,"pad":"abcd"}\n', recorded_seq=5)
+            marker_ns = os.lstat(warm.flight_dir / m1).st_mtime_ns
+            os.utime(warm.bundles_dir, ns=(marker_ns - 3_600_000_000_000, marker_ns - 3_600_000_000_000))
             recovered = flight_store.FlightBundleStore(state_dir, budget_bytes=200_000)
             self.addCleanup(recovered.close)
             self.assertEqual(recovered.next_seq(), 6)

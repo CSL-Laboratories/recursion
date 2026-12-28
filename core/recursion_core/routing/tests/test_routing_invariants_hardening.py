@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import decimal
+import importlib.util
+import sys
 import threading
 import unittest
 from collections.abc import Mapping
@@ -30,6 +33,19 @@ def _req(req_id="r", **kw):
 
 
 class PrivacyCostRouterHardeningTests(unittest.TestCase):
+    def test_privacy_cost_router_imports_under_restricted_decimal_context(self):
+        name = "_pcr_restricted_ctx_check"
+        spec = importlib.util.spec_from_file_location(name, pcr.__file__)
+        fresh = importlib.util.module_from_spec(spec)
+        sys.modules[name] = fresh
+        try:
+            with decimal.localcontext(prec=1, Emax=1, Emin=-1):
+                spec.loader.exec_module(fresh)
+                self.assertEqual(fresh.money(Decimal("1E-12")), Decimal("1E-12"))
+                self.assertEqual(fresh.money(Decimal("999999.123456789012")), Decimal("999999.123456789012"))
+                self.assertEqual(fresh.canonical_usd(Decimal("1E-12")), "0.000000000001")
+        finally:
+            sys.modules.pop(name, None)
     def test_reentrant_rate_limit_preserves_longer_deadline(self):
         reenter = False
 

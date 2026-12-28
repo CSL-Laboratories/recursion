@@ -139,7 +139,8 @@ def _invalid():
 
 def _close_handle(api, handle):
     import ctypes
-    if not api.CloseHandle(handle):
+    res = api.CloseHandle(handle)
+    if res is not None and not res:
         get_last_error = getattr(ctypes, "get_last_error", None)
         win_error = getattr(ctypes, "WinError", None)
         err = get_last_error() if get_last_error else 0

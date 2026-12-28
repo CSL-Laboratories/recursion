@@ -54,7 +54,7 @@ def _has_bad_credential_char(value: str) -> bool:
     )
 
 
-def _snapshot_child_env(child_env: object) -> dict[str, str]:
+def _snapshot_child_env(child_env: object, *, credential_env: str = "") -> dict[str, str]:
     if isinstance(child_env, Mapping):
         pairs = dict(child_env).items()
     elif isinstance(child_env, tuple):
@@ -67,8 +67,9 @@ def _snapshot_child_env(child_env: object) -> dict[str, str]:
         if type(pair) is not tuple or len(pair) != 2:
             raise EnvRefused(None, "value_malformed")
         name, value = pair
-        if (type(name) is not str or type(value) is not str or not name or "=" in name
-                or "\0" in name or "\0" in value):
+        if type(name) is not str or type(value) is not str or not name or "=" in name or "\0" in name:
+            raise EnvRefused(None, "value_malformed")
+        if "\0" in value and (not credential_env or name != credential_env):
             raise EnvRefused(None, "value_malformed")
         if name in checked:
             raise EnvRefused(name, "value_malformed")
@@ -95,10 +96,12 @@ def launch_env(
     in the parent process is not in ``child_env`` and is not read from ``os.environ``.
     """
 
-    checked = _snapshot_child_env(child_env)
-    if type(credential_env) is not str or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+    credential = credential_env if (
+        type(credential_env) is str and credential_env in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+    ) else None
+    checked = _snapshot_child_env(child_env, credential_env=credential or "")
+    if credential is None:
         raise EnvRefused(None, "route_key_malformed")
-    credential = credential_env
     if credential:
         value = checked.get(credential)
         if type(value) is not str or not value or _has_bad_credential_char(value):

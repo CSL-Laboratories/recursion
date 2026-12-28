@@ -351,8 +351,8 @@ def select(src: Path, n_files: int, isolation: Isolation, *, backends: Sequence[
             raise CowRefused("E_COW_DRVFS")
         probes = {}
         for backend in _defaults(system) if backends is None else backends:
-            probe_for = getattr(backend, "probe_for", None)
-            reported = probe_for(src_path, n_files) if callable(probe_for) else backend.probe(src_path)
+            probe_for = getattr(type(backend), "probe_for", None)
+            reported = backend.probe_for(src_path, n_files) if callable(probe_for) else backend.probe(src_path)
             if reported.fs_type.lower() in ("drvfs", "9p") or reported.reason_code == "E_COW_DRVFS":
                 raise CowRefused("E_COW_DRVFS")
             if reported.tier != backend.tier or backend.tier in probes:

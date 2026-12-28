@@ -201,7 +201,7 @@ _EXACT = Context(prec=18, Emax=999999, Emin=-999999, clamp=0, capitals=1, roundi
                                   Overflow, Rounded, Subnormal, Underflow])
 
 
-_QUANTA = tuple(Decimal(1).scaleb(exp) for exp in range(-12, 6))
+_QUANTA = tuple(Decimal((0, (1,), exp)) for exp in range(-12, 6))
 
 
 def money(value: object) -> Decimal:

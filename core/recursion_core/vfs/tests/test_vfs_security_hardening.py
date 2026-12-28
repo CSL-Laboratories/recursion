@@ -313,6 +313,12 @@ class PathGuardCleanupTests(unittest.TestCase):
         self.close.assert_called_once_with(7)
         self.assertIn("CloseHandle", caught.exception.__notes__[0])
 
+    def test_close_none_callback_succeeds_while_zero_raises(self):
+        self.close.return_value = None
+        with self.held:
+            pass
+        self.close.assert_called_once_with(7)
+
 
 class VfsCaptureOpsOverlayEscalateHardeningTests(unittest.TestCase):
     @unittest.skipUnless(capture._by_fd_supported(), "requires directory fd support")
@@ -732,6 +738,16 @@ class CowSubstrateHardeningTests(unittest.TestCase):
         self.assertTrue(h.released)
         self.assertEqual(h.state, cow.CowState.RELEASE)
         self.assertEqual(len(umounts), 1)
+
+    def test_select_uses_probe_on_mock_backends_without_synthesizing_probe_for(self):
+        backend = mock.Mock(tier=cow.CowTier.LINUX_BTRFS_SNAPSHOT)
+        backend.probe.return_value = cow.ProbeResult(backend.tier, True, "linux", "btrfs", True)
+        backend.provision.return_value = cow.CowHandle(backend.tier, self.src, self.root, cow.Isolation.ADVERSARIAL, 1)
+        handle = cow.select(self.src, 1, cow.Isolation.ADVERSARIAL, backends=[backend], platform_override="linux")
+        backend.probe.assert_called_once_with(self.src)
+        backend.verify.assert_called_once_with(handle)
+        handle.release()
+        backend.release.assert_called_once_with(handle)
 
 
 if __name__ == "__main__":

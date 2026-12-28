@@ -77,14 +77,15 @@ class ValidatedLaunchHardeningTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.cause, "route_key_malformed")
 
-        for bad_val in ("", "line1\nline2", "has\x7fdel", "surrogate\ud800val",
+        for bad_val in ("", "a\x00b", "line1\nline2", "has\x7fdel", "surrogate\ud800val",
                         "a\x85b", "a\x80b", "a\x9fb", "a\u2028b", "a\u2029b"):
             with self.subTest(bad_val=repr(bad_val)):
                 with self.assertRaises(EnvRefused) as caught:
                     validated_launch.launch_env(
                         {"OPENAI_API_KEY": bad_val}, route_home=home, credential_env="OPENAI_API_KEY"
                     )
-                self.assertEqual(caught.exception.cause, "route_key_malformed")
+                self.assertEqual((caught.exception.name, caught.exception.cause),
+                                 ("OPENAI_API_KEY", "route_key_malformed"))
 
     def test_windows_case_ambiguous_home_or_credential_refuses(self):
         home = r"C:\route-home"

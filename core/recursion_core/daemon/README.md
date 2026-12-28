@@ -1,4 +1,4 @@
-# Linux user daemon (CSL-738)
+# Linux user daemon
 
 One daemon per user on each machine, a durable run registry and a startup sweep.
 This guide covers the Linux systemd user service. The separate foreground command
@@ -7,38 +7,39 @@ where available and authenticated loopback on Windows.
 
 ## Install (operator)
 
-Install `core/` to `~/.local/lib/recursion/core` and a free-threaded CPython 3.14t
-venv to `~/.local/lib/recursion/venv`. Copy `core/systemd/recursion-daemon.service`
-to `~/.config/systemd/user/`, then `systemctl --user daemon-reload` and enable the
-service. The daemon refuses to start on a GIL build. Plugin loading must call
-`require_free_threaded()` after each import, before invoking plugin code.
+Recommended package install (matching `README.md`): create a free-threaded CPython
+3.14t virtual environment at `~/.local/share/recursion/venv`, install the package
+with `~/.local/share/recursion/venv/bin/pip install ".[plugins]"`, and run
+`recursiond install` to create the daemon stores, authority key, and
+`~/.config/systemd/user/recursion-daemon.service`, then start it with `recursiond up`.
+For a manual source-copy layout instead, `core/systemd/recursion-daemon.service` is
+a template expecting `core/` at `~/.local/lib/recursion/core` and a free-threaded
+venv at `~/.local/lib/recursion/venv`. The daemon refuses to start on a GIL build.
+Plugin loading must call `require_free_threaded()` after each import, before
+invoking plugin code.
 
-Host prerequisites (founder setup, not performed by this package): cgroup v2,
-`user@.service` delegation, and `Linger=yes` for the **operator** (B9), so the
+Host prerequisites (not performed by this package): cgroup v2,
+`user@.service` delegation, and `Linger=yes` for the **operator**, so the
 operator's user manager, this daemon and its run units outlive the last SSH
 session. `check_operator_linger` only reads `loginctl show-user`; nothing here
 enables or disables lingering or touches any service. The daemon fails closed
 when operator Linger is not `yes`.
 
-Operator linger is not engine linger. The owner (Nov 7, recorded on B6 and B9):
-linger for the engine user conflicts with leaf containment. Owner-reported host
-evidence (Linux test host, Nov 7, recorded on CSL-728 and CSL-738): a lingering
-engine user inside a root-created wrapper unit ran `systemd-run --user` and
-started a process in its own `user@.service` tree, outside the wrapper. Nov 11 is
-same-uid only, so the daemon refuses to start when `RECURSION_ENGINE_USER` is set.
-The later cross-uid path must require that the engine user has no user manager
-during runs: no linger and no running `user@<engine uid>.service`. So the engine
-user does not get its own lingering `systemd --user` daemon; Q38's "engine user
-gets its own daemon" clause stays open under that invariant.
+Operator linger is not engine linger: enabling linger for a separate engine user
+conflicts with cgroup leaf containment because a lingering engine user inside a
+wrapper unit can call `systemd-run --user` and escape into its own `user@.service`
+tree. The current beta is same-uid only, so the daemon refuses to start when
+`RECURSION_ENGINE_USER` is set. A future cross-uid path must require that the
+engine user has no user manager during runs (no linger and no running
+`user@<engine uid>.service`).
 
-## Engine user: no linger, no user manager (the owner, Nov 8)
+## Engine user: no linger, no user manager
 
-The owner's Nov 8 call replaces "Linger=yes for both": the operator keeps
-`Linger=yes`; the engine user gets `Linger=no` and no `user@<engine uid>.service`.
-Stop still ends just the one run. `engine_user.py` holds read-only pieces for the
-later cross-uid path, which this package still refuses. The daemon does not call
-them, so it does not enforce engine-manager absence today; same-uid operator runs
-are unaffected:
+The operator keeps `Linger=yes`, while a separate engine user must have `Linger=no`
+and no `user@<engine uid>.service`. Stop still ends just the one run.
+`engine_user.py` holds read-only pieces for the future cross-uid path, which this
+package still refuses. The daemon does not call them, so it does not enforce
+engine-manager absence today; same-uid operator runs are unaffected:
 
 - `check_engine_no_user_manager(user, uid)` passes only when `loginctl show-user
   <engine> --property=Linger --value` says `no` (or logind says the user is not
@@ -54,14 +55,14 @@ are unaffected:
   same-uid operator runs.
 - `SPAWN_PATH` records the spawn path this package uses today: same-uid transient
   `systemd-run --user` units in the operator's user manager, no engine uid, no PAM.
-  B7 (CSL-734) picks the cross-uid spawn path; nothing here chooses it.
+  Cross-uid spawn selection is deferred to a later release.
 - `signin_without_session_bus(engine_env, uid)` is an offline check that the
   engine env names no session bus and no bus socket exists for the engine. It never
   opens a credential store, and its verdict is at most `pending`. Store paths are
   listed only where repository evidence names them: Codex `~/.codex/auth.json`
-  (cited by #321 `subscription_routes/policy.py`, CSL-712 H3); Claude Code is
-  `unconfirmed`. Behaviour with the bus absent is unconfirmed for both until a
-  founder-attended signed-in run of each.
+  (see `subscription_routes/policy.py`); Claude Code is `unconfirmed`. Behaviour
+  with the bus absent remains unconfirmed for both until verified in a live
+  attended signed-in run of each.
 
 ## Behaviour
 
@@ -130,7 +131,7 @@ written, so an unconfirmable Stop does not rewrite the registry on every sweep.
 The registry survives a reboot; processes and transient units do not. Each run
 records the kernel `boot_id`. After a reboot the sweep marks earlier-boot runs
 `lost_reboot`: not `terminated`, because nothing saw them end, and not relaunched,
-because relaunching a provider workload needs a founder policy and the R2a gate.
+because relaunching a provider workload needs an explicit restart policy and release gate.
 Workload checkpoint and restart after reboot is not implemented.
 
 ## Limits
@@ -146,16 +147,16 @@ Workload checkpoint and restart after reboot is not implemented.
 - If the systemd user manager itself stops (no Linger at last logout, or
   `user@.service` restart), it stops the run units too. Linger is the guard.
 - Fake-manager tests only. Live restart, `kill -9`, supervisor death, reboot,
-  last-SSH-session and the 8 lifecycle cases on a real host remain founder work.
+  last-SSH-session and the 8 lifecycle cases on a real host remain operator validation work.
 - The control API and the launch route are composed in (see "Composition" below);
-  this lifts no R2a, account or spend gate. The same-uid beta is not a security boundary against a
+  this lifts no release, account or spend gate. The same-uid beta is not a security boundary against a
   hostile process of that uid.
 
 ## Composition: control API, launcher and surfaces
 
-Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 3.1 (lines 457-469: one daemon per user, runs
-survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and section 11.3
-(lines 3039-3041: the #916 procedure).
+Contract provenance: this section was originally drafted against an earlier
+`contracts/PRODUCT.md` revision (`d84cdd26`, now superseded); the current
+pinned revision is `43c17cf0` (`contract/PRODUCT.pin.json`).
 
 `python3.14t -X gil=0 -m recursion_core.daemon` composes, after its startup sweep:
 
@@ -184,7 +185,7 @@ survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and s
   forwards for a paired key (`relayed_for`) reaches no table method (`scope_refused` / `relayed`)
   until each key has a principal and a scope of its own. Closing admits no new table call, closes
   the socket, waits for admitted calls, stops the services in reverse and closes the store.
-- **`run.list` fits the frame (ADV1-5).** Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 3.6.
+- **`run.list` fits the frame.**
   Control records are never pruned, and at about 975 bytes per listed run a full list passed the
   1 MiB frame near 1075 runs (`daemon:response_too_large`). `DaemonControl` now observes the runs of
   the page the API answered (all runs, or `limit` / `after`) one at a time and stops before the reply
@@ -208,7 +209,8 @@ survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and s
   `$XDG_STATE_HOME/recursion/runs/<run id>/`, so a dead daemon never gives the engine a
   broken pipe; stdin is a FIFO.
 - **Stop.** Units carry `KillSignal=SIGINT`, `TimeoutStopSec=2s`, `KillMode=control-group`,
-  so `systemctl --user stop` is the #916 procedure. `run.stop` records the Stop intent,
+  so `systemctl --user stop` delivers SIGINT, waits 2 s, and escalates to SIGKILL across the
+  cgroup. `run.stop` records the Stop intent,
   stops the unit and answers `stopped` only after the cgroup path it names read absent or
   empty in the same call (see "Behaviour"); anything else is `pending` with a reason. A
   deadline or protocol error fences the run the same way.
@@ -296,8 +298,7 @@ that puts a plugin effect or an engine tool call in the approval queue (the daem
 the state folder; nothing in production asks yet), and an installer for the plugin files.
 `recursiond install` creates the authority ledger, breaker store and revocation store.
 
-Also not done: defects found in review on Nov 12, 2026, left as they are on this branch for
-the Stop lane on master.
+Known operational limits in the current beta:
 
 - **One lock for every run's unit calls.** `Daemon.start`, `Daemon.stop`, `Daemon.reconcile`,
   `Daemon.cgroup_clear` and the whole of `Daemon.sweep` hold the daemon's one lock while they
@@ -380,26 +381,26 @@ The service manager in these cells is the test-only `tests/procmanager.py`
 (one session and process group per run, pid plus kernel start time per record),
 not systemd: the measuring box has no systemd PID 1 or user manager. Not
 measured here: systemd `--user` scopes and `systemctl --user restart`, a real
-reboot, operator linger on a host, and Windows (job handle held outside the
-daemon, CSL-746).
+reboot, operator linger on a host, and Windows job-object teardown outside the
+daemon.
 
-## Loopback GUI (O68 bar 4 / A45, Nov 8 correction)
+## Loopback GUI
 
-The service composition root now starts `LoopbackGUI` beside reconciliation and
+The service composition root starts `LoopbackGUI` beside reconciliation and
 closes its HTTP listener before closing the registry. The listener binds only
 `127.0.0.1:8765` (`--gui-port` overrides the port, never the address). The GUI package
 opens no socket. If that port is already taken (any `OSError` on bind), the
 daemon logs "GUI unavailable" once, keeps its five-second reconciliation and Stop
 replay running, and retries the bind on every sweep; it logs "GUI available again"
-when the bind succeeds. A bad plugin registry still stops the service, and it is checked before any bind, so it fails at startup even while the port is occupied. Each plugin's panels and required subjects are read once into a snapshot that both the startup check and the served page use, so generator-backed registries are not emptied by the check. This branch carries the #330 GUI prerequisite unchanged by
-cherry-pick so its real HTTP test is self-contained; merge order is not assumed.
+when the bind succeeds. A bad plugin registry still stops the service, and it is checked before any bind, so it fails at startup even while the port is occupied. Each plugin's panels and required subjects are read once into a snapshot that both the startup check and the served page use, so generator-backed registries are not emptied by the check.
 
 The control-API device door and `ControlClient` can be injected into `main`.
 With neither injected, `main` composes its own (`control_adapter.compose_control`; the
 `DeviceDoor` under "Composition"). A `LoopbackGUI` built with no door refuses authentication
 on every request (401); it does not silently trust loopback, invent data, or manufacture a
 token. Tests inject a fake API/device door and prove a real GET returns the page.
-A browser pairing step for the device token is not done (see "Not done").
+The daemon writes its per-start token to `$XDG_RUNTIME_DIR/recursion/gui-device-token`
+(0600); an automatic browser pairing flow for that token is not implemented yet (see "Not done").
 
 An evicted connection's complete Stop may still be dispatched if Stop capacity is
 available; losing the HTTP connection does not confirm failure. Up to 18 requests
@@ -422,7 +423,8 @@ it is unset. `/panel?id=...` renders only the named O7 reads, through the one sh
 venue-data filter (`gui/panels.py` `filter_venue_rows`; the daemon has no copy of it), with
 no panel order verb and no panel Stop. Run Stop stays in the core page.
 
-Contract: this section was written against `contracts/PRODUCT.md` at
-`055cc7a5c793b7135e5d0565dc4198cf96230531`, SHA-256
-`e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`. That version is
-superseded; the pinned one is `d84cdd26` (`contract/PRODUCT.pin.json`).
+Contract provenance: this section was written against `contracts/PRODUCT.md` at
+`055cc7a5c793b7135e5d0565dc4198cf96230531` (SHA-256
+`e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`), which is
+superseded; the current pinned revision is `43c17cf0`
+(`43c17cf0576eb941c6554c20c81751ea706292f4`, recorded in `contract/PRODUCT.pin.json`).

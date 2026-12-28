@@ -76,7 +76,10 @@ and the running interpreter is refused at runtime by `core/recursion_core/_nativ
 
 Always set `CARGO_TARGET_DIR` outside the repository checkout: `native/target/`
 is intentionally not ignored in `.gitignore`, and CI fails if a `target/`
-directory exists inside the tree.
+directory exists inside the tree. On Windows PowerShell, set the environment
+variables before invoking `cargo` or `maturin` (for example
+`$env:CARGO_TARGET_DIR = "$env:TEMP\csl-native-target"` and
+`$env:CSL_BUILD_TAG = "cp314t"`).
 
 Rust workspace tests (excluding the PyO3 extension crate, matching CI):
 

@@ -5,12 +5,14 @@ Recursion's live browser/canvas workspace UI is served over loopback HTTP by `Lo
 `core/recursion_core/gui/workspace*.py`), backed by `DeviceDoor`
 (`core/recursion_core/daemon/control_adapter.py`) and `WorkspaceWidgets`
 (`core/recursion_core/gui/workspace_widgets.py`). This folder holds the plain HTML/CSS/ES-module
-desktop control frontend contract, its golden fixtures, its 12 JavaScript contract suites (85 tests),
-the Playwright E2E harness, and the live `LoopbackGUI` + headless browser CDP surface FPS gate:
+desktop control frontend contract, its golden fixtures, its JavaScript contract suites
+(`desktop/tests/js/check_*.mjs`), the Playwright E2E harness, and the live `LoopbackGUI` +
+headless browser CDP surface FPS gate:
 
 - `tests/fixtures/`: one golden control request per desktop action, frame vectors for the socket's codec,
   the answer for each way a request can end, and the CLI's and TUI's own reading rules as vectors;
-- `tests/`: a stand-in daemon on a real socket (`check_*.py`), the 12 JS contract suites (`js/check_*.mjs`),
+- `tests/`: a stand-in daemon on a real socket (`check_*.py`), the JavaScript contract suites
+  (`js/check_*.mjs`),
   the Playwright E2E harness (`e2e/`), the repo-root `test:ui` runner (`run_test_ui.mjs`), and the live
   `LoopbackGUI` + headless browser CDP render measurement (`measure_surface_fps.mjs`, `_cdp_driver.mjs`,
   `_live_gui_server.py`);
@@ -35,34 +37,36 @@ nothing here is a packaged native desktop binary, and nothing claims to be one.
   the real `LoopbackGUI` server on `127.0.0.1:0` behind a random per-run auth token, verifies fail-closed
   401 auth enforcement, and runs a single honest pass (`>= 120` frames after warm-up, `rounds: 1`, zero
   multi-round cherry-picking). When Chrome, Chromium, or Edge is present (`surface_mode: "real_browser_cdp"`,
-  `metric_scope: "browser_render"`), it launches the headless browser (`--disable-gpu-vsync`) over Node 22
+  `metric_scope: "browser_end_to_end"`), it launches the headless browser (`--disable-gpu-vsync`) over Node 22
   native WebSocket CDP, sets the `recursion_device` cookie, navigates to `/workspace`, fetches `>= 120`
   sequential live diffed `surface.compile` render plans via browser `fetch()`, applies those exact live
   server-compiled plans with shipped `/workspace/app.js` `widgetSet`/`paintPlan` in-place onto the real
   DOM and reused `<canvas>` with scissor clipping and Blink layout (`getBoundingClientRect()`) on every
   frame, verifying Skia rasterization via `ctx.getImageData()` at deterministic start, midpoint, and
   final checkpoints (plus pre/mid/post dirty-region pixel hashes and full-canvas ink scan) outside
-  per-frame `renderTimesMs` with zero browser/CSP errors. Headline `fps` (`1000 / frame_mean_ms`, gated
-  fail-closed at `>= 120.0 Hz`) and `frame_p95_ms` (gated at `<= 8.333 ms`) measure per-frame in-place
-  DOM update, Blink layout, and scissor-clipped 2D canvas draw submission across all measured frames
-  (`>= 120`, default 150; not vsync-capped `requestAnimationFrame` display cadence), without artificial
-  per-frame readback stalls. Live browser `fetch()` throughput over bounded HTTP/1.1 persistent keep-alive
-  against `LoopbackGUI` and combined `end_to_end_fps` are gated separately at `server_fetch_fps >= 20.0 Hz`,
-  `server_fetch_p95_ms <= 100.0 ms`, and `end_to_end_fps >= 20.0 Hz`.
+  per-frame `renderTimesMs` with zero browser/CSP errors. Headline `fps` (`1000 / frame_mean_ms`) honestly
+  reports `end_to_end_fps` (within `0.05 Hz`) and is gated fail-closed at `>= 120.0 Hz` alongside
+  `server_fetch_fps >= 120.0 Hz` and `browser_render_fps >= 120.0 Hz` across all measured frames
+  (`>= 120`, default 150; not vsync-capped `requestAnimationFrame` display cadence), with strict 120 Hz
+  medians (`frame_p50_ms <= 8.333 ms` and `server_fetch_p50_ms <= 8.333 ms`) and CDP tail bounds
+  (`frame_p95_ms <= 16.667 ms` and `server_fetch_p95_ms <= 16.667 ms`), without artificial per-frame
+  readback stalls.
 - **Browserless host fallback:** Only when no Chromium-family binary is present on the host (or with
   `RECURSION_UI_NO_BROWSER=1`), `measure_surface_fps.mjs` falls back honestly to
-  `surface_mode: "live_loopback_http"` (`metric_scope: "loopback_http_compile"`, `browser_available: false`,
+  `surface_mode: "live_loopback_http"` (`metric_scope: "http_server_only"`, `browser_available: false`,
   `live_dom_verified: false`, `pixels_verified: false`), exercising the same live `LoopbackGUI` HTTP server
-  across `>= 120` sequential `surface.compile` requests and gating on `fps >= 120.0 Hz` and
-  `frame_p95_ms <= 8.333 ms`. Setting `RECURSION_UI_BROWSER` or `CHROME_BIN` to a missing path fails closed.
+  across `>= 120` sequential `surface.compile` requests and gating on `fps >= 120.0 Hz`,
+  `frame_p50_ms <= 8.333 ms`, and `frame_p95_ms <= 8.333 ms`. Setting `RECURSION_UI_BROWSER` or `CHROME_BIN`
+  to a missing path fails closed.
 
 ## What the desktop frontend holds to
 
 - **The CLI's requests.** Each action sends `{"op": "control", "method", "params"}`, the frame the CLI's
   socket client writes. For the four run verbs the golden request is proven equal to the CLI's own request
-  and to the frame its client writes on a real socket. The other actions take their params from SPINE's
-  draft fixtures (pull request #368 at `16dea486`), and `actions.json` names every key in which the
-  desktop's request differs from the fixture and why (its own `command_id`, its own `surface`). A builder
+  and to the frame its client writes on a real socket. The other actions take their params from the
+  draft control schemas at `spine_head` named in `desktop/tests/fixtures/actions.json`, and `actions.json`
+  names every key in which the desktop's request differs from the fixture and why (its own `command_id`,
+  its own `surface`). A builder
   refuses input its method's schema refuses (ids by pattern, cursors from epoch 1, limits from 1 to 1000,
   approval states by name), so nothing is sent that the daemon must refuse for its shape.
 - **Only its own methods.** The window may ask for the nineteen methods its actions use and no other; each
@@ -92,12 +96,12 @@ nothing here is a packaged native desktop binary, and nothing claims to be one.
 
 ## Running the checks
 
-From the repository root (Node >= 22 and Python >= 3.11):
+From the repository root (Node >= 22 and Python >= 3.12):
 
     npm run test:ui -- --ci
 
 This invokes `tools/run_root_test_ui.mjs` -> `desktop/tests/run_test_ui.mjs`, syntax-checking all 4 E2E
-scripts in `desktop/tests/e2e/`, running all 12 JS suites (85 tests) in `desktop/tests/js/check_*.mjs`,
+scripts in `desktop/tests/e2e/`, running every JavaScript contract suite in `desktop/tests/js/check_*.mjs`,
 and executing the live `LoopbackGUI` + headless browser CDP 120 Hz surface FPS gate
 (`desktop/tests/measure_surface_fps.mjs`).
 
@@ -112,9 +116,9 @@ the core. The JavaScript checks and live CDP gate need Node >= 22 and zero exter
 `desktop/tests/check_*` files are named `check_*`, not `test_*`, so `tools/ci_gate.py`'s test-file accounting
 tracks `tests/test_ui_surface.py` and `core/recursion_core/gui/tests/` (which exercise `npm run test:ui -- --ci`).
 
-To check the golden requests against SPINE's schemas (needs `jsonschema`):
+To check the golden requests against the draft control schemas at `spine_head` named in `actions.json` (needs `jsonschema`):
 
-    python -X utf8 -B desktop/tests/sync_spine.py <checkout of #368 at the head actions.json names>
+    python -X utf8 -B desktop/tests/sync_spine.py <checkout at the revision actions.json names>
     python -X utf8 -B desktop/tests/sync_spine.py <checkout> --write    # after reading what changed
 
 It reports `GAP` for `approval.open` and `approval.answer`: the draft's approval surfaces are `cli`, `tui`,

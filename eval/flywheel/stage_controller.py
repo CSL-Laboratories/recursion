@@ -131,6 +131,8 @@ def select_stage(trace_volume: int, *, prefer_cispo: bool = False,
                  is_moe_student: bool = False) -> StageDecision | None:
     if type(trace_volume) is not int:
         raise TypeError("trace_volume must be an integer")
+    if type(prefer_cispo) is not bool or type(is_moe_student) is not bool:
+        raise TypeError("prefer_cispo and is_moe_student must be booleans")
     if trace_volume < 100:
         return None
     if trace_volume < 1_000:
@@ -172,9 +174,11 @@ def validate_opd_distillation(teacher_vocab_digest: str = "", student_vocab_dige
                               top_k: int = 16, token_alignment: str = "1:1",
                               cross_tokenizer_span_mse: bool = False, registry=None) -> None:
     _guard(registry)
-    if (not isinstance(teacher_vocab_digest, str) or not teacher_vocab_digest.strip()
-            or teacher_vocab_digest != student_vocab_digest or cross_tokenizer_span_mse is not False
-            or type(top_k) is not int or top_k != 16 or token_alignment != "1:1"):
+    if (type(teacher_vocab_digest) is not str or type(student_vocab_digest) is not str
+            or type(token_alignment) is not str or type(cross_tokenizer_span_mse) is not bool
+            or type(top_k) is not int
+            or not teacher_vocab_digest.strip() or teacher_vocab_digest != student_vocab_digest
+            or cross_tokenizer_span_mse is not False or top_k != 16 or token_alignment != "1:1"):
         raise FlywheelError(E_FLYWHEEL_TOKENIZER_MISMATCH, "requires shared vocabulary and 1:1 top-16 logits")
 
 

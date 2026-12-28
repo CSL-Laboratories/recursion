@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from fractions import Fraction
 import math
 import threading
 
@@ -130,23 +131,35 @@ class VerifierQuarantinePipeline:
                   baseline: float | None = None) -> QuarantineRecord:
         """PGFC / Dr. GRPO uses only reward minus the supplied or group baseline."""
         row = self._begin(verifier_id, 3)
+        failure = "invalid_rewards"
         try:
-            values = tuple(rewards)
-        except Exception:
-            self._reject(row, "invalid_rewards")
-        if not values or not all(map(_finite, values)):
-            self._reject(row, "invalid_rewards")
-        if baseline is None:
+            if isinstance(rewards, (str, bytes, bytearray)):
+                self._reject(row, failure)
             try:
-                baseline = math.fsum(values) / len(values)
-            except OverflowError:
-                self._reject(row, "invalid_baseline")
-        if not _finite(baseline):
-            self._reject(row, "invalid_baseline")
-        advantages = tuple(value - baseline for value in values)
-        if not all(map(_finite, advantages)):
-            self._reject(row, "invalid_advantages")
-        return self._advance(row, advantages=advantages)
+                values = tuple(rewards)
+            except Exception:
+                self._reject(row, failure)
+            if not values or not all(map(_finite, values)):
+                self._reject(row, failure)
+            failure = "invalid_baseline"
+            if baseline is None:
+                try:
+                    baseline = float(sum(Fraction(v) for v in values) / len(values))
+                except OverflowError:
+                    self._reject(row, failure)
+            if not _finite(baseline):
+                self._reject(row, failure)
+            failure = "invalid_advantages"
+            advantages = tuple(value - baseline for value in values)
+            if not all(map(_finite, advantages)):
+                self._reject(row, failure)
+            return self._advance(row, advantages=advantages)
+        except QuarantineError:
+            raise
+        except BaseException:
+            with self._lock:
+                self._records[verifier_id] = replace(row, reason=failure)
+            raise
 
     def q4_counterfactual(self, verifier_id: str, *, prefix: str, sibling_prefix: str,
                           outcome: float, sibling_outcome: float) -> QuarantineRecord:

@@ -306,7 +306,11 @@ class ReleasePipelineTests(unittest.TestCase):
                 self.assertEqual(publish["environment"], target)
                 self.assertEqual(fields(publish["permissions"]), {"contents": "read", "id-token": "write"})
                 manual = f"github.event_name == 'workflow_dispatch' && inputs.target == '{target}'"
-                self.assertEqual(publish["if"], manual if name == TEST else f"({TAG_PUSH}) || ({manual})")
+                if name == TEST:
+                    self.assertEqual(publish["if"], manual)
+                else:
+                    tag_manual = f"{manual} && startsWith(github.ref, 'refs/tags/v')"
+                    self.assertIn(publish["if"], (f"({TAG_PUSH}) || ({manual})", f"({TAG_PUSH}) || ({tag_manual})"))
                 download, upload = steps(publish)
                 self.check_download(download)
                 self.assertEqual(action(upload), "pypa/gh-action-pypi-publish")

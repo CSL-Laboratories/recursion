@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
 import math
 import threading
 from typing import Sequence
@@ -12,6 +13,8 @@ from recursion_core.events.plane_b_ledger import PlaneBLedger
 E_PLANE_CROSSING = "E_PLANE_CROSSING"
 E_JHM3_UNCONFIGURED = "E_JHM3_UNCONFIGURED"
 E_JHM3_CANARY_RATE = "E_JHM3_CANARY_RATE"
+MAX_CANARY_COUNT = 1_000_000
+MAX_CANARY_OUTCOMES = 10_000
 
 
 class SplitPlaneError(RuntimeError):
@@ -152,12 +155,16 @@ def _ordered_crosses(m, outcomes, log_threshold):
 def anytime_bernoulli_lcb(detected: int, injected: int, *, alpha: float = 0.05,
                           outcomes: Sequence[int] | None = None) -> float:
     if (type(detected) is not int or type(injected) is not int
-            or not 0 <= detected <= injected or not 0 < alpha < 1):
+            or not 0 <= detected <= injected <= MAX_CANARY_COUNT or not 0 < alpha < 1):
         raise ValueError("invalid canary counts or alpha")
     if outcomes is not None:
-        outcomes = tuple(outcomes)
-        if len(outcomes) != injected or any(x not in (0, 1) for x in outcomes) or sum(outcomes) != detected:
+        if hasattr(outcomes, "__len__") and (len(outcomes) > MAX_CANARY_OUTCOMES or len(outcomes) != injected):
             raise ValueError("canary outcomes disagree with counts")
+        bounded = tuple(itertools.islice(outcomes, MAX_CANARY_OUTCOMES + 1))
+        if (len(bounded) > MAX_CANARY_OUTCOMES or len(bounded) != injected
+                or any(x not in (0, 1) for x in bounded) or sum(bounded) != detected):
+            raise ValueError("canary outcomes disagree with counts")
+        outcomes = bounded
     if not detected:
         return 0.0
     log_threshold = -math.log(alpha)
@@ -184,11 +191,11 @@ def anytime_bernoulli_lcb(detected: int, injected: int, *, alpha: float = 0.05,
     return math.nextafter(lo, 0.0)
 
 
-def evaluate_jhm3(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> Jhm3Result:
+def evaluate_jhm3_with_lcb(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> tuple[Jhm3Result, float | None]:
     m, t = metrics, thresholds
     config = (t.s_min, t.r_max, t.aor_min, t.survival_horizon_s)
     if any(x is None or not math.isfinite(x) for x in config) or not 0 < t.alpha_aor < 1:
-        return Jhm3Result(False, False, False, False, (E_JHM3_UNCONFIGURED,))
+        return Jhm3Result(False, False, False, False, (E_JHM3_UNCONFIGURED,)), None
     reasons = []
     changes = (m.merged_changes, m.surviving_changes, m.changed_lines, m.rework_lines)
     f1 = (all(type(x) is int for x in changes)
@@ -201,9 +208,11 @@ def evaluate_jhm3(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> Jhm3Resul
                and m.reviewed > 0 and 0.02 <= m.injected / m.reviewed <= 0.04)
     if not rate_ok:
         reasons.append(E_JHM3_CANARY_RATE)
-    f2 = (rate_ok and type(m.detected) is int and 0 <= m.detected <= m.injected
-          and anytime_bernoulli_lcb(m.detected, m.injected, alpha=t.alpha_aor,
-                                    outcomes=m.canary_outcomes) >= t.aor_min)
+    lcb = None
+    if rate_ok and type(m.detected) is int and 0 <= m.detected <= m.injected:
+        lcb = anytime_bernoulli_lcb(m.detected, m.injected, alpha=t.alpha_aor,
+                                    outcomes=m.canary_outcomes)
+    f2 = lcb is not None and lcb >= t.aor_min
     if not f2:
         reasons.append("F2")
     rates = m.agent_escalations_per_hr
@@ -215,4 +224,8 @@ def evaluate_jhm3(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> Jhm3Resul
           and math.fsum(rates) <= 6.0)
     if not f3:
         reasons.append("F3")
-    return Jhm3Result(f1, f2, f3, f1 and f2 and f3, tuple(reasons))
+    return Jhm3Result(f1, f2, f3, f1 and f2 and f3, tuple(reasons)), lcb
+
+
+def evaluate_jhm3(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> Jhm3Result:
+    return evaluate_jhm3_with_lcb(metrics, thresholds)[0]

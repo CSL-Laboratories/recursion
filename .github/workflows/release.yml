@@ -80,5 +80,8 @@ jobs:
           if [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+(\.post[0-9]+)?(\.dev[0-9]+)?|\.dev[0-9]+)$ ]]; then
             flags+=(--prerelease)
           fi
+          test -f sbom/csl-recursion.cdx.json
+          test -f sbom/csl-recursion-plugins-cp312-linux.cdx.json
           gh release create "$TAG" dist/* sbom/csl-recursion.cdx.json SHA256SUMS.txt \
+            sbom/csl-recursion-plugins-cp312-linux.cdx.json \
             --repo "$REPO" --title "$TAG" --verify-tag "${flags[@]}"

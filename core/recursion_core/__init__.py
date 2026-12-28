@@ -20,6 +20,6 @@ def _installed_version() -> str:
 
     try:
         version = importlib.metadata.version(DISTRIBUTION)
-    except importlib.metadata.PackageNotFoundError:
+    except (importlib.metadata.PackageNotFoundError, UnicodeError, OSError, ValueError):
         return UNKNOWN_VERSION
     return version if isinstance(version, str) and version else UNKNOWN_VERSION

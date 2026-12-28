@@ -7,22 +7,81 @@ the transport lock and the hostos state-root lock held until every SQLite store 
 
 from __future__ import annotations
 
+import contextlib
 import os
+import selectors
 import socket
+import stat
 import threading
+import time
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
+from .errors import InsecureSocketPath
+
 __all__ = [
     "acquire_server_lock",
     "close_server",
+    "open_private_dir",
     "release_server_lock",
     "retire_server_thread",
+    "rollback_server_start",
 ]
 
 _fallback_cleanup_lock = threading.Lock()
+
+
+def open_private_dir(directory: str) -> int:
+    """The checked socket folder, held open: what bind, chmod and unlink act in."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
+    except OSError as exc:
+        raise InsecureSocketPath(f"{directory} cannot be held open: {type(exc).__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise InsecureSocketPath(f"{directory} changed after it was checked")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
+
+
+def rollback_server_start(
+    sock: socket.socket | None,
+    selector: selectors.BaseSelector | None,
+    name: str,
+    path: str,
+    dir_fd: int,
+    bound: bool,
+    lock_fd: int | None,
+    prelocked: bool,
+) -> None:
+    """Independently unwind every resource created during a failed ``start()``."""
+    try:
+        if selector is not None:
+            with contextlib.suppress(OSError, ValueError):
+                selector.close()
+    finally:
+        try:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+        finally:
+            try:
+                if bound:
+                    with contextlib.suppress(OSError):
+                        if dir_fd >= 0:
+                            os.unlink(name, dir_fd=dir_fd)
+                        else:
+                            os.unlink(path)
+            finally:
+                if not prelocked and lock_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(lock_fd)
 
 
 def acquire_server_lock(server: Any, ensure_private_dir: Any, acquire_lock: Any) -> None:
@@ -48,8 +107,14 @@ def release_server_lock(server: Any) -> None:
                 server._close_on_retire = True  # Keep ownership until the listener has been unlinked.
                 return
             lock_fd, server._lock_fd = server._lock_fd, None
-        if lock_fd is not None:
-            os.close(lock_fd)
+            deferred_err = getattr(server, "_deferred_close_error", None)
+            server._deferred_close_error = None
+        try:
+            if lock_fd is not None:
+                os.close(lock_fd)
+        finally:
+            if deferred_err is not None:
+                raise deferred_err
 
 
 def _defer(server: Any, release_lock: bool) -> None:
@@ -83,26 +148,32 @@ def close_server(server: Any, *, release_lock: bool = True) -> None:
     if thread is not None and thread is not me and thread.ident is not None:
         thread.join(timeout=5.0)
     with server._lock:
-        if thread is not None and server._thread is thread and thread.is_alive():
-            _defer(server, release_lock)
-            return
+        accept_alive = thread is not None and server._thread is thread and thread.is_alive()
         workers = list(server._workers)
         own = getattr(server, "_worker_conns", {}).get(me)
         conns = [conn for conn in server._conns if conn is not own]
-        if me in workers:
+        if accept_alive or me in workers:
             _defer(server, release_lock)
-            if own is None:
+            if me in workers and own is None:
                 conns = []  # Cannot safely identify the handler's reply socket.
     for conn in conns:
         try:
             conn.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-    if me in workers:
+    if accept_alive or me in workers:
         return
+    drain_budget = server._idle_timeout_s + 1.0
+    drain_deadline: float | None = None
     for worker in workers:
-        if worker.ident is not None:
-            worker.join(timeout=server._idle_timeout_s + 1.0)
+        if worker.ident is None:
+            continue
+        if drain_deadline is None:
+            drain_deadline = time.monotonic() + drain_budget
+            remaining = drain_budget
+        else:
+            remaining = max(0.0, drain_deadline - time.monotonic())
+        worker.join(timeout=remaining)
     with server._lock:
         if any(worker.is_alive() for worker in server._workers):
             _defer(server, release_lock)
@@ -117,17 +188,33 @@ def _finish_close(server: Any, release_lock: bool) -> None:
             sock, server._sock = server._sock, None
             bound, server._bound = server._bound, None
             lock_fd = None
-            if release_lock or getattr(server, "_close_on_retire", False):
+            releasing = release_lock or bool(getattr(server, "_close_on_retire", False))
+            if releasing:
                 lock_fd, server._lock_fd = server._lock_fd, None
+            still_locked = server._lock_fd is not None
+        cleanup_err: OSError | None = None
         try:
             if sock is not None:
-                sock.close()
+                try:
+                    sock.close()
+                except OSError as exc:
+                    cleanup_err = exc
                 try:
                     st = os.lstat(server._path)
                     if bound == (st.st_dev, st.st_ino):
                         os.unlink(server._path)
                 except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    if cleanup_err is None:
+                        cleanup_err = exc
         finally:
             if lock_fd is not None:
                 os.close(lock_fd)
+        if cleanup_err is not None:
+            if not releasing and still_locked:
+                with server._lock:
+                    if getattr(server, "_deferred_close_error", None) is None:
+                        server._deferred_close_error = cleanup_err
+                return
+            raise cleanup_err

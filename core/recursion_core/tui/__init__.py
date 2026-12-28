@@ -1,6 +1,10 @@
 """Recursion TUI: a full-screen client of the control API (CSL-799, candidate). See README.md."""
 
 import sys as _sys
+import threading as _threading
+
+_LAZY_LOCK = _threading.RLock()
+_MISSING = object()
 
 # Each name is read from its module the first time it is asked for (PEP 562), so ``recursion_core.tui.protocol``
 # (which the control CLI imports) comes without the full-screen app and what it imports.
@@ -48,11 +52,21 @@ def _load(module):
 
 def __getattr__(name):
     if name in _EXPORTS:
+        with _LAZY_LOCK:
+            cached = globals().get(name, _MISSING)
+            if cached is not _MISSING:
+                return cached
         value = getattr(_load(_EXPORTS[name]), name)
-        globals()[name] = value
-        return value
+        with _LAZY_LOCK:
+            return globals().setdefault(name, value)
     if name in _SUBMODULES:
-        return _load(name)
+        with _LAZY_LOCK:
+            cached = globals().get(name, _MISSING)
+            if cached is not _MISSING:
+                return cached
+        mod = _load(name)
+        with _LAZY_LOCK:
+            return globals().setdefault(name, mod)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

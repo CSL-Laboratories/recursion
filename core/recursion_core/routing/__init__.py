@@ -6,6 +6,8 @@ Lane ROUTING, first slice: the config (``config``: the ``routing.json`` file, it
 registered, nothing is launched, written or emitted. There is no learned router (grill Q45).
 """
 
+import threading as _threading
+
 __all__ = [
     "CONFIG_FILE",
     "ENGINES",
@@ -25,18 +27,26 @@ __all__ = [
     "snapshot",
 ]
 
+_LAZY_LOCK = _threading.RLock()
+_MISSING = object()
 _ROUTER_NAMES = frozenset({"decide", "route_decision", "snapshot"})
 
 
 def __getattr__(name: str):
     """Resolve one public name on first access (PEP 562); publish only that name."""
+    if name not in _ROUTER_NAMES and name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LAZY_LOCK:
+        cached = globals().get(name, _MISSING)
+        if cached is not _MISSING:
+            return cached
     if name in _ROUTER_NAMES:
         from recursion_core.routing import router as _mod
-    elif name in __all__:
-        from recursion_core.routing import config as _mod
     else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return globals().setdefault(name, getattr(_mod, name))
+        from recursion_core.routing import config as _mod
+    value = getattr(_mod, name)
+    with _LAZY_LOCK:
+        return globals().setdefault(name, value)
 
 
 def __dir__() -> list[str]:

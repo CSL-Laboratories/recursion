@@ -18,6 +18,7 @@ Registered fleet engines:
 
 from __future__ import annotations
 
+import threading as _threading
 import time
 from collections.abc import Callable, Mapping
 
@@ -52,8 +53,18 @@ _MCP_EXPORTS = frozenset({
 })
 
 
+_LAZY_LOCK = _threading.RLock()
+_MISSING = object()
+
+
 def __getattr__(name: str) -> Any:
     """Resolve the module-level re-exports on first access (PEP 562) and cache them."""
+    if name not in _PIN_EXPORTS and name not in _MCP_EXPORTS and name != "OPENCODE_CHILD_ENV":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _LAZY_LOCK:
+        cached = globals().get(name, _MISSING)
+        if cached is not _MISSING:
+            return cached
     if name in _PIN_EXPORTS:
         from recursion_core.routes import _fleet_pins as pins
 
@@ -62,13 +73,12 @@ def __getattr__(name: str) -> Any:
         from recursion_core.routes import _mcp_inject as mcp_inject
 
         value = getattr(mcp_inject, name)
-    elif name == "OPENCODE_CHILD_ENV":
+    else:
         from recursion_core.routes.engines import opencode as oc
 
         value = oc.CHILD_ENV
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return globals().setdefault(name, value)
+    with _LAZY_LOCK:
+        return globals().setdefault(name, value)
 
 
 def __dir__() -> list[str]:

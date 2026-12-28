@@ -15,13 +15,21 @@ _BASE_URL = re.compile(
 _IP_NAMES = ("ipaddress", "_METADATA_V4", "_METADATA_V6", "_CGNAT_NET", "_RFC1918_NETS",
              "_ULA_NET", "_LINK_LOCAL_V4", "_LINK_LOCAL_V6", "_NAT64_NETS")
 _IP_LOCK = threading.Lock()
+_LAZY_LOCK = threading.RLock()
+_MISSING = object()
 _IP_TABLES = None
 _url = sys.modules[__name__]
 
 
 def __getattr__(name):
     if name == "ipaddress":
-        return globals().setdefault(name, _get_ip_tables()[0])
+        with _LAZY_LOCK:
+            cached = globals().get(name, _MISSING)
+            if cached is not _MISSING:
+                return cached
+        mod = _get_ip_tables()[0]
+        with _LAZY_LOCK:
+            return globals().setdefault(name, mod)
     raise AttributeError(name)
 
 

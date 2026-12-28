@@ -22,6 +22,7 @@ from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
+from recursion_core.vfs.names import NameRefused
 from recursion_core.workspace import _flight_handlers as flight_handlers
 from recursion_core.workspace import _flight_workspace_capture as ws_capture
 from recursion_core.workspace import _persistence as persist
@@ -58,12 +59,8 @@ class DaemonFlightController:
     """Wires ``WorkspaceFlightService`` into live ``DaemonControl`` methods and run lifecycle."""
 
     def __init__(
-        self,
-        service: Any,
-        *,
-        budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES,
-        workspace_roots: tuple[str | Path, ...] = (),
-        max_cache_ram_bytes: int | None = None,
+        self, service: Any, *, budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES,
+        workspace_roots: tuple[str | Path, ...] = (), max_cache_ram_bytes: int | None = None,
     ) -> None:
         if type(budget_bytes) is not int or not (MIN_FLIGHT_BUDGET_BYTES <= budget_bytes <= MAX_FLIGHT_BUDGET_BYTES):
             raise ValueError(f"flight_budget_bytes must be an int in [{MIN_FLIGHT_BUDGET_BYTES}, {MAX_FLIGHT_BUDGET_BYTES}]")
@@ -71,26 +68,19 @@ class DaemonFlightController:
             resolved_cache_ram = min(DEFAULT_MAX_CACHE_RAM_BYTES, budget_bytes)
         else:
             if type(max_cache_ram_bytes) is not int or not (MIN_FLIGHT_BUDGET_BYTES <= max_cache_ram_bytes <= DEFAULT_MAX_RAM_BYTES):
-                raise ValueError(
-                    f"max_cache_ram_bytes must be an int in [{MIN_FLIGHT_BUDGET_BYTES}, {DEFAULT_MAX_RAM_BYTES}]"
-                )
+                raise ValueError(f"max_cache_ram_bytes must be an int in [{MIN_FLIGHT_BUDGET_BYTES}, {DEFAULT_MAX_RAM_BYTES}]")
             resolved_cache_ram = min(max_cache_ram_bytes, budget_bytes)
-        self._service = service
-        self._budget_bytes = budget_bytes
-        self._max_cache_ram_bytes = resolved_cache_ram
+        self._service, self._budget_bytes, self._max_cache_ram_bytes = service, budget_bytes, resolved_cache_ram
         raw_tbw1 = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, budget_bytes // 4)
         self._tbw1_budget_bytes = raw_tbw1 if raw_tbw1 >= MIN_TBW1_DISK_BUDGET_BYTES else 0
         self._extra_roots = tuple(Path(os.path.abspath(os.fspath(r))) for r in workspace_roots)
-        self._lock = threading.RLock()
-        self._store_lock = threading.RLock()
-        self._tbw1_lock = threading.Lock()
+        self._lock, self._store_lock, self._tbw1_lock = threading.RLock(), threading.RLock(), threading.Lock()
         self._store: FlightBundleStore = FlightBundleStore(None, budget_bytes=budget_bytes)
         self._control: Any = None
         self._starter: Any = None
         # bundle_id -> (bundle, rubric_dict, meta, cache_ram_bytes)
         self._bundles: collections.OrderedDict[str, tuple[FlightBundle, dict[str, Any] | None, dict[str, Any], int]] = collections.OrderedDict()
-        self._cache_ram_bytes = 0
-        self._live_snapshot_ram_bytes = 0
+        self._cache_ram_bytes = self._live_snapshot_ram_bytes = self._in_memory_evicted = self._tbw1_rotations = 0
         self._max_live_snapshot_ram_bytes = resolved_cache_ram
         self._live_runs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._finalizing_runs: set[str] = set()
@@ -98,8 +88,6 @@ class DaemonFlightController:
         self._finalized_runs: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._pre_start_snapshots: collections.OrderedDict[str, tuple[Path | None, ws_capture.WorkspaceTreeSnapshot | None, str | None, int]] = collections.OrderedDict()
         self._pre_start_local = threading.local()
-        self._in_memory_evicted = 0
-        self._tbw1_rotations = 0
         self._recorder: flight_recorder.CausalFlightRecorder | None = None
         self._prelim = flight_handlers.PrelimBundleQueue(self)
 
@@ -196,14 +184,10 @@ class DaemonFlightController:
 
     def _tbw1_base_path_locked(self) -> Path | None:
         flight_dir = self._store.flight_dir
-        if flight_dir is None:
-            return None
-        return flight_dir / f"daemon-{events_hooks.TURNLOG_FILE}"
+        return None if flight_dir is None else (flight_dir / f"daemon-{events_hooks.TURNLOG_FILE}")
 
     def _tbw1_disk_bytes_locked(self) -> int:
-        base = self._tbw1_base_path_locked()
-        if base is None:
-            return 0
+        if (base := self._tbw1_base_path_locked()) is None: return 0
         total = persist.physical_turnlog_bytes(base)
         sidecar = persist.dwpd_sidecar_path(base)
         try:
@@ -477,7 +461,12 @@ class DaemonFlightController:
                 log.debug("daemon flight pre-start workspace capture failed", exc_info=True)
                 ws_dir, t0_snap, ws_err = None, None, "pre_start_capture_failed"
             snap_ram = ws_capture.snapshot_ram_bytes(t0_snap)
+            if not isinstance(tokens, list):
+                tokens = []
+                self._pre_start_local.tokens = tokens
             with self._lock:
+                if (prev := self._pre_start_snapshots.pop(token, None)) is not None:
+                    self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - prev[3])
                 if t0_snap is not None and (self._live_snapshot_ram_bytes + snap_ram) > self._max_live_snapshot_ram_bytes:
                     ws_dir, t0_snap, ws_err, snap_ram = None, None, "live_snapshot_ram_budget_exceeded", 0
                 self._pre_start_snapshots[token] = (ws_dir, t0_snap, ws_err, snap_ram)
@@ -485,10 +474,13 @@ class DaemonFlightController:
                 while len(self._pre_start_snapshots) > MAX_TRACKED_RUNS:
                     _tok, evicted = self._pre_start_snapshots.popitem(last=False)
                     self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted[3])
-            if not isinstance(tokens, list):
-                tokens = []
-                self._pre_start_local.tokens = tokens
-            tokens.append(token)
+            try:
+                tokens.append(token)
+            except BaseException:
+                with self._lock:
+                    if (rolled := self._pre_start_snapshots.pop(token, None)) is not None:
+                        self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - rolled[3])
+                raise
         finally:
             self._service.leave_flight_op()
 
@@ -677,6 +669,8 @@ class DaemonFlightController:
                     observed = run.get("observed")
                     if isinstance(observed, Mapping) and observed.get("detail") == "result_publish_failed":
                         early_result = _EARLY_PUBLISH_FAILED
+                    if (prior_live := self._live_runs.pop(valid_id, None)) is not None:
+                        self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - prior_live.get("snapshot_ram_bytes", 0))
                     finalized_now = failed or early_result is not None
                     if finalized_now:
                         if not failed:
@@ -782,6 +776,8 @@ class DaemonFlightController:
             if method == "flight.replay": return self.handle_replay(params)
             if method == "flight.grade": return self.handle_grade(params)
             return {"code": "method_unknown", "detail": str(method)}
+        except (NameRefused, RecursionError) as exc:
+            return {"code": "request_invalid", "detail": f"request_refused:{type(exc).__name__}"}
         except RuntimeError as exc:
             if "not ready" in str(exc) or "shut down" in str(exc):
                 return {"code": "unavailable", "detail": "daemon_closing"}

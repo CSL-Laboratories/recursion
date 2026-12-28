@@ -68,6 +68,23 @@ class _Output:
             raise _PipeClosed from None
 
 
+def _is_lean_argv(argv) -> bool:
+    if not all(type(arg) is str for arg in argv):
+        return True
+    if len(argv) == 1 and argv[0] == "ping":
+        return True
+    return len(argv) == 2 and argv[0] in ("status", "stop") and argv[1] != "" and not argv[1].startswith("-")
+
+
+def _is_help_argv(argv) -> bool:
+    if not all(type(arg) is str for arg in argv):
+        return False
+    return (list(argv[:1]) in (["-h"], ["--help"])
+            or (len(argv) == 2 and argv[1] in ("-h", "--help"))
+            or (len(argv) >= 2 and argv[-1] in ("-h", "--help")
+                and all(arg != "" and not arg.startswith("-") for arg in argv[:-1])))
+
+
 def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     out, err = _Output(sys.stdout), _Output(sys.stderr)
@@ -83,13 +100,16 @@ def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
 
             print(recursion_core.__version__, file=out, flush=True)
             return 0
-        from recursion_core.control import _lean
+        code = None
+        if _is_lean_argv(argv):
+            from recursion_core.control import _lean
 
-        code = _lean.try_run(argv, out=out)
+            code = _lean.try_run(argv, out=out)
         if code is None:
             from contextlib import redirect_stderr, redirect_stdout
 
-            cli, socket_api = _attribute("cli"), _attribute("SocketAPI")
+            cli = _attribute("cli")
+            socket_api = None if _is_help_argv(argv) else _attribute("SocketAPI")
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli.run(argv, socket_api, commands=cli.shipped_commands)
             err.flush()
@@ -109,14 +129,16 @@ def __getattr__(name):
     if name == "cli":
         from recursion_core.control import cli
 
-        globals()["cli"] = cli
         return cli
     if name == "SocketAPI":
         from recursion_core.control.client import SocketAPI
 
-        globals()["SocketAPI"] = SocketAPI
         return SocketAPI
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | {"cli", "SocketAPI"})
 
 
 if __name__ == "__main__":

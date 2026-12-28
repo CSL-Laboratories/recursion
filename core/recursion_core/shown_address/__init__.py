@@ -53,12 +53,8 @@ Standard library only, so every package of the product can call it.
 
 from __future__ import annotations
 
-from functools import lru_cache
-import ipaddress
-import re
-import string
 from collections.abc import Iterable
-from urllib.parse import urlsplit
+from functools import lru_cache
 
 __all__ = ["HIDDEN_SIGN_IN", "holds_sign_in", "shown_address"]
 
@@ -72,20 +68,44 @@ _PATH_NOT_SHOWN = "<path not shown>"
 _QUERY_NOT_SHOWN = "<query not shown>"
 _FRAGMENT_NOT_SHOWN = "<fragment not shown>"
 _UNREADABLE = "<an address that could not be read; the address is not shown>"
+_MISSING = object()
 
 # The characters of the parts that may be shown. These are the address's grammar, not a figure a person
 # chooses.
-_PLAIN_PATH = frozenset(string.ascii_letters + string.digits + "/-_.")
-_PLAIN_NAME = frozenset(string.ascii_letters + string.digits + "-_.")
-_ASCII_LETTERS = frozenset(string.ascii_letters)
-_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
-_IPV6 = frozenset(string.hexdigits + ":.")
-# Where an authority starts: ``scheme://`` or ``//`` at the front of the text.
-_AUTHORITY_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
+_ASCII_LETTERS_STR = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_DIGITS_STR = "0123456789"
+_PLAIN_PATH = frozenset(_ASCII_LETTERS_STR + _DIGITS_STR + "/-_.")
+_PLAIN_NAME = frozenset(_ASCII_LETTERS_STR + _DIGITS_STR + "-_.")
+_ASCII_LETTERS = frozenset(_ASCII_LETTERS_STR)
+_SCHEME_CHARS = frozenset(_ASCII_LETTERS_STR + _DIGITS_STR + "+.-")
+_IPV6 = frozenset(_DIGITS_STR + "abcdefABCDEF:.")
 # The URL library deletes these wherever they stand, so they alone make no user name.
 _DELETED_BY_THE_LIBRARY = ("\t", "\r", "\n")
 # The URL library strips these (the C0 controls and space) from the front before it reads a scheme.
 _STRIPPED_BY_THE_LIBRARY = "".join(chr(code) for code in range(0x21))
+
+
+def _authority_start_end(text: str) -> int | None:
+    """End offset of ``(?:[A-Za-z][A-Za-z0-9+.-]*:)?//`` anchored at index 0, or None."""
+    raw = text if type(text) is str else str.__str__(text)
+    if raw.startswith("//"):
+        return 2
+    idx = raw.find("://")
+    if idx >= 1 and raw[0] in _ASCII_LETTERS and _SCHEME_CHARS.issuperset(raw[1:idx]):
+        return idx + 3
+    return None
+
+
+def _is_valid_ipv6(address: str) -> bool:
+    mod = globals().get("ipaddress", _MISSING)
+    if mod is _MISSING:
+        import ipaddress as mod
+
+    try:
+        mod.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
 
 
 def _not_shown(what: str) -> str:
@@ -126,13 +146,14 @@ def holds_sign_in(value: object) -> bool:
     try:
         if not isinstance(value, str):
             return False
-        text = value.strip().strip(_STRIPPED_BY_THE_LIBRARY)
+        raw = value if type(value) is str else str.__str__(value)
+        text = raw.strip().strip(_STRIPPED_BY_THE_LIBRARY)
         for ch in _DELETED_BY_THE_LIBRARY:
             text = text.replace(ch, "")
-        front = _AUTHORITY_START.match(text)
-        if front is None:
+        front_end = _authority_start_end(text)
+        if front_end is None:
             return False
-        rest = text[front.end():]
+        rest = text[front_end:]
         ends = [at for at in (rest.find(mark) for mark in "/?#") if at >= 0]
         userinfo, at, _ = rest[:min(ends, default=len(rest))].rpartition("@")
         if not at:
@@ -150,9 +171,7 @@ def _cacheable_authority(authority: str) -> bool:
         end = authority.find("]")
         if end <= 1 or not _IPV6.issuperset(authority[1:end]):
             return False
-        try:
-            ipaddress.IPv6Address(authority[1:end])
-        except ValueError:
+        if not _is_valid_ipv6(authority[1:end]):
             return False
         rest = authority[end + 1:]
         if not rest:
@@ -206,9 +225,7 @@ def _host(hostport: str) -> tuple[str, list[str]] | None:
         address, zone, _ = inside.partition("%")
         if not address or any(ch not in _IPV6 for ch in address):
             return None
-        try:
-            ipaddress.IPv6Address(address)
-        except ValueError:
+        if not _is_valid_ipv6(address):
             return None
         return f"[{address}]", [_ZONE_NOT_SHOWN] if zone else []
     name = hostport.partition(":")[0]
@@ -236,8 +253,12 @@ def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> 
         return "<an empty address>"
     if _odd(text):  # on the text as given, before the URL library deletes or strips any of it
         return _not_shown("white space or a character that cannot be printed inside it")
+    split = globals().get("urlsplit", _MISSING)
+    if split is _MISSING:
+        from urllib.parse import urlsplit as split
+
     try:
-        parts = urlsplit(text)
+        parts = split(text)
     except ValueError as exc:
         return _not_shown(_unparsed(exc))
     if text.startswith("//"):
@@ -276,3 +297,19 @@ def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> 
         notes.append(_FRAGMENT_NOT_SHOWN)
     shown_port = "" if port is None else f":{port}"
     return " ".join([front + shown_host + shown_port + shown_path, *notes])
+
+
+def __getattr__(name: str):
+    if name == "ipaddress":
+        import ipaddress
+
+        return ipaddress
+    if name == "urlsplit":
+        from urllib.parse import urlsplit
+
+        return urlsplit
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | {"ipaddress", "urlsplit"})

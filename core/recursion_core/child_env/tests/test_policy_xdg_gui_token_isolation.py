@@ -29,7 +29,7 @@ ENGINES = ("claude_code", "codex", "grok", "gemini_cli")
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         if os.name == "nt":
-            self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            self.root = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
             self.simulate_posix()
         else:
             self.root = Path(cells.owned_tmpdir("xdg-isolation-"))
@@ -170,9 +170,10 @@ class RuntimeTests(unittest.TestCase):
 
     def test_unreadable_recursion_fails_closed(self):
         original = policy.os.lstat
+        target = self.recursion.resolve()
 
         def denied(path, *args, **kwargs):
-            if Path(path) == self.recursion:
+            if Path(path) == target:
                 raise PermissionError
             return original(path, *args, **kwargs)
 
@@ -269,7 +270,7 @@ class RuntimeTests(unittest.TestCase):
         first = Path(policy._route_runtime_dir())
         self.assertEqual(first.parent, sub.resolve())
         self.recursion.mkdir(mode=0o700)
-        self.assertEqual(list(sub.iterdir()), [first])
+        self.assertEqual([entry.resolve() for entry in sub.iterdir()], [first.resolve()])
         self.assertEqual(self.assert_isolated(self.build()).parent, self.root.resolve())
 
     def test_new_directory_is_checked_before_caching(self):

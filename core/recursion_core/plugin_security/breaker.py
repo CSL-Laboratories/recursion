@@ -58,6 +58,12 @@ _MODEL = re.compile(r"[\x21-\x7e]{1,128}")
 _STORE_MAGIC = "csl-breaker-store/v0"
 _PROBES = ("CREATE TABLE IF NOT EXISTS probes (connection TEXT PRIMARY KEY,"
            " revision INTEGER NOT NULL, owner TEXT, issued REAL, expires REAL)")
+_CHECK_SQL = (
+    "SELECT r.connection, r.plugin_id, r.provider, r.model_version,"
+    " EXISTS(SELECT 1 FROM faulted f WHERE f.run_id = r.run_id),"
+    " EXISTS(SELECT 1 FROM tripped t WHERE t.connection = r.connection)"
+    " FROM runs r WHERE r.run_id = ?"
+)
 
 
 def _check_id(value: object, code: str) -> str:
@@ -256,17 +262,16 @@ class ConnectionBreaker:
         Returns the run's bound provider and model version for the authority profile.
         """
         with self._lock:
-            bound = self._db.execute("SELECT connection, plugin_id, provider, model_version FROM runs"
-                                     " WHERE run_id=?", (run_id,)).fetchone()
+            bound = self._db.execute(_CHECK_SQL, (run_id,)).fetchone()
             if bound is None:
                 raise Refused("run_unknown")
             if bound[1] != plugin_id:
                 raise Refused("run_not_owned")
             if bound[0] != connection:
                 raise Refused("run_connection_mismatch")
-            if self._db.execute("SELECT 1 FROM faulted WHERE run_id=?", (run_id,)).fetchone():
+            if bound[4]:
                 raise Refused("run_faulted")
-            if self._is_tripped(connection):
+            if bound[5] if type(connection) is str else self._is_tripped(connection):
                 raise Refused("connection_tripped")
             return {"provider": bound[2], "model_version": bound[3]}
 

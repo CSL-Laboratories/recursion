@@ -80,11 +80,49 @@ def _expected_info(table, names):
     return rows
 
 
+def _build_insert_sql() -> dict[tuple[str, tuple[str, ...]], str]:
+    out: dict[tuple[str, tuple[str, ...]], str] = {}
+    for table, names in _COLUMNS.items():
+        verb, req = ("INSERT" if table == "pa_event" else "INSERT OR REPLACE"), _REQUIRED[table]
+        opt = [n for n in names if n not in req]
+        for mask in range(1 << len(opt)):
+            cols = tuple(n for n in names if n in req or (n in opt and mask & (1 << opt.index(n))))
+            out[(table, cols)] = f"{verb} INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+    return out
+
+
 _EXPECTED_INFO = {table: _expected_info(table, names) for table, names in _COLUMNS.items()}
 _CHECKED_NAMES = frozenset(name for names in _COLUMNS.values() for name in names)
 _ALLOWED = {table: frozenset(names) for table, names in _COLUMNS.items()}
 _REQUIRED = {**_ALLOWED, "pa_event": frozenset(("ts_ms", "kind"))}
+_INSERT_SQL = _build_insert_sql()
 _INF = float("inf")
+
+
+def _build_fast_verify_sql() -> str:
+    """Single-query live schema check using power-of-two sums (exact bijection with count)."""
+    master_cases, tlist_cases = [], []
+    for idx, ((table, names), ddl) in enumerate(zip(_COLUMNS.items(), _DDL, strict=True)):
+        bit, col_sum, lit_ddl = 1 << idx, (1 << len(names)) - 1, "'" + ddl.replace("'", "''") + "'"
+        col_cases = " ".join(
+            f"WHEN {r[0]} THEN (name='{r[1]}' AND type='INTEGER' AND \"notnull\"={r[3]}"
+            f" AND dflt_value IS NULL AND pk={r[5]})*{1 << r[0]}"
+            for r in _EXPECTED_INFO[table])
+        master_cases.append(
+            f"WHEN '{table}' THEN (m.sql={lit_ddl} AND (SELECT COUNT(*)={len(names)}"
+            f" AND SUM(CASE cid {col_cases} ELSE -1000 END)={col_sum} FROM pragma_table_info('{table}')))*{bit}")
+        tlist_cases.append(
+            f"WHEN '{table}' THEN (type='table' AND ncol={len(names)}"
+            f" AND wr={int(table in _WITHOUT_ROWID)} AND strict=1)*{bit}")
+    n_tbl, tbl_sum, tlist_names = len(_COLUMNS), (1 << len(_COLUMNS)) - 1, ",".join(f"'{t}'" for t in _COLUMNS)
+    return (
+        f"SELECT COUNT(*)={n_tbl} AND SUM(CASE m.name {' '.join(master_cases)} ELSE -100 END)={tbl_sum}"
+        f" AND (SELECT COUNT(*)={n_tbl} AND SUM(CASE name {' '.join(tlist_cases)} ELSE -100 END)={tbl_sum}"
+        f" FROM pragma_table_list WHERE schema='main' AND name IN ({tlist_names}))"
+        " FROM sqlite_master m WHERE m.type='table' AND m.name NOT GLOB 'sqlite_*'")
+
+
+_FAST_VERIFY_SQL = _build_fast_verify_sql()
 
 
 def _check_names(names):
@@ -109,6 +147,12 @@ def _matches_info(info, rows):
 
 
 def verify_schema(conn) -> None:
+    # Check live catalog and PRAGMA metadata in every transaction via one query
+    # when no custom row_factory is installed; fall back for any mismatch or hook.
+    if getattr(conn, "row_factory", None) is None:
+        fast = conn.execute(_FAST_VERIFY_SQL).fetchone()
+        if type(fast) is tuple and len(fast) == 1 and type(fast[0]) is int and fast[0] == 1:
+            return
     definitions = dict(conn.execute("SELECT name, sql FROM sqlite_master "
                                     "WHERE type='table' AND name NOT GLOB 'sqlite_*'"))
     if definitions.keys() != _COLUMNS.keys():
@@ -139,15 +183,21 @@ def verify_schema(conn) -> None:
 
 
 def _validate(table, fields):
-    _check_names(fields)
+    bad_content = False
     for name, val in fields.items():
-        if type(val) is int or type(val) is bool or (val is None and name in _NULLABLE):
-            continue
-        if type(val) is not float or not -_INF < val < _INF:
-            raise PlaneAError(E_PLANE_A_CONTENT)
+        if type(name) is not str or name not in _CHECKED_NAMES:
+            _check_names(fields)
+            bad_content = any(not (type(v) is int or type(v) is bool or (v is None and k in _NULLABLE)
+                                   or (type(v) is float and -_INF < v < _INF)) for k, v in fields.items())
+            break
+        vt = type(val)
+        if not (vt is int or vt is bool or (val is None and name in _NULLABLE) or (vt is float and -_INF < val < _INF)):
+            bad_content = True
+    if bad_content:
+        raise PlaneAError(E_PLANE_A_CONTENT)
     if type(table) is not str or table not in _COLUMNS:
         raise PlaneAError(E_PLANE_A_SCHEMA)
-    if not fields.keys() <= _ALLOWED[table] or not fields.keys() >= _REQUIRED[table]:
+    if not (fields.keys() <= _ALLOWED[table] and fields.keys() >= _REQUIRED[table]):
         raise PlaneAError(E_PLANE_A_SCHEMA, table)
 
 
@@ -188,9 +238,13 @@ def _check_header(path):
                 raise PlaneAError(E_PLANE_A_NO_ENCRYPTION, "plaintext SQLite header refused")
 
 
-def _unlock(conn, key):
-    conn.execute(f"PRAGMA key = \"x'{key.hex()}'\"")
+def _unlock_pragma(conn, key_pragma: str) -> None:
+    conn.execute(key_pragma)
     conn.execute("PRAGMA cipher_page_size = 4096")
+
+
+def _unlock(conn, key):
+    _unlock_pragma(conn, f"PRAGMA key = \"x'{key.hex()}'\"")
 
 
 def _authorize_reader(action, name, value, database, source):
@@ -304,23 +358,25 @@ class PlaneATelemetry(_Telemetry):
             raise PlaneAError(E_PLANE_A_KEY, "expected 32 bytes")
         _guard(driver)
         _probe_cipher(driver)
-        self._drv, self._key = driver, key
-        self._path = Path(db_path).absolute()
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        key_pragma = f"PRAGMA key = \"x'{key.hex()}'\""
+        path = Path(db_path).absolute()
+        ro_dsn = _build_ro_dsn(path)
+        self._drv, self._key, self._key_pragma, self._path, self._ro_dsn = driver, b"", "", path, ""
+        path.parent.mkdir(parents=True, exist_ok=True)
         # An existing empty file may need DDL but is never ours to unlink.
         try:
-            with self._path.open("xb"):
+            with path.open("xb"):
                 fresh = True
         except FileExistsError:
             fresh = False
-            _check_header(self._path)
-        initial = self._path.stat()
-        sidecars = [Path(str(self._path) + suffix) for suffix in ("-wal", "-shm")]
+            _check_header(path)
+        initial = path.stat()
+        sidecars = [Path(str(path) + suffix) for suffix in ("-wal", "-shm")]
         owned = [p for p in sidecars if not os.path.lexists(p)] if fresh else []
         conn = None
         try:
-            self._writer = conn = driver.connect(str(self._path), check_same_thread=False)
-            _unlock(conn, key)
+            self._writer = conn = driver.connect(str(path), check_same_thread=False)
+            _unlock_pragma(conn, key_pragma)
             for setting in ("page_size = 4096", "journal_mode = WAL", "synchronous = NORMAL",
                             "wal_autocheckpoint = 1000", "foreign_keys = ON"):
                 conn.execute("PRAGMA " + setting)
@@ -330,14 +386,16 @@ class PlaneATelemetry(_Telemetry):
                     for ddl in _DDL:
                         conn.execute(ddl)
                 verify_schema(conn)
-            _check_header(self._path)
+            _check_header(path)
             self._checkpoint = self._clock()
+            self._key, self._key_pragma, self._ro_dsn = key, key_pragma, ro_dsn
         except BaseException:
             if conn is not None:
                 conn.close()
-            if fresh and self._path.exists() and os.path.samestat(initial, self._path.stat()):
-                for path in (*owned, self._path):
-                    path.unlink(missing_ok=True)
+            self._key, self._key_pragma, self._ro_dsn = b"", "", ""
+            if fresh and path.exists() and os.path.samestat(initial, path.stat()):
+                for p in (*owned, path):
+                    p.unlink(missing_ok=True)
             raise
 
     def verify_schema(self) -> None:
@@ -350,24 +408,29 @@ class PlaneATelemetry(_Telemetry):
         if now - self._checkpoint >= CHECKPOINT_INTERVAL_S:
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
             self._checkpoint = now
-        verb = "INSERT" if table == "pa_event" else "INSERT OR REPLACE"
-        names = ",".join(fields)
-        marks = ",".join("?" for _ in fields)
+        src = fields
+        if not all(type(n) is str for n in fields):
+            src = {str.__str__(n): v for n, v in fields.items()}
+            if len(src) != len(fields) or not (src.keys() <= _ALLOWED[table] and src.keys() >= _REQUIRED[table]):
+                raise PlaneAError(E_PLANE_A_SCHEMA, table)
+            if any(v is None and k not in _NULLABLE for k, v in src.items()):
+                raise PlaneAError(E_PLANE_A_CONTENT)
+        cols = _COLUMNS[table] if len(src) == len(_COLUMNS[table]) else tuple(c for c in _COLUMNS[table] if c in src)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             verify_schema(conn)
-            conn.execute(f"{verb} INTO {table} ({names}) VALUES ({marks})", tuple(fields.values()))
+            conn.execute(_INSERT_SQL[(table, cols)], tuple(src[c] for c in cols))
 
     def read_query(self, sql: str, params: tuple[int | float, ...] = ()) -> list[tuple[object, ...]]:
         _guard(self._drv)
         with self._lock:
             self._check_open()
-            key = self._key
-        ro_dsn = _build_ro_dsn(self._path)
+            key_pragma = self._key_pragma
+            ro_dsn = self._ro_dsn
         t0 = self._clock()
         reader = self._drv.connect(ro_dsn, uri=True)
         try:
-            _unlock(reader, key)
+            _unlock_pragma(reader, key_pragma)
             reader.execute("PRAGMA query_only = 1")
             reader.execute("PRAGMA wal_autocheckpoint = 0")
             if reader.execute("PRAGMA query_only").fetchone() != (1,):
@@ -387,6 +450,7 @@ class PlaneATelemetry(_Telemetry):
             if not self._closed:
                 self._writer.close()
                 self._key = b""
+                self._key_pragma = ""
                 super().close()
 
 

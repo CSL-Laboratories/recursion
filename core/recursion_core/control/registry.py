@@ -29,6 +29,7 @@ stop is refused.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import threading
 from collections.abc import Callable
@@ -173,6 +174,8 @@ class OwnerLockTable:
 
 
 _PLAIN_COPY_DEPTH = 64  # past this nesting a record is copied by copy.deepcopy, as before
+_ORIG_DEEPCOPY = copy.deepcopy
+_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 
 
 class _NotPlain(Exception):
@@ -181,38 +184,108 @@ class _NotPlain(Exception):
 
 def _plain_copy(value, depth: int, seen: set[int]):
     kind = type(value)
-    if kind is str or kind is int or kind is float or kind is bool or value is None:
+    if kind in _SCALAR_TYPES:
         return value
-    if depth >= _PLAIN_COPY_DEPTH:
+    if depth >= _PLAIN_COPY_DEPTH or kind not in (dict, list):
         raise _NotPlain
+    ident = id(value)
+    if ident in seen:
+        raise _NotPlain
+    seen.add(ident)
+    scalars, next_depth = _SCALAR_TYPES, depth + 1
     if kind is dict:
-        ident = id(value)
-        if ident in seen:
-            raise _NotPlain
-        seen.add(ident)
         copied = {}
         for key, item in value.items():
             if type(key) is not str:
                 raise _NotPlain
-            copied[key] = _plain_copy(item, depth + 1, seen)
+            copied[key] = item if type(item) in scalars else _plain_copy(item, next_depth, seen)
         return copied
-    if kind is list:
-        ident = id(value)
-        if ident in seen:
-            raise _NotPlain
-        seen.add(ident)
-        return [_plain_copy(item, depth + 1, seen) for item in value]
-    raise _NotPlain
+    return [item if type(item) in scalars else _plain_copy(item, next_depth, seen) for item in value]
 
 
 def _copy_record(rec: dict) -> dict:
     """``copy.deepcopy(rec)`` for a record of plain JSON values (an exact dict with str keys, list, str, int, float,
     bool or None), built without deepcopy's memo. Any other value anywhere in it, a repeated container, or a nesting
     past ``_PLAIN_COPY_DEPTH``, is copied by ``copy.deepcopy`` itself."""
+    if type(rec) is not dict:
+        try:
+            return _plain_copy(rec, 0, set())
+        except _NotPlain:
+            return copy.deepcopy(rec)
     try:
-        return _plain_copy(rec, 0, set())
+        seen: set[int] | None = None
+        copied, scalars = {}, _SCALAR_TYPES
+        for key, item in rec.items():
+            if type(key) is not str:
+                raise _NotPlain
+            kind = type(item)
+            if kind in scalars:
+                copied[key] = item
+                continue
+            if kind not in (dict, list):
+                raise _NotPlain
+            if seen is None:
+                seen = {id(rec)}
+            ident = id(item)
+            if ident in seen:
+                raise _NotPlain
+            seen.add(ident)
+            if kind is dict:
+                sub = {}
+                for sk, sv in item.items():
+                    if type(sk) is not str:
+                        raise _NotPlain
+                    sub[sk] = sv if type(sv) in scalars else _plain_copy(sv, 2, seen)
+                copied[key] = sub
+            else:
+                out = []
+                for elem in item:
+                    ek = type(elem)
+                    if ek in scalars:
+                        out.append(elem)
+                    elif ek is dict:
+                        ei = id(elem)
+                        if ei in seen:
+                            raise _NotPlain
+                        seen.add(ei)
+                        ed = {}
+                        for dk, dv in elem.items():
+                            if type(dk) is not str:
+                                raise _NotPlain
+                            ed[dk] = dv if type(dv) in scalars else _plain_copy(dv, 3, seen)
+                        out.append(ed)
+                    else:
+                        out.append(_plain_copy(elem, 2, seen))
+                copied[key] = out
+        return copied
     except _NotPlain:
         return copy.deepcopy(rec)
+
+
+def _copy_rec(rec: dict) -> dict:
+    """Fast plain-record copy for paths upgraded from ``copy.deepcopy``; honors a patched hook."""
+    return _copy_record(rec) if copy.deepcopy is _ORIG_DEEPCOPY else copy.deepcopy(rec)
+
+
+def _dirty_method(fn):
+    def wrapped(self, *args, **kwargs):
+        self.dirty = True
+        return fn(self, *args, **kwargs)
+    return wrapped
+
+
+class _TrackedRuns(dict):
+    """``dict`` backing ``InMemoryRunRegistry._runs`` that flags external key mutations."""
+    __slots__ = ("dirty",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dirty = False
+
+    _put_tracked = dict.__setitem__
+    __setitem__, __delitem__ = _dirty_method(dict.__setitem__), _dirty_method(dict.__delitem__)
+    pop, popitem, clear = _dirty_method(dict.pop), _dirty_method(dict.popitem), _dirty_method(dict.clear)
+    update, setdefault, __ior__ = _dirty_method(dict.update), _dirty_method(dict.setdefault), _dirty_method(dict.__ior__)
 
 
 class RunRegistry(Protocol):
@@ -259,12 +332,16 @@ class InMemoryRunRegistry:
         self._marker = 0
         self._member_refusal: str | None = None
         self.commit_gate: Callable[[dict], None] | None = None
-        self._runs: dict[str, dict] = {}
+        self._runs: dict[str, dict] = _TrackedRuns()
+        self._sorted_keys: list[str] | None = []
+        self._exact_str_keys = True
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
-        for raw in records or []:
-            rec = copy.deepcopy(raw)
-            self._load_record(rec)
-            self._store(rec)
+        if records:
+            self._sorted_keys = None
+            for raw in records:
+                rec = _copy_rec(raw)
+                self._load_record(rec)
+                self._store(rec)
 
     def _load_record(self, rec: dict) -> None:
         """Accept a snapshot from an older process.
@@ -329,17 +406,52 @@ class InMemoryRunRegistry:
         return bool(self._processes(pid))
 
     def _store(self, rec: dict) -> None:
-        old = self._runs.get(rec["run_id"])
+        run_id = rec["run_id"]
+        runs = self._runs
+        old = runs.get(run_id)
         old_key = _start_index_key(old) if old is not None else None
         new_key = _start_index_key(rec)
         if old_key is not None and old_key != new_key:
-            self._unlink_start(old_key, rec["run_id"])
-        self._runs[rec["run_id"]] = rec
+            self._unlink_start(old_key, run_id)
+        if type(runs) is _TrackedRuns:
+            runs._put_tracked(run_id, rec)
+        else:
+            runs[run_id] = rec
+        if old is None:
+            if type(run_id) is not str:
+                self._exact_str_keys = False
+                self._sorted_keys = None
+            elif type(runs) is not _TrackedRuns or runs.dirty:
+                self._sorted_keys = None
+            elif self._sorted_keys is not None:
+                keys = self._sorted_keys
+                if not keys or run_id > keys[-1]:
+                    keys.append(run_id)
+                else:
+                    bisect.insort(keys, run_id)
         if new_key is None:
             return
         ids = self._starts.setdefault(new_key, [])
-        if rec["run_id"] not in ids:  # same key on update keeps its place; a new duplicate is appended
-            ids.append(rec["run_id"])
+        if run_id not in ids:  # same key on update keeps its place; a new duplicate is appended
+            ids.append(run_id)
+
+    def _ordered_keys(self) -> list[str]:
+        """Return run ids in sorted order, rebuilding if direct ``_runs`` mutations drifted."""
+        runs = self._runs
+        if type(runs) is not _TrackedRuns:
+            self._sorted_keys = None
+            return sorted(runs)
+        if not self._exact_str_keys:
+            runs.dirty = False
+            return sorted(runs)
+        keys = self._sorted_keys
+        if runs.dirty or keys is None or len(keys) != len(runs):
+            runs.dirty = False
+            if not all(type(k) is str for k in runs):
+                self._exact_str_keys, self._sorted_keys = False, None
+                return sorted(runs)
+            keys = self._sorted_keys = sorted(runs)
+        return keys
 
     def _unlink_start(self, key: tuple[str, str], run_id: str) -> None:
         ids = self._starts.get(key)
@@ -370,7 +482,13 @@ class InMemoryRunRegistry:
 
     def list(self) -> list[dict]:
         with self._lock:
-            return [_copy_record(self._runs[k]) for k in sorted(self._runs)]
+            runs = self._runs
+            try:
+                recs = [runs[k] for k in self._ordered_keys()]
+            except KeyError:
+                self._sorted_keys = None
+                recs = [runs[k] for k in self._ordered_keys()]
+            return [_copy_record(r) for r in recs]
 
     def list_page(self, after: str | None, limit: int):
         """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
@@ -383,12 +501,33 @@ class InMemoryRunRegistry:
         """
         if type(self).list is not InMemoryRunRegistry.list or "list" in vars(self):
             return None
+        copier = _copy_record if copy.deepcopy is _ORIG_DEEPCOPY else copy.deepcopy
         with self._lock:
-            if after is not None and after not in self._runs:
+            runs = self._runs
+            if after is not None and after not in runs:
                 return False, []
-            keys = sorted(self._runs)
-            start = 0 if after is None else keys.index(after) + 1
-            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
+            for attempt in range(2):
+                keys = self._ordered_keys()
+                if after is None:
+                    start = 0
+                elif self._exact_str_keys and type(after) is str:
+                    idx = bisect.bisect_left(keys, after)
+                    if idx >= len(keys) or keys[idx] != after:
+                        if attempt:
+                            raise KeyError(after)
+                        self._sorted_keys = None
+                        continue
+                    start = idx + 1
+                else:
+                    start = keys.index(after) + 1
+                try:
+                    recs = [runs[k] for k in keys[start:start + limit + 1]]
+                    break
+                except KeyError:
+                    if attempt:
+                        raise
+                    self._sorted_keys = None
+            return True, [copier(r) for r in recs]
 
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.
@@ -467,7 +606,7 @@ class InMemoryRunRegistry:
             with self._lock:
                 if self._runs.get(run_id) is not rec:
                     continue
-                updated = copy.deepcopy(rec)
+                updated = _copy_rec(rec)
                 updated["members"] = live
                 updated["generation"] = rec["generation"] + 1
                 updated["stop_attestation"] = None
@@ -609,17 +748,17 @@ class InMemoryRunRegistry:
         for member in members:
             if member["member_id"] == member_id:
                 if member["pid"] == pid:
-                    return copy.deepcopy(current)
+                    return _copy_rec(current)
                 raise JoinRefused(run_id, "member_id")
         if not store:
-            return copy.deepcopy(current)
-        updated = copy.deepcopy(current)
+            return _copy_rec(current)
+        updated = _copy_rec(current)
         updated["members"] = sorted([*members, {"member_id": member_id, "pid": pid}],
                                     key=lambda item: item["member_id"])
         updated["generation"] = expected_generation + 1
         updated["stop_attestation"] = None
         self._store(updated)
-        return copy.deepcopy(updated)
+        return _copy_rec(updated)
 
     def find_start(self, tenant: str, client_key: str) -> dict | None:
         with self._lock:

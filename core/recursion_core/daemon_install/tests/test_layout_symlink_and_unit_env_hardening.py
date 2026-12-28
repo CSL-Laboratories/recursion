@@ -248,17 +248,43 @@ class UnitPassEnvironmentHomeHardeningTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(layout.os.path, "join", side_effect=posixpath.join))
             return unit.state_elsewhere(unit_text.encode("utf-8"), home, state_home)
 
-    def test_pass_environment_home_alongside_environment_home_is_refused(self) -> None:
-        cases = (
-            "[Service]\nEnvironment=HOME=/srv/svc\nPassEnvironment=HOME\nExecStart=/old\n",
-            "[Service]\nEnvironment=HOME=/srv/svc\nPassEnvironment=FOO HOME BAR\nExecStart=/old\n",
-            "[Service]\nEnvironment=HOME=%h\nPassEnvironment=HOME\nExecStart=/old\n",
+    def test_explicit_environment_home_takes_precedence_over_pass_environment(self) -> None:
+        default_home_unit = "[Service]\nEnvironment=HOME=%h\nPassEnvironment=HOME\nExecStart=/old\n"
+        self.assertIsNone(self._eval(default_home_unit, "/home/me", None))
+        self.assertEqual(
+            self._eval(default_home_unit, "/home/me", "/custom/state"),
+            "sets no XDG_STATE_HOME, so the daemon keeps its state under /home/me/.local/state, "
+            "not under the chosen /custom/state",
         )
-        for text in cases:
-            for target in ("/srv/svc/.local/state", None, "/custom/state"):
-                with self.subTest(text=text, target=target):
-                    why = self._eval(text, "/home/me", target)
-                    self.assertEqual(why, "passes the user manager's own HOME to the daemon (PassEnvironment)")
+
+        for pass_line in ("PassEnvironment=HOME", "PassEnvironment=FOO HOME BAR"):
+            custom_home_unit = f"[Service]\nEnvironment=HOME=/srv/svc\n{pass_line}\nExecStart=/old\n"
+            with self.subTest(pass_line=pass_line):
+                self.assertIsNone(self._eval(custom_home_unit, "/home/me", "/srv/svc/.local/state"))
+                self.assertEqual(
+                    self._eval(custom_home_unit, "/home/me", None),
+                    "sets HOME=/srv/svc, so the daemon's default state folder is under it",
+                )
+                self.assertEqual(
+                    self._eval(custom_home_unit, "/home/me", "/custom/state"),
+                    "sets HOME=/srv/svc, so the daemon keeps its state under /srv/svc/.local/state, "
+                    "not under the chosen /custom/state",
+                )
+
+        for bad_home in ("relative/home", "%u/svc"):
+            bad_unit = f"[Service]\nEnvironment=HOME={bad_home}\nPassEnvironment=HOME\nExecStart=/old\n"
+            with self.subTest(bad_home=bad_home):
+                self.assertEqual(
+                    self._eval(bad_unit, "/home/me", None),
+                    f"sets HOME={bad_home}, so the daemon's default state folder is under it",
+                )
+
+        reset_unit = "[Service]\nEnvironment=HOME=%h\nEnvironment=\nPassEnvironment=HOME\nExecStart=/old\n"
+        self.assertIsNone(self._eval(reset_unit, "/home/me", None))
+        self.assertEqual(
+            self._eval(reset_unit, "/home/me", "/custom/state"),
+            "passes the user manager's own HOME to the daemon (PassEnvironment)",
+        )
 
     def test_pass_environment_home_with_chosen_state_home_reports_pass_environment(self) -> None:
         for directive in ("PassEnvironment=HOME", "PassEnvironment=FOO HOME BAR"):
@@ -307,24 +333,32 @@ class UnitPassEnvironmentHomeHardeningTests(unittest.TestCase):
 
     def test_pass_environment_home_respects_exact_valued_home_unset(self) -> None:
         exact_cases = (
+            "[Service]\nEnvironment=HOME=%h\nUnsetEnvironment=HOME=%h\nPassEnvironment=HOME\nExecStart=/old\n",
             "[Service]\nPassEnvironment=HOME\nEnvironment=HOME=%h/svc\nUnsetEnvironment=HOME=/home/me/svc\nExecStart=/old\n",
             "[Service]\nPassEnvironment=HOME\nEnvironment=HOME=/home/me/svc\nUnsetEnvironment=HOME=%h/svc\nExecStart=/old\n",
         )
         for text in exact_cases:
             with self.subTest(text=text):
                 self.assertIsNone(self._eval(text, "/home/me", None))
-                why_custom = self._eval(text, "/home/me", "/custom/state")
-                self.assertEqual(why_custom, "passes the user manager's own HOME to the daemon (PassEnvironment)")
+                for target in ("/custom/state", "/home/me/svc/.local/state"):
+                    why_custom = self._eval(text, "/home/me", target)
+                    self.assertEqual(why_custom, "passes the user manager's own HOME to the daemon (PassEnvironment)")
 
-        # Non-matching valued unset leaves Environment=HOME active alongside PassEnvironment=HOME.
+        # Non-matching valued unset leaves Environment=HOME active and overriding PassEnvironment=HOME.
         non_matching = (
             "[Service]\nPassEnvironment=HOME\nEnvironment=HOME=%h/svc\n"
             "UnsetEnvironment=HOME=/home/me/other\nExecStart=/old\n"
         )
-        for target in (None, "/home/me/svc/.local/state", "/custom/state"):
-            with self.subTest(target=target):
-                why = self._eval(non_matching, "/home/me", target)
-                self.assertEqual(why, "passes the user manager's own HOME to the daemon (PassEnvironment)")
+        self.assertIsNone(self._eval(non_matching, "/home/me", "/home/me/svc/.local/state"))
+        self.assertEqual(
+            self._eval(non_matching, "/home/me", None),
+            "sets HOME=%h/svc, so the daemon's default state folder is under it",
+        )
+        self.assertEqual(
+            self._eval(non_matching, "/home/me", "/custom/state"),
+            "sets HOME=%h/svc, so the daemon keeps its state under /home/me/svc/.local/state, "
+            "not under the chosen /custom/state",
+        )
 
         # Unexpanded specifier in valued unset still fails conservatively.
         indet = (

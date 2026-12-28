@@ -44,7 +44,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
-from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused
+from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused, is_device_name
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -365,8 +365,10 @@ def _release(handle: object, *, check: bool = False) -> None:
 
 
 def _one_name(name: str) -> str:
-    """A single name below a held folder: no separator, no NUL, not ``.`` or ``..``."""
-    if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
+    """A single name below a held folder: no separator, ADS, control/surrogate char, device name, or trailing dot/space."""
+    if (type(name) is not str or name in ("", ".", "..") or name[-1] in ". "
+            or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\\/:*?"<>|' for ch in name)
+            or is_device_name(name)):
         raise Win32Refused("path_refused")
     return name
 
@@ -445,6 +447,7 @@ class Api:
     """Real Windows backend. One instance talks to kernel32, advapi32 and ntdll."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._locked: set[int] = set()
 
     def current_user_sid(self) -> str:
@@ -690,24 +693,31 @@ class Api:
                 if err == ERROR_LOCK_VIOLATION:
                     raise SharingViolation(err, "the daemon lock is held")
                 raise OSError(err, "LockFileEx failed", None, err)
-            self._locked.add(held)
+            with self._lock:
+                self._locked.add(held)
         except BaseException:
             _release(held)
             raise
         return held
 
     def release_handle(self, handle: object) -> None:
-        locked = handle in self._locked
-        unlock_err: OSError | None = None
-        try:
-            if locked:
+        if not handle or handle == _INVALID:
+            return
+        with self._lock:
+            if handle in self._locked:
                 self._locked.discard(handle)
-                if not _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(_OVERLAPPED())):
-                    unlock_err = _last_error("UnlockFileEx")
-        finally:
-            _release(handle, check=locked and unlock_err is None)
-        if unlock_err is not None:
-            raise unlock_err
+                unlock_err: OSError | None = None
+                try:
+                    if not _kernel32.UnlockFileEx(
+                        handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(_OVERLAPPED()),
+                    ):
+                        unlock_err = _last_error("UnlockFileEx")
+                finally:
+                    _release(handle, check=unlock_err is None)
+                if unlock_err is not None:
+                    raise unlock_err
+                return
+        _release(handle, check=False)
 
     def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
@@ -718,17 +728,9 @@ class Api:
 
     def _attributes(self, handle: object) -> Probe:
         info = _FILE_ATTRIBUTE_TAG_INFO()
-        ok = _kernel32.GetFileInformationByHandleEx(
-            handle, FILE_ATTRIBUTE_TAG_INFO, ctypes.byref(info), ctypes.sizeof(info),
-        )
-        if not ok:
+        if not _kernel32.GetFileInformationByHandleEx(handle, FILE_ATTRIBUTE_TAG_INFO, ctypes.byref(info), ctypes.sizeof(info)):
             raise _last_error("GetFileInformationByHandleEx")
-        return Probe(
-            bool(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY),
-            bool(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
-            None,
-            None,
-        )
+        return Probe(bool(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY), bool(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), None, None)
 
     def _read_security(self, handle: object) -> tuple[str, str]:
         if _NATIVE_WIN32_DLLS:
@@ -775,9 +777,7 @@ class Api:
     def _write_security(self, handle: object, sddl: str) -> None:
         sd = _sddl_to_sd(sddl)
         try:
-            present = wintypes.BOOL()
-            dacl = ctypes.c_void_p()
-            dacl_defaulted = wintypes.BOOL()
+            present, dacl, dacl_defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
             if not _advapi32.GetSecurityDescriptorDacl(
                 sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(dacl_defaulted),
             ):

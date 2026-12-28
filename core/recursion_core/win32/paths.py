@@ -28,7 +28,7 @@ STATE_NAME = "Recursion"
 _SID = re.compile(r"^S-[0-9]+(-[0-9]+)+$", re.IGNORECASE)
 # MCP reads group 1 at successive offsets. user_only_dacl uses fullmatch for the entire DACL body.
 _ACE = re.compile(r"\(([^()]+)\)")
-_DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
+_DEVICE = re.compile(r"CON|PRN|AUX|NUL|CLOCK\$|(?:COM|LPT)[0-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
 _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
 # FILE_ALL_ACCESS, the rights of the one ACE: its SDDL code, and the number an SDDL string may spell instead.
 FULL_ACCESS_CODE = "FA"
@@ -70,13 +70,15 @@ def protected_sddl(sid: str) -> str:
     here is used when an object is created; a repair writes the DACL alone.
     """
 
-    if _SID.fullmatch(sid) is None:
+    if type(sid) is not str or _SID.fullmatch(sid) is None:
         raise Win32Refused("sid_refused")
     return f"O:{sid}G:{sid}D:P(A;;FA;;;{sid})"
 
 
 def is_device_name(name: str) -> bool:
     """Windows reserves a device stem even with spaces before an extension."""
+    if not isinstance(name, str):
+        return False
     return _DEVICE.fullmatch(name.partition(".")[0].rstrip(" ").upper()) is not None
 
 
@@ -88,7 +90,8 @@ def normalize_windows_path(path: str) -> str:
     uppercased. A drive root stays ``C:\\``.
     """
 
-    if not isinstance(path, str) or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+    if (not isinstance(path, str) or not path
+            or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in path)):
         raise Win32Refused("path_refused")
     extended = False
     body = path.replace("/", "\\")
@@ -213,7 +216,7 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     narrower ACE is not user-only in this sense and is repaired.
     """
 
-    if not sddl or _SID.fullmatch(sid) is None:
+    if type(sddl) is not str or not sddl or type(sid) is not str or _SID.fullmatch(sid) is None:
         return False
     section = _dacl_section(sddl)
     if section is None or not _protected(section[0]):

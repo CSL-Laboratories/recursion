@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import threading
 from contextlib import ExitStack
@@ -61,6 +62,17 @@ def _limits(flags, required):
     return flags
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(text: str) -> float:
+    val = float(text)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {text}")
+    return val
+
+
 class Win32LpacBackendBase:
     """Caller-supplied persistent worker uses one JSON request and response per line."""
 
@@ -74,6 +86,65 @@ class Win32LpacBackendBase:
             fn.restype = self.c.c_void_p
         self.k.LocalFree.argtypes = [self.c.c_void_p]
         self.a.FreeSid.argtypes = [self.c.c_void_p]
+        self._bind_native_signatures()
+
+    def _bind_native_signatures(self) -> None:
+        """Bind explicit 64-bit ctypes signatures when backed by real Win32 DLLs."""
+        c = self.c
+        cdll = getattr(c, "CDLL", None)
+        if cdll is None:
+            return
+        ptr, wstr, uint, slong, sint, size_t = c.c_void_p, c.c_wchar_p, c.c_uint, c.c_long, c.c_int, c.c_size_t
+        p_ptr, p_uint, p_sint, p_size_t = c.POINTER(ptr), c.POINTER(uint), c.POINTER(sint), c.POINTER(size_t)
+        specs = (
+            (self.k, (
+                ("CreateJobObjectW", [ptr, wstr], ptr),
+                ("GetCurrentProcess", [], ptr),
+                ("SetInformationJobObject", [ptr, sint, ptr, uint], sint),
+                ("TerminateJobObject", [ptr, uint], sint),
+                ("TerminateProcess", [ptr, uint], sint),
+                ("CloseHandle", [ptr], sint),
+                ("ResumeThread", [ptr], uint),
+                ("GetProcessTimes", [ptr, ptr, ptr, ptr, ptr], sint),
+                ("InitializeProcThreadAttributeList", [ptr, uint, uint, p_size_t], sint),
+                ("UpdateProcThreadAttribute", [ptr, uint, size_t, ptr, size_t, ptr, ptr], sint),
+                ("DeleteProcThreadAttributeList", [ptr], None),
+                ("CreateProcessW", [wstr, wstr, ptr, ptr, sint, uint, ptr, wstr, ptr, ptr], sint),
+            )),
+            (self.a, (
+                ("OpenProcessToken", [ptr, uint, p_ptr], sint),
+                ("GetTokenInformation", [ptr, uint, ptr, uint, p_uint], sint),
+                ("DuplicateTokenEx", [ptr, uint, ptr, sint, sint, p_ptr], sint),
+                ("AccessCheck", [ptr, ptr, uint, ptr, ptr, p_uint, p_uint, p_sint], sint),
+                ("ConvertStringSidToSidW", [wstr, p_ptr], sint),
+                ("ConvertSidToStringSidW", [ptr, ptr], sint),
+                ("ConvertStringSecurityDescriptorToSecurityDescriptorW", [wstr, uint, p_ptr, ptr], sint),
+            )),
+            (self.u, (
+                ("GetProcessWindowStation", [], ptr),
+                ("SetProcessWindowStation", [ptr], sint),
+                ("CreateWindowStationW", [wstr, uint, uint, ptr], ptr),
+                ("CreateDesktopW", [wstr, wstr, ptr, uint, uint, ptr], ptr),
+                ("CloseWindowStation", [ptr], sint),
+                ("CloseDesktop", [ptr], sint),
+            )),
+            (self.env, (
+                ("CreateAppContainerProfile", [wstr, wstr, wstr, ptr, uint, p_ptr], slong),
+                ("DeriveAppContainerSidFromAppContainerName", [wstr, p_ptr], slong),
+                ("DeleteAppContainerProfile", [wstr], slong),
+            )),
+            (self.lsa, (
+                ("LsaEnumerateLogonSessions", [p_uint, p_ptr], slong),
+                ("LsaFreeReturnBuffer", [ptr], slong),
+            )),
+        )
+        for dll, entries in specs:
+            if not isinstance(dll, cdll):
+                continue
+            for name, argtypes, restype in entries:
+                fn = getattr(dll, name)
+                fn.argtypes = argtypes
+                fn.restype = restype
 
     def _ok(self, value):
         if not value:
@@ -303,6 +374,8 @@ class Win32LpacBackendBase:
     def dispatch(self, slot, argv):
         import json
         data = json.dumps({"argv": argv}, allow_nan=False).encode() + b"\n"
+        if len(data) > 65536:
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
         with ExitStack() as pipes:
             # Own both descriptors during I/O so a concurrent abort cannot recycle them.
             with self._lock:
@@ -312,12 +385,26 @@ class Win32LpacBackendBase:
                 incoming = os.dup(recv)
                 pipes.callback(os.close, incoming)
             stream = pipes.enter_context(os.fdopen(incoming, "rb", closefd=False))
-            if len(data) > 65536 or os.write(output, data) != len(data):
-                raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+            pending = memoryview(data)
+            while pending:
+                written = os.write(output, pending)
+                if written <= 0:
+                    raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+                pending = pending[written:]
             reply = stream.readline(65537)
         if len(reply) > 65536 or not reply.endswith(b"\n"):
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
-        return json.loads(reply)
+        try:
+            parsed = json.loads(
+                reply.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                parse_float=_finite_float,
+            )
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED") from None
+        if type(parsed) is not dict:
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
+        return parsed
 
     def terminate_process(self, slot):
         self._ok(self.k.TerminateProcess(self.c.c_void_p(slot.worker_handle), 1))
@@ -349,9 +436,17 @@ class Win32LpacBackendBase:
             self._ok(close(self.c.c_void_p(handle)))
 
         # Register in reverse so every job precedes its desktop and station, pool last.
+        # Partial teardown (slots given without pool_job) only deletes those slots' profiles,
+        # preserving profiles of still-active deferred slots until they settle or final teardown.
+        slot_profiles = {
+            name for slot in slots if (name := getattr(slot, "appcontainer_name", None))
+        }
         with ExitStack() as cleanup:
             with self._lock:
-                profiles = list(self._created_profiles)
+                if slots and not pool_job:
+                    profiles = sorted(name for name in self._created_profiles if name in slot_profiles)
+                else:
+                    profiles = sorted(self._created_profiles)
             if profiles and self.env is not None and hasattr(self.env, "DeleteAppContainerProfile"):
                 for name in reversed(profiles):
                     cleanup.callback(self._delete_profile, name)

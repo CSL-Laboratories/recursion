@@ -12,6 +12,7 @@ import sys
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
+    from .unix import TransportClient, TransportServer
 
 from .errors import (
     FrameError,
@@ -23,23 +24,60 @@ from .errors import (
     TransportBusy,
     TransportRefused,
 )
-from .handlers import Connection, with_ping_health
-from .peercred import PeerCred, get_peer_cred
-from .unix import TransportClient, TransportServer, UnixControlClient, UnixControlServer, refuse_remote_bind
 
 
 _transport = sys.modules[__name__]
+_LAZY_SUBMODULES: frozenset[str] = frozenset({
+    "_unix_server_lifecycle",
+    "framing",
+    "handlers",
+    "peercred",
+    "unix",
+})
+_LAZY_EXPORTS: dict[str, str] = {
+    "Connection": "handlers",
+    "with_ping_health": "handlers",
+    "PeerCred": "peercred",
+    "get_peer_cred": "peercred",
+    "TransportClient": "unix",
+    "TransportServer": "unix",
+    "UnixControlClient": "unix",
+    "UnixControlServer": "unix",
+    "refuse_remote_bind": "unix",
+    "WindowsControlClient": "windows",
+    "WindowsControlServer": "windows",
+}
+
+
+def _load_submodule(submod: str) -> Any:
+    import importlib
+
+    if submod == "handlers":
+        return importlib.import_module(".handlers", __package__)
+    if submod == "peercred":
+        return importlib.import_module(".peercred", __package__)
+    if submod == "unix":
+        return importlib.import_module(".unix", __package__)
+    if submod == "windows":
+        return importlib.import_module(".windows", __package__)
+    if submod == "framing":
+        return importlib.import_module(".framing", __package__)
+    if submod == "_unix_server_lifecycle":
+        return importlib.import_module("._unix_server_lifecycle", __package__)
+    raise AttributeError(submod)
 
 
 def __getattr__(name: str) -> Any:
-    if name not in ("WindowsControlClient", "WindowsControlServer"):
+    if name in _LAZY_SUBMODULES:
+        return _load_submodule(name)
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
         raise AttributeError(name)
-    from .windows import WindowsControlClient, WindowsControlServer
-    return globals().setdefault(name, locals()[name])
+    return getattr(_load_submodule(target), name)
 
 
 def __dir__():
-    return sorted(set(globals()).union(__all__))
+    return sorted(set(globals()).union(__all__, _LAZY_SUBMODULES))
 
 
 def _is_windows(platform: str) -> bool:
@@ -50,14 +88,14 @@ def create_server(directory: object, handler: Any, *, platform: str | None = Non
     """The platform's server; Windows raises ``PlatformNotSupported`` (F40)."""
     if _is_windows(platform or sys.platform):
         return _transport.WindowsControlServer(directory, handler, **kwargs)
-    return UnixControlServer(directory, handler, **kwargs)
+    return _transport.UnixControlServer(directory, handler, **kwargs)
 
 
 def create_client(path: object, *, platform: str | None = None, **kwargs: Any) -> TransportClient:
     """The platform's client; Windows raises ``PlatformNotSupported`` (F40)."""
     if _is_windows(platform or sys.platform):
         return _transport.WindowsControlClient(path, **kwargs)
-    return UnixControlClient(path, **kwargs)
+    return _transport.UnixControlClient(path, **kwargs)
 
 
 __all__ = [

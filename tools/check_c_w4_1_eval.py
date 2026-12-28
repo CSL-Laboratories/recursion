@@ -81,7 +81,7 @@ MUTANTS = (
      T_CARD + "tests_scorecard_mcnemar_hand_values", "McNemar includes concordant pairs"),
     ("CW41-M9", STATS, "            total += ia[i] - ib[i]", "            total += ia[i] - ib[stream.below(n)]",
      T_CARD + "tests_scorecard_bootstrap_paired", "bootstrap resamples unpaired"),
-    ("CW41-M10", REGISTER, "    missing = sorted(planned - present)", "    missing = []",
+    ("CW41-M10", REGISTER, "    if planned - outcomes.keys():", "    if False:",
      T_CARD + "tests_scorecard_missing_primary_refused", "audit accepts a missing primary"),
     ("CW41-M11", VERIFY, "        if entries[name] != replayed[name]:", "        if False:",
      T_CARD + "tests_scorecard_table_edit_detected", "verifier skips the replay comparison"),

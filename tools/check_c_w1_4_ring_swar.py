@@ -56,7 +56,7 @@ CUTS = (
     ("CW14-M3", SWAR, "out.append(_C1_MARKS[mv[start + 1]])", "pass", SWAR_TESTS + "test_swar_raw_c1_marked"),
     ("CW14-M4", SWAR, "return inner._state == _GROUND and not inner._cr", "return not inner._cr",
      SWAR_TESTS + "test_swar_osc_hidden"),
-    ("CW14-M5", RING, "COMMIT.pack_into(self._view, word, 0)", "COMMIT.pack_into(self._view, word, seq + 1)",
+    ("CW14-M5", RING, "staged.extend(piece)", "staged.extend(piece); self._guarded(self._put, (bytes(staged),), deadline)",
      RING_TESTS + "test_ring_lease_interrupted_copy_no_commit"),
     ("CW14-M6", RING, "return HEADER.size + (seq % self.slots) * (SLOT.size + self.cap)",
      "return HEADER.size + (seq % (self.slots + 1)) * (SLOT.size + self.cap)",
@@ -217,6 +217,10 @@ def _check_block(block, name: str, test: str) -> str:
 
 def _self_check() -> None:
     """The classifier accepts a clean report and refuses every damaged one."""
+    def must(ok: bool, msg: str = "") -> None:
+        if not ok:
+            raise AssertionError(msg)
+
     test = "pkg.mod.Case.test_x"
     frame = ['  File "x.py", line 1, in test_x', "    self.assertEqual(1, 2)"]
     good = ["test_x (pkg.mod.Case.test_x) ... FAIL", "", RULE_EQ, "FAIL: test_x (pkg.mod.Case.test_x)", RULE_DASH,
@@ -226,12 +230,12 @@ def _self_check() -> None:
     def text(lines):
         return "\n".join(lines) + "\n"
 
-    assert classify_kill(1, "", text(good), test) == "KILLED"
+    must(classify_kill(1, "", text(good), test) == "KILLED")
     diff = good[:9] + ["- old", "+ new", "? ^^^"] + good[9:]
-    assert classify_kill(1, "", text(diff), test) == "KILLED"
+    must(classify_kill(1, "", text(diff), test) == "KILLED")
     details = good[:9] + ["", "First differing element 0:", "1", "2", "",
                           "- (1,)", "+ (2,)"] + good[9:]
-    assert classify_kill(1, "", text(details), test) == "KILLED"
+    must(classify_kill(1, "", text(details), test) == "KILLED")
     damaged = {
         "error block": [line.replace("FAIL", "ERROR") for line in good],
         "errors count": good[:-1] + ["FAILED (failures=1, errors=1)"],
@@ -251,14 +255,14 @@ def _self_check() -> None:
         "ignored": good[:9] + ["Exception ignored in: x"] + good[9:],
     }
     for why, lines in damaged.items():
-        assert classify_kill(1, "", text(lines), test) != "KILLED", why
-    assert classify_kill(1, "noise", text(good), test) != "KILLED", "stdout"
-    assert classify_kill(1, "", text(good)[:-1], test) != "KILLED", "no line end"
+        must(classify_kill(1, "", text(lines), test) != "KILLED", why)
+    must(classify_kill(1, "noise", text(good), test) != "KILLED", "stdout")
+    must(classify_kill(1, "", text(good)[:-1], test) != "KILLED", "no line end")
     passing = ["test_x (pkg.mod.Case.test_x) ... ok", "", RULE_DASH, "Ran 1 test in 0.001s", "", "OK"]
-    assert classify_ok(0, "", text(passing), (test,)) == "OK"
-    assert classify_ok(0, "", text(passing + ["x"]), (test,)) != "OK"
-    assert classify_ok(0, "", text(passing[:-1] + ["OK (skipped=1)"]), (test,)) != "OK"
-    assert classify_ok(1, "", text(passing), (test,)) != "OK"
+    must(classify_ok(0, "", text(passing), (test,)) == "OK")
+    must(classify_ok(0, "", text(passing + ["x"]), (test,)) != "OK")
+    must(classify_ok(0, "", text(passing[:-1] + ["OK (skipped=1)"]), (test,)) != "OK")
+    must(classify_ok(1, "", text(passing), (test,)) != "OK")
 
 
 def _tree_digest() -> str:
@@ -293,7 +297,7 @@ def _cut(core: Path, rel: str, line: str, replacement: str) -> bytes:
         raise SystemExit(f"check-c: {rel} holds {line!r} {len(hits)} times, not once")
     idx = hits[0]
     row = rows[idx]
-    indent = row[:len(row) - len(row.lstrip(" "))]
+    indent = row[:len(row) - len(row.lstrip(" \t"))]
     parts[idx] = indent + replacement + endings[idx]
     cut = "".join(parts).encode("ascii")
     if cut == raw:

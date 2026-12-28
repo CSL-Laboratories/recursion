@@ -31,6 +31,7 @@ _PUBLIC_PROC_EXPORTS = (
 _PROC_EXPORTS = frozenset((
     *_PUBLIC_PROC_EXPORTS, "_WAITID_ECHILD", "_WAITID_UNAVAILABLE", "_win32_apis",
     "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "darwin_pgroup_session_matches", "linux_pgroup_session_matches",
     "linux_pgroup_has_live_members", "linux_pgroup_has_verified_descendant", "_posix_leader_exited_nowait",
     "read_process_zombie_create_time", "win32_handle_exit_code", "_win32_job_active_processes", "win32_job_member_identities",
 ))
@@ -62,6 +63,7 @@ class TrackedRun:
         escalated: bool = False, confirmed_empty: bool = False, leader_reaped: bool = False,
         confirm_in_flight: int = 0, exit_code: int | None = None, capture_stdout: bool = False,
         stdout_bytes: bytes | None = None, io_lock: threading.Lock = _FACTORY,
+        adopted_posix_members: tuple[tuple[int, str], ...] = (),
     ) -> None:
         if adopted_win32_handles is _FACTORY:
             adopted_win32_handles = []
@@ -138,14 +140,14 @@ def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
     if entry.pgid is None or not entry.create_time:
         return False, False
     cur = _proc.read_process_create_time(entry.pgid)
-    if cur is None:
-        return False, True
-    if cur != entry.create_time:
-        return False, False
-    try:
-        return os.getpgid(entry.pgid) == entry.pgid, False
-    except OSError:
-        return False, True
+    if cur is not None:
+        if cur != entry.create_time:
+            return False, False
+        with contextlib.suppress(OSError):
+            return os.getpgid(entry.pgid) == entry.pgid, False
+    # A recycled zombie leader rules out the entire group, even after a verified stop.
+    zombie = _proc.read_process_zombie_create_time(entry.pgid)
+    return False, zombie is None or zombie == entry.create_time
 
 def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
     """True when ``entry.pgid`` is a zombie (``Z``) whose kernel identity and pgid still match."""
@@ -162,20 +164,12 @@ def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
 def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
     """Non-blocking reap ONLY for a verified own-child zombie leader (no-op for reparented children)."""
     wnohang = getattr(os, "WNOHANG", None)
-    if (
-        entry.pgid is None
-        or not entry.create_time
-        or entry.leader_reaped
-        or os.name == "nt"
-        or wnohang is None
-        or not hasattr(os, "waitpid")
-    ):
+    if (entry.pgid is None or not entry.create_time or entry.leader_reaped
+            or os.name == "nt" or wnohang is None or not hasattr(os, "waitpid")):
         return False
     z_ct = _proc.read_process_zombie_create_time(entry.pgid)
-    if z_ct is not None and z_ct != entry.create_time:
-        return False
     if z_ct != entry.create_time:
-        if not entry.stop_verified_group:
+        if z_ct is not None or not entry.stop_verified_group:
             return False
         try:
             if os.getpgid(entry.pgid) != entry.pgid:
@@ -194,17 +188,27 @@ def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
         return True
     return False
 
-def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
-    """True when leader exited (gone) yet verified descendants still pin ``entry.pgid``."""
-    if entry.pgid is None:
-        return False
-    if entry.stop_verified_group:
-        return _posix_pgroup_alive(entry.pgid) is True
-    return (
-        _proc.linux_pgroup_has_verified_descendant(entry.pgid, entry.create_time)
-        or (sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(entry.pgid, entry.create_time))
-    )
+def _posix_pgroup_session_ok(pgid: int) -> bool | None:
+    if sys.platform.startswith("linux"):
+        return _proc.linux_pgroup_session_matches(pgid)
+    if sys.platform == "darwin":
+        return _proc.darwin_pgroup_session_matches(pgid)
+    return None
 
+def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
+    """True when verified descendants still pin the original process group."""
+    pgid, members = entry.pgid, entry.adopted_posix_members or None
+    if pgid is None:
+        return False
+    if entry.stop_verified_group and _posix_pgroup_session_ok(pgid) is False:
+        return False
+    if members or not entry.stop_verified_group:
+        verified = _proc.linux_pgroup_has_verified_descendant(pgid, entry.create_time, member_pids=members)
+        if not verified and sys.platform == "darwin":
+            verified = _proc.darwin_pgroup_has_verified_descendant(pgid, entry.create_time, member_pids=members)
+        if not verified:
+            return False
+    return not entry.stop_verified_group or _posix_pgroup_alive(pgid) is True
 
 def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
     if entry.terminate_fn is not None:
@@ -235,25 +239,18 @@ def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
             sig = getattr(signal, "SIGKILL", 9) if force else signal.SIGTERM
             if entry.adopted_posix:
                 matches, gone = _adopted_posix_matches(entry)
-                if matches:
-                    entry.stop_verified_group = True
-                    if not _posix_killpg(entry.pgid, sig):
-                        raise PermissionError(f"killpg_failed:{entry.pgid}")
-                    return
                 if gone:
                     if _posix_pgroup_alive(entry.pgid) is False:
                         return
-                    if _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry):
-                        entry.stop_verified_group = True
-                        if not _posix_killpg(entry.pgid, sig):
-                            raise PermissionError(f"killpg_failed:{entry.pgid}")
-                        return
-                raise LookupError(f"adopted_pid_mismatch:{entry.cgroup}")
-            if entry.leader_reaped:
+                    matches = _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry)
+                if not matches:
+                    raise LookupError(f"adopted_pid_mismatch:{entry.cgroup}")
+                entry.stop_verified_group = True
+            elif entry.leader_reaped:
                 if _posix_pgroup_alive(entry.pgid) is False:
                     return
                 raise LookupError(f"leader_reaped:{entry.cgroup}")
-            if entry.process is None or entry.process.returncode is not None:
+            elif entry.process is None or entry.process.returncode is not None:
                 raise LookupError(f"leader_reaped_externally:{entry.cgroup}")
             if not _posix_killpg(entry.pgid, sig):
                 raise PermissionError(f"killpg_failed:{entry.pgid}")

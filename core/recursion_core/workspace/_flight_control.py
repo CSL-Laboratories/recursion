@@ -127,13 +127,16 @@ class DaemonFlightController:
         self.stop(context)
         state_dir = getattr(self._service, "_state_dir", None)
         with self._store_lock, self._lock:
-            self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
+            old_store = self._store
+            store = self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
             self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
             for coll in (self._bundles, self._live_runs, self._finalizing_runs,
                          self._early_results, self._finalized_runs, self._pre_start_snapshots):
                 coll.clear()
             self._recorder = None
+        old_store.close()
         self._prelim.reset()
+        store.start_hmac_prefetch()
 
     def attach(self, context: Any) -> None:
         control = getattr(context, "control", None) if context is not None else None
@@ -146,12 +149,10 @@ class DaemonFlightController:
             if callable(reg):
                 for method in sorted(FLIGHT_METHODS):
                     reg(method, self.dispatch, mutating=(method in MUTATING_FLIGHT_METHODS))
-            adder = getattr(control, "add_flight_observer", None)
-            if callable(adder):
-                adder(self.on_run_event)
-            pre_adder = getattr(control, "add_flight_pre_start_observer", None)
-            if callable(pre_adder):
-                pre_adder(self.on_run_pre_start)
+            for attr, cb in (("add_flight_observer", self.on_run_event), ("add_flight_pre_start_observer", self.on_run_pre_start)):
+                fn = getattr(control, attr, None)
+                if callable(fn):
+                    fn(cb)
         if starter is not None:
             add_res = getattr(starter, "add_result_observer", None)
             if callable(add_res):
@@ -165,6 +166,7 @@ class DaemonFlightController:
         del context
         self._prelim.close()
         with self._lock:
+            store = self._store
             control, self._control = self._control, None
             starter, self._starter = self._starter, None
             self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
@@ -172,29 +174,25 @@ class DaemonFlightController:
                          self._early_results, self._pre_start_snapshots):
                 coll.clear()
             self._recorder = None
-        if starter is not None:
-            rem_res = getattr(starter, "remove_result_observer", None)
-            if callable(rem_res):
+        store.close()
+        for target, attr, arg, msg in (
+            (starter, "remove_result_observer", self.on_run_result, "detach flight result observer"),
+            (control, "remove_flight_pre_start_observer", self.on_run_pre_start, "detach remove_flight_pre_start_observer"),
+            (control, "remove_flight_observer", self.on_run_event, "detach remove_flight_observer"),
+        ):
+            fn = getattr(target, attr, None) if target is not None else None
+            if callable(fn):
                 try:
-                    rem_res(self.on_run_result)
+                    fn(arg)
                 except Exception:  # noqa: BLE001
-                    log.debug("failed to detach flight result observer", exc_info=True)
-        if control is not None:
-            for attr, cb in (("remove_flight_pre_start_observer", self.on_run_pre_start),
-                             ("remove_flight_observer", self.on_run_event)):
-                fn = getattr(control, attr, None)
-                if callable(fn):
-                    try:
-                        fn(cb)
-                    except Exception:  # noqa: BLE001
-                        log.debug("failed to detach %s", attr, exc_info=True)
-            unreg = getattr(control, "unregister_control_method", None)
-            if callable(unreg):
-                for method in sorted(FLIGHT_METHODS):
-                    try:
-                        unreg(method, self.dispatch)
-                    except Exception:  # noqa: BLE001
-                        log.debug("failed to unregister flight method %s", method, exc_info=True)
+                    log.debug("failed to %s", msg, exc_info=True)
+        unreg = getattr(control, "unregister_control_method", None) if control is not None else None
+        if callable(unreg):
+            for method in sorted(FLIGHT_METHODS):
+                try:
+                    unreg(method, self.dispatch)
+                except Exception:  # noqa: BLE001
+                    log.debug("failed to unregister flight method %s", method, exc_info=True)
 
     def _tbw1_base_path_locked(self) -> Path | None:
         flight_dir = self._store.flight_dir
@@ -351,18 +349,18 @@ class DaemonFlightController:
             if skip_if_finalized and bundle_id in self._finalized_runs:
                 return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
             store = self._store
+        entry_bytes = _bundle_cache_ram_bytes(bundle)
         with self._store_lock:
             use_disk = store.flight_dir is not None and store._is_valid_dir(store._state_dir)
+            seq = store.next_seq()
             hmac_key = store.get_or_create_hmac_key() if use_disk else (
                 store.read_hmac_key() or store.get_or_create_hmac_key()
             )
-            seq = store.next_seq()
         now = time.time()
         payload = _serialize_bundle_envelope(
             bundle_id, bundle, hmac_key=hmac_key, source=source, recorded_seq=seq, recorded_at=now,
             promoted=receipt.promoted, promotion_reason=receipt.reason, rubric_dict=rubric_dict,
         )
-        entry_bytes = _bundle_cache_ram_bytes(bundle)
         meta = {
             "bundle_id": bundle_id, "source": source, "recorded_seq": seq, "recorded_at": now,
             "promoted": receipt.promoted, "promotion_reason": receipt.reason, "size_bytes": len(payload),

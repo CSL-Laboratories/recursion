@@ -11,5 +11,22 @@ import sys
 
 from .relay import main
 
+
+def _relay_main(argv: list[str]) -> int:
+    return main(argv)
+
+
+def _mesh_main(argv: list[str]) -> int:
+    from recursion_core.mesh import cli_main
+
+    return cli_main(argv)
+
+
+def _dispatch(argv: list[str]) -> int:
+    if argv and argv[0] == "mesh":
+        return _mesh_main(argv[1:])
+    return _relay_main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_dispatch(sys.argv[1:]))

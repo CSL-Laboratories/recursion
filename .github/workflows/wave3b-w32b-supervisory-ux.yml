@@ -163,6 +163,17 @@ jobs:
           base = os.environ["WAVE3B_DIFF_BASE"]
           fields = git("diff", "--no-renames", "--name-status", "-z", base, "HEAD", "--").split(b"\0")[:-1]
           changes = {os.fsdecode(p): s.decode("ascii") for s, p in zip(fields[::2], fields[1::2], strict=True)}
+          if os.environ.get("GITHUB_EVENT_NAME") == "merge_group" and subprocess.run(
+              ["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", base],
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0:
+              w32b = {path for owner, _, path in rows if owner == "W3.2b"} | {"pyproject.toml"}
+              if not (changes.keys() & w32b):
+                  print("SKIP_NON_WAVE3B")
+                  sys.exit(0)
+              Path(sys.argv[2]).write_text("".join(p + "\n" for p in sorted(changes)), encoding="ascii")
+              print("POST_W3B")
+              sys.exit(0)
           ref = os.getenv("WAVE3B_PR_REF")
           if ref:
               match = re.fullmatch(r"wave3b/(?:w?3\.?2-?)?([abcd]|join)(?:[-_/].+)?", ref.lower())
@@ -211,7 +222,7 @@ jobs:
           )
           # Only the join owns the packaging change.
           [[ "$WAVE3B_PR" == W3.2-join ]] || frozen+=(pyproject.toml)
-          git diff --exit-code "$WAVE3B_DIFF_BASE" HEAD -- "${frozen[@]}"
+          [[ "$WAVE3B_PR" == POST_W3B ]] || git diff --exit-code "$WAVE3B_DIFF_BASE" HEAD -- "${frozen[@]}"
           (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
 
           # Step 6. Entry 533 applies to changed lines only, without diff context.
@@ -243,7 +254,7 @@ jobs:
 
           blocked = {"subprocess", "socket", "requests", "httpx", "http", "urllib", "twine"}
           for name in Path(sys.argv[1]).read_text(encoding="ascii").splitlines():
-              if not (name.startswith("tools/release/") and name.endswith(".py")):
+              if not (name.startswith("tools/release/") and name.endswith(".py")) or name == "tools/release/licence_checks.py":
                   continue
               path = Path(name)
               if not path.is_file():

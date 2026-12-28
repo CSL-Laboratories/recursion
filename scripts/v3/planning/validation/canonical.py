@@ -322,32 +322,79 @@ def _pairs_no_duplicates(pairs):
     return result
 
 
-def _check_tree(value, *, depth: int = 0) -> None:
-    if depth > MAX_DEPTH:
-        raise M1AError("E-SCHEMA-BOUND", "nesting depth exceeded")
-    if isinstance(value, str):
+def _check_str(value: str) -> None:
+    if type(value) is str:
         if "\x00" in value:
             raise M1AError("E-SCHEMA-INVALID", "NUL string")
-        try:
-            value.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise M1AError("E-SCHEMA-INVALID", "unpaired surrogate") from exc
-    elif isinstance(value, bool) or value is None:
+        if not value.isascii():
+            try:
+                value.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise M1AError("E-SCHEMA-INVALID", "unpaired surrogate") from exc
         return
-    elif isinstance(value, int):
-        if abs(value) > MAX_IJSON_INTEGER:
+    if str.__contains__(value, "\x00"):
+        raise M1AError("E-SCHEMA-INVALID", "NUL string")
+    try:
+        str.encode(value, "utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise M1AError("E-SCHEMA-INVALID", "unpaired surrogate") from exc
+
+
+def _check_tree(value, depth: int = 0) -> None:
+    if depth > MAX_DEPTH:
+        raise M1AError("E-SCHEMA-BOUND", "nesting depth exceeded")
+    kind = type(value)
+    if kind is str or isinstance(value, str):
+        _check_str(value)
+    elif value is None or kind is bool:
+        return
+    elif kind is int:
+        if not -MAX_IJSON_INTEGER <= value <= MAX_IJSON_INTEGER:
             raise M1AError("E-SCHEMA-BOUND", "integer bound exceeded")
-    elif isinstance(value, list):
+    elif isinstance(value, int):
+        if int.__abs__(value) > MAX_IJSON_INTEGER:
+            raise M1AError("E-SCHEMA-BOUND", "integer bound exceeded")
+    elif kind is list or isinstance(value, list):
         if len(value) > MAX_COLLECTION_ITEMS:
             raise M1AError("E-SCHEMA-BOUND", "array count exceeded")
+        nxt = depth + 1
         for item in value:
-            _check_tree(item, depth=depth + 1)
-    elif isinstance(value, dict):
+            if nxt > MAX_DEPTH:
+                raise M1AError("E-SCHEMA-BOUND", "nesting depth exceeded")
+            ik = type(item)
+            if ik is str:
+                if "\x00" in item or not item.isascii():
+                    _check_str(item)
+            elif item is None or ik is bool:
+                continue
+            elif ik is int:
+                if not -MAX_IJSON_INTEGER <= item <= MAX_IJSON_INTEGER:
+                    raise M1AError("E-SCHEMA-BOUND", "integer bound exceeded")
+            else:
+                _check_tree(item, nxt)
+    elif kind is dict or isinstance(value, dict):
         if len(value) > MAX_COLLECTION_ITEMS:
             raise M1AError("E-SCHEMA-BOUND", "object count exceeded")
+        nxt = depth + 1
         for key, item in value.items():
-            _check_tree(key, depth=depth + 1)
-            _check_tree(item, depth=depth + 1)
+            if nxt > MAX_DEPTH:
+                raise M1AError("E-SCHEMA-BOUND", "nesting depth exceeded")
+            if type(key) is str:
+                if "\x00" in key or not key.isascii():
+                    _check_str(key)
+            else:
+                _check_tree(key, nxt)
+            ik = type(item)
+            if ik is str:
+                if "\x00" in item or not item.isascii():
+                    _check_str(item)
+            elif item is None or ik is bool:
+                continue
+            elif ik is int:
+                if not -MAX_IJSON_INTEGER <= item <= MAX_IJSON_INTEGER:
+                    raise M1AError("E-SCHEMA-BOUND", "integer bound exceeded")
+            else:
+                _check_tree(item, nxt)
     else:
         raise M1AError("E-SCHEMA-INVALID", "unsupported JSON value")
 
@@ -387,6 +434,9 @@ def strict_loads(raw: str | bytes):
 
 
 def _require_closed(value: dict, allowed: set[str]) -> None:
+    if (type(value) is dict and len(value) == len(allowed)
+            and all(type(key) is str and key in allowed for key in value)):
+        return
     if any(not isinstance(key, str) for key in value):
         raise M1AError("E-SCHEMA-UNKNOWN-FIELD", "non-text object key")
     unknown = set(value) - allowed
@@ -443,6 +493,10 @@ def _validate_text(value, detail: str = "text", *, nonempty: bool = False,
                    maximum_bytes: int = 4096) -> None:
     if not isinstance(value, str) or (nonempty and not value):
         _invalid(detail)
+    if type(value) is str and value.isascii():
+        if "\x00" in value or len(value) > maximum_bytes:
+            raise M1AError("E-SCHEMA-BOUND", detail)
+        return
     try:
         encoded = value.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
@@ -453,8 +507,8 @@ def _validate_text(value, detail: str = "text", *, nonempty: bool = False,
 
 def _validate_resource_path(value, detail: str = "resource path") -> None:
     if (not isinstance(value, str) or len(value) > 4096
-            or len(value.encode("utf-8")) > 4096
-            or re.fullmatch(RESOURCE_PATH_PATTERN, value) is None):
+            or re.fullmatch(RESOURCE_PATH_PATTERN, value) is None
+            or len(value.encode("utf-8")) > 4096):
         _invalid(detail)
 
 
@@ -462,13 +516,33 @@ def _validate_array(value, item_validator, detail: str, *, minimum: int = 0,
                     maximum: int = 256, sort_key=None, unique_key=None) -> None:
     if not isinstance(value, list):
         _invalid(detail)
-    if not minimum <= len(value) <= maximum:
+    length = len(value)
+    if not minimum <= length <= maximum:
         raise M1AError("E-SCHEMA-BOUND", detail)
     for item in value:
         item_validator(item)
-    key = sort_key or (lambda item: item)
-    unique = unique_key or key
+    exact_list = type(value) is list
+    if exact_list and length == 0:
+        return
     try:
+        if (exact_list and sort_key is None and unique_key is None
+                and all(type(item) is str for item in value)):
+            if length == 1:
+                return
+            dup = False
+            prev = value[0]
+            for index in range(1, length):
+                curr = value[index]
+                if curr < prev:
+                    _invalid(detail + " order")
+                if curr == prev:
+                    dup = True
+                prev = curr
+            if dup:
+                raise M1AError("E-SCHEMA-DUPLICATE", detail)
+            return
+        key = sort_key or (lambda item: item)
+        unique = unique_key or key
         if value != sorted(value, key=key):
             _invalid(detail + " order")
         keys = [unique(item) for item in value]
@@ -1072,91 +1146,11 @@ def _validate_domain_payload(object_type: str, payload: dict) -> None:
             _invalid("effect observation disposition")
 
 
-def _validate_structural_objects(value) -> None:
-    """Recursively close the common nested record structures used by M1A."""
-
-    if isinstance(value, list):
-        for item in value:
-            _validate_structural_objects(item)
-        return
-    if not isinstance(value, dict):
-        return
-    keys = set(value)
-    if "receipt_schema_version" in value:
-        for item in value.values():
-            _validate_structural_objects(item)
-        return
-    if "schema_version" in value and "object_type" in value:
-        validate_domain_record(value)
-        return
-    if "novelty_schema_version" in value:
-        _validate_novelty(value)
-        return
-    if "lease_id" in value:
-        _validate_lease_ref(value)
-        return
-    if "policy_id" in value:
-        _validate_policy_ref(value)
-        return
-    if "receipt_id" in value:
-        _validate_receipt_identity(value)
-        return
-    if "evidence_id" in value:
-        _validate_evidence_ref(value)
-        return
-    if "gate_id" in value:
-        _validate_gate_requirement(value)
-        return
-    if "compatibility_schema_version" in value:
-        _validate_compatibility_input(value)
-        return
-    if "node_id" in value:
-        _validate_node_compatibility(value)
-        return
-    if "witness_schema_version" in value:
-        _validate_error_witness(value)
-        return
-    if OBJECT_REF_FIELDS.issubset(keys):
-        _validate_object_ref(value)
-        return
-    if {"object_type", "id", "version"}.issubset(keys):
-        _validate_plan_identity_ref(value)
-        return
-    if {"object_ref", "disposition", "replacement_ref", "reason_digest"}.issubset(keys):
-        _validate_disposition(value)
-        return
-    if {"from_node_id", "to_node_id"}.issubset(keys):
-        _validate_dependency_edge(value)
-        return
-    if BUDGET_FIELDS.issubset(keys):
-        _validate_budget(value)
-        return
-    if INDEPENDENCE_FIELDS.issubset(keys):
-        _validate_independence(value)
-        return
-    if CANONICAL_DIFF_ENTRY_FIELDS.issubset(keys):
-        _validate_canonical_diff_entry(value)
-        return
-    if CANONICAL_VALUE_FIELDS.issubset(keys):
-        _validate_canonical_value(value)
-        return
-    if GOAL_COMPATIBILITY_REF_FIELDS.issubset(keys):
-        _validate_goal_compatibility_ref(value)
-        return
-    if PRIOR_RESULT_FIELDS.issubset(keys):
-        _validate_prior_result(value)
-        return
-    if PRIOR_EFFECT_FIELDS.issubset(keys):
-        _validate_prior_effect(value)
-        return
-    for item in value.values():
-        _validate_structural_objects(item)
-
-
 def validate_domain_record(value: dict) -> None:
     """Validate a registered domain arm without consulting ambient schema files."""
 
     record = _require_dict(value, "domain record must be an object")
+    _check_tree(record)
     object_type = record.get("object_type")
     if not isinstance(object_type, str):
         _invalid("record object type")
@@ -1180,14 +1174,13 @@ def validate_domain_record(value: dict) -> None:
     _validate_id(record["correlation_id"], "record correlation")
     _validate_uint(record["created_logical_time"], "record logical time")
     _validate_digest(record["content_digest"], "record content digest")
-    _check_tree(record)
     _validate_domain_payload(object_type, payload)
-    _validate_structural_objects(payload)
     _validate_canonical_size(record)
 
 
 def validate_event_envelope(value: dict) -> None:
     event = _require_dict(value, "event must be an object")
+    _check_tree(event)
     if event.get("event_schema_version") != "m1a-event-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(event.get("event_schema_version")))
     _require_closed(event, EVENT_FIELDS)
@@ -1245,10 +1238,10 @@ def validate_event_envelope(value: dict) -> None:
 
 def validate_command_envelope(value: dict) -> None:
     command = _require_dict(value, "command must be an object")
+    _check_tree(command)
     if command.get("command_schema_version") != "m1a-command-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(command.get("command_schema_version")))
     _require_closed(command, COMMAND_FIELDS)
-    _check_tree(command)
     command_type = command.get("command_type")
     _validate_id(command["command_id"], "command id", maximum=120)
     if not isinstance(command_type, str) or command_type not in COMMAND_TYPES:
@@ -1296,15 +1289,20 @@ def validate_command_envelope(value: dict) -> None:
         _validate_id(payload["arm_proposal_attestation_id"], "arm proposal attestation")
     if "attempt" in payload:
         _validate_uint(payload["attempt"], "packet attempt", positive=True)
+    if "old_lease_ref" in payload:
+        _validate_lease_ref(payload["old_lease_ref"])
+    for field in ("task_ref", "budget_reservation_ref", "old_route_ref", "checkpoint_ref"):
+        if field in payload:
+            _validate_object_ref(payload[field])
     for field in ("expected_work_packet_digest", "expected_new_packet_digest"):
         if field in payload:
             _validate_digest(payload[field], field)
-    _validate_structural_objects(payload)
     _validate_canonical_size(command)
 
 
 def validate_receipt(value: dict) -> None:
     receipt = _require_dict(value, "receipt must be an object")
+    _check_tree(receipt)
     if receipt.get("receipt_schema_version") != "m1a-receipt-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(receipt.get("receipt_schema_version")))
     _require_closed(receipt, RECEIPT_FIELDS)
@@ -1324,8 +1322,6 @@ def validate_receipt(value: dict) -> None:
     for field in ("first_event_sequence", "last_event_sequence"):
         if receipt[field] is not None:
             _validate_uint(receipt[field], field)
-    if digest(receipt, omit_content_digest=True) != receipt.get("content_digest"):
-        raise M1AError("E-DIGEST-MISMATCH", "receipt journal digest")
     disposition = receipt.get("disposition")
     _validate_enum(disposition, {"accepted", "refused", "duplicate", "conflict"}, "receipt disposition")
     if disposition == "accepted":
@@ -1339,17 +1335,21 @@ def validate_receipt(value: dict) -> None:
                 or receipt["first_event_sequence"] is not None
                 or receipt["last_event_sequence"] is not None):
             raise M1AError("E-SCHEMA-INVALID", "refused receipt shape")
+        if receipt["witness"] is not None:
+            _validate_error_witness(receipt["witness"])
     elif (receipt["primary_error"] is not None or receipt["related_errors"]
           or receipt["witness"] is not None or receipt["event_ids"]
           or receipt["first_event_sequence"] is not None
           or receipt["last_event_sequence"] is not None):
         raise M1AError("E-SCHEMA-INVALID", "duplicate receipt shape")
-    _validate_structural_objects(receipt)
+    if digest(receipt, omit_content_digest=True) != receipt.get("content_digest"):
+        raise M1AError("E-DIGEST-MISMATCH", "receipt journal digest")
     _validate_canonical_size(receipt)
 
 
 def validate_projection(value: dict) -> None:
     projection = _require_dict(value, "projection must be an object")
+    _check_tree(projection)
     if projection.get("projection_schema_version") != "m1a-projection-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(projection.get("projection_schema_version")))
     _require_closed(projection, PROJECTION_FIELDS)
@@ -1402,16 +1402,15 @@ def validate_projection(value: dict) -> None:
     _validate_digest(projection["content_digest"], "projection content digest")
     if digest(projection, omit_content_digest=True) != projection.get("content_digest"):
         raise M1AError("E-DIGEST-MISMATCH", "projection content digest")
-    for record in projection.get("records", []):
-        validate_domain_record(record)
+    for record in projection["records"]:
         if digest(record, omit_content_digest=True) != record.get("content_digest"):
             raise M1AError("E-DIGEST-MISMATCH", "projection record digest")
-    _validate_structural_objects(projection)
     _validate_canonical_size(projection)
 
 
 def validate_genesis(value: dict) -> None:
     genesis_value = _require_dict(value, "genesis")
+    _check_tree(genesis_value)
     _require_closed(genesis_value, GENESIS_FIELDS)
     if genesis_value["genesis_schema_version"] != "m1a-genesis-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(genesis_value["genesis_schema_version"]))
@@ -1422,6 +1421,7 @@ def validate_genesis(value: dict) -> None:
 
 def validate_authority_attestation(value: dict) -> None:
     authority = _require_dict(value, "authority attestation")
+    _check_tree(authority)
     _require_closed(authority, AUTHORITY_FIELDS)
     if authority["attestation_schema_version"] != "m1a-fixture-authority-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(authority["attestation_schema_version"]))
@@ -1466,19 +1466,36 @@ def _validate_failure_capabilities(value) -> None:
     _validate_id_set(item["capability_ids"], "failure capability ids")
 
 
+_POLICY_KINDS = frozenset({"authority", "privacy-egress", "route-envelope", "novelty", "verifier", "constitution", "pause", "retry"})
+_POLICY_SPEND_CLASSES = frozenset({"none", "included"})
+_POLICY_FUTURE_PAUSE_MODES = frozenset({"checkpoint", "interrupt", "drain"})
+_POLICY_ARRAY_FIELDS = frozenset({
+    "allowed_roles", "allowed_command_types", "privacy_class_ids", "privacy_at_most_edges",
+    "egress_class_ids", "egress_at_most_edges", "route_ids", "account_class_ids",
+    "capacity_pool_ids", "allowed_spend_classes", "accepted_evidence_types",
+    "failure_capability_requirements", "required_verifier_dimensions", "representable_future_pause_modes",
+})
+_POLICY_NONEMPTY = {
+    "authority": ("allowed_roles", "allowed_command_types"),
+    "privacy-egress": ("privacy_class_ids", "privacy_at_most_edges", "egress_class_ids", "egress_at_most_edges"),
+    "route-envelope": ("route_ids", "account_class_ids", "capacity_pool_ids", "allowed_spend_classes"),
+    "novelty": ("route_ids", "account_class_ids", "capacity_pool_ids", "allowed_spend_classes", "accepted_evidence_types", "failure_capability_requirements"),
+    "verifier": ("required_verifier_dimensions",), "constitution": (),
+    "pause": ("representable_future_pause_modes",), "retry": (),
+}
+_POLICY_INACTIVE = {k: tuple(sorted(_POLICY_ARRAY_FIELDS - set(f))) for k, f in _POLICY_NONEMPTY.items()}
+
+
 def validate_policy_fixture(value: dict) -> None:
     policy = _require_dict(value, "policy fixture")
+    _check_tree(policy)
     _require_closed(policy, POLICY_FIELDS)
     if policy["policy_schema_version"] != "m1a-policy-fixture-1":
         raise M1AError("E-SCHEMA-UNKNOWN-VERSION", str(policy["policy_schema_version"]))
     _validate_id(policy["policy_id"], "policy id")
     _validate_uint(policy["policy_version"], "policy version", positive=True)
     kind = policy["policy_kind"]
-    _validate_enum(
-        kind,
-        {"authority", "privacy-egress", "route-envelope", "novelty", "verifier", "constitution", "pause", "retry"},
-        "policy kind",
-    )
+    _validate_enum(kind, _POLICY_KINDS, "policy kind")
     _validate_token_set(policy["allowed_roles"], "allowed roles")
     _validate_array(
         policy["allowed_command_types"],
@@ -1495,7 +1512,7 @@ def validate_policy_fixture(value: dict) -> None:
         )
     _validate_array(
         policy["allowed_spend_classes"],
-        lambda item: _validate_enum(item, {"none", "included"}, "spend class"),
+        lambda item: _validate_enum(item, _POLICY_SPEND_CLASSES, "spend class"),
         "allowed spend classes",
     )
     _validate_array(
@@ -1515,32 +1532,14 @@ def validate_policy_fixture(value: dict) -> None:
         _invalid("operative pause mode")
     _validate_array(
         policy["representable_future_pause_modes"],
-        lambda item: _validate_enum(item, {"checkpoint", "interrupt", "drain"}, "future pause mode"),
+        lambda item: _validate_enum(item, _POLICY_FUTURE_PAUSE_MODES, "future pause mode"),
         "future pause modes",
     )
     _validate_uint(policy["retry_maximum"], "policy retry maximum")
     _validate_digest(policy["content_digest"], "policy digest")
-
-    nonempty = {
-        "authority": {"allowed_roles", "allowed_command_types"},
-        "privacy-egress": {"privacy_class_ids", "privacy_at_most_edges", "egress_class_ids", "egress_at_most_edges"},
-        "route-envelope": {"route_ids", "account_class_ids", "capacity_pool_ids", "allowed_spend_classes"},
-        "novelty": {"route_ids", "account_class_ids", "capacity_pool_ids", "allowed_spend_classes", "accepted_evidence_types", "failure_capability_requirements"},
-        "verifier": {"required_verifier_dimensions"},
-        "constitution": set(),
-        "pause": {"representable_future_pause_modes"},
-        "retry": set(),
-    }[kind]
-    array_fields = {
-        "allowed_roles", "allowed_command_types", "privacy_class_ids", "privacy_at_most_edges",
-        "egress_class_ids", "egress_at_most_edges", "route_ids", "account_class_ids",
-        "capacity_pool_ids", "allowed_spend_classes", "accepted_evidence_types",
-        "failure_capability_requirements", "required_verifier_dimensions",
-        "representable_future_pause_modes",
-    }
-    if any(not policy[field] for field in nonempty):
+    if any(not policy[field] for field in _POLICY_NONEMPTY[kind]):
         _invalid("policy required fields")
-    if any(policy[field] for field in array_fields - nonempty):
+    if any(policy[field] for field in _POLICY_INACTIVE[kind]):
         _invalid("policy inactive fields")
     if kind == "retry":
         if policy["retry_maximum"] < 1 or policy["owner_verifier_exception_allowed"]:

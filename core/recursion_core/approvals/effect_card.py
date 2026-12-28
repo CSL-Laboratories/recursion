@@ -11,8 +11,9 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -522,24 +523,97 @@ class FatigueGovernor:
 GAIN_COST_KINDS = frozenset({"files_touched", "tests_delta", "contract_clauses_satisfied",
                              "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"})
 BANNED_AFFORDANCE_KEYS = frozenset({"whatif", "heatmap", "logprob", "logprobs"})
+_BANNED_SINGLE_TOKENS = ("whatif", "heatmap", "logprob")
+_BANNED_TOKEN_PAIRS = frozenset({("what", "if"), ("heat", "map"), ("log", "prob"), ("log", "probs")})
+_TOKEN_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|[^A-Za-z]+")
+_CONFUSABLES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0455\u04bb\u043d\u043c\u0442"
+    "\u0410\u0415\u041e\u0420\u0421\u0423\u0425\u0406\u0405\u04ba\u041d\u041c\u0422",
+    "aeopcyxishhmtAEOPCYXISHHMT",
+)
+_DATA_PATH_KEYS = frozenset({"path", "paths", "file_path", "file_paths"})
+_HEM05_MAX_ROWS = 4096
 NARRATION_LABEL = "agent narration (unverified)"
 
 
+def _has_banned_affordance_text(text: str) -> bool:
+    norm = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").translate(_CONFUSABLES)
+    tokens = [tok.lower() for tok in _TOKEN_SPLIT_RE.split(cleaned) if tok]
+    if any(banned in tok for tok in tokens for banned in _BANNED_SINGLE_TOKENS):
+        return True
+    return any((tokens[i], tokens[i + 1]) in _BANNED_TOKEN_PAIRS for i in range(len(tokens) - 1))
+
+
 def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> None:
-    pending, seen = [payload], set()
+    if isinstance(payload, Mapping):
+        root_ctx = "root"
+    elif options and isinstance(payload, Collection) and not isinstance(payload, (str, bytes, bytearray)):
+        root_ctx = "options"
+    else:
+        root_ctx = "strict"
+    pending, seen = [(payload, root_ctx)], set()
     while pending:
-        node = pending.pop()
+        node, ctx = pending.pop()
         if isinstance(node, str):
-            _check(not any(token in node.casefold() for token in BANNED_AFFORDANCE_KEYS),
-                   "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
-        elif isinstance(node, (dict, list, tuple)) and id(node) not in seen:
-            seen.add(id(node))
-            if isinstance(node, dict):
-                if options and any(re.search("narration|prose", str(k), re.I) for k in node):
+            if ctx != "data" and _has_banned_affordance_text(node):
+                _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
+        elif isinstance(node, Mapping):
+            marker = (id(node), ctx)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            blast_value = ctx == "gain_cost_item" and node.get("kind") == "blast_radius_paths"
+            for k, v in node.items():
+                if options and re.search("narration|prose", str(k), re.I):
                     _check(False, "E_EFFECT_CARD_NARRATION_FORGED", on_plane_b, "option narration")
-                pending.extend(node.keys())
-                node = node.values()
-            pending.extend(node)
+                if isinstance(k, str):
+                    if _has_banned_affordance_text(k):
+                        _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
+                    k_low = k.casefold()
+                else:
+                    pending.append((k, "strict"))
+                    k_low = ""
+                if ctx == "data":
+                    child_ctx = "data"
+                elif ctx in ("root", "effect"):
+                    if k_low == "effect" and ctx == "root":
+                        child_ctx = "effect"
+                    elif k_low == "target":
+                        child_ctx = "target"
+                    elif k_low == "plan_assumptions":
+                        child_ctx = "assumptions"
+                    elif k_low == "options" and ctx == "root":
+                        child_ctx = "options"
+                    elif k_low in ("params", "params_rows") or k_low in _DATA_PATH_KEYS:
+                        child_ctx = "data"
+                    else:
+                        child_ctx = "strict"
+                elif ctx == "target" and k_low == "ref":
+                    child_ctx = "data"
+                elif ctx == "assumption" and k_low == "subject":
+                    child_ctx = "data"
+                elif ctx == "option" and k_low in ("gain", "cost"):
+                    child_ctx = "gain_cost"
+                elif blast_value and k_low == "value":
+                    child_ctx = "data"
+                else:
+                    child_ctx = "strict"
+                pending.append((v, child_ctx))
+        elif isinstance(node, Collection) and not isinstance(node, (str, bytes, bytearray)):
+            marker = (id(node), ctx)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            elem_ctx = (
+                "assumption" if ctx == "assumptions"
+                else "option" if ctx == "options"
+                else "gain_cost_item" if ctx == "gain_cost"
+                else "data" if ctx == "data"
+                else "strict"
+            )
+            for item in node:
+                pending.append((item, elem_ctx))
 
 
 def validate_gain_cost_options(options, *, on_plane_b=None) -> list[dict]:
@@ -605,6 +679,56 @@ class SupervisoryHem05Gate:
     def __init__(self, *, on_plane_b=None):
         self._lock, self._on_plane_b = threading.RLock(), on_plane_b
         self._rows, self._last_now_ms, self._visible = OrderedDict(), OrderedDict(), OrderedDict()
+        self._idle_keys, self._armed_keys, self._unthrottled_now = OrderedDict(), OrderedDict(), OrderedDict()
+
+    def _is_throttled(self, principal_id: str) -> bool:
+        row = self._rows.get(principal_id)
+        return row is not None and row[1] is not None
+
+    def _record_last_now(self, who: str, now: int) -> None:
+        if who in self._last_now_ms:
+            self._last_now_ms[who] = now
+            self._last_now_ms.move_to_end(who)
+            if who in self._unthrottled_now:
+                self._unthrottled_now.move_to_end(who)
+            return
+        if len(self._last_now_ms) >= _HEM05_MAX_ROWS:
+            while self._unthrottled_now:
+                victim, _ = self._unthrottled_now.popitem(last=False)
+                if not self._is_throttled(victim) and self._last_now_ms.pop(victim, None) is not None:
+                    break
+            if len(self._last_now_ms) >= _HEM05_MAX_ROWS:
+                return
+        self._last_now_ms[who] = now
+        self._last_now_ms.move_to_end(who)
+        if not self._is_throttled(who):
+            self._unthrottled_now[who] = None
+            self._unthrottled_now.move_to_end(who)
+
+    def _evict_non_throttled_row(self) -> bool:
+        for bucket in (self._idle_keys, self._armed_keys):
+            while bucket:
+                victim, _ = bucket.popitem(last=False)
+                if not self._is_throttled(victim) and self._rows.pop(victim, None) is not None:
+                    return True
+        return False
+
+    def _store_row(self, principal_id: str, fast: list[int], until: int | None) -> None:
+        if principal_id not in self._rows and len(self._rows) >= _HEM05_MAX_ROWS:
+            _check(self._evict_non_throttled_row(), "E_HEM05_SURGE_COOLDOWN")
+        self._rows[principal_id] = (fast, until)
+        self._rows.move_to_end(principal_id)
+        self._idle_keys.pop(principal_id, None)
+        self._armed_keys.pop(principal_id, None)
+        if until is not None:
+            self._unthrottled_now.pop(principal_id, None)
+        else:
+            bucket = self._armed_keys if fast else self._idle_keys
+            bucket[principal_id] = None
+            bucket.move_to_end(principal_id)
+            if principal_id in self._last_now_ms:
+                self._unthrottled_now[principal_id] = None
+                self._unthrottled_now.move_to_end(principal_id)
 
     @contextmanager
     def _sample(self, who, card, digest, now_ms, deny=False):
@@ -616,7 +740,7 @@ class SupervisoryHem05Gate:
                 _check(type(now) is int and (deny or now >= self._last_now_ms.get(who, 0)), "E_HEM05_REREAD_REQUIRED")
                 yield (who, card), now
                 if not deny:
-                    _remember_visible(self._last_now_ms, who, now)
+                    self._record_last_now(who, now)
         except EffectCardError as exc:
             if self._on_plane_b is not None:
                 self._on_plane_b(dict(code=exc.code, detail="supervisory approval"))
@@ -654,6 +778,6 @@ class SupervisoryHem05Gate:
                 if min(dwell_ms, now - start) < HEM05_FAST_MS:
                     fast.append(now)
             until = now + HEM05_COOLDOWN_S * 1000 if len(fast) >= HEM05_TRIGGER else None
-            _remember_visible(self._rows, principal_id, (fast, until))
+            self._store_row(principal_id, fast, until)
             _remember_visible(self._visible, key, (params_digest, now))
             return dict(decision=decision, state="ARMED" if until is None else "COOLDOWN", throttled=until is not None)

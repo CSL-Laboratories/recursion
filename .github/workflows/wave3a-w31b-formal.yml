@@ -216,7 +216,7 @@ jobs:
           version=$(jq -er '.tla.tla2tools_version' "$lock")
           digest=$(jq -er '.tla.tla2tools_sha256' "$lock")
           [[ "$version" == v1.8.0 ]]
-          [[ "$digest" == 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1 ]]
+          [[ "$digest" == 660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8 ]]
           wget -q -O "$jar" "https://github.com/tlaplus/tlaplus/releases/download/$version/tla2tools.jar"
           printf '%s  %s\n' "$digest" "$jar" | sha256sum --check --strict
           echo "TLA_JAR=$jar" >> "$GITHUB_ENV"
@@ -523,7 +523,7 @@ jobs:
           version=$(jq -er '.tla.tla2tools_version' "$lock")
           digest=$(jq -er '.tla.tla2tools_sha256' "$lock")
           [[ "$version" == v1.8.0 ]]
-          [[ "$digest" == 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1 ]]
+          [[ "$digest" == 660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8 ]]
           wget -q -O "$jar" "https://github.com/tlaplus/tlaplus/releases/download/$version/tla2tools.jar"
           printf '%s  %s\n' "$digest" "$jar" | sha256sum --check --strict
           echo "TLA_JAR=$jar" >> "$GITHUB_ENV"

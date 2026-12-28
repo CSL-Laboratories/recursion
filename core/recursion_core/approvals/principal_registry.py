@@ -225,8 +225,7 @@ class PrincipalRegistry:
                 for cb in deferred:
                     try: cb()
                     except BaseException as exc:
-                        if isinstance(exc, (KeyboardInterrupt, SystemExit)): raise
-                        if first_exc is None and (not failed or not isinstance(exc, Exception)): first_exc = exc
+                        if first_exc is None and not failed: first_exc = exc
                 if first_exc is not None: raise first_exc
 
     def _consume_locked(self, key, now, expiry, before_commit=None):

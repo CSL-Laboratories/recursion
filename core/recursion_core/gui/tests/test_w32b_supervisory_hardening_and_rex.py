@@ -562,34 +562,37 @@ class ConcurrencyAndDeadlockTests(unittest.TestCase):
         self.assertEqual((len(cancelled), cancel_seen, b5._audit_draining, len(b5._audit_queue), b5._audit_pending),
                          (1, [1, 2], False, 0, {}))
 
-        # Multiple deferred audits in one transaction still all drain even if the first raises CancelledError.
-        multi_seen = []
-        reg_multi = principal_registry.PrincipalRegistry()
-        reg_multi.register_human("human:reader", "A" * 43)
+        # Deferred callbacks all drain on BaseException without masking an active transaction failure.
+        for idx, (cb_exc, tx_fail, want_exc) in enumerate((
+            (asyncio.CancelledError, False, asyncio.CancelledError),
+            (asyncio.CancelledError, True, OSError),
+            (KeyboardInterrupt, False, KeyboardInterrupt),
+        )):
+            multi_seen, reg_m = [], principal_registry.PrincipalRegistry()
+            reg_m.register_human("human:reader", "A" * 43)
 
-        def multi_sink(event):
-            if event["code"] != "E_CARD_DECIDED":
-                return
-            multi_seen.append(event["seq"])
-            if event["seq"] == 1:
-                raise asyncio.CancelledError("first deferred cancelled")
+            def multi_sink(event, seen=multi_seen, exc_cls=cb_exc):
+                if event["code"] != "E_CARD_DECIDED": return
+                seen.append(event["seq"])
+                if event["seq"] == 1: raise exc_cls("deferred-stop")
 
-        b6 = WorkspaceBridge(
-            None, clock=lambda: 100.0, principals=reg_multi, on_plane_b=multi_sink,
-            signoff_verifier=lambda *a: True, audit_decisions=True,
-        )
-        with self.assertRaises(asyncio.CancelledError):
-            reg_multi.verify_human_signoff(
-                principal_id="human:reader", card_digest=digest, params_digest=digest,
-                decision="deny", sig_b64u="A" * 86, nonce="multi-defer-1", user_presence_attested=True,
-                now_ms=100_000, verifier=lambda *a: True,
-                before_commit=lambda: (
-                    b6.dispatch("supervisory.card.decide", dict(card, decision="deny")),
-                    b6.dispatch("supervisory.card.decide", dict(card, decision="deny")),
-                ),
-            )
-        self.assertEqual((multi_seen, b6._audit_draining, len(b6._audit_queue), b6._audit_pending),
-                         ([1, 2], False, 0, {}))
+            b6 = WorkspaceBridge(None, clock=lambda: 100.0, principals=reg_m, on_plane_b=multi_sink,
+                                 signoff_verifier=lambda *a: True, audit_decisions=True)
+
+            def multi_bc(ws=b6, fail=tx_fail):
+                ws.dispatch("supervisory.card.decide", dict(card, decision="deny"))
+                ws.dispatch("supervisory.card.decide", dict(card, decision="deny"))
+                if fail: raise OSError("tx failed")
+
+            with self.assertRaises(want_exc):
+                reg_m.verify_human_signoff(
+                    principal_id="human:reader", card_digest=digest, params_digest=digest,
+                    decision="deny", sig_b64u="A" * 86, nonce=f"multi-defer-{idx}",
+                    user_presence_attested=True, now_ms=100_000, verifier=lambda *a: True, before_commit=multi_bc,
+                )
+            b6.dispatch("supervisory.card.decide", dict(card, decision="deny"))
+            self.assertEqual((multi_seen, b6._audit_draining, len(b6._audit_queue), b6._audit_pending),
+                             ([1, 2, 3], False, 0, {}))
 
     @staticmethod
     def _swallow_bad_input(fn):

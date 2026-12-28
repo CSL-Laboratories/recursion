@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import itertools
 import math
 import os
 import select
@@ -51,6 +52,22 @@ def close_socket_quietly(sock: socket.socket | None) -> None:
         sock.close()
 
 
+def _close_sockets_quietly(sockets: list[socket.socket]) -> None:
+    first_exc: BaseException | None = None
+    for sock in sockets:
+        try:
+            close_socket_quietly(sock)
+        except BaseException as exc:  # noqa: BLE001 - finish closing remaining sockets before re-raising
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+
+
+def _is_finite_timestamp(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
 def send_all_track_zero(
     sock: socket.socket,
     data: bytes,
@@ -59,15 +76,17 @@ def send_all_track_zero(
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
     """Write all bytes in ``data`` within ``deadline_at``, raising ``StalePooledWriteError`` at 0 bytes sent."""
-    view, sent = memoryview(data), 0
+    if deadline_at is not None and not _is_finite_timestamp(deadline_at):
+        raise TimeoutError("egress write timeout")
+    view, sent = memoryview(data).cast("B"), 0
     settimeout = getattr(sock, "settimeout", None)
     while sent < len(view):
         if deadline_at is not None:
             rem = deadline_at - clock()
-            if rem <= 0:
+            if not _is_finite_timestamp(rem) or rem <= 0:
                 raise TimeoutError("egress write timeout")
             if callable(settimeout):
-                settimeout(max(0.001, rem))
+                settimeout(rem)
         try:
             written = sock.send(view[sent:sent + 65536])
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -79,6 +98,10 @@ def send_all_track_zero(
                 raise StalePooledWriteError("pooled socket closed before write")
             raise BrokenPipeError("socket connection broken during write")
         sent += written
+    if deadline_at is not None:
+        rem_after = deadline_at - clock()
+        if not _is_finite_timestamp(rem_after) or rem_after < 0:
+            raise TimeoutError("egress write timeout")
 
 
 def is_idle_socket_healthy(sock: socket.socket | None) -> bool:
@@ -129,14 +152,18 @@ class _PoolEntry(NamedTuple):
     stored_at: float
     ssl_ctx_ref: weakref.ReferenceType[Any] | None
     seq: int
+    weak_id: int | None = None
 
 
-def _close_buckets(buckets: dict[PoolKey, list[_PoolEntry]], lock: threading.Lock) -> None:
+def _close_weak_sockets(
+    weak_socks: dict[int, weakref.ReferenceType[Any]],
+    lock: threading.Lock,
+) -> None:
     with lock:
-        sockets = [entry.sock for entries in buckets.values() for entry in entries]
-        buckets.clear()
-    for sock in sockets:
-        close_socket_quietly(sock)
+        refs = list(weak_socks.values())
+        weak_socks.clear()
+    sockets = [sock for ref in refs if (sock := ref()) is not None]
+    _close_sockets_quietly(sockets)
 
 
 class EgressConnectionPool:
@@ -170,7 +197,9 @@ class EgressConnectionPool:
         self._evictions = 0
         self._stale_dropped = 0
         self._checked_out: dict[int, tuple[weakref.ReferenceType[Any], bool, PoolKey]] = {}
-        self._finalizer = weakref.finalize(self, _close_buckets, self._buckets, self._lock)
+        self._weak_ids = itertools.count(1)
+        self._weak_socks: dict[int, weakref.ReferenceType[Any]] = {}
+        self._finalizer = weakref.finalize(self, _close_weak_sockets, self._weak_socks, self._lock)
 
     def make_key(
         self,
@@ -238,15 +267,26 @@ class EgressConnectionPool:
             entry = self._checked_out.pop(id(sock), None)
         return entry[2] if entry is not None and entry[0]() is sock else None
 
+    def _is_expired(self, now: float, stored_at: float) -> bool:
+        if not _is_finite_timestamp(now) or not _is_finite_timestamp(stored_at):
+            return True
+        age = now - stored_at
+        return not (0.0 <= age < self._idle_ttl_s)
+
+    def _discard_weak_locked(self, entry: _PoolEntry) -> None:
+        if entry.weak_id is not None:
+            self._weak_socks.pop(entry.weak_id, None)
+
     def _prune_expired_locked(self, now: float, stale: list[socket.socket]) -> None:
         empty_keys: list[PoolKey] = []
         for key, bucket in self._buckets.items():
             kept: list[_PoolEntry] = []
             for entry in bucket:
-                if now - entry.stored_at >= self._idle_ttl_s:
+                if self._is_expired(now, entry.stored_at):
                     stale.append(entry.sock)
                     self._total -= 1
                     self._stale_dropped += 1
+                    self._discard_weak_locked(entry)
                 else:
                     kept.append(entry)
             if kept:
@@ -271,29 +311,60 @@ class EgressConnectionPool:
         ts = self._clock() if now is None else now
         stale: list[socket.socket] = []
         chosen: socket.socket | None = None
-        with self._lock:
-            if self._closed:
-                self._misses += 1
-                return None
-            bucket = self._buckets.get(key)
-            while bucket:
-                entry = bucket.pop()
-                self._total -= 1
-                expired = (ts - entry.stored_at) >= self._idle_ttl_s
-                ctx_mismatch = entry.ssl_ctx_ref is not None and entry.ssl_ctx_ref() is not ssl_context
-                if not expired and not ctx_mismatch and is_idle_socket_healthy(entry.sock):
-                    chosen = entry.sock
+        pending_sock: socket.socket | None = None
+        try:
+            while True:
+                with self._lock:
+                    if self._closed:
+                        self._misses += 1
+                        break
+                    bucket = self._buckets.get(key)
+                    candidate: _PoolEntry | None = None
+                    while bucket:
+                        entry = bucket.pop()
+                        pending_sock = entry.sock
+                        self._total -= 1
+                        self._discard_weak_locked(entry)
+                        expired = self._is_expired(ts, entry.stored_at)
+                        ctx_mismatch = entry.ssl_ctx_ref is not None and entry.ssl_ctx_ref() is not ssl_context
+                        if not expired and not ctx_mismatch:
+                            candidate = entry
+                            break
+                        stale.append(pending_sock)
+                        pending_sock = None
+                        self._stale_dropped += 1
+                    if bucket is not None and not bucket:
+                        self._buckets.pop(key, None)
+                    if candidate is None:
+                        self._misses += 1
+                        break
+                healthy = is_idle_socket_healthy(pending_sock)
+                if not healthy:
+                    stale.append(pending_sock)
+                    pending_sock = None
+                    with self._lock:
+                        self._stale_dropped += 1
+                    continue
+                with self._lock:
+                    if self._closed:
+                        stale.append(pending_sock)
+                        pending_sock = None
+                        self._misses += 1
+                        break
                     self._hits += 1
-                    self._track_checked_out_locked(chosen, key, from_pool=True)
+                    self._track_checked_out_locked(pending_sock, key, from_pool=True)
+                    chosen, pending_sock = pending_sock, None
                     break
-                stale.append(entry.sock)
-                self._stale_dropped += 1
-            if bucket is not None and not bucket:
-                self._buckets.pop(key, None)
-            if chosen is None:
-                self._misses += 1
-        for sock in stale:
-            close_socket_quietly(sock)
+        finally:
+            if pending_sock is not None:
+                stale.append(pending_sock)
+            try:
+                _close_sockets_quietly(stale)
+            except BaseException:
+                if chosen is not None:
+                    self.take_open_key(chosen)
+                    _close_sockets_quietly([chosen])
+                raise
         return chosen
 
     def checkin(
@@ -305,51 +376,93 @@ class EgressConnectionPool:
         now: float | None = None,
     ) -> bool:
         """Return a cleanly drained HTTP/1.1 keep-alive socket to the pool, or close it."""
-        if key is None or not is_idle_socket_healthy(sock):
-            close_socket_quietly(sock)
-            return False
-        ctx_ref: weakref.ReferenceType[Any] | None = None
-        if ssl_context is not None:
-            try:
-                ctx_ref = weakref.ref(ssl_context)
-            except TypeError:
-                close_socket_quietly(sock)
-                return False
-        ts = self._clock() if now is None else now
         evicted: list[socket.socket] = []
         stored = False
-        with self._lock:
-            self._checked_out.pop(id(sock), None)
-            if not self._closed:
-                if self._total >= self._max_total or len(self._buckets.get(key, ())) >= self._max_per_key:
-                    self._prune_expired_locked(ts, evicted)
-                bucket = self._buckets.setdefault(key, [])
-                while len(bucket) >= self._max_per_key:
-                    evicted.append(bucket.pop(0).sock)
-                    self._total -= 1
-                    self._evictions += 1
-                while self._total >= self._max_total:
-                    oldest_key = min(
-                        (k for k, items in self._buckets.items() if items),
-                        key=lambda k: self._buckets[k][0].seq,
-                    )
-                    oldest_bucket = self._buckets[oldest_key]
-                    evicted.append(oldest_bucket.pop(0).sock)
-                    self._total -= 1
-                    self._evictions += 1
-                    if not oldest_bucket:
-                        self._buckets.pop(oldest_key, None)
-                bucket = self._buckets.setdefault(key, [])
-                self._seq += 1
-                bucket.append(_PoolEntry(sock=sock, stored_at=ts, ssl_ctx_ref=ctx_ref, seq=self._seq))
-                self._total += 1
-                self._checkins += 1
-                stored = True
-        for dead in evicted:
-            close_socket_quietly(dead)
-        if not stored:
-            close_socket_quietly(sock)
-        return stored
+        untracked = False
+        try:
+            reusable = key is not None and is_idle_socket_healthy(sock)
+            ctx_ref: weakref.ReferenceType[Any] | None = None
+            if reusable and ssl_context is not None:
+                try:
+                    ctx_ref = weakref.ref(ssl_context)
+                except TypeError:
+                    reusable = False
+            ts = 0.0
+            if reusable:
+                raw_ts = self._clock() if now is None else now
+                if _is_finite_timestamp(raw_ts):
+                    ts = float(raw_ts)
+                else:
+                    reusable = False
+            if not reusable:
+                return False
+            weak_id: int | None = None
+            sock_ref: weakref.ReferenceType[Any] | None = None
+            try:
+                wid = next(self._weak_ids)
+                sock_ref = weakref.ref(sock, lambda _r, ws=self._weak_socks, k=wid: ws.pop(k, None))
+                weak_id = wid
+            except TypeError:
+                sock_ref = None
+            with self._lock:
+                self._checked_out.pop(id(sock), None)
+                untracked = True
+                if not self._closed:
+                    if self._total >= self._max_total or len(self._buckets.get(key, ())) >= self._max_per_key:
+                        self._prune_expired_locked(ts, evicted)
+                    bucket = self._buckets.setdefault(key, [])
+                    while len(bucket) >= self._max_per_key:
+                        dropped = bucket.pop(0)
+                        evicted.append(dropped.sock)
+                        self._total -= 1
+                        self._evictions += 1
+                        self._discard_weak_locked(dropped)
+                    while self._total >= self._max_total:
+                        oldest_key = min(
+                            (k for k, items in self._buckets.items() if items),
+                            key=lambda k: self._buckets[k][0].seq,
+                            default=None,
+                        )
+                        if oldest_key is None:
+                            self._total = 0
+                            break
+                        oldest_bucket = self._buckets[oldest_key]
+                        dropped = oldest_bucket.pop(0)
+                        evicted.append(dropped.sock)
+                        self._total -= 1
+                        self._evictions += 1
+                        if not oldest_bucket:
+                            self._buckets.pop(oldest_key, None)
+                        self._discard_weak_locked(dropped)
+                    bucket = self._buckets.setdefault(key, [])
+                    entry = _PoolEntry(sock=sock, stored_at=ts, ssl_ctx_ref=ctx_ref, seq=self._seq + 1, weak_id=weak_id)
+                    prev_seq, prev_total, prev_checkins = self._seq, self._total, self._checkins
+                    appended = False
+                    try:
+                        bucket.append(entry)
+                        appended = True
+                        if weak_id is not None and sock_ref is not None:
+                            self._weak_socks[weak_id] = sock_ref
+                        self._seq += 1
+                        self._total += 1
+                        self._checkins += 1
+                        stored = True
+                    except BaseException:
+                        if not stored:
+                            if appended:
+                                bucket.pop()
+                            if not bucket:
+                                self._buckets.pop(key, None)
+                            if weak_id is not None:
+                                self._weak_socks.pop(weak_id, None)
+                            self._seq, self._total, self._checkins = prev_seq, prev_total, prev_checkins
+                        raise
+            return stored
+        finally:
+            if not stored and not untracked:
+                self.take_open_key(sock)
+            to_close = evicted if stored else [sock, *evicted]
+            _close_sockets_quietly(to_close)
 
     def idle_count(self) -> int:
         with self._lock:
@@ -371,10 +484,10 @@ class EgressConnectionPool:
             self._closed = True
             sockets = [entry.sock for entries in self._buckets.values() for entry in entries]
             self._buckets.clear()
+            self._weak_socks.clear()
             self._total = 0
             self._checked_out.clear()
-        for sock in sockets:
-            close_socket_quietly(sock)
+        _close_sockets_quietly(sockets)
 
     def __enter__(self) -> EgressConnectionPool:
         return self

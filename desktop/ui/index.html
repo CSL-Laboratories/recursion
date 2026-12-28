@@ -18,6 +18,7 @@
     <button type="button" data-view="start">Start</button>
     <button type="button" data-view="approvals">Approvals</button>
     <button type="button" data-view="plugins">Plugins</button>
+    <button type="button" data-view="supervisory">Supervisory</button>
   </nav>
   <p id="status-line" role="status"></p>
   <div id="stop-confirm" role="group" aria-labelledby="stop-confirm-text" hidden>
@@ -73,6 +74,11 @@
     <h2 id="plugins-title">Plugins</h2>
     <div id="plugins-conditions"></div>
     <ul id="plugins-list"></ul>
+  </section>
+
+  <section data-view="supervisory" aria-labelledby="supervisory-title" hidden>
+    <h2 id="supervisory-title">Supervisory</h2>
+    <div id="supervisory-root"></div>
   </section>
 </main>
 

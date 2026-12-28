@@ -102,7 +102,7 @@ class _RevokedConnection:
 def _key(conn_id: object) -> bool:
     try:
         hash(conn_id)
-    except TypeError:
+    except (TypeError, ValueError):
         return False
     return True
 

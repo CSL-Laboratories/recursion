@@ -17,9 +17,11 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import tarfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,18 +85,25 @@ class Task:
     def start_file(self, name: str) -> bytes | None:
         """The bytes of the start tree's file ``name`` (a relative path), None when the start tree has no entry
         there; TaskError when the entry is not a regular file or the start tree cannot be read."""
+        target = posixpath.normpath(name)
         if self.start_files is not None:
-            return self.start_files.get(name)
+            return self.start_files.get(target)
         if self.start_tar is None:
             raise TaskError(f"task {self.id}: no start tree")
         try:
             with tarfile.open(self.start_tar) as archive:
+                matched = None
                 for member in archive.getmembers():
-                    if os.path.normpath(member.name) != name:
+                    if posixpath.normpath(member.name) != target:
                         continue
                     if not member.isfile():
                         raise TaskError(f"task {self.id}: {name} in the start tree is not a regular file")
-                    return archive.extractfile(member).read()
+                    matched = member
+                if matched is not None:
+                    stream = archive.extractfile(matched)
+                    if stream is None:
+                        raise TaskError(f"task {self.id}: {name} in the start tree is not a regular file")
+                    return stream.read()
         except (OSError, tarfile.TarError) as exc:
             raise TaskError(f"task {self.id}: start tree cannot be read: {exc}") from None
         return None
@@ -219,8 +228,12 @@ def _meta(task_id_hint: str, meta: dict) -> dict:
         raise TaskError(f"{task_id}: solution_deletes must be a list of file names")
     for key in ("timeout_s", "grading_timeout_s"):
         value = meta.get(key)
-        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TaskError(f"{task_id}: {key} must be a positive number")
+        if not 0 < value <= threading.TIMEOUT_MAX:
+            raise TaskError(f"{task_id}: {key} must be a finite positive number at most {threading.TIMEOUT_MAX}")
     return meta
 
 

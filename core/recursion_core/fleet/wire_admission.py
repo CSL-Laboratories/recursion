@@ -14,6 +14,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -449,30 +450,38 @@ class FleetAdmissionController:
     def __init__(self, *, t_max: int = T_MAX, q_max: int = Q_MAX, quota_broker=None, airlock=None):
         if type(t_max) is not int or not 1 <= t_max <= T_MAX or type(q_max) is not int or not 1 <= q_max <= Q_MAX:
             raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid capacity")
-        self._t_max, self._q_max, self._quota_broker = t_max, q_max, quota_broker
-        self._airlock = airlock
-        self._secret = os.urandom(32)
-        self._queue = deque()
-        self._active = weakref.WeakSet()
+        self._t_max, self._q_max, self._quota_broker, self._airlock = t_max, q_max, quota_broker, airlock
+        self._admit_lock, self._state_lock = threading.RLock(), threading.RLock()
+        self._secret, self._queue, self._active = os.urandom(32), deque(), weakref.WeakSet()
+
+    def _rlock(self, obj):
+        lk = getattr(obj, "_lock", None) if obj is not None else None
+        return lk if type(lk) is type(self._admit_lock) else nullcontext()
+
+    def _cwnd(self, val):
+        val = self._quota_broker.cwnd_sum() if self._quota_broker is not None else val
+        if type(val) not in (int, float) or val < 0 or val > sys.float_info.max or not math.isfinite(val):
+            raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
+        return int(val)
 
     @property
     def queued(self):
-        with _lock:
+        with self._state_lock:
             return len(self._queue)
 
     def enqueue_turn(self, request_id):
-        with _lock:
-            if self.queued >= self._q_max:
+        with self._state_lock:
+            if len(self._queue) >= self._q_max:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             self._queue.append(request_id)
 
     def dequeue_turn(self):
-        with _lock:
+        with self._state_lock:
             return self._queue.popleft() if self._queue else None
 
     @property
     def inflight(self):
-        with _lock:
+        with self._state_lock:
             return len(self._active)
 
     def _tag(self, d):
@@ -492,25 +501,32 @@ class FleetAdmissionController:
         if probe_report is not None and (not isinstance(probe_report, ProbeReport) or not probe_report.handshake_ok
                                          or probe_report.adapter_name != adapter_name or probe_report.tokens_spent):
             raise WireAdmissionError(E_WIRE_ADMISSION)
-        with _lock:
-            if self._quota_broker is not None:
-                cwnd_sum = self._quota_broker.cwnd_sum()
-            if (type(cwnd_sum) not in (int, float) or cwnd_sum < 0
-                    or cwnd_sum > sys.float_info.max or not math.isfinite(cwnd_sum)):
-                raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
+        with self._admit_lock, self._rlock(self._quota_broker):
             cap = self._t_max if t_max is None else t_max
-            if (type(cap) is not int or not 1 <= cap <= self._t_max or self.queued >= self._q_max
-                    or self.inflight >= min(cap, int(cwnd_sum))):
+            with self._state_lock:
+                cur_queued, cur_inflight = len(self._queue), len(self._active)
+            if (type(cap) is not int or not 1 <= cap <= self._t_max
+                    or cur_queued >= self._q_max or cur_inflight >= cap):
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
-            # A crossover override consumes its nonce. Hold capacity through issuance.
+            limit = min(cap, self._cwnd(cwnd_sum))
+            if self.queued >= self._q_max or cur_inflight >= limit:
+                raise WireAdmissionError(E_WIRE_BACKPRESSURE)
+            # Crossover consumes the nonce. Later enqueues cannot revoke this admission.
             check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card,
                             override_approval=override_approval, trusted_proposers=trusted_proposers,
                             trusted_approvers=trusted_approvers, replay_ledger=replay_ledger)
-            d = AdmissionDecision(True, adapter_name, agent_count, probe_report.schema_epoch if probe_report else "",
-                                  os.urandom(16).hex(), None, time.time_ns() // 1_000_000)
-            decision = replace(d, token_hex=self._tag(d))
-            _issuers[decision] = self, agent_id
-            self._active.add(decision)
+            limit_now = min(cap, self._cwnd(0)) if self._quota_broker is not None else None
+            with self._rlock(self._airlock):
+                if self._airlock is not None:
+                    self._airlock.check_turn(agent_id)
+                d = AdmissionDecision(True, adapter_name, agent_count, probe_report.schema_epoch if probe_report else "",
+                                      os.urandom(16).hex(), None, time.time_ns() // 1_000_000)
+                decision = replace(d, token_hex=self._tag(d))
+                with self._state_lock, _lock:
+                    if limit_now is not None and len(self._active) >= limit_now:
+                        raise WireAdmissionError(E_WIRE_BACKPRESSURE)
+                    _issuers[decision] = self, agent_id
+                    self._active.add(decision)
             return decision
 
     def verify_admission(self, decision, adapter_name):
@@ -519,7 +535,7 @@ class FleetAdmissionController:
         return verify_admission(decision, adapter_name)
 
     def release_turn(self, decision):
-        with _lock:
+        with self._state_lock, _lock:
             if _authenticate(decision, getattr(decision, "adapter_name", None))[0] is not self:
                 raise WireAdmissionError(E_WIRE_NOT_ADMITTED)
             del _issuers[decision]

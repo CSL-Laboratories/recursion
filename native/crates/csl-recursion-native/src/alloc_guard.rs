@@ -6,8 +6,6 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::{ffi, prelude::*};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::OnceLock;
 
 #[global_allocator]
 static GLOBAL: std::alloc::System = std::alloc::System;
@@ -90,7 +88,12 @@ pub fn copy_py_bytes_like(obj: &Bound<'_, PyAny>, max_len: usize) -> PyResult<In
                 Input::Heap(b) => b.as_mut_ptr(),
                 Input::Mapped(b) => b.as_mut_ptr(),
             };
-            with_critical_section(obj, || {
+            // Lock the exporter shared by the memoryview and direct bytearray writers.
+            // SAFETY: Attached, with a live object for the duration of the type check.
+            let base = unsafe { ffi::PyMemoryView_Check(obj.as_ptr()) != 0 }
+                .then(|| obj.getattr("obj").ok().filter(|b| !b.is_none()))
+                .flatten();
+            with_critical_section(base.as_ref().unwrap_or(obj), || {
                 // SAFETY: Simple contiguous export held for n bytes, fresh disjoint
                 // destination. Mutable peers must exclude writes during this copy.
                 unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) };
@@ -144,7 +147,7 @@ impl Drop for PinnedPyBuffer {
 
 static FORK_POISONED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
-static ATFORK_REGISTERED: OnceLock<()> = OnceLock::new();
+static ATFORK_REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 #[cfg(unix)]
 extern "C" fn on_fork_child() {

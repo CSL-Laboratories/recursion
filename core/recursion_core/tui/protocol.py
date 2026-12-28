@@ -167,7 +167,7 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
     joined = {k: v for k, v in answer.items() if k != "next_after"}
     runs: list = []
     seen: set = set()
-    cursor, pages = None, 1
+    cursor, pages = base.get("after"), 1
     while True:
         page = answer.get("runs")
         if not isinstance(page, list):
@@ -187,7 +187,7 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
             return joined
         nxt = answer["next_after"]
         if (not page or not isinstance(nxt, str) or nxt != page[-1].get("run_id")
-                or (cursor is not None and not nxt > cursor)):
+                or (cursor is not None and (not isinstance(cursor, str) or nxt <= cursor))):
             return {"code": LIST_INCOMPLETE, "detail": f"cursor_not_advancing:{nxt}", "pages": pages}
         if pages >= LIST_FOLLOW_MAX_PAGES:
             return {"code": LIST_INCOMPLETE, "detail": "too_many_pages", "pages": pages}

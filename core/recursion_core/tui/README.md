@@ -23,9 +23,9 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
 - `sanitize.py`: engine output is untrusted. A streaming parser removes ESC, CSI, OSC (52 clipboard,
   0/2 title, 8 link), DCS, SOS, PM, APC, C0/C1 controls, bidi controls, and other invisible characters
   (Unicode format, private-use and unassigned, the line and paragraph separators U+2028 and U+2029,
-  variation selectors, and the four blank Hangul fillers), and shows each as a visible marker such as
-  `⟦OSC 52⟧`. Its state carries across chunk boundaries; bytes that end inside a UTF-8 character are
-  shown as U+FFFD at the end of the stream, not dropped.
+  variation selectors, and the four blank Hangul fillers), and shows a visible marker for each.
+  For example, it wraps `OSC 52` in double square brackets (U+27E6 and U+27E7). Parser state
+  carries across chunks. An incomplete final UTF-8 character is shown as U+FFFD.
 - `keys.py`: terminal input to key names. A stateful parser (state carries across reads) yields every
   printable character in order, CSI and SS3 keys by name (arrows, Home, End, Page Up/Down, Insert,
   Delete, Shift+Tab, F1 to F12, with Ctrl/Alt/Shift modifiers), `alt+<key>` for ESC and a key,
@@ -152,8 +152,9 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   and no binding there takes the leader alone, since either would shadow the leader's sequences. A
   file that cannot be read, or that loosens `[safety]`, is not used at all; a refused binding is skipped.
   Either way the reason is shown as an error when the TUI opens.
-- The command line (`:` or `/`, `Ctrl+X n`, and the pager's `/` search) has a cursor: left, right, Home and End move it (it is drawn as `▏` when it is
-  not at the end), Backspace deletes before it and Delete at it, Esc leaves the line, Enter sends it.
+- The command line (`:` or `/`, `Ctrl+X n`, and the pager's `/` search) has a cursor. Left, right,
+  Home and End move it. Away from the end it appears as a narrow bar (U+258F). Backspace
+  deletes before it and Delete at it, Esc leaves the line, Enter sends it.
   Bracketed paste is on while the TUI runs: a paste goes into the command line whole, at the cursor,
   with each line break or tab as a space and every other control or invisible character dropped, so a
   paste never sends the line. A paste on the run list or at a Stop confirmation is refused (the
@@ -283,18 +284,18 @@ does not add them.
 
 ## Running it against the daemon
 
-`python -m recursion_core.control.tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] [--print-keys]` hands
-`term.main` the control package's socket client (`control/client.py` `SocketAPI`, the daemon's owner-only
-Unix socket), the same factory the CLI uses, so `start`, `list`, `status` and `stop` act on the running
-daemon. The entry point lives in `control/` because this package's import boundary allows no transport.
+`python -m recursion_core.control.tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] [--frame-hz 0|120] [--resident] [--print-keys]`
+uses the CLI's owner-only Unix socket client by default. `--resident` keeps separate
+connections for Stop and ordinary requests. `--frame-hz 120` enables the 120 Hz frame
+budget. The entry point lives in `control/` because this package imports no transport.
 With the daemon down every call answers `control_api_unavailable` and the TUI shows `UNAVAILABLE`; nothing
 raises, and a Stop with no answer is never shown as stopped.
 
-`recursiond tui [TUI options]` runs the same entry: everything after `tui` goes to the TUI untouched, and off
-Linux it is refused `platform_unsupported` like every other `recursiond` command. `--help` (or `-h`) and
-`--version` as the first argument are answered before the settings file, the socket client and the terminal
-are touched. Until the `recursion-tui` console script ships, a usage error under `recursiond tui` prints the
-TUI's own `usage: recursion-tui ...` line.
+On Linux, `recursiond tui [TUI options]` forwards the options to the same entry point.
+Off Linux the launcher returns `platform_unsupported` for an interactive TUI, even
+though `recursiond local-serve` runs natively. The launcher accepts `tui --help`,
+`tui -h` and `tui --version` on all three systems. Usage errors show the TUI's own
+`usage: recursion-tui ...` line.
 
 ## Tests
 

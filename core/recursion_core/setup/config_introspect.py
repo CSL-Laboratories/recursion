@@ -529,17 +529,19 @@ def load_layer_text(text: object, form: object) -> MappingProxyType:
         raise
     except (ValueError, RecursionError):
         raise ConfigError("not a readable flat layer") from None
+    if type(data) is not dict:
+        raise ConfigError("a layer is a flat mapping of key to value")
     return _layer(data)
 
 
 def _accepted(accept: object) -> frozenset:
     if isinstance(accept, (str, bytes)) or not isinstance(accept, (tuple, list, set, frozenset)):
         raise ConfigError("accept is a collection of keys")
-    keys = frozenset(accept)
+    keys = tuple(accept)
     for key in keys:
         if type(key) is not str or key not in KEYS:
             raise ConfigError("unknown configuration key")
-    return keys
+    return frozenset(keys)
 
 
 class ConfigSession:

@@ -109,31 +109,41 @@ class Jhm3Result:
     reasons: tuple[str, ...]
 
 
-def _mixture_crosses(m, k, n, threshold):
+def _mixture_crosses(m, k, n, log_threshold):
     # Substitute p=m+(1-m)u, expand (1+odds*u)^k and integrate
     # u^j (1-u)^(n-k) exactly. Positive terms avoid cancellation.
-    odds = (1 - m) / m
-    term = total = 1.0 / (n - k + 1)
+    log_t = log_total = -math.log(n - k + 1)
+    log_odds = math.log1p(-m) - math.log(m)
     for j in range(k):
-        term *= (k - j) * odds / (n - k + j + 2)
-        total += term
-        if total >= threshold:
+        step = math.log(k - j) + log_odds - math.log(n - k + j + 2)
+        log_t += step
+        if log_t > log_total:
+            log_total = log_t + math.log1p(math.exp(log_total - log_t))
+        else:
+            delta = log_t - log_total
+            if step < 0.0 and delta < -55.0:
+                break  # Successive ratios decrease, so the remaining terms are negligible.
+            log_total += math.log1p(math.exp(delta))
+        if log_total >= log_threshold + 1e-12:
             return True
-        if term <= math.ulp(total) / 2:
-            break  # successive ratios decrease
     return False
 
 
-def _ordered_crosses(m, outcomes, threshold):
-    capital, hits = 1.0, 0
+def _ordered_crosses(m, outcomes, log_threshold):
+    log_capital = correction = 0.0
+    hits = 0
     for n, x in enumerate(outcomes):
         mean = hits / n if n else 0.5
         variance = mean * (1 - mean) if n >= 2 else 0.25
         diff = mean - m
         if diff > 0:
             bet = min(diff / (variance + diff * diff), 0.5 / m)
-            capital *= 1 + bet * (x - m)
-            if capital >= threshold:
+            # Compensate rounding at each prefix, including long runs of equal bets.
+            increment = math.log1p(bet * (x - m)) - correction
+            updated = log_capital + increment
+            correction = (updated - log_capital) - increment
+            log_capital = updated
+            if log_capital >= log_threshold + 1e-12:
                 return True
         hits += x
     return False
@@ -150,16 +160,28 @@ def anytime_bernoulli_lcb(detected: int, injected: int, *, alpha: float = 0.05,
             raise ValueError("canary outcomes disagree with counts")
     if not detected:
         return 0.0
+    log_threshold = -math.log(alpha)
     lo, hi = 0.0, 1.0
     for _ in range(53):
         m = (lo + hi) / 2
-        crossed = (_mixture_crosses(m, detected, injected, 1 / alpha) if outcomes is None
-                   else _ordered_crosses(m, outcomes, 1 / alpha))
+        if outcomes is not None:
+            crossed = _ordered_crosses(m, outcomes, log_threshold)
+        elif detected == injected and injected <= 256:
+            # All successes give sum(m**-j, j=0..n)/(n+1). Compare exactly
+            # without a log margin while the integer powers fit in 14 Kbits.
+            a, b = m.as_integer_ratio()
+            p, q = alpha.as_integer_ratio()
+            n = injected
+            crossed = p * (b ** (n + 1) - a ** (n + 1)) > q * (n + 1) * (b - a) * a ** n
+        else:
+            crossed = _mixture_crosses(m, detected, injected, log_threshold)
         if crossed:
             lo = m
         else:
             hi = m
-    return lo
+    # Round the reported endpoint inward as well. Decimal alpha values
+    # such as 0.05 can round upward on conversion to binary64.
+    return math.nextafter(lo, 0.0)
 
 
 def evaluate_jhm3(metrics: Jhm3Metrics, thresholds: Jhm3Thresholds) -> Jhm3Result:

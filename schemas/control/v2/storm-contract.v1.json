@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "csl:schemas/control/v2/storm-contract.v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_id", "agent_principal", "base_commit", "paths", "symbols", "invariants", "expires_at_ms"],
+  "properties": {
+    "contract_id": {"type": "string", "pattern": "^sc_[0-9a-f]{16}$"},
+    "agent_principal": {"type": "string", "pattern": "^agent:[a-z0-9_.-]{1,64}$"},
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "paths": {
+      "type": "array", "minItems": 1, "maxItems": 64,
+      "items": {"type": "string", "minLength": 1, "maxLength": 512}
+    },
+    "symbols": {
+      "type": "array", "maxItems": 128,
+      "items": {"type": "string", "minLength": 1, "maxLength": 256}
+    },
+    "invariants": {
+      "type": "array", "maxItems": 16, "uniqueItems": true,
+      "items": {"enum": ["api_stable", "schema_stable", "tests_monotone", "no_new_deps"]}
+    },
+    "expires_at_ms": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+  }
+}

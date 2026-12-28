@@ -1,14 +1,20 @@
 # Run Recursion on several machines
 
-Each machine runs its own Recursion daemon (Linux only at this head).
-Each machine keeps its own record of runs.
-No code at this head connects one machine's daemon to another's.
+Each machine keeps its own run records. `recursiond local-serve` runs
+natively on Linux, macOS and Windows. The daemons do not synchronize
+their records.
 
 ## List runs over SSH
 
-Make sure the daemon is running on each machine you want to check. The
-control command needs Python 3.12 or newer, the floor `pyproject.toml`
-declares (`requires-python = ">=3.12"`).
+These SSH steps use `recursion-control` on a POSIX host. It needs an
+owner-only Unix socket (`control.sock`) and Python 3.12 or newer, the
+floor in `pyproject.toml`. Check that the daemon and client agree on
+the socket path. On macOS set the same private `XDG_RUNTIME_DIR` for
+`local-serve` and the SSH session so that both use
+`$XDG_RUNTIME_DIR/recursion/control.sock` with default runtime settings.
+On native Windows the daemon uses authenticated
+loopback (`loopback_auth`). This client cannot use that transport and
+returns `control_api_unavailable` with detail `platform_unsupported`.
 
 The `csl-recursion` distribution (`pyproject.toml`) holds `recursion_core`
 and declares the `recursion-control` command. From a checkout, run the
@@ -37,8 +43,10 @@ It connects through an owner-only Unix socket.
 If the daemon is down, the command returns `control_api_unavailable`
 and exits with status 1.
 
-The control parser names itself `recursion-control` and has the same
-subcommands (`list`, `status RUN`, `stop RUN`, `start`, `conditions`).
+The shipped `recursion-control` parser offers `list`, `status RUN`,
+`stop RUN`, `start`, `conditions` and `approval`. Use `approval list`,
+`approval open` or `approval answer` to work with requests on that
+machine. Run `python -m recursion_core.control approval --help` for usage.
 `pyproject.toml` declares a `recursion-control` console command for it
 (`[project.scripts]`); where a built `csl-recursion` package is installed,
 `recursion-control list` runs the same parser as the `python -m` form above.

@@ -64,8 +64,8 @@ CUTS = (
     ("CW14-M7", RING, "self._unpin(lease)", "pass", RING_TESTS + "test_ring_lease_release_allows_close"),
     ("CW14-M8", RING, "if magic != MAGIC or epoch != self.epoch or slots != self.slots or cap != self.cap:",
      "if magic != MAGIC or slots != self.slots or cap != self.cap:", RING_TESTS + "test_ring_lease_stop_fence"),
-    ("CW14-M9", RING, "self._generations[slot_id] = generation + 1",
-     "self._generations[slot_id] = generation", RING_TESTS + "test_slab_stale_free_refused"),
+    ("CW14-M9", RING, "self._generations[slot_id] += 1",
+     "self._generations[slot_id] += 0", RING_TESTS + "test_slab_stale_free_refused"),
     ("CW14-M10", RING, "crc = _crc32(raw)", "crc = _crc32(bytes(raw))",
      RING_TESTS + "test_ring_lease_no_full_frame_copy"),
     ("CW14-M11", RING, "self._side = sidecar_offset(offset, cap, slots) - offset", "self._side = HEADER.size",
@@ -119,8 +119,8 @@ def classify_ok(returncode: int, stdout: str, stderr: str, tests) -> str:
 
 def classify_kill(returncode: int, stdout: str, stderr: str, test: str) -> str:
     """'KILLED' for a complete report of one test that failed by assertions only; otherwise the reason."""
-    if returncode == 0:
-        return "the test passed"
+    if returncode != 1:
+        return f"exit status {returncode}"
     if stdout:
         return "output on stdout"
     lines = _split(stderr)
@@ -170,12 +170,12 @@ def _check_block(block, name: str, test: str) -> str:
     if block[1] != RULE_DASH or block[2] != "Traceback (most recent call last):":
         return "a FAIL block does not open with its traceback"
     at = 3
+    if not re.fullmatch(r'  File "[^"\r\n]+", line [1-9][0-9]*, in .+', block[at]):
+        return "invalid first traceback frame"
     while at < len(block) and block[at].startswith("  "):
         if _STRAY_TRACEBACK.match(block[at]):
             return "an indented traceback inside a traceback"
         at += 1
-    if at == 3:
-        return "a traceback without frames"
     if at >= len(block) or not (block[at] == "AssertionError" or block[at].startswith("AssertionError: ")):
         return "the exception is not an AssertionError at the left margin"
     diff_seen = False

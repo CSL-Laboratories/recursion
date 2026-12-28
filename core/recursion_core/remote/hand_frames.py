@@ -173,6 +173,7 @@ def _field(kind: str, value, what: str):
 def _checked(message) -> dict:
     if type(message) is not dict:
         raise FrameRefused("bad_control", "a control message is one JSON object")
+    message = dict(message)
     kind = message.get("kind")
     if type(kind) is not str or kind not in CONTROL_SCHEMAS:
         raise FrameRefused("unknown_kind", "the control message's kind is not one this codec knows")
@@ -183,7 +184,7 @@ def _checked(message) -> dict:
         raise FrameRefused("bad_version", f"a control message is version {CONTROL_VERSION}")
     for name, field_kind in schema.items():
         _field(field_kind, message[name], name)
-    return dict(message)
+    return message
 
 
 def encode_control(message) -> bytes:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import heapq
 import itertools
 import math
 import re
@@ -94,6 +95,39 @@ _REAL_FINITE = _finite
 _REEXPORTED = (CALL_ABANDONED, SERVER_ERROR, _TEXTS, _held, _wire_size, _without, ToolCall)
 
 
+# Message, answer byte charge, encoded line, request id (only for outgoing requests).
+_Entry = tuple[dict, int, bytes, int | None]
+
+
+class _Outbox:
+    """One FIFO under the client's condition, with direct removal of unsent requests."""
+
+    def __init__(self) -> None:
+        self._entries: collections.OrderedDict[object, _Entry] = collections.OrderedDict()
+
+    def __iter__(self):
+        return iter(self._entries.values())
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def append(self, entry: _Entry) -> None:
+        # Notices and answers can share wire ids with requests or with each other.
+        key = object() if entry[3] is None else entry[3]
+        self._entries[key] = entry
+
+    def popleft(self) -> _Entry:
+        return self._entries.popitem(last=False)[1]
+
+    def discard(self, request_id: int) -> None:
+        self._entries.pop(request_id, None)
+
+    def drop_requests(self) -> None:
+        self._entries = collections.OrderedDict(
+            (key, entry) for key, entry in self._entries.items() if entry[3] is None
+        )
+
+
 class McpClient:
     def __init__(self, instream: BinaryIO, outstream: BinaryIO, *,
                  on_record: Callable[[dict], Any] = _ignore, on_tools: Callable[[list], Any] = _ignore) -> None:
@@ -102,8 +136,9 @@ class McpClient:
         self._cond = threading.Condition()
         self._ids = itertools.count(1)
         self._pending: dict[int, _Pending] = {}
-        # (the message, its size if an answer, the bytes encoded at the call and written, its id if a request)
-        self._outbox: collections.deque[tuple[dict, int, bytes, int | None]] = collections.deque()
+        # One timer per cancellable request. Progress only moves a deadline later.
+        self._deadlines: list[tuple[float, int]] = []
+        self._outbox = _Outbox()
         self._unsent_answer_bytes = 0  # the answers owed and not yet written, the one being written included
         self._answers_dropped = 0  # in the stretch of drops under way
         self._started = False
@@ -205,11 +240,10 @@ class McpClient:
             self.ending = ending
             waiting = list(self._pending.values())
             self._pending.clear()
+            self._deadlines.clear()
             # A request not yet written is never written now: its caller is told the session ended. The writer
             # finishes the write under way, sends the notices and answers it holds, then shuts outstream.
-            kept = [entry for entry in self._outbox if entry[3] is None]
-            self._outbox.clear()
-            self._outbox.extend(kept)
+            self._outbox.drop_requests()
             self._cond.notify_all()
         for pending in waiting:
             pending.failure = McpSessionEnded(ending)
@@ -368,6 +402,8 @@ class McpClient:
                 raise McpClientError(SESSION_NOT_OPEN, f"{method}: open() has not finished")
             request_id = next(self._ids)
             self._pending[request_id] = pending
+            if cancel and pending.deadline < math.inf:
+                heapq.heappush(self._deadlines, (pending.deadline, request_id))
         if method == "tools/call":  # always: a server may report progress only on a request that carries a token
             params = {**params, "_meta": {"progressToken": request_id}}
         try:
@@ -376,9 +412,20 @@ class McpClient:
             self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}, request_id)
         except BaseException:  # a message JSON cannot hold: nothing was sent
             with self._cond:
-                self._pending.pop(request_id, None)
+                self._pop_pending(request_id)
             raise
         return ToolCall(self, request_id, pending)
+
+    def _pop_pending(self, request_id: int) -> _Pending | None:
+        """Under the lock, retire a request and bound stale timers even with a stalled writer."""
+
+        pending = self._pending.pop(request_id, None)
+        if not self._pending:
+            self._deadlines.clear()
+        elif len(self._deadlines) > 2 * len(self._pending) + 32:
+            self._deadlines = [pair for pair in self._deadlines if pair[1] in self._pending]
+            heapq.heapify(self._deadlines)
+        return pending
 
     def _time_out(self, request_id: int) -> bool:
         """End a call whose deadline has passed (``CALL_TIMEOUT``), from whichever path sees it first: its
@@ -398,14 +445,11 @@ class McpClient:
                 return False
             if due and pending.deadline > time.monotonic():
                 return None
-            del self._pending[request_id]
+            self._pop_pending(request_id)
             ceiling = pending.method == "tools/call" and pending.deadline >= pending.ceiling
             unsent = not pending.written
             if unsent:  # the server never saw it: nothing of it goes out
-                for index, entry in enumerate(self._outbox):
-                    if entry[3] == request_id:
-                        del self._outbox[index]
-                        break
+                self._outbox.discard(request_id)
         pending.failure = McpClientError(code, f"request {request_id}")
         if pending.cancel and not unsent:
             self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -484,13 +528,21 @@ class McpClient:
 
         while True:
             now, first, due = time.monotonic(), math.inf, []
-            for request_id, pending in self._pending.items():
-                if pending.cancel:  # initialize keeps its own deadline in open
-                    if pending.deadline <= now:
-                        due.append(request_id)
-                    else:
-                        first = min(first, pending.deadline)
+            while self._deadlines:
+                deadline, request_id = self._deadlines[0]
+                pending = self._pending.get(request_id)
+                if pending is None:
+                    heapq.heappop(self._deadlines)
+                elif deadline > now:
+                    first = deadline
+                    break
+                elif pending.deadline > now:  # extended by progress since it was queued
+                    heapq.heapreplace(self._deadlines, (pending.deadline, request_id))
+                else:
+                    heapq.heappop(self._deadlines)
+                    due.append(request_id)
             if due:
+                due.sort()  # preserve request order for cancellations and breach records
                 return due, None
             if self._outbox:
                 entry = self._outbox.popleft()
@@ -582,7 +634,7 @@ class McpClient:
                 return
             late = pending.cancel and pending.deadline <= time.monotonic()
             if not late:
-                pending = self._pending.pop(request_id, None)
+                pending = self._pop_pending(request_id)
         if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
             self._time_out(request_id)
             return
@@ -609,7 +661,7 @@ class McpClient:
                 return
             late = pending.cancel and pending.deadline <= time.monotonic()
             if not late:
-                pending = self._pending.pop(request_id, None)
+                pending = self._pop_pending(request_id)
         if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
             self._time_out(request_id)
             return

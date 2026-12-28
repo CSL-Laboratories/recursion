@@ -26,6 +26,7 @@ TEMP_ENV_KEYS = ("TMPDIR", "TEMP", "TMP")
 TERM_GRACE_SECONDS = 0.25
 REAP_TIMEOUT_SECONDS = 2.0
 TASKKILL_TIMEOUT_SECONDS = 5.0
+_DEFAULT_RUN = subprocess.run
 
 # Test files that must run alone (gate self-test or tight latency/RSS/timing tests).
 SERIAL_TESTS: frozenset[str] = frozenset(
@@ -109,6 +110,11 @@ def resolve_jobs(cli_jobs: int | str | None = None, env: Mapping[str, str] | Non
     if not raw:
         return default_jobs()
     return _parse_positive_int(raw, JOBS_ENV)
+
+
+def python_cmd(*args: str) -> list[str]:
+    """Propagate an explicit free-threaded run to child interpreters."""
+    return [sys.executable, *(["-X", "gil=0"] if sys._xoptions.get("gil") == "0" else []), "-X", "utf8", "-B", *args]
 
 
 def test_command(
@@ -229,6 +235,30 @@ def _signal_posix_group(proc: subprocess.Popen[bytes], sig: int) -> None:
             pass
 
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes.wintypes import HANDLE, UINT
+
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _kernel32.CreateJobObjectW.restype = HANDLE
+    _kernel32.AssignProcessToJobObject.argtypes = (HANDLE, HANDLE)
+    _kernel32.TerminateJobObject.argtypes = (HANDLE, UINT)
+
+    def _windows_job(proc: subprocess.Popen[bytes]) -> subprocess.Handle | None:
+        """Group descendants at launch in case taskkill /T is unavailable."""
+        handle = getattr(proc, "_handle", None)
+        if not isinstance(handle, int):
+            return None
+        raw = _kernel32.CreateJobObjectW(None, None)
+        if not raw:
+            return None
+        job = subprocess.Handle(raw)
+        if _kernel32.AssignProcessToJobObject(job, handle):
+            return job
+        job.Close()
+        return None
+
+
 def _taskkill_tree(pid: int) -> bool:
     try:
         result = subprocess.run(
@@ -248,6 +278,7 @@ class _TrackedProc:
 
     def __init__(self, proc: subprocess.Popen[bytes]) -> None:
         self.proc = proc
+        self.job = _windows_job(proc) if sys.platform == "win32" else None
         self.lock = threading.Lock()
         self.reaped = proc.returncode is not None
         self.abort_in_progress = False
@@ -276,6 +307,8 @@ class _TrackedProc:
                     self.reaped_event.set()
                     return False
                 if not _taskkill_tree(self.proc.pid):
+                    if self.job is not None and _kernel32.TerminateJobObject(self.job, 1):
+                        return False
                     try:
                         self.proc.kill()
                     except OSError:
@@ -339,6 +372,25 @@ class _TrackedProc:
             else:
                 time.sleep(min(interval, remaining))
                 interval = min(interval * 1.5, 0.05)
+
+
+def run_bounded_tree(
+    display: str, args: list[str], cwd: Path, timeout: int, env: Mapping[str, str] | None
+) -> subprocess.CompletedProcess[bytes]:
+    """Stream a serial step's output and stop its process tree on timeout or interruption."""
+    # Preserve the gate's subprocess.run hook when a caller supplies a custom runner.
+    if subprocess.run is not _DEFAULT_RUN:
+        return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
+    proc = subprocess.Popen(args, cwd=cwd, env=env, **_spawn_kwargs())
+    tracked = _TrackedProc(proc)
+    try:
+        if not tracked.wait_and_reap(time.monotonic() + timeout):
+            raise timeout_error(display, timeout)
+    except BaseException:
+        tracked.kill_tree()
+        tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
@@ -420,7 +472,7 @@ def execute_test_subprocess(
         env = core_pythonpath_env(rel, root, os.environ, core_root=core_root, copy_always=True)
         assert env is not None
         env = isolated_step_env(env, child_tmp)
-        argv = [sys.executable, "-X", "utf8", "-B", *cmd]
+        argv = python_cmd(*cmd)
         counts_path: Path | None = None
         if step.count:
             counts_path = scratch_path / "c.json"

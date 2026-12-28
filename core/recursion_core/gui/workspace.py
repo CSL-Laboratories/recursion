@@ -35,8 +35,9 @@ from .workspace_bridge import BadInput, WorkspaceBridge
 from .workspace_ui import APP_CSS, PAGE_HTML
 from .workspace_views import MODEL_JS, SANITIZE_JS, VIEWS_JS
 
-__all__ = ["CSP_ASSET", "CSP_JSON", "CSP_PAGE", "MAX_BODY", "PATHS", "STOP_PATH", "Workspace"]
+__all__ = ["CSP_ASSET", "CSP_JSON", "CSP_PAGE", "MAX_BODY", "PATHS", "STOP_PATH", "VIEW_MODELS", "Workspace"]
 
+VIEW_MODELS = ("runs", "sessions", "start", "approvals", "plugins", "supervisory")
 CSP_PAGE = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
             "font-src 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; "
             "require-trusted-types-for 'script'; trusted-types 'none'")
@@ -106,6 +107,12 @@ class Workspace:
 
     def __init__(self, client, *, bridge=None) -> None:
         self.bridge = bridge if bridge is not None else WorkspaceBridge(client)
+
+    def view_models(self) -> tuple[str, ...]:
+        return VIEW_MODELS
+
+    def supervisory_view_model(self) -> dict:
+        return dict(self.bridge.dispatch("supervisory.snapshot", {}), view="supervisory")
 
     @staticmethod
     def _headers(content_type: str, csp: str, length: int) -> list:

@@ -27,6 +27,7 @@ import json
 import math
 import os
 import stat
+import tempfile
 from collections.abc import Callable
 
 try:  # the one place this module takes POSIX file locks from
@@ -100,20 +101,25 @@ def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
 
 
 class _Locked:
-    """One file of the folder, opened without following a symlink and held under an exclusive flock."""
+    """Lock the current inode. Waiters on a replaced inode must reopen and lock its successor."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, read_only: bool = False) -> None:
         self.path = path
+        self.flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) if read_only else _OPEN_FLAGS
 
     def __enter__(self) -> int:
-        require_file_locks()  # before the file is opened (and so made): never a file without its lock
-        self.fd = os.open(self.path, _OPEN_FLAGS, FILE_MODE)
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-        except BaseException:
-            os.close(self.fd)
-            raise
-        return self.fd
+        require_file_locks()
+        while True:
+            fd = os.open(self.path, self.flags, FILE_MODE)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                if os.path.samestat(os.fstat(fd), os.stat(self.path, follow_symlinks=False)):
+                    self.fd = fd
+                    return fd
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
 
     def __exit__(self, *exc) -> None:
         os.close(self.fd)  # closing the descriptor lets the lock go
@@ -127,10 +133,22 @@ def _read_all(fd: int) -> bytes:
     return b"".join(chunks)
 
 
-def _replace(fd: int, data: bytes) -> None:
-    os.ftruncate(fd, 0)
-    os.lseek(fd, 0, os.SEEK_SET)
-    _write_at_end(fd, data)
+def _replace(path: str, data: bytes) -> None:
+    # Keep both inodes locked across the rename. No separate lock file is needed.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    published = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _write_at_end(fd, data)
+        os.fsync(fd)
+        os.replace(tmp, path)
+        published = True
+    finally:
+        try:
+            os.close(fd)
+        finally:
+            if not published:
+                os.unlink(tmp)
 
 
 class KeyWindow:
@@ -159,10 +177,10 @@ class KeyWindow:
             kept = [t for t in stamps if type(t) in (int, float) and math.isfinite(t) and now - window_s < t <= now]
             if len(kept) >= max_frames:
                 if len(kept) != len(stamps):
-                    _replace(fd, json.dumps(kept).encode("ascii"))
+                    _replace(self.path, json.dumps(kept).encode("ascii"))
                 return len(kept)
             kept.append(now)
-            _replace(fd, json.dumps(kept).encode("ascii"))
+            _replace(self.path, json.dumps(kept).encode("ascii"))
             return None
 
 
@@ -192,7 +210,7 @@ class RefusalRecord:
             own = [n for n, kept in enumerate(lines) if self.key is None or _key_of(kept) == self.key]
             if len(own) > self.max_entries:
                 dropped = set(own[:len(own) - self.max_entries])
-                _replace(fd, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
+                _replace(self.path, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
             else:
                 os.lseek(fd, 0, os.SEEK_END)
                 _write_at_end(fd, line)
@@ -219,7 +237,7 @@ def _write_at_end(fd: int, data: bytes) -> None:
 def read_refusals(folder: str) -> list[dict]:
     """The record as a list of refusals, oldest first (for status and for tests)."""
     try:
-        with open(os.path.join(folder, RECORD_FILE), "rb") as handle:
-            return [json.loads(line) for line in handle if line.strip()]
+        with _Locked(os.path.join(folder, RECORD_FILE), read_only=True) as fd:
+            return [json.loads(line) for line in _read_all(fd).splitlines() if line.strip()]
     except FileNotFoundError:
         return []

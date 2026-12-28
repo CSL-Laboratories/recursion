@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import os
 import re
 from fractions import Fraction
+from types import SimpleNamespace
 
+from eval import record
 from eval.competition.receipt import canonical_json, validate_receipt
+from eval.competition.supervisor import derive_seed
 
 PLAN_SCHEMA = "recursion-competition-plan/1"
 EXAMPLE_FIXTURE_KEY = b"offline-conformance-fixture-key/not-a-production-signing-key"
@@ -82,6 +84,11 @@ def attempt_key(entry: dict) -> tuple:
     return (entry["arm"], entry["suite"], entry["task_id"], entry["attempt_index"])
 
 
+def _valid_attempt(entry: dict) -> bool:
+    return (_is_int(entry.get("attempt_index"), 0)
+            and all(isinstance(entry.get(field), str) for field in ("arm", "suite", "task_id")))
+
+
 def validate_plan(plan) -> dict:
     """The plan if it fits the strict schema; PlanError naming the first misfit otherwise."""
     _need(isinstance(plan, dict), "plan_not_object")
@@ -105,30 +112,33 @@ def validate_plan(plan) -> dict:
               "recipe_digest")
     _need(len({(t["suite"], t["task_id"]) for t in tasks}) == len(tasks), "task_duplicate")
     _need(_is_int(plan["k"], 1), "k")
-    planned = {(arm, t["suite"], t["task_id"], index) for arm in arms for t in tasks for index in range(plan["k"])}
     primaries = plan["primary_attempts"]
     _need(isinstance(primaries, list), "primary_attempts")
     for entry in primaries:
         _need(isinstance(entry, dict) and sorted(entry) == ["arm", "attempt_index", "suite", "task_id"],
               "primary_attempt_keys")
-        _need(_is_int(entry["attempt_index"], 0), "primary_attempt_keys")
-    listed = [attempt_key(entry) for entry in primaries]
-    _need(len(set(listed)) == len(listed), "primary_attempt_duplicate")
-    _need(not planned - set(listed), "primary_attempt_missing")
-    _need(not set(listed) - planned, "primary_attempt_unplanned")
+        _need(_valid_attempt(entry), "primary_attempt_keys")
+    planned = {attempt_key(entry) for entry in primaries}
+    _need(len(planned) == len(primaries), "primary_attempt_duplicate")
+    # Unique members of a finite product cover it exactly when the cardinalities agree.
+    arm_ids = set(arms)
+    task_ids = {(t["suite"], t["task_id"]) for t in tasks}
+    _need(len(planned) >= len(arms) * len(tasks) * plan["k"], "primary_attempt_missing")
+    _need(all(a in arm_ids and (s, t) in task_ids and i < plan["k"] for a, s, t, i in planned),
+          "primary_attempt_unplanned")
     reruns = plan["reruns"]
     _need(isinstance(reruns, list), "reruns")
     for entry in reruns:
         _need(isinstance(entry, dict) and sorted(entry) == ["arm", "attempt_index", "reason", "suite", "task_id"],
               "rerun_keys")
         _need(isinstance(entry["reason"], str) and entry["reason"].strip() != "", "rerun_reason_missing")
-        _need(attempt_key(entry) in planned, "rerun_unplanned_attempt")
+        _need(_valid_attempt(entry) and attempt_key(entry) in planned, "rerun_unplanned_attempt")
     _need(len({attempt_key(e) for e in reruns}) == len(reruns), "rerun_duplicate")
     comparisons = plan["comparisons"]
     _need(isinstance(comparisons, list) and comparisons, "comparisons")
     for pair in comparisons:
-        _need(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1] and set(pair) <= set(arms),
-              "comparison")
+        _need(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+              and all(isinstance(a, str) and a in arm_ids for a in pair), "comparison")
     _need(len({tuple(pair) for pair in comparisons}) == len(comparisons), "comparison_duplicate")
     _need(isinstance(plan["alpha"], str) and _FRACTION.fullmatch(plan["alpha"]) is not None, "alpha")
     _need(0 < Fraction(plan["alpha"]) < 1, "alpha")
@@ -158,13 +168,22 @@ def _task_row(entry) -> dict:
 def make_plan(plan_id: str, arms, tasks, k: int, *, reruns=(), comparisons=None, alpha: str = "1/20",
               resamples: int = 400, seed: str = "00c0ffee00c0ffee", level: str = "19/20") -> dict:
     """A plan with the full primary product and pinned task digests listed."""
+    _need(_is_int(k, 1), "k")
+    _need(not isinstance(arms, (str, bytes)), "arms")
     arms = list(arms)
+    _need(len(arms) >= 2, "arms")
+    if comparisons is None:
+        comparisons = [[arms[1], arms[0]]]
+    pairs = []
+    for pair in comparisons:
+        _need(isinstance(pair, (list, tuple)), "comparison")
+        pairs.append(list(pair))
     task_rows = [_task_row(entry) for entry in tasks]
     primaries = [{"arm": arm, "suite": t["suite"], "task_id": t["task_id"], "attempt_index": index}
                  for arm in arms for t in task_rows for index in range(k)]
     plan = {"schema": PLAN_SCHEMA, "plan_id": plan_id, "arms": arms, "tasks": task_rows, "k": k,
             "primary_attempts": primaries, "reruns": [dict(entry) for entry in reruns],
-            "comparisons": [list(pair) for pair in (comparisons or [[arms[1], arms[0]]])], "alpha": alpha,
+            "comparisons": pairs, "alpha": alpha,
             "bootstrap": {"resamples": resamples, "seed": seed, "level": level},
             "disclaimer": "offline conformance fixture plan; no public benchmark score is claimed"}
     return validate_plan(plan)
@@ -174,14 +193,29 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
     """Validate, sign and create the plan file exactly once (O_CREAT | O_EXCL, then fsync)."""
     signed = sign(validate_plan(plan), key, key_id)
     data = canonical_json(signed) + b"\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(path), flags, 0o644)
     try:
         view = memoryview(data)
         while view:
-            view = view[os.write(fd, view):]
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("plan write made no progress")
+            view = view[written:]
         os.fsync(fd)
-    finally:
+    except BaseException:
+        # Close before unlinking on Windows. Never remove a different file at the same name.
+        try:
+            created = os.fstat(fd)
+        finally:
+            os.close(fd)
+        try:
+            if os.path.samestat(created, os.stat(path, follow_symlinks=False)):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        raise
+    else:
         os.close(fd)
     # Windows cannot open directories for fsync; the file itself is flushed above.
     if os.name != "nt":
@@ -195,12 +229,34 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
 
 def load_signed_plan(data: bytes, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> dict:
     try:
-        plan = json.loads(data.decode("ascii"))
+        plan = record.loads(data.decode("ascii"))
     except (UnicodeDecodeError, ValueError):
         raise PlanError("plan_json") from None
     if not isinstance(plan, dict) or not signature_ok(plan, key, key_id):
         raise PlanError("plan_signature")
     return validate_plan(plan)
+
+
+def primary_outcomes(plan: dict, receipts) -> dict:
+    """Check coverage even for the projected rows used by comparison_rows."""
+    planned = {attempt_key(entry) for entry in plan["primary_attempts"]}
+    outcomes = {}
+    for row in receipts:
+        if not isinstance(row, dict) or not _valid_attempt(row) or type(row.get("passed")) is not bool:
+            raise AuditError("receipt_semantics")
+        if row.get("attempt_kind") == "rerun":
+            continue
+        if row.get("attempt_kind") != "primary":
+            raise AuditError("attempt_kind")
+        key = attempt_key(row)
+        if key in outcomes:
+            raise AuditError("primary_duplicate")
+        outcomes[key] = row["passed"]
+    if planned - outcomes.keys():
+        raise AuditError("primary_missing")
+    if outcomes.keys() - planned:
+        raise AuditError("primary_unplanned")
+    return outcomes
 
 
 def audit(plan: dict, receipts) -> None:
@@ -210,16 +266,7 @@ def audit(plan: dict, receipts) -> None:
     for receipt in receipts:
         if not isinstance(receipt, dict) or sorted(receipt) != sorted(RECEIPT_KEYS):
             raise AuditError("receipt_keys")
-    planned = {attempt_key(entry) for entry in plan["primary_attempts"]}
-    primaries = [attempt_key(r) for r in receipts if r["attempt_kind"] == "primary"]
-    present = set(primaries)
-    if len(present) != len(primaries):
-        raise AuditError("primary_duplicate")
-    missing = sorted(planned - present)
-    if missing:
-        raise AuditError("primary_missing")
-    if present - planned:
-        raise AuditError("primary_unplanned")
+    primary_outcomes(plan, receipts)
     allowed = {attempt_key(entry): entry["reason"] for entry in plan["reruns"]}
     seen = set()
     for receipt in receipts:
@@ -227,8 +274,6 @@ def audit(plan: dict, receipts) -> None:
             if receipt["rerun_reason"] is not None:
                 raise AuditError("primary_with_rerun_reason")
             continue
-        if receipt["attempt_kind"] != "rerun":
-            raise AuditError("attempt_kind")
         reason = receipt["rerun_reason"]
         if not isinstance(reason, str) or not reason.strip():
             raise AuditError("rerun_reason_missing")
@@ -237,6 +282,7 @@ def audit(plan: dict, receipts) -> None:
             raise AuditError("rerun_not_preregistered")
         seen.add(key)
     expected_digests = {(t["suite"], t["task_id"]): (t["task_digest"], t["recipe_digest"]) for t in plan["tasks"]}
+    budgets = {}
     for receipt in receipts:
         try:
             validate_receipt(receipt)
@@ -246,3 +292,10 @@ def audit(plan: dict, receipts) -> None:
         pair = (receipt["task_digest"], receipt["recipe_digest"])
         if expected_digests.get(identity) != pair:
             raise AuditError("receipt_digest_mismatch")
+        budget = (receipt["turn_cap"], receipt["time_ms"])
+        if budgets.setdefault(identity, budget) != budget:
+            raise AuditError("receipt_budget_mismatch")
+        task = SimpleNamespace(suite=identity[0], id=identity[1], recipe_digest=pair[1])
+        expected = f"{derive_seed(task, receipt['attempt_index'], 'primary'):016x}"
+        if receipt["seed"] != expected or receipt["run_id"] != expected:
+            raise AuditError("receipt_attempt_mismatch")

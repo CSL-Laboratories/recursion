@@ -264,7 +264,7 @@ class HandoverTable:
         if isinstance(host_pidfd, bool) or not isinstance(host_pidfd, int) or host_pidfd < 0:
             raise TypeError("host_pidfd must be a process descriptor (an int, 0 or more)")
         if (isinstance(send_timeout_s, bool) or not isinstance(send_timeout_s, (int, float))
-                or not send_timeout_s >= 0):
+                or not 0 <= send_timeout_s <= threading.TIMEOUT_MAX):
             raise TypeError("send_timeout_s must be a number of seconds, 0 or more")
         if sock.fileno() < 0:
             raise ValueError("sock is closed")
@@ -297,7 +297,8 @@ class HandoverTable:
                 with self._lock:
                     handle = self._next
                     self._next += 1
-                    self._hosts.setdefault(host_id, {})[handle] = held.detach()
+                    host_map = self._hosts.setdefault(host_id, {})
+                    host_map[handle] = held.detach()
                     registered = True
             sock.close()
             return HandoverResult(HANDED, handle)
@@ -332,10 +333,14 @@ class HandoverTable:
                 if left <= 0:
                     return HOST_SLOW
                 _wait_writable(channel, min(left, _POLL_SLICE_S))
+                if time.monotonic() >= deadline:
+                    return HOST_SLOW
             except (BrokenPipeError, ConnectionResetError):
                 raise Refused(REFUSED_CODE, HOST_GONE) from None
-        rest = payload[sent:]
+        if sent <= 0:
+            raise Refused(REFUSED_CODE, CHANNEL_BROKEN)
         try:
+            rest = payload[sent:]
             while rest:  # the descriptor went with the first byte; the rest of the message must follow
                 if time.monotonic() >= deadline:  # sends that never block still end at the cap
                     _cut_fd(sock.detach())
@@ -364,6 +369,8 @@ class HandoverTable:
 
     def cut(self, host_id: str, handle: int) -> bool:
         """Cut one handed socket: shutdown(SHUT_RDWR) on the kept copy, then close it. False if unknown."""
+        if type(handle) is not int or handle < 1:
+            return False
         with self._host_lock(host_id):  # a cut_host of this host waits until the shutdown is done
             with self._lock:
                 fd = self._hosts.get(host_id, {}).pop(handle, None)
@@ -377,8 +384,15 @@ class HandoverTable:
         with self._host_lock(host_id):
             with self._lock:
                 fds = list(self._hosts.pop(host_id, {}).values())
+            first_error = None
             for fd in fds:
-                _cut_fd(fd)
+                try:
+                    _cut_fd(fd)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
         return len(fds)
 
 
@@ -421,7 +435,7 @@ def receive_handover(channel: socket.socket, bufsize: int, *, timeout: float | N
     if isinstance(bufsize, bool) or not isinstance(bufsize, int) or bufsize <= 0:
         raise TypeError("bufsize must be a positive int")
     if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                                or not timeout >= 0):
+                                or not 0 <= timeout <= threading.TIMEOUT_MAX):
         raise TypeError("timeout must be None or a number of seconds, 0 or more")
     require_handover_platform()
     itemsize = array.array("i").itemsize
@@ -449,5 +463,9 @@ def receive_handover(channel: socket.socket, bufsize: int, *, timeout: float | N
     except OSError:
         os.close(fds[0])
         raise Refused(REFUSED_CODE, NOT_A_SOCKET) from None
-    sock.settimeout(timeout)
+    try:
+        sock.settimeout(timeout)
+    except BaseException:
+        sock.close()
+        raise
     return data, sock

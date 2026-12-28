@@ -267,7 +267,7 @@ class _Scratch(threading.local):
         self.sd_len = ctypes.c_ulong(0)
         self.read_buf = ctypes.create_string_buffer(65536)
         self.read_n = wintypes.DWORD(0)
-        self.open_depth = 0
+        self.info_depth = self.read_depth = self.open_depth = 0
 
 
 _TLS = _Scratch()
@@ -566,15 +566,16 @@ class Api:
 
     def file_meta(self, handle: object) -> tuple[bool, bool, int, int, int]:
         """Return ``(is_dir, is_reparse, links, volume_serial, file_size)`` from one syscall."""
-        info = _TLS.info if _NATIVE_WIN32_DLLS else _BY_HANDLE_FILE_INFORMATION()
-        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise _last_error("GetFileInformationByHandle")
-        attrs = info.dwFileAttributes
-        return (
-            bool(attrs & FILE_ATTRIBUTE_DIRECTORY), bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
-            info.nNumberOfLinks, info.dwVolumeSerialNumber,
-            (info.nFileSizeHigh << 32) | info.nFileSizeLow,
-        )
+        use_tls = _NATIVE_WIN32_DLLS and _TLS.info_depth == 0
+        if use_tls: _TLS.info_depth += 1
+        try:
+            info = _TLS.info if use_tls else _BY_HANDLE_FILE_INFORMATION()
+            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)): raise _last_error("GetFileInformationByHandle")
+            attrs = info.dwFileAttributes
+            return (bool(attrs & FILE_ATTRIBUTE_DIRECTORY), bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
+                    info.nNumberOfLinks, info.dwVolumeSerialNumber, (info.nFileSizeHigh << 32) | info.nFileSizeLow)
+        finally:
+            if use_tls: _TLS.info_depth -= 1
 
     def file_info(self, handle: object) -> tuple[bool, bool, int]:
         """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
@@ -635,43 +636,36 @@ class Api:
             raise Win32Refused("file_too_large")
         limit = max_bytes + 1
         chunk_cap = min(limit, 65536)
-        if _NATIVE_WIN32_DLLS:
-            buf, read = _TLS.read_buf, _TLS.read_n
-        else:
-            buf, read = ctypes.create_string_buffer(chunk_cap), wintypes.DWORD(0)
-        if regular_file and limit <= 65536:
-            if not _kernel32.ReadFile(handle, buf, limit, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = read.value
-            if got > max_bytes and strict_limit:
-                raise Win32Refused("file_too_large")
-            return buf[:got]
-        if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
-            buf_len = min(limit, len(buf), max(hint_size + 1, 64))
-            if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = read.value
-            if got <= hint_size and got < buf_len:
+        use_tls = _NATIVE_WIN32_DLLS and _TLS.read_depth == 0
+        if use_tls: _TLS.read_depth += 1
+        try:
+            buf, read = (_TLS.read_buf, _TLS.read_n) if use_tls else (ctypes.create_string_buffer(chunk_cap), wintypes.DWORD(0))
+            if regular_file and limit <= 65536:
+                if not _kernel32.ReadFile(handle, buf, limit, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = read.value
+                if got > max_bytes and strict_limit: raise Win32Refused("file_too_large")
                 return buf[:got]
-            if got > max_bytes:
-                if strict_limit:
-                    raise Win32Refused("file_too_large")
-                return buf[:limit]
-            chunks, total = [buf[:got]], got
-        else:
-            chunks, total = [], 0
-        while total < limit:
-            want = min(chunk_cap, limit - total)
-            if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = int(read.value)
-            if got == 0:
-                break
-            chunks.append(buf[:got])
-            total += got
-            if total > max_bytes and strict_limit:
-                raise Win32Refused("file_too_large")
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
+                buf_len = min(limit, len(buf), max(hint_size + 1, 64))
+                if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = read.value
+                if got <= hint_size and got < buf_len: return buf[:got]
+                if got > max_bytes:
+                    if strict_limit: raise Win32Refused("file_too_large")
+                    return buf[:limit]
+                chunks, total = [buf[:got]], got
+            else:
+                chunks, total = [], 0
+            while total < limit:
+                want = min(chunk_cap, limit - total)
+                if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = int(read.value)
+                if got == 0: break
+                chunks.append(buf[:got]); total += got
+                if total > max_bytes and strict_limit: raise Win32Refused("file_too_large")
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        finally:
+            if use_tls: _TLS.read_depth -= 1
 
     def read_security_cached(self, handle: object) -> tuple[str, str]:
         """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""
@@ -705,11 +699,13 @@ class Api:
         return held
 
     def release_handle(self, handle: object) -> None:
-        if handle in self._locked:
-            self._locked.discard(handle)
-            overlapped = _OVERLAPPED()
-            _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
-        _release(handle)
+        try:
+            if handle in self._locked:
+                self._locked.discard(handle)
+                overlapped = _OVERLAPPED()
+                _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
+        finally:
+            _release(handle)
 
     def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""

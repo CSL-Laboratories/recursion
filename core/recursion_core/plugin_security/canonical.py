@@ -25,7 +25,8 @@ any input that does not round-trip to the identical bytes (an escaped DEL among 
 
 from __future__ import annotations
 
-import json
+import json, os, sys
+from functools import wraps
 
 from .errors import Refused
 
@@ -117,7 +118,7 @@ def _check_private(value: object, depth: int = 0) -> None:
             _check_private(item, depth + 1)
 
 
-def canonical(value: object) -> bytes:
+def _canonical_py(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
         check_value(value)
@@ -164,7 +165,7 @@ def _no_constant(text: str) -> object:
     raise Refused("noncanonical_value", "non-finite")
 
 
-def parse(raw: bytes) -> object:
+def _parse_py(raw: bytes) -> object:
     """Strictly parse canonical bytes; refuse anything that is not exactly canonical."""
     if type(raw) is not bytes:
         raise Refused("noncanonical_value", "not bytes")
@@ -206,3 +207,48 @@ def _as_written(value: object) -> bytes:
     that is gated on one byte search for a backslash, which most canonical bytes do not hold."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                       allow_nan=False).encode("ascii")
+
+
+_ORIG_CHECK_VALUE, _ORIG_JSON_DUMPS, _ORIG_JSON_LOADS = check_value, json.dumps, json.loads
+_E_JCS_DETAIL = {"E_JCS_NONCANONICAL": "not in canonical form", "E_JCS_DUP_KEY": "duplicate key", "E_JCS_FLOAT": "float",
+                 "E_JCS_NONFINITE": "non-finite", "E_JCS_DEPTH": "too deep", "E_JCS_INT_RANGE": "integer out of range",
+                 "E_JCS_NON_ASCII": "non-ASCII text", "E_JCS_LONE_SURROGATE": "non-ASCII text",
+                 "E_JCS_ID_NOT_STRING": "key", "E_JCS_SYNTAX": "not JSON", "E_JCS_BOM": "not JSON"}
+
+
+def _dispatch(operation, value, profile, fallback):
+    is_v0 = isinstance(profile, str) and profile == CANONICAL_PROFILE_V0
+    try: from . import _native_dispatch as _nd
+    except ImportError: _nd = None
+    if is_v0 and (check_value is not _ORIG_CHECK_VALUE or json.dumps is not _ORIG_JSON_DUMPS
+                  or json.loads is not _ORIG_JSON_LOADS):
+        if _nd is None or (_nd.dispatch_mode() == "auto" and os.environ.get("RECURSION_NATIVE_SHADOW") != "1"):
+            return fallback(value)
+    try:
+        if _nd is not None and (_nd.dispatch_mode() == "1" or (getattr(sys, "_is_gil_enabled", None) is _nd._REAL_GIL and _nd.native_available())):
+            return _nd.impl(operation)(value, profile=profile)
+        if is_v0: return fallback(value)
+        if _nd is None: raise Refused("noncanonical_value", "E_JCS_PROFILE")
+        return _nd._PURE[operation](value, profile=profile)
+    except Exception as exc:
+        reason = getattr(exc, "code", None)
+        if isinstance(reason, str) and reason.startswith("E_JCS_"):
+            if is_v0:
+                if reason == "E_JCS_SIZE": return fallback(value)  # V0 callers enforce their own size limits.
+                fallback(value)  # Preserve the pure refusal detail, even for ambiguous native codes.
+                raise Refused("noncanonical_value", _E_JCS_DETAIL.get(reason, reason)) from exc
+            raise Refused("noncanonical_value", reason) from exc
+        raise
+
+
+# Preserve the public V0 introspection contract for existing callers.
+@wraps(_canonical_py, assigned=("__doc__",))
+def canonical(value: object, *, profile=CANONICAL_PROFILE_V0) -> bytes:
+    return _dispatch("jcs_canonicalize", value, profile, _canonical_py)
+
+
+@wraps(_parse_py, assigned=("__doc__",))
+def parse(raw: bytes, *, profile=CANONICAL_PROFILE_V0) -> object:
+    if type(raw) is not bytes:
+        raise Refused("noncanonical_value", "not bytes")
+    return _dispatch("jcs_parse_strict", raw, profile, _parse_py)

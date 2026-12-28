@@ -331,7 +331,7 @@ def check_private_dir(root: str, path: str, *, required: bool = False) -> None:
 
 def _folders_below(root: str, path: str) -> list[str]:
     rel = os.path.relpath(path, root)
-    if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+    if rel in (".", "..") or rel.startswith(".." + os.sep) or os.path.isabs(rel):
         raise InstallRefused("path_escapes", path)
     folders, cur = [], root
     for part in rel.split(os.sep):

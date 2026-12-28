@@ -402,7 +402,7 @@ def run_local_serve_cli(
             def _on_signal(_signum: int, _frame: Any) -> None:
                 stop_event.set()
 
-            for sig_name in ("SIGINT", "SIGTERM"):
+            for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
                 sig_val = getattr(signal, sig_name, None)
                 if sig_val is not None:
                     try:

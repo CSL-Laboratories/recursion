@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,13 +240,16 @@ sys.exit(rc)
         from recursion_core.daemon import crossos_runtime
 
         seen_in_exit = []
-        sigint_in_exit = []
+        handlers_in_exit = []
         installed = []
         original = {signal.SIGINT: mock.sentinel.sigint, signal.SIGTERM: mock.sentinel.sigterm}
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            original[sigbreak] = mock.sentinel.sigbreak
         active = original.copy()
 
         def fake_signal(sig, handler):
-            previous = active[sig]
+            previous = active.get(sig, mock.sentinel.other)
             installed.append((sig, handler))
             active[sig] = handler
             return previous
@@ -264,7 +268,7 @@ sys.exit(rc)
 
             def __exit__(self, *_exc):
                 seen_in_exit.append(len(installed))
-                sigint_in_exit.append(active[signal.SIGINT])
+                handlers_in_exit.append(active.copy())
                 return False
 
         def fake_compose(state_dir, runtime_dir, **_kw):
@@ -282,11 +286,147 @@ sys.exit(rc)
                 )
         self.assertEqual((rc, err.getvalue()), (0, ""))
         self.assertTrue(seen_in_exit)
-        self.assertGreaterEqual(seen_in_exit[0], 1)
-        self.assertIsNot(sigint_in_exit[0], original[signal.SIGINT])
+        self.assertGreaterEqual(seen_in_exit[0], len(original))
+        for sig, prev in original.items():
+            self.assertIsNot(handlers_in_exit[0][sig], prev)
+        self.assertEqual(len(installed), 2 * len(original))
         self.assertGreater(len(installed), seen_in_exit[0])
-        for sig in active:
-            self.assertIs(active[sig], original[sig])
+        for sig, prev in original.items():
+            self.assertIs(active[sig], prev)
+
+    def test_sigbreak_handler_triggers_clean_shutdown_and_restores_handler(self) -> None:
+        from recursion_core.daemon import _crossos_cli as cli_mod
+        from recursion_core.daemon import crossos_runtime
+
+        sigbreak = getattr(signal, "SIGBREAK", 21)
+        original = {
+            signal.SIGINT: mock.sentinel.sigint,
+            signal.SIGTERM: mock.sentinel.sigterm,
+            sigbreak: mock.sentinel.sigbreak,
+        }
+        active = original.copy()
+        exited = []
+        sigbreak_in_exit = []
+
+        def fake_signal(sig, handler):
+            previous = active.get(sig, mock.sentinel.other)
+            active[sig] = handler
+            return previous
+
+        class _SignalOnFlush(io.StringIO):
+            def flush(self) -> None:
+                super().flush()
+                handler = active[sigbreak]
+                if not callable(handler):
+                    raise AssertionError("SIGBREAK handler was not registered before serving")
+                handler(sigbreak, None)
+
+        class _FakeRuntime:
+            def __init__(self, state_dir: str, runtime_dir: str) -> None:
+                self.server = SimpleNamespace(path=str(Path(runtime_dir) / "control.endpoint.json"))
+                self.transport_kind = "loopback_auth"
+                self.state_dir = state_dir
+                self.runtime_dir = runtime_dir
+                self.gui = None
+                self.gui_token_path = str(Path(runtime_dir) / "gui-device-token")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                sigbreak_in_exit.append(active[sigbreak])
+                if callable(active[sigbreak]):
+                    active[sigbreak](sigbreak, None)
+                exited.append(True)
+                return False
+
+        def fake_compose(state_dir, runtime_dir, **_kw):
+            return _FakeRuntime(state_dir, runtime_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = _SignalOnFlush(), io.StringIO()
+            with mock.patch.object(cli_mod.signal, "SIGBREAK", sigbreak, create=True), \
+                 mock.patch.object(crossos_runtime, "compose_local_runtime", side_effect=fake_compose), \
+                 mock.patch.object(cli_mod, "_stdin_is_pipe", return_value=False), \
+                 mock.patch.object(cli_mod.signal, "signal", side_effect=fake_signal):
+                rc = cli_mod.run_local_serve_cli(
+                    ["--state-dir", str(Path(tmp) / "s"), "--runtime-dir", str(Path(tmp) / "r")],
+                    stdout=out, stderr=err, stdin=io.StringIO(""),
+                )
+        self.assertEqual((rc, err.getvalue()), (0, ""))
+        self.assertEqual(json.loads(out.getvalue())["code"], "ok")
+        self.assertEqual(exited, [True])
+        self.assertEqual(len(sigbreak_in_exit), 1)
+        self.assertTrue(callable(sigbreak_in_exit[0]))
+        self.assertIsNot(sigbreak_in_exit[0], original[sigbreak])
+        for sig, prev in original.items():
+            self.assertIs(active[sig], prev)
+
+    @unittest.skipUnless(sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"), "Windows CTRL_BREAK_EVENT teardown")
+    def test_win32_ctrl_break_event_removes_gui_token_and_endpoint(self) -> None:
+        from recursion_core.events import db as events_db
+
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
+        with tempfile.TemporaryDirectory() as tmp:
+            py_paths = [str(CORE_ROOT)]
+            if events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version):
+                stub = Path(tmp) / "sqlite_stub"
+                stub.mkdir()
+                (stub / "sitecustomize.py").write_text(
+                    'import sqlite3\nsqlite3.sqlite_version = "3.53.1"\n', encoding="ascii",
+                )
+                py_paths.insert(0, str(stub))
+            env["PYTHONPATH"] = os.pathsep.join(py_paths)
+            state_dir = Path(tmp) / "state"
+            runtime_dir = Path(tmp) / "runtime"
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-X", "utf8", "-B", "-m",
+                    "recursion_core.daemon.crossos_runtime", "local-serve",
+                    "--state-dir", str(state_dir),
+                    "--runtime-dir", str(runtime_dir),
+                    "--with-gui",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            reader = None
+            try:
+                assert proc.stdout is not None
+                first_line: list[str] = []
+                reader = threading.Thread(
+                    target=lambda: first_line.append(proc.stdout.readline()),
+                    daemon=True,
+                )
+                reader.start()
+                reader.join(timeout=15.0)
+                self.assertFalse(reader.is_alive(), "local-serve did not emit status line within 15s")
+                self.assertTrue(first_line and first_line[0].strip(), "empty status line from local-serve")
+                status = json.loads(first_line[0])
+                self.assertEqual(status["code"], "ok")
+                endpoint = Path(status["endpoint_path"])
+                token = Path(status["gui_token_path"])
+                self.assertTrue(endpoint.is_file(), f"missing endpoint before SIGBREAK: {endpoint}")
+                self.assertTrue(token.is_file(), f"missing gui token before SIGBREAK: {token}")
+
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+                _rest, err_text = proc.communicate(timeout=15.0)
+                self.assertEqual((proc.returncode, err_text), (0, ""))
+                self.assertFalse(endpoint.exists(), f"orphaned endpoint after SIGBREAK: {endpoint}")
+                self.assertFalse(token.exists(), f"orphaned gui token after SIGBREAK: {token}")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                if reader is not None:
+                    reader.join(timeout=2.0)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
 
 
 if __name__ == "__main__":

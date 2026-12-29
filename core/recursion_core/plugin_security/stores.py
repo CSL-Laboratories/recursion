@@ -72,6 +72,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 from pathlib import Path
 
 from .errors import Refused, refuse_sqlite_wal_bug
@@ -111,6 +112,14 @@ def _prefix(magic: object) -> str:
     return KINDS[magic]
 
 
+def _allow_posix_nt_root() -> bool:
+    """Allow POSIX-rooted paths only when a POSIX host runs NT path checks."""
+    sep = getattr(os, "sep", None)
+    if type(sep) is str:
+        return sep == "/"
+    return not hasattr(sys, "getwindowsversion")
+
+
 def _validate_nt_path(text: str, prefix: str) -> None:
     """Refuse Windows ADS colons, UNC/device roots, control chars, '..', trailing dots/spaces, and device names."""
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
@@ -120,8 +129,8 @@ def _validate_nt_path(text: str, prefix: str) -> None:
         raise Refused(f"{prefix}_untrusted", "UNC and device namespace paths are refused")
     if len(normalized) >= 3 and normalized[0] in _NT_DRIVE_LETTERS and normalized[1] == ":" and normalized[2] == "\\":
         rest = normalized[3:]
-    elif os.sep == "/" and normalized.startswith("\\"):
-        # Simulated-Windows tests on POSIX pass POSIX paths with os.name patched to "nt".
+    elif _allow_posix_nt_root() and text.startswith("/"):
+        # Simulated-Windows runs on POSIX pass POSIX paths with os.name patched to "nt".
         rest = normalized[1:]
     else:
         raise Refused(f"{prefix}_untrusted", "the path must use a local drive root")

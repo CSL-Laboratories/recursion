@@ -166,6 +166,56 @@ class StoreWindowsAdsAndPathTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "revocation_store_untrusted")
                 # Clean POSIX path under simulated-nt passes _validate_nt_path.
                 stores._validate_nt_path("/tmp/dir/revoked.sqlite3", "revocation_store")
+                # Backslash drive-relative path stays refused even under simulated-nt.
+                with self.assertRaises(Refused) as rel_ctx:
+                    stores._validate_nt_path(r"\tmp\dir\revoked.sqlite3", "revocation_store")
+                self.assertEqual(rel_ctx.exception.code, "revocation_store_untrusted")
+
+    def test_mock_wrapped_os_on_posix_allows_clean_posix_path_and_preserves_windows_refusals(self) -> None:
+        windows = mock.Mock(wraps=os)
+        windows.name = "nt"
+        self.assertNotIsInstance(windows.sep, str)
+        posix_sys = types.SimpleNamespace()
+        win32_sys = types.SimpleNamespace(getwindowsversion=lambda: None)
+
+        with mock.patch.object(stores, "os", windows), \
+                mock.patch.object(stores, "sys", posix_sys):
+            stores._validate_nt_path("/tmp/dir/revoked.sqlite3", "revocation_store")
+            for bad in (
+                "/tmp/dir/revoked.sqlite3:altdb",
+                "//server/share/revoked.sqlite3",
+                r"\\server\share\revoked.sqlite3",
+                r"\\.\C:\revoked.sqlite3",
+                r"\tmp\dir\revoked.sqlite3",
+                "/tmp/dir/../revoked.sqlite3",
+                "/tmp/dir/CON.sqlite3",
+                "/tmp/dir/revoked.sqlite3.",
+                "/tmp/dir/revoked.sqlite3 ",
+            ):
+                with self.subTest(posix_mock_bad=bad):
+                    with self.assertRaises(Refused) as ctx:
+                        stores._validate_nt_path(bad, "revocation_store")
+                    self.assertEqual(ctx.exception.code, "revocation_store_untrusted")
+
+        # Native Windows must refuse drive-relative '/' and '\' paths even when stores.os is Mock-wrapped.
+        with mock.patch.object(stores, "os", windows), \
+                mock.patch.object(stores, "sys", win32_sys):
+            stores._validate_nt_path(r"C:\tmp\dir\revoked.sqlite3", "revocation_store")
+            for bad in ("/tmp/dir/revoked.sqlite3", r"\tmp\dir\revoked.sqlite3"):
+                with self.subTest(win32_mock_bad=bad):
+                    with self.assertRaises(Refused) as ctx:
+                        stores._validate_nt_path(bad, "revocation_store")
+                    self.assertEqual(ctx.exception.code, "revocation_store_untrusted")
+
+        # Explicit Windows separator rejects both '/' and '\' drive-relative paths on every host.
+        with mock.patch.object(stores.os, "name", "nt"), \
+                mock.patch.object(stores.os, "sep", "\\"):
+            stores._validate_nt_path(r"C:\tmp\dir\revoked.sqlite3", "revocation_store")
+            for bad in ("/tmp/dir/revoked.sqlite3", r"\tmp\dir\revoked.sqlite3"):
+                with self.subTest(win32_sep_bad=bad):
+                    with self.assertRaises(Refused) as ctx:
+                        stores._validate_nt_path(bad, "revocation_store")
+                    self.assertEqual(ctx.exception.code, "revocation_store_untrusted")
 
 
 class StorePosixWalkNormalizationTests(unittest.TestCase):

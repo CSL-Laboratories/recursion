@@ -22,7 +22,7 @@ break:
 - CONTRIBUTING.md has one sign-off section, its heading a line of its own outside HTML comments
   and fenced code blocks, held word for word up to line endings (SIGN_OFF). What the rest of the
   file says is not judged.
-- SECURITY.md keeps its draft note and its four sections, each with a line of its own, and says
+- SECURITY.md keeps its four sections, each with a line of its own, omits any draft banner, and says
   that reports go privately to CONTACT and not to a public issue, all outside HTML comments and
   fenced code blocks; and nowhere in its text, comments and code blocks included, does it hold an
   e-mail address but CONTACT. What its sections say is not judged.
@@ -159,7 +159,7 @@ CONTACT = "contact@csl-laboratories.com"
 # Before a release a reporter must be able to write to CONTACT (see release_problems). A domain whose last
 # label, or last two labels, are one of these is kept for examples and tests (RFC 2606, RFC 6761).
 RESERVED_DOMAINS = frozenset({"example", "invalid", "localhost", "test", "example.com", "example.net", "example.org"})
-SECURITY_PARTS = ("> **Draft.**", "## Reporting a vulnerability\n", "## Supported versions\n", "## Scope\n",
+SECURITY_PARTS = ("## Reporting a vulnerability\n", "## Supported versions\n", "## Scope\n",
                   "## What the code defends, and what it does not yet\n")
 PUBLIC_ISSUE = "Please do not report a suspected vulnerability in a public issue"
 # An atom: RFC 5322's atext (RFC 6532's non-ASCII characters among it), so any character but white
@@ -905,9 +905,9 @@ def security_problems(root: Path) -> list[str]:
     for part in SECURITY_PARTS:
         if "\n" + part not in text:
             found.append(f"SECURITY.md has no {part.strip()!r}")
-        elif part.startswith("## ") and not all(section.split("\n## ", 1)[0].strip()
-                                                 for section in text.split("\n" + part)[1:]):
+        elif part.startswith("## ") and not all(s.split("\n## ", 1)[0].strip() for s in text.split("\n" + part)[1:]):
             found.append(f"SECURITY.md's section {part.strip()!r} is empty")
+    if re.search(r"(?m)^[ \t]*>[ \t]*\*\*Draft\.\*\*", text): found.append("SECURITY.md still carries a draft banner")
     found += [f"SECURITY.md does not say {sentence!r}"
               for sentence in (f"Report it privately to {CONTACT}.", PUBLIC_ISSUE) if sentence not in text]
     # As a reader sees it, the comments in paragraphs taken out: as written first; then with escapes and
@@ -1419,7 +1419,7 @@ class BrokenRuleTests(unittest.TestCase):
                 (self.root / "CONTRIBUTING.md").write_bytes(saved)
 
     def test_security_without_a_part_or_a_sentence(self) -> None:
-        for removed in ("> **Draft.**", "## Reporting a vulnerability\n", "## Supported versions\n", "## Scope\n",
+        for removed in ("## Reporting a vulnerability\n", "## Supported versions\n", "## Scope\n",
                         "## What the code defends, and what it does not yet\n",
                         f"Report it privately to {CONTACT}.",
                         "Please do not report a suspected vulnerability in a public issue"):
@@ -1438,7 +1438,7 @@ class BrokenRuleTests(unittest.TestCase):
         for wrapped in ("<!--\n" + text + "-->\n", "```\n" + text + "```\n"):
             with self.subTest(wrapped=wrapped[:4]):
                 (self.root / "SECURITY.md").write_text(wrapped, encoding="utf-8")
-                for part in ("> **Draft.**", "## Reporting a vulnerability", "## Supported versions", "## Scope",
+                for part in ("## Reporting a vulnerability", "## Supported versions", "## Scope",
                              "## What the code defends, and what it does not yet"):
                     self.assertIn(f"SECURITY.md has no {part!r}", self.found())
 
@@ -1568,7 +1568,7 @@ class BrokenRuleTests(unittest.TestCase):
             "Please do not report a suspected vulnerability in a public issue.\n\n"
             f"Report it privately to {CONTACT}.\n", encoding="utf-8")
         found = self.found()
-        for part in ("> **Draft.**", "## Reporting a vulnerability", "## Supported versions", "## Scope",
+        for part in ("## Reporting a vulnerability", "## Supported versions", "## Scope",
                      "## What the code defends, and what it does not yet"):
             self.assertIn(f"SECURITY.md has no {part!r}", found)
 

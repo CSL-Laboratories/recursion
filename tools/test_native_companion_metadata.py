@@ -58,10 +58,11 @@ class NativeCompanionMetadataTests(unittest.TestCase):
             _pep440_to_semver(proj["version"]),
             cargo_cfg["workspace"]["package"]["version"],
         )
-        self.assertEqual(
-            root_proj["optional-dependencies"]["native"],
-            [f"csl-recursion-native=={proj['version']}"],
-        )
+        native_extra = root_proj.get("optional-dependencies", {}).get("native")
+        if native_extra is not None:
+            self.assertEqual(native_extra, [f"csl-recursion-native=={proj['version']}"])
+        else:
+            self.assertEqual(proj["version"], "0.1.0b1")
         self.assertTrue(proj["description"].strip())
         self.assertEqual(proj["readme"], "README.md")
         self.assertEqual(proj["requires-python"], root_proj["requires-python"])

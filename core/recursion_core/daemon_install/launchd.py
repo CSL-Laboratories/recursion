@@ -15,6 +15,7 @@ import re
 from .errors import InstallRefused
 from .install import Plan, ensure_stores
 from .layout import (
+    Owned,
     Roots,
     check_dirs,
     check_private_dir,
@@ -35,6 +36,7 @@ from .unit import MARKER, render_unit
 # ".." would leave ``~/Library/LaunchAgents``.
 LABEL = "recursiond"
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _PLIST_MODE = 0o644
 _DIR_MODE = 0o700
 _SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -81,7 +83,10 @@ def render_plist(
         "StandardOutPath": f"{logs}/daemon.log",
         "StandardErrorPath": f"{logs}/daemon.err.log",
     }
-    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+    try:
+        return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+    except ValueError:
+        raise InstallRefused("plist", "the LaunchAgent plist cannot be written as XML") from None
 
 
 def plan_commands_darwin(
@@ -119,7 +124,7 @@ def install_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     made, as ``install`` does.
     """
 
-    paths = owned_paths(roots)
+    paths = _agent_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
     folder = paths.state_home  # the folder owned_paths prepares the stores in, chosen or the default
@@ -169,7 +174,7 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     user could change the file. A plist kept is held open until the answer, as in ``install_agent``.
     """
 
-    paths = owned_paths(roots)
+    paths = _agent_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
     folder = paths.state_home  # the folder owned_paths prepares the stores in, chosen or the default
@@ -296,11 +301,24 @@ def _state_home_value(state_home: str | None) -> str:
     return _absolute_value(state_home, "state_home", "XDG_STATE_HOME")
 
 
+def _check_xml(value: object, kind: str, what: str) -> None:
+    if type(value) is str and _INVALID_XML.search(value):
+        raise InstallRefused(kind, f"{what} contains a character XML 1.0 cannot represent")
+
+
+def _agent_paths(roots: Roots) -> Owned:
+    # A NUL or an unencodable surrogate can fail the filesystem walk before render_plist.
+    if type(roots) is Roots:
+        _check_xml(roots.home, "home", "the home folder")
+        _check_xml(roots.state_home, "state_home", "XDG_STATE_HOME")
+    return owned_paths(roots)
+
+
 def _absolute_value(value: object, kind: str, what: str) -> str:
+    _check_xml(value, kind, what)
     if (
         type(value) is not str
         or not value
-        or "\x00" in value
         or "\n" in value
         or "\r" in value
         or not os.path.isabs(value)

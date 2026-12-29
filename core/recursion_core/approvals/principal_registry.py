@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import heapq
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from recursion_core.approvals.effect_card import (
     APPROVAL_SIGN_PREFIX, EffectCardError, _decode, _encode, _now, parse_strict_jcs,
 )
-from recursion_core.workspace._durable_io import TaintLatch, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic
+from recursion_core.workspace._durable_io import TaintLatch, _replace_once, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic
+_ORIG_REPLACE = replace_atomic
 from recursion_core.plugin_security import signing
 from recursion_core.plugin_security.errors import Refused
 
@@ -23,6 +25,14 @@ AGENT_TRAILER, HUMAN_TRAILER = "Agent-Principal:", "Approved-By:"
 _SIGNOFF = b"csl.human-signoff.v1\x00"
 _TTL, _CAP = 300_000, 16_384
 _PRINCIPAL = re.compile(r"(agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+_TX_DEFERRED = threading.local()
+
+
+def defer_post_consume(callback, *, on_failure: bool = True) -> bool:
+    queue = getattr(_TX_DEFERRED, "queue", None)
+    if queue is None: return False
+    queue.append((callback, bool(on_failure)))
+    return True
 
 
 class PrincipalRegistryError(RuntimeError):
@@ -42,13 +52,20 @@ def _kind(principal_id):
     return match.group(1) if match else None
 
 
+class _CallbackAbort(Exception):
+    def __init__(self, exc: BaseException):
+        self.exc = exc
+
+
 class PrincipalRegistry:
     """Private keys stay with the caller. Registration never silently replaces a pin."""
 
     def __init__(self, *, on_plane_b=None, replay_path: Path | None = None):
-        self._lock, self.on_plane_b, self.plane_b_events = threading.Lock(), on_plane_b, []
+        self._lock, self._consume_lock = threading.Lock(), threading.Lock()
+        self.on_plane_b, self.plane_b_events = on_plane_b, []
         self._agent_keys, self._human_keys, self._key_ids, self._pubkeys = {}, {}, {}, {}
         self._consumed_signoffs, self._watermark = OrderedDict(), 0
+        self._expiry_heap: list[tuple[int, str]] = []
         self._path, self._latch = replay_path, TaintLatch()
 
     def _emit_plane_b(self, code, detail, **extra):
@@ -177,40 +194,178 @@ class PrincipalRegistry:
             body["params_digest"] = params_digest
         return _SIGNOFF + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
-    def _consume(self, key, now, expiry, before_commit=None):
-        # Never evict live nonces. Persist the high-water mark with any pruning.
-        path, aborted = self._path, []
+    @staticmethod
+    def _merge_disk(entries, watermark, disk, path):
+        if disk is not None and (disk or path.exists()):
+            if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
+                    or disk["watermark"] < watermark
+                    or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
+                    or any(type(k) is not str or type(t) is not int or t < 0 for k, t in disk["entries"].items())):
+                return None, None
+            merged = OrderedDict(entries)
+            for k, t in disk["entries"].items():
+                prev = merged.get(k)
+                merged[k] = t if prev is None or t > prev else prev
+            return merged, disk["watermark"]
+        if path and (entries or watermark > 0):
+            return None, None
+        return (entries.copy() if path else entries), watermark
+
+    @staticmethod
+    def _disk_unchanged(path, prior_bytes: bytes | None) -> bool:
         try:
-            with self._lock, (locked_ledger(path, self._latch) if path else nullcontext(None)) as disk:
-                entries, watermark = self._consumed_signoffs, self._watermark
-                if disk is not None and (disk or path.exists()):
-                    if (disk.keys() != {"watermark", "entries"} or type(disk["watermark"]) is not int or disk["watermark"] < 0
-                            or type(disk["entries"]) is not dict or len(disk["entries"]) > _CAP
-                            or any(type(t) is not int for t in disk["entries"].values())):
+            return (not path.exists()) if prior_bytes is None else (path.read_bytes() == prior_bytes)
+        except OSError:
+            return False
+
+    def _rollback_disk(self, path, disk, had_disk):
+        try:
+            if had_disk:
+                publish_ledger(path, disk, self._latch, sync=fsync_or_taint, replace=replace_atomic)
+            else:
+                self._latch.check_writable()
+                path.unlink(missing_ok=True)
+                if os.name != "nt" and isinstance(path, (str, bytes, os.PathLike)):
+                    parent = os.path.dirname(os.fsdecode(path)) or "."
+                    if os.path.isdir(parent):
+                        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+                        dirfd = os.open(parent, flags)
+                        try: fsync_or_taint(dirfd, latch=self._latch)
+                        finally: os.close(dirfd)
+        except OSError as err:
+            self._latch.taint(err)
+            raise
+        except BaseException as err:
+            self._latch.taint(OSError(f"rollback aborted: {type(err).__name__}"))
+            raise
+
+    def _has_expired_locked(self, watermark) -> bool:
+        heap, store = self._expiry_heap, self._consumed_signoffs
+        while heap and store.get(heap[0][1]) != heap[0][0]:
+            heapq.heappop(heap)
+        if store and not heap:
+            heap[:] = [(t, k) for k, t in store.items()]
+            heapq.heapify(heap)
+        return bool(heap) and heap[0][0] < watermark
+
+    def _prune_memory_locked(self, watermark):
+        heap, store = self._expiry_heap, self._consumed_signoffs
+        if store and not heap:
+            heap[:] = [(t, k) for k, t in store.items()]
+            heapq.heapify(heap)
+        while heap and heap[0][0] < watermark:
+            exp, old_key = heapq.heappop(heap)
+            if store.get(old_key) == exp:
+                del store[old_key]
+
+    def _consume(self, key, now, expiry, before_commit=None):
+        outer = getattr(_TX_DEFERRED, "queue", None)
+        deferred = []
+        _TX_DEFERRED.queue = deferred
+        ok, failed = False, False
+        try:
+            ok, outcome = self._consume_locked(key, now, expiry, before_commit)
+            return ok, outcome
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            _TX_DEFERRED.queue = outer
+            kept = [cb for cb, run_on_fail in deferred if ok or run_on_fail]
+            if outer is not None:
+                outer.extend((cb, True) for cb in kept)
+            else:
+                first_exc = None
+                for cb in kept:
+                    try: cb()
+                    except BaseException as exc:
+                        if first_exc is None and not failed: first_exc = exc
+                if first_exc is not None: raise first_exc
+
+    def _consume_locked(self, key, now, expiry, before_commit=None):
+        # Hold _consume_lock and ledger lock across before_commit while keeping _lock released.
+        path = self._path
+        with self._consume_lock:
+            if path is None:
+                with self._lock:
+                    watermark = max(now, self._watermark)
+                    if (expiry < watermark or key in self._consumed_signoffs
+                            or len(self._consumed_signoffs) >= _CAP and not self._has_expired_locked(watermark)):
                         return False, None
-                    entries, watermark = OrderedDict(disk["entries"]), max(watermark, disk["watermark"])
-                elif path:
-                    entries = entries.copy()
-                watermark = max(now, watermark)
-                if expiry < watermark or key in entries: return False, None
-                if len(entries) >= _CAP:
+                outcome = before_commit() if before_commit is not None else None
+                with self._lock:
+                    watermark = max(now, self._watermark)
+                    if expiry < watermark or key in self._consumed_signoffs: return False, None
+                    self._watermark = watermark
+                    self._prune_memory_locked(watermark)
+                    if len(self._consumed_signoffs) >= _CAP: return False, None
+                    self._consumed_signoffs[key] = expiry
+                    heapq.heappush(self._expiry_heap, (expiry, key))
+                return True, outcome
+            try:
+                with locked_ledger(path, self._latch) as disk:
+                    with self._lock: base_entries, base_watermark = self._consumed_signoffs.copy(), self._watermark
+                    entries, watermark = self._merge_disk(base_entries, base_watermark, disk, path)
+                    if entries is None: return False, None
+                    watermark = max(now, watermark)
+                    if expiry < watermark or key in entries: return False, None
                     entries = OrderedDict((k, t) for k, t in entries.items() if t >= watermark)
                     if len(entries) >= _CAP: return False, None
-                try:
-                    outcome = before_commit() if before_commit is not None else None
-                except Exception as exc:
-                    aborted.append(exc)
-                    return False, None
-                entries[key] = expiry
-                if path:
-                    publish_ledger(path, dict(watermark=watermark, entries=entries), self._latch,
-                                   sync=fsync_or_taint, replace=replace_atomic)
-                self._consumed_signoffs, self._watermark = entries, watermark
-                return True, outcome
-        except (ValueError, OSError):
-            return False, None
-        finally:
-            if aborted: raise aborted[0]
+                    had_disk = bool(disk) or path.exists()
+                    try: prior_bytes = path.read_bytes()
+                    except FileNotFoundError: prior_bytes = None
+                    next_entries = entries.copy()
+                    next_entries[key] = expiry
+                    replaced = False
+
+                    def _tracked_replace(src, dst, *, latch):
+                        nonlocal replaced
+                        if replace_atomic is _ORIG_REPLACE:
+                            def _once(s, d):
+                                nonlocal replaced
+                                _replace_once(s, d)
+                                replaced = True
+                            return replace_atomic(src, dst, latch=latch, replace_fn=_once)
+                        res = replace_atomic(src, dst, latch=latch)
+                        replaced = True
+                        return res
+
+                    try:
+                        publish_ledger(path, dict(watermark=watermark, entries=next_entries), self._latch,
+                                       sync=fsync_or_taint, replace=_tracked_replace)
+                    except BaseException as pub_err:
+                        if not replaced and self._disk_unchanged(path, prior_bytes):
+                            if isinstance(pub_err, OSError): return False, None
+                            raise
+                        if self._latch.taint_error is None:
+                            try: self._rollback_disk(path, disk, had_disk)
+                            except OSError as rb_err:
+                                self._emit_plane_b(E_CARD_AGENT_APPROVER, "indeterminate replay ledger persistence")
+                                raise PrincipalRegistryError(
+                                    E_CARD_AGENT_APPROVER, "indeterminate replay ledger persistence",
+                                ) from rb_err
+                            if isinstance(pub_err, OSError): return False, None
+                            raise
+                        self._emit_plane_b(E_CARD_AGENT_APPROVER, "indeterminate replay ledger persistence")
+                        raise PrincipalRegistryError(
+                            E_CARD_AGENT_APPROVER, "indeterminate replay ledger persistence",
+                        ) from pub_err
+                    try: outcome = before_commit() if before_commit is not None else None
+                    except BaseException as exc:
+                        try: self._rollback_disk(path, disk, had_disk)
+                        except OSError as rb_err:
+                            self._emit_plane_b(E_CARD_AGENT_APPROVER, "replay ledger rollback failed")
+                            raise PrincipalRegistryError(
+                                E_CARD_AGENT_APPROVER,
+                                f"replay ledger rollback failed after {type(exc).__name__}",
+                            ) from rb_err
+                        raise _CallbackAbort(exc) from None
+                    heap = [(t, k) for k, t in next_entries.items()]
+                    heapq.heapify(heap)
+                    with self._lock: self._consumed_signoffs, self._watermark, self._expiry_heap = next_entries, watermark, heap
+                    return True, outcome
+            except _CallbackAbort as aborted: raise aborted.exc
+            except (ValueError, OSError): return False, None
 
     def verify_human_signoff(self, *, principal_id, card_digest, decision, sig_b64u=None, nonce=None,
                              user_presence_attested=False, message=None, issued_at_ms=None, ttl_ms=_TTL,
@@ -237,7 +392,11 @@ class PrincipalRegistry:
             if message is None: message = expected
             elif message != expected:
                 if not message.startswith(APPROVAL_SIGN_PREFIX): raise ValueError
-                body["principal_id"] = body["approver"]["principal_id"]
+                if "params_digest" in body and params_digest is None: raise ValueError
+                approver = body.get("approver")
+                if type(approver) is not dict or "principal_id" not in approver: raise ValueError
+                if "principal_id" in body and body["principal_id"] != approver["principal_id"]: raise ValueError
+                body["principal_id"] = approver["principal_id"]
                 signed = json.loads(expected[len(_SIGNOFF):])
                 if any(type(body[k]) is not type(v) or body[k] != v for k, v in signed.items()): raise ValueError
             key = json.dumps([principal_id, card_digest, nonce])

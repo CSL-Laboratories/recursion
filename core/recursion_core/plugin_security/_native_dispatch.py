@@ -17,9 +17,8 @@ _NATIVE_FMT = re.compile(r"^csl-native/([^/]+)/([a-z0-9]+)$")
 _VER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-?(a|alpha|b|beta|rc)\.?(\d+))?$")
 _PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "rc": "rc"}
 _GIL_REENABLED = _SHADOW_DISABLED = False
-_REAL_GIL, _GIL_LATCH_FN = getattr(sys, "_is_gil_enabled", None), None
-_LAST_SHADOW_DIVERGENCE, _DIAGNOSTICS, _CACHE, _LOCK, _FRAME = None, {}, (None,) * 4, threading.RLock(), 1 << 20
-_ORIG_PROBE = _native.probe
+_REAL_GIL, _GIL_LATCH_FN, _MISSING = getattr(sys, "_is_gil_enabled", None), None, object()
+_LAST_SHADOW_DIVERGENCE, _DIAGNOSTICS, _CACHE, _LOCK, _FRAME, _CANON_CODE = None, {}, (None,) * 4, threading.RLock(), 1 << 20, {}
 if hasattr(os, "register_at_fork"): os.register_at_fork(after_in_child=_LOCK._at_fork_reinit)
 
 
@@ -128,6 +127,38 @@ def _raw_and_mode():
 def _cache_key(probe, raw, mod): return (os.getpid(), raw, id(probe), id(mod), _GIL_REENABLED, _SHADOW_DISABLED)
 
 
+def _is_canonical_fn(fn, mod, name: str, argcount: int, defaults=None) -> bool:
+    if (type(fn) is not types.FunctionType or fn.__closure__ or fn.__kwdefaults__ or fn.__defaults__ != defaults
+            or fn.__globals__ is not getattr(mod, "__dict__", None) or type(mf := getattr(mod, "__file__", None)) is not str or not mf): return False
+    if (fn.__module__ != mod.__name__ or fn.__qualname__ != name or (code := fn.__code__).co_name != name or code.co_argcount != argcount or code.co_kwonlyargcount
+            or (code.co_flags & 0x0C) or (os.path.abspath(code.co_filename) != os.path.abspath(mf) and (mod is _native or code.co_filename != f"<frozen {mod.__name__}>"))): return False
+    try:
+        st = os.stat(mf); ck = (mf, name, st.st_mtime_ns, st.st_size)
+        if ck not in _CANON_CODE:
+            with open(mf, "rb") as fh: top = compile(fh.read(), mf, "exec", dont_inherit=True)
+            _CANON_CODE[ck] = next((c for c in top.co_consts if isinstance(c, types.CodeType) and c.co_name == name), None)
+        return _CANON_CODE[ck] is not None and code == _CANON_CODE[ck]
+    except (OSError, SyntaxError, ValueError): return False
+
+
+def _is_real_probe(probe) -> bool: return _is_canonical_fn(probe, _native, "probe", 0)
+
+
+def _probe_with_snapshot(probe, real: bool):
+    if not real: return probe()
+    try: mod = _native.importlib.import_module(_native.MODULE)
+    except ImportError: return None
+    return mod if type(t := getattr(mod, "BUILD_TAG", None)) is str and t == _native.build_tag() else None
+
+
+def _module_absent() -> bool:
+    import importlib, importlib.util
+    if (im := getattr(_native, "importlib", None)) is not importlib or not (_is_canonical_fn(getattr(im, "import_module", None), importlib, "import_module", 2, (None,)) and _is_canonical_fn(getattr(importlib.util, "find_spec", None), importlib.util, "find_spec", 2, (None,))): return False
+    if (loaded := sys.modules.get(_native.MODULE, _MISSING)) is not _MISSING: return loaded is None
+    try: return importlib.util.find_spec(_native.MODULE) is None
+    except Exception: return False
+
+
 def _select(mode=None, raw=None):
     global _CACHE
     if mode is None: raw, mode = _raw_and_mode()
@@ -135,20 +166,17 @@ def _select(mode=None, raw=None):
     _gil_guard()
     if _SHADOW_DISABLED: return _reject(mode, E_NATIVE_SHADOW_DIVERGENCE, "native backend disabled")
     probe, (cached, _, candidate, admitted) = _native.probe, _CACHE
-    if cached == _cache_key(probe, raw, sys.modules.get(_native.MODULE)) and not _poisoned(candidate): return _cached(admitted)
+    if cached == _cache_key(probe, raw, sys.modules.get(_native.MODULE, _MISSING)) and not _poisoned(candidate): return _cached(admitted)
     with _LOCK:
-        before_mod, (cached, _, candidate, admitted) = sys.modules.get(_native.MODULE), _CACHE
+        before_mod, (cached, _, candidate, admitted) = sys.modules.get(_native.MODULE, _MISSING), _CACHE
         if cached == _cache_key(probe, raw, before_mod) and not _poisoned(candidate): return _cached(admitted)
-        candidate, after_mod = probe(), sys.modules.get(_native.MODULE)
-        if candidate is None and after_mod is not None and (isinstance(after_mod, types.ModuleType) or _has_static(after_mod, "BUILD_TAG")):
-            if type(tag := getattr(after_mod, "BUILD_TAG", None)) is not str or tag != _native.build_tag(): candidate = after_mod
+        real = _is_real_probe(probe); candidate = _probe_with_snapshot(probe, real); after_mod = sys.modules.get(_native.MODULE, _MISSING)
+        if candidate is None and after_mod not in (_MISSING, None) and (isinstance(after_mod, types.ModuleType) or _has_static(after_mod, "BUILD_TAG")) and (type(tag := getattr(after_mod, "BUILD_TAG", None)) is not str or tag != _native.build_tag()): candidate = after_mod
         try: admitted = _admit_probed(candidate, mode)
         except NativeDispatchError as exc: admitted = (exc.code, exc.detail)
-        cur_mod = sys.modules.get(_native.MODULE)
-        all_none = before_mod is None and after_mod is None and cur_mod is None
-        ok_mod = (cur_mod is candidate or (probe is not _ORIG_PROBE and all_none)) if candidate is not None else all_none
-        if os.environ.get(_native.SWITCH) == raw and _native.probe is probe and ok_mod:
-            _CACHE = (_cache_key(probe, raw, cur_mod), probe, candidate, admitted)
+        cur_mod = sys.modules.get(_native.MODULE, _MISSING); no_mod = before_mod in (_MISSING, None) and after_mod is before_mod and cur_mod is after_mod
+        ok_mod = (cur_mod is candidate or (not real and no_mod)) if candidate is not None else (no_mod and (real or _module_absent()))
+        if os.environ.get(_native.SWITCH) == raw and _native.probe is probe and ok_mod: _CACHE = (_cache_key(probe, raw, cur_mod), probe, candidate, admitted)
         return _cached(admitted)
 
 
@@ -186,8 +214,8 @@ def dispatch_report() -> dict:
         raw, switch = _raw_and_mode()
         try: mode = resolve()
         except NativeDispatchError as exc: _DIAGNOSTICS[exc.code] = None; mode = MODE_PY
-        cur_mod, (cached, _, cached_cand, _) = (None if switch == "0" else sys.modules.get(_native.MODULE)), _CACHE
-        mod = None if switch == "0" else (cached_cand if cached == _cache_key(_native.probe, raw, cur_mod) else (cur_mod if mode != MODE_PY else None))
+        cur_mod, (cached, _, cached_cand, _) = (_MISSING if switch == "0" else sys.modules.get(_native.MODULE, _MISSING)), _CACHE
+        mod = None if switch == "0" else (cached_cand if cached == _cache_key(_native.probe, raw, cur_mod) else (None if cur_mod is _MISSING or mode == MODE_PY else cur_mod))
         field = lambda n: v if _has_static(mod, n) and type(v := getattr(mod, n, None)) is str else None
         return dict(mode=mode, switch=switch, native_available=mode != MODE_PY, native_version=field("NATIVE_VERSION"),
                     build_tag=field("BUILD_TAG"), expected_root_version=_effective_root_version(), gil_reenabled=_GIL_REENABLED,

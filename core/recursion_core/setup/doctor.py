@@ -152,14 +152,11 @@ def run(probes=None, *, root=None) -> dict:
     The plugin checks run only when ``probes`` is None. They report the live host and
     do not run plugin code.
 
-    ``root`` is an optional absolute directory the live account probes read. None
-    keeps today's probes: the unit file comes from the password database, and linger
-    and the user manager ask this account. A root confines those three probes to
-    that directory.
+    An absolute ``root`` confines the unit, linger and user manager probes to that
+    directory. None selects the current account even in a context copied from a
+    confined run.
     """
 
-    if root is None:
-        return _collect(probes)
     token = _ROOT.set(root)
     try:
         return _collect(probes)
@@ -612,23 +609,24 @@ def _probe_filesystem():
     store = _state_store_dir()
     if store is None:
         return _body("unknown", "XDG_STATE_HOME is not an absolute path")
-    folder = os.path.dirname(store)
-    if _denied(folder):
-        return _body("unknown", f"{folder} is a sign-in path this report does not open")
-    # The installer's one reading of the disk (store_ground): the folder walked as the kernel resolves it, links
-    # first, to its nearest folder that is there, and the type read for the name the kernel gives that folder.
-    # A ground the installer cannot tell is unknown here, in the installer's own words, and never ok.
+    if _denied(store):
+        return _body("unknown", f"{store} is a sign-in path this report does not open")
     from recursion_core.daemon_install import InstallRefused
     from recursion_core.daemon_install.install import REFUSED_FILESYSTEMS, store_ground
 
+    # A store can be a separate mount. Only an absent store inherits the state folder's disk.
     try:
-        ground = store_ground(folder)
+        os.lstat(store)
+    except FileNotFoundError:
+        store = os.path.dirname(store)
+    except OSError:
+        pass  # Let the installer's walk explain an inaccessible path.
+    try:
+        ground = store_ground(store)
     except InstallRefused as exc:
         return _body("unknown", _one_line(exc.detail, 2000))
     except OSError as exc:
-        return _body("unknown", f"the disk under {folder} could not be told: {type(exc).__name__}")
-    # The state folder as the walk reached it: the kernel's name of its nearest folder that is there, then the
-    # names below it that are not there yet.
+        return _body("unknown", f"the disk under {store} could not be told: {type(exc).__name__}")
     reached = os.path.join(ground.where, *ground.below)
     kind = ground.kind
     shown = kind if kind else "a type that could not be read"
@@ -1172,6 +1170,8 @@ def _version(engine: str, binary: str):
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
+        except UnicodeDecodeError:
+            return _body("unknown", f"{binary} --version output is unreadable", _ENGINE_NEXT, engine)
         except OSError as exc:
             return _body("unknown", f"{type(exc).__name__}: {exc}", None, engine)
     finally:

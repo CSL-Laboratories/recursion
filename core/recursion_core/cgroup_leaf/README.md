@@ -58,7 +58,7 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   Engine linger plus an operator-owned leaf is not containment. The owner, 2026-11-07,
   recorded on B6 and B9: "linger for the engine user and leaf containment
   conflict ... design the cross-uid path so the engine has no user manager during
-  runs." Owner-reported host evidence (gs-worker-nbg, Ubuntu 26.04.1, kernel 7.0,
+  runs." Owner-reported host evidence (Linux test host, Ubuntu 26.04.1, kernel 7.0,
   systemd 259, 2026-11-07; recorded on CSL-728 and CSL-738, not re-measured here): a
   lingering engine user inside a root-created wrapper unit ran
   `systemd-run --user` (exit 0) and started a process in its own

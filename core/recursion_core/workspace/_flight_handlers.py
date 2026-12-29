@@ -18,6 +18,7 @@ from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.events import turnlog
 from recursion_core.vfs import capture as vfs_capture
 from recursion_core.vfs.overlay import Mount, VfsError
+from recursion_core.workspace import _flight_cache_evict as cache_evict
 from recursion_core.workspace import _flight_workspace_capture as ws_capture
 from recursion_core.workspace import flight_recorder
 from recursion_core.workspace._flight_schema import (
@@ -57,6 +58,9 @@ __all__ = [
 ]
 
 _log = lazy_logger(__name__)
+
+# ``flight.list`` keeps 1/4 of the shared RAM cache cap free for summary rows (4 MiB of the default 16 MiB).
+_SUMMARY_RESERVE_DIVISOR = 4
 
 
 class PrelimBundleQueue:
@@ -322,6 +326,23 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
     }
 
 
+def _reserve_summary_budget_locked(ctrl: Any) -> int:
+    """Evict oldest disk-backed bundles until the summary reserve is free; return the summary byte budget.
+
+    Without a reserve, a full bundle cache leaves no room for summaries and every list re-reads every
+    bundle. Entries that disk cannot restore are kept, so the budget may be smaller than the reserve.
+    Caller holds ``_store_lock`` and ``_lock``.
+    """
+    cap = ctrl._max_cache_ram_bytes
+    bundle_cap = cap - cap // _SUMMARY_RESERVE_DIVISOR
+    for bundle_id in list(ctrl._bundles):
+        if ctrl._cache_ram_bytes <= bundle_cap:
+            break
+        if cache_evict.cached_revision_on_disk_locked(ctrl, bundle_id):
+            ctrl._evict_from_cache_locked(bundle_id)
+    return max(0, cap - ctrl._cache_ram_bytes)
+
+
 def handle_list(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
     clean, err = _validate_params_mapping(params, _LIST_KEYS)
     if err is not None or clean is None:
@@ -344,12 +365,13 @@ def handle_list(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str,
         store = ctrl._store
         state_dir = getattr(ctrl._service, "_state_dir", None)
         use_disk = store.flight_dir is not None and state_dir is not None and state_dir.is_dir()
-        mem_snapshot = list(ctrl._bundles.items())
+        # The disk path never reads this snapshot, and holding it would pin evicted bundles in RAM.
+        mem_snapshot = [] if use_disk else list(ctrl._bundles.items())
     if use_disk:
         with ctrl._store_lock:
             with ctrl._lock:
                 store = ctrl._store
-                summary_budget = max(0, ctrl._max_cache_ram_bytes - ctrl._cache_ram_bytes)
+                summary_budget = _reserve_summary_budget_locked(ctrl)
             page, total_count, next_after, list_err = store.list_summaries_page(
                 limit=limit, after=after, outcome=outcome, max_cache_bytes=summary_budget,
             )

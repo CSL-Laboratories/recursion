@@ -2,8 +2,8 @@
 
 use crate::boundary::{GuardedBuf, ShmView};
 use crate::{contract_err, Status, StatusExt, MAX_FRAME_BYTES};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
-use pyo3::sync::critical_section::with_critical_section2;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::sync::critical_section::{with_critical_section, with_critical_section2};
 use pyo3::{ffi, prelude::*};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -17,8 +17,7 @@ pub fn try_alloc_bounded(n: usize, cap: usize) -> Result<Vec<u8>, &'static str> 
     if n > cap.min(LARGE_BUFFER_THRESHOLD) { return Err(BOUND); }
     let mut out = Vec::new();
     out.try_reserve_exact(n).map_err(|_| BOUND)?;
-    out.resize(n, 0);
-    Ok(out)
+    out.resize(n, 0); Ok(out)
 }
 
 pub fn alloc_large_guarded(n: usize, cap: usize) -> Result<GuardedBuf, &'static str> {
@@ -48,82 +47,88 @@ impl Input {
 
 impl std::ops::Deref for Input {
     type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self { Self::Heap(b) => b, Self::Mapped(b) => private_bytes(b) }
-    }
+    fn deref(&self) -> &[u8] { match self { Self::Heap(b) => b, Self::Mapped(b) => private_bytes(b) } }
 }
 
 static WRAPPER_TYPE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_wrapper_type(ty: usize) { WRAPPER_TYPE.store(ty, Ordering::Release); }
 
-fn buffer_owner<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, view: &ffi::Py_buffer) -> Bound<'py, PyAny> {
+fn buffer_owner<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, fallback: &Bound<'py, PyAny>, view: &ffi::Py_buffer) -> PyResult<Option<Bound<'py, PyAny>>> {
     // SAFETY: Attached; view.obj is either null or a live strong ref until PyBuffer_Release.
-    let mut cur = unsafe { Bound::from_borrowed_ptr_or_opt(py, view.obj) }.unwrap_or_else(|| obj.clone());
+    let mut cur = unsafe { Bound::from_borrowed_ptr_or_opt(py, view.obj) }.unwrap_or_else(|| fallback.clone());
+    let wty = WRAPPER_TYPE.load(Ordering::Acquire);
     for _ in 0..16 {
-        // SAFETY: Attached, with a live object for the exact-bytes check.
-        if unsafe { ffi::PyBytes_CheckExact(cur.as_ptr()) != 0 } { break; }
-        // SAFETY: Attached, with a live object for the exact-bytearray check.
-        if unsafe { ffi::PyByteArray_CheckExact(cur.as_ptr()) != 0 } { break; }
-        // SAFETY: Attached, with a live object for the duration of the type check.
+        // SAFETY: Attached, with a live object for exact-bytes check.
+        let is_bytes = unsafe { ffi::PyBytes_CheckExact(cur.as_ptr()) != 0 };
+        // SAFETY: Attached, with a live object for exact-bytearray check.
+        if is_bytes || unsafe { ffi::PyByteArray_CheckExact(cur.as_ptr()) != 0 } { return Ok((cur.as_ptr() != obj.as_ptr()).then_some(cur)); }
+        // SAFETY: Attached, with a live object for the memoryview type check.
         if unsafe { ffi::PyMemoryView_Check(cur.as_ptr()) != 0 } {
-            match cur.getattr("obj").ok().filter(|b| !b.is_none()) { Some(next) => cur = next, None => break }
-            continue;
+            if let Some(next) = cur.getattr("obj")?.extract::<Option<Bound<'py, PyAny>>>()? { cur = next; continue; }
+            return Ok((cur.as_ptr() != obj.as_ptr()).then_some(cur));
         }
         // SAFETY: Attached, with a live object for the type pointer read.
         let ty = unsafe { ffi::Py_TYPE(cur.as_ptr()) } as usize;
-        // Free-threaded PEP 688 trade-off: CPython exposes no public non-STW accessor
-        // for internal _PyBufferWrapper_Type; match by exact type identity resolved at
-        // module init and use gc.get_referents only on that rare path to reach the
-        // backing mutable buffer.
-        let wty = WRAPPER_TYPE.load(Ordering::Acquire);
-        if ty != 0 && ty == wty {
-            let next = py.import("gc").and_then(|g| g.call_method1("get_referents", (&cur,)))
-                .ok().and_then(|refs| refs.try_iter().ok()).and_then(|mut it| it.find_map(|item| {
-                    let b = item.ok()?;
-                    // SAFETY: Attached, with a live referent for the duration of the type check.
-                    unsafe { ffi::PyMemoryView_Check(b.as_ptr()) != 0 }.then_some(b)
-                }));
-            if let Some(mv) = next { cur = mv; continue; }
+        if ty == 0 || ty != wty { return Ok((cur.as_ptr() != obj.as_ptr()).then_some(cur)); }
+        // Free-threaded PEP 688 trade-off: propagate gc.get_referents errors and refuse unresolved wrappers.
+        let mut next = None;
+        for item in py.import("gc")?.call_method1("get_referents", (&cur,))?.try_iter()? {
+            let b = item?;
+            // SAFETY: Attached, with a live referent for the duration of the type check.
+            if unsafe { ffi::PyMemoryView_Check(b.as_ptr()) != 0 } { next = Some(b); break; }
         }
-        break;
+        cur = next.ok_or_else(|| PyValueError::new_err("unresolved buffer wrapper owner"))?;
     }
-    cur
+    Err(PyValueError::new_err("buffer wrapper nesting exceeds unwrap limit"))
 }
 
 pub fn copy_py_bytes_like(obj: &Bound<'_, PyAny>, max_len: usize) -> PyResult<Input> {
     let py = obj.py();
-    let mut view = ffi::Py_buffer::new();
-    // SAFETY: Attached, with a live object and stable output until release.
-    if unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), &mut view, ffi::PyBUF_SIMPLE) } != 0 {
+    let mut guard = ViewGuard(ffi::Py_buffer::new(), false);
+    // SAFETY: Attached, with a live object and stable stack address until drop.
+    if unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), &mut guard.0, ffi::PyBUF_SIMPLE) } != 0 {
         let err = PyErr::fetch(py);
         return Err(if err.is_instance_of::<PyTypeError>(py) { PyTypeError::new_err("expected a bytes-like object") } else { err });
     }
-    let result = usize::try_from(view.len).map_err(|_| BOUND).and_then(|n| {
-        let mut out = if n <= LARGE_BUFFER_THRESHOLD {
-            Input::Heap(try_alloc_bounded(n, max_len)?)
-        } else { Input::Mapped(alloc_large_guarded(n, max_len)?) };
-        if n != 0 {
-            if view.buf.is_null() { return Err(BOUND); }
-            let dest = match &mut out { Input::Heap(b) => b.as_mut_ptr(), Input::Mapped(b) => b.as_mut_ptr() };
-            if crate::FREE_THREADED_ABI {
-                let owner = buffer_owner(py, obj, &view);
-                with_critical_section2(&owner, obj, || {
-                    // SAFETY: Simple contiguous export held for n bytes, fresh disjoint
-                    // destination. Mutable peers must exclude writes during this copy.
+    guard.1 = true;
+    let view = &guard.0;
+    let cerr = |code| contract_err(py, code, "input buffer");
+    let n = usize::try_from(view.len).map_err(|_| cerr(BOUND))?;
+    let mut out = if n <= LARGE_BUFFER_THRESHOLD { Input::Heap(try_alloc_bounded(n, max_len).map_err(cerr)?) } else { Input::Mapped(alloc_large_guarded(n, max_len).map_err(cerr)?) };
+    if n != 0 {
+        if view.buf.is_null() { return Err(cerr(BOUND)); }
+        let dest = match &mut out { Input::Heap(b) => b.as_mut_ptr(), Input::Mapped(b) => b.as_mut_ptr() };
+        if crate::FREE_THREADED_ABI {
+            // SAFETY: Attached, with a live object for the memoryview type check.
+            let mv = (unsafe { ffi::PyMemoryView_Check(obj.as_ptr()) } != 0).then(|| obj.getattr("obj").ok().filter(|b| !b.is_none())).flatten();
+            let base = buffer_owner(py, obj, mv.as_ref().unwrap_or(obj), view)?;
+            if let Some(owner) = base.as_ref() {
+                // SAFETY: Simple contiguous export held for n bytes, fresh disjoint destination.
+                with_critical_section2(owner, obj, || unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) });
+            } else {
+                with_critical_section(base.as_ref().unwrap_or(obj), || {
+                    // SAFETY: Simple contiguous export held for n bytes, fresh disjoint destination.
                     unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) };
                 });
-            } else {
-                // SAFETY: GIL held while attached; simple contiguous export for n bytes
-                // into a fresh disjoint destination.
-                unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) };
             }
+        } else {
+            // SAFETY: GIL held while attached; simple contiguous export for n bytes into a fresh destination.
+            unsafe { std::ptr::copy_nonoverlapping(view.buf.cast(), dest, n) };
         }
-        Ok(out)
-    });
-    // SAFETY: Exactly one release for the successful acquisition, still attached.
-    unsafe { ffi::PyBuffer_Release(&mut view) };
-    result.map_err(|code| contract_err(py, code, "input buffer"))
+    }
+    Ok(out)
+}
+
+struct ViewGuard(ffi::Py_buffer, bool);
+
+impl Drop for ViewGuard {
+    fn drop(&mut self) {
+        if !self.1 { return; }
+        self.1 = false;
+        // SAFETY: Exactly one release for the successful acquisition, still attached.
+        unsafe { ffi::PyBuffer_Release(&mut self.0) };
+    }
 }
 
 // Box before acquisition. Some exporters point shape or strides into the view.
@@ -136,9 +141,8 @@ unsafe impl Send for PinnedPyBuffer {}
 impl PinnedPyBuffer {
     pub fn acquire(buf: &Bound<'_, PyAny>) -> PyResult<Box<Self>> {
         let mut pin = Box::new(Self(ffi::Py_buffer::new()));
-        let flags = ffi::PyBUF_WRITABLE | ffi::PyBUF_SIMPLE;
         // SAFETY: Attached, with a stable boxed destination and live exporter.
-        if unsafe { ffi::PyObject_GetBuffer(buf.as_ptr(), &mut pin.0, flags) } != 0 {
+        if unsafe { ffi::PyObject_GetBuffer(buf.as_ptr(), &mut pin.0, ffi::PyBUF_WRITABLE | ffi::PyBUF_SIMPLE) } != 0 {
             pin.0.obj = std::ptr::null_mut();
             return Err(PyErr::fetch(buf.py()));
         }
@@ -157,9 +161,7 @@ impl PinnedPyBuffer {
     }
 }
 
-impl Drop for PinnedPyBuffer {
-    fn drop(&mut self) { if !self.0.obj.is_null() { Python::attach(|py| self.release(py)); } }
-}
+impl Drop for PinnedPyBuffer { fn drop(&mut self) { if !self.0.obj.is_null() { Python::attach(|py| self.release(py)); } } }
 
 static FORK_POISONED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
@@ -180,8 +182,7 @@ pub fn is_fork_poisoned() -> bool { FORK_POISONED.load(Ordering::SeqCst) }
 
 pub fn ensure_not_forked(py: Python<'_>) -> PyResult<()> {
     if !is_fork_poisoned() { return Ok(()); }
-    let code = "E_NATIVE_FORK_POISONED";
-    let err = PyRuntimeError::new_err(format!("{code}: native extension invoked after fork()"));
-    err.value(py).setattr("code", code)?;
+    let err = PyRuntimeError::new_err("E_NATIVE_FORK_POISONED: native extension invoked after fork()");
+    err.value(py).setattr("code", "E_NATIVE_FORK_POISONED")?;
     Err(err)
 }

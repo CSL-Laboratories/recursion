@@ -1,5 +1,6 @@
 """Mechanical source checks and fail-closed verifier evidence checks."""
 import hashlib, json, re
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,6 @@ _NEG_OP = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}
 _INT_SUF = r"(?:[ui](?:8|16|32|64|128|size)|nat|int)"
 _CFG = {"cfg(kani)", "cfg(test)", "cfg(any(kani,test))"}
 _INCOMPLETE = re.compile(r"\b(?:TIMEOUT|UNKNOWN|SKIPPED|UNDETERMINED)\b|(?i:\b(?:Status|Result|VERIFICATION:-)\s*[:=-]?\s*(?:timeout|unknown|skipped|undetermined)\b|\b(?:timed\s+out|rlimit\s+exceeded)\b)")
-
 def _path(path): return (path.relative_to(ROOT) if path.is_relative_to(ROOT) else path).as_posix()
 def _mask(text, keep_strings=False):
     parts, pos = [], 0
@@ -127,9 +127,7 @@ def forbidden_in_source(path, text, allowlist=None):
             bad.append(m[0])
     bad.extend(expr for _, expr, params in _predicates(code) if _contradiction(expr, params))
     return [SurfaceViolation("E_AV_FORBIDDEN_TOKEN", "A1", path, tok) for tok in bad if tok not in (allowlist or ())]
-
-def check_a1_forbidden_tokens(files, allowlist=None):
-    return [v for p in files for v in forbidden_in_source(_path(p), p.read_text("utf-8"), allowlist)]
+def check_a1_forbidden_tokens(files, allowlist=None): return [v for p in files for v in forbidden_in_source(_path(p), p.read_text("utf-8"), allowlist)]
 def check_a2_tcb_manifest(files, tcb_allowlist):
     allowed, found = {(e["rel_path"], e["item_name"], e["body_hash"]) for e in tcb_allowlist}, set()
     for path in files:
@@ -143,8 +141,7 @@ def check_a2_tcb_manifest(files, tcb_allowlist):
             name = re.search(r"\b(?:fn|struct|enum|type|static|mod|trait)\s+(\w+)", code[pos:end])
             digest = hashlib.sha256(source[start:end].encode()).hexdigest()
             found.add((_path(path), name[1] if name else "extern", digest))
-    return [SurfaceViolation("E_AV_TCB_DRIFT", "A2", path, f"{name} {digest}")
-            for path, name, digest in sorted(found ^ allowed)]
+    return [SurfaceViolation("E_AV_TCB_DRIFT", "A2", path, f"{name} {digest}") for path, name, digest in sorted(found ^ allowed)]
 def check_a3_budgets(files, budgets):
     errors = []
     for p in files:
@@ -155,14 +152,12 @@ def check_a3_budgets(files, budgets):
             limit = budgets.get(tool, {}).get(name)
             pattern = r"kani::unwind\((\d+)\)" if tool == "kani" else r"verifier(?:::rlimit\(\d+\)|\(rlimit\(\d+\)\))"
             values = [int(re.search(r"\d+", s)[0]) for s in attrs if re.fullmatch(pattern, s)]
-            if type(limit) is not int or len(values) != 1 or not 0 < values[0] <= limit:
-                bad.append(f"{name} {key} {values}, ceiling {limit}")
+            if type(limit) is not int or len(values) != 1 or not 0 < values[0] <= limit: bad.append(f"{name} {key} {values}, ceiling {limit}")
         errors.extend(SurfaceViolation("E_AV_BUDGET_INFLATED", "A3", _path(p), s) for s in bad)
     return errors
 def check_rlimit_drift(verus_output: str, baseline_rlimit: int, max_drift: float = 0.10) -> list[SurfaceViolation]:
     found = re.findall(r"total smt-run:\s*\d+\s*ms,\s*(\d+)\s*rlimit\b", verus_output)
-    if len(found) != 1 or int(found[0]) > baseline_rlimit * (1.0 + max_drift):
-        return [SurfaceViolation("E_AV_BUDGET_INFLATED", "A3", "verus", f"unexpected total smt-run {found}")]
+    if len(found) != 1 or int(found[0]) > baseline_rlimit * (1.0 + max_drift): return [SurfaceViolation("E_AV_BUDGET_INFLATED", "A3", "verus", f"unexpected total smt-run {found}")]
     return []
 def check_a4_kani_reachability(kani_files, kani_output=None):
     errors = []
@@ -191,8 +186,7 @@ def inject_ensures_false_source(source: str, fn_name: str) -> str:
     if not match: raise ValueError(f"missing ensures for {fn_name}")
     return source[:match.end()] + " false," + source[match.end():]
 def check_a5_ensures_false_probe(probe_results: list[dict] | None = None, *, verus_files: list[Path] | None = None):
-    return [SurfaceViolation("E_AV_VACUOUS_POST", "A5", r["target_id"], "ensures false accepted")
-            for r in probe_results or [] if not r.get("exit_code") or re.search(r"\b0\s+errors?\b", r["output"], re.I)]
+    return [SurfaceViolation("E_AV_VACUOUS_POST", "A5", r["target_id"], "ensures false accepted") for r in probe_results or [] if not r.get("exit_code") or re.search(r"\b0\s+errors?\b", r["output"], re.I)]
 def _terms(expr):
     expr = expr.strip().rstrip(",").strip()
     if expr.startswith(("(", "{")) and _end(expr, 0) == len(expr): yield from _terms(expr[1:-1]); return
@@ -263,39 +257,50 @@ def _contradiction(expr, params=""):
                 for j, dkj in list(dist[k].items()): dist[i][j] = min(dik + dkj, dist[i].get(j, dik + dkj))
         if dist[k][k] < 0: return True
     return any(dist[b].get(a, d + 1) <= d and dist[a].get(b, -d + 1) <= -d for a, b, d in neq)
+_UC_RE = tuple(re.compile(p) for p in (r"\b(?:return|break|continue)\b|" + _STOP_MACRO, r"^\s*(?:let|const|static)\b([^;=]*)", r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", r"(?<![.\w:])(?:self\s*::\s*)?(?:r#)?(\w+)\s*(?:::\s*<[^>]+>\s*)?\(", r"\b(?:r#)?([A-Za-z_]\w*)", r"\{\s*#\s*!\s*\["))
 def _uncond_calls(body):
-    calls, shadow, s, i, n = set(), set(), 1, 1, len(body) - 1
-    def scan(chunk):
+    r_stop, r_let, r_cut, r_call, r_id, r_ia = _UC_RE
+    calls, shadow, undo, stack, pairs, opens = set(), set(), [[]], [(1, len(body) - 1)], {}, {"{": [], "[": [], "(": []}
+    for k, c in enumerate(body):
+        if c in opens: opens[c].append(k)
+        elif c in "}])" and opens[opp := {"}": "{", "]": "[", ")": "("}[c]]: pairs[opens[opp].pop()] = k + 1
+    stops = [m.start() for m in re.finditer(r"\b(?:return|loop)\b|\bwhile\s+\(*\s*true\b|" + _STOP_MACRO, body)]
+    def scan(chunk, suppress=False):
+        if not chunk.strip(): return 0, chunk, False
         j = 0
-        while am := re.match(r"\s*#\s*!?\s*\[", chunk[j:]): j = _end(chunk, j + am.end() - 1)
+        while "#" in chunk and (am := re.match(r"\s*#\s*!?\s*\[", chunk[j:])): j = _end(chunk, j + am.end() - 1)
         chunk, had = chunk[j:], bool(j)
-        stopped = bool(m := re.search(r"\b(?:return|break|continue)\b|" + _STOP_MACRO, chunk))
+        stopped = bool(m := r_stop.search(chunk))
         work = chunk[:m.start()] if stopped else chunk
-        if lm := re.match(r"^\s*(?:let|const|static)\b([^;=]*)", work):
-            if "{" in lm[1]: return True, chunk, True
-            shadow.update(re.findall(r"\b(?:r#)?([A-Za-z_]\w*)", re.sub(r":[^,)=]+", "", lm[1])))
-        if not had:
-            while mm := re.search(r"\b(?:r#)?\w+\s*!\s*[(\[{]", work):
+        if lm := r_let.match(work):
+            if "{" in lm[1]: return 1, chunk, True
+            shadow.update(added := set(r_id.findall(re.sub(r":[^,)=]+", "", lm[1]) if ":" in lm[1] else lm[1])) - shadow); undo[-1].extend(added)
+        if not had and not suppress and "(" in work:
+            while "!" in work and (mm := re.search(r"\b(?:r#)?\w+\s*!\s*[(\[{]", work)):
                 try: work = work[:mm.start()] + " " + work[_end(work, mm.end() - 1):]
                 except ValueError: work = work[:mm.start()]
-            if cut := re.search(r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", work): work = work[:cut.start()]
-            calls.update(set(re.findall(r"(?<![.\w:])(?:self\s*::\s*)?(?:r#)?(\w+)\s*(?:::\s*<[^>]+>\s*)?\(", work)) - shadow)
-        return stopped, chunk, had
-    while i < n:
-        if body[i] == ";":
-            if scan(body[s:i])[0]: return calls
-            s = i = i + 1
-        elif body[i] == "{":
-            end, (stopped, head, had) = _end(body, i), scan(body[s:i])
-            if stopped: return calls
-            if (not had and re.match(r"^\s*assert\s*\(", head) and re.search(r"\bby\s*$", head)
-                    and not re.search(r"\b(?:forall|exists|implies|if|while|for|match|fn|loop|else)\b|==>|<==", head)):
-                calls.update(_uncond_calls(body[i:end]) - shadow)
-            if re.match(r"^\s*(?:loop\b|while\s+\(*\s*true\b|let\b[^=]*$)", head) or re.search(r"\breturn\b|" + _STOP_MACRO, body[i:end]): return calls
-            s = i = end
-        elif body[i] in "([": i = _end(body, i)
-        else: i += 1
-    if s < n: scan(body[s:n])
+            if cut := r_cut.search(work): work = work[:cut.start()]
+            calls.update(set(r_call.findall(work)) - shadow)
+        return 2 if stopped else 0, chunk, had
+    while stack:
+        if not (frame := stack.pop()): shadow.difference_update(undo.pop()); continue
+        i, n = frame; s = i; after_skip = cont = False
+        while i <= n:
+            ch = body[i] if i < n else ""
+            if not ch or ch in ";{":
+                end, (st, head, had) = ((pairs.get(i) or _end(body, i)) if ch == "{" else i + 1), scan(chunk := body[s:i], cont or (after_skip and not re.match(r"^\s*(?:(?!(?:as|else|in|is|where|implies|by)\b)[A-Za-z_]|#\s*!?\s*\[)", chunk)))
+                if st == 2: return calls
+                if st or (ch == "{" and head.strip() and re.match(r"^\s*(?:let|const|static)\b[^=]*$", head)): break
+                if ch == "{":
+                    iattr, bh = bool(r_ia.match(body, i, end)), not head.strip()
+                    walk = not cont and not had and ((bh and not after_skip and not iattr) or (re.match(r"^\s*assert\s*\(", head) and re.search(r"\bby\s*$", head) and not re.search(r"\b(?:forall|exists|implies|if|while|for|match|fn|loop|else)\b|==>|<==", head)))
+                    div = bool((not bh and re.match(r"^\s*(?:loop\b|while\s+\(*\s*true\b)", head)) or bisect_left(stops, i) < bisect_left(stops, end))
+                    if walk: stack.extend(([] if div else [(end, n)]) + [None, (i + 1, end - 1)]); undo.append([]); break
+                    if div: return calls
+                    after_skip, cont = True, cont or not re.match(r"^\s*(?:(?:if|else|while|for|loop|match|assert|fn|proof|exec|spec|unsafe|async|pub|impl|trait|mod|struct|enum|union)\b|'\w+\s*:)", head)
+                else: after_skip = cont = False
+                s = i = end
+            else: i = (pairs.get(i) or _end(body, i)) if ch in "([" else i + 1
     return calls
 def check_a6_requires_witness(verus_files, witness_results=None):
     errors = []
@@ -327,8 +332,7 @@ def check_a6_requires_witness(verus_files, witness_results=None):
         while queue:
             new = (graph[queue.popleft()] & graph.keys()) - reached
             reached.update(new); queue.extend(new)
-        for name in sorted(bad | (required - reached)):
-            errors.append(SurfaceViolation("E_AV_VACUOUS_PRE", "A6", _path(p), name if reached or name in bad else "missing concrete witness"))
+        for name in sorted(bad | (required - reached)): errors.append(SurfaceViolation("E_AV_VACUOUS_PRE", "A6", _path(p), name if reached or name in bad else "missing concrete witness"))
     for r in witness_results or []:
         if (r.get("exit_code", 0) != 0 or not r.get("ok", True) or not r.get("success", True)
                 or r.get("status") in ("failed", "error", "timeout", "unknown", "skipped")):
@@ -364,7 +368,6 @@ def _kani_complete(output, names):
     chunks = re.split(r"(?im)^\s*(?:checking\s+harness|harness)\s*:?\s+", output)[1:]
     return bool(summary) if not chunks else all(any(re.search(rf"\b{re.escape(n)}\b", c.split("\n")[0]) and "VERIFICATION:- SUCCESSFUL" in c for c in chunks) for n in names)
 def strip_tla_comments(text): return re.sub(r"\\\*[^\n]*|\(\*.*?\*\)", " ", text, flags=re.S)
-
 def check_a8_verifier_output_and_argv(inventory, *, verus_output=None, kani_output=None, tlc_output=None,
                                       argv_checks=None, verus_files=None, kani_files=None, tla_files=None):
     errors = []
@@ -381,19 +384,15 @@ def check_a8_verifier_output_and_argv(inventory, *, verus_output=None, kani_outp
         if output is None: continue
         if _INCOMPLETE.search(output): mismatch(tool, "incomplete verification")
         elif tool == "verus":
-            if re.findall(r"verification results::\s*(\d+) verified, (\d+) errors?\b", output) != [(str(inventory["expected_verus_verified_count"]), "0")]:
-                mismatch(tool, "unexpected verification summary")
-        elif tool == "kani" and (re.search(r"VERIFICATION:-\s*FAILED", output) or not _kani_complete(output, inventory["kani_harnesses"])):
-            mismatch(tool, "missing successful harnesses")
-        elif tool == "tlc" and "Model checking completed. No error has been found." not in output:
-            mismatch(tool, "incomplete model check")
+            if re.findall(r"verification results::\s*(\d+) verified, (\d+) errors?\b", output) != [(str(inventory["expected_verus_verified_count"]), "0")]: mismatch(tool, "unexpected verification summary")
+        elif tool == "kani" and (re.search(r"VERIFICATION:-\s*FAILED", output) or not _kani_complete(output, inventory["kani_harnesses"])): mismatch(tool, "missing successful harnesses")
+        elif tool == "tlc" and "Model checking completed. No error has been found." not in output: mismatch(tool, "incomplete model check")
     for check in argv_checks or []:
         actual = check["actual_argv"]
         if not actual or actual != check["locked_argv"] or (check["tool"] == "verus" and "--no-cheating" not in actual) or any(
                 arg.split("=")[0] in ("--exclude", "--no-verify", "--skip") for arg in actual):
             errors.append(SurfaceViolation("E_AV_ARGV", "A8", check["tool"], "unlocked verifier invocation"))
     return errors
-
 def run_surface_a(catalog, repo_root, *, observed=None, probe_results=None, witness_results=None, **evidence):
     base = repo_root / "verification"
     verus, kani = (sorted((base / tool / "src").rglob("*.rs")) for tool in ("verus", "kani"))

@@ -3,6 +3,7 @@
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,6 +134,23 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
         lemma = "proof fn lemma_ok(x: int, y: int) requires x < y, ensures y > x, {}\n"
         for label, witness in (
             ("direct", "proof fn witness_ok() { lemma_ok(1, 2); }\n"),
+            ("bare_block", "proof fn witness_ok() { { lemma_ok(1, 2); } }\n"),
+            ("bare_block_tail", "proof fn witness_ok() { { lemma_ok(1, 2) } }\n"),
+            ("bare_block_nested", "proof fn witness_ok() { { { lemma_ok(1, 2); } } }\n"),
+            ("bare_block_in_assert_by", "proof fn witness_ok() { assert(1 == 1) by { { lemma_ok(1, 2); } }; }\n"),
+            ("assert_by_in_bare_block", "proof fn witness_ok() { { assert(1 == 1) by { lemma_ok(1, 2); }; } }\n"),
+            ("bare_block_inner_shadow_scoped", "proof fn witness_ok() { { let lemma_ok = |x: int, y: int| x + y; let _ = lemma_ok(1, 2); } lemma_ok(1, 2); }\n"),
+            ("bare_block_inner_struct_pat_scoped", "struct S { lemma_ok: fn(int, int) }\nproof fn witness_ok() { { let S { lemma_ok } = mk(); let _ = lemma_ok(1, 2); } lemma_ok(1, 2); }\n"),
+            ("bare_block_after_inner_shadow", "proof fn witness_ok() { { { let lemma_ok = noop; let _ = lemma_ok(1, 2); } lemma_ok(1, 2); } }\n"),
+            ("bare_block_before_diverging_block", "proof fn witness_ok() { { lemma_ok(1, 2); } { return; } }\n"),
+            ("bare_block_deep_nesting", f"proof fn witness_ok() {{ {'{' * 1500} lemma_ok(1, 2); {'}' * 1500} }}\n"),
+            ("if_then_stmt_ok", "proof fn witness_ok() { if c {} lemma_ok(1, 2); }\n"),
+            ("assert_forall_then_stmt_ok", "proof fn witness_ok() { assert forall|k: nat| k < 2 && k > 0 implies true by { assert(true); } lemma_ok(1, 2); }\n"),
+            ("if_then_assert_by_ok", "proof fn witness_ok() { if c {} assert(1 == 1) by { lemma_ok(1, 2); } }\n"),
+            ("bare_if_then_stmt_ok", "proof fn witness_ok() { { if c {} } lemma_ok(1, 2); }\n"),
+            ("bare_if_then_bare_ok", "proof fn witness_ok() { { if c {} } { lemma_ok(1, 2); } }\n"),
+            ("let_if_semi_bare_ok", "proof fn witness_ok() { let _v = if c { 1 } else { 2 }; { lemma_ok(1, 2); } }\n"),
+            ("double_shadow_exits_ok", "proof fn witness_ok() { { let lemma_ok = noop; { let lemma_ok = noop2; } } lemma_ok(1, 2); }\n"),
             ("assert_by", "proof fn witness_ok() { assert(1 == 1) by { lemma_ok(1, 2); }; }\n"),
             ("cfg_test", "#[cfg(test)]\nproof fn witness_ok() { lemma_ok(1, 2); }\n"),
             ("generic_no_params", "proof fn witness_ok<F: Fn(u64) -> u64>() { lemma_ok(1, 2); }\n"),
@@ -208,6 +226,51 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
             ("macro_or_shortcircuit", "proof fn witness_dead() { let _ = flag || seq![a && b].is_empty() || lemma_ok(1, 2); }\n"),
             ("macro_return_arg", "proof fn witness_dead() { let _ = foo!(return); lemma_ok(1, 2); }\n"),
             ("macro_panic_arg", "proof fn witness_dead() { let _ = foo!(panic!(\"x\")); lemma_ok(1, 2); }\n"),
+            ("bare_block_inner_shadow", "proof fn witness_dead() { { let lemma_ok = |x: int, y: int| x + y; lemma_ok(1, 2); } }\n"),
+            ("bare_block_outer_shadow", "proof fn witness_dead() { let lemma_ok = |x: int, y: int| x + y; { lemma_ok(1, 2); } }\n"),
+            ("bare_block_mid_shadow", "proof fn witness_dead() { { let lemma_ok = noop; { lemma_ok(1, 2); } } }\n"),
+            ("bare_block_deep_outer_shadow", f"proof fn witness_dead() {{ let lemma_ok = noop; {'{' * 1500} lemma_ok(1, 2); {'}' * 1500} }}\n"),
+            ("bare_block_return_before", "proof fn witness_dead() { { return; lemma_ok(1, 2); } }\n"),
+            ("bare_block_return_outer_after", "proof fn witness_dead() { { return; } lemma_ok(1, 2); }\n"),
+            ("bare_block_loop_outer_after", "proof fn witness_dead() { { loop {} } lemma_ok(1, 2); }\n"),
+            ("bare_block_while_true_outer_after", "proof fn witness_dead() { { while true {} } lemma_ok(1, 2); }\n"),
+            ("bare_block_nested_loop_outer_after", "proof fn witness_dead() { { { loop {} } lemma_ok(1, 2); } }\n"),
+            ("bare_block_attr_cfg_kani", "proof fn witness_dead() { #[cfg(kani)] { lemma_ok(1, 2); } }\n"),
+            ("bare_block_inner_attr_cfg_kani", "proof fn witness_dead() { { #![cfg(kani)] let _ = 1; lemma_ok(1, 2); } }\n"),
+            ("bare_block_attr_loop_outer_after", "proof fn witness_dead() { #[cfg(test)] { loop {} } lemma_ok(1, 2); }\n"),
+            ("bare_block_labeled", "proof fn witness_dead() { 'blk: { if cond { break 'blk; } lemma_ok(1, 2); } }\n"),
+            ("bare_block_in_if", "proof fn witness_dead() { if cond { { lemma_ok(1, 2); } } }\n"),
+            ("bare_block_in_match", "proof fn witness_dead() { match x { _ => { { lemma_ok(1, 2); } } } }\n"),
+            ("bare_block_in_while", "proof fn witness_dead() { while cond { { lemma_ok(1, 2); } } }\n"),
+            ("bare_block_in_closure", "proof fn witness_dead() { let _f = || { { lemma_ok(1, 2); } }; }\n"),
+            ("bare_block_shortcircuit_rhs", "proof fn witness_dead() { let _ = flag && { lemma_ok(1, 2); true }; }\n"),
+            ("if_block_cond_body", "proof fn witness_dead() { if { false } { lemma_ok(1, 2); } }\n"),
+            ("if_eq_block_cond_body", "proof fn witness_dead() { if c == { 0 } { lemma_ok(1, 2); } }\n"),
+            ("if_and_block_cond_body", "proof fn witness_dead() { if c && { true } { lemma_ok(1, 2); } }\n"),
+            ("while_block_cond_body", "proof fn witness_dead() { while { false } { lemma_ok(1, 2); } }\n"),
+            ("for_block_range_body", "proof fn witness_dead() { for _i in 0..{ 0 } { lemma_ok(1, 2); } }\n"),
+            ("match_block_scrutinee_body", "proof fn witness_dead() { match { false } { true => lemma_ok(1, 2), _ => () } }\n"),
+            ("else_if_block_cond_body", "proof fn witness_dead() { if true {} else if { false } { lemma_ok(1, 2); } }\n"),
+            ("if_let_block_scrutinee_body", "proof fn witness_dead() { if let Some(_) = { None::<int> } { lemma_ok(1, 2); } }\n"),
+            ("bare_if_block_cond_body", "proof fn witness_dead() { { if { false } { lemma_ok(1, 2); } } }\n"),
+            ("if_two_blocks_cond_body", "proof fn witness_dead() { if { 1 } == { 2 } { lemma_ok(1, 2); } }\n"),
+            ("if_struct_lit_cond_body", "proof fn witness_dead() { if let S { x: 0 } = S { x: 1 } { lemma_ok(1, 2); } }\n"),
+            ("match_struct_lit_scrutinee", "proof fn witness_dead() { match S { x: 1 } { S { x: 0 } => lemma_ok(1, 2), _ => () } }\n"),
+            ("for_struct_lit_iter", "proof fn witness_dead() { for _ in S { x: 0 } { lemma_ok(1, 2); } }\n"),
+            ("labeled_while_block_cond", "proof fn witness_dead() { 'outer: while { false } { lemma_ok(1, 2); } }\n"),
+            ("let_and_block_eq_call", "proof fn witness_dead() { let _ = false && { 1 } == lemma_ok(1, 2); }\n"),
+            ("let_or_block_eq_call", "proof fn witness_dead() { let _ = false || { 1 } == lemma_ok(1, 2); }\n"),
+            ("let_closure_block_plus_call", "proof fn witness_dead() { let _ = || { 1 } + lemma_ok(1, 2); }\n"),
+            ("let_closure_if_plus_call", "proof fn witness_dead() { let _ = || if false { 1 } else { 2 } + lemma_ok(1, 2); }\n"),
+            ("if_false_and_block_eq_call", "proof fn witness_dead() { if false && { true } == lemma_ok(1, 2) {} }\n"),
+            ("if_false_and_struct_method_call", "proof fn witness_dead() { if false && S { x: 1 }.check(lemma_ok(1, 2)) {} }\n"),
+            ("expr_and_block_eq_call", "proof fn witness_dead() { false && { 1 } == lemma_ok(1, 2); }\n"),
+            ("expr_and_block_as_eq_call", "proof fn witness_dead() { false && { 1 } as int == lemma_ok(1, 2); }\n"),
+            ("bare_and_block_eq_call", "proof fn witness_dead() { { false } && { 1 } == lemma_ok(1, 2); }\n"),
+            ("if_then_shadow_after_block", "proof fn witness_dead() { if c {} let lemma_ok = noop; lemma_ok(1, 2); }\n"),
+            ("if_then_bare_loop_after_block", "proof fn witness_dead() { if c {} { loop {} } let _ = 1; lemma_ok(1, 2); }\n"),
+            ("if_cond_loop_diverges", "proof fn witness_dead() { if { loop {} } {} lemma_ok(1, 2); }\n"),
+            ("inner_double_shadow_stays_shadowed", "proof fn witness_dead() { { let lemma_ok = noop; { let lemma_ok = noop2; } lemma_ok(1, 2); } }\n"),
         )
         for label, witness in bad_witnesses:
             with self.subTest(case=label):
@@ -258,6 +321,26 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
                 self.assertCodes(a.forbidden_in_source(path_name, src), "E_AV_FORBIDDEN_TOKEN")
         self.assertEqual(a.forbidden_in_source("h.rs", "#[cfg(kani)]\nfn h() {}\n"), [])
         self.assertEqual(a.forbidden_in_source("verification/verus/src/ok.rs", "#[cfg(test)]\nproof fn witness_ok() {}\n"), [])
+
+    def test_a6_uncond_calls_linear_time_on_5k_lets_and_5k_nested_blocks(self):
+        lemma = "proof fn lemma_ok(x: int, y: int) requires x < y, ensures y > x, {}\n"
+        lets = "".join(f"let v{k} = {k}; " for k in range(5000))
+        open_b, close_b = "{" * 5000, "}" * 5000
+        for label, extra, expect_ok in (
+            ("unshadowed", "", True),
+            ("shadowed", "let lemma_ok = noop; ", False),
+        ):
+            with self.subTest(case=label):
+                src = lemma + f"proof fn witness_scale() {{ {lets}{extra}{open_b} lemma_ok(1, 2); {close_b} }}\n"
+                path = self.write(f"scale_{label}.rs", src)
+                t0 = time.perf_counter()
+                errors = a.check_a6_requires_witness([path])
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.3f}s")
+                if expect_ok:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertCodes(errors, "E_AV_VACUOUS_PRE")
 
     def test_a6_exec_requires_terminators_and_contradictions(self):
         bad_execs = (

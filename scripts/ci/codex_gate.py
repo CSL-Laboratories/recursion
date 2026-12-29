@@ -8,6 +8,7 @@ Never prints secret values. Missing CODEX_TRIGGER_PAT skips with a notice.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import importlib.util
 import json
 import os
@@ -28,7 +29,28 @@ CODEX_REVIEW_LOGIN = "chatgpt-codex-connector[bot]"
 # Codex GitHub App bot user id, verified from genuine Codex reviews.
 CODEX_REVIEW_ID = 199175422
 MENTION_EVENTS = frozenset({"issue_comment", "pull_request_review_comment"})
-VERDICT_RE = re.compile(r"^CODEX-GATE:\s*(FIX|READY|MEDIATE)\s*$", re.MULTILINE)
+VERDICT_RE = re.compile(r"CODEX-GATE:[ \t]*(FIX|READY|MEDIATE)[ \t]*")
+_FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})(.*)")
+_FENCE_CLOSE_RE = re.compile(r"(`{3,}|~{3,})[ \t]*")
+_ATX_HEADING_RE = re.compile(r"#{1,6}(?:[ \t]|$)")
+_SETEXT_RE = re.compile(r"(?:=+|-+)[ \t]*")
+_LIST_MARKER_RE = re.compile(r"(?:([-+*])|([0-9]{1,9})([.)]))(?:[ \t]|$)")
+_BQ_RUN_RE = re.compile(r">+")
+_BQ_SP_RUN_RE = re.compile(r"(?:> )+")
+_BULLET_RUN_RE = re.compile(r"(?:[-+*] )+")
+_HTML1_OPEN_RE = re.compile(r"<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE | re.ASCII)
+_HTML1_END_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE | re.ASCII)
+_HTML1_OPEN_TAG_RE = re.compile(r"<(?:pre|script|style|textarea)(?:[ \t/>]|$)", re.IGNORECASE | re.ASCII)
+_HTML4_OPEN_RE = re.compile(r"<![A-Za-z]")
+_HTML6_OPEN_RE = re.compile(
+    r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|"
+    r"div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
+    r"link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
+    r"th|thead|title|tr|track|ul)(?:[ \t>]|/>|$)", re.IGNORECASE | re.ASCII)
+_HTML7_OPEN_RE = re.compile(
+    r"(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^ \t\r\n\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*")
 SAFE_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 SAFE_PR_RE = re.compile(r"^[1-9][0-9]{0,9}$")
 SAFE_REF_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._/-]+$")
@@ -37,70 +59,306 @@ SAFE_REF_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._/-]+$")
 GhCall = Callable[..., str]
 
 
-def notice(message: str) -> None:
-    print(f"::notice::{message}", flush=True)
-
-
-def log(message: str) -> None:
-    print(message, flush=True)
-
-
-def login_of(value: str | None) -> str:
-    return (value or "").strip()
+def notice(message: str) -> None: print(f"::notice::{message}", flush=True)
+def log(message: str) -> None: print(message, flush=True)
+def login_of(value: str | None) -> str: return (value or "").strip()
 
 
 def is_codex_reviewer(user: Any) -> bool:
-    """Only the Codex App may author an actionable gate verdict (CSL-365).
-
-    The exact ``[bot]`` login is reserved to that App; the bare alias is an
-    ordinary user login. REST type/id, when present, must also match, so a
-    look-alike account can never authorize ci:full or MEDIATE.
-    """
+    """Only the Codex App may author an actionable gate verdict (CSL-365)."""
     user = user if isinstance(user, dict) else {}
-    if user.get("login") != CODEX_REVIEW_LOGIN:
-        return False
-    if "type" in user and user.get("type") != "Bot":
-        return False
+    if user.get("login") != CODEX_REVIEW_LOGIN: return False
+    if "type" in user and user.get("type") != "Bot": return False
     return "id" not in user or (type(user.get("id")) is int and user["id"] == CODEX_REVIEW_ID)
 
 
-def is_codex_login(login: str | None) -> bool:
-    """Exact App login only: no case folding, whitespace or bare-alias match."""
-    return is_codex_reviewer({"login": login})
-
-
-def is_bot_type(user_type: str | None) -> bool:
-    return (user_type or "") == "Bot"
-
-
+def is_codex_login(login: str | None) -> bool: return is_codex_reviewer({"login": login})
+def is_bot_type(user_type: str | None) -> bool: return (user_type or "") == "Bot"
 def safe_head_sha(sha: str | None) -> str:
     value = (sha or "").strip().lower()
     return value if SAFE_SHA_RE.fullmatch(value) else ""
-
-
 def safe_pr_number(value: str | int | None) -> str:
     text = str(value or "").strip()
     return text if SAFE_PR_RE.fullmatch(text) else ""
-
-
 def safe_ref(value: str | None) -> str:
     text = (value or "").strip()
     return text if text and SAFE_REF_RE.fullmatch(text) else ""
+def gate_marker(sha: str) -> str: return f"<!-- {GATE_MARKER_PREFIX}:{sha} -->"
+def acted_marker(sha: str) -> str: return f"<!-- {ACTED_PREFIX}:{sha} -->"
 
 
-def gate_marker(sha: str) -> str:
-    return f"<!-- {GATE_MARKER_PREFIX}:{sha} -->"
+def _cursor_indent(line: str, i: int, col: int, extra: int) -> tuple[int, int, int]:
+    """Return (indent_cols, non_ws_idx, non_ws_col) from integer cursor with 4-col tab stops."""
+    ind, c, j, n = extra, col + extra, i, len(line)
+    while j < n:
+        ch = line[j]
+        if ch == " ": ind += 1; c += 1; j += 1
+        elif ch == "\t": step = 4 - (c % 4); ind += step; c += step; j += 1
+        else: break
+    return ind, j, c
 
 
-def acted_marker(sha: str) -> str:
-    return f"<!-- {ACTED_PREFIX}:{sha} -->"
+def _consume_cols(line: str, i: int, col: int, extra: int, need: int) -> tuple[bool, int, int, int]:
+    if need <= 0: return True, i, col, extra
+    ci, ccol, cextra, got, n = i, col, extra, 0, len(line)
+    if cextra:
+        if cextra >= need: return True, ci, ccol + need, cextra - need
+        got, ccol, cextra = cextra, ccol + cextra, 0
+    while got < need and ci < n:
+        ch = line[ci]
+        if ch == " ": got += 1; ccol += 1; ci += 1
+        elif ch == "\t":
+            step = 4 - (ccol % 4)
+            if got + step >= need: return True, ci + 1, ccol + (need - got), (got + step) - need
+            got += step; ccol += step; ci += 1
+        else: return False, i, col, extra
+    return (True, ci, ccol, 0) if got >= need else (False, i, col, extra)
+
+
+def _try_bq(line: str, i: int, col: int, extra: int) -> tuple[bool, int, int, int]:
+    n = len(line)
+    if not extra and i < n and line[i] == ">":
+        j, c = i + 1, col + 1
+        if j < n and line[j] == " ": return True, j + 1, c + 1, 0
+        if j < n and line[j] == "\t": return True, j + 1, c + 1, 4 - (c % 4) - 1
+        return True, j, c, 0
+    ind, j, c = _cursor_indent(line, i, col, extra)
+    if ind > 3 or j >= n or line[j] != ">": return False, i, col, extra
+    c += 1; j += 1
+    if j < n and line[j] == " ": return True, j + 1, c + 1, 0
+    if j < n and line[j] == "\t": return True, j + 1, c + 1, 4 - (c % 4) - 1
+    return True, j, c, 0
+
+
+def _thematic_tail(line: str) -> tuple[str, int]:
+    end = len(line)
+    while end > 0 and line[end - 1] in " \t": end -= 1
+    if end == 0 or line[end - 1] not in "-*_": return "", end
+    ch, k = line[end - 1], end - 1
+    while k >= 0 and line[k] in (ch, " ", "\t"): k -= 1
+    return ch, k + 1
+
+
+def _is_thematic_at(line: str, pos: int, tb_ch: str, tb_start: int) -> bool:
+    if not tb_ch or pos < tb_start or pos >= len(line) or line[pos] != tb_ch: return False
+    cnt, k, n = 0, pos, len(line)
+    while k < n:
+        if line[k] == tb_ch:
+            cnt += 1
+            if cnt >= 3: return True
+        k += 1
+    return False
+
+
+def _html_open(line: str, pos: int, *, in_para: bool) -> int:
+    if pos >= len(line) or line[pos] != "<": return 0
+    if _HTML1_OPEN_RE.match(line, pos): return 1
+    if line.startswith("<!--", pos): return 2
+    if line.startswith("<?", pos): return 3
+    if _HTML4_OPEN_RE.match(line, pos): return 4
+    if line.startswith("<![CDATA[", pos): return 5
+    if _HTML6_OPEN_RE.match(line, pos): return 6
+    return 7 if (not in_para and _HTML7_OPEN_RE.fullmatch(line, pos) and not _HTML1_OPEN_TAG_RE.match(line, pos)) else 0
+
+
+def _html_ends(htype: int, line: str, pos: int) -> bool:
+    if htype == 1: return _HTML1_END_RE.search(line, pos) is not None
+    if htype == 2: return line.find("-->", pos) != -1
+    if htype == 3: return line.find("?>", pos) != -1
+    if htype == 4: return line.find(">", pos) != -1
+    return htype == 5 and line.find("]]>", pos) != -1
+
+
+def _try_list(
+    line: str, i: int, col: int, extra: int, *, in_para: bool, sibling_delim: str, tb_ch: str, tb_start: int,
+) -> tuple[int, str, int, int, int, bool] | None:
+    n = len(line)
+    if not extra and i < n and line[i] in "-+*":
+        ch = line[i]
+        if i + 2 < n and line[i + 1] == " " and line[i + 2] not in " \t":
+            if tb_ch != ch or not _is_thematic_at(line, i, tb_ch, tb_start):
+                return 2, ch, i + 2, col + 2, 0, False
+    ind, j, c = _cursor_indent(line, i, col, extra)
+    if ind > 3 or j >= n or _is_thematic_at(line, j, tb_ch, tb_start): return None
+    m = _LIST_MARKER_RE.match(line, j)
+    if not m: return None
+    bullet, digits, delim = m.group(1), m.group(2), m.group(1) or m.group(3)
+    mlen = 1 if bullet is not None else len(digits) + 1
+    after_pos, after_col = j + mlen, c + mlen
+    ws_cols, p, c_ws = _cursor_indent(line, after_pos, after_col, 0)
+    is_empty = p >= n
+    if in_para and not sibling_delim and (is_empty or (digits is not None and int(digits) != 1)): return None
+    if is_empty: return ind + mlen + 1, delim, n, after_col + 1, 0, True
+    if ws_cols <= 4: return ind + mlen + ws_cols, delim, p, c_ws, 0, False
+    _, ni, ncol, nextra = _consume_cols(line, after_pos, after_col, 0, 1)
+    return ind + mlen + 1, delim, ni, ncol, nextra, False
+
+
+def _fence_open(line: str, pos: int) -> tuple[str, int] | None:
+    fm = _FENCE_OPEN_RE.match(line, pos)
+    return (fm.group(1)[0], len(fm.group(1))) if (fm and (fm.group(1)[0] == "~" or "`" not in fm.group(2))) else None
+
+
+_BQ_FRAME = ("bq", 0, ">")
+_BULLET_FRAMES = {"-": ("li", 2, "-"), "+": ("li", 2, "+"), "*": ("li", 2, "*")}
+
+
+class _ContainerStack:
+    def __init__(self) -> None:
+        self.frames: list[tuple[str, int, str]] = []
+        self._segs: list[list[Any]] = []
+
+    def push_bq(self, count: int = 1) -> None:
+        idx = len(self.frames)
+        if count == 1: self.frames.append(_BQ_FRAME)
+        else: self.frames.extend([_BQ_FRAME] * count)
+        if self._segs and self._segs[-1][0] == "bq": self._segs[-1][2] += count
+        else: self._segs.append(["bq", idx, count])
+
+    def push_li(self, width: int, delim: str) -> None:
+        idx = len(self.frames); self.frames.append(("li", width, delim))
+        if self._segs and self._segs[-1][0] == "li": cum = self._segs[-1][2]; cum.append(cum[-1] + width)
+        else: self._segs.append(["li", idx, [width]])
+
+    def push_li_bullets(self, delims: str) -> None:
+        idx, cnt, ch0 = len(self.frames), len(delims), delims[0]
+        if delims.count(ch0) == cnt: self.frames.extend([_BULLET_FRAMES[ch0]] * cnt)
+        else: self.frames.extend(map(_BULLET_FRAMES.__getitem__, delims))
+        if self._segs and self._segs[-1][0] == "li":
+            cum = self._segs[-1][2]; base = cum[-1]
+            cum.extend(range(base + 2, base + 2 * cnt + 1, 2))
+        else: self._segs.append(["li", idx, list(range(2, 2 * cnt + 1, 2))])
+
+    def trim(self, depth: int) -> None:
+        if depth >= len(self.frames): return
+        del self.frames[depth:]
+        while self._segs:
+            seg = self._segs[-1]
+            if seg[1] >= depth: self._segs.pop()
+            elif seg[0] == "bq" and seg[1] + seg[2] > depth: seg[2] = depth - seg[1]; break
+            elif seg[0] == "li" and seg[1] + len(seg[2]) > depth: del seg[2][depth - seg[1]:]; break
+            else: break
+
+    def match(self, line: str) -> tuple[int, int, int, int, bool]:
+        i, col, extra, matched, n = 0, 0, 0, 0, len(line)
+        for kind, _start, data in self._segs:
+            if kind == "bq":
+                got = 0
+                while got < data:
+                    if not extra and i + 1 < n and line[i] == ">":
+                        if line[i + 1] == ">":
+                            take = min(data - got, _BQ_RUN_RE.match(line, i).end() - i - 1)
+                            if take > 0: i += take; col += take; got += take; continue
+                        elif line[i + 1] == " ":
+                            take = min(data - got, (_BQ_SP_RUN_RE.match(line, i).end() - i) // 2 - 1)
+                            if take > 0: i += 2 * take; col += 2 * take; got += take; continue
+                    ok, i, col, extra = _try_bq(line, i, col, extra)
+                    if not ok: break
+                    got += 1
+                matched += got
+                if got < data: break
+            else:
+                avail, pos, _c = _cursor_indent(line, i, col, extra)
+                if pos >= n: matched += len(data); i, extra = n, 0; continue
+                cnt = bisect_right(data, avail)
+                if cnt > 0:
+                    ok, i, col, extra = _consume_cols(line, i, col, extra, data[cnt - 1])
+                    if ok: matched += cnt
+                if cnt < len(data): break
+        _ind, pos, _c = _cursor_indent(line, i, col, extra)
+        return matched, i, col, extra, (pos >= n)
 
 
 def parse_verdict(text: str | None) -> str | None:
-    if not text:
-        return None
-    matches = VERDICT_RE.findall(text)
-    return matches[-1] if matches else None
+    """Parse a terminal top-level CODEX-GATE verdict using CommonMark block structure."""
+    if not isinstance(text, str) or not text: return None
+    stack = _ContainerStack()
+    leaf: tuple[Any, ...] | None = None
+    last_verdict: str | None = None
+    empty_li = False
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        matched, i, col, extra, is_blank = stack.match(raw_line)
+        all_matched = matched == len(stack.frames)
+        ind, pos, _c = _cursor_indent(raw_line, i, col, extra)
+        if all_matched and leaf is not None:
+            kind = leaf[0]
+            if kind == "fence":
+                if not is_blank:
+                    last_verdict = None
+                    cm = _FENCE_CLOSE_RE.fullmatch(raw_line, pos) if ind <= 3 else None
+                    if cm and cm.group(1)[0] == leaf[1] and len(cm.group(1)) >= leaf[2]: leaf = None
+                continue
+            if kind == "html":
+                if leaf[1] in (6, 7) and is_blank: leaf = None; continue
+                if not is_blank: last_verdict = None
+                if leaf[1] <= 5 and _html_ends(leaf[1], raw_line, i): leaf = None
+                continue
+            if kind == "indented":
+                if is_blank: continue
+                if ind >= 4: last_verdict = None; continue
+                leaf = None
+        if is_blank:
+            if not all_matched: stack.trim(matched); leaf = None; empty_li = False
+            elif leaf == ("para",): leaf = None
+            if empty_li and stack.frames and stack.frames[-1][0] == "li":
+                stack.trim(len(stack.frames) - 1); empty_li = False
+            continue
+        empty_li = False
+        tb_ch, tb_start = _thematic_tail(raw_line)
+        sibling_delim = stack.frames[matched][2] if (not all_matched and stack.frames[matched][0] == "li") else ""
+        if not all_matched and leaf == ("para",):
+            interrupts = ind <= 3 and (
+                raw_line[pos] == ">" or _is_thematic_at(raw_line, pos, tb_ch, tb_start)
+                or _ATX_HEADING_RE.match(raw_line, pos) is not None
+                or bool(_html_open(raw_line, pos, in_para=True)) or _fence_open(raw_line, pos) is not None
+                or _try_list(raw_line, i, col, extra, in_para=True, sibling_delim=sibling_delim,
+                             tb_ch=tb_ch, tb_start=tb_start) is not None
+            )
+            if not interrupts: last_verdict = None; continue
+        if not all_matched: stack.trim(matched); leaf = None
+        cur_sib = sibling_delim
+        n_line = len(raw_line)
+        while True:
+            if not extra and i + 1 < n_line and raw_line[i] == ">":
+                if raw_line[i + 1] == ">":
+                    k = _BQ_RUN_RE.match(raw_line, i).end() - i - 1
+                    if k > 0: leaf = None; stack.push_bq(k); i += k; col += k; cur_sib = ""; continue
+                elif raw_line[i + 1] == " ":
+                    k = (_BQ_SP_RUN_RE.match(raw_line, i).end() - i) // 2 - 1
+                    if k > 0: leaf = None; stack.push_bq(k); i += 2 * k; col += 2 * k; cur_sib = ""; continue
+            ok_bq, bi, bcol, bextra = _try_bq(raw_line, i, col, extra)
+            if ok_bq:
+                leaf = None; stack.push_bq(); i, col, extra, cur_sib = bi, bcol, bextra, ""; continue
+            if not extra and not tb_ch and i + 2 < n_line and raw_line[i] in "-+*" and raw_line[i + 1] == " ":
+                bm = _BULLET_RUN_RE.match(raw_line, i)
+                end_b = bm.end() if bm else i
+                k = (end_b - i) // 2 - (1 if (end_b >= n_line or raw_line[end_b] in " \t") else 0)
+                if k > 1:
+                    leaf = None; stack.push_li_bullets(raw_line[i:i + 2 * k:2])
+                    i += 2 * k; col += 2 * k; cur_sib = ""; continue
+            lm = _try_list(raw_line, i, col, extra, in_para=(leaf == ("para",)), sibling_delim=cur_sib,
+                           tb_ch=tb_ch, tb_start=tb_start)
+            if lm is None: break
+            width, delim, i, col, extra, li_empty = lm
+            leaf = None; stack.push_li(width, delim); cur_sib = ""
+            if li_empty: empty_li = True; break
+        ind, pos, _c = _cursor_indent(raw_line, i, col, extra)
+        if pos >= len(raw_line): leaf, last_verdict = None, None; continue
+        if ind >= 4 and leaf != ("para",): leaf, last_verdict = ("indented",), None; continue
+        if ind <= 3:
+            if ((leaf == ("para",) and _SETEXT_RE.fullmatch(raw_line, pos))
+                    or _is_thematic_at(raw_line, pos, tb_ch, tb_start)
+                    or _ATX_HEADING_RE.match(raw_line, pos)):
+                leaf, last_verdict = None, None; continue
+            if htype := _html_open(raw_line, pos, in_para=(leaf == ("para",))):
+                leaf = None if (htype <= 5 and _html_ends(htype, raw_line, pos)) else ("html", htype)
+                last_verdict = None; continue
+            if fo := _fence_open(raw_line, pos):
+                leaf, last_verdict = ("fence", fo[0], fo[1]), None; continue
+        leaf = ("para",)
+        vm = VERDICT_RE.fullmatch(raw_line) if not stack.frames else None
+        last_verdict = vm.group(1) if vm else None
+    return last_verdict
 
 
 def bodies_have(marker: str, bodies: list[str]) -> bool:
@@ -108,23 +366,14 @@ def bodies_have(marker: str, bodies: list[str]) -> bool:
 
 
 def admit_resolve_pr(event_name: str, event: dict[str, Any]) -> bool:
-    """Mirror of the claude.yml resolve-pr job-level `if:`.
-
-    Skipped events must not allocate a runner. Allow only human @claude comments.
-    Reviews and dispatches never start the fixer (the Devin path was removed, CSL-645).
-    """
+    """Mirror of claude.yml resolve-pr job-level `if:` (only human @claude comments)."""
     sender = event.get("sender") or {}
-    if event_name in MENTION_EVENTS:
-        if event_name == "issue_comment" and not (event.get("issue") or {}).get("pull_request"):
-            return False
-        if is_bot_type(sender.get("type")):
-            return False
-        comment = event.get("comment") or {}
-        user = comment.get("user") or {}
-        if is_bot_type(user.get("type")):
-            return False
-        return "@claude" in (comment.get("body") or "")
-    return False
+    if event_name not in MENTION_EVENTS: return False
+    if event_name == "issue_comment" and not (event.get("issue") or {}).get("pull_request"): return False
+    if is_bot_type(sender.get("type")): return False
+    comment = event.get("comment") or {}
+    if is_bot_type((comment.get("user") or {}).get("type")): return False
+    return "@claude" in (comment.get("body") or "")
 
 
 def request_comment_body(sha: str) -> str:
@@ -144,48 +393,31 @@ def request_comment_body(sha: str) -> str:
 
 def acted_comment_body(sha: str, verdict: str, extra: str = "") -> str:
     line = extra.strip()
-    suffix = f"\n{line}\n" if line else "\n"
-    return f"{acted_marker(sha)}\nCodex gate acted: {verdict}.{suffix}"
+    return f"{acted_marker(sha)}\nCodex gate acted: {verdict}." + (f"\n{line}\n" if line else "\n")
 
 
 def has_terminal_action(sha: str, comments: list[str]) -> bool:
     """Only MEDIATE is terminal; READY is reconciled against live state."""
-    return any(
-        body.startswith(acted_comment_body(sha, verdict).rstrip("\n"))
-        for body in comments
-        for verdict in ("MEDIATE",)
-    )
+    prefix = acted_comment_body(sha, "MEDIATE").rstrip("\n")
+    return any(body.startswith(prefix) for body in comments)
 
 
 def sha_has_verdict(reviews: list[dict[str, Any]], sha: str) -> bool:
     want = safe_head_sha(sha)
-    if not want:
-        return False
+    if not want: return False
     for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        if not is_codex_reviewer(review.get("user")):
-            continue
-        if safe_head_sha(review.get("commit_id")) != want:
-            continue
-        if parse_verdict(review.get("body")) in {"READY", "MEDIATE"}:
+        if (isinstance(review, dict) and is_codex_reviewer(review.get("user"))
+                and safe_head_sha(review.get("commit_id")) == want
+                and parse_verdict(review.get("body")) in {"READY", "MEDIATE"}):
             return True
     return False
 
 
 def decide_request(
-    *,
-    pat: str,
-    same_repo: bool,
-    draft: bool,
-    sha: str,
-    comments: list[str],
-    reviews: list[dict[str, Any]],
+    *, pat: str, same_repo: bool, draft: bool, sha: str, comments: list[str], reviews: list[dict[str, Any]],
 ) -> dict[str, str]:
-    if not (pat or "").strip():
-        return {"action": "skip-pat", "proceed": "false"}
-    if not same_repo or draft or not safe_head_sha(sha):
-        return {"action": "skip", "proceed": "false"}
+    if not (pat or "").strip(): return {"action": "skip-pat", "proceed": "false"}
+    if not same_repo or draft or not safe_head_sha(sha): return {"action": "skip", "proceed": "false"}
     if bodies_have(gate_marker(sha), comments):
         if sha_has_verdict(reviews, sha) or has_terminal_action(sha, comments):
             return {"action": "already-verdict", "proceed": "false"}
@@ -194,25 +426,16 @@ def decide_request(
 
 
 def decide_verdict(
-    *,
-    login: str | None,
-    body: str | None,
-    sha: str,
-    comments: list[str],
-    user: dict[str, Any] | None = None,
+    *, login: str | None, body: str | None, sha: str, comments: list[str], user: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     # The REST/webhook user object (type/id) is authoritative when supplied.
-    if not is_codex_reviewer(user if user is not None else {"login": login}):
-        return {"action": "skip", "verdict": ""}
-    if not safe_head_sha(sha):
+    if not is_codex_reviewer(user if user is not None else {"login": login}) or not safe_head_sha(sha):
         return {"action": "skip", "verdict": ""}
     verdict = parse_verdict(body)
-    if verdict == "FIX":
-        return {"action": "ignored-fix", "verdict": "FIX"}
+    if verdict == "FIX": return {"action": "ignored-fix", "verdict": "FIX"}
     if verdict == "MEDIATE" and has_terminal_action(sha, comments):
         return {"action": "already-acted", "verdict": verdict or ""}
-    if verdict is None:
-        return {"action": "no-verdict", "verdict": ""}
+    if verdict is None: return {"action": "no-verdict", "verdict": ""}
     return {"action": verdict.lower(), "verdict": verdict}
 
 
@@ -224,12 +447,7 @@ def _token_env(token: str) -> dict[str, str]:
 
 def _gh(args: list[str], token: str, input_text: str | None = None) -> str:
     result = subprocess.run(
-        ["gh", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_token_env(token),
-        input=input_text,
+        ["gh", *args], check=False, capture_output=True, text=True, env=_token_env(token), input=input_text,
     )
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, ["gh", *args], stderr=result.stderr)
@@ -241,10 +459,7 @@ class ListingError(ValueError):
 
 
 def _retry_listing(
-    fn: Callable[[], Any],
-    *,
-    attempts: int = LISTING_ATTEMPTS,
-    sleep: Callable[[float], None] = time.sleep,
+    fn: Callable[[], Any], *, attempts: int = LISTING_ATTEMPTS, sleep: Callable[[float], None] = time.sleep,
 ) -> Any:
     """Retry transient gh failures. Do not retry ListingError (malformed history)."""
     last: BaseException | None = None
@@ -269,22 +484,14 @@ def _parse_json_list(raw: str) -> list[Any]:
     if not text.strip():
         return []
     items: list[Any] = []
-    decoder = json.JSONDecoder()
-    idx = 0
-    length = len(text)
+    decoder, idx, length = json.JSONDecoder(), 0, len(text)
     while idx < length:
-        while idx < length and text[idx].isspace():
-            idx += 1
-        if idx >= length:
-            break
-        try:
-            data, end = decoder.raw_decode(text, idx)
-        except json.JSONDecodeError as exc:
-            raise ListingError("malformed JSON listing") from exc
-        if not isinstance(data, list):
-            raise ListingError("listing is not a JSON array")
+        while idx < length and text[idx].isspace(): idx += 1
+        if idx >= length: break
+        try: data, idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError as exc: raise ListingError("malformed JSON listing") from exc
+        if not isinstance(data, list): raise ListingError("listing is not a JSON array")
         items.extend(data)
-        idx = end
     return items
 
 
@@ -338,40 +545,22 @@ def list_reviews(repo: str, number: str, token: str, gh: GhCall = _gh) -> list[d
 
 
 def post_comment(repo: str, number: str, body: str, token: str, gh: GhCall = _gh) -> None:
-    gh(
-        ["api", f"repos/{repo}/issues/{number}/comments", "--input", "-"],
-        token,
-        json.dumps({"body": body}),
-    )
+    gh(["api", f"repos/{repo}/issues/{number}/comments", "--input", "-"], token, json.dumps({"body": body}))
 
 
 def add_label(repo: str, number: str, label: str, token: str, gh: GhCall = _gh) -> None:
-    gh(
-        ["api", "--method", "POST", f"repos/{repo}/issues/{number}/labels", "--input", "-"],
-        token,
-        json.dumps({"labels": [label]}),
-    )
+    gh(["api", "--method", "POST", f"repos/{repo}/issues/{number}/labels", "--input", "-"], token, json.dumps({"labels": [label]}))
 
 
 def dispatch_workflow(
-    repo: str,
-    workflow: str,
-    ref: str,
-    fields: dict[str, str],
-    token: str,
-    gh: GhCall = _gh,
+    repo: str, workflow: str, ref: str, fields: dict[str, str], token: str, gh: GhCall = _gh,
 ) -> bool:
     branch = safe_ref(ref)
-    if not branch:
-        return False
+    if not branch: return False
     args = ["workflow", "run", workflow, "--repo", repo, "--ref", branch]
-    for key, value in fields.items():
-        args.extend(["-f", f"{key}={value}"])
-    try:
-        gh(args, token)
-        return True
-    except (OSError, subprocess.CalledProcessError):
-        return False
+    for key, value in fields.items(): args.extend(["-f", f"{key}={value}"])
+    try: gh(args, token); return True
+    except (OSError, subprocess.CalledProcessError): return False
 
 
 def emit(decision: dict[str, str]) -> None:
@@ -380,8 +569,7 @@ def emit(decision: dict[str, str]) -> None:
         line = f"{key}={value}"
         print(line, flush=True)
         if dest:
-            with open(dest, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            with open(dest, "a", encoding="utf-8") as handle: handle.write(line + "\n")
 
 
 def _head_repo(pr: dict[str, Any]) -> str:
@@ -389,47 +577,27 @@ def _head_repo(pr: dict[str, Any]) -> str:
 
 
 def _load_event(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
-    if not isinstance(data, dict):
-        raise ValueError("event JSON must be an object")
+    with open(path, encoding="utf-8") as handle: data = json.load(handle)
+    if not isinstance(data, dict): raise ValueError("event JSON must be an object")
     return data
 
 
 def run_request(
-    event: dict[str, Any],
-    repo: str,
-    pat: str,
-    read_token: str,
-    *,
-    gh: GhCall = _gh,
+    event: dict[str, Any], repo: str, pat: str, read_token: str, *, gh: GhCall = _gh,
 ) -> dict[str, str]:
     pr = event.get("pull_request") or {}
-    number = safe_pr_number(pr.get("number"))
-    sha = safe_head_sha((pr.get("head") or {}).get("sha"))
-    same_repo = _head_repo(pr) == repo
-    draft = bool(pr.get("draft"))
-    comments: list[str] = []
-    reviews: list[dict[str, Any]] = []
+    number, sha = safe_pr_number(pr.get("number")), safe_head_sha((pr.get("head") or {}).get("sha"))
+    same_repo, draft = _head_repo(pr) == repo, bool(pr.get("draft"))
+    comments, reviews = [], []
     if number and read_token:
         try:
-            comments = _retry_listing(
-                lambda: list_comment_bodies(repo, number, read_token, gh=gh)
-            )
+            comments = _retry_listing(lambda: list_comment_bodies(repo, number, read_token, gh=gh))
             reviews = _retry_listing(lambda: list_reviews(repo, number, read_token, gh=gh))
         except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ListingError, ValueError):
             notice("failed to list PR comments/reviews; skipping (no failure)")
             out = {"proceed": "false", "pr_number": number, "head_sha": sha, "action": "skip-listing"}
-            emit(out)
-            return out
-    decision = decide_request(
-        pat=pat,
-        same_repo=same_repo,
-        draft=draft,
-        sha=sha,
-        comments=comments,
-        reviews=reviews,
-    )
+            emit(out); return out
+    decision = decide_request(pat=pat, same_repo=same_repo, draft=draft, sha=sha, comments=comments, reviews=reviews)
     if decision["action"] == "skip-pat":
         notice("CODEX_TRIGGER_PAT is missing; skipping Codex gate (no failure)")
     elif decision["action"] == "post" and pat and number:
@@ -441,25 +609,13 @@ def run_request(
             decision = {"action": "skip", "proceed": "false"}
     elif decision["action"] == "already":
         log(f"codex-gate marker already present for {sha[:12]}")
-    out = {
-        "proceed": decision["proceed"],
-        "pr_number": number,
-        "head_sha": sha,
-        "action": decision["action"],
-    }
-    emit(out)
-    return out
+    out = {"proceed": decision["proceed"], "pr_number": number, "head_sha": sha, "action": decision["action"]}
+    emit(out); return out
 
 
 def run_verdict(
-    event: dict[str, Any],
-    repo: str,
-    pat: str,
-    read_token: str,
-    default_branch: str,
-    *,
-    gh: GhCall = _gh,
-    day: str | None = None,
+    event: dict[str, Any], repo: str, pat: str, read_token: str, default_branch: str,
+    *, gh: GhCall = _gh, day: str | None = None,
 ) -> dict[str, str]:
     review = event.get("review") or {}
     pr = event.get("pull_request") or {}
@@ -506,13 +662,7 @@ def run_verdict(
             notice("failed to list PR comments; skipping verdict (no failure)")
             emit({"action": "skip-listing", "pr_number": number, "head_sha": sha})
             return {"action": "skip-listing", "verdict": ""}
-    decision = decide_verdict(
-        login=login,
-        body=review.get("body"),
-        sha=sha,
-        comments=comments,
-        user=reviewer,
-    )
+    decision = decide_verdict(login=login, body=review.get("body"), sha=sha, comments=comments, user=reviewer)
     action = decision["action"]
     if action in {"skip", "already-acted", "no-verdict", "ignored-fix"}:
         emit({"action": action, "pr_number": number, "head_sha": sha, "verdict": decision["verdict"]})
@@ -600,19 +750,8 @@ def run_verdict(
             post_comment(repo, number, acted_comment_body(sha, "MEDIATE"), pat, gh=gh)
         except (OSError, subprocess.CalledProcessError):
             notice("failed to post MEDIATE marker")
-        ok = dispatch_workflow(
-            repo,
-            MEDIATE_WORKFLOW,
-            default_branch,
-            {"pr_number": number},
-            pat,
-            gh=gh,
-        )
-        if not ok:
-            notice(
-                f"{MEDIATE_WORKFLOW} dispatch failed; "
-                "stuck-thread-watch may not be on the default branch yet"
-            )
+        if not dispatch_workflow(repo, MEDIATE_WORKFLOW, default_branch, {"pr_number": number}, pat, gh=gh):
+            notice(f"{MEDIATE_WORKFLOW} dispatch failed; stuck-thread-watch may not be on the default branch yet")
         else:
             log(f"handed PR #{number} to {MEDIATE_WORKFLOW}")
     emit({"action": action, "pr_number": number, "head_sha": sha, "verdict": decision["verdict"]})
@@ -620,15 +759,8 @@ def run_verdict(
 
 
 def run_fallback(
-    repo: str,
-    number: str,
-    sha: str,
-    pat: str,
-    read_token: str,
-    default_branch: str,
-    *,
-    gh: GhCall = _gh,
-    day: str | None = None,
+    repo: str, number: str, sha: str, pat: str, read_token: str, default_branch: str,
+    *, gh: GhCall = _gh, day: str | None = None,
 ) -> dict[str, str]:
     # Compatibility for a pre-rollout queued workflow: no reads, writes or dispatch.
     out = {"action": "ignored-fallback"}
@@ -642,38 +774,18 @@ def main(argv: list[str] | None = None) -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
     pat = (os.environ.get("CODEX_TRIGGER_PAT") or "").strip()
-    read_token = (
-        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or pat
-    ).strip()
+    read_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or pat).strip()
     default_branch = safe_ref(os.environ.get("DEFAULT_BRANCH") or "master") or "master"
-    if mode not in {"request", "verdict", "fallback"}:
-        emit({"action": "skip", "proceed": "false"})
-        return 0
-    if not repo:
-        emit({"action": "skip", "proceed": "false"})
-        return 0
+    if mode not in {"request", "verdict", "fallback"} or not repo or (mode != "fallback" and not event_path):
+        emit({"action": "skip", "proceed": "false"}); return 0
     if mode == "fallback":
-        run_fallback(
-            repo,
-            os.environ.get("PR_NUMBER", ""),
-            os.environ.get("HEAD_SHA", ""),
-            pat,
-            read_token,
-            default_branch,
-        )
+        run_fallback(repo, os.environ.get("PR_NUMBER", ""), os.environ.get("HEAD_SHA", ""), pat, read_token, default_branch)
         return 0
-    if not event_path:
-        emit({"action": "skip", "proceed": "false"})
-        return 0
-    try:
-        event = _load_event(event_path)
+    try: event = _load_event(event_path)
     except (OSError, ValueError, json.JSONDecodeError):
-        emit({"action": "skip", "proceed": "false"})
-        return 0
-    if mode == "request":
-        run_request(event, repo, pat, read_token)
-        return 0
-    run_verdict(event, repo, pat, read_token, default_branch)
+        emit({"action": "skip", "proceed": "false"}); return 0
+    if mode == "request": run_request(event, repo, pat, read_token)
+    else: run_verdict(event, repo, pat, read_token, default_branch)
     return 0
 
 

@@ -41,8 +41,7 @@ MIN_GOOD = MIN_BAD = 3
 MAX_JSON_BYTES = 16 * 1024 * 1024
 _RULE_LOCK = threading.RLock()
 _MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
-_POSIX_DIR_FD = (os.name != "nt" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
-                 and os.open in getattr(os, "supports_dir_fd", ()))
+_POSIX_DIR_FD = os.name != "nt" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in getattr(os, "supports_dir_fd", ())
 _WIN_FINAL = None
 if os.name == "nt":
     import ctypes as _ctypes
@@ -210,22 +209,28 @@ def _check_json_syntax(path: Path, raw: bytes) -> Any:
                       parse_constant=lambda n: (_ for _ in ()).throw(ConformanceError(f"{path}: {n} is not JSON")),
                       parse_float=finite_float)
 
+def _is_stdlib_read_text(fn: Any) -> bool:
+    return (type(fn) is type(_is_link) and not hasattr(fn, "__wrapped__") and getattr(fn, "__qualname__", None) == "Path.read_text"
+            and {getattr(fn, "__module__", None), fn.__globals__.get("__name__")} <= {"pathlib", "pathlib._local"})
+
 def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON_BYTES) -> Any:
-    path = Path(path)
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
-        raise ConformanceError(f"{path}: invalid max_bytes")
+    path = path if issubclass(type(path), Path) else Path(path)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0: raise ConformanceError(f"{path}: invalid max_bytes")
     root_path, rel = (Path(root), None) if root is not None else (None, None)
     if root_path is not None:
         rel = _rel_under(path, root_path)
         if not rel.parts: raise ConformanceError(f"{path}: not a regular file")
         path = root_path.joinpath(*rel.parts) if (_POSIX_DIR_FD or _WIN_FINAL is not None) else _check_under(path, root_path)
-    elif _is_link(path):
-        raise ConformanceError(f"{path}: symlink or junction is not allowed")
-    norm = lambda p: os.path.normcase(os.path.normpath(_win_strip(p)))
-    expected_base = norm(os.path.realpath(root_path if root_path is not None else path.parent)) if _WIN_FINAL is not None else None
-    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    elif _is_link(path): raise ConformanceError(f"{path}: symlink or junction is not allowed")
     try:
+        if root_path is None and not (_is_stdlib_read_text(Path.read_text) and _is_stdlib_read_text(getattr(type(path), "read_text", None))):
+            text = path.read_text(encoding="utf-8")
+            if not isinstance(text, str): raise ConformanceError(f"{path}: cannot read JSON (TypeError)")
+            if len(text) > max_bytes or len(raw := text.encode("utf-8")) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
+            return _check_json_syntax(path, raw)
+        norm = lambda p: os.path.normcase(os.path.normpath(_win_strip(p)))
+        expected_base = norm(os.path.realpath(root_path if root_path is not None else path.parent)) if _WIN_FINAL is not None else None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = _open_contained(root_path, rel, flags) if (root_path is not None and _POSIX_DIR_FD) else os.open(path, flags)
         try:
             st = os.fstat(fd)
@@ -239,15 +244,13 @@ def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON
                 elif final != norm(os.path.join(expected_base, path.name)):
                     raise ConformanceError(f"{path}: symlink or junction is not allowed")
                 lst = os.lstat(path)
-                if _stat_is_link(lst) or not os.path.samestat(st, lst):
-                    raise ConformanceError(f"{path}: file changed during open")
+                if _stat_is_link(lst) or not os.path.samestat(st, lst): raise ConformanceError(f"{path}: file changed during open")
             if st.st_size > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
             chunks, total = [], 0
             while chunk := os.read(fd, min(65536, max_bytes - total + 1)):
                 if (total := total + len(chunk)) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
                 chunks.append(chunk)
-        finally:
-            os.close(fd)
+        finally: os.close(fd)
         return _check_json_syntax(path, b"".join(chunks))
     except ConformanceError: raise
     except RecursionError: raise ConformanceError(f"{path}: JSON nesting too deep") from None

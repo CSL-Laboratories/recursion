@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import io
 import json
 import os
@@ -103,19 +104,9 @@ class PathContainmentTest(unittest.TestCase):
         base = self._tempdir()
         folder = _minimal_schema_folder(base)
         unsafe = [
-            "../secret.json",
-            "good/../../secret.json",
-            "/etc/passwd",
-            "good\\item.v1\\h01-ok.json",
-            "C:/Windows/win.ini",
-            "C:secret.json",
-            "good/item.v1/h01-ok.json:ads",
-            "good/./item.v1/h01-ok.json",
-            "good//item.v1/h01-ok.json",
-            "good/item.v1/h01-ok.json\x00",
-            "good/",
-            "good",
-            "",
+            "../secret.json", "good/../../secret.json", "/etc/passwd", "good\\item.v1\\h01-ok.json",
+            "C:/Windows/win.ini", "C:secret.json", "good/item.v1/h01-ok.json:ads", "good/./item.v1/h01-ok.json",
+            "good//item.v1/h01-ok.json", "good/item.v1/h01-ok.json\x00", "good/", "good", "",
         ]
         for rel in unsafe:
             with self.subTest(file=rel):
@@ -139,17 +130,9 @@ class PathContainmentTest(unittest.TestCase):
         base = self._tempdir()
         folder = _minimal_schema_folder(base)
         unsafe = [
-            "../secret.json",
-            "call.profile/../../secret.json",
-            "/etc/passwd",
-            "call.profile\\v01.json",
-            "C:/evil.json",
-            "C:evil.json",
-            "call.profile/v01.json:ads",
-            "call.profile/./v01.json",
-            "call.profile//v01.json",
-            "call.profile/v01.json\x00",
-            "call.profile/",
+            "../secret.json", "call.profile/../../secret.json", "/etc/passwd", "call.profile\\v01.json",
+            "C:/evil.json", "C:evil.json", "call.profile/v01.json:ads", "call.profile/./v01.json",
+            "call.profile//v01.json", "call.profile/v01.json\x00", "call.profile/",
         ]
         for rel in unsafe:
             with self.subTest(vector=rel):
@@ -374,43 +357,62 @@ class ReadJsonHardeningTest(unittest.TestCase):
 
     def test_read_json_rejects_non_regular_escapes_and_bad_json(self):
         root = self._tempdir()
-        sub = root / "sub"
+        sub, outside = root / "sub", root / "outside.json"
         sub.mkdir()
-        outside = root / "outside.json"
         outside.write_text('{"ok": true}', encoding="utf-8")
-
-        with self.assertRaises(client.ConformanceError):
-            client.read_json(sub)
-        with self.assertRaises(client.ConformanceError):
-            client.read_json(outside, root=sub)
-        with self.assertRaises(client.ConformanceError):
-            client.read_json(sub / ".." / "outside.json", root=sub)
-        with self.assertRaises(client.ConformanceError):
-            client.read_json(Path(str(root) + "\x00bad"))
-
-        for name, raw in (
-            ("dup.json", b'{"a": 1, "a": 2}'),
-            ("nan.json", b'{"a": NaN}'),
-            ("inf.json", b'{"a": Infinity}'),
-            ("ovf.json", b'{"a": 1e500}'),
-            ("badutf8.json", b"\xff\xfe"),
-        ):
+        for target, root_arg in ((sub, None), (outside, sub), (sub / ".." / "outside.json", sub), (Path(str(root) + "\x00bad"), None)):
+            with self.assertRaises(client.ConformanceError):
+                client.read_json(target, root=root_arg)
+        for name, raw in (("dup.json", b'{"a": 1, "a": 2}'), ("nan.json", b'{"a": NaN}'),
+                          ("inf.json", b'{"a": Infinity}'), ("ovf.json", b'{"a": 1e500}'), ("badutf8.json", b"\xff\xfe")):
             p = sub / name
             p.write_bytes(raw)
-            with self.subTest(case=name):
-                with self.assertRaises(client.ConformanceError):
-                    client.read_json(p, root=sub)
-
+            with self.subTest(case=name), self.assertRaises(client.ConformanceError):
+                client.read_json(p, root=sub)
         if hasattr(os, "mkfifo"):
             fifo = sub / "pipe.json"
             os.mkfifo(fifo)
             with self.assertRaises(client.ConformanceError):
                 client.read_json(fifo, root=sub)
-
         ok_file = _write_json(sub / "ok.json", {"ok": True})
-        with mock.patch("os.lstat", side_effect=PermissionError("denied")):
+        with mock.patch("os.lstat", side_effect=PermissionError("denied")), self.assertRaises(client.ConformanceError):
+            client.read_json(ok_file, root=sub)
+
+    def test_read_json_honors_patched_read_text_only_without_root(self):
+        root = self._tempdir()
+        real = _write_json(root / "real.json", {"disk": True})
+        with mock.patch.object(Path, "read_text", return_value='{"mocked": 1}') as m:
+            self.assertEqual(client.read_json(Path("missing.json")), {"mocked": 1})
+            self.assertEqual(client.read_json(real, root=root), {"disk": True})
+            with self.assertRaisesRegex(client.ConformanceError, "exceeds 4 bytes"):
+                client.read_json(Path("missing.json"), max_bytes=4)
+        self.assertEqual(m.call_count, 2)
+        with mock.patch.object(Path, "read_text", return_value='"' + chr(0x20AC) + '"') as m, self.assertRaisesRegex(client.ConformanceError, "exceeds 4 bytes"):
+            client.read_json(Path("missing.json"), max_bytes=4)
+        m.assert_called_once()
+        with mock.patch.object(Path, "read_text", side_effect=OSError("secret-detail")) as m, self.assertRaisesRegex(client.ConformanceError, r"cannot read JSON \(OSError\)") as caught:
+            client.read_json(Path("missing.json"))
+        m.assert_called_once()
+        self.assertNotIn("secret-detail", str(caught.exception))
+        with mock.patch.object(Path, "read_text", return_value=123) as m, self.assertRaisesRegex(client.ConformanceError, r"cannot read JSON \(TypeError\)"):
+            client.read_json(Path("missing.json"))
+        m.assert_called_once()
+        # Import while Path.read_text is patched must still restore descriptor-bound reads once unpatched
+        spec = importlib.util.spec_from_file_location("wire_client_import_patch", CONFORMANCE / "wire_client.py")
+        reloaded = importlib.util.module_from_spec(spec)
+        with mock.patch.object(Path, "read_text", return_value='{"patched": 1}') as m:
+            spec.loader.exec_module(reloaded)
+            self.assertEqual(reloaded.read_json(Path("missing.json")), {"patched": 1})
+        m.assert_called_once()
+        with mock.patch("os.open", wraps=os.open) as mo, mock.patch("os.fstat", wraps=os.fstat) as mf:
+            self.assertEqual(reloaded.read_json(real), {"disk": True})
+        self.assertEqual((mo.call_count, mf.call_count), (1, 1))
+        with self.assertRaises(reloaded.ConformanceError):
+            reloaded.read_json(root)
+        # Non-genuine Path-spec mocks must raise ConformanceError (never AttributeError)
+        for root_arg in (None, root):
             with self.assertRaises(client.ConformanceError):
-                client.read_json(ok_file, root=sub)
+                client.read_json(mock.MagicMock(spec=Path), root=root_arg)
 
     def test_read_json_allows_link_above_root(self):
         base = self._tempdir()

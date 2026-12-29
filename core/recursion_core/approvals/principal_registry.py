@@ -14,9 +14,7 @@ from pathlib import Path
 from recursion_core.approvals.effect_card import (
     APPROVAL_SIGN_PREFIX, EffectCardError, _decode, _encode, _now, parse_strict_jcs,
 )
-from recursion_core.workspace._durable_io import (
-    DurableIOError, TaintLatch, _replace_once, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic,
-)
+from recursion_core.workspace._durable_io import TaintLatch, _replace_once, fsync_or_taint, locked_ledger, publish_ledger, replace_atomic
 _ORIG_REPLACE = replace_atomic
 from recursion_core.plugin_security import signing
 from recursion_core.plugin_security.errors import Refused
@@ -238,7 +236,7 @@ class PrincipalRegistry:
             self._latch.taint(err)
             raise
         except BaseException as err:
-            self._latch.taint(DurableIOError(f"rollback aborted: {type(err).__name__}", code="E_DIO_TAINTED_EIO"))
+            self._latch.taint(OSError(f"rollback aborted: {type(err).__name__}"))
             raise
 
     def _has_expired_locked(self, watermark) -> bool:

@@ -411,6 +411,29 @@ class PrincipalRegistryHardeningTests(unittest.TestCase):
             with self.assertRaises(principal_registry.PrincipalRegistryError):
                 _signoff(reg, "nonce-subsequent-2", issued=120, now=120)
 
+        # Branch C: BaseException interruption during rollback taints latch fail-closed.
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "replay.json"
+            reg = _new_registry(rp)
+            real_unlink = Path.unlink
+
+            def interrupt_unlink(self_path, missing_ok=False):
+                if self_path == rp:
+                    raise KeyboardInterrupt("interrupted during rollback")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=interrupt_unlink):
+                with self.assertRaises(KeyboardInterrupt):
+                    _signoff(reg, "nonce-rb-interrupt", issued=100, now=100,
+                             before_commit=lambda: (_ for _ in ()).throw(RuntimeError("cb abort")))
+            self.assertEqual(reg._latch.state, DioState.TAINTED_EIO)
+            self.assertIsInstance(reg._latch.taint_error, OSError)
+            with self.assertRaises(DurableIOError) as dio:
+                reg._latch.check_writable()
+            self.assertEqual(dio.exception.code, "E_DIO_TAINTED_EIO")
+            with self.assertRaises(principal_registry.PrincipalRegistryError):
+                _signoff(reg, "nonce-subsequent-3", issued=130, now=130)
+
     def test_nested_transactions_resolve_deferred_callbacks_against_originating_tx(self) -> None:
         outer_reg = _new_registry(None)
         inner_reg = _new_registry(None)

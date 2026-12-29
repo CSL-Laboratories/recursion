@@ -53,21 +53,66 @@ def _is_trace_hook(frame: object, next_frame: object) -> bool:
     return False
 
 
+def _find_release_call_offset(fn: object) -> int | None:
+    code = fn.__code__
+    # Line offsets inside _release_once: def(+0), handle(+1), if(+2), return(+3),
+    # release(+4), try(+5), release(handle)(+6).
+    call_line = code.co_firstlineno + 6
+    best_off = -1
+    best_span = -1
+    for idx, (lineno, end_lineno, col, end_col) in enumerate(code.co_positions()):
+        if lineno == call_line and end_lineno == call_line and col is not None and end_col is not None:
+            span = end_col - col
+            if span > best_span:
+                best_span = span
+                best_off = idx * 2
+    return best_off if best_off >= 0 else None
+
+
+def _release_call_offset() -> int:
+    global _RELEASE_CALL_OFFSET
+    offset = _RELEASE_CALL_OFFSET
+    if offset is not None:
+        return offset
+    import opcode
+
+    code = _release_once.__code__
+    call_line = code.co_firstlineno + 6
+    call_op = opcode.opmap["CALL"]
+    raw = code.co_code
+    for idx, pos in enumerate(code.co_positions()):
+        off = idx * 2
+        if pos[0] == call_line and raw[off] == call_op:
+            _RELEASE_CALL_OFFSET = off
+            return off
+    raise RuntimeError("release(handle) call offset not found")
+
+
 def _release_once(real: object, box: list[object | None]) -> None:
     handle = box[0]
     if handle is None:
         return
     release = real.release_handle
     try:
-        box[0] = (release(handle), None)[1]
+        release(handle)
+        box[0] = None
     except Exception:
         box[0] = None
         raise
     except BaseException as exc:
         tb = exc.__traceback__
-        if tb is not None and tb.tb_next is not None and not _is_trace_hook(tb.tb_frame, tb.tb_next.tb_frame):
-            box[0] = None
+        if tb is not None:
+            call_off = _release_call_offset()
+            if tb.tb_lasti > call_off or (
+                tb.tb_lasti == call_off
+                and tb.tb_next is not None
+                and not _is_trace_hook(tb.tb_frame, tb.tb_next.tb_frame)
+            ):
+                box[0] = None
         raise
+
+
+_RELEASE_CALL_OFFSET: int | None = _find_release_call_offset(_release_once)
 
 
 def _finalize_handle(mutex: threading.Lock, real: object, box: list[object | None]) -> None:

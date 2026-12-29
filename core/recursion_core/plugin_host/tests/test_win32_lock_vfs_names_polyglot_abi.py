@@ -5,6 +5,8 @@ import functools
 import gc
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -120,7 +122,6 @@ class Win32LockHardeningTests(unittest.TestCase):
         for bad in (1, 0, "yes", None):
             with self.assertRaises(TypeError):
                 win32_lock.UserLock(fake, auto_release=bad)  # type: ignore[arg-type]
-
         lock = win32_lock.UserLock(fake).acquire()
         self.assertEqual(len(fake.open_handles()), 1)
         del lock
@@ -137,56 +138,38 @@ class Win32LockHardeningTests(unittest.TestCase):
         self.assertIsNotNone(lock.path)
         del lock
         gc.collect()
-        self.assertEqual(len(fake.open_handles()), 0)
-
+        self.assertEqual(fake.open_handles(), [])
         second = win32_lock.UserLock(fake, auto_release=True).acquire()
         try:
             self.assertEqual(len(fake.open_handles()), 1)
         finally:
             second.release()
-        self.assertEqual(len(fake.open_handles()), 0)
+        self.assertEqual(fake.open_handles(), [])
 
     def test_explicit_release_detaches_finalizer_and_clears_metadata(self) -> None:
         fake = self._make_fake()
-        releases: list[object] = []
-        orig_release = fake.release_handle
-
-        def _spy_release(handle: object) -> None:
-            releases.append(handle)
-            orig_release(handle)
-
-        with mock.patch.object(fake, "release_handle", side_effect=_spy_release):
+        releases, orig_release = [], fake.release_handle
+        with mock.patch.object(fake, "release_handle", side_effect=lambda h: (releases.append(h), orig_release(h))):
             lock = win32_lock.UserLock(fake, auto_release=True).acquire()
             self.assertIsNotNone(lock.path)
-            self.assertIsNotNone(lock.state_path)
-            self.assertEqual(lock.owner, USER_SID)
+            self.assertEqual((lock.state_path is not None, lock.owner), (True, USER_SID))
             held_handle = lock._handle
             lock.release()
-            self.assertIsNone(lock.path)
-            self.assertIsNone(lock.state_path)
-            self.assertIsNone(lock.owner)
-            self.assertFalse(lock.state_repaired)
+            self.assertEqual((lock.path, lock.state_path, lock.owner, lock.state_repaired), (None, None, None, False))
             del lock
             gc.collect()
-
-        self.assertEqual(releases.count(held_handle), 1)
-        self.assertEqual(len(fake.open_handles()), 0)
+        self.assertEqual((releases.count(held_handle), fake.open_handles()), (1, []))
 
     def test_concurrent_release_and_auto_release_under_threads(self) -> None:
         fake = self._make_fake()
         lock = win32_lock.UserLock(fake, auto_release=True).acquire()
-        held_handle = lock._handle
-        releases: list[object] = []
-        orig_release = fake.release_handle
-        rec_lock = threading.Lock()
+        held_handle, releases, orig_release, rec_lock = lock._handle, [], fake.release_handle, threading.Lock()
+        barrier, errors = threading.Barrier(8), []
 
         def _spy_release(handle: object) -> None:
             with rec_lock:
                 releases.append(handle)
             orig_release(handle)
-
-        barrier = threading.Barrier(8)
-        errors: list[BaseException] = []
 
         def _worker() -> None:
             try:
@@ -204,10 +187,7 @@ class Win32LockHardeningTests(unittest.TestCase):
                 self.assertFalse(t.is_alive())
             del lock
             gc.collect()
-
-        self.assertEqual(errors, [])
-        self.assertEqual(releases.count(held_handle), 1)
-        self.assertEqual(len(fake.open_handles()), 0)
+        self.assertEqual((errors, releases.count(held_handle), fake.open_handles()), ([], 1, []))
 
     def test_interrupt_before_acquire_in_state_dir_releases_folder_once(self) -> None:
         fake = self._make_fake()
@@ -215,14 +195,13 @@ class Win32LockHardeningTests(unittest.TestCase):
         with mock.patch.object(lock1, "_acquire_in_state_dir", side_effect=KeyboardInterrupt("boom")):
             with self.assertRaises(KeyboardInterrupt):
                 lock1.acquire()
-        self.assertEqual(len(fake.open_handles()), 0)
-
+        self.assertEqual(fake.open_handles(), [])
         state, folder, _sid, repaired = open_state_dir_checked(fake)
         lock2 = win32_lock.UserLock(fake)
         with mock.patch.object(lock2, "_acquire_in_state_dir", side_effect=KeyboardInterrupt("boom")):
             with self.assertRaises(KeyboardInterrupt):
                 lock2.acquire_in_state_dir(fake, state, folder, state_repaired=repaired)
-        self.assertEqual(len(fake.open_handles()), 0)
+        self.assertEqual(fake.open_handles(), [])
 
     def test_interrupt_during_finalize_setup_leaves_no_handle_or_metadata(self) -> None:
         fake = self._make_fake()
@@ -409,36 +388,58 @@ class Win32LockHardeningTests(unittest.TestCase):
             lock2.acquire()
         self.assertEqual(fake2.open_handles(), [])
 
-        # 3. Pre-CALL opcode KeyboardInterrupt in _release_once preserves box[0] for retry/GC.
+        # 3. Every opcode in _release_once: pre/at-CALL preserves box[0], post-CALL clears box[0].
         import dis
         call_off = min(
             ins.offset for ins in dis.get_instructions(win32_lock._release_once) if ins.opname.startswith("CALL")
         )
-        for do_retry in (True, False):
-            fake3 = self._make_fake()
-            lock3 = win32_lock.UserLock(fake3, auto_release=True).acquire()
-            held3, rels3, orig3, fired3 = lock3._handle, [], fake3.release_handle, [False]
+        self.assertEqual(win32_lock._release_call_offset(), call_off)
+        seen_ops: list[int] = []
+        fake_ops = self._make_fake()
+        lk_ops = win32_lock.UserLock(fake_ops, auto_release=True).acquire()
 
-            def _trace_predispatch(frame: object, event: str, _arg: object) -> object:
-                if frame.f_code is win32_lock._release_once.__code__:
-                    frame.f_trace_opcodes = True
-                    if event == "opcode" and frame.f_lasti == call_off and not fired3[0]:
-                        fired3[0] = True
-                        sys.settrace(None)
-                        raise KeyboardInterrupt("pre-CALL opcode")
-                    return _trace_predispatch
-                return None
+        def _cap_ops(frame: object, event: str, _arg: object) -> object:
+            if frame.f_code is win32_lock._release_once.__code__:
+                frame.f_trace_opcodes = True
+                if event == "opcode":
+                    seen_ops.append(frame.f_lasti)
+            return _cap_ops
 
-            with mock.patch.object(fake3, "release_handle", side_effect=lambda h: (rels3.append(h), orig3(h))):
-                with self.assertRaises(KeyboardInterrupt):
-                    self._run_traced(lock3.release, _trace_predispatch)
-                self.assertTrue(fired3[0])
-                self.assertEqual(lock3._handle, held3)
-                if do_retry:
-                    lock3.release()
-                del lock3
-                gc.collect()
-            self.assertEqual((fake3.open_handles(), rels3.count(held3)), ([], 1))
+        # Arm opcode tracing across Python 3.12+ before recording every opcode offset.
+        self._run_traced(lambda: win32_lock._release_once(fake_ops, [None]), _cap_ops)
+        seen_ops.clear()
+        self._run_traced(lk_ops.release, _cap_ops)
+        self.assertIn(call_off, seen_ops)
+        post_ops = [off for off in seen_ops if off > call_off]
+        self.assertTrue(post_ops)
+        for target_off in (call_off, post_ops[0], post_ops[-1]):
+            for do_retry in (True, False):
+                fake3 = self._make_fake()
+                lock3 = win32_lock.UserLock(fake3, auto_release=True).acquire()
+                held3, rels3, orig3, fired3 = lock3._handle, [], fake3.release_handle, [False]
+
+                def _trace_op(frame: object, event: str, _arg: object) -> object:
+                    if frame.f_code is win32_lock._release_once.__code__:
+                        frame.f_trace_opcodes = True
+                        if event == "opcode" and frame.f_lasti == target_off and not fired3[0]:
+                            fired3[0] = True
+                            sys.settrace(None)
+                            raise KeyboardInterrupt(f"op {target_off}")
+                    return _trace_op
+
+                with mock.patch.object(fake3, "release_handle", side_effect=lambda h: (rels3.append(h), orig3(h))):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run_traced(lock3.release, _trace_op)
+                    self.assertTrue(fired3[0])
+                    if target_off <= call_off:
+                        self.assertEqual((lock3._handle, len(fake3.open_handles())), (held3, 1))
+                    else:
+                        self.assertEqual((lock3._handle, fake3.open_handles()), (None, []))
+                    if do_retry:
+                        lock3.release()
+                    del lock3
+                    gc.collect()
+                self.assertEqual((fake3.open_handles(), rels3.count(held3)), ([], 1))
 
         # 4. Ordinary backend Exception in _release_once clears box[0] to prevent duplicate release.
         fake4 = self._make_fake()
@@ -503,6 +504,48 @@ class Win32LockHardeningTests(unittest.TestCase):
             del lock6
             gc.collect()
         self.assertEqual((fake6.open_handles(), rels6.count(held6)), ([], 1))
+
+        # 7. -X no_debug_ranges imports lock cleanly and clears box[0] on post-CALL interrupt.
+        core_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(win32_lock.__file__))))
+        probe = (
+            "import gc, sys; sys.path.insert(0, sys.argv[1])\n"
+            "from recursion_core.win32 import lock as wl\n"
+            "from recursion_core.win32.fake import RecordingFake\n"
+            "assert wl._RELEASE_CALL_OFFSET is None and 'dis' not in sys.modules and 'opcode' not in sys.modules\n"
+            "code, fake, seen = wl._release_once.__code__, RecordingFake('S-1-5-21-1-2-3-1001', r'C:\\Local'), []\n"
+            "lk = wl.UserLock(fake, auto_release=True).acquire()\n"
+            "def cap(f, e, a):\n"
+            "    if f.f_code is code:\n"
+            "        f.f_trace_opcodes = True\n"
+            "        if e == 'opcode': seen.append(f.f_lasti)\n"
+            "    return cap\n"
+            "sys.settrace(cap)\n"
+            "try: wl._release_once(fake, [None])\n"
+            "finally: sys.settrace(None)\n"
+            "seen.clear(); sys.settrace(cap)\n"
+            "try: lk.release()\n"
+            "finally: sys.settrace(None)\n"
+            "post_off = next(o for o in seen if o > wl._release_call_offset())\n"
+            "lk2, fired = wl.UserLock(fake, auto_release=True).acquire(), [False]\n"
+            "def tr(f, e, a):\n"
+            "    if f.f_code is code:\n"
+            "        f.f_trace_opcodes = True\n"
+            "        if e == 'opcode' and f.f_lasti == post_off and not fired[0]:\n"
+            "            fired[0] = True; sys.settrace(None); raise KeyboardInterrupt('post')\n"
+            "    return tr\n"
+            "sys.settrace(tr)\n"
+            "try:\n"
+            "    try: lk2.release()\n"
+            "    except KeyboardInterrupt: pass\n"
+            "finally: sys.settrace(None)\n"
+            "assert fired[0] and lk2._handle is None and fake.open_handles() == []\n"
+            "lk2.release(); del lk2; gc.collect()\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "no_debug_ranges", "-X", "utf8", "-c", probe, core_dir],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 class VfsNamesDifferentialTests(unittest.TestCase):
@@ -581,57 +624,34 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
     def test_forged_declaration_invariants_refused_by_encode_and_admit(self) -> None:
         grant = abi.HostGrant(capabilities=frozenset({"clock.read"}), failures=frozenset({"io_error"}))
         too_many = frozenset(f"a{i}" for i in range(abi.MAX_NAMES + 1))
-
-        bad_needs_cases = [
-            (frozenset({"host.approve"}), "reserved_capability"),
-            (frozenset({"host"}), "reserved_capability"),
-            (frozenset({"approved"}), "reserved_capability"),
-            (too_many, "bad_name"),
-            (frozenset({"BAD!"}), "bad_name"),
-            (frozenset({_EvilStr("clock.read")}), "bad_name"),
-            ({"clock.read"}, "bad_declaration"),
-            (["clock.read"], "bad_declaration"),
-            (_FrozensetSub({"clock.read"}), "bad_declaration"),
-        ]
-        for forged_needs, expected_code in bad_needs_cases:
+        for attr, forged_val, expected_code in (
+            ("needs", frozenset({"host.approve"}), "reserved_capability"),
+            ("needs", frozenset({"host"}), "reserved_capability"),
+            ("needs", frozenset({"approved"}), "reserved_capability"),
+            ("needs", too_many, "bad_name"),
+            ("needs", frozenset({"BAD!"}), "bad_name"),
+            ("needs", frozenset({_EvilStr("clock.read")}), "bad_name"),
+            ("needs", {"clock.read"}, "bad_declaration"),
+            ("needs", ["clock.read"], "bad_declaration"),
+            ("needs", _FrozensetSub({"clock.read"}), "bad_declaration"),
+            ("needs", None, "bad_declaration"),
+            ("fails", too_many, "bad_name"),
+            ("fails", frozenset({"BAD!"}), "bad_name"),
+            ("fails", frozenset({_EvilStr("io_error")}), "bad_name"),
+            ("fails", ["io_error"], "bad_declaration"),
+        ):
             decl = abi.Declaration()
-            object.__setattr__(decl, "needs", forged_needs)
+            object.__setattr__(decl, attr, forged_val)
             with self.assertRaises(abi.Refused) as enc_ctx:
                 abi.encode_declaration(decl)
             self.assertEqual(enc_ctx.exception.code, expected_code)
             with self.assertRaises(abi.Refused) as adm_ctx:
                 abi.admit(decl, grant)
             self.assertEqual(adm_ctx.exception.code, expected_code)
-
-        bad_fails_cases = [
-            (too_many, "bad_name"),
-            (frozenset({"BAD!"}), "bad_name"),
-            (frozenset({_EvilStr("io_error")}), "bad_name"),
-            (["io_error"], "bad_declaration"),
-        ]
-        for forged_fails, expected_code in bad_fails_cases:
-            decl = abi.Declaration()
-            object.__setattr__(decl, "fails", forged_fails)
-            with self.assertRaises(abi.Refused) as enc_ctx:
-                abi.encode_declaration(decl)
-            self.assertEqual(enc_ctx.exception.code, expected_code)
-            with self.assertRaises(abi.Refused) as adm_ctx:
-                abi.admit(decl, grant)
-            self.assertEqual(adm_ctx.exception.code, expected_code)
-
-        forged_none = abi.Declaration()
-        object.__setattr__(forged_none, "needs", None)
-        with self.assertRaises(abi.Refused) as enc_ctx:
-            abi.encode_declaration(forged_none)
-        self.assertEqual(enc_ctx.exception.code, "bad_declaration")
-        with self.assertRaises(abi.Refused) as adm_ctx:
-            abi.admit(forged_none, grant)
-        self.assertEqual(adm_ctx.exception.code, "bad_declaration")
 
     def test_forged_grant_and_admission_invariants_refused(self) -> None:
         decl = abi.Declaration(needs=("clock.read",), fails=("io_error",))
         too_many = frozenset(f"a{i}" for i in range(abi.MAX_NAMES + 1))
-
         for field, bad_val, expected_code in (
             ("capabilities", frozenset({"host.approve"}), "reserved_in_grant"),
             ("capabilities", too_many, "bad_name"),
@@ -639,6 +659,7 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
             ("capabilities", frozenset({_EvilStr("clock.read")}), "bad_name"),
             ("capabilities", {"clock.read"}, "bad_value"),
             ("capabilities", _FrozensetSub({"clock.read"}), "bad_value"),
+            ("capabilities", None, "bad_value"),
             ("failures", too_many, "bad_name"),
             ("failures", frozenset({"BAD!"}), "bad_name"),
             ("failures", ["io_error"], "bad_value"),
@@ -648,12 +669,6 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
             with self.assertRaises(abi.Refused) as ctx:
                 abi.admit(decl, grant)
             self.assertEqual(ctx.exception.code, expected_code)
-
-        none_grant = abi.HostGrant(capabilities=("clock.read",), failures=("io_error",))
-        object.__setattr__(none_grant, "capabilities", None)
-        with self.assertRaises(abi.Refused) as ctx:
-            abi.admit(decl, none_grant)
-        self.assertEqual(ctx.exception.code, "bad_value")
 
         adm = abi.Admission(capabilities=("clock.read",), failures=("io_error",))
         for bad_container in (_WildcardContainer(), {"clock.read"}, _FrozensetSub({"clock.read"})):
@@ -679,12 +694,7 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
                 adm_cap.check_use("clock.read")
             self.assertEqual(ctx.exception.code, expected_code)
 
-        for bad_fails in (
-            frozenset({_StrSub("io_error")}),
-            frozenset({_AnyElement()}),
-            frozenset({"BAD!"}),
-            too_many,
-        ):
+        for bad_fails in (frozenset({_StrSub("io_error")}), frozenset({_AnyElement()}), frozenset({"BAD!"}), too_many):
             adm_fail = abi.Admission()
             object.__setattr__(adm_fail, "failures", bad_fails)
             with self.assertRaises(abi.Refused) as ctx:
@@ -725,19 +735,16 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "bad_value")
 
     def test_encode_declaration_matches_json_dumps_byte_for_byte(self) -> None:
-        cases = [
+        for decl in (
             abi.Declaration(),
             abi.Declaration(needs=("clock.read",)),
             abi.Declaration(fails=("io_error",)),
             abi.Declaration(needs=("z.cap", "a.cap", "m.cap"), fails=("err.b", "err.a")),
             abi.VECTOR_DECLARATION,
-        ]
-        for decl in cases:
+        ):
             expected = json.dumps(
                 {"contract": abi.CONTRACT, "needs": sorted(decl.needs), "fails": sorted(decl.fails)},
-                separators=(",", ":"),
-                sort_keys=True,
-                ensure_ascii=True,
+                separators=(",", ":"), sort_keys=True, ensure_ascii=True,
             ).encode("ascii")
             self.assertEqual(abi.encode_declaration(decl), expected)
             self.assertEqual(abi.parse_declaration(expected), decl)
@@ -749,23 +756,19 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
         try:
             with self.assertRaises(abi.Refused) as ctx:
                 consumer.take(1)
-            self.assertEqual(ctx.exception.code, "bad_cursor")
-            self.assertEqual(consumer.write_seq, 0)
-            self.assertEqual(consumer.read_seq, 0)
+            self.assertEqual((ctx.exception.code, consumer.write_seq, consumer.read_seq), ("bad_cursor", 0, 0))
         finally:
             producer.release()
             consumer.release()
-
-        expected_sha = "2b716d952ca5f557248969e24af46b9d3f44f42032f1ac8bb2bbf80fba074e26"
-        self.assertEqual(hashlib.sha256(abi.vector_image()).hexdigest(), expected_sha)
+        self.assertEqual(
+            hashlib.sha256(abi.vector_image()).hexdigest(),
+            "2b716d952ca5f557248969e24af46b9d3f44f42032f1ac8bb2bbf80fba074e26",
+        )
 
     def test_host_layout_cached_identity_and_thread_safety(self) -> None:
         self.assertIs(abi.host_layout(), abi.host_layout())
         with mock.patch.object(abi, "_HOST_LAYOUT_CACHE", None):
-            barrier = threading.Barrier(8)
-            results: list[tuple[int, ...]] = []
-            rec_lock = threading.Lock()
-            errors: list[BaseException] = []
+            barrier, results, rec_lock, errors = threading.Barrier(8), [], threading.Lock(), []
 
             def _worker() -> None:
                 try:
@@ -782,14 +785,10 @@ class PolyglotAbiHardeningTests(unittest.TestCase):
             for t in threads:
                 t.join(timeout=5.0)
                 self.assertFalse(t.is_alive())
-
-            self.assertEqual(errors, [])
-            self.assertEqual(len(results), 8)
-            first = results[0]
-            self.assertEqual(len(first), 14)
+            self.assertEqual((errors, len(results), len(results[0])), ([], 8, 14))
             for item in results[1:]:
-                self.assertIs(item, first)
-            self.assertIs(abi.host_layout(), first)
+                self.assertIs(item, results[0])
+            self.assertIs(abi.host_layout(), results[0])
 
 
 if __name__ == "__main__":

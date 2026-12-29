@@ -222,7 +222,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 tagged = event == "push" and ref in version_refs
                 manual = event == "workflow_dispatch"
                 for name, job, expected in (
-                    (PROD, "publish", tagged or (manual and target == "pypi")),
+                    (PROD, "publish", tagged or (manual and target == "pypi" and ref in version_refs)),
                     (TEST, "publish-testpypi", manual and target == "testpypi"),
                     (PROD, "github-release", tagged),
                 ):

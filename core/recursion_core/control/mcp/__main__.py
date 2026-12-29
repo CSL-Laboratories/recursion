@@ -80,8 +80,8 @@ _MAX_SOCKET_ARG_LEN = 4096
 def _valid_path_arg(target: object) -> bool:
     return (
         isinstance(target, str)
-        and bool(target)
         and len(target) <= _MAX_SOCKET_ARG_LEN
+        and bool(target.strip())
         and not target.startswith("-")
         and not any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in target)
     )

@@ -49,3 +49,16 @@ native/pyproject.toml text eol=lf
 native/README.md text eol=lf
 native/LICENSE text eol=lf
 native/NOTICE text eol=lf
+
+# Licence check modules and split suites are pinned LF-only ASCII by tools/test_licence_checks_hardening.py,
+# so a checkout with core.autocrlf=true writes them as committed.
+tools/release/licence_checks.py text eol=lf
+tools/release/_licence_html.py text eol=lf
+tools/release/_licence_markdown.py text eol=lf
+tools/release/_licence_holders.py text eol=lf
+tools/test_licence_checks_core.py text eol=lf
+tools/test_licence_checks_markdown.py text eol=lf
+tools/test_licence_checks_html.py text eol=lf
+tools/test_licence_checks_reruns.py text eol=lf
+tools/test_licence_checks_reruns_quoted.py text eol=lf
+tools/test_licence_checks_hardening.py text eol=lf

@@ -171,6 +171,7 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                 b"[EscParens](foo\\(1\\).md), [Pct](my%20guide.md), [Angle](<my guide.md>), "
                 b"[Nested [lbl]](target.md), [Web](https://example.invalid), "
                 b"[Mail](MAILTO:sec@example.invalid), and [Here](#good).\n"
+                b"\n"
                 b"[ref-space]: <my guide.md>\n"
                 b"[ref-esc]: foo\\(1\\).md\n"
                 b"[ref-multi-dq]: target.md \"first\n"
@@ -205,9 +206,11 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                 b"[paren](missing(1).md)\n"
                 b"[nul_pct](bad%00.md)\n"
                 b"[abs](/etc/hosts)\n"
+                b"\n"
                 b"[ref]: missing_ref.md\n"
                 b"[r]: https://example.invalid [trailing](../../outside_ref.md)\n"
                 b"[rt]: target.md \"t\" [trailing2](../../outside_ref2.md)\n"
+                b"\n"
                 b"[rm-dq]: ../../outside_dq.md \"first\n"
                 b"second\"\n"
                 b"[rm-sq]: ../../outside_sq.md 'first\n"
@@ -280,6 +283,82 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                     else:
                         self.assertEqual(ol_violations, [])
 
+            # Blockquote container code blocks (quoted fences, nested fences, indented & tab-indented)
+            # stay suppressed, while live links inside blockquotes or after closing/exiting fences fail.
+            bq_good = root / "docs" / "bq_good.md"
+            bq_good.write_bytes(
+                b"# Blockquote Code\n"
+                b"> ~~~markdown\n"
+                b"> [Example](missing_bq_tilde.md)\n"
+                b"> ~~~\n\n"
+                b"> > ```\n"
+                b"> > [Nested](missing_bq_nested.md)\n"
+                b"> > ```\n\n"
+                b">     [Indented](missing_bq_indent.md)\n\n"
+                b"> >     [NestedIndent](missing_bq_nested_indent.md)\n\n"
+                b">\t\t[TabIndented](missing_bq_tab.md)\n\n"
+                b"> # Heading\n"
+                b">     [AfterHead](missing_bq_head.md)\n\n"
+                b"> para\n"
+                b">\n"
+                b">     [AfterQuoteBlank](missing_bq_blank.md)\n",
+            )
+            rc_bqg, out_bqg, _ = _run_main(["--root", str(root), "--paths", "docs/bq_good.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_bqg, 0, out_bqg)
+
+            bq_bad = root / "docs" / "bq_bad.md"
+            bq_bad.write_bytes(
+                b"# Blockquote Links\n"
+                b"> [BadInQuote](missing_bq_bad.md)\n\n"
+                b"> > [BadNested](missing_bq_nested_bad.md)\n\n"
+                b"> ~~~\n"
+                b"> [IgnoredInUnclosed](missing_ignored.md)\n"
+                b"[CaughtAfterExit](missing_after_exit.md)\n\n"
+                b"> \t[TabOnlyTwoSpaces](missing_tab2.md)\n\n"
+                b"> [qref]: missing_qref.md\n",
+            )
+            rc_bqb, out_bqb, _ = _run_main(["--root", str(root), "--paths", "docs/bq_bad.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_bqb, 1, out_bqb)
+            bq_vios = json.loads(out_bqb)["violations"]
+            self.assertEqual(len(bq_vios), 5, bq_vios)
+            self.assertTrue(all(v["code"] == "broken_link" for v in bq_vios))
+            self.assertNotIn("missing_ignored.md", out_bqb)
+
+            # HTML5 named/numeric character references decode in one pass with backslash escapes before
+            # splitting # fragments, ? queries, or percent-decoding.
+            (root / "docs" / "foo&bar.md").write_bytes(b"# Amp\n")
+            (root / "docs" / "foo-bar.md").write_bytes(b"# Dash\n")
+            (root / "docs" / "foo&amp;bar.md").write_bytes(b"# EscAmp\n")
+            (root / "docs" / "bar&baz.md").write_bytes(b"# BarBaz\n")
+            (root / "docs" / "foo&").write_bytes(b"# DecoyTrunc\n")
+            ent_good = root / "docs" / "ent_good.md"
+            ent_good.write_bytes(
+                b"# Entities\n"
+                b"[Amp](foo&amp;bar.md) [AmpFrag](foo&amp;bar.md#sec) "
+                b"[NumDash](foo&#45;bar.md) [HexFrag](target.md&#x23;sec) "
+                b"[DecFrag](target.md&#35;sec) [EscLit](foo\\&amp;bar.md) "
+                b"[FragOnly](&#x23;top) [Ext](https&#58;//example.invalid)\n",
+            )
+            rc_eg, out_eg, _ = _run_main(["--root", str(root), "--paths", "docs/ent_good.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_eg, 0, out_eg)
+
+            ent_bad = root / "docs" / "ent_bad.md"
+            ent_bad.write_bytes(
+                b"# Bad Entities\n"
+                b"[NoTrunc](foo&#x23;1.md)\n"
+                b"[EscNotEnt](bar\\&amp;baz.md)\n"
+                b"[EntEsc](&#46;&#46;/&#46;&#46;/outside_ent.md)\n"
+                b"[EntFile](file&#58;///etc/passwd)\n"
+                b"[EntZero](foo&#0;bar.md)\n",
+            )
+            rc_eb, out_eb, _ = _run_main(["--root", str(root), "--paths", "docs/ent_bad.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_eb, 1, out_eb)
+            eb_vios = json.loads(out_eb)["violations"]
+            self.assertEqual(len(eb_vios), 5, eb_vios)
+            self.assertTrue(all(v["code"] == "broken_link" for v in eb_vios))
+            self.assertIn("escapes", eb_vios[2]["detail"])
+            self.assertIn("file URI", eb_vios[3]["detail"])
+
             # Raw NUL byte in destination produces structured violations (never uncaught ValueError).
             nul_doc = root / "docs" / "nul_raw.md"
             nul_doc.write_bytes(b"[raw](bad\x00.md)\n")
@@ -295,6 +374,7 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                 b"[unc1](\\\\server\\share\\doc.md) [unc2](//server/share/doc.md) "
                 b"[drv](C:\\temp\\doc.md) [drv_par](C:\\(foo)\\bar.md) "
                 b"[esc_drv](C\\:/temp/doc.md) [esc_unc](\\/\\/server/share/doc.md) "
+                b"[ent_drv](C&#58;/temp/doc.md) [ent_unc](&#x5c;&#x5c;server/share/doc.md) "
                 b"[pct_drv](./C%3A/temp/doc.md) [sub_drv](sub/C%3A/temp/doc.md)\n"
             )
             (root / "unc.md").write_bytes(unc_payload)
@@ -346,7 +426,7 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                 ):
                     rc_unc, out_unc, _ = _run_main(["--root", str(root), "--paths", unc_rel, "--json"], hermetic_git=True)
                 self.assertEqual(rc_unc, 1, (unc_rel, out_unc))
-                self.assertEqual([v["code"] for v in json.loads(out_unc)["violations"]], ["broken_link"] * 8, unc_rel)
+                self.assertEqual([v["code"] for v in json.loads(out_unc)["violations"]], ["broken_link"] * 10, unc_rel)
 
             # Symlink containment and POSIX semantics: drive-qualified target component, trailing '/' or '/.'
             # directory requirements on regular files, and POSIX literal backslash targets (inside\t.md).
@@ -489,6 +569,35 @@ class PublicHygieneCheckerTests(unittest.TestCase):
         dt_title = time.perf_counter() - t0_title
         self.assertLess(dt_title, 0.5, f"40k-line unclosed title too slow: {dt_title:.4f}s")
 
+        # Repeated blockquote+tab prefixes must strip in linear O(N) time with exact tab-stop columns.
+        t0_bq = time.perf_counter()
+        self.assertEqual(hygiene._strip_blockquotes(">\t" * 40000), (40000, 159998, "  "))
+        dt_bq = time.perf_counter() - t0_bq
+        self.assertLess(dt_bq, 0.5, f"40k blockquote+tab strip too slow: {dt_bq:.4f}s")
+
+    def test_ref_def_cannot_interrupt_paragraph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_bytes(b"# Root\n")
+            (root / "cont_broken.md").write_bytes(b"> para\n> [r]: README.md\n>     [Ex](missing.md)\n")
+            (root / "cont_plain.md").write_bytes(b"> para\n> [r]: missing.md\n")
+            (root / "standalone.md").write_bytes(b"> [r]: missing.md\n")
+            (root / "bq_interrupt.md").write_bytes(b"para\n> [r]: missing.md\n")
+
+            rc1, out1, _ = _run_main(["--root", str(root), "--paths", "cont_broken.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc1, 1, out1)
+            self.assertEqual([v["code"] for v in json.loads(out1)["violations"]], ["broken_link"])
+            self.assertIn("missing.md", json.loads(out1)["violations"][0]["detail"])
+
+            rc2, out2, _ = _run_main(["--root", str(root), "--paths", "cont_plain.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc2, 0, out2)
+            self.assertEqual(json.loads(out2)["violations"], [])
+
+            for rel in ("standalone.md", "bq_interrupt.md"):
+                rc_s, out_s, _ = _run_main(["--root", str(root), "--paths", rel, "--json"], hermetic_git=True)
+                self.assertEqual(rc_s, 1, (rel, out_s))
+                self.assertEqual([v["code"] for v in json.loads(out_s)["violations"]], ["broken_link"], rel)
+
     def test_git_rev_symlinks_git_dir_isolation_and_autocrlf_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             seed = Path(tmp) / "seed"
@@ -503,8 +612,19 @@ class PublicHygieneCheckerTests(unittest.TestCase):
             (seed / "sub" / "victim.md").write_bytes(b"# Decoy\n")
             (seed / "docs" / "target.md").write_bytes(b"# Target\n")
             (seed / "docs" / "foo(1).md").write_bytes(b"# Parens\n")
+            (seed / "docs" / "foo&bar.md").write_bytes(b"# Amp\n")
+            (seed / "docs" / "foo-bar.md").write_bytes(b"# Dash\n")
+            (seed / "docs" / "foo&amp;bar.md").write_bytes(b"# EscAmp\n")
+            (seed / "docs" / "foo&").write_bytes(b"# Decoy\n")
             (seed / "docs" / "guide.md").write_bytes(
-                b"# Guide\nSee [Target](target.md), [Esc](foo\\(1\\).md), and [Alias](ok_alias.md).\n"
+                b"# Guide\nSee [Target](target.md), [Esc](foo\\(1\\).md), [Alias](ok_alias.md), "
+                b"[Amp](foo&amp;bar.md#sec), [Dash](foo&#45;bar.md), [Hex](target.md&#x23;sec), "
+                b"and [EscAmp](foo\\&amp;bar.md).\n\n"
+                b"> ~~~markdown\n> [Example](missing_quoted.md)\n> ~~~\n\n"
+                b">     [Indented](missing_indent.md)\n"
+            )
+            (seed / "docs" / "link_ent_bad.md").write_bytes(
+                b"# EntBad\n[NoTrunc](foo&#x23;1.md) [Esc](&#46;&#46;/&#46;&#46;/outside.md)\n"
             )
             (seed / "docs" / "link_dangling.md").write_bytes(b"# Dangling\nSee [D](dangling_sym.md).\n")
             (seed / "docs" / "link_escape.md").write_bytes(b"# Escape\nSee [E](escape_sym.md).\n")
@@ -541,6 +661,7 @@ class PublicHygieneCheckerTests(unittest.TestCase):
                 ("docs/link_escape.md", ["broken_link"]),
                 ("docs/link_chained.md", ["broken_link"]),
                 ("docs/link_dirreq.md", ["broken_link", "broken_link"]),
+                ("docs/link_ent_bad.md", ["broken_link", "broken_link"]),
                 ("docs/link_drv.md", ["broken_link"]),
                 ("docs/drv_sym.md", ["path_escape"]),
                 ("docs/escape_sym.md", ["path_escape"]),

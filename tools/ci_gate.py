@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from contextlib import ExitStack
 from pathlib import Path
 from typing import NamedTuple
 
@@ -379,12 +380,14 @@ def decide_run_full(force: bool) -> bool:
 def run_program(args: list[str], timeout: int = RUN_TIMEOUT) -> None:
     display = " ".join(args)
     print(f"RUN {display}", flush=True)
-    result = subprocess.run(
-        _PARALLEL.python_cmd(*args),
-        cwd=ROOT,
-        timeout=timeout,
-        check=False,
-    )
+    argv = _PARALLEL.python_cmd(*args)
+    try:
+        result = _PARALLEL.run_bounded_tree(display, argv, ROOT, timeout, None)
+    except SystemExit as exc:
+        # Programs historically report subprocess.TimeoutExpired to GateRun.
+        if exc.code != _PARALLEL.timeout_error(display, timeout).code:
+            raise
+        raise subprocess.TimeoutExpired(argv, timeout) from None
     if result.returncode:
         raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
 
@@ -545,46 +548,43 @@ def read_counts(path: Path) -> FileCounts:
 
 
 def run_test_file(
-    rel: str,
-    *,
-    root: Path | None = None,
-    timeout: int = RUN_TIMEOUT,
-    count: bool = False,
-    counts_out: dict[str, FileCounts] | None = None,
+    rel: str, *, root: Path | None = None, timeout: int = RUN_TIMEOUT,
+    count: bool = False, counts_out: dict[str, FileCounts] | None = None,
 ) -> FileCounts | None:
-    """Run a discovered test. Script-style files keep their entry point; others use unittest.
+    """Run a discovered test, retaining script entry points outside STRICT areas.
 
-    With count=True (a file of a STRICT area) the file always runs through the inline
-    runner, which writes its counts to a file the gate names; the counts are returned.
-    Given counts_out, the counts are also stored there under rel before a red exit is
-    raised, so under keep-going mode the STRICT area check still sees what a red file ran.
+    Store STRICT counts before raising on a red exit so keep-going mode sees what ran.
     """
     base = root or ROOT
     cmd, display, header = _PARALLEL.test_command(
         rel, base, count=count, has_script_entry=has_script_entry, unittest_runner=UNITTEST_FILE_RUNNER
     )
-    env = _PARALLEL.core_pythonpath_env(rel, base, os.environ, core_root=CORE_ROOT)
-    if not count:
+    with tempfile.TemporaryDirectory(
+        prefix="g-", dir=_PARALLEL._step_scratch_base(), ignore_cleanup_errors=True
+    ) as scratch, ExitStack() as restore:
+        child_tmp = Path(scratch) / "t"
+        child_tmp.mkdir(mode=0o700)
+        env = _PARALLEL.core_pythonpath_env(rel, base, os.environ, core_root=CORE_ROOT)
+        if env is None and subprocess.run is not _PARALLEL._DEFAULT_RUN:
+            # Serial hooks require env=None. Scope just the three inherited keys.
+            for key, value in _PARALLEL.isolated_step_env({}, child_tmp).items():
+                if key in os.environ:
+                    restore.callback(os.environ.__setitem__, key, os.environ[key])
+                else:
+                    restore.callback(os.environ.pop, key, None)
+                os.environ[key] = value
+        else:
+            env = _PARALLEL.isolated_step_env(env if env is not None else os.environ, child_tmp)
+        counts_path = Path(scratch) / "c.json"
+        if count:
+            cmd.extend([str(counts_path), counted_module_name(rel, base)])
         print(header, flush=True)
         result = _run_bounded(display, _PARALLEL.python_cmd(*cmd), base, timeout, env)
-        if result.returncode:
-            raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=False)
-        return None
-    with tempfile.TemporaryDirectory(prefix="ci-gate-counts-") as scratch:
-        counts_path = Path(scratch) / "counts.json"
-        print(header, flush=True)
-        result = _run_bounded(
-            display,
-            _PARALLEL.python_cmd(*cmd, str(counts_path), counted_module_name(rel, base)),
-            base,
-            timeout,
-            env,
-        )
-        counts = read_counts(counts_path)
-    if counts_out is not None:
+        counts = read_counts(counts_path) if count else None
+    if counts_out is not None and counts is not None:
         counts_out[rel] = counts
     if result.returncode:
-        raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=True, counts=counts)
+        raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=count, counts=counts)
     return counts
 
 

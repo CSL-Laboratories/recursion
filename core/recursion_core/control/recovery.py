@@ -1187,7 +1187,7 @@ CATALOGUE = {
         _O,
         "The signature backend is not installed, so no plugin signature can be checked.",
         (
-            "say:Install the signature backend named in plugin_security/README.md.",
+            "say:Install csl-recursion[plugins] (cryptography>=43) into the Python that runs Recursion.",
             "K1",
         ),
     ),
@@ -1992,7 +1992,7 @@ CATALOGUE = {
         _O,
         "The installed signature backend cannot check post-quantum (ML-DSA) signatures.",
         (
-            "say:Install the signature backend named in plugin_security/README.md.",
+            "say:Install cryptography>=48 into the Python that runs Recursion for post-quantum (ML-DSA) verification.",
             "K1",
         ),
     ),
@@ -2031,7 +2031,7 @@ CATALOGUE = {
         _O,
         "The signature backend name is not one this build knows.",
         (
-            "say:Use a backend named in plugin_security/README.md.",
+            "say:Set crypto.verifier_backend to auto, cryptography (csl-recursion[plugins], cryptography>=43), or stdlib_ed25519_verify_only.",
         ),
     ),
     "runtime_requires_X_gil_0": (

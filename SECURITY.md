@@ -66,8 +66,6 @@ Out of scope:
 
 ## What the code defends, and what it does not yet
 
-Checked against commit `9bc8726f6d4b838067d7cc7890062c139f1c8436`.
-
 - **Linux control socket (`control.sock`, `mcp.sock`).** The daemon serves
   `control.sock` and `mcp.sock` with mode `0600` in the same directory, which it
   creates with mode `0700`. It rejects a directory owned by another user or

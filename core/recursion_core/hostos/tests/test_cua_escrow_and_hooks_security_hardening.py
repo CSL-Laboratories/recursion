@@ -14,6 +14,7 @@ import time
 import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from recursion_core.control import hooks as control_hooks
@@ -21,7 +22,7 @@ from recursion_core.hostos import _cua_escrow_guards as guards
 from recursion_core.hostos import cua_escrow as escrow
 from recursion_core.hostos import cua_plane as plane
 from recursion_core.hostos import hooks as hostos_hooks
-from recursion_core.hostos.persistence import PersistenceRefused
+from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32
 from recursion_core.win32.fake import RecordingFake
 
 _FIXTURE_KEY = "a1" * 32
@@ -64,6 +65,8 @@ def _signed(key: str = "cap1", **kwargs) -> escrow.CapabilityToken:
 
 
 def _make_ntfs_junction(link_path: Path, target_dir: Path) -> None:
+    if not is_native_win32() or shutil.which("cmd") is None:
+        raise unittest.SkipTest("mklink /J requires native Windows cmd")
     res = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
         capture_output=True, text=True, check=False,
@@ -73,7 +76,7 @@ def _make_ntfs_junction(link_path: Path, target_dir: Path) -> None:
 
 
 def _remove_ntfs_junction(link_path: Path) -> None:
-    if os.path.lexists(link_path):
+    if is_native_win32() and shutil.which("cmd") is not None and os.path.lexists(link_path):
         subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True, check=False)
 
 
@@ -93,12 +96,15 @@ class OsTrustVerificationHardeningTests(unittest.TestCase):
             escrow.verify_five_layers(_token(), snapshot, clock_ms=lambda: 1000, **kwargs)
         self.assertEqual((raised.exception.code, raised.exception.layer), ("E_CUA_L1_IDENTITY", 1))
 
-    def test_windows_host_refuses_linux_or_darwin_os_downgrade_bypass(self) -> None:
+    def test_windows_host_refuses_downgrade_bypass_and_enforces_expected_os_pin(self) -> None:
         base = asdict(_TARGET) | {"topmost_window_id": "window1"}
         with mock.patch.object(escrow.sys, "platform", "win32"):
             self._assert_l1_refused(base | {"os": "linux", "os_trust_verified": True, "cert_padding_check_enabled": 0})
-            self._assert_l1_refused(base | {"os": "linux", "wp_security_context_ok": True})
-            self._assert_l1_refused(base | {"os": "darwin", "seccode_valid": True})
+            self._assert_l1_refused(base | {"os": "linux", "os_trust_verified": True})
+            self._assert_l1_refused(base | {"os_trust_verified": True})
+            self._assert_l1_refused(base | {"os": "linux", "wp_security_context_ok": True}, expected_os="win32")
+            self._assert_l1_refused(base | {"os": "darwin", "seccode_valid": True}, expected_os="win32")
+            escrow.verify_five_layers(_token(), base | {"os": "linux", "wp_security_context_ok": True}, clock_ms=lambda: 1000)
 
     def test_linux_and_darwin_reject_generic_os_trust_verified_fallback(self) -> None:
         base = asdict(_TARGET) | {"topmost_window_id": "window1", "os_trust_verified": True}
@@ -120,7 +126,7 @@ class OsTrustVerificationHardeningTests(unittest.TestCase):
         self._assert_l1_refused(_live(os="win32"), expected_os="linux")
         escrow.verify_five_layers(_token(), _live(os="win32"), clock_ms=lambda: 1000, expected_os="win32")
 
-    def test_posix_host_with_expected_os_pin_refuses_cross_family_snapshots(self) -> None:
+    def test_expected_os_pin_refuses_cross_family_snapshots_across_all_hosts(self) -> None:
         base = asdict(_TARGET) | {"topmost_window_id": "window1"}
         win_generic = base | {"os": "win32", "os_trust_verified": True, "cert_padding_check_enabled": 1}
         win_native = base | {"os": "win32", "win_verify_trust_ok": True, "cert_padding_check_enabled": 1}
@@ -128,6 +134,7 @@ class OsTrustVerificationHardeningTests(unittest.TestCase):
         darwin_ok = base | {"os": "darwin", "seccode_valid": True}
 
         cases = (
+            ("win32", win_native, (linux_ok, darwin_ok)),
             ("linux", linux_ok, (darwin_ok, win_generic, win_native)),
             ("darwin", darwin_ok, (linux_ok, win_generic, win_native)),
         )
@@ -145,7 +152,7 @@ class OsTrustVerificationHardeningTests(unittest.TestCase):
                     clock_ms=lambda: 1001, expected_os=host_plat,
                 )
                 with self.assertRaises(escrow.EscrowError) as raised:
-                    actuator.actuate(_signed("cap-bad"), refused_list[1], _ARGS)
+                    actuator.actuate(_signed("cap-bad"), refused_list[0], _ARGS)
                 self.assertEqual((raised.exception.code, raised.exception.layer), ("E_CUA_L1_IDENTITY", 1))
                 self.assertEqual(actuator.actuate(_signed("cap-ok"), accepted, _ARGS), {"ok": True})
 
@@ -156,7 +163,7 @@ class EscrowJournalPathHardeningTests(unittest.TestCase):
             fn(*args, **kwargs)
         self.assertEqual(raised.exception.code, "E_CUA_JOURNAL_TAINTED")
 
-    @unittest.skipUnless(os.name == "nt", "NTFS ADS and junctions require Windows")
+    @unittest.skipUnless(is_native_win32(), "NTFS ADS and junctions require native Windows")
     def test_windows_ntfs_ads_rejected_for_read_and_write(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="cua-ads-"))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -171,7 +178,7 @@ class EscrowJournalPathHardeningTests(unittest.TestCase):
         self._assert_tainted(escrow.EscrowLedger, Path(f"{tmp / 'missing.json'}:stream"))
         self.assertFalse(guards.journal_bytes_match(ads, payload))
 
-    @unittest.skipUnless(os.name == "nt", "NTFS junctions require Windows")
+    @unittest.skipUnless(is_native_win32(), "NTFS junctions require native Windows")
     def test_windows_ntfs_junction_and_reserved_names_rejected(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="cua-junc-"))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -193,6 +200,53 @@ class EscrowJournalPathHardeningTests(unittest.TestCase):
             with self.subTest(bad_name=bad_name):
                 self._assert_tainted(escrow.EscrowLedger, tmp / bad_name)
         self._assert_tainted(escrow.EscrowLedger, Path(r"\\attacker\share\journal.json"))
+
+    def test_windows_reserved_names_and_unc_rejected_without_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_paths = [(name, root / name) for name in (
+                "CON", "NUL.json", "COM0", "LPT0", "CLOCK$", "journal.json.", "journal.json ", "a:ads",
+            )]
+            unc_path = Path(r"\\attacker\share\journal.json")
+            with mock.patch.object(guards, "Path", type(root)), mock.patch.object(guards.os, "name", "nt"):
+                for bad_name, bad_path in bad_paths:
+                    with self.subTest(bad_name=bad_name):
+                        self._assert_tainted(guards.validate_journal_path, bad_path, error_cls=escrow.EscrowError)
+                self._assert_tainted(guards.validate_journal_path, unc_path, error_cls=escrow.EscrowError)
+
+    @unittest.skipIf(is_native_win32(), "POSIX symlinked temp-ancestor test runs on POSIX hosts")
+    def test_posix_symlinked_temp_ancestor_allowed_while_inner_symlinks_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_base:
+            base = Path(raw_base)
+            real_root = base / "private_var" / "folders" / "T"
+            real_root.mkdir(parents=True)
+            link_var = base / "var"
+            os.symlink(base / "private_var", link_var)
+            sym_tmpdir = link_var / "folders" / "T"
+            work = sym_tmpdir / "work"
+            work.mkdir()
+            journal = work / "journal.json"
+
+            victim = base / "victim"
+            victim.mkdir()
+            inner_link = sym_tmpdir / "evil_link"
+            os.symlink(victim, inner_link)
+            nested_dir = victim / "nested"
+            nested_dir.mkdir()
+            file_link = work / "linked.json"
+            os.symlink(victim / "target.json", file_link)
+
+            journal.write_bytes(_journal_payload(1))
+            with (
+                mock.patch.object(guards, "Path", type(journal)),
+                mock.patch.object(guards.os, "name", "nt"),
+                mock.patch.object(tempfile, "gettempdir", return_value=str(sym_tmpdir)),
+            ):
+                guards.validate_journal_path(journal, error_cls=escrow.EscrowError)
+                self.assertEqual(escrow.EscrowLedger(journal).issued, 1)
+                self._assert_tainted(escrow.EscrowLedger, inner_link / "journal.json")
+                self._assert_tainted(escrow.EscrowLedger, inner_link / "nested" / "journal.json")
+                self._assert_tainted(escrow.EscrowLedger, file_link)
 
     def test_nul_path_and_posix_parent_fsync_flags(self) -> None:
         self._assert_tainted(escrow.EscrowLedger, Path("bad\x00journal.json"))
@@ -229,7 +283,7 @@ class EscrowJournalPathHardeningTests(unittest.TestCase):
                 self.assertEqual(len(seen_flags), 1)
                 self.assertEqual(seen_flags[0] & 0xA0000, 0xA0000)
 
-                fake_lnk = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                fake_lnk = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
                 with mock.patch.object(guards.os, "lstat", side_effect=lambda p: fake_lnk if p == parent else real_lstat(p)):
                     self._assert_tainted(guards.validate_journal_path, journal, error_cls=escrow.EscrowError)
 
@@ -350,7 +404,7 @@ class ActuatorLockAndValidationHardeningTests(unittest.TestCase):
 
 
 class PersistenceHooksHardeningTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "nt", "Live NTFS junction and Win32 path checks require Windows")
+    @unittest.skipUnless(is_native_win32(), "Live NTFS junction and Win32 path checks require native Windows")
     def test_win32_start_never_creates_subdir_through_ntfs_junction_and_wraps_path_refusal(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="hooks-junc-"))
         self.addCleanup(shutil.rmtree, tmp, True)

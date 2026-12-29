@@ -503,8 +503,7 @@ def verify_five_layers(
 ):
     """Verify L1-L5 bindings within budget.
 
-    Windows hosts always enforce Windows L1 trust; POSIX callers may supply
-    ``expected_os`` to pin L1 verification to one OS family.
+    Callers may supply ``expected_os`` to pin L1 verification to one OS family.
     """
     with _VERIFY_LOCK:
         if type(budget_ms) is not int or budget_ms < 0:

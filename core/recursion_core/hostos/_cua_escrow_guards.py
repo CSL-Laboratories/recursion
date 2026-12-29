@@ -48,11 +48,12 @@ def check_os_identity_trust(
 ) -> bool:
     """Validate L1 OS-family trust evidence.
 
-    Windows hosts unconditionally require Windows Authenticode/CertPaddingCheck
-    evidence even if a snapshot claims Linux or macOS. POSIX hosts require
-    native trust evidence for Linux/macOS snapshots and accept an explicit
-    ``expected_os`` pin to refuse cross-family snapshots; omitting
-    ``expected_os`` on POSIX preserves cross-OS verification contracts.
+    Each OS family requires its own native trust evidence (Windows Authenticode
+    plus CertPaddingCheck, macOS SecCode, Linux Wayland/WP security context),
+    and omitting ``os`` defaults to ``host_platform``. Supplying
+    ``expected_os`` pins verification to that OS family and refuses cross-family
+    snapshots on every host; omitting ``expected_os`` preserves cross-OS
+    verification contracts.
     """
     present_os = [live[k] for k in ("os", "platform", "os_name") if k in live]
     declared_os = ""
@@ -78,19 +79,12 @@ def check_os_identity_trust(
             if not (type(val) in (int, bool) and val == 1):
                 return False
     if system == "win32":
-        if not _win_trust_ok(live):
-            return False
-    elif system == "darwin":
-        if live.get("seccode_valid") is not True:
-            return False
-    elif system == "linux":
-        if live.get("wp_security_context_ok") is not True:
-            return False
-    else:
-        return False
-    if host_os == "win32" and not _win_trust_ok(live):
-        return False
-    return True
+        return _win_trust_ok(live)
+    if system == "darwin":
+        return live.get("seccode_valid") is True
+    if system == "linux":
+        return live.get("wp_security_context_ok") is True
+    return False
 
 
 def _is_reparse_stat(st: os.stat_result, target: Path) -> bool:
@@ -103,9 +97,38 @@ def _is_reparse_stat(st: os.stat_result, target: Path) -> bool:
     return bool(callable(isjunction) and isjunction(target))
 
 
-def _taint_and_raise(error_cls, latch=None) -> None:
+def _is_posix_system_ancestor(prefix: Path, abs_p: Path) -> bool:
+    """Allow macOS root symlinks (/tmp, /var, /etc -> /private/...) and linked ancestors above tempdir on POSIX."""
+    if os.path.__name__ == "ntpath" or prefix == abs_p or prefix == abs_p.parent:
+        return False
+    text = str(prefix)
+    allowed = False
+    if text in ("/tmp", "/var", "/etc"):
+        try:
+            allowed = os.path.realpath(text) == f"/private{text}"
+        except OSError:
+            return False
+    if not allowed:
+        try:
+            import tempfile
+
+            tmp_root = type(abs_p)(os.path.abspath(tempfile.gettempdir()))
+            allowed = abs_p.is_relative_to(tmp_root) and (prefix == tmp_root or tmp_root.is_relative_to(prefix))
+        except (OSError, ValueError):
+            return False
+    if not allowed:
+        return False
+    try:
+        return stat.S_ISDIR(os.lstat(os.path.realpath(text)).st_mode)
+    except OSError:
+        return False
+
+
+def _taint_and_raise(error_cls, latch=None, cause: BaseException | None = None) -> None:
     if latch is not None:
         latch.tainted = True
+    if cause is not None:
+        raise error_cls("E_CUA_JOURNAL_TAINTED") from cause
     raise error_cls("E_CUA_JOURNAL_TAINTED")
 
 
@@ -143,16 +166,19 @@ def validate_journal_path(path: Path, *, error_cls, latch=None) -> None:
                 _taint_and_raise(error_cls, latch)
             if _WIN_DEVICE_RE.fullmatch(part.partition(".")[0].rstrip(" ").upper()) is not None:
                 _taint_and_raise(error_cls, latch)
-        abs_p = Path(os.path.abspath(raw))
+        path_cls = type(path) if isinstance(path, Path) else Path
+        abs_p = path_cls(os.path.abspath(raw))
         chain = list(reversed(abs_p.parents)) + [abs_p]
         for prefix in chain:
             try:
                 st = os.lstat(prefix)
             except FileNotFoundError:
                 break
-            except OSError:
-                _taint_and_raise(error_cls, latch)
+            except OSError as exc:
+                _taint_and_raise(error_cls, latch, exc)
             if _is_reparse_stat(st, prefix):
+                if _is_posix_system_ancestor(prefix, abs_p):
+                    continue
                 _taint_and_raise(error_cls, latch)
             if prefix != abs_p and not stat.S_ISDIR(st.st_mode):
                 _taint_and_raise(error_cls, latch)

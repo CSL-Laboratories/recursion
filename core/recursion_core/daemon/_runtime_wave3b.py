@@ -5,6 +5,7 @@ from __future__ import annotations
 import os, re, sys, threading
 from collections.abc import Mapping
 from contextlib import ExitStack
+from . import _wave3b_rings
 
 STAGE_ORDER = ("S0_dispatch", "S1_split_plane", "S2_preexec", "S3_lpac",
                "S4_cow", "S5_escrow", "S6_rings", "S7_fleet")
@@ -338,6 +339,7 @@ class Wave3BRuntime:
         self.shutdown_order: list[str] = []
         self._closed = self._draining = False
         self._teardown_cbs = []
+        self._ring_teardowns, self._next_ring_compact, self._ring_ops = {}, 64, 0
         self._preexec, self._preexec_ready, self.lpac_pool = None, False, None
         self._cow = self._cow_resources = self._escrow = self._ring_resources = None
         self._pending_rings, self._initializing = set(), set()
@@ -700,33 +702,57 @@ class Wave3BRuntime:
             existing = self.rings.get(pid)
             if pid in self._pending_rings or (existing is not None and existing.state != bridge.DETACHED):
                 raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "duplicate active plugin_id")
+            existing = None
             self._pending_rings.add(pid)
             try:
-                attachment = bridge.attach(plugin_host, **merged)
+                attachment = None
+                att_id = None
 
                 def release():
+                    if attachment is None:
+                        return
                     if plugin_host is not None:
                         bridge.detach(plugin_host, expected=attachment)
                     else:
                         attachment.detach()
-                    if self.rings.get(attachment.plugin_id) is attachment:
-                        self.rings.pop(attachment.plugin_id, None)
+                    with self._lock:
+                        if att_id is not None:
+                            self._ring_teardowns.pop(att_id, None)
+                        if self.rings.get(attachment.plugin_id) is attachment:
+                            self.rings.pop(attachment.plugin_id, None)
 
                 try:
+                    attachment = bridge.attach(plugin_host, **merged)
+                    att_id = id(attachment)
                     self.assert_preexec_ready()
                     cur = self.rings.get(attachment.plugin_id)
-                    if cur is not None and cur.state != bridge.DETACHED:
+                    if cur is not None and cur is not attachment and cur.state != bridge.DETACHED:
                         raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "duplicate active plugin_id")
+                    _wave3b_rings.retire_before_publish(self, cur, attachment, att_id, plugin_host)
+                    cur = None
+                    self.assert_preexec_ready()
+                    if self._closed or self._draining:
+                        raise Wave3BRuntimeError("E_PREEXEC_SEAM_MISSING")
+                    cur = self.rings.get(attachment.plugin_id)
+                    if cur is not None and cur is not attachment and cur.state != bridge.DETACHED:
+                        raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "duplicate active plugin_id")
+                    self.rings[attachment.plugin_id] = attachment
+                    self._ring_teardowns[att_id] = (release, attachment, plugin_host, bridge)
+                    self._teardown_cbs.append(release)
+                    return attachment
                 except BaseException as exc:
-                    try:
-                        release()
-                    except BaseException as cleanup:
-                        self._teardown_cbs.append(release)
-                        exc.add_note(f"ring rollback failed: {type(cleanup).__name__}: {cleanup}")
+                    if attachment is not None:
+                        _wave3b_rings.drop_teardown_cbs(self._teardown_cbs, (release,))
+                        if att_id is not None:
+                            self._ring_teardowns.pop(att_id, None)
+                        if self.rings.get(attachment.plugin_id) is attachment:
+                            self.rings.pop(attachment.plugin_id, None)
+                        try:
+                            release()
+                        except BaseException as cleanup:
+                            self._teardown_cbs.append(release)
+                            exc.add_note(f"ring rollback failed: {type(cleanup).__name__}: {cleanup}")
                     raise
-                self._teardown_cbs.append(release)
-                self.rings[attachment.plugin_id] = attachment
-                return attachment
             finally:
                 self._pending_rings.discard(pid)
 

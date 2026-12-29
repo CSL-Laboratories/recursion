@@ -11,10 +11,29 @@ Run from the repository root:
 
 from __future__ import annotations
 
-import argparse, html.entities, json, os, posixpath, re, shutil, stat, subprocess, sys
+import argparse, importlib.util, json, os, posixpath, re, shutil, stat, subprocess, sys
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
+
+
+def _load_md():
+    path = Path(__file__).resolve().with_name("_public_hygiene_md.py")
+    mod = sys.modules.get("_public_hygiene_md")
+    if mod is None or Path(getattr(mod, "__file__", "")).resolve() != path:
+        spec = importlib.util.spec_from_file_location("_public_hygiene_md", path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["_public_hygiene_md"] = mod
+    return mod
+
+
+_MD = _load_md()
+_decode_md_dest = _MD._decode_md_dest
+_iter_markdown_links = _MD._iter_markdown_links
+_match_parens = _MD._match_parens
+_strip_blockquotes = _MD._strip_blockquotes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,19 +76,8 @@ _INTERNAL_JARGON_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_MD_DEST_TOKEN_RE = re.compile(
-    r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])"
-    r"|&(#[0-9]{1,7};|#[Xx][0-9A-Fa-f]{1,6};|[A-Za-z][A-Za-z0-9]{1,31};)"
-)
-_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
-_THEMATIC_OR_SETEXT_RE = re.compile(
-    r"^[ ]{0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,}|=+|-+)[ \t]*$"
-)
-_LIST_INTERRUPT_RE = re.compile(r"^[ ]{0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S")
-_HTML_INTERRUPT_RE = re.compile(r"^[ ]{0,3}(?:<!--|<\?|<![A-Za-z]|<!\[CDATA\[)")
 _MAX_SYMLINK_HOPS = 16
 
 
@@ -214,298 +222,6 @@ def _is_autocrlf_clean_checkout(root: Path, rel: str, raw: bytes) -> bool:
     return b"\r" not in blob and raw == blob.replace(b"\n", b"\r\n")
 
 
-def _mask_inline_code(text: str) -> str:
-    """Replace CommonMark inline code spans (honoring escaped openers) in strict O(N) time."""
-    if "`" not in text: return text
-    runs: list[tuple[int, int, bool]] = []
-    i, n, bs = 0, len(text), 0
-    while i < n:
-        ch = text[i]
-        if ch == "\\": bs += 1; i += 1
-        elif ch == "`":
-            s = i
-            while i < n and text[i] == "`": i += 1
-            runs.append((s, i, (bs & 1) == 1))
-            bs = 0
-        else: bs = 0; i += 1
-    by_len: dict[int, list[int]] = {}
-    for idx, (s, e, _esc) in enumerate(runs): by_len.setdefault(e - s, []).append(idx)
-    cursors = {k: 0 for k in by_len}
-    out, pos, r_idx, total = [], 0, 0, len(runs)
-    while r_idx < total:
-        s, e, escaped = runs[r_idx]
-        if escaped: r_idx += 1; continue
-        lst, c = by_len[e - s], cursors[e - s]
-        while c < len(lst) and lst[c] <= r_idx: c += 1
-        cursors[e - s] = c
-        if c < len(lst):
-            out.append(text[pos:s])
-            end_pos = runs[lst[c]][1]
-            out.append("".join("\n" if ch == "\n" else " " for ch in text[s:end_pos]))
-            pos = end_pos
-            r_idx = lst[c] + 1
-        else: r_idx += 1
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def _extract_dest_with_end(inner: str) -> tuple[str | None, int]:
-    i, n = 0, len(inner)
-    while i < n and inner[i] in " \t\n": i += 1
-    if i >= n: return None, i
-    if inner[i] == "<":
-        j = i + 1
-        while j < n:
-            if inner[j] == "\\" and j + 1 < n: j += 2; continue
-            if inner[j] in "<\n": return None, j
-            if inner[j] == ">": return inner[i + 1:j], j + 1
-            j += 1
-        return None, j
-    j = i
-    while j < n:
-        if inner[j] == "\\" and j + 1 < n: j += 2; continue
-        if inner[j] in " \t\n": break
-        j += 1
-    return (inner[i:j] or None), j
-
-
-def _extract_dest(inner: str) -> str | None:
-    return _extract_dest_with_end(inner)[0]
-
-
-_BLOCK_FIRST_CHARS = frozenset("#>~`*-_=+01<")
-_NON_PARA_FIRST_CHARS = frozenset("#*-_=<")
-_LIST_FIRST_CHARS = frozenset("-+*01")
-
-
-def _is_fence_opener(line: str) -> tuple[str, int] | None:
-    fm = _FENCE_RE.match(line)
-    if fm is None:
-        return None
-    mk = fm.group(1)
-    if mk[0] == "~" or "`" not in line[fm.end():]:
-        return mk[0], len(mk)
-    return None
-
-
-def _strip_blockquotes(line: str) -> tuple[int, int, str]:
-    """Strip CommonMark blockquote prefixes, returning (depth, start_col, inner)."""
-    depth, i, col, extra, n = 0, 0, 0, 0, len(line)
-    while i < n:
-        sp, c, j = extra, col + extra, i
-        while j < n and sp <= 3:
-            if line[j] == " ": sp += 1; c += 1; j += 1
-            elif line[j] == "\t": step = 4 - (c % 4); sp += step; c += step; j += 1
-            else: break
-        if sp > 3 or j >= n or line[j] != ">": break
-        depth += 1; col = c + 1; i = j + 1; extra = 0
-        if i < n and line[i] == " ": col += 1; i += 1
-        elif i < n and line[i] == "\t":
-            pad = 4 - (col % 4)
-            col += 1; i += 1; extra = pad - 1
-    return depth, col, (" " * extra + line[i:]) if extra else line[i:]
-
-
-def _leading_indent(line: str, start_col: int = 0) -> tuple[int, int]:
-    """Return (indent_columns, first_non_ws_index) with CommonMark 4-column tab stops."""
-    indent, col, i, n = 0, start_col, 0, len(line)
-    while i < n:
-        if line[i] == " ": indent += 1; col += 1; i += 1
-        elif line[i] == "\t": step = 4 - (col % 4); indent += step; col += step; i += 1
-        else: break
-    return indent, i
-
-
-def _is_block_interrupt(line: str, start_col: int = 0) -> bool:
-    indent, pos = _leading_indent(line, start_col)
-    if pos >= len(line): return True
-    if indent > 3: return False
-    body = line[pos:]
-    ch = body[0]
-    if ch not in _BLOCK_FIRST_CHARS: return False
-    if ch in "`~": return _is_fence_opener(body) is not None
-    if ch == "#": return _ATX_HEADING_RE.match(body) is not None
-    if ch == ">": return True
-    if ch == "<": return _HTML_INTERRUPT_RE.match(body) is not None
-    if ch in "*-_=" and _THEMATIC_OR_SETEXT_RE.match(body) is not None: return True
-    return ch in _LIST_FIRST_CHARS and _LIST_INTERRUPT_RE.match(body) is not None
-
-
-def _match_ref_def_lines(
-    parsed: list[tuple[int, int, str]], idx: int, no_close_before: dict[tuple[int, str], int],
-) -> tuple[str | None, int]:
-    """Match a single-line or multiline CommonMark link reference definition in strict O(N) time."""
-    base_bq, base_col, line = parsed[idx]
-    indent, pos = _leading_indent(line, base_col)
-    if indent > 3 or pos >= len(line) or line[pos] != "[": return None, idx
-    stripped = line[pos:]
-    i, n = 1, len(stripped)
-    while i < n:
-        if stripped[i] == "\\" and i + 1 < n: i += 2; continue
-        if stripped[i] == "[": return None, idx
-        if stripped[i] == "]": break
-        i += 1
-    if i >= n - 1 or stripped[i + 1] != ":": return None, idx
-    dest_idx, rest = idx, stripped[i + 2:]
-    dest, end_pos = _extract_dest_with_end(rest)
-    if dest is None:
-        if rest.strip() or idx + 1 >= len(parsed): return None, idx
-        nbq, ncol, nline = parsed[idx + 1]
-        if nbq != base_bq or _is_block_interrupt(nline, ncol): return None, idx
-        dest_idx, rest = idx + 1, nline
-        dest, end_pos = _extract_dest_with_end(rest)
-        if dest is None: return None, idx
-    tail = rest[end_pos:].strip()
-    if not tail: return dest, dest_idx + 1
-    close_ch = {'"': '"', "'": "'", "(": ")"}.get(tail[0])
-    if close_ch is None or dest_idx < no_close_before.get((base_bq, close_ch), -1): return None, idx
-    cur_idx, seg = dest_idx, tail[1:]
-    while True:
-        if close_ch in seg or (close_ch == ")" and "(" in seg):
-            j, m = 0, len(seg)
-            while j < m:
-                if seg[j] == "\\" and j + 1 < m: j += 2; continue
-                if close_ch == ")" and seg[j] == "(": return None, idx
-                if seg[j] == close_ch:
-                    return (dest, cur_idx + 1) if not seg[j + 1:].strip() else (None, idx)
-                j += 1
-        cur_idx += 1
-        if cur_idx >= len(parsed) or parsed[cur_idx][0] != base_bq or _is_block_interrupt(parsed[cur_idx][2], parsed[cur_idx][1]):
-            no_close_before[(base_bq, close_ch)] = max(no_close_before.get((base_bq, close_ch), -1), cur_idx)
-            return None, idx
-        seg = parsed[cur_idx][2]
-
-
-def _match_parens(text: str) -> dict[int, int]:
-    """Build strict O(N) open->close parenthesis map skipping backslash escapes and valid <...> spans."""
-    angle_end: dict[int, int] = {}
-    open_lt: int | None = None
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n: i += 2; continue
-        if ch == "<": open_lt = i
-        elif ch == "\n": open_lt = None
-        elif ch == ">" and open_lt is not None: angle_end[open_lt] = i; open_lt = None
-        i += 1
-    matches: dict[int, int] = {}
-    stack: list[int] = []
-    i = 0
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n: i += 2; continue
-        if ch == "<" and stack and i in angle_end: i = angle_end[i] + 1; continue
-        if ch == "(": stack.append(i)
-        elif ch == ")" and stack: matches[stack.pop()] = i
-        i += 1
-    return matches
-
-
-def _extract_paragraph_links(para_lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Extract inline Markdown links from a paragraph in strict O(N) time."""
-    if not para_lines: return []
-    raw_para = "\n".join(ln for _no, ln in para_lines)
-    if "(" not in raw_para or "[" not in raw_para: return []
-    masked = _mask_inline_code(raw_para)
-    paren_match = _match_parens(masked)
-    if not paren_match: return []
-    line_nos = [no for no, _ in para_lines]
-    starts, pos = [0], 0
-    for _no, ln in para_lines[:-1]:
-        pos += len(ln) + 1
-        starts.append(pos)
-
-    def _lineno_at(offset: int) -> int:
-        lo, hi = 0, len(starts) - 1
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if starts[mid] <= offset: lo = mid
-            else: hi = mid - 1
-        return line_nos[lo]
-
-    links: list[tuple[int, str]] = []
-    brackets: list[int] = []
-    i, n = 0, len(masked)
-    while i < n:
-        ch = masked[i]
-        if ch == "\\" and i + 1 < n: i += 2; continue
-        if ch == "[": brackets.append(i); i += 1; continue
-        if ch == "]":
-            if brackets:
-                brackets.pop()
-                if i + 1 < n and masked[i + 1] == "(":
-                    close_idx = paren_match.get(i + 1)
-                    if close_idx is not None:
-                        if (dest := _extract_dest(masked[i + 2:close_idx])) is not None:
-                            links.append((_lineno_at(i + 2), dest))
-                        i = close_idx + 1
-                        continue
-            i += 1
-            continue
-        i += 1
-    return links
-
-
-def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
-    """Extract inline and reference links outside fenced and indented code blocks."""
-    results: list[tuple[int, str]] = []
-    para_lines: list[tuple[int, str]] = []
-    fence_char, fence_len, fence_bq, in_para, para_bq = "", 0, 0, False, -1
-    no_close_before: dict[tuple[int, str], int] = {}
-
-    def _flush() -> None:
-        nonlocal in_para, para_bq
-        if para_lines:
-            results.extend(_extract_paragraph_links(para_lines))
-            para_lines.clear()
-        in_para, para_bq = False, -1
-
-    parsed = [_strip_blockquotes(ln) for ln in text.splitlines()]
-    idx, total_lines = 0, len(parsed)
-    while idx < total_lines:
-        lineno = idx + 1
-        bq_depth, start_col, inner = parsed[idx]
-        indent, pos = _leading_indent(inner, start_col)
-        is_blank = pos >= len(inner)
-        body = "" if is_blank else inner[pos:]
-        if fence_char:
-            if bq_depth < fence_bq:
-                fence_char, fence_len, fence_bq = "", 0, 0
-            else:
-                if bq_depth == fence_bq and indent <= 3 and not is_blank and (cm := _FENCE_RE.match(body)) is not None:
-                    mk = cm.group(1)
-                    if mk[0] == fence_char and len(mk) >= fence_len and not body[cm.end():].strip():
-                        fence_char, fence_len, fence_bq = "", 0, 0
-                idx += 1
-                continue
-        if is_blank:
-            _flush(); idx += 1; continue
-        if in_para and bq_depth > para_bq:
-            _flush()
-        ch = body[0]
-        if indent <= 3 and ch in "`~" and (fence := _is_fence_opener(body)) is not None:
-            _flush(); fence_char, fence_len, fence_bq = fence[0], fence[1], bq_depth; idx += 1; continue
-        if not in_para and indent >= 4:
-            idx += 1; continue
-        if not in_para and indent <= 3 and ch == "[":
-            ref_dest, next_idx = _match_ref_def_lines(parsed, idx, no_close_before)
-            if ref_dest is not None:
-                _flush(); results.append((lineno, ref_dest)); idx = next_idx; continue
-        if indent <= 3:
-            if ch in _NON_PARA_FIRST_CHARS and (
-                (ch == "#" and _ATX_HEADING_RE.match(body) is not None)
-                or (ch in "*-_=" and _THEMATIC_OR_SETEXT_RE.match(body) is not None)
-                or (ch == "<" and _HTML_INTERRUPT_RE.match(body) is not None)
-            ):
-                _flush(); results.extend(_extract_paragraph_links([(lineno, body)])); idx += 1; continue
-            if ch in _LIST_FIRST_CHARS and in_para and _LIST_INTERRUPT_RE.match(body) is not None:
-                _flush()
-        if not in_para: para_bq = bq_depth
-        para_lines.append((lineno, inner)); in_para = True; idx += 1
-    _flush()
-    return results
-
-
 def _resolve_worktree_path(root_resolved: Path, raw_joined: str) -> tuple[Path | None, str]:
     """Resolve a repo-relative working-tree path sequentially with POSIX symlink semantics."""
     if "\x00" in raw_joined or raw_joined.startswith(("/", "\\")) or _DRIVE_RE.match(raw_joined):
@@ -560,18 +276,6 @@ def _resolve_worktree_path(root_resolved: Path, raw_joined: str) -> tuple[Path |
     if not resolved.is_relative_to(root_resolved) or not resolved.exists():
         return None, "missing"
     return resolved, "ok"
-
-
-def _decode_md_dest(dest: str) -> str:
-    """Single-pass CommonMark backslash-escape and HTML5 character-reference decoder."""
-    def _sub(m: re.Match[str]) -> str:
-        if (esc := m.group(1)) is not None: return esc
-        ent = m.group(2)
-        if ent.startswith("#"):
-            val = int(ent[2:-1], 16) if ent[1] in "xX" else int(ent[1:-1], 10)
-            return "\ufffd" if val == 0 or val > 0x10FFFF or 0xD800 <= val <= 0xDFFF else chr(val)
-        return html.entities.html5.get(ent, m.group(0))
-    return _MD_DEST_TOKEN_RE.sub(_sub, dest)
 
 
 def _check_dest_prefix(cand: str, orig: str, rel: str, lineno: int) -> tuple[Violation | None, bool]:
@@ -669,7 +373,7 @@ def check_document_bytes(
         if any((b < 0x20 and b != 0x09) or b == 0x7F for b in raw_line):
             violations.append(Violation(rel, idx, "control_char", "non-printable ASCII control character"))
     text = norm.decode("utf-8", "replace")
-    for idx, line in enumerate(text.splitlines(), 1):
+    for idx, line in enumerate(_MD._split_md_lines(text), 1):
         if line != line.rstrip(" \t"):
             violations.append(Violation(rel, idx, "trailing_whitespace", "trailing whitespace at end of line"))
         for host_m in _HOST_PATH_RE.finditer(line):

@@ -324,6 +324,42 @@ class PublicHygieneCheckerTests(unittest.TestCase):
             self.assertTrue(all(v["code"] == "broken_link" for v in bq_vios))
             self.assertNotIn("missing_ignored.md", out_bqb)
 
+            # List-item fenced/indented code blocks (bullet, ordered, nested > - ~~~, and blank lines)
+            # suppress placeholder links without swallowing subsequent live links after fence close/exit.
+            list_doc = root / "docs" / "list_code.md"
+            list_doc.write_bytes(
+                b"- ~~~markdown\n  [Ex1](m1.md)\n\n  [Ex2](m2.md)\n  ~~~\n"
+                b"1. ```python\n   [Ex3](m3.md)\n   ```\n"
+                b"2. ~~~\n   [Ex4](m4.md)\n   ~~~\n"
+                b"-     [Ind1](m5.md)\n\n- item\n\n      [Ind2](m6.md)\n\n"
+                b"> - ~~~\n>   [Ex5](m7.md)\n>   ~~~\n"
+                b"- > ~~~\n  > [Ex6](m8.md)\n\n  [AfterInnerBq](after_bq.md)\n"
+                b"- ~~~\n  [Unclosed](m9.md)\n[AfterExit](after_exit.md)\n"
+                b"- [LiveBullet](live_bullet.md)\n",
+            )
+            rc_lc, out_lc, _ = _run_main(["--root", str(root), "--paths", "docs/list_code.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_lc, 1, out_lc)
+            lc_details = [v["detail"] for v in json.loads(out_lc)["violations"]]
+            self.assertEqual(len(lc_details), 3, lc_details)
+            for want in ("after_bq.md", "after_exit.md", "live_bullet.md"):
+                self.assertTrue(any(want in d for d in lc_details), (want, lc_details))
+
+            # Literal backticks in inline/angle link destinations stay intact while inline code spans still mask links.
+            (root / "docs" / "a`b`.md").write_bytes(b"# Ticks\n")
+            (root / "docs" / "a`b.md").write_bytes(b"# OneTick\n")
+            tick_doc = root / "docs" / "ticks.md"
+            tick_doc.write_bytes(
+                b"[Ticks](a`b`.md) [AngTicks](<a`b`.md>) [One](a`b.md) "
+                b"`[Code](missing_in_code.md)` [`lbl`](target.md) [`a]b`](a`b`.md)\n"
+                b"[BadTick](missing`tick`.md) [`code_lbl`](missing_code_lbl.md)\n",
+            )
+            rc_tk, out_tk, _ = _run_main(["--root", str(root), "--paths", "docs/ticks.md", "--json"], hermetic_git=True)
+            self.assertEqual(rc_tk, 1, out_tk)
+            tk_vios = json.loads(out_tk)["violations"]
+            self.assertEqual([(v["line"], v["code"]) for v in tk_vios], [(2, "broken_link"), (2, "broken_link")])
+            self.assertIn("missing_code_lbl.md", tk_vios[0]["detail"])
+            self.assertIn("missing`tick`.md", tk_vios[1]["detail"])
+
             # HTML5 named/numeric character references decode in one pass with backslash escapes before
             # splitting # fragments, ? queries, or percent-decoding.
             (root / "docs" / "foo&bar.md").write_bytes(b"# Amp\n")
@@ -616,11 +652,13 @@ class PublicHygieneCheckerTests(unittest.TestCase):
             (seed / "docs" / "foo-bar.md").write_bytes(b"# Dash\n")
             (seed / "docs" / "foo&amp;bar.md").write_bytes(b"# EscAmp\n")
             (seed / "docs" / "foo&").write_bytes(b"# Decoy\n")
+            (seed / "docs" / "a`b`.md").write_bytes(b"# Ticks\n")
             (seed / "docs" / "guide.md").write_bytes(
                 b"# Guide\nSee [Target](target.md), [Esc](foo\\(1\\).md), [Alias](ok_alias.md), "
                 b"[Amp](foo&amp;bar.md#sec), [Dash](foo&#45;bar.md), [Hex](target.md&#x23;sec), "
-                b"and [EscAmp](foo\\&amp;bar.md).\n\n"
+                b"[EscAmp](foo\\&amp;bar.md), [Ticks](a`b`.md), [Ang](<a`b`.md>), and [`lbl`](target.md).\n\n"
                 b"> ~~~markdown\n> [Example](missing_quoted.md)\n> ~~~\n\n"
+                b"- ~~~markdown\n  [ListEx](missing_list.md)\n  ~~~\n\n"
                 b">     [Indented](missing_indent.md)\n"
             )
             (seed / "docs" / "link_ent_bad.md").write_bytes(
@@ -740,7 +778,10 @@ class PublicHygieneCheckerTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["checked_count"], len(hygiene.DEFAULT_PUBLIC_DOCS))
 
-        rc_pass, out_pass, _ = _run_main(["--paths", "tools/check_public_hygiene.py"], hermetic_git=True, keep_system=True)
+        rc_pass, out_pass, _ = _run_main(
+            ["--paths", "tools/check_public_hygiene.py", "tools/_public_hygiene_md.py"],
+            hermetic_git=True, keep_system=True,
+        )
         self.assertEqual(rc_pass, 0, out_pass)
         self.assertTrue(out_pass.startswith("PASS:"), out_pass)
         with tempfile.TemporaryDirectory() as tmp:

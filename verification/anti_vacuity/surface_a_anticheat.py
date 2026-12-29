@@ -257,48 +257,48 @@ def _contradiction(expr, params=""):
                 for j, dkj in list(dist[k].items()): dist[i][j] = min(dik + dkj, dist[i].get(j, dik + dkj))
         if dist[k][k] < 0: return True
     return any(dist[b].get(a, d + 1) <= d and dist[a].get(b, -d + 1) <= -d for a, b, d in neq)
-_UC_RE = tuple(re.compile(p) for p in (r"\b(?:return|break|continue)\b|" + _STOP_MACRO, r"^\s*(?:let|const|static)\b([^;=]*)", r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", r"(?<![.\w:])(?:self\s*::\s*)?(?:r#)?(\w+)\s*(?:::\s*<[^>]+>\s*)?\(", r"\b(?:r#)?([A-Za-z_]\w*)", r"\{\s*#\s*!\s*\["))
+_R_STOP, _R_LET, _R_CUT, _R_CALL, _R_ID, _R_IA = (re.compile(p) for p in (r"\b(?:return|break|continue)\b|" + _STOP_MACRO, r"^\s*(?:let|const|static)\b([^;=]*)", r"(?:^|[^\w&|])(?:move\s+)?\|[^|]*\||&&|\|\||\b(?:if|match|while|for|loop|fn)\b|(?:(?<!\br)#|\{)", r"(?<![.\w:])(?:self\s*::\s*)?(?:r#)?(\w+)\s*(?:::\s*<[^>]+>\s*)?\(", r"\b(?:r#)?([A-Za-z_]\w*)", r"\{\s*#\s*!\s*\["))
 def _uncond_calls(body):
-    r_stop, r_let, r_cut, r_call, r_id, r_ia = _UC_RE
-    calls, shadow, undo, stack, pairs, opens = set(), set(), [[]], [(1, len(body) - 1)], {}, {"{": [], "[": [], "(": []}
+    calls, shadow, undo, stack, pairs, opens, empty = set(), set(), [[]], [(1, len(body) - 1, False)], {}, {"{": [], "[": [], "(": []}, frozenset()
     for k, c in enumerate(body):
         if c in opens: opens[c].append(k)
         elif c in "}])" and opens[opp := {"}": "{", "]": "[", ")": "("}[c]]: pairs[opens[opp].pop()] = k + 1
     stops = [m.start() for m in re.finditer(r"\b(?:return|loop)\b|\bwhile\s+\(*\s*true\b|" + _STOP_MACRO, body)]
     def scan(chunk, suppress=False):
-        if not chunk.strip(): return 0, chunk, False
+        if not chunk.strip(): return 0, chunk, False, None
         j = 0
         while "#" in chunk and (am := re.match(r"\s*#\s*!?\s*\[", chunk[j:])): j = _end(chunk, j + am.end() - 1)
         chunk, had = chunk[j:], bool(j)
-        stopped = bool(m := r_stop.search(chunk))
-        work = chunk[:m.start()] if stopped else chunk
-        if lm := r_let.match(work):
-            if "{" in lm[1]: return 1, chunk, True
-            shadow.update(added := set(r_id.findall(re.sub(r":[^,)=]+", "", lm[1]) if ":" in lm[1] else lm[1])) - shadow); undo[-1].extend(added)
+        stopped = bool(m := _R_STOP.search(chunk)); work, pend = chunk[:m.start()] if stopped else chunk, None
+        if lm := _R_LET.match(work):
+            if "{" in lm[1]: return 1, chunk, True, None
+            pend, work = set(_R_ID.findall(re.sub(r":[^,)=]+", "", lm[1]) if ":" in lm[1] else lm[1])), work[lm.end():]
         if not had and not suppress and "(" in work:
             while "!" in work and (mm := re.search(r"\b(?:r#)?\w+\s*!\s*[(\[{]", work)):
                 try: work = work[:mm.start()] + " " + work[_end(work, mm.end() - 1):]
                 except ValueError: work = work[:mm.start()]
-            if cut := r_cut.search(work): work = work[:cut.start()]
-            calls.update(set(r_call.findall(work)) - shadow)
-        return 2 if stopped else 0, chunk, had
+            if cut := _R_CUT.search(work): work = work[:cut.start()]
+            calls.update(set(_R_CALL.findall(work)) - shadow)
+        return 2 if stopped else 0, chunk, had, pend
     while stack:
-        if not (frame := stack.pop()): shadow.difference_update(undo.pop()); continue
-        i, n = frame; s = i; after_skip = cont = False
+        if (frame := stack.pop())[0] is None:
+            shadow.difference_update(undo.pop()); shadow.update(added := frame[1] - shadow); undo[-1].extend(added); continue
+        i, n, mid = frame; s = i; after_skip = cont = mid
         while i <= n:
             ch = body[i] if i < n else ""
             if not ch or ch in ";{":
-                end, (st, head, had) = ((pairs.get(i) or _end(body, i)) if ch == "{" else i + 1), scan(chunk := body[s:i], cont or (after_skip and not re.match(r"^\s*(?:(?!(?:as|else|in|is|where|implies|by)\b)[A-Za-z_]|#\s*!?\s*\[)", chunk)))
+                end, (st, head, had, pend) = ((pairs.get(i) or _end(body, i)) if ch == "{" else i + 1), scan(chunk := body[s:i], cont or (after_skip and not re.match(r"^\s*(?:(?!(?:as|else|in|is|where|implies|by)\b)[A-Za-z_]|#\s*!?\s*\[)", chunk)))
                 if st == 2: return calls
                 if st or (ch == "{" and head.strip() and re.match(r"^\s*(?:let|const|static)\b[^=]*$", head)): break
                 if ch == "{":
-                    iattr, bh = bool(r_ia.match(body, i, end)), not head.strip()
-                    walk = not cont and not had and ((bh and not after_skip and not iattr) or (re.match(r"^\s*assert\s*\(", head) and re.search(r"\bby\s*$", head) and not re.search(r"\b(?:forall|exists|implies|if|while|for|match|fn|loop|else)\b|==>|<==", head)))
+                    iattr, bh, lbi = bool(_R_IA.match(body, i, end)), not head.strip(), bool(re.match(r"^\s*let\b[^;=]*=\s*$", head))
+                    walk = not cont and not had and (((bh and not after_skip) or lbi) and not iattr or (re.match(r"^\s*assert\s*\(", head) and re.search(r"\bby\s*$", head) and not re.search(r"\b(?:forall|exists|implies|if|while|for|match|fn|loop|else)\b|==>|<==", head)))
                     div = bool((not bh and re.match(r"^\s*(?:loop\b|while\s+\(*\s*true\b)", head)) or bisect_left(stops, i) < bisect_left(stops, end))
-                    if walk: stack.extend(([] if div else [(end, n)]) + [None, (i + 1, end - 1)]); undo.append([]); break
+                    if walk: stack.extend(([] if div else [(end, n, lbi)]) + [(None, pend if lbi else empty), (i + 1, end - 1, False)]); undo.append([]); break
                     if div: return calls
                     after_skip, cont = True, cont or not re.match(r"^\s*(?:(?:if|else|while|for|loop|match|assert|fn|proof|exec|spec|unsafe|async|pub|impl|trait|mod|struct|enum|union)\b|'\w+\s*:)", head)
                 else: after_skip = cont = False
+                if pend: shadow.update(added := pend - shadow); undo[-1].extend(added)
                 s = i = end
             else: i = (pairs.get(i) or _end(body, i)) if ch in "([" else i + 1
     return calls

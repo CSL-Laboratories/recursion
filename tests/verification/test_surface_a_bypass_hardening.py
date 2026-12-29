@@ -322,6 +322,58 @@ class SurfaceABypassHardeningTests(unittest.TestCase):
         self.assertEqual(a.forbidden_in_source("h.rs", "#[cfg(kani)]\nfn h() {}\n"), [])
         self.assertEqual(a.forbidden_in_source("verification/verus/src/ok.rs", "#[cfg(test)]\nproof fn witness_ok() {}\n"), [])
 
+    def test_a6_let_initializer_scope_and_block_initializers(self):
+        lemma1 = "proof fn lemma_ok(x: int) requires x > 0, ensures x >= 1, {}\n"
+        lemma_pair = (
+            "proof fn lemma_a(x: int) requires x > 0, {}\n"
+            "proof fn lemma_ok(x: int) requires x > 0, {}\n"
+        )
+        for label, witness in (
+            ("let_self_init", "proof fn witness_ok() { let lemma_ok = lemma_ok(1); }\n"),
+            ("let_init_then_shadow", "proof fn witness_init_then_shadow() { let lemma_ok = lemma_ok(1); lemma_ok(2); }\n"),
+            ("let_tuple_self_init", "proof fn witness_ok() { let (_a, lemma_ok) = (0, lemma_ok(1)); lemma_ok(2); }\n"),
+            ("let_typed_self_init", "proof fn witness_ok() { let lemma_ok: int = lemma_ok(1); lemma_ok(2); }\n"),
+            ("let_block_init", "proof fn witness_block_init() { let lemma_ok = { lemma_ok(1) }; }\n"),
+            ("let_block_init_then_shadow", "proof fn witness_block_init() { let lemma_ok = { lemma_ok(1) }; lemma_ok(2); }\n"),
+            ("let_block_init_scoped_exit", "proof fn witness_ok() { { let lemma_ok = { 0 }; let _ = lemma_ok(1); } lemma_ok(1); }\n"),
+            ("let_block_inner_shadow_stays_inner", "proof fn witness_ok() { let _x = { let lemma_ok = 0; let _ = lemma_ok(1); 0 }; lemma_ok(1); }\n"),
+        ):
+            with self.subTest(ok_case=label):
+                self.assertEqual(a.check_a6_requires_witness([self.write(f"let_ok_{label}.rs", lemma1 + witness)]), [])
+
+        # Confirm initializer collects lemma_a while the subsequent lemma_ok(2) call is shadowed.
+        shadow_second = lemma_pair + "proof fn witness_init_then_shadow() { let lemma_ok = lemma_a(1); lemma_ok(2); }\n"
+        errors = a.check_a6_requires_witness([self.write("let_shadow_second.rs", shadow_second)])
+        self.assertCodes(errors, "E_AV_VACUOUS_PRE")
+        self.assertEqual(errors[0].detail, "lemma_ok")
+        shadow_second_blk = lemma_pair + "proof fn witness_init_then_shadow() { let lemma_ok = { lemma_a(1) }; lemma_ok(2); }\n"
+        errors_blk = a.check_a6_requires_witness([self.write("let_shadow_second_blk.rs", shadow_second_blk)])
+        self.assertCodes(errors_blk, "E_AV_VACUOUS_PRE")
+        self.assertEqual(errors_blk[0].detail, "lemma_ok")
+
+        for label, witness in (
+            ("let_shadow_after", "proof fn witness_shadow_after() { let lemma_ok = 0; lemma_ok(1); }\n"),
+            ("let_outer_shadow_before_self_init", "proof fn witness_dead() { let lemma_ok = 0; let lemma_ok = lemma_ok(1); }\n"),
+            ("let_outer_shadow_before_block_init", "proof fn witness_dead() { let lemma_ok = 0; let lemma_ok = { lemma_ok(1) }; }\n"),
+            ("let_block_init_inner_shadow", "proof fn witness_dead() { let lemma_ok = { let lemma_ok = 0; lemma_ok(1) }; }\n"),
+            ("bare_let_block_init_inner_shadow", "proof fn witness_dead() { { let lemma_ok = { let lemma_ok = 0; lemma_ok(1) }; } }\n"),
+            ("let_block_init_then_shadow_only", "proof fn witness_dead() { let lemma_ok = { 0 }; lemma_ok(1); }\n"),
+            ("let_block_init_attr_still_shadows", "proof fn witness_dead() { #[allow(unused)] let lemma_ok = { lemma_ok(1) }; lemma_ok(2); }\n"),
+            ("let_block_init_inner_attr_still_shadows", "proof fn witness_dead() { let lemma_ok = { #![cfg(kani)] lemma_ok(1) }; lemma_ok(2); }\n"),
+            ("let_block_init_else_return_diverges", "proof fn witness_dead() { let Some(_x) = { None } else { return; }; lemma_ok(1); }\n"),
+            ("let_block_init_else_dead_call", "proof fn witness_dead() { let Some(_x) = { None } else { lemma_ok(1); return; }; }\n"),
+            ("let_block_init_return_diverges", "proof fn witness_dead() { let _x = { return; }; lemma_ok(1); }\n"),
+            ("let_block_init_loop_diverges", "proof fn witness_dead() { let _x = { loop {} }; lemma_ok(1); }\n"),
+            ("let_block_init_shortcircuit_tail", "proof fn witness_dead() { let _x = { false } && lemma_ok(1); }\n"),
+            ("let_tuple_struct_pat_not_call", "proof fn witness_dead() { let lemma_ok(_a) = mk(); }\n"),
+            ("let_lambda_self_init", "proof fn witness_dead() { let lemma_ok = |x: int| lemma_ok(x); }\n"),
+            ("let_shortcircuit_self_init", "proof fn witness_dead() { let lemma_ok = false && lemma_ok(1); }\n"),
+            ("if_let_block_not_walked", "proof fn witness_dead() { if let Some(_) = { lemma_ok(1) } {} }\n"),
+        ):
+            with self.subTest(bad_case=label):
+                errs = a.check_a6_requires_witness([self.write(f"let_bad_{label}.rs", lemma1 + witness)])
+                self.assertCodes(errs, "E_AV_VACUOUS_PRE")
+
     def test_a6_uncond_calls_linear_time_on_5k_lets_and_5k_nested_blocks(self):
         lemma = "proof fn lemma_ok(x: int, y: int) requires x < y, ensures y > x, {}\n"
         lets = "".join(f"let v{k} = {k}; " for k in range(5000))

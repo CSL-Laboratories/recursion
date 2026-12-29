@@ -75,7 +75,9 @@ class DaemonFlightController:
         self._tbw1_budget_bytes = raw_tbw1 if raw_tbw1 >= MIN_TBW1_DISK_BUDGET_BYTES else 0
         self._extra_roots = tuple(Path(os.path.abspath(os.fspath(r))) for r in workspace_roots)
         self._lock, self._store_lock, self._tbw1_lock = threading.RLock(), threading.RLock(), threading.Lock()
-        self._store: FlightBundleStore = FlightBundleStore(None, budget_bytes=budget_bytes)
+        self._store: FlightBundleStore = FlightBundleStore(
+            None, budget_bytes=budget_bytes, max_summary_cache_bytes=resolved_cache_ram,
+        )
         self._control: Any = None
         self._starter: Any = None
         # bundle_id -> (bundle, rubric_dict, meta, cache_ram_bytes)
@@ -116,7 +118,9 @@ class DaemonFlightController:
         state_dir = getattr(self._service, "_state_dir", None)
         with self._store_lock, self._lock:
             old_store = self._store
-            store = self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
+            store = self._store = FlightBundleStore(
+                state_dir, budget_bytes=self._budget_bytes, max_summary_cache_bytes=self._max_cache_ram_bytes,
+            )
             self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
             for coll in (self._bundles, self._live_runs, self._finalizing_runs,
                          self._early_results, self._finalized_runs, self._pre_start_snapshots):
@@ -294,22 +298,20 @@ class DaemonFlightController:
     def _cache_bundle_locked(
         self, bundle_id: str, bundle: FlightBundle, rubric_dict: dict[str, Any] | None,
         meta: dict[str, Any], *, disk_backed: bool, entry_bytes: int | None = None,
+        max_ram_bytes: int | None = None,
     ) -> bool:
         prior = self._bundles.pop(bundle_id, None)
-        if prior is not None:
-            self._cache_ram_bytes = max(0, self._cache_ram_bytes - prior[3])
-        if entry_bytes is None:
-            entry_bytes = _bundle_cache_ram_bytes(bundle)
-        if entry_bytes > self._max_cache_ram_bytes:
-            return disk_backed
+        if prior is not None: self._cache_ram_bytes = max(0, self._cache_ram_bytes - prior[3])
+        if entry_bytes is None: entry_bytes = _bundle_cache_ram_bytes(bundle)
+        cap = self._max_cache_ram_bytes if max_ram_bytes is None else max_ram_bytes
+        if entry_bytes > cap: return disk_backed
         while self._bundles and (
             len(self._bundles) >= MAX_IN_MEMORY_BUNDLES
-            or (self._cache_ram_bytes + entry_bytes) > self._max_cache_ram_bytes
+            or (self._cache_ram_bytes + entry_bytes) > cap
         ):
             _old_id, (_ob, _or, _om, old_ram) = self._bundles.popitem(last=False)
             self._cache_ram_bytes = max(0, self._cache_ram_bytes - old_ram)
-            if not disk_backed:
-                self._in_memory_evicted += 1
+            if not disk_backed: self._in_memory_evicted += 1
         self._bundles[bundle_id] = (bundle, rubric_dict, meta, entry_bytes)
         self._cache_ram_bytes += entry_bytes
         return True
@@ -369,16 +371,20 @@ class DaemonFlightController:
                     return False, "bundle_exceeds_max_file_bytes", meta
                 if len(payload) > self._budget_bytes:
                     return False, "bundle_exceeds_budget", meta
+            if use_disk and entry_bytes <= self._max_cache_ram_bytes:
+                store.trim_summary_cache(self._max_cache_ram_bytes - entry_bytes)
+            summary_bytes = store.summary_cache_bytes if use_disk else 0
             with self._lock:
-                for eid in evicted_ids:
-                    self._evict_from_cache_locked(eid)
-                if skip_if_finalized and bundle_id in self._finalized_runs:
-                    return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
-                cached = self._cache_bundle_locked(
-                    bundle_id, bundle, rubric_dict, meta, disk_backed=use_disk, entry_bytes=entry_bytes,
+                for eid in evicted_ids: self._evict_from_cache_locked(eid)
+                superseded = skip_if_finalized and bundle_id in self._finalized_runs
+                cached = True if superseded else self._cache_bundle_locked(
+                    bundle_id, bundle, rubric_dict, meta, disk_backed=use_disk,
+                    entry_bytes=entry_bytes, max_ram_bytes=max(0, self._max_cache_ram_bytes - summary_bytes),
                 )
-                if not cached:
-                    return False, "bundle_exceeds_ram_cache_budget", meta
+                cache_ram_now = self._cache_ram_bytes
+            if use_disk: store.trim_summary_cache(max(0, self._max_cache_ram_bytes - cache_ram_now))
+            if superseded: return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
+            if not cached: return False, "bundle_exceeds_ram_cache_budget", meta
             return True, "ok", meta
 
     def _load_bundle(self, bundle_id: str, *, cold_reload: bool = False) -> tuple[

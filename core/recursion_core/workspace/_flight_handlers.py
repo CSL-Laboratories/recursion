@@ -288,7 +288,7 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         active_sessions = len(ctrl._live_runs) + len(getattr(ctrl, "_finalizing_runs", ()))
         backend = "sqlite_turnlog" if ctrl._disk_tbw1_eligible_locked() else "memory_only"
         tbw1_rotations = ctrl._tbw1_rotations
-        cache_ram_bytes = ctrl._cache_ram_bytes
+        cache_ram_bytes = ctrl._cache_ram_bytes + ctrl._store.summary_cache_bytes
         live_snapshot_ram_bytes = getattr(ctrl, "_live_snapshot_ram_bytes", 0)
     return {
         "code": "ok",
@@ -347,8 +347,11 @@ def handle_list(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str,
         mem_snapshot = list(ctrl._bundles.items())
     if use_disk:
         with ctrl._store_lock:
+            with ctrl._lock:
+                store = ctrl._store
+                summary_budget = max(0, ctrl._max_cache_ram_bytes - ctrl._cache_ram_bytes)
             page, total_count, next_after, list_err = store.list_summaries_page(
-                limit=limit, after=after, outcome=outcome,
+                limit=limit, after=after, outcome=outcome, max_cache_bytes=summary_budget,
             )
         if list_err is not None:
             return {"code": "request_invalid", "detail": list_err}

@@ -6,6 +6,7 @@ import errno
 import gc
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -505,6 +506,140 @@ class FlightStoreDurabilityHardeningTests(unittest.TestCase):
         self.assertEqual(cursor_ok["code"], "ok", cursor_ok)
         self.assertEqual(cursor_ok["total_count"], 6)
         self.assertEqual([b["bundle_id"] for b in cursor_ok["bundles"]], ["tr-005", "tr-006"])
+
+    def test_summary_cache_bounded_and_accounted_on_write_and_cold_list(self) -> None:
+        def deep_size(obj) -> int:
+            seen: set[int] = set()
+            stack = [obj]
+            total = 0
+            while stack:
+                cur = stack.pop()
+                oid = id(cur)
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                total += sys.getsizeof(cur)
+                if isinstance(cur, dict):
+                    for k, v in cur.items():
+                        stack.append(k)
+                        stack.append(v)
+                elif isinstance(cur, (list, tuple, set, frozenset)):
+                    stack.extend(cur)
+            return total
+
+        # 1) Tight 1024-byte cap across 30 bundles: summary cache retains 0 oversized summaries.
+        tmpdir, state_dir, hooks, control, _reg, _starter, context, store = _make_composed_daemon(
+            flight_budget_bytes=500_000,
+            max_cache_ram_bytes=1024,
+        )
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        self.assertEqual(control.call("flight.status", {})["code"], "ok")
+        ctrl = workspace_hooks.service_of(hooks)._flight_ctrl
+        fstore = ctrl._store
+        for idx in range(30):
+            ans = control.call(
+                "flight.record",
+                {
+                    "bundle_id": f"tight-{idx:03d}",
+                    "base_files": {"/a.txt": f"payload-{idx}\n"},
+                    "steps": [{"tool": "vfs.cat", "path": "/a.txt"}],
+                },
+            )
+            self.assertEqual(ans["code"], "ok", ans)
+            self.assertLessEqual(fstore.summary_cache_bytes, 1024)
+            self.assertLessEqual(ctrl._cache_ram_bytes + fstore.summary_cache_bytes, 1024)
+
+        self.assertEqual(len(fstore._summary_cache), 0)
+        self.assertEqual(fstore.summary_cache_bytes, 0)
+        st = control.call("flight.status", {})
+        self.assertEqual(st["code"], "ok")
+        self.assertLessEqual(st["cache_ram_bytes"], 1024)
+        self.assertEqual(st["cache_ram_bytes"], ctrl._cache_ram_bytes + fstore.summary_cache_bytes)
+
+        listed = control.call("flight.list", {"limit": 2})
+        self.assertEqual(listed["code"], "ok")
+        self.assertEqual(listed["total_count"], 30)
+        self.assertEqual(len(listed["bundles"]), 2)
+        self.assertEqual(fstore.summary_cache_bytes, 0)
+        self.assertLessEqual(control.call("flight.status", {})["cache_ram_bytes"], 1024)
+
+        # 2) Cold listing with explicit summary budget enforces byte bound mid-scan and post-scan.
+        cold_cap = 6000
+        cold = flight_store.FlightBundleStore(state_dir, budget_bytes=500_000, max_summary_cache_bytes=cold_cap)
+        self.addCleanup(cold.close)
+        peak_bytes = [0]
+        orig_put = cold._summary_cache.put_entry
+
+        def observing_put(*args, **kwargs):
+            res = orig_put(*args, **kwargs)
+            peak_bytes[0] = max(peak_bytes[0], cold._summary_cache.bytes_used)
+            return res
+
+        with mock.patch.object(cold._summary_cache, "put_entry", side_effect=observing_put):
+            c_page, c_total, c_next, c_err = cold.list_summaries_page(limit=2)
+        self.assertIsNone(c_err)
+        self.assertEqual(c_total, 30)
+        self.assertEqual(len(c_page), 2)
+        self.assertIsNotNone(c_next)
+        self.assertGreater(cold.summary_cache_bytes, 0)
+        self.assertLessEqual(peak_bytes[0], cold_cap)
+        self.assertLessEqual(cold.summary_cache_bytes, cold_cap)
+        self.assertLessEqual(deep_size(cold._summary_cache), cold_cap)
+
+        # Corrupt files (negative cache entries) are also byte-accounted and bounded.
+        bdir = state_dir / "flight" / "bundles"
+        for idx in range(40):
+            (bdir / f"bad-{idx:03d}.json").write_text("{corrupt", encoding="ascii")
+        _p2, c_total2, _n2, c_err2 = cold.list_summaries_page(limit=1)
+        self.assertIsNone(c_err2)
+        self.assertEqual(c_total2, 30)
+        self.assertLessEqual(cold.summary_cache_bytes, cold_cap)
+        cold.close()
+        self.assertEqual(cold.summary_cache_bytes, 0)
+        self.assertEqual(len(cold._summary_cache), 0)
+
+        # 3) Mid-sized shared cap accounts bundle + summary RAM together and handles wide touched_paths.
+        mid_cap = 8192
+        tmpdir2, _state2, hooks2, control2, _r2, _s2, ctx2, store2 = _make_composed_daemon(
+            flight_budget_bytes=500_000,
+            max_cache_ram_bytes=mid_cap,
+        )
+        self.addCleanup(_shutdown_harness, tmpdir2, hooks2, ctx2, store2)
+        self.assertEqual(control2.call("flight.status", {})["code"], "ok")
+        ctrl2 = workspace_hooks.service_of(hooks2)._flight_ctrl
+        fstore2 = ctrl2._store
+        for idx in range(20):
+            ans = control2.call(
+                "flight.record",
+                {
+                    "bundle_id": f"mid-{idx:03d}",
+                    "base_files": {"/a.txt": f"m-{idx}\n"},
+                    "steps": [{"tool": "vfs.cat", "path": "/a.txt"}],
+                },
+            )
+            self.assertEqual(ans["code"], "ok", ans)
+            st_mid = control2.call("flight.status", {})
+            self.assertEqual(st_mid["cache_ram_bytes"], ctrl2._cache_ram_bytes + fstore2.summary_cache_bytes)
+            self.assertLessEqual(st_mid["cache_ram_bytes"], mid_cap)
+
+        self.assertGreater(fstore2.summary_cache_bytes, 0)
+        self.assertLessEqual(deep_size(fstore2._summary_cache), mid_cap)
+        # Wide touched_paths summary (> mid_cap) is not cached and never breaches mid_cap.
+        wide_files = {f"/dir_{i:02d}/nested_path_entry_{i:03d}.txt": "x\n" for i in range(120)}
+        wide_steps = [{"tool": "vfs.cat", "path": p} for p in sorted(wide_files)]
+        wide_ans = control2.call(
+            "flight.record",
+            {"bundle_id": "mid-wide", "base_files": wide_files, "steps": wide_steps},
+        )
+        self.assertEqual(wide_ans["code"], "ok", wide_ans)
+        self.assertNotIn("mid-wide", fstore2._summary_cache)
+        st_wide = control2.call("flight.status", {})
+        self.assertEqual(st_wide["cache_ram_bytes"], ctrl2._cache_ram_bytes + fstore2.summary_cache_bytes)
+        self.assertLessEqual(st_wide["cache_ram_bytes"], mid_cap)
+        mid_list = control2.call("flight.list", {"limit": 5})
+        self.assertEqual(mid_list["code"], "ok")
+        self.assertEqual(mid_list["total_count"], 21)
+        self.assertLessEqual(control2.call("flight.status", {})["cache_ram_bytes"], mid_cap)
 
 
 if __name__ == "__main__":

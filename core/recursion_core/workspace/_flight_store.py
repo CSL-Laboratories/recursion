@@ -16,13 +16,15 @@ from recursion_core.workspace._flight_workspace_capture import (
     deserialize_provenance_envelope, serialize_provenance_envelope,
 )
 from recursion_core.workspace._flight_schema import (
-    BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, FLIGHT_ENVELOPE_SCHEMA, FLIGHT_SUBDIR,
-    HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES, MAX_FLIGHT_BUDGET_BYTES, MIN_FLIGHT_BUDGET_BYTES,
-    _FILE_ATTRIBUTE_REPARSE_POINT, _HEX64_RE, _VALID_OUTCOMES, _is_link_or_reparse,
-    _parse_rubric, _redact_ambient, _valid_utf8_str, validate_bundle_id,
+    BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, DEFAULT_MAX_CACHE_RAM_BYTES, FLIGHT_ENVELOPE_SCHEMA,
+    FLIGHT_SUBDIR, HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES, MAX_FLIGHT_BUDGET_BYTES,
+    MIN_FLIGHT_BUDGET_BYTES, _FILE_ATTRIBUTE_REPARSE_POINT, _HEX64_RE, _VALID_OUTCOMES,
+    _is_link_or_reparse, _parse_rubric, _redact_ambient, _valid_utf8_str, validate_bundle_id,
 )
+from recursion_core.workspace._flight_summary_cache import BoundedSummaryCache, parse_summary_bytes
 from recursion_core.workspace._types import (
-    BUNDLE_SCHEMA, AmbientBoundary, BoundarySnapshot, FlightBundle, ToolStep, canonical_json,
+    BUNDLE_SCHEMA, DEFAULT_MAX_RAM_BYTES, AmbientBoundary, BoundarySnapshot, FlightBundle,
+    ToolStep, canonical_json,
 )
 
 __all__ = [
@@ -284,9 +286,18 @@ class FlightBundleStore:
     the daemon's local ``<state_dir>/flight/`` trust boundary.
     """
 
-    def __init__(self, state_dir: Path | None, *, budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES) -> None:
+    def __init__(
+        self, state_dir: Path | None, *, budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES,
+        max_summary_cache_bytes: int | None = None,
+    ) -> None:
         if type(budget_bytes) is not int or not (MIN_FLIGHT_BUDGET_BYTES <= budget_bytes <= MAX_FLIGHT_BUDGET_BYTES):
             raise ValueError(f"budget_bytes must be an int in [{MIN_FLIGHT_BUDGET_BYTES}, {MAX_FLIGHT_BUDGET_BYTES}]")
+        if max_summary_cache_bytes is None:
+            resolved_summary_cap = min(DEFAULT_MAX_CACHE_RAM_BYTES, budget_bytes)
+        else:
+            if type(max_summary_cache_bytes) is not int or not (0 <= max_summary_cache_bytes <= DEFAULT_MAX_RAM_BYTES):
+                raise ValueError(f"max_summary_cache_bytes must be an int in [0, {DEFAULT_MAX_RAM_BYTES}]")
+            resolved_summary_cap = max_summary_cache_bytes
         self._state_dir, self._budget_bytes = state_dir, budget_bytes
         self._flight_dir = (state_dir / FLIGHT_SUBDIR) if state_dir is not None else None
         self._bundles_dir, self._key_path = (
@@ -298,7 +309,7 @@ class FlightBundleStore:
         self._seq_marker_names: set[str] = set()
         # bundle_id -> (gen, recorded_seq | None, mtime_ns, size_bytes, ino)
         self._index: dict[str, tuple[int, int | None, int, int, int]] = {}
-        self._summary_cache: dict[str, tuple[tuple[int, int, int, int, int], bytes, dict[str, Any] | None]] = {}
+        self._summary_cache = BoundedSummaryCache(resolved_summary_cap)
         self._tracked_bytes: int | None = None
         self._verified_dirs: dict[Path, tuple[int, int, int]] = {}
         self._indexed = self._seq_seeded = self._swept_temps = self._prefetch_started = self._closed = False
@@ -316,6 +327,14 @@ class FlightBundleStore:
     def bundles_dir(self) -> Path | None: return self._bundles_dir
     @property
     def evicted_count(self) -> int: return self._evicted_count
+    @property
+    def max_summary_cache_bytes(self) -> int: return self._summary_cache.max_bytes
+    @property
+    def summary_cache_bytes(self) -> int:
+        with self._io_lock: return self._summary_cache.bytes_used
+
+    def trim_summary_cache(self, max_bytes: int | None = None) -> int:
+        with self._io_lock: return self._summary_cache.trim(max_bytes)
 
     def next_seq(self) -> int:
         with self._io_lock:
@@ -440,8 +459,8 @@ class FlightBundleStore:
             thread.join(timeout=max(0.0, float(timeout_s)))
             if not thread.is_alive():
                 with self._prefetch_lock:
-                    if self._prefetch_thread is thread:
-                        self._prefetch_thread = None
+                    if self._prefetch_thread is thread: self._prefetch_thread = None
+        with self._io_lock: self._summary_cache.clear()
 
     def read_hmac_key(self) -> bytes | None:
         if (cached := self._hmac_key) is not None: return cached
@@ -704,9 +723,11 @@ class FlightBundleStore:
             seq_val = int(recorded_seq)
             self._index[bundle_id] = (1, seq_val, int(written_info.st_mtime_ns), new_size, 0 if os.name == "nt" else int(written_info.st_ino))
             if self._hmac_key is not None and (t_info := self._lstat_reg(target)) is not None:
-                self._summary_cache[bundle_id] = (_summary_stat_sig(t_info), self._hmac_key, self._parse_summary_bytes(bundle_id, payload, self._hmac_key))
-            else:
-                self._summary_cache.pop(bundle_id, None)
+                self._summary_cache.put_entry(
+                    bundle_id, _summary_stat_sig(t_info), self._hmac_key,
+                    self._parse_summary_bytes(bundle_id, payload, self._hmac_key),
+                )
+            else: self._summary_cache.pop(bundle_id, None)
             self._tracked_bytes = used + new_size
             self._seq_counter = max(self._seq_counter, seq_val)
             self._persist_seq_marker(seq_val)
@@ -722,51 +743,27 @@ class FlightBundleStore:
 
     @staticmethod
     def _parse_summary_bytes(valid: str, raw: bytes, hmac_key: bytes) -> dict[str, Any] | None:
-        import hmac
-
-        try:
-            doc = json.loads(raw.decode("ascii"))
-            if (not isinstance(doc, dict) or doc.get("envelope_schema") != FLIGHT_ENVELOPE_SCHEMA
-                    or doc.get("bundle_id") != valid or type(stored_mac := doc.get("envelope_hmac")) is not str
-                    or not _HEX64_RE.fullmatch(stored_mac)):
-                return None
-            zdr = doc.get("bundle")
-            if (not hmac.compare_digest(_compute_envelope_hmac(hmac_key, {k: v for k, v in doc.items() if k != "envelope_hmac"}), stored_mac)
-                    or not isinstance(zdr, dict) or zdr.get("schema") != BUNDLE_SCHEMA):
-                return None
-            outcome, braw, steps = zdr.get("outcome"), zdr.get("boundary"), zdr.get("steps")
-            if (outcome not in _VALID_OUTCOMES or not isinstance(braw, dict) or not isinstance(steps, list)
-                    or not isinstance(read_set := braw.get("read_set", []), list)
-                    or not isinstance(write_set := braw.get("write_set", []), list)):
-                return None
-            return {
-                "bundle_id": valid, "run_id": str(zdr.get("run_id", valid)), "outcome": outcome,
-                "hard_task": bool(zdr.get("hard_task", False)), "source": str(doc.get("source", "unknown")),
-                "step_count": len(steps), "touched_paths": sorted({str(p) for p in (*read_set, *write_set)}),
-                "pre_state_hash": str(braw.get("pre_state_hash", "")), "post_state_hash": str(braw.get("post_state_hash", "")),
-                "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")), "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
-                "size_bytes": len(raw), "promoted": bool(doc.get("promoted", False)),
-            }
-        except (ValueError, UnicodeDecodeError, TypeError, KeyError, RecursionError):
-            return None
+        return parse_summary_bytes(valid, raw, hmac_key, compute_hmac=_compute_envelope_hmac)
 
     def _summary_for_entry_locked(
-        self, valid: str, fname: str, sig: tuple[int, int, int, int, int], hmac_key: bytes,
+        self, valid: str, fname: str, sig: tuple[int, int, int, int, int], hmac_key: bytes, max_cache_bytes: int | None,
     ) -> dict[str, Any] | None:
-        cached = self._summary_cache.get(valid)
-        if cached is not None and cached[0] == sig and cached[1] == hmac_key: return cached[2]
+        hit, cached_row = self._summary_cache.get_entry(valid, sig, hmac_key)
+        if hit: return cached_row
         assert self._bundles_dir is not None
         try: row = self._parse_summary_bytes(valid, _read_regular_file_bounded(self._bundles_dir / fname, MAX_BUNDLE_FILE_BYTES), hmac_key)
         except (OSError, ValueError):
             self._summary_cache.pop(valid, None)
             return None
-        self._summary_cache[valid] = (sig, hmac_key, row)
+        self._summary_cache.put_entry(valid, sig, hmac_key, row, limit=max_cache_bytes)
         return row
 
     def list_summaries_page(
         self, *, limit: int | None = None, after: str | None = None, outcome: str | None = None,
+        max_cache_bytes: int | None = None,
     ) -> tuple[list[dict[str, Any]], int, str | None, str | None]:
         with self._io_lock:
+            self._summary_cache.trim(max_cache_bytes)
             empty = ([], 0, None, "after_unknown" if after is not None else None)
             if (self._bundles_dir is None or not os.path.isdir(self._bundles_dir)
                     or _is_link_or_reparse(self._bundles_dir) or (hmac_key := self.read_hmac_key()) is None):
@@ -782,7 +779,7 @@ class FlightBundleStore:
             if after is not None and after not in present: return [], 0, None, "after_unknown"
             total, after_pos, collected = 0, None, []
             for valid, fname, sig in candidates:
-                row = self._summary_for_entry_locked(valid, fname, sig, hmac_key)
+                row = self._summary_for_entry_locked(valid, fname, sig, hmac_key, max_cache_bytes)
                 if row is None or (outcome is not None and row["outcome"] != outcome): continue
                 if after is not None:
                     if after_pos is None:

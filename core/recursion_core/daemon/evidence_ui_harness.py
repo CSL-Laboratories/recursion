@@ -38,9 +38,12 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -275,16 +278,43 @@ NOT_APPLICABLE_UNLISTED = "not_applicable_unlisted"
 RESULT_ABSENT = "result_absent"
 LEG_OMITTED = "leg_omitted"  # a check of a leg that --legs left out (UH-1)
 LEG_ABSENT = {"node": "node_absent", "playwright": "playwright_absent", "browser": "browser_absent"}
+LEG_CRASHED = "leg_crashed"
 OK_WORD = "ok"
 CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 VERDICTS = ("PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE")
+VALID_GATES = ("progress", "ga")
+VALID_ENGINES = frozenset({"chromium", "webkit", "pty", "plain", "conpty", "contract"})
+_VERDICT_SEVERITY = {"FAIL": 3, "NOT_RUN": 2, "NOT_APPLICABLE": 1, "PASS": 0}
 COUNTERS = ("console_errors", "page_errors", "unhandled_rejections", "csp_violations", "d48_blocked_requests",
             "axe_critical_serious")
 
 
 class ReceiptRefused(ValueError):
     """The receipt does not fit ui_e2e_receipt.v1; it is not written."""
+
+
+def _is_non_regular_stat(st) -> bool:
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode)
+
+
+def _validate_gate(gate: object) -> str:
+    if type(gate) is not str or gate not in VALID_GATES:
+        raise ReceiptRefused(f"invalid gate {gate!r}")
+    return gate
+
+
+def _parse_counter(name: str, value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ReceiptRefused(f"invalid counter {name}: {value!r}")
+    return value
+
+
+def _parse_latency(name: str, value: object) -> int:
+    bad_float = isinstance(value, float) and not math.isfinite(value)
+    if type(value) is bool or not isinstance(value, (int, float)) or bad_float or value < 0:
+        raise ReceiptRefused(f"invalid latency {name}: {value!r}")
+    return math.ceil(value) if isinstance(value, float) else value
 
 
 def _check_record(check_id: str, surface: str, engine: str, verdict: str, ms: int, pass_token: str = "ok") -> dict:
@@ -304,38 +334,53 @@ def _word_check(check_id: str, engine: str, verdict: str, ms: int, word: str) ->
             "ms": max(0, int(ms))}
 
 
-def normalize(results, platform: str, stages: dict | None = None) -> list:
+def normalize(results, platform: str, stages: dict | None = None, *, allowed_engines=None) -> list:
     """Each reported result -> a receipt check, after UH-2 and UH-3. A result is a mapping with ``id``, ``engine``,
-    ``verdict``, ``ms`` and ``word`` (its failure word, or why it did not run). A result for no known check, or
-    with an unknown verdict, is dropped here and its check is filled in as absent."""
+    ``verdict``, ``ms`` and ``word`` (its failure word, or why it did not run). Duplicate ``(id, engine)`` rows fold
+    strictly fail-closed (FAIL > NOT_RUN > NOT_APPLICABLE > PASS), and unknown or unrequested engines are dropped."""
     stages = UI_STAGE_CAPS if stages is None else stages
-    checks = []
+    allowed = None if allowed_engines is None else frozenset(allowed_engines)
+    ordered: dict[tuple[str, str], dict] = {}
     for result in results:
-        check_id, engine = str(result.get("id")), str(result.get("engine"))
-        verdict, word = str(result.get("verdict")), str(result.get("word") or OK_WORD)
-        ms = result.get("ms") if type(result.get("ms")) is int and result.get("ms") >= 0 else 0
-        if check_id not in UI_FAIL_CODES or verdict not in VERDICTS:
+        if not isinstance(result, dict):
             continue
+        check_id, engine, verdict = result.get("id"), result.get("engine"), result.get("verdict")
+        if (type(check_id) is not str or type(engine) is not str or type(verdict) is not str
+                or check_id not in UI_FAIL_CODES or verdict not in VERDICTS or engine not in VALID_ENGINES):
+            continue
+        expected_engine = PTY_ENGINE.get(check_id)
+        if (expected_engine is not None and engine != expected_engine) or (
+                expected_engine is None and engine not in BROWSER_ENGINES):
+            continue
+        if allowed is not None and engine not in allowed:
+            continue
+        raw_word = result.get("word")
+        word = raw_word if type(raw_word) is str and raw_word else OK_WORD
+        ms = result.get("ms") if type(result.get("ms")) is int and result.get("ms") >= 0 else 0
         if not CODE_RE.match(word):
             word = OK_WORD if verdict == "PASS" else UI_FAIL_CODES[check_id]
         pillar = CHECK_STAGES.get(check_id)
         platform_pillar = PLATFORM_STAGES.get((check_id, platform))
         if platform_pillar is not None and not stages.get(platform_pillar):
-            checks.append(_word_check(check_id, engine, "NOT_RUN", ms, PILLAR_ABSENT))
+            record = _word_check(check_id, engine, "NOT_RUN", ms, PILLAR_ABSENT)
         elif platform_pillar is not None and (verdict == "NOT_APPLICABLE" or word == PILLAR_ABSENT):
-            checks.append(_word_check(check_id, engine, "FAIL", ms, PILLAR_DECLARED_BUT_ABSENT))
+            record = _word_check(check_id, engine, "FAIL", ms, PILLAR_DECLARED_BUT_ABSENT)
         elif verdict == "NOT_APPLICABLE":
             if (check_id, platform) in UI_PLATFORM_CAPS:
-                checks.append(_word_check(check_id, engine, verdict, ms, UI_PLATFORM_CAPS[(check_id, platform)]))
+                record = _word_check(check_id, engine, verdict, ms, UI_PLATFORM_CAPS[(check_id, platform)])
             else:
-                checks.append(_word_check(check_id, engine, "FAIL", ms, NOT_APPLICABLE_UNLISTED))
+                record = _word_check(check_id, engine, "FAIL", ms, NOT_APPLICABLE_UNLISTED)
         elif pillar is not None and not stages.get(pillar):
-            checks.append(_word_check(check_id, engine, "NOT_RUN", ms, PILLAR_ABSENT))
+            record = _word_check(check_id, engine, "NOT_RUN", ms, PILLAR_ABSENT)
         elif pillar is not None and word == PILLAR_ABSENT:
-            checks.append(_word_check(check_id, engine, "FAIL", ms, PILLAR_DECLARED_BUT_ABSENT))
+            record = _word_check(check_id, engine, "FAIL", ms, PILLAR_DECLARED_BUT_ABSENT)
         else:
-            checks.append(_check_record(check_id, CHECK_SURFACE[check_id], engine, verdict, ms, word))
-    return checks
+            record = _check_record(check_id, CHECK_SURFACE[check_id], engine, verdict, ms, word)
+        key = (check_id, engine)
+        prev = ordered.get(key)
+        if prev is None or _VERDICT_SEVERITY[record["verdict"]] > _VERDICT_SEVERITY[prev["verdict"]]:
+            ordered[key] = record
+    return list(ordered.values())
 
 
 def fill_missing(checks: list, expected, platform: str, stages: dict | None = None) -> list:
@@ -385,12 +430,13 @@ def verdict_of(checks, counters: dict, gate: str) -> str:
     return "red" if gate == "ga" else "incomplete"
 
 
-def enforce_latency(checks, latency: dict, gate: str) -> list:
+def enforce_latency(checks, latency: dict, gate: str, *, require_latency: bool = False) -> list:
     """Under ``--gate ga`` a measured latency over its budget fails the PASS check that measured it (UH-6)."""
+    _validate_gate(gate)
     if gate != "ga":
         return list(checks)
     over = {LATENCY_OWNERS[name] for name, budget in LATENCY_BUDGETS.items()
-            if type(latency.get(name)) is int and latency[name] > budget}
+            if (require_latency if latency.get(name) is None else _parse_latency(name, latency[name]) > budget)}
     narrower = {"U2.6": "desktop_stop_flood_slow"}
     return [_check_record(c["id"], c["surface"], c["engine"], "FAIL", c["ms"], narrower.get(c["id"], OK_WORD))
             if c["id"] in over and c["verdict"] == "PASS" else c for c in checks]
@@ -442,9 +488,15 @@ def validate(receipt: dict, rules=None) -> None:
 
 
 def build_receipt(checks, *, commit: str, gate: str, browsers, counters: dict, latency: dict,
-                  started: float, ended: float, platform: str | None = None, tag: str | None = None) -> dict:
-    checks = enforce_latency(list(checks), latency, gate)
-    counters = {name: int(counters.get(name, 0)) for name in COUNTERS}
+                  started: float, ended: float, platform: str | None = None, tag: str | None = None,
+                  require_latency: bool = False) -> dict:
+    _validate_gate(gate)
+    clean_counters = {name: _parse_counter(name, counters.get(name, 0)) for name in COUNTERS}
+    clean_latency = {
+        name: None if latency.get(name) is None else _parse_latency(name, latency[name])
+        for name in LATENCY_BUDGETS
+    }
+    checks = enforce_latency(list(checks), clean_latency, gate, require_latency=require_latency)
     return {
         "schema": "ui_e2e_receipt.v1",
         "harness_version": HARNESS_VERSION,
@@ -455,36 +507,50 @@ def build_receipt(checks, *, commit: str, gate: str, browsers, counters: dict, l
         "browsers": list(browsers) or ["none"],
         "started_at_utc": utc_stamp(started),
         "ended_at_utc": utc_stamp(ended),
-        "runtime_counters": counters,
-        "latency_ms": {name: latency.get(name) if type(latency.get(name)) is int else None for name in LATENCY_BUDGETS},
+        "runtime_counters": clean_counters,
+        "latency_ms": clean_latency,
         "checks": checks,
         "totals": totals_of(checks),
-        "verdict": verdict_of(checks, counters, gate),
+        "verdict": verdict_of(checks, clean_counters, gate),
     }
 
 
 def read_results(path: Path):
-    """The result lines a leg wrote: (results, counters, latency). A line that is not a JSON object is skipped (the
-    leg's own log keeps its notes); counters add up, and a latency keeps its largest value."""
+    """The result lines a leg wrote: (results, counters, latency). Corrupt JSON, non-object lines, symlink targets,
+    and malformed counters or latencies are refused; counters add up, and a latency keeps its largest value."""
     results, counters, latency = [], {}, {}
-    if not Path(path).exists():
+    target = Path(path)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
         return results, counters, latency
-    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+    if _is_non_regular_stat(st):
+        raise ReceiptRefused("results file is not a regular file")
+    for lineno, line in enumerate(target.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
         try:
             item = json.loads(line)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise ReceiptRefused(f"corrupt result JSON at line {lineno}") from exc
         if not isinstance(item, dict):
-            continue
-        if isinstance(item.get("counters"), dict):
+            raise ReceiptRefused(f"result line {lineno} is not a JSON object")
+        if "counters" in item:
+            if not isinstance(item["counters"], dict):
+                raise ReceiptRefused(f"invalid counters object at line {lineno}")
             for name in COUNTERS:
-                value = item["counters"].get(name)
-                counters[name] = counters.get(name, 0) + (value if type(value) is int and value >= 0 else 0)
-        if isinstance(item.get("latency"), dict):
+                if name in item["counters"]:
+                    counters[name] = counters.get(name, 0) + _parse_counter(name, item["counters"][name])
+        if "latency" in item:
+            if not isinstance(item["latency"], dict):
+                raise ReceiptRefused(f"invalid latency object at line {lineno}")
             for name, value in item["latency"].items():
-                if name in LATENCY_BUDGETS and type(value) is int and value >= 0:
-                    latency[name] = max(latency.get(name, 0), value)
+                if name in LATENCY_BUDGETS and value is not None:
+                    latency[name] = max(latency.get(name, 0), _parse_latency(name, value))
         if "id" in item and "verdict" in item:
+            if (type(item["id"]) is not str or type(item["verdict"]) is not str
+                    or ("engine" in item and type(item["engine"]) is not str)):
+                raise ReceiptRefused(f"invalid result fields at line {lineno}")
             results.append(item)
     return results, counters, latency
 
@@ -530,6 +596,65 @@ def fresh_results(path: Path) -> Path:
     return path
 
 
+def _record_pty_nonzero_exit(results: Path) -> None:
+    """Record a fail-closed check failure when the PTY leg exits nonzero."""
+    try:
+        st = os.lstat(results)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if _is_non_regular_stat(st):
+            return  # leave non-regular target untouched so read_results refuses cleanly
+        for line in results.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+            except ValueError:
+                return  # preserve corrupt line so read_results refuses cleanly
+    row = {"id": "U3.6", "engine": "plain", "verdict": "FAIL", "word": UI_FAIL_CODES["U3.6"], "ms": 0}
+    payload = (json.dumps(row, sort_keys=True) + "\n").encode("ascii")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(results, flags, 0o600)
+    try:
+        if _is_non_regular_stat(os.fstat(fd)):
+            return
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+
+
+def _write_receipt_atomic(out: Path, receipt: dict) -> Path:
+    """Write ``RECEIPT_NAME`` atomically via an exclusive no-follow temp file, refusing non-regular targets."""
+    target = out / RECEIPT_NAME
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and _is_non_regular_stat(st):
+        raise ReceiptRefused("refused to overwrite non-regular receipt target")
+    payload = (json.dumps(receipt, indent=1, sort_keys=True) + "\n").encode("ascii")
+    tmp = out / f".{RECEIPT_NAME}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            view, written = memoryview(payload), 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def run_pty_leg(out: Path, *, gate: str = "progress", timeout_s: int = LEG_TIMEOUT_S) -> Path:
     """Run the TUI leg's own test file as a child; it appends one line per check to the results file. Under
     ``--gate ga`` the child asserts its strict budgets too (``RECURSION_UI_PERF_BUDGET=1``: the Stop prompt p95 and
@@ -544,13 +669,16 @@ def run_pty_leg(out: Path, *, gate: str = "progress", timeout_s: int = LEG_TIMEO
         env[PERF_ENV] = "1"
     else:
         env.pop(PERF_ENV, None)
+    done = None
     with open(out / "pty-steps.log", "wb") as log:
         try:
-            subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "unittest", "-v", PTY_TESTS],
-                           cwd=str(REPO_ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s,
-                           check=False)
+            done = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "unittest", "-v", PTY_TESTS],
+                                  cwd=str(REPO_ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s,
+                                  check=False)
         except subprocess.TimeoutExpired:
             pass  # every check it did not report is filled in as absent
+    if done is not None and done.returncode != 0:
+        _record_pty_nonzero_exit(results)
     return results
 
 
@@ -576,6 +704,8 @@ def run_browser_leg(out: Path, browsers, *, screenshots: bool, gate: str, node: 
             return results, None
     if done.returncode == 3:  # run_ui_e2e.mjs: playwright-core is not installed under desktop/tests/e2e
         return results, LEG_ABSENT["playwright"]
+    if done.returncode != 0:
+        return results, LEG_CRASHED
     return results, None
 
 
@@ -616,40 +746,49 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     started = time.time()
     results, counters, latency = [], {}, {}
-    if "pty" in legs:
-        found, _, measured = read_results(run_pty_leg(out, gate=args.gate))
-        results += found
-        latency.update(measured)
-    if "browser" in legs:
-        path, absent = run_browser_leg(out, browsers, screenshots=args.capture_screenshots, gate=args.gate)
-        if absent is not None:
-            results += [{"id": check_id, "engine": engine, "verdict": "NOT_RUN", "word": absent, "ms": 0}
-                        for check_id, engine in expected_checks(browsers) if engine in BROWSER_ENGINES]
-        else:
-            found, found_counters, measured = read_results(path)
+    try:
+        if "pty" in legs:
+            found, found_counters, measured = read_results(run_pty_leg(out, gate=args.gate))
             results += found
-            counters.update(found_counters)
+            for name, value in found_counters.items():
+                counters[name] = counters.get(name, 0) + value
             for name, value in measured.items():
                 latency[name] = max(latency.get(name, 0), value)
-    platform = platform_word()
-    expected = expected_checks(browsers)
-    # A leg that --legs left out keeps every check it would give, each NOT_RUN leg_omitted: a partial run is
-    # never green, and --gate ga turns it red (UH-1), whatever the legs that ran gave.
-    omitted = [_word_check(check_id, engine, "NOT_RUN", 0, LEG_OMITTED) for check_id, engine in expected
-               if ("browser" if engine in BROWSER_ENGINES else "pty") not in legs]
-    checks = fill_missing(normalize(results, platform) + omitted, expected, platform)
-    receipt = build_receipt(checks, commit=args.commit, gate=args.gate, browsers=browsers, counters=counters,
-                            latency=latency, started=started, ended=time.time(), platform=platform)
-    try:
+        if "browser" in legs:
+            path, absent = run_browser_leg(out, browsers, screenshots=args.capture_screenshots, gate=args.gate)
+            if absent is not None and absent != LEG_CRASHED:
+                results += [{"id": check_id, "engine": engine, "verdict": "NOT_RUN", "word": absent, "ms": 0}
+                            for check_id, engine in expected_checks(browsers) if engine in BROWSER_ENGINES]
+            else:
+                found, found_counters, measured = read_results(path)
+                results += found
+                for name, value in found_counters.items():
+                    counters[name] = counters.get(name, 0) + value
+                for name, value in measured.items():
+                    latency[name] = max(latency.get(name, 0), value)
+                if absent == LEG_CRASHED:
+                    for engine in browsers:
+                        results.append({"id": "U4.2", "engine": engine, "verdict": "FAIL",
+                                        "word": UI_FAIL_CODES["U4.2"], "ms": 0})
+        platform = platform_word()
+        expected = expected_checks(browsers)
+        # A leg that --legs left out keeps every check it would give, each NOT_RUN leg_omitted: a partial run is
+        # never green, and --gate ga turns it red (UH-1), whatever the legs that ran gave.
+        omitted = [_word_check(check_id, engine, "NOT_RUN", 0, LEG_OMITTED) for check_id, engine in expected
+                   if ("browser" if engine in BROWSER_ENGINES else "pty") not in legs]
+        allowed_engines = set(browsers) | set(PTY_ENGINE.values())
+        checks = fill_missing(normalize(results, platform, allowed_engines=allowed_engines) + omitted, expected,
+                              platform)
+        receipt = build_receipt(checks, commit=args.commit, gate=args.gate, browsers=browsers, counters=counters,
+                                latency=latency, started=started, ended=time.time(), platform=platform)
         validate(receipt)
-    except (ReceiptRefused, ValueError) as exc:
+        written = _write_receipt_atomic(out, receipt)
+    except (ReceiptRefused, ValueError, OSError) as exc:
         print(f"refused: {exc}; no receipt written", file=sys.stderr)
         return 1
-    (out / RECEIPT_NAME).write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="ascii",
-                                    newline="\n")
     totals = receipt["totals"]
     print(f"verdict={receipt['verdict']} pass={totals['pass']} fail={totals['fail']} not_run={totals['not_run']} "
-          f"not_applicable={totals['not_applicable']} receipt={out / RECEIPT_NAME}")
+          f"not_applicable={totals['not_applicable']} receipt={written}")
     return 1 if receipt["verdict"] == "red" else 0
 
 

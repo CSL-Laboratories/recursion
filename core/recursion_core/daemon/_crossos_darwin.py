@@ -31,6 +31,7 @@ _PROC_PIDTBSDINFO_FINDZOMB = 1  # arg != 0 enables XNU proc_find_zombref() for z
 _SZOMB = 5
 _PROC_BSDINFO_SIZE = 136
 _MAX_PGRP_PIDS = 4096
+_MAX_PGRP_PIDS_CAP = 65536
 
 
 _LIB_LOCK = threading.RLock()
@@ -216,19 +217,50 @@ def darwin_read_create_time(pid: int, *, zombie: bool = False) -> str | None:
     return f"darwin:{sec}.{usec:06d}"
 
 
+_DARWIN_WDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
+_DARWIN_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
 def parse_darwin_create_time(create_time: str | None) -> tuple[int, int] | None:
-    """Parse ``darwin:<sec>.<usec>`` into ``(sec, usec)``, or None."""
-    if not isinstance(create_time, str) or not create_time.startswith("darwin:"):
+    """Parse ``darwin:<sec>.<usec>`` or UTC ``ps lstart`` ``darwin:<lstart>`` into ``(sec, usec)``, or None."""
+    if type(create_time) is not str or not create_time.startswith("darwin:"):
         return None
     body = create_time[7:]
-    if "." not in body:
+    if not body or body != body.strip() or not body.isascii():
         return None
-    sec_s, usec_s = body.split(".", 1)
-    try:
+    if "." in body:
+        sec_s, usec_s = body.split(".", 1)
+        if not sec_s or len(usec_s) != 6 or not sec_s.isdigit() or not usec_s.isdigit():
+            return None
         sec, usec = int(sec_s), int(usec_s)
+        return (sec, usec) if (sec > 0 or usec > 0) and 0 <= usec < 1_000_000 else None
+    if any(ch.isspace() and ch != " " for ch in body):
+        return None
+    parts = body.split()
+    if len(parts) != 5 or parts[0] not in _DARWIN_WDAYS or parts[1] not in _DARWIN_MONTHS:
+        return None
+    day_s, hms, year_s = parts[2], parts[3], parts[4]
+    hms_parts = hms.split(":")
+    if (len(day_s) not in (1, 2) or not day_s.isdigit() or not year_s.isdigit() or len(year_s) != 4
+            or len(hms_parts) != 3 or any(len(p) != 2 or not p.isdigit() for p in hms_parts)):
+        return None
+    import datetime
+
+    try:
+        dt = datetime.datetime(
+            int(year_s), _DARWIN_MONTHS[parts[1]], int(day_s),
+            int(hms_parts[0]), int(hms_parts[1]), int(hms_parts[2]),
+            tzinfo=datetime.timezone.utc,
+        )
     except ValueError:
         return None
-    return (sec, usec) if (sec > 0 or usec > 0) and sec >= 0 and usec >= 0 else None
+    if dt.weekday() != _DARWIN_WDAYS[parts[0]]:
+        return None
+    sec = int(dt.timestamp())
+    return (sec, 0) if sec > 0 else None
 
 
 def darwin_pgroup_has_verified_descendant(
@@ -246,48 +278,71 @@ def darwin_pgroup_has_verified_descendant(
         return False
     # FINDZOMB also sees a replacement leader that the live PID lookup skipped.
     leader = darwin_proc_bsdinfo(pgid)
-    persisted_set: set[tuple[int, tuple[int, int]]] = set()
+    leader_lstart = "." not in create_time
+    persisted_set: set[tuple[int, int, int | None]] = set()
     if leader is not None:
         start = (int(leader.pbi_start_tvsec), int(leader.pbi_start_tvusec))
-        if start != leader_start or int(leader.pbi_pgid) != pgid:
+        matched = (start[0] == leader_start[0]) if leader_lstart else (start == leader_start)
+        if not matched or int(leader.pbi_pgid) != pgid:
             return False
     else:
         non_leader = [(pid, ct) for pid, ct in (member_pids or ()) if pid != pgid]
         for pid, ct in non_leader:
             identity = parse_darwin_create_time(ct)
             if identity is not None:
-                persisted_set.add((pid, identity))
+                persisted_set.add((pid, identity[0], identity[1] if "." in ct else None))
         if non_leader and not persisted_set:
             return False
-    for pid, bsd in _live_pgroup_members(lib, pgid):
+    pids, complete = _list_pgroup_pids(lib, pgid)
+    if not complete:
+        return False
+    for pid, bsd in _live_pgroup_members_from_pids(pids, pgid):
         if leader is None and not _session_matches(pid, pgid):
             return False
         mstart = (int(bsd.pbi_start_tvsec), int(bsd.pbi_start_tvusec))
         if mstart < leader_start:
             continue
-        if persisted_set and (pid, mstart) not in persisted_set:
+        if persisted_set and (pid, mstart[0], mstart[1]) not in persisted_set and (pid, mstart[0], None) not in persisted_set:
             continue
         return True
     return False
 
 
-def _live_pgroup_members(lib, pgid: int):
+def _list_pgroup_pids(lib, pgid: int) -> tuple[list[int], bool]:
+    """List process-group PIDs via ``proc_listpids``, growing the buffer if saturated."""
     ctypes = _darwin_ctypes()[0]
-    buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
-    ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
-    if ret <= 0:
-        return
-    count = min(_MAX_PGRP_PIDS, ret // ctypes.sizeof(ctypes.c_int32))
-    for i in range(count):
-        pid = int(buf[i])
-        if pid <= 0:
+    elem_size = ctypes.sizeof(ctypes.c_int32)
+    cap = _MAX_PGRP_PIDS
+    while True:
+        buf = (ctypes.c_int32 * cap)()
+        buf_bytes = ctypes.sizeof(buf)
+        ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), buf_bytes))
+        if ret <= 0 or ret % elem_size != 0:
+            return [], False
+        if ret >= buf_bytes:
+            if cap >= _MAX_PGRP_PIDS_CAP:
+                return [int(buf[i]) for i in range(cap) if int(buf[i]) > 0], False
+            cap = min(_MAX_PGRP_PIDS_CAP, cap * 2)
             continue
+        count = ret // elem_size
+        return [int(buf[i]) for i in range(count) if int(buf[i]) > 0], True
+
+
+def _live_pgroup_members_from_pids(pids: list[int], pgid: int):
+    for pid in pids:
         bsd = darwin_proc_bsdinfo(pid)
         if bsd is None:
             continue
         if int(bsd.pbi_pgid) != pgid or int(bsd.pbi_status) == _SZOMB:
             continue
         yield pid, bsd
+
+
+def _live_pgroup_members(lib, pgid: int):
+    pids, complete = _list_pgroup_pids(lib, pgid)
+    if not complete:
+        return
+    yield from _live_pgroup_members_from_pids(pids, pgid)
 
 
 def _session_matches(pid: int, pgid: int) -> bool:
@@ -307,8 +362,11 @@ def darwin_pgroup_session_matches(pgid: int) -> bool | None:
     lib = _darwin_lib()
     if lib is None:
         return None
+    pids, complete = _list_pgroup_pids(lib, pgid)
+    if not complete:
+        return False if pids else None
     saw_live = False
-    for pid, _ in _live_pgroup_members(lib, pgid):
+    for pid, _ in _live_pgroup_members_from_pids(pids, pgid):
         if not _session_matches(pid, pgid):
             return False
         saw_live = True
@@ -322,17 +380,11 @@ def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = N
     lib = _darwin_lib()
     if lib is None:
         return False
-    ctypes = _darwin_ctypes()[0]
-    buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
-    ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
-    if ret <= 0 or ret >= ctypes.sizeof(buf):
+    pids, complete = _list_pgroup_pids(lib, pgid)
+    if not complete:
         return False
-    count = ret // ctypes.sizeof(ctypes.c_int32)
     saw_zombie = False
-    for i in range(count):
-        pid = int(buf[i])
-        if pid <= 0:
-            continue
+    for pid in pids:
         bsd = darwin_proc_bsdinfo(pid)
         if bsd is None:
             try:

@@ -184,32 +184,85 @@ def doctor_persistence(state_dir: str | os.PathLike[str] | None, *, native_win32
         return check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
 
 
+def _inspect_event_store_dir(path: str) -> tuple[bool, bool, str | None]:
+    """Inspect a candidate state directory without following symlinks or reparse points."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, True, None
+    except OSError as exc:
+        return False, False, f"EventStore directory unreadable ({type(exc).__name__})"
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISDIR(st.st_mode):
+        return True, False, "EventStore state directory is not a regular directory"
+    return True, True, None
+
+
+def _inspect_event_store_path(candidate: str) -> tuple[bool, bool, str | None]:
+    """Inspect one EventStore candidate path without following symlinks or reparse points."""
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        return False, True, None
+    except OSError as exc:
+        return False, False, f"EventStore path unreadable ({type(exc).__name__})"
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
+        return True, False, "EventStore path is not a regular file"
+    return True, True, None
+
+
 def doctor_event_store(state_dir: str | os.PathLike[str] | None, *, native_win32: bool) -> dict[str, Any]:
     from recursion_core.events import hooks as events_hooks
     wal_affected = events_db.sqlite_wal_affected(events_db.sqlite3.sqlite_version)
     lock_ready = events_db.fcntl is not None or native_win32
     lock_backend = "posix_flock" if events_db.fcntl is not None else ("win32_lockfile_ex" if native_win32 else "none")
     data: dict[str, Any] = {"sqlite_wal_safe": not wal_affected, "lock_backend": lock_backend, "ready": (not wal_affected) and lock_ready}
-    if wal_affected: return check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
-    if not lock_ready: return check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
-    if state_dir is None: return check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
+    if wal_affected:
+        return check_row("storage.event_store", "fail", "SQLite WAL bug prevents opening EventStore", data)
+    if state_dir is None:
+        if not lock_ready:
+            return check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+        return check_row("storage.event_store", "ok", f"EventStore ready ({lock_backend})", data)
     folder = os.path.abspath(os.fspath(state_dir))
-    if native_win32 and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
-        candidate = os.path.join(folder, "Recursion", events_hooks.STORE_FILE)
-    else: candidate = os.path.join(folder, events_hooks.STORE_FILE)
-    data["store_path"] = candidate
-    try:
-        st = os.lstat(candidate)
-    except FileNotFoundError:
+    direct = os.path.join(folder, events_hooks.STORE_FILE)
+    dir_exists, dir_ok, dir_err = _inspect_event_store_dir(folder)
+    if not dir_ok:
+        data["store_path"] = direct
         data["exists"] = False
+        data["ready"] = False
+        return check_row("storage.event_store", "fail", dir_err or "EventStore state directory invalid", data)
+    candidates = [direct]
+    if dir_exists and native_win32 and os.path.basename(folder.rstrip("\\/")).casefold() != "recursion":
+        nested_dir = os.path.join(folder, "Recursion")
+        nested_exists, nested_ok, nested_err = _inspect_event_store_dir(nested_dir)
+        if not nested_ok:
+            data["store_path"] = os.path.join(nested_dir, events_hooks.STORE_FILE)
+            data["exists"] = False
+            data["ready"] = False
+            return check_row("storage.event_store", "fail", nested_err or "EventStore state directory invalid", data)
+        if nested_exists:
+            candidates.append(os.path.join(nested_dir, events_hooks.STORE_FILE))
+    found_regulars: list[str] = []
+    if dir_exists:
+        for candidate in candidates:
+            exists, regular_ok, err_detail = _inspect_event_store_path(candidate)
+            if not regular_ok:
+                data["store_path"] = candidate
+                data["exists"] = exists
+                data["ready"] = False
+                return check_row("storage.event_store", "fail", err_detail or "EventStore path is not a regular file", data)
+            if exists:
+                found_regulars.append(candidate)
+    found_regular = found_regulars[0] if found_regulars else None
+    data["store_path"] = found_regular or direct
+    data["exists"] = found_regular is not None
+    if len(found_regulars) > 1:
+        data["ambiguous_stores"] = list(found_regulars)
+    if not lock_ready:
+        return check_row("storage.event_store", "warn", "OS file lock backend unavailable on simulated host", data)
+    if len(found_regulars) > 1:
+        return check_row("storage.event_store", "warn", "Multiple EventStore files present (direct and nested)", data)
+    if found_regular is None:
         return check_row("storage.event_store", "ok", "EventStore ready (will initialize on boot)", data)
-    except OSError as exc:
-        data["ready"] = False
-        return check_row("storage.event_store", "fail", f"EventStore path unreadable ({type(exc).__name__})", data)
-    data["exists"] = True
-    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0 or not stat.S_ISREG(st.st_mode):
-        data["ready"] = False
-        return check_row("storage.event_store", "fail", "EventStore path is not a regular file", data)
     return check_row("storage.event_store", "ok", "EventStore file present and ready", data)
 
 
@@ -295,10 +348,12 @@ def run_local_doctor_cli(
     if args.show_native:
         import recursion_core._native as native_probe
 
-        loaded = native_probe.probe() is not None
+        env = os.environ if environ is None else environ
+        disabled = env.get(native_probe.SWITCH) == "0" or os.environ.get(native_probe.SWITCH) == "0"
+        loaded = False if disabled else native_probe.probe() is not None
         native = {
             "build_tag": native_probe.build_tag(),
-            "disabled": os.environ.get(native_probe.SWITCH) == "0",
+            "disabled": disabled,
             "free_threaded_build": native_probe.free_threaded_build(),
             "loaded": loaded,
             "module": native_probe.MODULE,

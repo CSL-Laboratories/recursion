@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import errno
+import inspect
 import os
 import queue
 import selectors
@@ -29,6 +31,35 @@ from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SEND_TIMEOUT_S, _current
 _EOF = object()
 _NO_LINE = object()
 _STDIN_CHUNK = 16384
+_REAL_THREAD = threading.Thread
+_THREAD_SUPPORTS_CONTEXT = "context" in inspect.signature(_REAL_THREAD.__init__).parameters
+
+
+def _make_daemon_thread(target, *, name: str) -> threading.Thread:
+    if _THREAD_SUPPORTS_CONTEXT and threading.Thread is _REAL_THREAD:
+        return threading.Thread(target=target, name=name, daemon=True, context=contextvars.Context())
+    return threading.Thread(target=target, name=name, daemon=True)
+
+
+def _write_all(stream, data: bytes | bytearray | memoryview) -> None:
+    """Persist the complete payload to an unbuffered or raw binary stream."""
+    with memoryview(data) as raw_view:
+        view = raw_view if raw_view.format == "B" and raw_view.ndim == 1 else raw_view.cast("B")
+        try:
+            total = len(view)
+            offset = 0
+            while offset < total:
+                if offset == 0:
+                    written = stream.write(view)
+                else:
+                    with view[offset:] as chunk:
+                        written = stream.write(chunk)
+                if type(written) is not int or written <= 0 or written > total - offset:
+                    raise OSError(errno.EIO, f"short stdout write returned {written!r}")
+                offset += written
+        finally:
+            if view is not raw_view:
+                view.release()
 
 
 def private_directory(path: Path) -> Path:
@@ -76,23 +107,43 @@ class CrossOSEngineProcess:
         self._stdin_lock = threading.Lock()
         self._stdin_serialize = threading.Lock()
         self._stdin_fd: int | None = None
-        raw_stdin = getattr(process, "stdin", None)
-        if raw_stdin is not None and not getattr(raw_stdin, "closed", True):
-            dup_fd = os.dup(raw_stdin.fileno())
-            with contextlib.suppress(OSError):
-                os.set_inheritable(dup_fd, False)
-            if not is_native_win32() and hasattr(os, "set_blocking"):
-                with contextlib.suppress(OSError, ValueError):
-                    os.set_blocking(dup_fd, False)
-            with contextlib.suppress(OSError, ValueError):
-                raw_stdin.close()
-            self._stdin_fd = dup_fd
         self._stdin_active = 0
         self._win_writer_handle = None
         self._limit = None
         self.fenced = []
-        self._reader = threading.Thread(target=self._read, name=f"crossos-stdout-{run_id}", daemon=True)
-        self._reader.start()
+        raw_stdin = getattr(process, "stdin", None)
+        dup_fd: int | None = None
+        raw_closed = False
+        try:
+            if raw_stdin is not None and not getattr(raw_stdin, "closed", True):
+                dup_fd = os.dup(raw_stdin.fileno())
+                with contextlib.suppress(OSError):
+                    os.set_inheritable(dup_fd, False)
+                if not is_native_win32() and hasattr(os, "set_blocking"):
+                    with contextlib.suppress(OSError, ValueError):
+                        os.set_blocking(dup_fd, False)
+                try:
+                    raw_stdin.close()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    raw_closed = True
+                self._stdin_fd = dup_fd
+            self._reader = _make_daemon_thread(self._read, name=f"crossos-stdout-{run_id}")
+            self._reader.start()
+        except BaseException:
+            self._closed.set()
+            self._stdin_closed.set()
+            if raw_stdin is not None and not raw_closed and not getattr(raw_stdin, "closed", True):
+                with contextlib.suppress(OSError, ValueError):
+                    raw_stdin.close()
+            fd_to_close, self._stdin_fd = self._stdin_fd, None
+            if fd_to_close is None:
+                fd_to_close = dup_fd
+            if fd_to_close is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd_to_close)
+            raise
 
     def _put(self, line):
         while not self._closed.is_set():
@@ -120,7 +171,7 @@ class CrossOSEngineProcess:
                 if len(line) > self._max_line or total > self._max_output:
                     self._cap("stdout", min(self._max_line, self._max_output), total)
                     break
-                self._stdout_file.write(line)
+                _write_all(self._stdout_file, line)
                 self._put(line.decode("utf-8", "strict"))
         except (OSError, ValueError) as exc:
             self._put(exc)
@@ -130,7 +181,8 @@ class CrossOSEngineProcess:
                 self._lines.put_nowait(_EOF)
             except queue.Full:
                 self._put(_EOF)
-            self._stdout_file.close()
+            with contextlib.suppress(OSError):
+                self._stdout_file.close()
             with contextlib.suppress(OSError):
                 self._process.stdout.close()
 
@@ -273,7 +325,7 @@ class CrossOSEngineProcess:
                 self._release_stdin_user()
                 done.set()
 
-        t = threading.Thread(target=_worker, name=f"crossos-stdin-{self.run_id}", daemon=True)
+        t = _make_daemon_thread(_worker, name=f"crossos-stdin-{self.run_id}")
         try:
             t.start()
         except BaseException:
@@ -469,9 +521,15 @@ class CrossOSProcessLauncher:
             if process is not None:
                 process.close()
             else:
+                if entry is not None and entry.process is not None:
+                    for pipe in (getattr(entry.process, "stdin", None), getattr(entry.process, "stdout", None)):
+                        if pipe is not None and not getattr(pipe, "closed", False):
+                            with contextlib.suppress(OSError, ValueError):
+                                pipe.close()
                 for stream in (stdout_file, stderr_file):
                     if stream is not None:
-                        stream.close()
+                        with contextlib.suppress(OSError, ValueError):
+                            stream.close()
             if isinstance(exc, (OSError, ValueError, EnvRefused, PersistenceRefused, TransportRefused)):
                 raise refused(f"launch_failed:{exc}") from None
             raise

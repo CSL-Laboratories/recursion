@@ -152,10 +152,12 @@ class Lease:
 
     @property
     def live(self) -> bool:
-        return self._live
+        with self._ring._lock:
+            return self._live
 
     def __len__(self) -> int:
-        return self._length if self._live else 0
+        with self._ring._lock:
+            return self._length if self._live else 0
 
     def __copy__(self):
         raise TypeError("a frame lease cannot be copied")
@@ -513,7 +515,8 @@ class LeasedRing:
     @property
     def leases(self) -> int:
         """How many leases this endpoint has given that are not yet released."""
-        return self._leases
+        with self._lock:
+            return self._leases
 
     # -- endings --------------------------------------------------------------------------------
 
@@ -533,6 +536,7 @@ class LeasedRing:
 
     def close(self) -> None:
         """Let go of the buffer. Refused while any lease is held; the owner's close refuses late attaches."""
+        view = None
         with self._lock:
             if self._closed:
                 return
@@ -545,9 +549,48 @@ class LeasedRing:
                                       flags | (RETIRED if self._owner else 0))
             self._closed = True
             self._retired = True
-            self._view.release()
+            view, self._view = self._view, None
             self._space.notify_all()
             self._ready.notify_all()
+        if view is not None:
+            view.release()
+
+
+class _TrackedSlab:
+    """Fixed-size writable buffer that tracks active memoryview exports without mutating length."""
+
+    __slots__ = ("_buf", "_active", "_lock")
+
+    def __init__(self, size: int) -> None:
+        self._buf = bytearray(size)
+        self._active: dict[int, memoryview] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def __buffer__(self, flags: int) -> memoryview:
+        mv = memoryview(self._buf)
+        try:
+            with self._lock:
+                self._active[id(mv)] = mv
+            return mv
+        except BaseException:
+            with self._lock:
+                self._active.pop(id(mv), None)
+            mv.release()
+            raise
+
+    def __release_buffer__(self, mv: memoryview) -> None:
+        with self._lock:
+            if self._active.get(id(mv)) is not mv:
+                raise ValueError("buffer view is not active on this slab")
+            mv.release()
+            del self._active[id(mv)]
+
+    def has_live_view(self) -> bool:
+        with self._lock:
+            return bool(self._active)
 
 
 class SlabPool:
@@ -557,7 +600,7 @@ class SlabPool:
         _whole(slot_count, 1, 1 << 16, "slot_count")
         _whole(slot_size, 1, 1 << 24, "slot_size")
         self.slot_count, self.slot_size = slot_count, slot_size
-        self._slabs = [bytearray(slot_size) for _ in range(slot_count)]
+        self._slabs = [_TrackedSlab(slot_size) for _ in range(slot_count)]
         self._pins = [0] * slot_count
         self._generations = [0] * slot_count
         self._epoch = 1
@@ -627,14 +670,7 @@ class SlabPool:
             return self._pins[slot_id]
 
     def _has_live_view(self, slot_id: int) -> bool:
-        # The buffer protocol forbids resizing until the last export is released.
-        slab = self._slabs[slot_id]
-        try:
-            slab.append(0)
-            slab.pop()
-        except BufferError:
-            return True
-        return False
+        return self._slabs[slot_id].has_live_view()
 
     def retire(self, epoch: int) -> bool:
         with self._lock:

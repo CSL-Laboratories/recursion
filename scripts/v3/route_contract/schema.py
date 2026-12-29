@@ -366,9 +366,7 @@ def main(argv: list[str]) -> int:
         if not CONTRACT_PATH.is_file():
             return 1
         actual = CONTRACT_PATH.read_bytes()
-        if actual == data:
-            return 0
-        return 0 if os.name == "nt" and actual.replace(b"\r\n", b"\n") == data else 1
+        return 0 if actual == data or actual == data.replace(b"\n", b"\r\n") else 1
     print("usage: schema.py --write | --check", file=sys.stderr)
     return 2
 

@@ -187,14 +187,24 @@ class RouteContractSchemaHardeningTests(unittest.TestCase):
                 self.assertEqual(list(Path(td).glob("*.tmp")), [])
                 self.assertEqual(route_schema.main(["--check"]), 0)
 
-                # BOM, bare CR, missing file, and POSIX CRLF are rejected by --check.
-                target.write_bytes(b"\xef\xbb\xbf" + expected)
-                self.assertEqual(route_schema.main(["--check"]), 1)
-                target.write_bytes(expected.replace(b"\n", b"\r", 1))
-                self.assertEqual(route_schema.main(["--check"]), 1)
+                # Clean CRLF checkouts pass consistently across POSIX and Windows.
                 target.write_bytes(expected.replace(b"\n", b"\r\n"))
-                with mock.patch.object(route_schema.os, "name", "posix"):
-                    self.assertEqual(route_schema.main(["--check"]), 1)
+                for platform_name in ("posix", "nt"):
+                    with self.subTest(platform_name=platform_name), \
+                            mock.patch.object(route_schema.os, "name", platform_name):
+                        self.assertEqual(route_schema.main(["--check"]), 0)
+
+                # BOM, bare CR, mixed EOLs, missing final LF, content drift, and missing file are rejected.
+                for label, payload in (
+                    ("bom", b"\xef\xbb\xbf" + expected),
+                    ("bare-cr", expected.replace(b"\n", b"\r", 1)),
+                    ("mixed-eol", expected.replace(b"\n", b"\r\n", 1)),
+                    ("missing-trailing-lf", expected[:-1]),
+                    ("content-drift", expected.replace(b"draft", b"drift", 1)),
+                ):
+                    with self.subTest(rejected=label):
+                        target.write_bytes(payload)
+                        self.assertEqual(route_schema.main(["--check"]), 1)
                 target.unlink()
                 self.assertEqual(route_schema.main(["--check"]), 1)
 

@@ -40,8 +40,10 @@ import copy
 import decimal
 import datetime
 import hashlib
+import importlib.util
 import json
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -612,46 +614,38 @@ def _pointer(tokens) -> str:
     return "".join("/" + str(token).replace("~", "~0").replace("/", "~1") for token in tokens)
 
 
+def _load_eval():
+    path = Path(__file__).absolute().with_name("_rules_eval.py")
+    key = "_conformance_rules_eval"
+    mod = sys.modules.get(key)
+    if mod is not None and Path(getattr(mod, "__file__", "")).absolute() == path:
+        return mod
+    spec = importlib.util.spec_from_file_location(key, path)
+    assert spec and spec.loader
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    existing = sys.modules.setdefault(key, fresh)
+    if Path(getattr(existing, "__file__", "")).absolute() == path:
+        return existing
+    sys.modules[key] = fresh
+    return fresh
+
+
+_EVAL = _load_eval()
+_same = _EVAL._same
+_json_key = _EVAL._json_key
+
+
 def _walk(name: str, schema, at: tuple, found: set, refs: list, same: dict) -> None:
     """Every schema location of one document, from the location ``at`` down: a location is recorded by its tokens
     and checked for the vocabulary this reader supports. Values of const and enum, the names of properties and
     of definitions, and instance data are not schema locations and are not walked. ``same`` gets, for each
     location, the locations read against the same value as it (its alternatives, its conditions, its $ref)."""
-    where = f"{name}#{_pointer(at)}"
-    if isinstance(schema, bool):
-        found.add(at)
-        return
-    if not isinstance(schema, dict):
-        raise ValueError(f"{where} is not a schema")
-    found.add(at)
-    edges = same.setdefault((name, at), [])
-    for keyword, want in schema.items():
-        if keyword in ("$id", "$schema") and at:
-            raise ValueError(f"{where} carries {keyword} below the root of its document, which this reader does not support")
-        if keyword in _SCHEMA_MAP:
-            if not isinstance(want, dict):
-                raise ValueError(f"{where}: {keyword} is not schemas by name")
-            for key, part in want.items():
-                _walk(name, part, at + (keyword, key), found, refs, same)
-        elif keyword in _SCHEMA_LIST:
-            if not isinstance(want, list) or not want:
-                raise ValueError(f"{where}: {keyword} is not a list of schemas")
-            for index, part in enumerate(want):
-                edges.append((name, at + (keyword, index)))
-                _walk(name, part, at + (keyword, index), found, refs, same)
-        elif keyword in _ONE_SCHEMA:
-            if keyword in _SAME_VALUE:
-                edges.append((name, at + (keyword,)))
-            _walk(name, want, at + (keyword,), found, refs, same)
-        elif keyword == "$ref":
-            if not isinstance(want, str):
-                raise ValueError(f"{where}: $ref is not a string")
-            refs.append((name, at, want))
-        elif keyword in _RULE_VALUE:
-            if not _RULE_VALUE[keyword](want):
-                raise ValueError(f"{where}: the value of {keyword!r} is not of the form this reader reads")
-        elif keyword not in _NOT_RULES:
-            raise ValueError(f"the schema uses {keyword!r}, which this reader does not know")
+    _EVAL._walk(
+        name, schema, at, found, refs, same,
+        pointer=_pointer, schema_map=_SCHEMA_MAP, schema_list=_SCHEMA_LIST,
+        one_schema=_ONE_SCHEMA, same_value=_SAME_VALUE, rule_value=_RULE_VALUE, not_rules=_NOT_RULES,
+    )
 
 
 def _target(schemas: dict, found: dict, base: str, ref: str) -> tuple:
@@ -749,93 +743,17 @@ def _kind(value) -> str:
     return {str: "string", list: "array", dict: "object"}.get(type(value), "none")
 
 
-def _same(one, other) -> bool:
-    """Equal as JSON values: true is not 1, and 1 is 1.0."""
-    if isinstance(one, bool) or isinstance(other, bool):
-        return isinstance(one, bool) and isinstance(other, bool) and one == other
-    if isinstance(one, (int, float)) and isinstance(other, (int, float)):
-        return one == other
-    if type(one) is not type(other):
-        return False
-    if isinstance(one, list):
-        return len(one) == len(other) and all(_same(a, b) for a, b in zip(one, other))
-    if isinstance(one, dict):
-        return one.keys() == other.keys() and all(_same(item, other[key]) for key, item in one.items())
-    return one == other
+def _unique_items(values: list) -> bool:
+    """Return True iff every element of ``values`` is distinct under JSON Schema equality."""
+    return _EVAL._unique_items(values, key_fn=_json_key, same_fn=_same)
 
 
 def _fits(schemas: dict, base: str, schema, value) -> bool:
-    if isinstance(schema, bool):
-        return schema
-    text, number = isinstance(value, str), isinstance(value, (int, float)) and not isinstance(value, bool)
-    array, record = isinstance(value, list), isinstance(value, dict)
-    for keyword, want in schema.items():
-        if keyword in _NOT_RULES:
-            continue
-        if keyword == "$ref":
-            name, _, pointer = want.partition("#")
-            name, node = name or base, schemas[name or base]
-            for part in pointer.split("/")[1:]:
-                node = node[part.replace("~1", "/").replace("~0", "~")]
-            ok = _fits(schemas, name, node, value)
-        elif keyword == "type":
-            wanted = want if isinstance(want, list) else [want]
-            ok = _kind(value) in wanted or (number and "number" in wanted)
-        elif keyword == "enum":
-            ok = any(_same(value, item) for item in want)
-        elif keyword == "const":
-            ok = _same(value, want)
-        elif keyword == "allOf":
-            ok = all(_fits(schemas, base, part, value) for part in want)
-        elif keyword == "anyOf":
-            ok = any(_fits(schemas, base, part, value) for part in want)
-        elif keyword == "oneOf":
-            ok = sum(1 for part in want if _fits(schemas, base, part, value)) == 1
-        elif keyword == "not":
-            ok = not _fits(schemas, base, want, value)
-        elif keyword == "if":
-            ok = _fits(schemas, base, schema.get("then" if _fits(schemas, base, want, value) else "else", True), value)
-        elif keyword == "minLength":
-            ok = not text or len(value) >= want
-        elif keyword == "maxLength":
-            ok = not text or len(value) <= want
-        elif keyword == "pattern":
-            ok = not text or re.search(want, value) is not None
-        elif keyword == "x-instant":
-            ok = True
-            if want and text:
-                try:
-                    milliseconds(value)
-                except Refused:
-                    ok = False
-        elif keyword == "minimum":
-            ok = not number or value >= want
-        elif keyword == "maximum":
-            ok = not number or value <= want
-        elif keyword == "exclusiveMinimum":
-            ok = not number or value > want
-        elif keyword == "minItems":
-            ok = not array or len(value) >= want
-        elif keyword == "maxItems":
-            ok = not array or len(value) <= want
-        elif keyword == "uniqueItems":
-            ok = not (want and array) or not any(_same(a, b) for i, a in enumerate(value) for b in value[:i])
-        elif keyword == "items":
-            ok = not array or all(_fits(schemas, base, want, item) for item in value)
-        elif keyword == "required":
-            ok = not record or all(name in value for name in want)
-        elif keyword == "properties":
-            ok = not record or all(_fits(schemas, base, part, value[name]) for name, part in want.items() if name in value)
-        elif keyword == "additionalProperties":
-            named = schema.get("properties", {})
-            ok = not record or all(_fits(schemas, base, want, item) for name, item in value.items() if name not in named)
-        elif keyword == "dependentRequired":
-            ok = not record or all(other in value for name, others in want.items() if name in value for other in others)
-        else:
-            raise ValueError(f"the schema uses {keyword!r}, which this reader does not know")
-        if not ok:
-            return False
-    return True
+    return _EVAL._fits(
+        schemas, base, schema, value,
+        not_rules=_NOT_RULES, kind_fn=_kind, same_fn=_same, unique_fn=_unique_items,
+        ms_fn=milliseconds, refused_exc=Refused,
+    )
 
 
 def fits(ref: str, value, schemas: dict | None = None) -> bool:

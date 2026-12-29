@@ -1,7 +1,6 @@
 //! Verification only. Wire-policy refusals have stable codes. Well-sized,
 //! policy-compliant inputs that fail the signature equation return false.
 
-use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdKey};
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use std::cmp::Ordering;
@@ -65,7 +64,16 @@ const P_MINUS_ONE: Encoding = {
 const SMALL_ORDER_Y: [Encoding; 5] = [[0; 32], ONE, P_MINUS_ONE, Y8, P_MINUS_Y8];
 
 fn below(value: &Encoding, exclusive: &Encoding) -> bool {
-    value.iter().rev().cmp(exclusive.iter().rev()) == Ordering::Less
+    // Compare public encodings starting with the most significant limb.
+    for offset in [24, 16, 8, 0] {
+        let limb = |x: &Encoding| u64::from_le_bytes(std::array::from_fn(|i| x[offset + i]));
+        match limb(value).cmp(&limb(exclusive)) {
+            Ordering::Less => return true,
+            Ordering::Greater => return false,
+            Ordering::Equal => {}
+        }
+    }
+    false
 }
 
 fn check_y(encoded: &Encoding) -> Result<(), SigError> {
@@ -77,41 +85,30 @@ fn check_y(encoded: &Encoding) -> Result<(), SigError> {
     Ok(())
 }
 
-fn on_curve(encoded: &Encoding) -> Result<bool, SigError> {
-    match CompressedEdwardsY(*encoded).decompress() {
-        None => Ok(false),
-        Some(point) if point.is_small_order() => Err(SigError::SmallOrder),
-        Some(_) => Ok(true),
+fn checked_signature(sig: &[u8], key: Option<&Encoding>) -> Result<EdSignature, SigError> {
+    let bytes: &[u8; ED25519_SIG_BYTES] = sig.try_into().map_err(|_| SigError::Len)?;
+    let (r, s) = bytes.split_at(ED25519_KEY_BYTES);
+    if !below(s.try_into().map_err(|_| SigError::Len)?, &L) {
+        return Err(SigError::SNoncanonical);
     }
-}
-
-struct EdParts<'a> {
-    key: &'a Encoding,
-    r: &'a Encoding,
-    signature: &'a [u8; ED25519_SIG_BYTES],
-}
-
-impl<'a> EdParts<'a> {
-    fn parse(pubkey: &'a [u8], sig: &'a [u8]) -> Result<Self, SigError> {
-        let key: &Encoding = pubkey.try_into().map_err(|_| SigError::Len)?;
-        let signature: &[u8; ED25519_SIG_BYTES] = sig.try_into().map_err(|_| SigError::Len)?;
-        let (r, s) = signature.split_at(ED25519_KEY_BYTES);
-        let scalar: &Encoding = s.try_into().map_err(|_| SigError::Len)?;
-        if !below(scalar, &L) {
-            return Err(SigError::SNoncanonical);
-        }
-        let r: &Encoding = r.try_into().map_err(|_| SigError::Len)?;
-        // Check both encodings before an off-curve result can short-circuit.
+    // Wire errors precede any off-curve verdict. A reusable verifier has
+    // already checked the key. The five y values cover both signs of E[8].
+    if let Some(key) = key {
         check_y(key)?;
-        check_y(r)?;
-        Ok(Self { key, r, signature })
     }
+    check_y(r.try_into().map_err(|_| SigError::Len)?)?;
+    Ok(EdSignature::from_bytes(bytes))
+}
+
+fn preflight<'a>(pubkey: &'a [u8], sig: &[u8]) -> Result<(&'a Encoding, EdSignature), SigError> {
+    let key = pubkey.try_into().map_err(|_| SigError::Len)?;
+    Ok((key, checked_signature(sig, Some(key))?))
 }
 
 /// The same encoding predicate as the Python preflight. Passing it is
 /// necessary but never sufficient to accept a signature.
 pub fn check_ed25519_encoding(pubkey: &[u8], sig: &[u8]) -> Result<(), SigError> {
-    EdParts::parse(pubkey, sig).map(|_| ())
+    preflight(pubkey, sig).map(|_| ())
 }
 
 /// A checked public key can be shared between verification calls without a
@@ -128,32 +125,26 @@ impl Ed25519Verifier {
     }
 
     fn from_canonical(key: &Encoding) -> Result<Option<Self>, SigError> {
-        if !on_curve(key)? {
-            return Ok(None);
+        match EdKey::from_bytes(key) {
+            Err(_) => Ok(None),
+            Ok(vk) if vk.is_weak() => Err(SigError::SmallOrder),
+            Ok(vk) => Ok(Some(Self { vk })),
         }
-        Ok(EdKey::from_bytes(key).ok().map(|vk| Self { vk }))
-    }
-
-    fn verify_parts(&self, msg: &[u8], parts: &EdParts<'_>) -> Result<bool, SigError> {
-        if !on_curve(parts.r)? {
-            return Ok(false);
-        }
-        let signature = EdSignature::from_bytes(parts.signature);
-        Ok(self.vk.verify_strict(msg, &signature).is_ok())
     }
 
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<bool, SigError> {
-        let parts = EdParts::parse(self.vk.as_bytes(), sig)?;
-        self.verify_parts(msg, &parts)
+        let signature = checked_signature(sig, None)?;
+        // Dalek decompresses R and checks both points in verify_strict.
+        Ok(self.vk.verify_strict(msg, &signature).is_ok())
     }
 }
 
 pub fn verify_ed25519_strict(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<bool, SigError> {
-    let parts = EdParts::parse(pubkey, sig)?;
-    let Some(verifier) = Ed25519Verifier::from_canonical(parts.key)? else {
+    let (key, signature) = preflight(pubkey, sig)?;
+    let Some(verifier) = Ed25519Verifier::from_canonical(key)? else {
         return Ok(false);
     };
-    verifier.verify_parts(msg, &parts)
+    Ok(verifier.vk.verify_strict(msg, &signature).is_ok())
 }
 
 fn check_context(ctx: &[u8]) -> Result<(), SigError> {
@@ -182,6 +173,10 @@ impl MlDsa65Verifier {
 
     pub fn verify(&self, msg: &[u8], sig: &[u8], ctx: &[u8]) -> Result<bool, SigError> {
         check_context(ctx)?;
+        self.verify_checked_context(msg, sig, ctx)
+    }
+
+    fn verify_checked_context(&self, msg: &[u8], sig: &[u8], ctx: &[u8]) -> Result<bool, SigError> {
         let enc_sig = EncodedSignature::<MlDsa65>::try_from(sig).map_err(|_| SigError::Len)?;
         let Some(decoded_sig) = Signature::<MlDsa65>::decode(&enc_sig) else {
             return Ok(false);
@@ -195,12 +190,13 @@ pub fn verify_mldsa65(pubkey: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> Resu
     if pubkey.len() != MLDSA65_KEY_BYTES || sig.len() != MLDSA65_SIG_BYTES {
         return Err(SigError::Len);
     }
-    MlDsa65Verifier::new(pubkey)?.verify(msg, sig, ctx)
+    MlDsa65Verifier::new(pubkey)?.verify_checked_context(msg, sig, ctx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use curve25519_dalek::{constants::EIGHT_TORSION, edwards::CompressedEdwardsY};
 
     const KEY: Encoding = [
         0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
@@ -282,5 +278,124 @@ mod tests {
             verify_mldsa65(&key, b"", &sig[1..], &[]),
             Err(SigError::Len)
         );
+    }
+
+    #[test]
+    fn noncanonical_y_above_prime() {
+        let mut above = P;
+        above[0] += 1;
+        let mut max = [0xff; 32];
+        max[31] = 0x7f;
+        for mut y in [above, max] {
+            for sign in [0, 128] {
+                y[31] |= sign;
+                let mut sig = SIG;
+                sig[..32].copy_from_slice(&y);
+                assert!(matches!(Ed25519Verifier::new(&y), Err(SigError::SmallOrder)));
+                assert_eq!(check_ed25519_encoding(&KEY, &sig), Err(SigError::SmallOrder));
+                assert_eq!(verify_ed25519_strict(&KEY, b"", &sig), Err(SigError::SmallOrder));
+                assert_eq!(verify_ed25519_strict(&y, b"", &SIG), Err(SigError::SmallOrder));
+            }
+        }
+    }
+
+    #[test]
+    fn rfc8032_one_byte_message() -> Result<(), SigError> {
+        let key = [
+            0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e, 0xbc,
+            0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4, 0x66, 0x0c,
+        ];
+        let sig = [
+            0x92, 0xa0, 0x09, 0xa9, 0xf0, 0xd4, 0xca, 0xb8, 0x72, 0x0e, 0x82, 0x0b, 0x5f, 0x64, 0x25, 0x40,
+            0xa2, 0xb2, 0x7b, 0x54, 0x16, 0x50, 0x3f, 0x8f, 0xb3, 0x76, 0x22, 0x23, 0xeb, 0xdb, 0x69, 0xda,
+            0x08, 0x5a, 0xc1, 0xe4, 0x3e, 0x15, 0x99, 0x6e, 0x45, 0x8f, 0x36, 0x13, 0xd0, 0xf1, 0x1d, 0x8c,
+            0x38, 0x7b, 0x2e, 0xae, 0xb4, 0x30, 0x2a, 0xee, 0xb0, 0x0d, 0x29, 0x16, 0x12, 0xbb, 0x0c, 0x00,
+        ];
+        let prepared = Ed25519Verifier::new(&key)?.ok_or(SigError::InvalidKey)?;
+        for (msg, valid) in [(b"r", true), (b"s", false)] {
+            assert_eq!(prepared.verify(msg, &sig), Ok(valid));
+            assert_eq!(verify_ed25519_strict(&key, msg, &sig), Ok(valid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_torsion_encodings_are_wire_errors() -> Result<(), SigError> {
+        let prepared = Ed25519Verifier::new(&KEY)?.ok_or(SigError::InvalidKey)?;
+        for point in EIGHT_TORSION {
+            let encoded = point.compress().to_bytes();
+            let mut sig = SIG;
+            sig[..32].copy_from_slice(&encoded);
+            assert!(matches!(Ed25519Verifier::new(&encoded), Err(SigError::SmallOrder)));
+            assert_eq!(check_ed25519_encoding(&encoded, &SIG), Err(SigError::SmallOrder));
+            assert_eq!(verify_ed25519_strict(&encoded, b"", &SIG), Err(SigError::SmallOrder));
+            assert_eq!(check_ed25519_encoding(&KEY, &sig), Err(SigError::SmallOrder));
+            assert_eq!(verify_ed25519_strict(&KEY, b"", &sig), Err(SigError::SmallOrder));
+            assert_eq!(prepared.verify(b"", &sig), Err(SigError::SmallOrder));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn off_curve_and_scalar_precedence() -> Result<(), SigError> {
+        let prepared = Ed25519Verifier::new(&KEY)?.ok_or(SigError::InvalidKey)?;
+        let mut off = [0; 32];
+        off[0] = 2;
+        assert!(Ed25519Verifier::new(&off)?.is_none());
+        let mut sig = SIG;
+        sig[..32].copy_from_slice(&off);
+        check_ed25519_encoding(&KEY, &sig)?;
+        assert_eq!(prepared.verify(b"", &sig), Ok(false));
+        assert_eq!(verify_ed25519_strict(&KEY, b"", &sig), Ok(false));
+        sig[..32].copy_from_slice(&ONE);
+        assert_eq!(verify_ed25519_strict(&off, b"", &sig), Err(SigError::SmallOrder));
+        for scalar in [L, [0xff; 32]] {
+            sig[32..].copy_from_slice(&scalar);
+            assert_eq!(prepared.verify(b"", &sig), Err(SigError::SNoncanonical));
+            assert_eq!(verify_ed25519_strict(&ONE, b"", &sig), Err(SigError::SNoncanonical));
+            assert_eq!(verify_ed25519_strict(&KEY[..31], b"", &sig), Err(SigError::Len));
+            assert_eq!(prepared.verify(b"", &sig[..63]), Err(SigError::Len));
+        }
+        sig = SIG;
+        sig[32..].copy_from_slice(&L);
+        sig[32] -= 1;
+        check_ed25519_encoding(&KEY, &sig)?;
+        assert_eq!(prepared.verify(b"", &sig), Ok(false));
+        assert_eq!(verify_ed25519_strict(&KEY, b"", &sig), Ok(false));
+        Ok(())
+    }
+
+    #[test]
+    fn limb_order_matches_reversed_bytes() {
+        for bound in [L, P] {
+            assert!(!below(&bound, &bound));
+            for i in 0..32 {
+                for byte in [0, 1, 127, 128, 255] {
+                    let mut value = bound;
+                    value[i] = byte;
+                    value[..i].fill(if byte < bound[i] { 255 } else { 0 });
+                    assert_eq!(below(&value, &bound), value.iter().rev().lt(bound.iter().rev()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mldsa_context_before_lengths_before_decoding() -> Result<(), SigError> {
+        let key = [0; MLDSA65_KEY_BYTES];
+        let malformed = [0xff; MLDSA65_SIG_BYTES];
+        let prepared = MlDsa65Verifier::new(&key)?;
+        assert_eq!(verify_mldsa65(&[], b"", &[], &[0; 256]), Err(SigError::CtxLen));
+        assert_eq!(verify_mldsa65(&key[1..], b"", &malformed, &[]), Err(SigError::Len));
+        for size in [0, MLDSA65_SIG_BYTES - 1, MLDSA65_SIG_BYTES + 1] {
+            let sig = vec![0; size];
+            for (ctx, error) in [(vec![0; 255], SigError::Len), (vec![0; 256], SigError::CtxLen)] {
+                assert_eq!(prepared.verify(b"", &sig, &ctx), Err(error));
+                assert_eq!(verify_mldsa65(&key, b"", &sig, &ctx), Err(error));
+            }
+        }
+        assert_eq!(prepared.verify(b"msg", &malformed, &[0; 255]), Ok(false));
+        assert_eq!(verify_mldsa65(&key, b"msg", &malformed, &[0; 255]), Ok(false));
+        Ok(())
     }
 }

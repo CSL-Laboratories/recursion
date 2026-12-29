@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fnmatch
 import importlib.util
 import json
 import os
@@ -64,21 +63,26 @@ from pathlib import Path
 from typing import NamedTuple
 
 
-def _load_parallel():
-    path = Path(__file__).resolve().with_name("_ci_parallel.py")
-    mod = sys.modules.get("_ci_parallel")
+def _load_sibling(name: str):
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    mod = sys.modules.get(name)
     if mod is None or Path(getattr(mod, "__file__", "")).resolve() != path:
-        spec = importlib.util.spec_from_file_location("_ci_parallel", path)
+        spec = importlib.util.spec_from_file_location(name, path)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["_ci_parallel"] = mod
+        sys.modules[name] = mod
         spec.loader.exec_module(mod)
     return mod
 
 
-_PARALLEL = _load_parallel()
+_PARALLEL = _load_sibling("_ci_parallel")
+_DISCOVERY = _load_sibling("_ci_discovery")
 JOBS_ENV, DEFAULT_MAX_WORKERS = _PARALLEL.JOBS_ENV, _PARALLEL.DEFAULT_MAX_WORKERS
 SERIAL_TESTS, resolve_jobs = _PARALLEL.SERIAL_TESTS, _PARALLEL.resolve_jobs
+is_test_filename = _DISCOVERY.is_test_filename
+_glob_matches = _DISCOVERY.glob_matches
+_raise_walk_error = _DISCOVERY.raise_walk_error
+classify_tests = _DISCOVERY.classify_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_SHA = "0" * 40
@@ -388,12 +392,6 @@ def run_program(args: list[str], timeout: int = RUN_TIMEOUT) -> None:
 
 
 _DEFAULT_RUN_PROGRAM = run_program
-
-
-def is_test_filename(name: str) -> bool:
-    if name.startswith("test_") and name.endswith(".py"):
-        return True
-    return name.endswith((".test.py", "_test.py", "_tests.py"))
 
 
 def _is_main_guard(node: ast.stmt) -> bool:
@@ -734,93 +732,14 @@ def _posix_rel(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
-def _glob_matches(rel_posix: str, pattern: str) -> bool:
-    """Match a posix relative path against a Path.glob-style pattern across Python 3.12+."""
-    parts = rel_posix.split("/")
-    pat_parts = pattern.split("/")
-    seen: set[tuple[int, int]] = set()
-
-    def _match(pi: int, ri: int) -> bool:
-        state = (pi, ri)
-        if state in seen:
-            return False
-        seen.add(state)
-        while pi < len(pat_parts):
-            seg = pat_parts[pi]
-            if seg == "**":
-                while pi + 1 < len(pat_parts) and pat_parts[pi + 1] == "**":
-                    pi += 1
-                if pi + 1 == len(pat_parts):
-                    return True
-                for k in range(ri, len(parts) + 1):
-                    if _match(pi + 1, k):
-                        return True
-                return False
-            if ri >= len(parts) or not fnmatch.fnmatchcase(parts[ri], seg):
-                return False
-            pi += 1
-            ri += 1
-        return ri == len(parts)
-
-    return _match(0, 0)
-
-
-def _raise_walk_error(exc: OSError, fallback_path: Path, action: str) -> None:
-    where = exc.filename or str(fallback_path)
-    detail = f"test inventory cannot {action} {where}: {exc.strerror or exc}"
-    exc_type = type(exc) if type(exc) in (PermissionError, FileNotFoundError, NotADirectoryError, OSError) else OSError
-    raise exc_type(exc.errno, detail, where) from exc
-
-
 def _walk_test_entries(base: Path) -> list[tuple[str, bool]]:
-    """Iteratively collect ``(posix_rel, is_file)`` for test-like entries under ``base``.
-
-    Any directory read or stat error raises immediately with the affected path so
-    unreadable subtrees can never omit tests silently from CI inventory.
-    """
-    found: list[tuple[str, bool]] = []
-    stack: list[tuple[Path, tuple[str, ...]]] = [(base, ())]
-    while stack:
-        cur_dir, rel_parts = stack.pop()
-        try:
-            with os.scandir(cur_dir) as entries:
-                items = list(entries)
-        except OSError as exc:
-            _raise_walk_error(exc, cur_dir, "read directory")
-        child_dirs: list[tuple[Path, tuple[str, ...]]] = []
-        for entry in items:
-            name = entry.name
-            entry_path = cur_dir / name
-            try:
-                is_link = entry.is_symlink()
-                is_real_dir = entry.is_dir(follow_symlinks=False)
-            except OSError as exc:
-                _raise_walk_error(exc, entry_path, "inspect")
-            if is_real_dir:
-                if name not in SKIP_DIR_NAMES:
-                    child_dirs.append((entry_path, (*rel_parts, name)))
-                continue
-            if not is_test_filename(name):
-                continue
-            try:
-                if is_link and entry.is_dir(follow_symlinks=True):
-                    continue
-                is_file = entry.is_file(follow_symlinks=True)
-            except OSError as exc:
-                _raise_walk_error(exc, entry_path, "inspect")
-            found.append(("/".join((*rel_parts, name)), is_file))
-        if child_dirs:
-            stack.extend(reversed(child_dirs))
-    found.sort()
-    return found
+    return _DISCOVERY.walk_test_entries(
+        base, skip_dir_names=SKIP_DIR_NAMES, is_test_filename_fn=is_test_filename, scandir=os.scandir,
+    )
 
 
 def _glob_suite_tests_from(entries: list[tuple[str, bool]]) -> list[str]:
-    return sorted(
-        rel
-        for rel, is_file in entries
-        if is_file and any(_glob_matches(rel, pattern) for pattern in TEST_GLOBS)
-    )
+    return _DISCOVERY.glob_suite_tests_from(entries, TEST_GLOBS, matcher=_glob_matches)
 
 
 def glob_suite_tests(root: Path | None = None) -> list[str]:
@@ -837,21 +756,6 @@ def discover_all_test_files(root: Path | None = None) -> list[str]:
 
 _DEFAULT_GLOB_SUITE_TESTS = glob_suite_tests
 _DEFAULT_DISCOVER_ALL_TEST_FILES = discover_all_test_files
-
-
-def classify_tests(
-    *,
-    discovered: list[str],
-    globbed: list[str],
-    exclude: set[str],
-    required: set[str],
-) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Return (run, unaccounted, stale_exclude, missing_required)."""
-    run = [path for path in globbed if path not in exclude]
-    unaccounted = sorted(set(discovered) - set(run) - exclude)
-    stale_exclude = sorted(exclude - set(discovered))
-    missing_required = sorted(required - set(run))
-    return run, unaccounted, stale_exclude, missing_required
 
 
 def assert_tests_accounted(root: Path | None = None) -> list[str]:
@@ -872,15 +776,9 @@ def assert_tests_accounted(root: Path | None = None) -> list[str]:
         exclude=set(TEST_EXCLUDE),
         required=set(REQUIRED_SUITE_TESTS | M1_REQUIRED_TESTS),
     )
-    errors: list[str] = []
-    if unaccounted:
-        errors.append("neither run nor excluded:\n  " + "\n  ".join(unaccounted))
-    if stale_exclude:
-        errors.append("TEST_EXCLUDE missing from tree:\n  " + "\n  ".join(stale_exclude))
-    if missing_required:
-        errors.append("required suite tests missing:\n  " + "\n  ".join(missing_required))
-    if errors:
-        raise SystemExit("test inventory: " + "; ".join(errors))
+    failure = _DISCOVERY.format_inventory_errors(unaccounted, stale_exclude, missing_required)
+    if failure:
+        raise SystemExit(failure)
     return run
 
 

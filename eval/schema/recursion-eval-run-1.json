@@ -250,15 +250,41 @@
         }
       },
       "allOf": [
-        {"if": {"properties": {"grade": {"properties": {"verdict": {"const": "resolved"}}}}},
-         "then": {"properties": {"error": {"properties": {"tier": {"const": "none"}}}}}},
-        {"if": {"properties": {"grade": {"properties": {"verdict": {"const": "unresolved"}}}}},
+        {"if": {"properties": {"grade": {"type": "object", "properties": {"verdict": {"const": "resolved"}}, "required": ["verdict"]}},
+                "required": ["grade"]},
+         "then": {"properties": {"grade": {"properties": {"exit": {"const": 0}}},
+                                 "error": {"properties": {"tier": {"const": "none"}}}}}},
+        {"if": {"properties": {"grade": {"type": "object", "properties": {"verdict": {"const": "unresolved"}}, "required": ["verdict"]}},
+                "required": ["grade"]},
          "then": {"properties": {"error": {"anyOf": [
            {"properties": {"tier": {"const": "agent"}}},
            {"properties": {"tier": {"const": "infra"}, "class": {"enum": ["vendor_limit", "auth_failed"]}}}
          ]}}}},
-        {"if": {"properties": {"grade": {"properties": {"verdict": {"const": "not_graded"}}}}},
-         "then": {"properties": {"error": {"properties": {"tier": {"enum": ["infra", "grader", "unknown"]}}}}}}
+        {"if": {"properties": {"grade": {"type": "object", "properties": {"verdict": {"const": "not_graded"}}, "required": ["verdict"]}},
+                "required": ["grade"]},
+         "then": {"properties": {"error": {"properties": {"tier": {"enum": ["infra", "grader", "unknown"]}}}}}},
+        {"if": {"properties": {"grade": {"type": "object", "properties": {"exit": {"const": 0}}, "required": ["exit"]}},
+                "required": ["grade"]},
+         "then": {"anyOf": [
+           {"properties": {"grade": {"properties": {"verdict": {"const": "resolved"}}, "required": ["verdict"]}},
+            "required": ["grade"]},
+           {"properties": {
+             "grade": {"properties": {
+               "verdict": {"const": "not_graded"},
+               "grader_id": {"type": "string", "pattern": "[^\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"},
+               "grader_sha256": {"type": "string"},
+               "details_sha256": {"type": "string"}
+             }, "required": ["verdict", "grader_id", "grader_sha256", "details_sha256"]},
+             "error": {"properties": {
+               "class": {"const": "grader_failed"},
+               "tier": {"const": "grader"},
+               "detail": {"type": "string", "pattern": "[^\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"}
+             }, "required": ["class", "tier", "detail"]}
+           }, "required": ["grade", "error"]}
+         ]}},
+        {"if": {"properties": {"grade": {"type": "object", "properties": {"exit": {"const": 5}}, "required": ["exit"]}},
+                "required": ["grade"]},
+         "then": {"properties": {"grade": {"properties": {"verdict": {"const": "not_graded"}}}}}}
       ]
     }
   }

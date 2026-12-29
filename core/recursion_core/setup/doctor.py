@@ -68,6 +68,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from recursion_core.setup import _doctor_version
+
 # None: today's account probes. A string: those probes read this directory and
 # do not ask the password database, loginctl or systemctl.
 _ROOT = contextvars.ContextVar("recursion_doctor_root", default=None)
@@ -113,6 +115,7 @@ _LEDGER_FILE = "ledger.sqlite3"
 _BREAKER_FILE = "breaker.sqlite3"
 _MANAGER_TIMEOUT_S = 5
 _VERSION_TIMEOUT_S = 3
+_VERSION_REAP_S, _VERSION_MAX_BYTES, _VERSION_RUNNER = 1.0, 65536, None
 # Command names for the engines in routes.contract.ENGINES. An engine with no name
 # is reported unknown, so a later engine is not silently treated as present.
 _COMMANDS = {
@@ -143,7 +146,7 @@ _STORE_BUSY_STEP = "retry `recursiond doctor`; the revocation store changed whil
 
 def _store_step(code: str) -> str:
     return _STORE_BUSY_STEP if code == "revocation_store_busy" else _STORE_STEP
-_VERIFY_STEP = "install the signature backend named in plugin_security/README.md"
+_VERIFY_STEP = 'install cryptography into the Python that runs recursiond: `python3 -m pip install "cryptography>=50.0.2"`'
 
 
 def run(probes=None, *, root=None) -> dict:
@@ -990,8 +993,7 @@ def _probe_crypto_backend():
         return _body(
             "fail",
             "signature_backend_unavailable: cryptography package is not installed",
-            'install cryptography into the Python that runs recursiond: '
-            '`python3 -m pip install "cryptography>=50.0.2"`',
+            _VERIFY_STEP,
         )
     return _body(
         "fail",
@@ -1151,34 +1153,28 @@ def _version(engine: str, binary: str):
     scratch = tempfile.mkdtemp(prefix="recursion-doctor-")
     try:
         os.chmod(scratch, 0o700)
-        env = {
-            "PATH": _absolute_path(os.environ.get("PATH", "")),
-            "HOME": scratch,
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-        }
+        env = {"PATH": _absolute_path(os.environ.get("PATH", "")), "HOME": scratch, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
         if os.name == "nt":
             env["NoDefaultCurrentDirectoryInExePath"] = "1"
-            pathext = os.environ.get("PATHEXT")
-            if pathext:
+            if pathext := os.environ.get("PATHEXT"):
                 env["PATHEXT"] = pathext
         try:
-            done = subprocess.run(
-                [binary, "--version"],
-                capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
-                stdin=subprocess.DEVNULL, cwd=scratch, env=env, check=False,
+            rc, out_text, err_text = _doctor_version.exec_version(
+                [binary, "--version"], cwd=scratch, env=env, timeout=_VERSION_TIMEOUT_S,
+                reap_timeout=_VERSION_REAP_S, max_bytes=_VERSION_MAX_BYTES,
+                windows_paths=_windows_paths(), runner=_VERSION_RUNNER,
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
         except UnicodeDecodeError:
             return _body("unknown", f"{binary} --version output is unreadable", _ENGINE_NEXT, engine)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return _body("unknown", f"{type(exc).__name__}: {exc}", None, engine)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    if done.returncode != 0:
-        return _body("unknown", f"{binary} --version exited {done.returncode}", _ENGINE_NEXT, engine)
-    lines = (done.stdout or done.stderr or "").strip().splitlines()
+        _doctor_version.rmtree_scratch(scratch)
+    if rc != 0:
+        return _body("unknown", f"{binary} --version exited {rc}", _ENGINE_NEXT, engine)
+    lines = (out_text or err_text or "").strip().splitlines()
     shown = _one_line(lines[0]) if lines else "no version text"
     return _body("ok", shown or "no version text", None, engine)
 

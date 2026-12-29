@@ -8,9 +8,10 @@ and distinct ``SSLContext`` instances can never cross-reuse sockets.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 import contextlib
+import heapq
 import itertools
 import math
 import os
@@ -170,6 +171,36 @@ class _PoolEntry(NamedTuple):
     weak_id: int | None = None
 
 
+class _SeqBucket:
+    """O(1) LIFO/FIFO/by-seq idle bucket backed by OrderedDict without invoking socket equality."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[int, _PoolEntry] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries.values())
+
+    def append(self, entry: _PoolEntry) -> None:
+        self._entries[entry.seq] = entry
+
+    def pop(self) -> _PoolEntry:
+        return self._entries.popitem(last=True)[1]
+
+    def popleft(self) -> _PoolEntry:
+        return self._entries.popitem(last=False)[1]
+
+    def pop_seq(self, seq: int) -> _PoolEntry | None:
+        return self._entries.pop(seq, None)
+
+
 def _drain_dead_weak_locked(
     weak_socks: dict[int, weakref.ReferenceType[Any]],
     dead: deque[int],
@@ -193,6 +224,39 @@ def _on_weak_sock_dead(
     while dead and lock.acquire(blocking=False):
         try:
             _drain_dead_weak_locked(weak_socks, dead)
+        finally:
+            lock.release()
+
+
+def _drain_dead_checked_out_locked(
+    checked_out: dict[int, tuple[weakref.ReferenceType[Any], bool, PoolKey]],
+    dead: deque[tuple[int, weakref.ReferenceType[Any]]],
+) -> None:
+    while True:
+        try:
+            sock_id, dead_ref = dead.popleft()
+        except IndexError:
+            return
+        entry = checked_out.get(sock_id)
+        if entry is not None and entry[0] is dead_ref:
+            checked_out.pop(sock_id, None)
+
+
+def _on_checked_out_dead(
+    ref: weakref.ReferenceType[Any],
+    pool_ref: weakref.ReferenceType[EgressConnectionPool],
+    sock_id: int,
+    lock: threading.Lock,
+    dead: deque[tuple[int, weakref.ReferenceType[Any]]],
+) -> None:
+    dead.append((sock_id, ref))
+    while dead and lock.acquire(blocking=False):
+        try:
+            pool_obj = pool_ref()
+            if pool_obj is None:
+                dead.clear()
+                return
+            _drain_dead_checked_out_locked(pool_obj._checked_out, dead)
         finally:
             lock.release()
 
@@ -232,7 +296,10 @@ class EgressConnectionPool:
         self._idle_ttl_s = float(idle_ttl_s)
         self._clock = clock
         self._lock = threading.Lock()
-        self._buckets: dict[PoolKey, list[_PoolEntry]] = {}
+        self._buckets: dict[PoolKey, _SeqBucket] = {}
+        self._idle_order: OrderedDict[int, tuple[PoolKey, float]] = OrderedDict()
+        self._expiry_min: list[tuple[float, int]] = []
+        self._expiry_max: list[tuple[float, int]] = []
         self._total = 0
         self._seq = 0
         self._closed = False
@@ -242,6 +309,8 @@ class EgressConnectionPool:
         self._evictions = 0
         self._stale_dropped = 0
         self._checked_out: dict[int, tuple[weakref.ReferenceType[Any], bool, PoolKey]] = {}
+        self._dead_checked_out: deque[tuple[int, weakref.ReferenceType[Any]]] = deque()
+        self._self_ref: weakref.ReferenceType[EgressConnectionPool] = weakref.ref(self)
         self._weak_ids = itertools.count(1)
         self._weak_socks: dict[int, weakref.ReferenceType[Any]] = {}
         self._dead_weak_ids: deque[int] = deque()
@@ -279,12 +348,16 @@ class EgressConnectionPool:
         )
 
     def _track_checked_out_locked(self, sock: socket.socket, key: PoolKey, *, from_pool: bool) -> None:
-        if len(self._checked_out) >= 64:
-            dead = [k for k, entry in self._checked_out.items() if entry[0]() is None]
-            for k in dead:
-                self._checked_out.pop(k, None)
+        _drain_dead_checked_out_locked(self._checked_out, self._dead_checked_out)
+        sock_id = id(sock)
         try:
-            self._checked_out[id(sock)] = (weakref.ref(sock), from_pool, key)
+            ref = weakref.ref(
+                sock,
+                lambda r, pr=self._self_ref, sid=sock_id, lk=self._lock, dq=self._dead_checked_out: (
+                    _on_checked_out_dead(r, pr, sid, lk, dq)
+                ),
+            )
+            self._checked_out[sock_id] = (ref, from_pool, key)
         except TypeError:
             pass
 
@@ -301,6 +374,7 @@ class EgressConnectionPool:
         if sock is None:
             return False
         with self._lock:
+            _drain_dead_checked_out_locked(self._checked_out, self._dead_checked_out)
             entry = self._checked_out.get(id(sock))
             if entry is None or entry[0]() is not sock:
                 return False
@@ -312,6 +386,7 @@ class EgressConnectionPool:
         if sock is None:
             return None
         with self._lock:
+            _drain_dead_checked_out_locked(self._checked_out, self._dead_checked_out)
             entry = self._checked_out.pop(id(sock), None)
         return entry[2] if entry is not None and entry[0]() is sock else None
 
@@ -325,24 +400,64 @@ class EgressConnectionPool:
         if entry.weak_id is not None:
             self._weak_socks.pop(entry.weak_id, None)
 
-    def _prune_expired_locked(self, now: float, stale: list[socket.socket]) -> None:
-        empty_keys: list[PoolKey] = []
-        for key, bucket in self._buckets.items():
-            kept: list[_PoolEntry] = []
-            for entry in bucket:
-                if self._is_expired(now, entry.stored_at):
-                    stale.append(entry.sock)
-                    self._total -= 1
-                    self._stale_dropped += 1
-                    self._discard_weak_locked(entry)
-                else:
-                    kept.append(entry)
-            if kept:
-                self._buckets[key] = kept
-            else:
-                empty_keys.append(key)
-        for key in empty_keys:
+    def _maybe_compact_heaps_locked(self) -> None:
+        if self._total <= 0 and not self._buckets:
+            self._idle_order.clear()
+            self._expiry_min.clear()
+            self._expiry_max.clear()
+            return
+        limit = max(64, 4 * self._total)
+        if len(self._expiry_min) > limit or len(self._expiry_max) > limit:
+            self._expiry_min = [(stored_at, seq) for seq, (_k, stored_at) in self._idle_order.items()]
+            self._expiry_max = [(-stored_at, seq) for seq, (_k, stored_at) in self._idle_order.items()]
+            heapq.heapify(self._expiry_min)
+            heapq.heapify(self._expiry_max)
+
+    def _pop_bucket_seq_locked(self, key: PoolKey, seq: int) -> _PoolEntry | None:
+        bucket = self._buckets.get(key)
+        if not bucket:
+            return None
+        entry = bucket.pop_seq(seq)
+        if entry is not None and not bucket:
             self._buckets.pop(key, None)
+        return entry
+
+    def _expire_seq_locked(self, seq: int, stale: list[socket.socket]) -> None:
+        rec = self._idle_order.pop(seq, None)
+        if rec is None:
+            return
+        key, _stored_at = rec
+        entry = self._pop_bucket_seq_locked(key, seq)
+        if entry is None:
+            return
+        stale.append(entry.sock)
+        self._total -= 1
+        self._stale_dropped += 1
+        self._discard_weak_locked(entry)
+
+    def _prune_expired_locked(self, now: float, stale: list[socket.socket]) -> None:
+        if not _is_finite_timestamp(now):
+            for seq in list(self._idle_order):
+                self._expire_seq_locked(seq, stale)
+            self._maybe_compact_heaps_locked()
+            return
+        while self._expiry_min:
+            top_ts, top_seq = self._expiry_min[0]
+            if top_seq not in self._idle_order:
+                heapq.heappop(self._expiry_min)
+                continue
+            if not self._is_expired(now, top_ts):
+                break
+            heapq.heappop(self._expiry_min)
+            self._expire_seq_locked(top_seq, stale)
+        while self._expiry_max:
+            neg_ts, top_seq = self._expiry_max[0]
+            if -neg_ts <= now:
+                break
+            heapq.heappop(self._expiry_max)
+            if top_seq in self._idle_order:
+                self._expire_seq_locked(top_seq, stale)
+        self._maybe_compact_heaps_locked()
 
     def checkout(
         self,
@@ -372,6 +487,7 @@ class EgressConnectionPool:
                     while bucket:
                         entry = bucket.pop()
                         pending_sock = entry.sock
+                        self._idle_order.pop(entry.seq, None)
                         self._total -= 1
                         self._discard_weak_locked(entry)
                         expired = self._is_expired(ts, entry.stored_at)
@@ -384,6 +500,7 @@ class EgressConnectionPool:
                         self._stale_dropped += 1
                     if bucket is not None and not bucket:
                         self._buckets.pop(key, None)
+                    self._maybe_compact_heaps_locked()
                     if candidate is None:
                         self._misses += 1
                         break
@@ -447,6 +564,7 @@ class EgressConnectionPool:
             if not reusable:
                 return False
             with self._lock:
+                _drain_dead_checked_out_locked(self._checked_out, self._dead_checked_out)
                 self._checked_out.pop(id(sock), None)
                 untracked = True
                 if not self._closed:
@@ -466,52 +584,68 @@ class EgressConnectionPool:
                         sock_ref = None
                     if self._total >= self._max_total or len(self._buckets.get(key, ())) >= self._max_per_key:
                         self._prune_expired_locked(ts, evicted)
-                    bucket = self._buckets.setdefault(key, [])
-                    while len(bucket) >= self._max_per_key:
-                        dropped = bucket.pop(0)
-                        evicted.append(dropped.sock)
-                        self._total -= 1
-                        self._evictions += 1
-                        self._discard_weak_locked(dropped)
+                    existing_bucket = self._buckets.get(key)
+                    if existing_bucket is not None:
+                        while len(existing_bucket) >= self._max_per_key:
+                            dropped = existing_bucket.popleft()
+                            evicted.append(dropped.sock)
+                            self._idle_order.pop(dropped.seq, None)
+                            self._total -= 1
+                            self._evictions += 1
+                            if not existing_bucket:
+                                self._buckets.pop(key, None)
+                            self._discard_weak_locked(dropped)
                     while self._total >= self._max_total:
-                        oldest_key = min(
-                            (k for k, items in self._buckets.items() if items),
-                            key=lambda k: self._buckets[k][0].seq,
-                            default=None,
-                        )
-                        if oldest_key is None:
+                        dropped: _PoolEntry | None = None
+                        while self._idle_order:
+                            oldest_seq, (cand_key, _cand_ts) = self._idle_order.popitem(last=False)
+                            cand_bucket = self._buckets.get(cand_key)
+                            if cand_bucket is None:
+                                continue
+                            dropped = cand_bucket.pop_seq(oldest_seq)
+                            if dropped is None:
+                                continue
+                            if not cand_bucket:
+                                self._buckets.pop(cand_key, None)
+                            break
+                        if dropped is None:
                             self._total = 0
                             break
-                        oldest_bucket = self._buckets[oldest_key]
-                        dropped = oldest_bucket.pop(0)
                         evicted.append(dropped.sock)
                         self._total -= 1
                         self._evictions += 1
-                        if not oldest_bucket:
-                            self._buckets.pop(oldest_key, None)
                         self._discard_weak_locked(dropped)
-                    bucket = self._buckets.setdefault(key, [])
-                    entry = _PoolEntry(sock=sock, stored_at=ts, ssl_ctx_ref=ctx_ref, seq=self._seq + 1, weak_id=weak_id)
-                    prev_seq, prev_total, prev_checkins = self._seq, self._total, self._checkins
+                    self._seq += 1
+                    seq = self._seq
+                    entry = _PoolEntry(sock=sock, stored_at=ts, ssl_ctx_ref=ctx_ref, seq=seq, weak_id=weak_id)
+                    bucket = self._buckets.setdefault(key, _SeqBucket())
+                    prev_total, prev_checkins = self._total, self._checkins
                     appended = False
                     try:
                         bucket.append(entry)
                         appended = True
                         if weak_id is not None and sock_ref is not None:
                             self._weak_socks[weak_id] = sock_ref
-                        self._seq += 1
+                        self._idle_order[seq] = (key, ts)
+                        heapq.heappush(self._expiry_min, (ts, seq))
+                        heapq.heappush(self._expiry_max, (-ts, seq))
                         self._total += 1
                         self._checkins += 1
+                        self._maybe_compact_heaps_locked()
                         stored = True
                     except BaseException:
                         if not stored:
                             if appended:
-                                bucket.pop()
+                                bucket.pop_seq(seq)
                             if not bucket:
                                 self._buckets.pop(key, None)
+                            self._idle_order.pop(seq, None)
                             if weak_id is not None:
                                 self._weak_socks.pop(weak_id, None)
-                            self._seq, self._total, self._checkins = prev_seq, prev_total, prev_checkins
+                            self._total, self._checkins = prev_total, prev_checkins
+                            if self._total == 0 and not self._buckets:
+                                self._expiry_min.clear()
+                                self._expiry_max.clear()
                         raise
             return stored
         finally:
@@ -540,10 +674,14 @@ class EgressConnectionPool:
             self._closed = True
             sockets = [entry.sock for entries in self._buckets.values() for entry in entries]
             self._buckets.clear()
+            self._idle_order.clear()
+            self._expiry_min.clear()
+            self._expiry_max.clear()
             self._weak_socks.clear()
             self._dead_weak_ids.clear()
             self._total = 0
             self._checked_out.clear()
+            self._dead_checked_out.clear()
         _close_sockets_quietly(sockets)
 
     def __enter__(self) -> EgressConnectionPool:

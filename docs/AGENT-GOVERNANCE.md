@@ -1,5 +1,8 @@
 # Agent Governance -- Recursion
 
+> **Scope (maintainer-internal):** This handbook defines repository-maintainer automation,
+> review-loop, and governance conventions; it is not a user-facing product or API document.
+
 Extended Linear, GitHub, research-vault, review-loop, and CI automation rules for
 Recursion. [AGENTS.md](../AGENTS.md) is the lean per-session entrypoint; `CONTROL_PLANE.md`
 is read first and wins on any conflict; `ANCHOR.md` limits product scope.
@@ -8,7 +11,8 @@ is read first and wins on any conflict; `ANCHOR.md` limits product scope.
 > reading order: `CONTROL_PLANE.md` is still read first and wins on any conflict.
 
 The former v3 specifications, research, and frozen decision logs (through D-044) moved
-byte for byte under CSL-536 to `csl-research` under `contracts/recursion/history/`.
+byte for byte under CSL-536 to the companion research vault (`CSL-Laboratories/csl-research`)
+under `contracts/recursion/history/`.
 
 ## Linear-first operations (applies to every agent and Grok Bot)
 
@@ -42,7 +46,7 @@ project **recursion**). Before starting work, check Linear for overlapping issue
 - Autonomously file research findings, ideas, and bugs to **Triage**, deduped, with one
   Type label, the repo label `recursion`, the `recursion` project, and a link back to the
   parent issue or PR.
-- **Research & csl-research vault.** Ground every issue and every execution in research
+- **Research and vault storage.** Ground every issue and every execution in research
   before the work; size it to the task. No specific tool is required, and there is no
   mandatory research pipeline. Research may use any deep-research source the team has, such
   as Parallel, Exa, Claude Deep Research, Open Deep Research, ChatGPT Deep Research, or the
@@ -51,28 +55,30 @@ project **recursion**). Before starting work, check Linear for overlapping issue
   approved per-person monthly spending ceilings (per reserved spending authority in
   `CONTROL_PLANE.md`). Scheduled routines never start metered or paid research on their
   own. Each run
-  records its tool, its run id, and its cost (or `unknown + reason`) in its csl-research
+  records its tool, its run id, and its cost (or `unknown + reason`) in its research-vault
   record.
 - All research output (notes, briefs, findings, source tables, competitor or frontier
-  writeups, research registers or indexes) goes to `CSL-Laboratories/csl-research` as
+  writeups, research registers or indexes) goes to the research vault as
   `submissions/<record_id>/`, through a PR in that repo, with a digest on the Linear issue.
   Never commit research content to this repo; this repo only links to the vault record
   (repo, 40-hex commit, path, claim, limitations). New non-public docs (research, specs,
   decisions, evidence and receipts, gate artifacts, and runbooks that aren't public) go to
   that vault through a PR there, except operational contracts and runbooks that this
   repository's code, a gate, or CI reads: those stay here. Existing files stay out of this
-  repo now: CSL-536 moved the existing docs and frozen decision logs to csl-research
-  `contracts/recursion/history/`; new decision records go to csl-research. The only other
-  new docs allowed here are public knowledge-base, README, setup and implementation
-  instructions for outside readers, and agent instruction files. If csl-research is not
-  accessible, stop and post a blocker on the Linear issue; do not fall back to this repo.
+  repo now: CSL-536 moved the existing docs and frozen decision logs to the research vault
+  `contracts/recursion/history/`; new decision records go to the research vault. The only
+  other new docs allowed here are public knowledge-base, README, setup and implementation
+  instructions for outside readers, and agent instruction files. If the research vault is
+  not accessible, stop and post a blocker on the Linear issue; do not fall back to this
+  repo.
   A research body produced under an admitted issue is published there as part of that
   issue; no separate admission is needed. Follow that repo's README, AGENTS.md, templates,
   and `tools/check_submission.py`, and open the vault PR before releasing the issue claim.
   The record carries the sanitized report, its SHA-256, tool or processor, run id,
   retrieval time, cost or `unknown + reason`, source-to-claim mapping, and `issue_urls`. A
   Linear comment alone is not the record. A research pass on a Linear issue is complete
-  only when its record is in csl-research `submissions/` and the PR link is on the issue.
+  only when its record is in the research vault `submissions/` and the PR link is on the
+  issue.
 - **Decision briefs.** On a decision or direction issue, the assignee or claimant must
   post the cited brief (options, tradeoffs, recommendation, target metrics) on the Linear
   issue. A Grok Bot coordinator acting for its owner may prepare it, attributed exactly as
@@ -99,8 +105,8 @@ never empirical or product acceptance.
 
 When blocked, preserve work and record the blocker. The Linear issue comment is the
 canonical escalation; `state/INBOX.md` is optional. Flag required decision records for
-csl-research; legacy decision logs were archived under CSL-536 and must not be edited
-here. Release your claim with a release record (below). Releasing the claim does not
+the research vault; legacy decision logs were archived under CSL-536 and must not be
+edited here. Release your claim with a release record (below). Releasing the claim does not
 release a hold. Product decisions are never inferred from silence, elapsed time, CI
 results, or issue status. Product-spec changes follow the two author-specific acceptance
 paths in `CONTROL_PLANE.md` (Product-spec acceptance) and `ANCHOR.md`: spec PRs by other

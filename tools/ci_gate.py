@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import importlib.util
 import json
 import os
@@ -733,32 +734,109 @@ def _posix_rel(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _glob_matches(rel_posix: str, pattern: str) -> bool:
+    """Match a posix relative path against a Path.glob-style pattern across Python 3.12+."""
+    parts = rel_posix.split("/")
+    pat_parts = pattern.split("/")
+    seen: set[tuple[int, int]] = set()
+
+    def _match(pi: int, ri: int) -> bool:
+        state = (pi, ri)
+        if state in seen:
+            return False
+        seen.add(state)
+        while pi < len(pat_parts):
+            seg = pat_parts[pi]
+            if seg == "**":
+                while pi + 1 < len(pat_parts) and pat_parts[pi + 1] == "**":
+                    pi += 1
+                if pi + 1 == len(pat_parts):
+                    return True
+                for k in range(ri, len(parts) + 1):
+                    if _match(pi + 1, k):
+                        return True
+                return False
+            if ri >= len(parts) or not fnmatch.fnmatchcase(parts[ri], seg):
+                return False
+            pi += 1
+            ri += 1
+        return ri == len(parts)
+
+    return _match(0, 0)
+
+
+def _raise_walk_error(exc: OSError, fallback_path: Path, action: str) -> None:
+    where = exc.filename or str(fallback_path)
+    detail = f"test inventory cannot {action} {where}: {exc.strerror or exc}"
+    exc_type = type(exc) if type(exc) in (PermissionError, FileNotFoundError, NotADirectoryError, OSError) else OSError
+    raise exc_type(exc.errno, detail, where) from exc
+
+
+def _walk_test_entries(base: Path) -> list[tuple[str, bool]]:
+    """Iteratively collect ``(posix_rel, is_file)`` for test-like entries under ``base``.
+
+    Any directory read or stat error raises immediately with the affected path so
+    unreadable subtrees can never omit tests silently from CI inventory.
+    """
+    found: list[tuple[str, bool]] = []
+    stack: list[tuple[Path, tuple[str, ...]]] = [(base, ())]
+    while stack:
+        cur_dir, rel_parts = stack.pop()
+        try:
+            with os.scandir(cur_dir) as entries:
+                items = list(entries)
+        except OSError as exc:
+            _raise_walk_error(exc, cur_dir, "read directory")
+        child_dirs: list[tuple[Path, tuple[str, ...]]] = []
+        for entry in items:
+            name = entry.name
+            entry_path = cur_dir / name
+            try:
+                is_link = entry.is_symlink()
+                is_real_dir = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                _raise_walk_error(exc, entry_path, "inspect")
+            if is_real_dir:
+                if name not in SKIP_DIR_NAMES:
+                    child_dirs.append((entry_path, (*rel_parts, name)))
+                continue
+            if not is_test_filename(name):
+                continue
+            try:
+                if is_link and entry.is_dir(follow_symlinks=True):
+                    continue
+                is_file = entry.is_file(follow_symlinks=True)
+            except OSError as exc:
+                _raise_walk_error(exc, entry_path, "inspect")
+            found.append(("/".join((*rel_parts, name)), is_file))
+        if child_dirs:
+            stack.extend(reversed(child_dirs))
+    found.sort()
+    return found
+
+
+def _glob_suite_tests_from(entries: list[tuple[str, bool]]) -> list[str]:
+    return sorted(
+        rel
+        for rel, is_file in entries
+        if is_file and any(_glob_matches(rel, pattern) for pattern in TEST_GLOBS)
+    )
+
+
 def glob_suite_tests(root: Path | None = None) -> list[str]:
     """Test files the linux gate will run unless they are in TEST_EXCLUDE."""
-    base = root or ROOT
-    found: set[str] = set()
-    for pattern in TEST_GLOBS:
-        for path in base.glob(pattern):
-            rel = path.relative_to(base)
-            # Same directory skips as the inventory walk, so a venv's tests never run.
-            if any(part in SKIP_DIR_NAMES for part in rel.parts[:-1]):
-                continue
-            if path.is_file() and is_test_filename(path.name):
-                found.add(rel.as_posix())
-    return sorted(found)
+    base = Path(root) if root is not None else ROOT
+    return _glob_suite_tests_from(_walk_test_entries(base))
 
 
 def discover_all_test_files(root: Path | None = None) -> list[str]:
-    """Every test-like file in the tree. The guard compares this to run ∪ exclude."""
-    base = root or ROOT
-    found: list[str] = []
-    for dirpath, dirs, files in os.walk(base, topdown=True):
-        dirs[:] = [name for name in dirs if name not in SKIP_DIR_NAMES]
-        for name in files:
-            if not is_test_filename(name):
-                continue
-            found.append(_posix_rel(Path(dirpath) / name, base))
-    return sorted(found)
+    """Every test-like file in the tree. The guard compares this to run | exclude."""
+    base = Path(root) if root is not None else ROOT
+    return [rel for rel, _ in _walk_test_entries(base)]
+
+
+_DEFAULT_GLOB_SUITE_TESTS = glob_suite_tests
+_DEFAULT_DISCOVER_ALL_TEST_FILES = discover_all_test_files
 
 
 def classify_tests(
@@ -778,9 +856,19 @@ def classify_tests(
 
 def assert_tests_accounted(root: Path | None = None) -> list[str]:
     """Fail if a test file exists that is neither run nor excluded, or if coverage shrank."""
+    if (
+        discover_all_test_files is _DEFAULT_DISCOVER_ALL_TEST_FILES
+        and glob_suite_tests is _DEFAULT_GLOB_SUITE_TESTS
+    ):
+        entries = _walk_test_entries(Path(root) if root is not None else ROOT)
+        discovered = [rel for rel, _ in entries]
+        globbed = _glob_suite_tests_from(entries)
+    else:
+        discovered = discover_all_test_files(root)
+        globbed = glob_suite_tests(root)
     run, unaccounted, stale_exclude, missing_required = classify_tests(
-        discovered=discover_all_test_files(root),
-        globbed=glob_suite_tests(root),
+        discovered=discovered,
+        globbed=globbed,
         exclude=set(TEST_EXCLUDE),
         required=set(REQUIRED_SUITE_TESTS | M1_REQUIRED_TESTS),
     )

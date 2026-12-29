@@ -374,7 +374,10 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
         except OSError:
             pass
 
+    stdin_err: OSError | None = None
+
     def _write_stdin(payload: bytes, *, close: bool = False) -> None:
+        nonlocal stdin_err
         assert proc.stdin is not None
         try:
             if payload:
@@ -382,10 +385,14 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
                 proc.stdin.flush()
             if close:
                 proc.stdin.close()
-        except BrokenPipeError:
-            pass
+        except BrokenPipeError as exc:
+            if stdin_err is None:
+                stdin_err = exc
         except OSError as exc:
-            if exc.errno not in (errno.EPIPE, errno.EINVAL):
+            if exc.errno in (errno.EPIPE, errno.EINVAL):
+                if stdin_err is None:
+                    stdin_err = exc
+            else:
                 raise
 
     timer = threading.Timer(GIT_TIMEOUT, _on_timeout)
@@ -404,8 +411,11 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
             if timed_out:
                 found.append(f"git did not answer within {GIT_TIMEOUT} s, so {rel} {where} was not read")
                 return blobs
+            if not raw_line or not raw_line.endswith(b"\n"):
+                found.append(f"git failed to read {rel} {where}, so it was not trusted")
+                return blobs
             line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or line == f"{name} missing" or line.endswith(" missing"):
+            if line == f"{name} missing" or line.endswith(" missing"):
                 continue
             parts = line.split()
             if len(parts) != 3 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", parts[0]) or not re.fullmatch(r"[0-9]{1,18}", parts[2]):
@@ -420,6 +430,8 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
                 continue
             to_fetch.append((where, name, size))
 
+        if to_fetch:
+            cur_where = to_fetch[0][0]
         _write_stdin(
             "".join(f"contents {name}\n" for _, name, _ in to_fetch).encode("utf-8") if to_fetch else b"",
             close=True,
@@ -431,6 +443,9 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
             hdr_line = proc.stdout.readline()
             if timed_out:
                 found.append(f"git did not answer within {GIT_TIMEOUT} s, so {rel} {where} was not read")
+                return blobs
+            if not hdr_line or not hdr_line.endswith(b"\n"):
+                found.append(f"git failed to read {rel} {where}, so it was not trusted")
                 return blobs
             hdr_parts = hdr_line.decode("utf-8", errors="replace").strip().split()
             if len(hdr_parts) != 3 or hdr_parts[1] != "blob" or not re.fullmatch(r"[0-9]{1,18}", hdr_parts[2]):
@@ -461,11 +476,21 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
             if to_fetch or len(found) == found_before:
                 found.append(f"git exited {rc} reading {rel} {cur_where}, so it was not trusted")
             return blobs
+        if stdin_err is not None:
+            if to_fetch or len(found) == found_before:
+                found.append(
+                    f"git failed to read {rel} {cur_where} ({type(stdin_err).__name__}), so it was not trusted"
+                )
+            return blobs
         blobs.extend(fetched)
         return blobs
-    except OSError:
+    except OSError as exc:
         if timed_out:
             found.append(f"git did not answer within {GIT_TIMEOUT} s, so {rel} {cur_where} was not read")
+        else:
+            found.append(
+                f"git failed to read {rel} {cur_where} ({type(exc).__name__}), so it was not trusted"
+            )
         return blobs
     except subprocess.SubprocessError:
         found.append(f"git did not answer within {GIT_TIMEOUT} s, so {rel} {cur_where} was not read")

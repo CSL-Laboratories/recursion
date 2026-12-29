@@ -1325,7 +1325,7 @@
     "Token": {
       "maxLength": 96,
       "minLength": 1,
-      "pattern": "^[^/ ]+$",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_:-]*(?:\\.[A-Za-z0-9_:-]+)*$(?!\\n)",
       "type": "string"
     },
     "TriState": {

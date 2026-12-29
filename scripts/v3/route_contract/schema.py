@@ -10,6 +10,7 @@ cannot drift without the tests failing. Regenerate with:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,12 @@ def _record(type_name: str, properties: dict[str, Any], **extra: Any) -> dict[st
 
 
 def _new_defs() -> dict[str, Any]:
-    token = {"maxLength": 96, "minLength": 1, "pattern": "^[^/ ]+$", "type": "string"}
+    token = {
+        "maxLength": 96,
+        "minLength": 1,
+        "pattern": r"^[A-Za-z0-9][A-Za-z0-9_:-]*(?:\.[A-Za-z0-9_:-]+)*$(?!\n)",
+        "type": "string",
+    }
     return {
         "Token": token,
         "CredentialRef": _record(
@@ -292,15 +298,19 @@ def frozen_closure(frozen: dict[str, Any]) -> dict[str, Any]:
             continue
         seen[name] = defs[name]
         pending |= _refs(defs[name]) - set(seen)
-    return seen
+    return {name: seen[name] for name in sorted(seen)}
 
 
 def build_schema() -> dict[str, Any]:
     frozen = json.loads(FROZEN_PATH.read_text(encoding="utf-8"))
     defs = frozen_closure(frozen)
-    defs.update(_new_defs())
+    new = _new_defs()
+    collisions = sorted(frozen["$defs"].keys() & new.keys())
+    if collisions:
+        raise ValueError(f"route contract $defs collide with frozen M1B $defs: {collisions}")
+    merged = {name: defs[name] if name in defs else new[name] for name in sorted(defs.keys() | new.keys())}
     return {
-        "$defs": defs,
+        "$defs": merged,
         "$id": CONTRACT_ID,
         "$schema": frozen["$schema"],
         "oneOf": [_ref(name) for name in (*PROJECTED, *NEW_RECORDS)],
@@ -316,14 +326,49 @@ def load_schema() -> dict[str, Any]:
     return json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
+def _write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(tmp, flags, 0o644)
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write while staging route contract schema")
+                written += n
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv: list[str]) -> int:
-    text = render(build_schema())
+    data = render(build_schema()).encode("utf-8")
     if argv == ["--write"]:
-        CONTRACT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONTRACT_PATH.write_text(text, encoding="utf-8", newline="\n")
+        _write_atomic(CONTRACT_PATH, data)
         return 0
     if argv == ["--check"]:
-        return 0 if CONTRACT_PATH.read_text(encoding="utf-8") == text else 1
+        if not CONTRACT_PATH.is_file():
+            return 1
+        actual = CONTRACT_PATH.read_bytes()
+        if actual == data:
+            return 0
+        return 0 if os.name == "nt" and actual.replace(b"\r\n", b"\n") == data else 1
     print("usage: schema.py --write | --check", file=sys.stderr)
     return 2
 

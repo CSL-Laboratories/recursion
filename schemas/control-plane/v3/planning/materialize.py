@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from uuid import uuid4
 
-
+OUTPUT = Path(__file__).resolve().with_name("schema.json")
 MAX_UINT = 9_007_199_254_740_991
 MAX_POS_INT = 2_147_483_647
 
@@ -25,30 +26,15 @@ def enum(*values: str) -> dict:
 
 
 def closed(properties: dict, *, required: list[str] | None = None, **extra) -> dict:
-    result = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": required if required is not None else list(properties),
-        "properties": properties,
-    }
+    result = {"type": "object", "additionalProperties": False,
+              "required": required if required is not None else list(properties), "properties": properties}
     result.update(extra)
     return result
 
 
-def array(
-    item: dict,
-    *,
-    minimum: int = 0,
-    maximum: int = 256,
-    unique: bool = True,
-    sorted_by: str | list[str] | None = None,
-) -> dict:
-    result = {
-        "type": "array",
-        "minItems": minimum,
-        "maxItems": maximum,
-        "items": item,
-    }
+def array(item: dict, *, minimum: int = 0, maximum: int = 256, unique: bool = True,
+          sorted_by: str | list[str] | None = None) -> dict:
+    result = {"type": "array", "minItems": minimum, "maxItems": maximum, "items": item}
     if unique:
         result["uniqueItems"] = True
     if sorted_by is not None:
@@ -63,19 +49,11 @@ def nullable(item: dict) -> dict:
 
 def record_schema(object_type: str, schema_version: str, payload: dict) -> dict:
     return closed(
-        {
-            "object_type": const(object_type),
-            "schema_version": const(schema_version),
-            "id": ref("id"),
-            "version": ref("pos_int"),
-            "created_by_actor_id": ref("id"),
-            "created_under_lease": nullable(ref("lease_ref")),
-            "causation_id": ref("id"),
-            "correlation_id": ref("id"),
-            "created_logical_time": ref("logical_time"),
-            "payload": payload,
-            "content_digest": ref("digest"),
-        },
+        {"object_type": const(object_type), "schema_version": const(schema_version),
+         "id": ref("id"), "version": ref("pos_int"), "created_by_actor_id": ref("id"),
+         "created_under_lease": nullable(ref("lease_ref")), "causation_id": ref("id"),
+         "correlation_id": ref("id"), "created_logical_time": ref("logical_time"),
+         "payload": payload, "content_digest": ref("digest")},
         **{"x-maxCanonicalBytes": 262144},
     )
 
@@ -1535,19 +1513,31 @@ def build_schema() -> dict:
     }
 
 
-def main() -> None:
-    target = Path(__file__).with_name("schema.json")
-    rendered = json.dumps(build_schema(), ensure_ascii=False, indent=2) + "\n"
-    if sys.argv[1:] == ["--write"]:
-        target.write_text(rendered, encoding="utf-8", newline="\n")
-        return
-    if sys.argv[1:] == ["--check"]:
-        if not target.is_file() or target.read_text(encoding="utf-8") != rendered:
+def encoded() -> bytes:
+    return (json.dumps(build_schema(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--write"]:
+        data = encoded()
+        staged = OUTPUT.with_name(f".{OUTPUT.name}.{uuid4().hex}.tmp")
+        stream = staged.open("xb")
+        try:
+            with stream:
+                stream.write(data)
+            staged.replace(OUTPUT)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+        return 0
+    if args == ["--check"]:
+        if not OUTPUT.is_file() or OUTPUT.read_bytes() != encoded():
             raise SystemExit("schema.json is not the byte-identical materialized schema")
         print("M1A_SCHEMA_MATERIALIZATION_PASS")
-        return
+        return 0
     raise SystemExit("usage: materialize.py --write | --check")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

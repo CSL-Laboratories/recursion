@@ -274,7 +274,8 @@ def _cat_blobs(repo: Path, shas: list) -> dict:
 
 
 def changed(repo: Path, parent: str, commit: str) -> list:
-    out = _git(repo, "diff", "--no-renames", "--name-status", "-z", parent, commit, "--")
+    out = _git(repo, "diff", "--no-renames", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
+               parent, commit, "--")
     parts = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
     return [(parts[i], parts[i + 1]) for i in range(0, len(parts), 2)]
 
@@ -308,8 +309,8 @@ def build_candidate(repo_cfg: dict, commit: str, issues: dict) -> tuple:
     modes = {p: "100755" for p in [*hidden, *(q for q, d in solution.items() if d is not None)]
              if after[p][1] == 0o755}
     commit_tree = _git(repo, "rev-parse", f"{commit}^{{tree}}").decode().strip()
-    message = _git(repo, "log", "-1", "--format=%B", commit, "--").decode("utf-8", "replace")
-    created = _git(repo, "log", "-1", "--format=%cI", commit, "--").decode().strip()
+    message = _git(repo, "log", "-1", "--no-show-signature", "--format=%B", commit, "--").decode("utf-8", "replace")
+    created = _git(repo, "log", "-1", "--no-show-signature", "--format=%cI", commit, "--").decode().strip()
     task_id = "h-" + hashlib.sha256(f"{repo_cfg['name']}:{commit}".encode()).hexdigest()[:12]
     meta = {
         "id": task_id,

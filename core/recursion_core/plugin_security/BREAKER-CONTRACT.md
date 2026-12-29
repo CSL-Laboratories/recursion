@@ -27,11 +27,14 @@ from recursion_core.plugin_security import ConnectionBreaker, Refused, create_br
 | `check(run_id, connection, plugin_id)` | `{"provider": ..., "model_version": ...}` | `run_unknown`, `run_not_owned`, `run_connection_mismatch`, `run_faulted`, `connection_tripped` |
 | `report(connection, event_type)` | `True` when it tripped the connection; `False` for the core's own `core_timeout`, `core_deadline`, `caller_cancelled` | `invalid_connection`, `untyped_breaker_event` |
 | `fault_run(run_id)` | `None` | `invalid_run_id` |
-| `begin_probe(connection)` | lease id (`str`), one per tripped connection | `invalid_connection`, `connection_not_tripped`, `probe_lease_held` |
+| `begin_probe(connection, *, expected_revision=None)` (`expected_revision` is a keyword-only addition) | lease id (`str`), one per tripped connection; when `expected_revision` is given, grants only if the durable trip revision still matches | `invalid_connection`, `connection_not_tripped`, `trip_revision_mismatch`, `probe_lease_held` (`ValueError` if `expected_revision` is not `None` or a non-negative `int`; `bool` is rejected) |
 | `reset_after_probe(connection, lease, probe_ok)` | `True` only for the live lease and `probe_ok is True`; the trip is then cleared | `invalid_connection` |
 | `tripped(connection)` | `bool` | none |
 | `close()` | `None` | none |
 | `ConnectionBreaker.model_recordable(model_version)` (static; an addition) | `bool`: whether `bind_run` would record this model version. Needs no store | none |
+| `trip_revision(connection)` (an addition) | `int \| None`: current durable trip revision for a tripped connection (`0` for a legacy trip row without a `probes` row), or `None` when not tripped | `invalid_connection` |
+| `lease_revision(connection, lease)` (an addition) | `int \| None`: durable trip revision bound to this handle's active probe lease, or `None` | `invalid_connection` |
+| `last_reported_revision(connection)` (an addition) | `int \| None`: durable trip revision committed by this handle's most recent `report()`, or `None` | `invalid_connection` |
 
 `TYPED_LIMITS` = `plan_limit`, `rate_limit`, `usage_window_exhausted`: the only events that trip.
 Ids (`run_id`, `connection`, `plugin_id`, `provider`) match `[A-Za-z0-9_.:@/-]{1,128}`.
@@ -43,8 +46,10 @@ return a `model_version` outside the id grammar, such as `opus[1m]`.
 
 ## Behaviour that is part of the contract
 
-- Bindings, faults and trips are on disk and survive a restart. Probe leases are in memory: after
-  a restart a tripped connection needs a new probe.
+- Bindings, faults and trips are on disk and survive a restart. Each `report()` increments the
+  connection's durable trip revision and clears any prior probe claim; `begin_probe(...,
+  expected_revision=...)` refuses `trip_revision_mismatch` if a newer trip superseded it. Probe
+  leases are in memory: after a restart a tripped connection needs a new probe.
 - A wrong lease returns `False` and leaves the held lease in place. A correct lease is spent by
   `reset_after_probe` whatever `probe_ok` is. An expired lease clears nothing.
 - The store is created only by `create_breaker_store`; a missing store refuses, it is not created.
@@ -55,4 +60,6 @@ return a `model_version` outside the id grammar, such as `opus[1m]`.
 
 `daemon/breaker.py` opens the store at `$XDG_STATE_HOME/recursion/plugin-security/breaker.sqlite3`
 (creating it on first start, see S34 decision 5), binds each run (owner `host`), reports typed
-connection limits and faults runs whose route result is an error. It calls only the surface above.
+connection limits, faults runs whose route result is an error, and pins probe lease renewals to the
+observed durable trip revision via `trip_revision`, `lease_revision`, `last_reported_revision`, and
+`begin_probe(..., expected_revision=...)`. It calls only the surface above.

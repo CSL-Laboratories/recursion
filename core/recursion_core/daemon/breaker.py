@@ -5,8 +5,8 @@ lives in memory. ``plugin_security.ConnectionBreaker`` is the durable register t
 reads (PRODUCT.md d84cdd26, CSLR-D-012, section 4.2 "Two breakers": an intent from a run on a
 tripped route, or from a run that ended in a fault, is refused; section 3.1 lines 459-461: runs
 outlive the daemon, so losing this state at a restart would remove a refusal). ``DurableRouteBreaker``
-is the route breaker ``RouteService`` calls, and writes what must survive into that store. The
-store's module is only called here, never changed.
+is the route breaker ``RouteService`` calls, and writes what must survive into that store through
+its documented contract surface (``plugin_security/BREAKER-CONTRACT.md``).
 
 * A connection-scoped typed limit that opens the route breaker is reported to the store
   (``report(connection, "plan_limit")``). A model-bucket limit is not: the store is keyed by
@@ -34,9 +34,11 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import stat
 import threading
+import time
 
 from recursion_core.plugin_security import ConnectionBreaker as StoredBreaker
 from recursion_core.plugin_security import Refused, create_breaker_store
@@ -69,11 +71,45 @@ def store_probe_lease_s(routes, route_breaker):
                + [route_breaker.probe_lease_s(deadline) for deadline in deadlines])
 
 
+def _link_exclusive(src, dst):
+    if os.link in os.supports_follow_symlinks:
+        os.link(src, dst, follow_symlinks=False)
+    else:
+        os.link(src, dst)
+
+
+def _unlink_store_files(base):
+    base_str = os.fspath(base)
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        target = base_str + suffix
+        for attempt in range(8 if os.name == 'nt' else 1):
+            try:
+                os.unlink(target)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError as exc:
+                if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+
+
+def _fsync_dir(directory):
+    if os.name == 'nt' and not hasattr(os, 'O_DIRECTORY'):
+        return
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def open_breaker_store(state_dir, *, clock, probe_lease_seconds=None):
     """Open the daemon's breaker store, creating it when there is none. Returns ``(store, created)``.
 
-    A new store is built under a temporary name and renamed, so a daemon killed part-way never
-    leaves a half-made file that a later start would have to refuse. ``probe_lease_seconds`` is
+    A new store is built under a unique temporary name and published with an exclusive hard link
+    (never replacing an existing store), so concurrent creators cannot overwrite a winner and a
+    daemon killed part-way never leaves a half-made file. ``probe_lease_seconds`` is
     ``store_probe_lease_s`` of the loaded routes (the store's default when None).
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported before any directory or file
@@ -81,23 +117,22 @@ def open_breaker_store(state_dir, *, clock, probe_lease_seconds=None):
     private_dir(path.parent)
     created = False
     if not os.path.lexists(path):
-        tmp = path.with_name(f'{STORE_FILE}.{os.getpid()}.tmp')
-        for leftover in (tmp, Path(f'{tmp}-wal'), Path(f'{tmp}-shm')):
-            try:
-                os.unlink(leftover)
-            except FileNotFoundError:
-                pass
-        create_breaker_store(str(tmp))
-        os.replace(tmp, path)
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        tmp = path.with_name(f'.{STORE_FILE}.{os.getpid()}.{secrets.token_hex(8)}.tmp')
         try:
-            os.fsync(fd)
+            create_breaker_store(str(tmp))
+            try:
+                _link_exclusive(tmp, path)
+            except FileExistsError:
+                created = False  # Another concurrent initializer published the store first; open the winner.
+            else:
+                created = True
         finally:
-            os.close(fd)
-        created = True
-    for item in (path, Path(f'{path}-wal'), Path(f'{path}-shm')):
+            _unlink_store_files(tmp)
+        if created:
+            _fsync_dir(path.parent)
+    for item in (path, Path(f'{path}-wal'), Path(f'{path}-shm'), Path(f'{path}-journal')):
         _require_own_file(item, required=item == path)
-    lease_s =STORE_PROBE_LEASE_S if probe_lease_seconds is None else float(probe_lease_seconds)
+    lease_s = STORE_PROBE_LEASE_S if probe_lease_seconds is None else float(probe_lease_seconds)
     return StoredBreaker(str(path), clock=clock, probe_lease_seconds=lease_s), created
 
 
@@ -128,7 +163,8 @@ class DurableRouteBreaker:
         self._lock = threading.RLock()
         self._restored = set()  # connections whose stored trip this process has already taken over
         self._generations = {}  # connection -> current trip generation
-        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease)
+        self._trip_revisions = {}  # connection -> durable trip revision last observed/recorded
+        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease, revision)
 
     # -- the store, with its refusals and errors kept out of a route request -------------------
     def tripped(self, connection):
@@ -200,12 +236,20 @@ class DurableRouteBreaker:
             scope = 'connection' if answer.get('key') == connection else 'model'
             generation = self._generations.get(connection, 0)
             lease = None
+            revision = None
             if scope == 'connection' and self.tripped(connection):
                 try:
                     lease = self._stored.begin_probe(connection)
                 except (Refused, sqlite3.Error) as exc:
                     log.error('no probe lease from the breaker store: %s', _code(exc))
-            self._probes[connection, probe] = scope, generation, lease
+                    revision = self._trip_revisions.get(connection)
+                    if revision is None:
+                        revision = self._read_trip_revision(connection)
+                else:
+                    revision = self._read_lease_revision(connection, lease)
+                    if revision is not None:
+                        self._trip_revisions[connection] = revision
+            self._probes[connection, probe] = scope, generation, lease, revision
         return answer
 
     def record(self, connection, model, tenant, outcome, probe=None):
@@ -213,24 +257,36 @@ class DurableRouteBreaker:
             return self._record_locked(connection, model, tenant, outcome, probe)
 
     def _record_locked(self, connection, model, tenant, outcome, probe):
-        scope, generation, lease = self._probes.pop((connection, probe), (None, None, None))
+        scope, generation, lease, revision = self._probes.pop((connection, probe), (None, None, None, None))
         effect = self._inner.record(connection, model, tenant, outcome, probe)
         try:
             if effect == 'opened':
                 limit = outcome.get('limit')
                 if isinstance(limit, dict) and limit.get('scope') == 'connection':
                     self._generations[connection] = self._generations.get(connection, 0) + 1
+                    self._trip_revisions.pop(connection, None)
                     self._stored.report(connection, c.PLAN_LIMIT)  # also drops any lease the store held
+                    reported = self._stored.last_reported_revision(connection)
+                    if reported is not None:
+                        self._trip_revisions[connection] = reported
             elif effect == 'closed' and scope == 'connection':
-                if self._stored.tripped(connection) and not self._clear_stored_trip(connection, generation, lease):
-                    if generation != self._generations.get(connection, 0):
-                        return 'none'  # a newer trip already owns the cooldown and any new probe
-                    # The store still calls the connection tripped: do not show it closed (ADV2-2).
-                    log.error('a successful probe could not clear the trip in the breaker store; the '
-                              'connection is fenced again for the cooldown')
-                    self._inner.record(connection, model, tenant, {
-                        'code': c.PLAN_LIMIT, 'limit': c.limit_signal('connection', RESTORED_SOURCE)})
-                    return 'none'
+                if self._stored.tripped(connection):
+                    if not self._clear_stored_trip(connection, generation, lease, revision):
+                        if generation != self._generations.get(connection, 0):
+                            return 'none'  # a newer trip already owns the cooldown and any new probe
+                        # The store still calls the connection tripped: do not show it closed (ADV2-2).
+                        log.error('a successful probe could not clear the trip in the breaker store; the '
+                                  'connection is fenced again for the cooldown')
+                        self._generations[connection] = self._generations.get(connection, 0) + 1
+                        current_rev = self._read_trip_revision(connection)
+                        if current_rev is not None:
+                            self._trip_revisions[connection] = current_rev
+                        else:
+                            self._trip_revisions.pop(connection, None)
+                        self._inner.record(connection, model, tenant, {
+                            'code': c.PLAN_LIMIT, 'limit': c.limit_signal('connection', RESTORED_SOURCE)})
+                        return 'none'
+                self._trip_revisions.pop(connection, None)
             elif lease is not None:
                 self._stored.reset_after_probe(connection, lease, False)  # the probe proved nothing: spend it
         except (Refused, sqlite3.Error) as exc:
@@ -240,12 +296,27 @@ class DurableRouteBreaker:
                 self._restored.discard(connection)  # the next request reads the store again first
         return effect
 
-    def _clear_stored_trip(self, connection, generation, lease):
+    def _read_trip_revision(self, connection):
+        try:
+            return self._stored.trip_revision(connection)
+        except (Refused, sqlite3.Error) as exc:
+            log.error('breaker store trip revision could not be read: %s', _code(exc))
+            return None
+
+    def _read_lease_revision(self, connection, lease):
+        try:
+            return self._stored.lease_revision(connection, lease)
+        except (Refused, sqlite3.Error) as exc:
+            log.error('breaker store lease revision could not be read: %s', _code(exc))
+            return None
+
+    def _clear_stored_trip(self, connection, generation, lease, revision):
         """Clear the stored trip after the route breaker closed on a successful probe. True when cleared.
 
         The route breaker closes only for its own live probe (leased for the run's deadline plus
         grace). The store's lease is one length for every probe; when it ran out first, or was never
-        taken, a fresh lease is valid only for the trip this probe was admitted against.
+        taken, a fresh lease is valid only for the exact durable trip revision this probe was
+        admitted against.
         """
         if generation != self._generations.get(connection, 0):
             return False
@@ -254,10 +325,14 @@ class DurableRouteBreaker:
                 return True
             if generation != self._generations.get(connection, 0):
                 return False
+            if revision is None:
+                log.error('breaker store trip not cleared: missing durable trip revision for renewal')
+                return False
+            renewed = self._stored.begin_probe(connection, expected_revision=revision)
             if lease is not None:
                 log.warning("the breaker store's probe lease ended before the probe did; leasing again to clear the trip")
-            return self._stored.reset_after_probe(connection, self._stored.begin_probe(connection), True)
-        except (Refused, sqlite3.Error) as exc:  # e.g. probe_lease_held: the trip stays in the store
+            return self._stored.reset_after_probe(connection, renewed, True)
+        except (Refused, sqlite3.Error) as exc:  # e.g. probe_lease_held, trip_revision_mismatch: trip stays
             log.error('breaker store trip not cleared: %s', _code(exc))
             return False
 
@@ -279,6 +354,11 @@ class DurableRouteBreaker:
             self._restored.add(connection)
             if tripped and self._inner.state(connection) == 'closed':
                 self._generations[connection] = self._generations.get(connection, 0) + 1
+                revision = self._read_trip_revision(connection)
+                if revision is not None:
+                    self._trip_revisions[connection] = revision
+                else:
+                    self._trip_revisions.pop(connection, None)
                 log.warning('connection is tripped in the breaker store from an earlier daemon; it stays '
                             'fenced for the cooldown, then one probe is admitted')
                 self._inner.record(connection, model, tenant, {

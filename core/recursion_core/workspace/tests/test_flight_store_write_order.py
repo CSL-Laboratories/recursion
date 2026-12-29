@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import tempfile
@@ -337,64 +338,69 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
             self.assertEqual(store.write_bundle("b", _payload(2, 1800), recorded_seq=2), (True, "ok", 0))
             assert store.bundles_dir is not None
 
-            is_case_insensitive_fs = (store.bundles_dir / "A.json").exists()
+            a_path = store.bundles_dir / "a.json"
+            upper_path = store.bundles_dir / "A.json"
+            is_case_insensitive_fs = upper_path.exists() and os.path.samefile(a_path, upper_path)
             new_blob = _payload(3, 2600)
             evicted_cb: list[str] = []
-
-            if is_case_insensitive_fs:
-                ok, reason, ev = store.write_bundle("A", new_blob, recorded_seq=3, on_evict=evicted_cb.append)
-                self.assertTrue(ok, reason)
-                self.assertEqual(ev, 1)
-                self.assertEqual(evicted_cb, ["b"])
-                self.assertTrue((store.bundles_dir / "A.json").is_file())
-                self.assertEqual((store.bundles_dir / "A.json").read_bytes(), new_blob)
-                self.assertFalse((store.bundles_dir / "b.json").exists())
-                self.assertIn("A", store._index)
-                self.assertNotIn("a", store._index)
-                tracked_before = store._tracked_bytes
-                disk_after = store.total_flight_bytes()
-                self.assertEqual(tracked_before, disk_after)
-                self.assertLessEqual(disk_after, budget)
-            else:
-                # Simulate case-insensitive POSIX filesystem (same single directory entry "a.json"
-                # resolved by both "a.json" and "A.json", while os.path.normcase stays identity).
-                a_path = store.bundles_dir / "a.json"
-                upper_path = store.bundles_dir / "A.json"
-                orig_replace = os.replace
-                orig_lstat = os.lstat
-
-                def ci_lstat(path, *args, **kwargs):
-                    if Path(path) == upper_path:
-                        return orig_lstat(a_path, *args, **kwargs)
-                    return orig_lstat(path, *args, **kwargs)
-
-                def ci_replace(src, dst):
-                    if Path(dst) == upper_path:
-                        return orig_replace(src, a_path)
-                    return orig_replace(src, dst)
-
-                with (
-                    mock.patch.object(os, "lstat", side_effect=ci_lstat),
-                    mock.patch.object(os, "replace", side_effect=ci_replace),
-                ):
+            # Under simulated Windows (os.name == "nt" on posixpath), mirror ntpath.normcase folding
+            # across both real case-insensitive disks (e.g. macOS APFS) and the POSIX shim path.
+            need_nt_norm = os.name == "nt" and os.path.normcase("A") != os.path.normcase("a")
+            norm_cm = (
+                mock.patch.object(os.path, "normcase", side_effect=lambda p: os.fspath(p).lower())
+                if need_nt_norm else contextlib.nullcontext()
+            )
+            with norm_cm:
+                if is_case_insensitive_fs:
                     ok, reason, ev = store.write_bundle("A", new_blob, recorded_seq=3, on_evict=evicted_cb.append)
-                self.assertTrue(ok, reason)
-                self.assertEqual(ev, 1)
-                self.assertEqual(evicted_cb, ["b"])
-                self.assertTrue(a_path.is_file())
-                self.assertEqual(a_path.read_bytes(), new_blob)
-                self.assertFalse((store.bundles_dir / "b.json").exists())
-                self.assertIn("A", store._index)
-                self.assertNotIn("a", store._index)
-                tracked_before = store._tracked_bytes
-                disk_after = store.total_flight_bytes()
-                self.assertEqual(tracked_before, disk_after)
-                self.assertLessEqual(disk_after, budget)
-                # Also verify normcase alias guard directly on POSIX.
-                with mock.patch.object(os.path, "normcase", side_effect=str.lower):
-                    self.assertTrue(
-                        flight_store._same_bundle_path(a_path, None, upper_path, orig_lstat(a_path)),
-                    )
+                    self.assertTrue(ok, reason)
+                    self.assertEqual(ev, 1)
+                    self.assertEqual(evicted_cb, ["b"])
+                    self.assertTrue(upper_path.is_file())
+                    self.assertEqual(upper_path.read_bytes(), new_blob)
+                    self.assertFalse((store.bundles_dir / "b.json").exists())
+                    self.assertIn("A", store._index)
+                    self.assertNotIn("a", store._index)
+                    tracked_before = store._tracked_bytes
+                    disk_after = store.total_flight_bytes()
+                    self.assertEqual(tracked_before, disk_after)
+                    self.assertLessEqual(disk_after, budget)
+                else:
+                    orig_replace = os.replace
+                    orig_lstat = os.lstat
+
+                    def ci_lstat(path, *args, **kwargs):
+                        if Path(path) == upper_path:
+                            return orig_lstat(a_path, *args, **kwargs)
+                        return orig_lstat(path, *args, **kwargs)
+
+                    def ci_replace(src, dst):
+                        if Path(dst) == upper_path:
+                            return orig_replace(src, a_path)
+                        return orig_replace(src, dst)
+
+                    with (
+                        mock.patch.object(os, "lstat", side_effect=ci_lstat),
+                        mock.patch.object(os, "replace", side_effect=ci_replace),
+                    ):
+                        ok, reason, ev = store.write_bundle("A", new_blob, recorded_seq=3, on_evict=evicted_cb.append)
+                    self.assertTrue(ok, reason)
+                    self.assertEqual(ev, 1)
+                    self.assertEqual(evicted_cb, ["b"])
+                    self.assertTrue(a_path.is_file())
+                    self.assertEqual(a_path.read_bytes(), new_blob)
+                    self.assertFalse((store.bundles_dir / "b.json").exists())
+                    self.assertIn("A", store._index)
+                    self.assertNotIn("a", store._index)
+                    tracked_before = store._tracked_bytes
+                    disk_after = store.total_flight_bytes()
+                    self.assertEqual(tracked_before, disk_after)
+                    self.assertLessEqual(disk_after, budget)
+                    # Also verify normcase alias guard directly on POSIX.
+                    with mock.patch.object(os.path, "normcase", side_effect=str.lower):
+                        self.assertTrue(
+                            flight_store._same_bundle_path(a_path, None, upper_path, orig_lstat(a_path)),
+                        )
 
     def test_candidate_stat_failure_fails_closed_without_mutating_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

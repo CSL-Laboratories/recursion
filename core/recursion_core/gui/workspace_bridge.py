@@ -38,6 +38,11 @@ from ..approvals import effect_card, principal_registry
 from ..fleet.blackboard import BlackboardError
 from ..routes.engines import MATURITY, ROUTED
 from . import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
+from ._bridge_state import (
+    LIVE_STATES, TERMINAL_STATES, RunStateTracker, answer_finality_rank, build_stop_response,
+    is_authoritative_stop_code, is_authoritative_stop_state, is_live_state, is_terminal_state,
+    normalize_state, reconcile_envelope, reconcile_run_view, stop_reply_mismatch,
+)
 from .client import ControlError
 from .workspace_stream import StreamAccumulator, usage_of
 from .workspace_widgets import WorkspaceWidgets, extract_documents
@@ -53,7 +58,6 @@ ENGINE_META = {
     "cursor": ("Cursor", "cursor", "Cursor"), "pi": ("Pi", "multi", "Multi-provider"),
     "hermes": ("Hermes", "nous", "Nous"),
 }
-LIVE_STATES = frozenset({"starting", "running", "stop_pending", "pending"})
 UNSUPPORTED = frozenset({"method_unknown", "unsupported"})
 MAX_PROMPT = 32768
 MAX_CONTEXT = 98304
@@ -81,47 +85,37 @@ class BadInput(ValueError):
 
 def _text(params, name, limit, *, required=True):
     value = params.get(name)
-    if value is None and not required:
-        return None
-    if type(value) is not str or not value.strip() or len(value) > limit:
-        raise BadInput(name)
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise BadInput(name) from None
+    if value is None and not required: return None
+    if type(value) is not str or not value.strip() or len(value) > limit: raise BadInput(name)
+    try: value.encode("utf-8")
+    except UnicodeEncodeError: raise BadInput(name) from None
     return value
 
 
 def _engine(params, name="engine"):
     value = params.get(name)
-    if type(value) is not str or value not in ENGINE_META:
-        raise BadInput(name)
+    if type(value) is not str or value not in ENGINE_META: raise BadInput(name)
     return value
 
 
 def _ident(params, name, pattern, *, required=True):
     value = params.get(name)
-    if value is None and not required:
-        return None
-    if type(value) is not str or not pattern.fullmatch(value):
-        raise BadInput(name)
+    if value is None and not required: return None
+    if type(value) is not str or not pattern.fullmatch(value): raise BadInput(name)
     return value
 
 
 def _key(params):
     value = params.get("client_key")
-    if value is None:
-        return "ws-" + secrets.token_hex(12)
-    if type(value) is not str or not _KEY.fullmatch(value):
-        raise BadInput("client_key")
+    if value is None: return "ws-" + secrets.token_hex(12)
+    if type(value) is not str or not _KEY.fullmatch(value): raise BadInput("client_key")
     return value
 
 
 def _run_id_of(answer):
     run = answer.get("run") if type(answer.get("run")) is dict else {}
     for value in (answer.get("run_id"), run.get("run_id")):
-        if type(value) is str and _RUN.fullmatch(value):
-            return value
+        if type(value) is str and _RUN.fullmatch(value): return value
     return None
 
 
@@ -131,10 +125,8 @@ def _first_line(text, limit=80):
 
 
 def _bounded(value, limit=MAX_TRACE):
-    try:
-        size = len(json.dumps(value, sort_keys=True))
-    except (TypeError, ValueError):
-        return {"withheld": "not JSON data"}
+    try: size = len(json.dumps(value, sort_keys=True))
+    except (TypeError, ValueError): return {"withheld": "not JSON data"}
     return value if size <= limit else {"withheld": "record larger than %d bytes" % limit}
 
 
@@ -165,6 +157,8 @@ class WorkspaceBridge:
         self._hem05_lock = threading.RLock()
         self._hem05_events = threading.local()
         self._sessions, self._runs, self._streams = OrderedDict(), OrderedDict(), OrderedDict()
+        self._tracker = RunStateTracker(self._lock, max_runs=MAX_RUNS)
+        self._run_epochs = self._tracker.epochs
         self._resolved_refs: OrderedDict = OrderedDict()
         self._widgets = WorkspaceWidgets()
         self._default_human_principal = default_human_principal
@@ -483,30 +477,38 @@ class WorkspaceBridge:
         return {"live": live, "detail": detail, "engines": rows}
 
     # -- records -----------------------------------------------------------------------------
-    def _note_run(self, run_id, **fields) -> None:
+    def _note_run(self, run_id, *, read_gen=None, authoritative=False, **fields):
         with self._lock:
             entry = self._runs.setdefault(run_id, {"run_id": run_id, "parent_run_id": None, "role": "run",
                                                    "session_id": None, "engine": None, "state": None,
                                                    "title": "", "started_at": self._clock()})
+            incoming = fields.pop("state", None)
             entry.update({k: v for k, v in fields.items() if v is not None})
+            effective = self._tracker.reconcile_locked(
+                run_id, incoming, self._runs, self._sessions, read_gen=read_gen, authoritative=authoritative)
+            if effective is not None:
+                entry["state"] = effective
+                self._tracker.sync_turn_locked(run_id, entry, effective, self._sessions)
             self._runs.move_to_end(run_id)
-            while len(self._runs) > MAX_RUNS:
-                self._runs.popitem(last=False)
+            if run_id in self._run_epochs:
+                self._run_epochs.move_to_end(run_id)
+            self._tracker.trim_runs_locked(self._runs)
+            return effective
 
     def lineage(self) -> list:
-        with self._lock:
-            rows = [dict(r) for r in self._runs.values()]
-        for row in rows:
-            row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
+        with self._lock: rows = [dict(r) for r in self._runs.values()]
+        for row in rows: row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
         return rows
 
     def _bridged_view(self, session) -> dict:
         turns = [dict(t) for t in session["turns"]]
         with self._lock:
             for turn in turns:
-                seen = self._runs.get(turn.get("run_id") or "")
-                turn["state"] = seen.get("state") if seen else turn.get("state")
-        live = any(t.get("state") in LIVE_STATES for t in turns)
+                rid = turn.get("run_id") or ""
+                committed = self._tracker.committed_state_locked(rid, self._runs, self._sessions) if rid else None
+                if committed is not None:
+                    turn["state"] = committed
+        live = any(is_live_state(t.get("state")) for t in turns)
         return {**{k: v for k, v in session.items() if k not in ("turns", "_turn_seq")}, "turns": turns,
                 "state": "live" if live else "idle"}
 
@@ -528,15 +530,33 @@ class WorkspaceBridge:
                 "sessions": bridged}
 
     def runs(self, limit=50) -> dict:
-        answer = self._control("run.list", {"limit": limit})
-        runs = answer.get("runs") if type(answer.get("runs")) is list else []
-        for run in runs:
-            if type(run) is dict and type(run.get("run_id")) is str:
-                with self._lock:
-                    if run["run_id"] in self._runs:
-                        self._runs[run["run_id"]]["state"] = run.get("state")
-        return {"code": answer.get("code"), "detail": answer.get("detail"),
-                "runs": [_bounded(r, 4096) for r in runs if type(r) is dict]}
+        read_gen = self._tracker.begin_read()
+        try:
+            answer = self._control("run.list", {"limit": limit})
+            runs = answer.get("runs") if type(answer.get("runs")) is list else []
+            out_runs = []
+            for run in runs:
+                if type(run) is not dict: continue
+                item, rid, raw_norm = run, run.get("run_id"), normalize_state(run.get("state"))
+                if isinstance(rid, str):
+                    with self._lock:
+                        in_runs = rid in self._runs
+                        prior = self._tracker.lookup_prior_locked(rid, self._runs, self._sessions)
+                        if in_runs or prior is not None:
+                            eff = self._tracker.reconcile_locked(
+                                rid, run.get("state"), self._runs, self._sessions,
+                                read_gen=read_gen, persist=in_runs, touch_lru=False)
+                            if eff is not None:
+                                entry = self._runs.get(rid)
+                                if entry is not None: entry["state"] = eff
+                                self._tracker.sync_turn_locked(rid, entry, eff, self._sessions, gen=read_gen)
+                            item = reconcile_run_view(run, eff or "unknown")
+                        elif raw_norm is not None or "state" in run:
+                            item = reconcile_run_view(run, raw_norm or "unknown")
+                out_runs.append(_bounded(item, 4096))
+        finally:
+            self._tracker.end_read(read_gen)
+        return {"code": answer.get("code"), "detail": answer.get("detail"), "runs": out_runs}
 
     def bootstrap(self) -> dict:
         engines = self.engines()
@@ -548,13 +568,21 @@ class WorkspaceBridge:
 
     # -- starts ------------------------------------------------------------------------------
     def _start_run(self, engine, prompt, key, *, title, session_id=None, parent=None, role="run") -> dict:
-        answer = self._control("run.start", {"tenant": TENANT, "engine": engine, "prompt": prompt,
-                                             "client_key": key})
-        run_id = _run_id_of(answer)
-        if run_id is not None:
-            state = answer.get("run", {}).get("state") if type(answer.get("run")) is dict else None
-            self._note_run(run_id, engine=engine, session_id=session_id, parent_run_id=parent, role=role,
-                           title=_first_line(title), state=state or answer.get("code"))
+        read_gen = self._tracker.begin_read()
+        try:
+            answer = self._control("run.start", {"tenant": TENANT, "engine": engine, "prompt": prompt,
+                                                 "client_key": key})
+            run_id = _run_id_of(answer)
+            if run_id is not None:
+                run_obj = answer.get("run") if type(answer.get("run")) is dict else None
+                raw_state = normalize_state(run_obj.get("state")) if run_obj is not None else None
+                incoming = raw_state if raw_state is not None else normalize_state(answer.get("code"))
+                effective = self._note_run(run_id, engine=engine, session_id=session_id, parent_run_id=parent,
+                                           role=role, title=_first_line(title), state=incoming, read_gen=read_gen)
+                if effective is not None:
+                    answer = reconcile_envelope(answer, effective)
+        finally:
+            self._tracker.end_read(read_gen)
         return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id,
                 "answer": _bounded(answer, 8192)}
 
@@ -562,46 +590,35 @@ class WorkspaceBridge:
         parts, used, count = [], len(prompt), 0
         for turn in reversed(session["turns"]):
             piece = "User: %s\nAssistant: %s" % (turn.get("prompt", ""), turn.get("answer") or "(no answer read)")
-            if used + len(piece) > MAX_CONTEXT:
-                break
+            if used + len(piece) > MAX_CONTEXT: break
             parts.insert(0, piece)
             used, count = used + len(piece), count + 1
-        if not parts:
-            return prompt, 0
-        head = ("Earlier turns of this conversation (Recursion workspace session %s):\n\n"
-                % session["session_id"])
+        if not parts: return prompt, 0
+        head = "Earlier turns of this conversation (Recursion workspace session %s):\n\n" % session["session_id"]
         return head + "\n\n".join(parts) + "\n\nUser (this turn): " + prompt, count
 
     def session_start(self, params) -> dict:
         engine, prompt, key = _engine(params), _text(params, "prompt", MAX_PROMPT), _key(params)
-        answer = self._control("session.start", {"command_id": key, "tenant": TENANT, "engine": engine,
-                                                 "prompt": prompt})
+        answer = self._control("session.start", {"command_id": key, "tenant": TENANT, "engine": engine, "prompt": prompt})
         if answer.get("code") not in UNSUPPORTED:
             return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
-        label, family, _ = ENGINE_META[engine]
         session = {"session_id": "ses-ws" + secrets.token_hex(8), "mode": "bridged", "engine": engine,
-                   "family": family, "title": _first_line(prompt), "created_at": self._clock(), "turns": [],
-                   "_turn_seq": 0,
-                   "bridged_because": "%s: %s" % (answer.get("code"), answer.get("detail"))}
+                   "family": ENGINE_META[engine][1], "title": _first_line(prompt), "created_at": self._clock(),
+                   "turns": [], "_turn_seq": 0, "bridged_because": "%s: %s" % (answer.get("code"), answer.get("detail"))}
         with self._lock:
             self._sessions[session["session_id"]] = session
-            while len(self._sessions) > MAX_SESSIONS:
-                self._sessions.popitem(last=False)
+            while len(self._sessions) > MAX_SESSIONS: self._sessions.popitem(last=False)
         return self._bridged_turn(session["session_id"], engine, prompt, key)
 
     def _bridged_turn(self, session_id, engine, prompt, key) -> dict:
         with self._lock:
             kept = self._sessions.get(session_id)
-            if kept is None:
-                raise BadInput("session_id")
-            if len(kept["turns"]) >= MAX_TURNS:
-                return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
+            if kept is None: raise BadInput("session_id")
+            if len(kept["turns"]) >= MAX_TURNS: return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
             kept["_turn_seq"] = kept.get("_turn_seq", len(kept["turns"])) + 1
-            turn_seq = kept["_turn_seq"]
             snapshot = {**kept, "turns": [dict(t) for t in kept["turns"]]}
-            turn = {"turn_id": "turn-ws%d" % turn_seq, "run_id": None,
-                    "engine": engine, "prompt": prompt, "context_turns": 0, "answer": None,
-                    "started_at": self._clock(), "state": "starting"}
+            turn = {"turn_id": "turn-ws%d" % kept["_turn_seq"], "run_id": None, "engine": engine, "prompt": prompt,
+                    "context_turns": 0, "answer": None, "started_at": self._clock(), "state": "starting"}
             kept["turns"].append(turn)
             self._sessions.move_to_end(session_id)
         try:
@@ -610,29 +627,28 @@ class WorkspaceBridge:
         except BaseException:
             with self._lock:
                 kept = self._sessions.get(session_id)
-                if kept is not None and turn in kept["turns"]:
-                    kept["turns"].remove(turn)
+                if kept is not None and turn in kept["turns"]: kept["turns"].remove(turn)
             raise
         with self._lock:
-            turn["run_id"] = started["run_id"]
-            turn["context_turns"] = context
-            turn["state"] = started["code"]
-            if session_id in self._sessions:
-                self._sessions.move_to_end(session_id)
+            rid = started["run_id"]
+            turn["run_id"], turn["context_turns"] = rid, context
+            committed = self._tracker.committed_state_locked(rid, self._runs, self._sessions) if rid is not None else None
+            turn["state"] = committed if committed is not None else started["code"]
+            if committed is not None:
+                started["answer"] = reconcile_envelope(started["answer"], committed)
+            if session_id in self._sessions: self._sessions.move_to_end(session_id)
             turn_copy = dict(turn)
-        view = self._bridged(session_id)
+            kept_now = self._sessions.get(session_id)
+            view = None if kept_now is None else {**kept_now, "turns": [dict(t) for t in kept_now["turns"]]}
         return {"code": started["code"], "detail": started["detail"], "mode": "bridged",
                 "run_id": started["run_id"], "turn": turn_copy, "answer": started["answer"],
                 "session": self._bridged_view(view) if view is not None else None}
 
     def session_turn(self, params) -> dict:
-        session_id = _ident(params, "session_id", _SESSION)
-        prompt, key = _text(params, "prompt", MAX_PROMPT), _key(params)
-        if self._bridged(session_id) is not None:
-            return self._bridged_turn(session_id, _engine(params), prompt, key)
+        session_id, prompt, key = _ident(params, "session_id", _SESSION), _text(params, "prompt", MAX_PROMPT), _key(params)
+        if self._bridged(session_id) is not None: return self._bridged_turn(session_id, _engine(params), prompt, key)
         revision = params.get("expected_revision")
-        if type(revision) is not int or revision < 1:
-            raise BadInput("expected_revision")
+        if type(revision) is not int or revision < 1: raise BadInput("expected_revision")
         answer = self._control("session.turn", {"command_id": key, "session_id": session_id, "text": prompt,
                                                 "expected_revision": revision})
         return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
@@ -640,8 +656,7 @@ class WorkspaceBridge:
     def session_status(self, params) -> dict:
         session_id = _ident(params, "session_id", _SESSION)
         kept = self._bridged(session_id)
-        if kept is not None:
-            return {"code": "ok", "mode": "bridged", "session": self._bridged_view(kept)}
+        if kept is not None: return {"code": "ok", "mode": "bridged", "session": self._bridged_view(kept)}
         answer = self._control("session.status", {"session_id": session_id})
         return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
 
@@ -649,76 +664,67 @@ class WorkspaceBridge:
         engine, prompt, key = _engine(params), _text(params, "prompt", MAX_PROMPT), _key(params)
         parent = _ident(params, "parent_run_id", _RUN, required=False)
         session_id = _ident(params, "session_id", _SESSION, required=False)
-        role = "subagent" if parent is not None else "run"
-        return self._start_run(engine, prompt, key, title=prompt, session_id=session_id, parent=parent, role=role)
+        return self._start_run(engine, prompt, key, title=prompt, session_id=session_id, parent=parent,
+                               role="subagent" if parent is not None else "run")
 
     def subagent(self, params) -> dict:
-        if params.get("parent_run_id") is None:
-            raise BadInput("parent_run_id")
+        if params.get("parent_run_id") is None: raise BadInput("parent_run_id")
         return self.run_start(params)
 
     def _ingest_stream(self, run_id: str, output) -> dict:
         with self._lock:
             slot = self._streams.get(run_id)
             if slot is None:
-                acc, before = StreamAccumulator(), 0
-                slot = [acc, 0]
+                slot = [StreamAccumulator(), 0]
                 self._streams[run_id] = slot
-                while len(self._streams) > MAX_RUNS:
-                    self._streams.popitem(last=False)
+                while len(self._streams) > MAX_RUNS: self._streams.popitem(last=False)
             else:
-                acc, before = slot
                 self._streams.move_to_end(run_id)
+            acc, before = slot
             streamed = acc.ingest(output)
-            after = streamed["lines"]
-            slot[1] = after
-            delta = max(0, after - before)
-        if delta > 0:
-            self._widgets.note_run_updates(run_id, count=delta)
+            slot[1], delta = streamed["lines"], max(0, streamed["lines"] - before)
+        if delta > 0: self._widgets.note_run_updates(run_id, count=delta)
         return streamed
 
     # -- reads -------------------------------------------------------------------------------
     def run_status(self, params) -> dict:
         run_id = _ident(params, "run_id", _RUN)
-        answer = self._control("run.status", {"run_id": run_id})
-        run = answer.get("run") if type(answer.get("run")) is dict else None
-        if answer.get("code") != "ok" or run is None:
-            return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
-        streamed = self._ingest_stream(run_id, run.get("output"))
-        result = run.get("result") if type(run.get("result")) is dict else None
-        text, widgets = (
-            self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
-            if result else ("", [])
-        )
-        if not text:
-            if widgets:
-                text, _ = extract_documents(streamed["text"])
-            else:
-                text, widgets = self._widgets.widgets_for(
-                    {"text": streamed["text"]}, params.get("viewport"), session_id=run_id,
-                )
-        state = run.get("state") if type(run.get("state")) is str else "unknown"
-        done = state not in LIVE_STATES
-        self._note_run(run_id, state=state, engine=run.get("engine") if type(run.get("engine")) is str else None)
-        if done and text:
-            self._keep_answer(run_id, text)
-        trace = {k: v for k, v in run.items() if k != "output"}
-        if result is not None:
-            trace["result"] = {k: v for k, v in result.items() if k != "text"}
-        observed = run.get("observed") if type(run.get("observed")) is dict else {}
-        return {"code": "ok", "run_id": run_id, "state": state, "live": not done, "text": text,
-                "tools": streamed["tools"], "widgets": widgets, "usage": usage_of(result, streamed),
-                "result": None if result is None else {k: result.get(k) for k in ("status", "code", "detail")},
-                "observed": observed.get("state"), "stream_lines": streamed["lines"],
-                "trace": _bounded(trace), "lineage": self._lineage_of(run_id)}
+        read_gen = self._tracker.begin_read(run_id=run_id)
+        try:
+            answer = self._control("run.status", {"run_id": run_id})
+            run = answer.get("run") if type(answer.get("run")) is dict else None
+            if answer.get("code") != "ok" or run is None:
+                return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
+            streamed = self._ingest_stream(run_id, run.get("output"))
+            result = run.get("result") if type(run.get("result")) is dict else None
+            text, widgets = (self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
+                             if result else ("", []))
+            if not text:
+                text, widgets = ((extract_documents(streamed["text"])[0], widgets) if widgets else
+                                 self._widgets.widgets_for({"text": streamed["text"]}, params.get("viewport"),
+                                                           session_id=run_id))
+            raw_state = normalize_state(run.get("state"))
+            engine = run.get("engine") if isinstance(run.get("engine"), str) else None
+            state = self._note_run(run_id, state=raw_state, read_gen=read_gen, engine=engine) or "unknown"
+            done = not is_live_state(state)
+            if done and text:
+                rank = answer_finality_rank(run, result, raw_state)
+                self._keep_answer(run_id, text, read_gen=read_gen, finality_rank=rank)
+            trace = reconcile_run_view({k: v for k, v in run.items() if k != "output"}, state)
+            if result is not None: trace["result"] = {k: v for k, v in result.items() if k != "text"}
+            obs_dict = trace.get("observed") if type(trace.get("observed")) is dict else {}
+            return {"code": "ok", "run_id": run_id, "state": state, "live": not done, "text": text,
+                    "tools": streamed["tools"], "widgets": widgets, "usage": usage_of(result, streamed),
+                    "result": None if result is None else {k: result.get(k) for k in ("status", "code", "detail")},
+                    "observed": obs_dict.get("state"), "stream_lines": streamed["lines"],
+                    "trace": _bounded(trace), "lineage": self._lineage_of(run_id)}
+        finally:
+            self._tracker.end_read(read_gen, run_id=run_id)
 
-    def _keep_answer(self, run_id, text) -> None:
+    def _keep_answer(self, run_id, text, *, read_gen: int = 0, finality_rank: int = 0) -> None:
         with self._lock:
-            for session in self._sessions.values():
-                for turn in session["turns"]:
-                    if turn.get("run_id") == run_id and turn.get("answer") is None:
-                        turn["answer"] = text[:MAX_ANSWER_KEPT]
-                        return
+            self._tracker.keep_answer_locked(
+                run_id, text, self._sessions, read_gen=read_gen, finality_rank=finality_rank, max_kept=MAX_ANSWER_KEPT)
 
     def _lineage_of(self, run_id) -> dict:
         with self._lock:
@@ -732,58 +738,51 @@ class WorkspaceBridge:
         try:
             data = self._client.stop_run(run_id)
         except ControlError as exc:
-            if exc.code == "run_id_invalid":
-                return {"code": "refused", "sent": False, "detail": exc.code, "state": None}
-            if exc.refused is not None:
-                return {"code": "refused", "sent": True, "detail": exc.refused, "state": None}
+            if exc.code == "run_id_invalid": return {"code": "refused", "sent": False, "detail": exc.code, "state": None}
+            if exc.refused is not None: return {"code": "refused", "sent": True, "detail": exc.refused, "state": None}
             return {"code": "unknown", "sent": True, "detail": exc.code, "state": None,
                     "note": "The control API did not answer; check the run before assuming it stopped."}
-        state = data.get("state") if type(data.get("state")) is str else None
-        if state is not None:
-            self._note_run(run_id, state=state)
-        self._stop_surface_for_run(run_id)
-        return {"code": data.get("code") if type(data.get("code")) is str else "not reported", "sent": True,
-                "state": state or "not reported", "run_id": run_id, "answer": _bounded(data, 8192)}
+        mismatch = stop_reply_mismatch(data, run_id, _bounded)
+        if mismatch is not None: return mismatch
+        raw_state, code_ok = normalize_state(data.get("state")), is_authoritative_stop_code(data)
+        if code_ok and raw_state is not None and is_authoritative_stop_state(raw_state):
+            state = self._note_run(run_id, state=raw_state, authoritative=True) or raw_state
+            reconciled = reconcile_envelope(data, state)
+        else:
+            with self._lock: known = self._tracker.committed_state_locked(run_id, self._runs, self._sessions)
+            if known is not None and is_terminal_state(known):
+                state, reconciled = known, reconcile_envelope(data, known)
+            else:
+                state, reconciled = (("unknown" if raw_state == "unknown" else None) if not code_ok else raw_state), data
+        if code_ok or (state is not None and is_terminal_state(state)): self._stop_surface_for_run(run_id)
+        return build_stop_response(data, run_id, state=state, code_ok=code_ok, reconciled=reconciled, bounded_fn=_bounded)
 
     def _stop_surface_for_run(self, run_id: str) -> None:
         self._widgets.stop_run_surfaces(run_id)
 
     def surface_compile(self, params) -> dict:
-        session_id = _ident(params, "session_id", _RUN, required=False)
-        target = params.get("target")
-        scroll_y = params.get("scroll_y")
+        session_id, target, scroll_y = _ident(params, "session_id", _RUN, required=False), params.get("target"), params.get("scroll_y")
         resume = params.get("resume", False)
-        if type(resume) is not bool:
-            raise BadInput("resume")
-        return self._widgets.compile(
-            params.get("doc"), params.get("viewport"),
-            target="canvas2d" if target is None else target,
-            session_id=session_id,
-            scroll_y=0 if scroll_y is None else scroll_y,
-            resume=resume,
-        )
+        if type(resume) is not bool: raise BadInput("resume")
+        return self._widgets.compile(params.get("doc"), params.get("viewport"), target="canvas2d" if target is None else target,
+                                     session_id=session_id, scroll_y=0 if scroll_y is None else scroll_y, resume=resume)
 
     # -- the dispatch table ------------------------------------------------------------------
     def dispatch(self, op, params, *, authenticated_conn_id=None) -> dict:
-        if type(params) is not dict:
-            raise BadInput("params")
+        if type(params) is not dict: raise BadInput("params")
         if type(op) is str and op.startswith("supervisory."):
-            try:
-                return self._supervisory(op, params, authenticated_conn_id=authenticated_conn_id)
+            try: return self._supervisory(op, params, authenticated_conn_id=authenticated_conn_id)
             except principal_registry.PrincipalRegistryError as exc:
                 if self._on_plane_b is not None and self._on_plane_b != getattr(self._principals, "on_plane_b", None):
                     self._on_plane_b(dict(code=exc.code, detail=exc.detail))
                 raise BadInput(exc.code) from exc
             except (supervisory_rungs.SupervisoryError, BlackboardError, effect_card.EffectCardError) as exc:
                 raise BadInput(exc.code) from exc
-            except TypeError as exc:
-                raise BadInput("params") from exc
+            except TypeError as exc: raise BadInput("params") from exc
         if op == "run.stop":
-            if params.get("confirm") != "explicit":
-                raise BadInput("confirm")
+            if params.get("confirm") != "explicit": raise BadInput("confirm")
             return self.stop(_ident(params, "run_id", _RUN))
-        if op == "surface.compile":
-            return self.surface_compile(params)
+        if op == "surface.compile": return self.surface_compile(params)
         table = {
             "bootstrap": lambda p: self.bootstrap(), "engines": lambda p: self.engines(),
             "session.list": lambda p: self.sessions(), "session.start": self.session_start,
@@ -793,6 +792,5 @@ class WorkspaceBridge:
             "surface.compile": self.surface_compile,
         }
         handler = table.get(op) if type(op) is str else None
-        if handler is None:
-            raise BadInput("op")
+        if handler is None: raise BadInput("op")
         return handler(params)

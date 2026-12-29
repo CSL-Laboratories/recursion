@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Mapping
+from contextlib import ExitStack
 
 from recursion_core.daemon._in_process_launcher import IN_PROCESS_ENGINES, InProcessLoopLauncher, is_in_process_engine
 
@@ -137,9 +139,13 @@ class FleetComposeError(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
+def _config_getter(cfg):
+    get = getattr(cfg, "get", None)
+    return get if callable(get) else lambda key, default=None: getattr(cfg, key, default)
+
+
 def check_zdr_lora_slot(serving_cfg_or_dict):
-    cfg = serving_cfg_or_dict
-    get = cfg.get if hasattr(cfg, "get") else lambda key: getattr(cfg, key, None)
+    get = _config_getter(serving_cfg_or_dict)
     if get("zdr") or get("zdr_tenant") or get("regulated_zdr") or get("zdr_required"):
         dedicated = get("dedicated_lora_slot") is True or get("lora_slot") == "dedicated"
         shared = get("shared_lora_slot") or get("lora_slot_shared") or get("colocated")
@@ -147,22 +153,58 @@ def check_zdr_lora_slot(serving_cfg_or_dict):
             raise FleetComposeError(E_ZDR_LORA_COLOCATION, "dedicated tenant slot required")
 
 
-class FleetBus:
-    def close(self):
-        self.blackboard.close()
+def _serving_config(raw, guard):
+    """Check input types before the guard applies its runtime and routing rules."""
+    from dataclasses import fields
+
+    options = fields(guard.ServingConfig)
+    if isinstance(raw, Mapping):
+        values = {f.name: raw[f.name] for f in options if f.name in raw}
+        if "runtime" not in values:
+            raise FleetComposeError(guard.E_LSG_RUNTIME, "serving_cfg requires runtime")
+        raw = guard.ServingConfig(**values)
+    elif not isinstance(raw, guard.ServingConfig):
+        # Attribute-based callers must supply the complete serving record.
+        raw = guard.ServingConfig(**{f.name: getattr(raw, f.name) for f in options})
+
+    # The guard handles both authority fields itself, with distinct refusal codes.
+    for field in options:
+        name = field.name
+        if name in ("bind_host", "host_header"):
+            continue
+        value = getattr(raw, name)
+        if name == "runtime":
+            valid = isinstance(value, str)
+        elif name == "tools":
+            valid = isinstance(value, (tuple, list))
+        elif name == "response_format":
+            valid = value is None or isinstance(value, dict)
+        else:
+            # All other fields have scalar defaults. In particular, bool is not a count.
+            expected = type(field.default)
+            valid = isinstance(value, expected) and not (expected is int and isinstance(value, bool))
+        if not valid:
+            raise FleetComposeError(guard.E_LSG_RUNTIME, f"invalid serving_cfg.{name}")
+    return raw
+
+
+class FleetBus(ExitStack):
+    """Own the lifetime of the fleet's blackboard."""
 
 
 def compose_fleet(cfg=None) -> FleetBus:
     from recursion_core.fleet import arbitration, blackboard, quota_broker as quota, taint_airlock, wire_admission
     from recursion_core.routes import acp_adapter, local_serving_guard as guard
 
-    get = cfg.get if hasattr(cfg, "get") else lambda key, default=None: getattr(cfg, key, default)
+    try:
+        get = _config_getter(cfg)
+        serving = get("serving_cfg", {"runtime": "vllm"})
+        check_zdr_lora_slot(cfg)
+        check_zdr_lora_slot(serving)
+        serving = _serving_config(serving, guard)
+    except (AttributeError, TypeError) as exc:
+        raise FleetComposeError(guard.E_LSG_RUNTIME, "invalid fleet or serving configuration") from exc
     bus = FleetBus()
-    serving = get("serving_cfg", {"runtime": "vllm"})
-    check_zdr_lora_slot(cfg)
-    check_zdr_lora_slot(serving)
-    if isinstance(serving, dict):
-        serving = guard.ServingConfig(**{k: v for k, v in serving.items() if k in guard.ServingConfig.__dataclass_fields__})
     bus.guard = guard.check(serving)
     if not bus.guard.ok:
         raise FleetComposeError(bus.guard.code, bus.guard.detail)
@@ -201,11 +243,15 @@ def compose_fleet(cfg=None) -> FleetBus:
     except quota.QuotaBrokerError as exc:
         codes = {quota.E_QUOTA_POLICY_LOCKED: E_FLEET_QUOTA_LOCK, quota.E_QUOTA_ROTATION: "E_QUOTA_ROTATION"}
         raise FleetComposeError(codes.get(exc.code, exc.code), exc.detail) from exc
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise FleetComposeError(E_FLEET_QUOTA_LOCK, "invalid quota policy or credential") from exc
     bus.quota_broker, bus.taint_airlock = broker, taint_airlock.TaintAirlock()
     bus.wire_admission = wire_admission.FleetAdmissionController(quota_broker=broker, airlock=bus.taint_airlock)
     bus.arbitration = arbitration.FairArbitrationScheduler()
     bus.acp_adapter = acp_adapter.AcpAdapter()
-    bus.blackboard = blackboard.Blackboard(get("blackboard_path", ":memory:"), airlock=bus.taint_airlock)
+    try:
+        path = os.fspath(get("blackboard_path", ":memory:"))
+    except TypeError as exc:
+        raise FleetComposeError(blackboard.E_BB_SCHEMA, "invalid blackboard_path") from exc
+    bus.blackboard = bus.enter_context(blackboard.Blackboard(path, airlock=bus.taint_airlock))
     return bus

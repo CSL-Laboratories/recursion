@@ -26,6 +26,7 @@ from recursion_core.daemon._crossos_linux import (
     linux_boot_id,
     linux_pgroup_has_live_members,
     linux_pgroup_has_verified_descendant,
+    linux_pgroup_session_matches,
     parse_linux_create_time,
 )
 from recursion_core.daemon._local_endpoint import win32_allowed_owners
@@ -41,6 +42,9 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
 _SYNCHRONIZE = 0x00100000
 _STILL_ACTIVE = 259
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+_ERROR_ACCESS_DENIED = 5
 _TH32CS_SNAPPROCESS = 0x00000002
 _ERROR_INVALID_PARAMETER = 87
 _ERROR_ALREADY_EXISTS = 183
@@ -139,6 +143,8 @@ def _win32_apis():
         k32.GetProcessTimes.restype = wintypes.BOOL
         k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
         k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k32.WaitForSingleObject.restype = wintypes.DWORD
         k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
         k32.TerminateProcess.restype = wintypes.BOOL
         k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
@@ -219,14 +225,26 @@ def win32_parse_creation_ticks(create_time: str | None) -> int | None:
     return val if val > 0 else None
 
 
+def _open_query_process(pid: int) -> int | None:
+    k32, _ntdll, ctypes = _win32_apis()[:3]
+    handle = k32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle and ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    return handle
+
+
 def win32_handle_exit_code(handle: int) -> tuple[bool | None, int | None]:
     """Return ``(still_active, exit_code)``; ``(None, None)`` on Win32 API failure (never falsely exited)."""
     k32, _ntdll, ctypes, wintypes = _win32_apis()[:4]
+    # A signalled handle disambiguates an actual exit code of STILL_ACTIVE.
+    wait = k32.WaitForSingleObject(handle, 0)
+    if wait == _WAIT_TIMEOUT:
+        return True, None
     code = wintypes.DWORD(0)
     if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
         return None, None
     val = int(code.value)
-    return (True, None) if val == _STILL_ACTIVE else (False, val)
+    return (True, None) if wait != _WAIT_OBJECT_0 and val == _STILL_ACTIVE else (False, val)
 
 
 def open_win32_job(job_name: str | None) -> int | None:
@@ -272,7 +290,7 @@ def win32_open_verified_job_leader(pid: int, create_time: str, job_handle: int) 
     if not is_native_win32() or type(pid) is not int or pid <= 0 or expected_ticks is None:
         return None
     k32, _ntdll, ctypes, wintypes = _win32_apis()[:4]
-    h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    h = _open_query_process(pid)
     if not h:
         return None
     try:
@@ -327,7 +345,7 @@ def win32_job_member_identities(job_handle: int) -> list[tuple[int, str]] | None
         return None
     members: list[tuple[int, str]] = []
     for pid in pids:
-        h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        h = _open_query_process(pid)
         if not h:
             if ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
                 continue  # Exited between Job PID-list query and OpenProcess.
@@ -438,7 +456,10 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
         raise
 
 
-_DARWIN_GROUP_HELPERS = ("darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant")
+_DARWIN_GROUP_HELPERS = (
+    "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "darwin_pgroup_session_matches",
+)
 _DARWIN_HELPERS = (*_DARWIN_GROUP_HELPERS, "darwin_read_create_time", "darwin_waitid_exited_nowait")
 
 
@@ -482,7 +503,7 @@ def read_process_create_time(pid: int, *, proc: Any = None) -> str | None:
         if raw_h is not None:
             return win32_handle_creation_time(int(raw_h))
         k32 = _win32_apis()[0]
-        h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        h = _open_query_process(pid)
         if not h:
             return None
         try:
@@ -711,6 +732,7 @@ __all__ = [
     "linux_boot_id",
     "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",
+    "linux_pgroup_session_matches",
     "open_win32_job",
     "parse_linux_create_time",
     "posix_leader_exited_nowait",

@@ -21,8 +21,7 @@ E_SAVI_UNCONFIGURED = "E_SAVI_UNCONFIGURED"
 E_SAVI_INVALID_INPUT = "E_SAVI_INVALID_INPUT"
 E_SAVI_LEDGER_UNVERIFIED = "E_SAVI_LEDGER_UNVERIFIED"
 _MAX_FLOAT = math.ldexp(2.0 - 2.0 ** -52, 1023)
-_VERDICTS = {"PASS", "FAIL", "CONTINUE", "ROLLBACK", "REGRESSION",
-             "IMPROVEMENT", "NO_DECISION", "ADMIT", "QUARANTINE"}
+_VERDICTS = {"PASS", "FAIL", "CONTINUE", "ROLLBACK", "REGRESSION", "IMPROVEMENT", "NO_DECISION", "ADMIT", "QUARANTINE"}
 
 
 class BannedEstimatorError(RuntimeError):
@@ -70,11 +69,11 @@ def _scan(path):
         if ast.get_docstring(tree):
             allowed[tree.body[0].value] = "doc"
         for stmt in tree.body:
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if stmt.target.id in ("BANNED_ESTIMATORS", "BANNED_CITATIONS"):
-                    for node in ast.walk(stmt.value):
-                        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                            allowed[node] = stmt.target.id
+            if (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id in ("BANNED_ESTIMATORS", "BANNED_CITATIONS")):
+                for node in ast.walk(stmt.value):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        allowed[node] = stmt.target.id
     matched = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant):
@@ -111,8 +110,7 @@ def assert_no_banned_estimators(registry: Mapping[str, object] | None = None,
 
 
 def require_anytime_valid(procedure: str) -> None:
-    if procedure not in {"safe_t_test", "ertc", "ertc_paired", "ertc_unpaired",
-                         "e_process", "e_process_mixture", "betting_cs"}:
+    if procedure not in {"safe_t_test", "ertc", "ertc_paired", "ertc_unpaired", "e_process", "e_process_mixture", "betting_cs"}:
         raise SaviError(E_SAVI_NON_ANYTIME_VALID, procedure)
 
 
@@ -167,11 +165,9 @@ class ErtcMonitor:
             # For n=1 the sole positive bet is capped at min(cap, 0.8).
             # Later v + mean^2 = sq/n, and ties never change wealth.
             for n, d in enumerate(diffs, n + 1):
-                if type(d) is not int:
-                    raise SaviError(E_SAVI_INVALID_INPUT)
-                if d == 0:
+                if type(d) is int and d == 0:
                     continue
-                if d != 1 and d != -1:
+                if type(d) is not int or (d != 1 and d != -1):
                     raise SaviError(E_SAVI_INVALID_INPUT)
                 if total > 0:
                     bet = total / sq
@@ -434,8 +430,7 @@ class SafeTResult:
     banner: str | None
 
 
-def safe_t_test(score_a: Sequence[float], score_b: Sequence[float], *, alpha: float = 0.05,
-                g: float = 1.0, hl_rel_min: float = 0.15) -> SafeTResult:
+def safe_t_test(score_a: Sequence[float], score_b: Sequence[float], *, alpha: float = 0.05, g: float = 1.0, hl_rel_min: float = 0.15) -> SafeTResult:
     n = len(score_a)
     _require(n == len(score_b) and n >= 2 and math.isfinite(hl_rel_min))
     diffs = [b - a for a, b in zip(score_a, score_b)]
@@ -547,8 +542,7 @@ def serialize_decision_record(gate: str, verdict: str, e_value: float) -> str:
     _require(type(gate) is str and gate in {"P1", "P2", "P3", "ERTC", "SAFE_T"})
     _require(type(verdict) is str and verdict in _VERDICTS)
     _require(type(e_value) in (int, float) and 0 <= e_value <= _MAX_FLOAT)
-    record = dict(schema="csl.savi-decision/v1", gate=gate, verdict=verdict,
-                  e_value_str=repr(0.0 if e_value == 0 else float(e_value)))
+    record = dict(schema="csl.savi-decision/v1", gate=gate, verdict=verdict, e_value_str=repr(0.0 if e_value == 0 else float(e_value)))
     return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 

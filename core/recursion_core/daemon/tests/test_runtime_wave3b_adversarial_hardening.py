@@ -512,7 +512,7 @@ class BridgeHardeningTests(unittest.TestCase):
 
 class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.multiple(dispatch, _GIL_REENABLED=False, _SHADOW_DISABLED=False,
+        self.enterContext(mock.patch.multiple(dispatch, _GIL_REENABLED=False, _GIL_LATCH_FN=None, _SHADOW_DISABLED=False,
                                               _LAST_SHADOW_DIVERGENCE=None, _DIAGNOSTICS={}, _CACHE=(None,) * 4))
         self.enterContext(mock.patch.multiple(signing, _resolved=None, _chosen=signing.AUTO, _VERIFY_CACHE={}))
         self.enterContext(mock.patch.dict(sys.modules, {_native.MODULE: None}))
@@ -572,55 +572,80 @@ class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
                     return bad_b
                 return real_import(name, *a, **kw)
 
-            with (
-                self.subTest(mode=mode),
-                mock.patch.dict(os.environ, RECURSION_NATIVE=mode),
-                mock.patch.dict(sys.modules, {_native.MODULE: mod_a}),
-                mock.patch.object(_native.importlib, "import_module", side_effect=import_aba),
-            ):
+            with (self.subTest(mode=mode), mock.patch.dict(os.environ, RECURSION_NATIVE=mode),
+                  mock.patch.dict(sys.modules, {_native.MODULE: mod_a}),
+                  mock.patch.object(_native.importlib, "import_module", side_effect=import_aba)):
                 if mode == "1":
-                    with self.assertRaises(dispatch.NativeDispatchError) as caught:
-                        dispatch._select("1", "1")
+                    with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch._select("1", "1")
                     self.assertEqual(caught.exception.code, dispatch.E_NATIVE_UNAVAILABLE)
-                else:
-                    self.assertIsNone(dispatch._select("auto", "auto"))
+                else: self.assertIsNone(dispatch._select("auto", "auto"))
                 # Must not poison cache for valid mod_a.
                 self.assertIs(dispatch._select(mode, mode), mod_a)
                 self.assertIs(dispatch._select(mode, mode), mod_a)
 
     def test_gil_guard_threaded_and_report_consistency(self):
         gil_flag = [False]
-        with (
-            mock.patch.object(_native, "free_threaded_build", return_value=True),
-            mock.patch.object(sys, "_is_gil_enabled", side_effect=lambda: gil_flag[0], create=True),
-        ):
-            mod = _ext()
-            with mock.patch.object(_native, "probe", return_value=mod):
-                self.assertEqual(dispatch.resolve(), dispatch.MODE_NATIVE_ACCEL)
-                gil_flag[0] = True
-                barrier = threading.Barrier(6)
-                codes = []
-                lock = threading.Lock()
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True),
+              mock.patch.object(sys, "_is_gil_enabled", side_effect=lambda: gil_flag[0], create=True),
+              mock.patch.object(_native, "probe", return_value=_ext())):
+            self.assertEqual(dispatch.resolve(), dispatch.MODE_NATIVE_ACCEL)
+            gil_flag[0] = True
+            barrier, codes, lock = threading.Barrier(6), [], threading.Lock()
 
-                def worker():
-                    barrier.wait()
-                    try:
-                        dispatch.resolve()
-                    except dispatch.NativeDispatchError as exc:
-                        with lock:
-                            codes.append(exc.code)
+            def worker():
+                barrier.wait()
+                try: dispatch.resolve()
+                except dispatch.NativeDispatchError as exc:
+                    with lock: codes.append(exc.code)
 
-                with self.assertLogs(dispatch.__name__, level="ERROR"):
-                    threads = [threading.Thread(target=worker) for _ in range(6)]
-                    for t in threads:
-                        t.start()
-                    for t in threads:
-                        t.join()
-                self.assertEqual(codes, [dispatch.E_FT_GIL_REENABLED] * 6)
-                gil_flag[0] = False
-                rep = dispatch.dispatch_report()
-                self.assertTrue(rep["gil_reenabled"])
-                self.assertFalse(rep["native_available"])
+            with self.assertLogs(dispatch.__name__, level="ERROR"):
+                threads = [threading.Thread(target=worker) for _ in range(6)]
+                for t in threads: t.start()
+                for t in threads: t.join()
+            self.assertEqual(codes, [dispatch.E_FT_GIL_REENABLED] * 6)
+            gil_flag[0] = False
+            rep = dispatch.dispatch_report()
+            self.assertTrue(rep["gil_reenabled"])
+            self.assertFalse(rep["native_available"])
+
+    def test_gil_guard_transient_release_and_permanent_or_mocked_latch(self):
+        def reset(): dispatch._GIL_REENABLED, dispatch._GIL_LATCH_FN = False, None
+        def fake_sys(fn, gil): return SimpleNamespace(flags=SimpleNamespace(gil=gil), **({} if fn is None else {"_is_gil_enabled": fn}))
+
+        transient = mock.Mock(side_effect=[True, True, False])
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True), mock.patch.object(dispatch, "_REAL_GIL", transient),
+              mock.patch.object(dispatch, "sys", fake_sys(transient, None)), mock.patch.object(dispatch.time, "sleep") as slp):
+            dispatch._gil_guard()
+        self.assertEqual((dispatch._GIL_REENABLED, transient.call_count, slp.call_args_list), (False, 3, [mock.call(0.0), mock.call(0.001)]))
+
+        ticks, stuck = iter([0.0, 0.05, 0.30]), mock.Mock(return_value=True)
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True), mock.patch.object(dispatch, "_REAL_GIL", stuck),
+              mock.patch.object(dispatch, "sys", fake_sys(stuck, None)), mock.patch.object(dispatch.time, "monotonic", side_effect=lambda: next(ticks)),
+              mock.patch.object(dispatch.time, "sleep") as slp, self.assertLogs(dispatch.__name__, level="ERROR")):
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch._gil_guard()
+        self.assertEqual((caught.exception.code, dispatch._GIL_REENABLED, slp.call_args_list),
+                         (dispatch.E_FT_GIL_REENABLED, True, [mock.call(0.0), mock.call(0.001)]))
+
+        reset(); perm = mock.Mock(return_value=True)
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True), mock.patch.object(dispatch, "_REAL_GIL", perm),
+              mock.patch.object(dispatch, "sys", fake_sys(perm, 1)), mock.patch.object(dispatch.time, "sleep") as slp,
+              self.assertLogs(dispatch.__name__, level="ERROR")):
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch._gil_guard()
+        self.assertEqual((caught.exception.code, dispatch._GIL_REENABLED), (dispatch.E_FT_GIL_REENABLED, True))
+        slp.assert_not_called()
+
+        reset(); mocked = mock.Mock(side_effect=[True])
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True), mock.patch.object(dispatch, "sys", fake_sys(mocked, None)),
+              mock.patch.object(dispatch.time, "sleep") as slp, self.assertLogs(dispatch.__name__, level="ERROR")):
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch._gil_guard()
+        self.assertEqual((caught.exception.code, mocked.call_count), (dispatch.E_FT_GIL_REENABLED, 1))
+        slp.assert_not_called()
+
+        reset()
+        with (mock.patch.object(_native, "free_threaded_build", return_value=True), mock.patch.object(dispatch, "_REAL_GIL", None),
+              mock.patch.object(dispatch, "sys", fake_sys(None, None)), self.assertLogs(dispatch.__name__, level="ERROR")):
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch._gil_guard()
+        self.assertEqual(caught.exception.code, dispatch.E_FT_GIL_REENABLED)
 
     def test_shadow_multidim_buffer_dict_mutation_mldsa_ctx_and_retained_closure(self):
         # 1. Contiguous 2D and 'H' views snapshotted cleanly in shadow mode.
@@ -683,45 +708,33 @@ class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
             self.assertFalse(dispatch._SHADOW_DISABLED)
 
     def test_numeric_bounds_malformed_attrs_and_lease_release_recovery(self):
-        with self.assertRaises(TypeError):
-            dispatch._parse(b"0", max_depth=1.5)
-        with self.assertRaises(OverflowError):
-            dispatch._parse(b"0", max_bytes=2**65)
-        with self.assertRaises(TypeError):
-            dispatch._compress(b"x", max_out=8.0)
-        with self.assertRaises(TypeError):
-            dispatch._decompress(b"\x10x", expected_len=1.0)
+        with self.assertRaises(TypeError): dispatch._parse(b"0", max_depth=1.5)
+        with self.assertRaises(OverflowError): dispatch._parse(b"0", max_bytes=2**65)
+        with self.assertRaises(TypeError): dispatch._compress(b"x", max_out=8.0)
+        with self.assertRaises(TypeError): dispatch._decompress(b"\x10x", expected_len=1.0)
 
         bad_poison = _ext(is_fork_poisoned=True)
         with mock.patch.dict(os.environ, RECURSION_NATIVE="1"), mock.patch.object(_native, "probe", return_value=bad_poison):
-            with self.assertRaises(dispatch.NativeDispatchError) as caught:
-                dispatch.resolve()
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch.resolve()
             self.assertEqual(caught.exception.code, "E_NATIVE_FORK_POISONED")
 
         bad_op = _ext(jcs_canonicalize=0)
         with mock.patch.dict(os.environ, RECURSION_NATIVE="1"), mock.patch.object(_native, "probe", return_value=bad_op):
-            with self.assertRaises(dispatch.NativeDispatchError) as caught:
-                dispatch.impl("jcs_canonicalize")
+            with self.assertRaises(dispatch.NativeDispatchError) as caught: dispatch.impl("jcs_canonicalize")
             self.assertEqual(caught.exception.code, dispatch.E_NATIVE_UNAVAILABLE)
 
         # Lease release preserves primary error, restores ticket for retry, captures meta early.
-        released_counter = iter(range(10))
-        ring = SimpleNamespace(_released=released_counter)
-        native = mock.Mock(seq=7, epoch=1, kind=2)
+        ring, native = SimpleNamespace(_released=iter(range(10))), mock.Mock(seq=7, epoch=1, kind=2)
         primary = RuntimeError("native_release_fail")
         native.release.side_effect = [primary, None]
         lease = SimpleNamespace(_ticket=None, _native=native, _meta=None, _ring=ring, data=memoryview(b"x"))
         with mock.patch.object(dispatch, "memoryview", side_effect=MemoryError("oom"), create=True):
-            with self.assertRaises(RuntimeError) as caught:
-                dispatch._release(lease)
+            with self.assertRaises(RuntimeError) as caught: dispatch._release(lease)
         self.assertIs(caught.exception, primary)
         self.assertTrue(getattr(primary, "__notes__", []))
-        self.assertTrue(hasattr(lease, "_ticket"))
-        self.assertIsNone(lease.data)
+        self.assertTrue(hasattr(lease, "_ticket") and lease.data is None)
         dispatch._release(lease)
-        self.assertEqual(lease._meta, (7, 1, 2))
-        self.assertIsNone(lease._native)
-        self.assertFalse(hasattr(lease, "_ticket"))
+        self.assertEqual((lease._meta, lease._native, hasattr(lease, "_ticket")), ((7, 1, 2), None, False))
 
     def test_canonical_strict_import_error_and_check_value_mutation(self):
         pkg = sys.modules["recursion_core.plugin_security"]
@@ -746,37 +759,30 @@ class DispatchCanonicalSigningHardeningTests(unittest.TestCase):
             if had_attr: setattr(pkg, "_native_dispatch", saved_attr)
 
         # Simulate concurrent dict mutation during check_value iteration.
-        d = {"a": 1, "b": 2}
-        real_check = canonical_mod.check_value
-        seen = [0]
+        d, real_check, seen = {"a": 1, "b": 2}, canonical_mod.check_value, [0]
 
         def mutating_check(val, depth=0):
-            if depth == 1 and seen[0] == 0:
-                seen[0] = 1
-                d["c"] = 3
+            if depth == 1 and seen[0] == 0: seen[0] = 1; d["c"] = 3
             return real_check(val, depth)
 
         with mock.patch.object(canonical_mod, "check_value", side_effect=mutating_check):
-            with self.assertRaises(Refused) as caught:
-                real_check(d)
+            with self.assertRaises(Refused) as caught: real_check(d)
             self.assertEqual((caught.exception.code, caught.exception.detail), ("noncanonical_value", "changed or unencodable value"))
 
     def test_signing_strict_mldsa_missing_and_non_bytes_message_typeerror(self):
-        # Non-bytes message always raises TypeError, even with malformed signature hex.
-        with self.assertRaises(TypeError):
-            signing.verify(KEY.hex(), "bad_sig", None)
-
-        # Strict lockstep module missing mldsa65_verify fails closed when pyca has ML-DSA.
-        mod = _ext()
+        with self.assertRaises(TypeError): signing.verify(KEY.hex(), "bad_sig", None)
+        mod, py_backend = _ext(), _py_backend()
         del mod.mldsa65_verify
-        with (
-            mock.patch.dict(os.environ, RECURSION_NATIVE="1"),
-            mock.patch.object(_native, "probe", return_value=mod),
-            mock.patch.object(signing, "_load_cryptography", return_value=_py_backend()),
-        ):
-            with self.assertRaises(dispatch.NativeDispatchError) as caught:
-                signing._build(signing.AUTO)
-            self.assertEqual(caught.exception.code, dispatch.E_NATIVE_UNAVAILABLE)
+        with (mock.patch.dict(os.environ, RECURSION_NATIVE="1"), mock.patch.object(_native, "probe", return_value=mod),
+              mock.patch.object(signing, "_load_cryptography", return_value=py_backend)):
+            resolved = signing._build(signing.AUTO)
+            self.assertTrue(resolved.verify is not None and resolved.mldsa65 is None and resolved.mldsa65_refusal == dispatch.E_NATIVE_UNAVAILABLE)
+            self.assertEqual((signing.backend_available(), signing.backend_report()["mldsa65_verify"]),
+                             (True, f"unavailable: {dispatch.E_NATIVE_UNAVAILABLE}"))
+            for call in (signing.mldsa65_verifier, lambda: signing._oracle(True)):
+                with self.assertRaises(dispatch.NativeDispatchError) as caught: call()
+                self.assertEqual((caught.exception.code, caught.exception.detail), (dispatch.E_NATIVE_UNAVAILABLE, "mldsa65_verify"))
+            self.assertIs(signing._oracle(False), py_backend[0])
 
 
 if __name__ == "__main__":

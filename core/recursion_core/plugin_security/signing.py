@@ -181,6 +181,13 @@ def _run_native_self_test(oracle, fn, test_fn, err_type):
     finally: _building.oracle = None
 
 
+def _raise_mldsa_refusal(refusal: str | None) -> None:
+    if refusal == "E_NATIVE_UNAVAILABLE":
+        from . import _native_dispatch as nd
+        raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "mldsa65_verify")
+    raise Refused(refusal)
+
+
 def _oracle(ml):
     """The tested Python backend, never the accelerated wrapper, for shadow verification."""
     if (pending := getattr(_building, "oracle", None)) is not None:
@@ -188,7 +195,9 @@ def _oracle(ml):
         return fn
     found = _resolve()
     check = found.mldsa65 if ml else found.verify
-    if check is None: raise Refused(found.mldsa65_refusal if ml else found.refusal or UNAVAILABLE)
+    if check is None:
+        if ml: _raise_mldsa_refusal(found.mldsa65_refusal)
+        raise Refused(found.refusal or UNAVAILABLE)
     return getattr(check, "_python_check", check)
 
 
@@ -259,7 +268,7 @@ def _build(name: str) -> _Resolved:
                 if _run_native_self_test(oracle, native_mldsa, _mldsa65_self_test, nd.NativeDispatchError): mldsa65 = native_mldsa
                 else: mldsa65, reason = None, SELF_TEST_FAILED
             elif sel == nd.MODE_NATIVE_STRICT and nd._is_lockstep_module(module):
-                raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "mldsa65_verify")
+                mldsa65, reason = None, nd.E_NATIVE_UNAVAILABLE
     return _Resolved(name, check, None, detail, signing, None, mldsa65, reason, version)
 
 
@@ -313,7 +322,7 @@ def mldsa65_verifier():
         return pending[1]
     found = _resolve()
     if found.mldsa65 is None:
-        raise Refused(found.mldsa65_refusal)
+        _raise_mldsa_refusal(found.mldsa65_refusal)
     return found.mldsa65
 
 

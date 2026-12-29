@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, math, operator, os, re, struct, sys, threading, types
+import json, math, operator, os, re, struct, sys, threading, time, types
 
 import recursion_core
 from recursion_core import _native
@@ -89,17 +89,19 @@ def _admit_native(mod, mode):
 
 
 def _gil_guard():
-    global _GIL_REENABLED, _GIL_LATCH_FN
+    global _GIL_REENABLED, _GIL_LATCH_FN; saw = None
     if not _GIL_REENABLED:
-        if not _native.free_threaded_build(): return
-        if (fn := getattr(sys, "_is_gil_enabled", None)) is not None and fn() is False: return
+        if not _native.free_threaded_build() or ((fn := getattr(sys, "_is_gil_enabled", None)) is not None and fn() is False): return
+        if fn is not None and fn is _REAL_GIL and getattr(sys.flags, "gil", None) is None:
+            end, pause = time.monotonic() + 0.25, 0.0
+            while not (cleared := (time.sleep(pause), fn())[1] is False) and time.monotonic() < end: pause = 0.001
+            if cleared and not _GIL_REENABLED: return
+        elif fn is not _REAL_GIL: saw = fn
     with _LOCK:
         fn = getattr(sys, "_is_gil_enabled", None)
-        if _GIL_REENABLED and _GIL_LATCH_FN is not _REAL_GIL and fn is _REAL_GIL and fn is not None and fn() is False:
-            _GIL_REENABLED, _GIL_LATCH_FN = False, None
-        if not _GIL_REENABLED and (not _native.free_threaded_build() or (fn is not None and fn() is False)): return
-        if (first := not _GIL_REENABLED): _GIL_LATCH_FN, _GIL_REENABLED = fn, True
-        _DIAGNOSTICS[E_FT_GIL_REENABLED] = None
+        if _GIL_REENABLED and _GIL_LATCH_FN is not _REAL_GIL and fn is _REAL_GIL and fn is not None and fn() is False: _GIL_REENABLED, _GIL_LATCH_FN = False, None
+        if not _GIL_REENABLED and (not _native.free_threaded_build() or (fn is not None and fn is not saw and fn() is False)): return
+        _GIL_LATCH_FN, _GIL_REENABLED, _DIAGNOSTICS[E_FT_GIL_REENABLED] = (fn, True, None) if (first := not _GIL_REENABLED) else (_GIL_LATCH_FN, _GIL_REENABLED, None)
     if first: import logging; logging.getLogger(__name__).error("%s: GIL enabled on free-threaded build", E_FT_GIL_REENABLED)
     raise NativeDispatchError(E_FT_GIL_REENABLED, "native backend disabled")
 

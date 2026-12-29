@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from copy import deepcopy
 from functools import wraps
+import json
 import math
 import re
 import threading
@@ -15,6 +16,8 @@ UP_HYSTERESIS_S, DOWN_HYSTERESIS_S = 120.0, 600.0
 R3_TARGET_NODES, R3_HARD_NODE_CAP = 12, 15
 ISA182_ALARM_BUDGET_PER_HR, R4_ESCALATION_PER_AGENT_HR = 6.0, 0.12
 UT_CEILING, UT_SHED_HOLD_S = 0.70, 900.0
+MAX_TIME_S = 4_102_444_800.0
+_MAX_CLUSTER_EVENT_BYTES = 65_536
 
 E_UX_NODE_CAP = "E_UX_NODE_CAP"
 E_UX_ALARM_BUDGET = "E_UX_ALARM_BUDGET"
@@ -23,6 +26,7 @@ E_CARD_BANNED_AFFORDANCE = "E_CARD_BANNED_AFFORDANCE"
 
 _REQUIRED = {"rung", "n_agents", "visible_nodes", "alarm_rate_per_hr", "pinned"}
 _BANNED = re.compile(r"whatif|heatmap|logprobs?", re.IGNORECASE)
+_AFFECT_RE = re.compile(r"reactions?|emoji|sentiment|affect|mood|emotion|feeling", re.IGNORECASE)
 
 
 class SupervisoryError(RuntimeError):
@@ -37,6 +41,28 @@ class SupervisoryRungError(SupervisoryError):
 
 def _number(value):
     return type(value) in (int, float) and -math.inf < value < math.inf
+
+
+def _has_affect_payload(value, depth=0):
+    if depth > 100:
+        return True
+    if type(value) is dict:
+        return any(type(k) is not str or _AFFECT_RE.search(k) or _has_affect_payload(v, depth + 1)
+                   or k.lower() in ("event_kind", "payload_type") and type(v) is str and _AFFECT_RE.search(v)
+                   for k, v in value.items())
+    if type(value) in (list, tuple):
+        return any(_has_affect_payload(item, depth + 1) for item in value)
+    return False
+
+
+def _cluster_safe_for_plane_b(clustered):
+    if _has_affect_payload(clustered):
+        return False
+    try:
+        raw = json.dumps(clustered, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("ascii")
+        return len(raw) <= _MAX_CLUSTER_EVENT_BYTES and not _has_affect_payload(json.loads(raw))
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+        return False
 
 
 def validate_rung_state(state: dict) -> dict:
@@ -181,11 +207,12 @@ class SupervisoryRungController(PlaneBSource):
     exception_header_visible = True
     auto_paused = False
 
-    def __init__(self, *, initial_rung="R1_chat", lease_window_s=60.0, on_plane_b=None):
+    def __init__(self, *, initial_rung="R1_chat", lease_window_s=60.0, on_plane_b=None, clock=None):
         super().__init__(on_plane_b=on_plane_b)
         if initial_rung not in RUNG_ORDER or not _number(lease_window_s) or lease_window_s <= 0:
             self._refuse(E_UX_NODE_CAP, "invalid rung or lease window")
         self._lease_window_s, self._index = lease_window_s, RUNG_ORDER.index(initial_rung)
+        self._clock = clock
         self._pin = self._last_s = self._since_s = self._high_ut_since = None
         self._pending = self._n_agents = self._visible_nodes = 0
         self._alarm_rate = self._escalations = 0.0
@@ -207,7 +234,7 @@ class SupervisoryRungController(PlaneBSource):
             leases = [_lease_fields(item) for item in _lease_snapshot(leases)]
         except Exception:
             self._refuse(E_UX_NODE_CAP, "lease snapshot unavailable")
-        if not _number(now_s):
+        if not _number(now_s) or not 0 <= now_s <= MAX_TIME_S:
             self._refuse(E_UX_NODE_CAP, "invalid lease snapshot")
         agents = set()
         for lease in leases:
@@ -235,11 +262,19 @@ class SupervisoryRungController(PlaneBSource):
         return len(agents)
 
     @locked
-    def observe(self, n_agents: int, now_s: float, *, alarm_rate_per_hr: float = 0.0,
+    def observe(self, n_agents: int, now_s: float | None = None, *, alarm_rate_per_hr: float = 0.0,
                 escalations_per_agent_hr: float = 0.0, ut_ratio: float = 0.0) -> dict:
         if type(n_agents) is not int or not 0 <= n_agents <= RUNG_MAX_N[RUNG_ORDER[-1]]:
             self._refuse(E_UX_NODE_CAP, "invalid agent count")
-        if not _number(now_s) or now_s < 0 or self._last_s is not None and now_s < self._last_s:
+        ceiling = MAX_TIME_S
+        if self._clock is not None:
+            current = self._clock()
+            if not _number(current) or not 0 <= current <= MAX_TIME_S:
+                self._refuse(E_UX_NODE_CAP, "invalid observation time")
+            if now_s is None:
+                now_s = current
+            ceiling = current
+        if not _number(now_s) or not 0 <= now_s <= ceiling or self._last_s is not None and now_s < self._last_s:
             self._refuse(E_UX_NODE_CAP, "invalid observation time")
         if any(not _number(v) or v < 0 for v in (alarm_rate_per_hr, escalations_per_agent_hr)):
             self._refuse(E_UX_ALARM_BUDGET, "invalid alarm sample")
@@ -290,8 +325,14 @@ class SupervisoryRungController(PlaneBSource):
         if type(nodes) is not list or any(type(node) is not dict for node in nodes):
             self._refuse(E_UX_NODE_CAP, "invalid nodes")
         if len(nodes) > R3_HARD_NODE_CAP:
-            self._refuse(E_UX_NODE_CAP, "too many visible nodes", requested=len(nodes),
-                         cap=R3_HARD_NODE_CAP, clustered=cluster_nodes(nodes))
+            clustered = cluster_nodes(nodes)
+            extra = dict(requested=len(nodes), cap=R3_HARD_NODE_CAP, cluster_count=len(clustered))
+            candidate = dict(code=E_UX_NODE_CAP, detail="too many visible nodes", **extra, clustered=clustered)
+            if _cluster_safe_for_plane_b(candidate):
+                extra["clustered"] = clustered
+            else:
+                extra["clustered_withheld"] = True
+            self._refuse(E_UX_NODE_CAP, "too many visible nodes", **extra)
         if tier not in ("fleet", "project", "diff"):
             self._refuse(E_UX_NODE_CAP, "unknown tier")
         self._visible_nodes = len(nodes)

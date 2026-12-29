@@ -62,3 +62,8 @@ tools/test_licence_checks_html.py text eol=lf
 tools/test_licence_checks_reruns.py text eol=lf
 tools/test_licence_checks_reruns_quoted.py text eol=lf
 tools/test_licence_checks_hardening.py text eol=lf
+
+# Verification README contract checks raw ASCII LF bytes across platforms,
+# so a checkout with core.autocrlf=true writes both files with LF.
+verification/README.md text eol=lf
+tests/verification/test_verification_readme_contract.py text eol=lf

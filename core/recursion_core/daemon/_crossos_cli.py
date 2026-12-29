@@ -25,6 +25,14 @@ from recursion_core.control.registry import StopUnattested
 from recursion_core.control_transport.errors import (
     InsecureSocketPath, PlatformNotSupported, RemoteBindRefused, TransportRefused,
 )
+from recursion_core.daemon._crossos_stdin import (
+    STDIN_JOIN_TIMEOUT_S as _STDIN_JOIN_TIMEOUT_S,
+    classify_stdin as _classify_stdin,
+    start_clean_context_thread as _start_clean_context_thread,
+    stdin_is_pipe as _stdin_is_pipe,
+    stdin_pipe_fd as _stdin_pipe_fd,
+    watch_stdin_eof as _watch_stdin_eof,
+)
 from recursion_core.daemon._local_transport import (
     TRANSPORT_LOOPBACK_AUTH, check_local_endpoint, local_endpoint_path, select_transport_kind,
 )
@@ -34,18 +42,65 @@ from recursion_core.events.db import StoreError
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
+_SERVE_POLL_INTERVAL_S = 0.05
+
+
+class _OutputWriteError(Exception):
+    pass
+
+
+def _write_text(stream: Any, text: str) -> None:
+    """Write ``text`` to ``stream``, falling back to ``backslashreplace`` only on ``UnicodeEncodeError``."""
+    try:
+        stream.write(text)
+        return
+    except UnicodeEncodeError:
+        pass
+    encoding = getattr(stream, "encoding", None)
+    if isinstance(encoding, str) and encoding:
+        try:
+            safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+        except LookupError:
+            safe = text.encode("ascii", errors="backslashreplace").decode("ascii")
+        try:
+            stream.write(safe)
+            return
+        except UnicodeEncodeError:
+            pass
+    stream.write(text.encode("ascii", errors="backslashreplace").decode("ascii"))
+
+
+def _emit_text(stream: Any, text: str, *, flush: bool = True) -> None:
+    """Write and optionally flush ``text``, wrapping transport ``OSError`` separately from runtime errors."""
+    try:
+        _write_text(stream, text)
+        if flush:
+            stream.flush()
+    except OSError as exc:
+        raise _OutputWriteError(type(exc).__name__) from exc
 
 
 class _CliUsage(Exception):
     pass
 
 
-def _make_cli_parser(prog: str, description: str) -> Any:
+def _make_cli_parser(prog: str, description: str, *, out: Any = None) -> Any:
     import argparse
 
     class _CliParser(argparse.ArgumentParser):
         def error(self, message: str) -> None:
             raise _CliUsage(message)
+
+        def _print_message(self, message: str, file: Any = None) -> None:
+            if not message:
+                return
+            if file is None:
+                target = sys.stderr if out is None else out
+            elif file is sys.stdout and out is not None:
+                target = out
+            else:
+                target = file
+            _emit_text(target, message)
 
     return _CliParser(prog=prog, description=description)
 
@@ -118,7 +173,7 @@ def default_local_dirs(environ: Mapping[str, str] | None = None) -> tuple[str, s
 
 
 def format_doctor_text(report: Mapping[str, Any], *, prefix: str = "") -> str:
-    """Format a ``run_crossos_doctor`` report as plain ASCII one-line-per-check text."""
+    """Format a ``run_crossos_doctor`` report as plain one-line-per-check text."""
     lines: list[str] = []
     for row in report.get("checks") or ():
         cid = str(row.get("id", "unknown"))
@@ -281,12 +336,15 @@ def run_local_doctor_cli(
 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    parser = _make_cli_parser(prog, "Read-only cross-OS local runtime readiness check.")
+    parser = _make_cli_parser(prog, "Read-only cross-OS local runtime readiness check.", out=out)
     configure_local_doctor_parser(parser)
     try:
         args = parser.parse_args(list(argv))
+    except _OutputWriteError:
+        return EXIT_REFUSED
     except _CliUsage as exc:
-        print(f"usage error: {exc}", file=err)
+        with contextlib.suppress(OSError):
+            _write_text(err, f"usage error: {exc}\n")
         return EXIT_USAGE
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
@@ -308,23 +366,12 @@ def run_local_doctor_cli(
             "native.accelerator", "ok" if native["loaded"] else "fallback",
             f"module={native['module']} build_tag={native['build_tag']}", native,
         ))
-    if args.json:
-        out.write(json.dumps(report, sort_keys=True) + "\n")
-    else:
-        out.write(format_doctor_text(report))
-    out.flush()
+    payload = json.dumps(report, sort_keys=True) + "\n" if args.json else format_doctor_text(report)
+    try:
+        _emit_text(out, payload)
+    except _OutputWriteError:
+        return EXIT_REFUSED
     return EXIT_OK if report.get("ok") else EXIT_REFUSED
-
-
-def _stdin_is_pipe(stream: Any) -> bool:
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):
-        return False
-    try:
-        return stat.S_ISFIFO(os.fstat(fd).st_mode)
-    except OSError:
-        return False
 
 
 def _ensure_parent_exists(path: str) -> None:
@@ -371,18 +418,22 @@ def run_local_serve_cli(
     argv = list(argv)
     args = _fast_parse_local_serve(argv)
     if args is None:
-        parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.")
+        parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.", out=out)
         configure_local_serve_parser(parser)
         try:
             args = parser.parse_args(argv)
+        except _OutputWriteError:
+            return EXIT_REFUSED
         except _CliUsage as exc:
-            print(f"usage error: {exc}", file=err)
+            with contextlib.suppress(OSError):
+                _write_text(err, f"usage error: {exc}\n")
             return EXIT_USAGE
         except SystemExit as exc:
             return exc.code if isinstance(exc.code, int) else EXIT_USAGE
 
     if not (0 <= int(args.gui_port) <= 65535):
-        print("usage error: --gui-port must be between 0 and 65535", file=err)
+        with contextlib.suppress(OSError):
+            _write_text(err, "usage error: --gui-port must be between 0 and 65535\n")
         return EXIT_USAGE
     state_dir, runtime_dir = args.state_dir, args.runtime_dir
     if not state_dir or not runtime_dir:
@@ -390,27 +441,38 @@ def run_local_serve_cli(
         state_dir, runtime_dir = state_dir or def_state, runtime_dir or def_rt
     state_dir, runtime_dir = os.path.abspath(state_dir), os.path.abspath(runtime_dir)
 
+    output_failed = False
     try:
         if sys.platform.startswith("linux") and select_transport_kind(args.transport) == TRANSPORT_LOOPBACK_AUTH:
             raise TransportRefused("linux_requires_unix_peercred_transport")
         _ensure_parent_exists(state_dir)
         _ensure_parent_exists(runtime_dir)
+        signal_received = False
         stop_event = threading.Event()
         prev_handlers: list[tuple[int, Any]] = []
         main_thread = threading.current_thread() is threading.main_thread()
-        if not args.once and main_thread:
-            def _on_signal(_signum: int, _frame: Any) -> None:
-                stop_event.set()
+        try:
+            if not args.once and main_thread:
+                def _on_signal(_signum: int, _frame: Any) -> None:
+                    nonlocal signal_received
+                    signal_received = True
 
-            for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
-                sig_val = getattr(signal, sig_name, None)
-                if sig_val is not None:
+                for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                    sig_val = getattr(signal, sig_name, None)
+                    if sig_val is None:
+                        continue
+                    try:
+                        current = signal.getsignal(sig_val)
+                    except (OSError, ValueError):
+                        continue
+                    if current is None:
+                        continue
                     try:
                         prev = signal.signal(sig_val, _on_signal)
-                        prev_handlers.append((sig_val, prev))
                     except (OSError, ValueError):
-                        pass
-        try:
+                        continue
+                    if prev is not None:
+                        prev_handlers.append((sig_val, prev))
             with compose_local_runtime(
                 state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, config_dir=args.config_dir,
                 transport=args.transport, with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
@@ -431,27 +493,32 @@ def run_local_serve_cli(
                     )
                     if rt.gui_token_path is not None:
                         status_doc["gui_token_path"] = rt.gui_token_path
-                out.write(json.dumps(status_doc, sort_keys=True) + "\n")
-                out.flush()
+                try:
+                    _emit_text(out, json.dumps(status_doc, sort_keys=True) + "\n")
+                except _OutputWriteError:
+                    output_failed = True
+                    raise
                 if args.once:
                     return EXIT_OK
                 froze_gc = False
+                watcher_errors: list[str] = []
+                stdin_watcher: threading.Thread | None = None
                 try:
-                    if _stdin_is_pipe(inp):
-                        def _watch_stdin() -> None:
-                            try:
-                                while not stop_event.is_set():
-                                    chunk = inp.read(64)
-                                    if not chunk:
-                                        break
-                            except OSError:
-                                pass
-                            stop_event.set()
-
-                        threading.Thread(target=_watch_stdin, name="crossos-stdin-eof", daemon=True).start()
+                    stdin_plan = None if signal_received else _classify_stdin(inp)
+                    if stdin_plan is not None:
+                        native_win = is_native_win32()
+                        stdin_watcher = _start_clean_context_thread(
+                            lambda: _watch_stdin_eof(
+                                stdin_plan, stop_event, lambda: signal_received, watcher_errors,
+                                native_win32=native_win,
+                            ),
+                            name="crossos-stdin-eof",
+                        )
                     # Leave the first requests free of a process-wide collection pause.
                     freeze_at = time.monotonic() + 0.5 if main_thread and stdout is None and stdin is None else None
-                    while not stop_event.wait(0.2):
+                    while not signal_received and not stop_event.is_set():
+                        if stop_event.wait(_SERVE_POLL_INTERVAL_S) or signal_received:
+                            break
                         if freeze_at is not None and time.monotonic() >= freeze_at:
                             freeze_at = None
                             gc.collect()
@@ -459,14 +526,30 @@ def run_local_serve_cli(
                                 gc.freeze()
                                 froze_gc = True
                 finally:
-                    if froze_gc and hasattr(gc, "unfreeze"):
-                        gc.unfreeze()
+                    try:
+                        stop_event.set()
+                        if stdin_watcher is not None:
+                            stdin_watcher.join(timeout=_STDIN_JOIN_TIMEOUT_S)
+                            if stdin_watcher.is_alive():
+                                watcher_errors.append("stdin_watcher_teardown_timeout")
+                    finally:
+                        if froze_gc and hasattr(gc, "unfreeze"):
+                            gc.unfreeze()
+                if watcher_errors:
+                    with contextlib.suppress(OSError):
+                        _write_text(err, f"stdin watcher error: {watcher_errors[0]}\n")
+                        err.flush()
+                    return EXIT_REFUSED
                 return EXIT_OK
         finally:
-            for sig_val, prev in prev_handlers:
-                with contextlib.suppress(OSError, ValueError):
+            for sig_val, prev in reversed(prev_handlers):
+                with contextlib.suppress(OSError, ValueError, TypeError):
                     signal.signal(sig_val, prev)
+    except _OutputWriteError:
+        return EXIT_REFUSED
     except (RoutesUnreadable, PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
+        if output_failed:
+            return EXIT_REFUSED
         code = _refusal_code_for(exc)
         detail = getattr(exc, "reason", None) or getattr(exc, "detail", None)
         if not detail and isinstance(exc, TransportRefused):
@@ -474,8 +557,8 @@ def run_local_serve_cli(
             if msg and "/" not in msg and "\\" not in msg and ":" not in msg:
                 detail = msg
         detail = detail or type(exc).__name__
-        out.write(json.dumps({"code": code, "detail": str(detail)}, sort_keys=True) + "\n")
-        out.flush()
+        with contextlib.suppress(_OutputWriteError):
+            _emit_text(out, json.dumps({"code": code, "detail": str(detail)}, sort_keys=True) + "\n")
         return EXIT_REFUSED
 
 
@@ -484,14 +567,21 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     opt_out_win32_ecoqos()
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
-        print("usage: python -m recursion_core.daemon.crossos_runtime {local-doctor,local-serve} [options]")
+        try:
+            _emit_text(
+                sys.stdout,
+                "usage: python -m recursion_core.daemon.crossos_runtime {local-doctor,local-serve} [options]\n",
+            )
+        except _OutputWriteError:
+            return EXIT_REFUSED
         return EXIT_OK
     cmd, rest = args[0], args[1:]
     if cmd in ("local-doctor", "doctor"):
         return run_local_doctor_cli(rest, prog="crossos_runtime local-doctor")
     if cmd in ("local-serve", "serve"):
         return run_local_serve_cli(rest, prog="crossos_runtime local-serve")
-    print(f"usage error: unknown command {cmd!r}", file=sys.stderr)
+    with contextlib.suppress(OSError):
+        _write_text(sys.stderr, f"usage error: unknown command {cmd!r}\n")
     return EXIT_USAGE
 
 

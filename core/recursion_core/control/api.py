@@ -206,7 +206,7 @@ class ControlAPI:
         # the record (a kept launch included) may be behind, so it is not enough to answer stopped.
         self._stale_stops: set[str] = set()
         self._stop_wanted: set[str] = set()  # Stops that arrived before the launch was recorded
-        self._failed: set[str] = set()  # starts that raised but whose start_failed write failed
+        self._failed: dict[str, int | None] = {}  # launch generations whose start_failed write failed
 
     def call(self, method: str, params: Mapping | None = None) -> dict:
         try:  # every argument is checked before anything acts on any of them
@@ -333,38 +333,38 @@ class ControlAPI:
         rec = {"run_id": run_id, "tenant": params["tenant"], "engine": params["engine"], "state": "starting",
                "cgroup": None, "started_at": self._clock(), "stop": None, "start_key": start_key}
         with self._run_lock(run_id):
-            if prior is not None:  # a retried start is not run twice, across restarts too (11.3, 11.8)
-                answer = self._retry(self._current(prior))
-                if answer is not None:
-                    return answer
-                # The run already has a generation. A relaunch has to CAS that generation; a blind put
-                # would be a stale write and is refused.
-                current = self._current(prior)
-                if current is not None and "generation" in current:
-                    current.update(state="starting", cgroup=None, engine=params["engine"], start_key=start_key,
-                                   started_at=self._clock())
-                    rec = current
-            # Launch intent, then keep the committed snapshot (its generation) on this record. A later
-            # outage must not leave Stop holding a copy that has no generation.
-            if self._commit(rec) != "ok":
-                raise _RegistryError("put:StaleGeneration")
-            self._failed.discard(run_id)
+            # Decide and CAS the same snapshot. A concurrent launch or Stop can change the answer.
+            for attempt in range(STALE_RETRIES + 1):
+                if prior is not None:
+                    current = self._current(prior)
+                    if current.get("start_key") != start_key or current.get("tenant") != params["tenant"]:
+                        return {"code": REQUEST_INVALID, "detail": "client_key_reused"}
+                    answer = self._retry(current)
+                    if answer is not None:
+                        return answer
+                    rec = dict(current, state="starting", cgroup=None, engine=params["engine"],
+                               start_key=start_key, started_at=self._clock())
+                result = self._commit(rec)
+                if result == "ok":
+                    break
+                if prior is None or result != "stale" or attempt == STALE_RETRIES:
+                    raise _RegistryError("put:StaleGeneration")
+            self._failed.pop(run_id, None)
         try:
             handle = self._starter({**params, "run_id": run_id})
         except Exception as err:  # the launch path refused or failed; the API answers with a code
             with self._run_lock(run_id):
-                # Re-read first: a Stop may have written its intent while the starter ran. If the read fails,
-                # write nothing rather than overwrite that intent with the launch-intent copy (t1430u X1c).
-                try:
-                    current = self._reg("get", run_id)
-                except _RegistryError:
-                    current = None
+                # Stop can advance the generation. Only update a fresh snapshot of this launch.
+                current = self._reread(rec)
+                identity = ("tenant", "engine", "start_key", "started_at")
+                same_launch = (current is not None and current.get("state") == "starting" and not current.get("cgroup")
+                               and all(current.get(field) == rec.get(field) for field in identity))
                 recorded = False
-                if current is not None:
+                if same_launch:
                     current["state"] = "start_failed"
                     recorded = self._try_put(current)
-                if not recorded:  # the record still says starting; a same-key retry must still relaunch
-                    self._failed.add(run_id)
+                if not recorded and (current is None or same_launch):
+                    self._failed[run_id] = (current if same_launch else rec).get("generation")
             return {"code": START_FAILED, "run_id": run_id, "detail": type(err).__name__, "recorded": recorded}
         cgroup = handle.get("cgroup") if isinstance(handle, Mapping) else None
         if not isinstance(cgroup, str) or not cgroup:
@@ -390,7 +390,8 @@ class ControlAPI:
         A retry repeats an unconfirmed or failed answer; it never upgrades it to ``started`` (red-team r3
         finding 3)."""
         run_id, state = prior["run_id"], prior.get("state")
-        if state == "start_failed" or (state == "starting" and run_id in self._failed):
+        failed_here = run_id in self._failed and self._failed[run_id] == prior.get("generation")
+        if state == "start_failed" or (state == "starting" and failed_here):
             if prior.get("stop") is not None or run_id in self._stop_wanted:
                 return {"code": START_FAILED, "run_id": run_id, "detail": "stop_requested", "duplicate": True}
             return None  # the starter refused: relaunch under the same run id
@@ -685,10 +686,9 @@ class ControlAPI:
         try:
             for part in parts:
                 nxt = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = nxt
-            held = fd
-            fd = -1
+                prev, fd = fd, nxt
+                os.close(prev)
+            held, fd = fd, -1
             return held
         finally:
             if fd >= 0:
@@ -1136,7 +1136,7 @@ class ControlAPI:
 
 
 def _start_lock_key(slot: tuple[str, str]) -> str:
-    return f"a-start:{slot[0]}\0{slot[1]}"
+    return f"a-start:{len(slot[0])}:{slot[0]}{slot[1]}"
 
 
 def _run_lock_key(run_id: str) -> str:

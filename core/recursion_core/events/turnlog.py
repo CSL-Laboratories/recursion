@@ -50,6 +50,7 @@ import weakref
 import zlib
 from typing import Callable, NamedTuple
 
+from recursion_core.events import _turnlog_state as _S
 from recursion_core.events import db as D
 from recursion_core.events import turn_codec as C
 
@@ -234,8 +235,20 @@ def _header_application_id(path: str):
 def _take_lock(path: str) -> int:
     if fcntl is None and msvcrt is None:
         raise TurnLogRefusal('file_lock_unsupported')
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOINHERIT', 0)
-    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.lstat(path)
+        if os.path.islink(path) or (getattr(st, 'st_file_attributes', 0) & 0x400):
+            raise TurnLogRefusal('not_a_turn_log')
+    except FileNotFoundError:
+        pass
+    flags = (os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOINHERIT', 0))
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if _S._is_nofollow_errno(exc.errno):
+            raise TurnLogRefusal('not_a_turn_log') from None
+        raise
     try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -262,94 +275,25 @@ def _drop_lock(fd: int) -> None:
 
 # --------------------------------------------------------------------------------------- the state
 
-
-def _initial_state() -> dict:
-    return {'count': 0, 'kinds': {}, 'latest': {}, 'open_approvals': []}
-
-
-def _fold(state: dict, record: dict) -> None:
-    """The folded state the snapshots keep: counts, the latest value (or side-blob reference) of each payload
-    field, and the approvals still open."""
-    state['count'] += 1
-    kinds = state['kinds']
-    kinds[record['kind']] = kinds.get(record['kind'], 0) + 1
-    for name, value in record['payload'].items():
-        state['latest'][name] = {'v': value}
-    for name, ref in record['refs'].items():
-        state['latest'][name] = {'ref': ref}
-    if record['kind'] == 'approval.open':
-        state['open_approvals'].append(record['turn_id'])
-    elif record['kind'] == 'approval.close':
-        opened = record['payload'].get('approval')
-        if opened in state['open_approvals']:
-            state['open_approvals'].remove(opened)
-
-
-def _state_refs(state: dict) -> list:
-    return sorted({entry['ref']['sha256'] for entry in state['latest'].values() if 'ref' in entry})
-
-
-def _copy_state(state: dict) -> dict:
-    return json.loads(json.dumps(state))
+_initial_state = _S._initial_state
+_fold = _S._fold
+_rollback_state = _S._rollback_state
+_state_refs = _S._state_refs
+_copy_state = _S._copy_state
 
 
 def _check_state(state) -> None:
-    if not isinstance(state, dict) or set(state) != {'count', 'kinds', 'latest', 'open_approvals'}:
-        raise TurnLogRefusal('snapshot_state_invalid')
-    if not isinstance(state['count'], int) or isinstance(state['count'], bool) or state['count'] < 0:
-        raise TurnLogRefusal('snapshot_state_invalid')
-    if not isinstance(state['latest'], dict) or not isinstance(state['kinds'], dict):
-        raise TurnLogRefusal('snapshot_state_invalid')
-    if not isinstance(state['open_approvals'], list):
-        raise TurnLogRefusal('snapshot_state_invalid')
-    for entry in state['latest'].values():
-        if not isinstance(entry, dict) or len(entry) != 1 or not ({'v'} == set(entry) or {'ref'} == set(entry)):
-            raise TurnLogRefusal('snapshot_state_invalid')
-        if 'ref' in entry:
-            try:
-                C._check_ref(entry['ref'])
-            except C.TurnFrameError:
-                raise TurnLogRefusal('snapshot_state_invalid') from None
+    _S._check_state(state, TurnLogRefusal)
 
 
 # ------------------------------------------------------------------------------------- public kinds
 
-
-class EffectTicket:
-    """Settled with the effect turn's seq only after the COMMIT that keeps it has returned. ``on_settle(seq)``
-    runs then, in the writer thread; an exception it raises is kept in ``error``."""
-
-    def __init__(self, on_settle: Callable[[int], object] | None = None) -> None:
-        self._done = threading.Event()
-        self._on_settle = on_settle
-        self.seq: int | None = None
-        self.error: BaseException | None = None
-
-    @property
-    def settled(self) -> bool:
-        return self._done.is_set()
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return self._done.wait(timeout)
-
-    def _settle(self, seq: int) -> None:
-        if self._done.is_set():
-            raise TurnLogRefusal('ticket_already_settled')
-        self.seq = seq
-        if self._on_settle is not None:
-            try:
-                self._on_settle(seq)
-            except Exception as exc:          # noqa: BLE001 - a callback's failure is the callback's
-                self.error = exc
-        self._done.set()
+EffectTicket = _S.EffectTicket
+EffectTicket._refusal_cls = TurnLogRefusal
 
 
 def _settle_all(tickets) -> None:
-    for ticket, seq in tickets:
-        try:
-            ticket._settle(seq)
-        except TurnLogRefusal as exc:
-            ticket.error = exc
+    _S._settle_all(tickets, TurnLogRefusal)
 
 
 class Resumed(NamedTuple):
@@ -416,6 +360,7 @@ class TurnLog:
         self._queue: list = []
         self._closing = self._closed = False
         self._writer_error: TurnLogRefusal | None = None
+        self._writer_cause: BaseException | None = None
         self._fault: str | None = None
         self._readers: set = set()
         self._active_readers = 0
@@ -436,6 +381,7 @@ class TurnLog:
             self._conn = self._open_writer()
             seq, digest, state = self._load(self._conn, _Counter(), materialize=False)[:3]
             self._head, self._state = (seq, digest), state
+            self._open_map = {tid: idx for idx, tid in enumerate(state['open_approvals'])}
             self._writer = threading.Thread(target=self._write_loop, name='turnlog-writer', daemon=True)
             self._writer.start()
         except BaseException:
@@ -604,9 +550,13 @@ class TurnLog:
         return self._submit(_Request('gc', retain, (), True))
 
     def _submit(self, request: _Request):
+        if self._writer is not None and threading.current_thread() is self._writer:
+            raise TurnLogRefusal('submit_from_writer_thread')
         with self._cond:
             if self._writer_error is not None:
-                raise self._writer_error
+                fresh = TurnLogRefusal(self._writer_error.reason)
+                fresh.__cause__ = self._writer_cause
+                raise fresh
             if self._closing:
                 raise TurnLogRefusal('turnlog_closed')
             self._queue.append(request)
@@ -642,10 +592,13 @@ class TurnLog:
                     refusal = TurnLogRefusal('writer_unavailable')
                     refusal.__cause__ = exc
                     self._writer_error = refusal
+                    self._writer_cause = exc
                     pending, self._queue = group + self._queue, []
                     for request in pending:
                         if not request.done.is_set():
-                            request.error = refusal if request.error is None else request.error
+                            err = TurnLogRefusal('writer_unavailable')
+                            err.__cause__ = exc
+                            request.error = err if request.error is None else request.error
                             request.done.set()
                     self._cond.notify_all()
                 return
@@ -673,22 +626,25 @@ class TurnLog:
         upgrade = self._default_level != _SYNC['FULL'] and any(request.full for request in group)
         level = _SYNC['FULL'] if upgrade else self._default_level
         seq, digest = self._head
-        tent = {'seq': seq, 'digest': digest, 'state': _copy_state(self._state)}
+        tent = {'seq': seq, 'digest': digest, 'state': self._state}
+        group_undo: list = []
         accepted, tickets = [], []
         try:
             read = self._set_level(conn, level)
             conn.execute('BEGIN IMMEDIATE')
             for request in group:
-                saved = {'seq': tent['seq'], 'digest': tent['digest'], 'state': _copy_state(tent['state'])}
+                saved_seq, saved_digest, mark = tent['seq'], tent['digest'], len(group_undo)
                 conn.execute('SAVEPOINT request')
                 try:
-                    seqs = self._apply(conn, request.items, tent)
+                    seqs = self._apply(conn, request.items, tent, group_undo)
                 except (TurnLogRefusal, C.TurnFrameError, sqlite3.IntegrityError, ValueError, TypeError) as exc:
                     if _fatal(exc):
                         raise
                     conn.execute('ROLLBACK TO request')
                     conn.execute('RELEASE request')
-                    tent.update(saved)
+                    _rollback_state(tent['state'], self._open_map, group_undo[mark:])
+                    del group_undo[mark:]
+                    tent['seq'], tent['digest'] = saved_seq, saved_digest
                     request.error = exc
                     continue
                 conn.execute('RELEASE request')
@@ -699,8 +655,10 @@ class TurnLog:
             with self._cond:
                 self._check_latch()
                 conn.execute('COMMIT')    # the group is durable from here on
+                self._head = (tent['seq'], tent['digest'])
         except BaseException as exc:
             self._rollback()
+            _rollback_state(tent['state'], self._open_map, group_undo)
             if isinstance(exc, _StoreCorrupt):
                 self._trip(f'writer:{exc.reason}')
                 refusal = TurnLogRefusal(exc.reason)
@@ -720,8 +678,6 @@ class TurnLog:
             if not isinstance(exc, Exception):
                 raise
             return
-        self._state = tent['state']
-        self._head = (tent['seq'], tent['digest'])
         _settle_all(tickets)
         seqs = [seq for request in accepted for seq in request.result]
         self._record('append', min(seqs) if seqs else None, max(seqs) if seqs else None, read)
@@ -741,7 +697,7 @@ class TurnLog:
             raise TurnLogRefusal('chain_gap')
         return bytes(rows[0][0])
 
-    def _apply(self, conn, items, tent: dict) -> list:
+    def _apply(self, conn, items, tent: dict, undo: list | None = None) -> list:
         seqs = []
         for index, item in enumerate(items):
             rows = conn.execute('SELECT seq, frame, digest FROM turns WHERE turn_id = ?', (item.turn_id,)).fetchall()
@@ -756,11 +712,20 @@ class TurnLog:
                 kept_body = {'kind': kept['kind'], 'payload': kept['payload'], 'refs': kept['refs']}
                 if C.canonical(kept_body) != item.body_bytes:
                     raise TurnConflict('turn_id_conflict')
+                for digest, data in item.blobs:
+                    eb = conn.execute('SELECT bytes FROM blobs WHERE digest = ?', (digest,)).fetchone()
+                    if eb is not None and bytes(eb[0]) != data:
+                        raise _StoreCorrupt('blob_digest_mismatch')
                 seqs.append(row_seq)
                 continue
             seq = tent['seq'] + 1
             for digest, data in item.blobs:
-                conn.execute('INSERT OR IGNORE INTO blobs (digest, bytes) VALUES (?, ?)', (digest, data))
+                existing_blob = conn.execute('SELECT bytes FROM blobs WHERE digest = ?', (digest,)).fetchone()
+                if existing_blob is not None:
+                    if bytes(existing_blob[0]) != data:
+                        raise _StoreCorrupt('blob_digest_mismatch')
+                else:
+                    conn.execute('INSERT INTO blobs (digest, bytes) VALUES (?, ?)', (digest, data))
                 conn.execute('INSERT INTO refcounts (digest, count) VALUES (?, 1) '
                              'ON CONFLICT (digest) DO UPDATE SET count = count + 1', (digest,))
                 self._at('blob_staged')
@@ -770,16 +735,17 @@ class TurnLog:
             conn.execute('INSERT INTO turns (seq, turn_id, frame, digest) VALUES (?, ?, ?, ?)',
                          (seq, item.turn_id, frame, digest))
             tent['seq'], tent['digest'] = seq, digest
-            _fold(tent['state'], record)
+            _fold(tent['state'], record, open_map=self._open_map, undo=undo)
             seqs.append(seq)
             if seq % self._k == 0:
-                self._write_snapshot(conn, seq, digest, tent['state'])
+                self._write_snapshot(conn, seq, digest, tent['state'], self._open_map)
             if index == 1:
                 self._at('group_partial')
         return seqs
 
-    def _write_snapshot(self, conn, seq: int, digest: bytes, state: dict) -> None:
-        text = C.canonical({'head': digest.hex(), 'state': state})
+    def _write_snapshot(self, conn, seq: int, digest: bytes, state: dict, open_map: dict | None = None) -> None:
+        snap_state = state if open_map is None else {**state, 'open_approvals': list(open_map)}
+        text = C.canonical({'head': digest.hex(), 'state': snap_state})
         if len(text) > _SNAPSHOT_MAX:
             raise TurnLogRefusal('snapshot_too_large')
         refs = json.dumps(_state_refs(state), separators=(',', ':'))
@@ -852,11 +818,11 @@ class TurnLog:
             text = inflater.decompress(bytes(raw), _SNAPSHOT_MAX + 1)
         except zlib.error:
             raise TurnLogRefusal('snapshot_corrupt') from None
-        if not inflater.eof or len(text) > _SNAPSHOT_MAX:
+        if not inflater.eof or inflater.unused_data or len(text) > _SNAPSHOT_MAX:
             raise TurnLogRefusal('snapshot_corrupt')
         try:
             obj = C._strict_loads(text)
-        except C.TurnFrameError:
+        except (C.TurnFrameError, RecursionError):
             raise TurnLogRefusal('snapshot_corrupt') from None
         if not isinstance(obj, dict) or set(obj) != {'head', 'state'} or not isinstance(obj['head'], str):
             raise TurnLogRefusal('snapshot_corrupt')
@@ -869,7 +835,7 @@ class TurnLog:
             raise TurnLogRefusal('snapshot_refs_corrupt')
         try:
             digests = json.loads(digests_text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             raise TurnLogRefusal('snapshot_refs_corrupt') from None
         if not isinstance(digests, list) or not all(isinstance(d, str) for d in digests):
             raise TurnLogRefusal('snapshot_refs_corrupt')
@@ -898,16 +864,20 @@ class TurnLog:
         tail = self._rows(conn, counter, 'SELECT seq, turn_id, frame, digest FROM turns WHERE seq > ? ORDER BY seq',
                           (seq,))
         tail_blobs = {}
+        open_map = {tid: idx for idx, tid in enumerate(state['open_approvals'])}
         for row_seq, turn_id, frame, digest in tail:
             record = self._checked(row_seq, turn_id, frame, digest, prev, seq + 1)
             if materialize:
                 for ref in record['refs'].values():
-                    data = self._blob(conn, counter, ref['sha256'])
-                    if data is None:
-                        raise TurnLogRefusal('tail_blob_missing')
-                    tail_blobs[ref['sha256']] = data
-            _fold(state, record)
+                    sha = ref['sha256']
+                    if sha not in loaded and sha not in tail_blobs:
+                        data = self._blob(conn, counter, sha)
+                        if data is None:
+                            raise TurnLogRefusal('tail_blob_missing')
+                        tail_blobs[sha] = data
+            _fold(state, record, open_map=open_map)
             seq, prev = row_seq, bytes(digest)
+        state['open_approvals'] = list(open_map)
         if state['count'] != seq:
             raise TurnLogRefusal('state_count_mismatch')
         loaded.update(tail_blobs)
@@ -978,21 +948,43 @@ class TurnLog:
         return self._reading(work)
 
     def verify(self) -> int:
-        """The full scan: every frame from genesis, every link, every snapshot's head; returns the turn count."""
+        """The full scan: every frame from genesis, every link, every snapshot's state and live blobs."""
+        min_seq = self._head[0]
         def work(conn, counter):
             self._check_config(conn, counter)
-            prev, seq, digests = C.GENESIS, 0, {}
+            snaps = {s: (r, rt) for s, r, rt in conn.execute('SELECT seq, state, blob_digests FROM snapshot')}
+            h_rows = conn.execute("SELECT value FROM config WHERE key = 'gc_horizon'").fetchall()
+            try:
+                horizon = int(h_rows[0][0]) if h_rows else 0
+            except ValueError:
+                raise TurnLogRefusal('config_corrupt') from None
+            if horizon > 0 and horizon not in snaps: raise TurnLogRefusal('snapshot_missing')
+            prev, seq, state, open_map, checked_blobs = C.GENESIS, 0, _initial_state(), {}, set()
             for row_seq, turn_id, frame, digest in conn.execute(
                     'SELECT seq, turn_id, frame, digest FROM turns ORDER BY seq'):
-                self._checked(row_seq, turn_id, frame, digest, prev, seq + 1)
+                record = self._checked(row_seq, turn_id, frame, digest, prev, seq + 1)
                 seq, prev = row_seq, bytes(digest)
-                digests[seq] = prev
-            for snap_seq, raw_state, refs_text in conn.execute('SELECT seq, state, blob_digests FROM snapshot'):
-                obj = self._decode_snapshot(raw_state)
-                if snap_seq not in digests or digests[snap_seq].hex() != obj['head']:
-                    raise TurnLogRefusal('snapshot_head_mismatch')
-                if self._parse_snapshot_refs(refs_text) != _state_refs(obj['state']):
-                    raise TurnLogRefusal('snapshot_refs_mismatch')
+                _fold(state, record, open_map=open_map)
+                if seq > horizon:
+                    for ref in record['refs'].values():
+                        sha = ref['sha256']
+                        if sha not in checked_blobs:
+                            if self._blob(conn, counter, sha) is None: raise TurnLogRefusal('tail_blob_missing')
+                            checked_blobs.add(sha)
+                if seq in snaps:
+                    raw_state, refs_text = snaps.pop(seq)
+                    obj = self._decode_snapshot(raw_state)
+                    if prev.hex() != obj['head']: raise TurnLogRefusal('snapshot_head_mismatch')
+                    refs = self._parse_snapshot_refs(refs_text)
+                    if refs != _state_refs(obj['state']): raise TurnLogRefusal('snapshot_refs_mismatch')
+                    if C.canonical(obj['state']) != C.canonical({**state, 'open_approvals': list(open_map)}):
+                        raise TurnLogRefusal('snapshot_state_mismatch')
+                    for sha in refs:
+                        if sha not in checked_blobs:
+                            if self._blob(conn, counter, sha) is None: raise TurnLogRefusal('snapshot_blob_missing')
+                            checked_blobs.add(sha)
+            if snaps: raise TurnLogRefusal('snapshot_head_mismatch')
+            if seq < min_seq: raise TurnLogRefusal('chain_truncated')
             return seq
         return self._reading(work)
 
@@ -1030,7 +1022,7 @@ class TurnLog:
             snaps = conn.execute('SELECT seq, state, blob_digests FROM snapshot ORDER BY seq DESC').fetchall()
             kept, dropped = snaps[:retain], snaps[retain:]
             horizon = kept[-1][0] if kept else 0
-            reachable = set()
+            reachable, kept_states = set(), {}
             for snap_seq, raw_state, digests_text in kept:
                 obj = self._decode_snapshot(raw_state)
                 head = conn.execute('SELECT digest FROM turns WHERE seq = ?', (snap_seq,)).fetchall()
@@ -1039,14 +1031,20 @@ class TurnLog:
                 digests = self._parse_snapshot_refs(digests_text)
                 if digests != _state_refs(obj['state']):
                     raise TurnLogRefusal('snapshot_refs_mismatch')
+                kept_states[snap_seq] = obj['state']
                 reachable.update(digests)
-            prev = self._prev_digest(conn, horizon + 1)
-            expected = horizon + 1
+            chk_state, chk_open, prev, expected = _initial_state(), {}, C.GENESIS, 1
             for row_seq, turn_id, frame, digest in conn.execute(
-                    'SELECT seq, turn_id, frame, digest FROM turns WHERE seq > ? ORDER BY seq', (horizon,)).fetchall():
+                    'SELECT seq, turn_id, frame, digest FROM turns ORDER BY seq').fetchall():
                 record = self._checked(row_seq, turn_id, frame, digest, prev, expected)
-                reachable.update(ref['sha256'] for ref in record['refs'].values())
+                if row_seq > horizon:
+                    reachable.update(ref['sha256'] for ref in record['refs'].values())
+                _fold(chk_state, record, open_map=chk_open)
+                if row_seq in kept_states and C.canonical(kept_states[row_seq]) != C.canonical({**chk_state, 'open_approvals': list(chk_open)}):
+                    raise TurnLogRefusal('snapshot_state_mismatch')
                 prev, expected = bytes(digest), row_seq + 1
+            if kept_states and C.canonical({**chk_state, 'open_approvals': list(chk_open)}) != C.canonical({**self._state, 'open_approvals': list(self._open_map)}):
+                raise TurnLogRefusal('snapshot_state_mismatch')
             for snap_seq, _raw_state, _digests in dropped:
                 conn.execute('DELETE FROM snapshot WHERE seq = ?', (snap_seq,))
             swept = 0
@@ -1092,11 +1090,11 @@ class TurnLog:
         """Refuse new work, join the writer, wait for readers in flight, checkpoint (TRUNCATE, FULL) on a clean
         shutdown, close every reader, close the writer, release the file lock last. A second close does
         nothing."""
+        if self._writer is not None and threading.current_thread() is self._writer:
+            raise TurnLogRefusal('close_from_writer_thread')
         with self._close_lock:
             if self._closed:
                 return
-            if self._writer is not None and threading.current_thread() is self._writer:
-                raise TurnLogRefusal('close_from_writer_thread')
             with self._cond:
                 self._closing = True
                 self._cond.notify_all()

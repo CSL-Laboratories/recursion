@@ -297,6 +297,8 @@ def relay_error_of(reply: Message) -> dict[str, Any] | None:
     error = reply.get("error")
     if not isinstance(error, dict) or error.get("layer") != RELAY_LAYER:
         return None
+    if not isinstance(error.get("code"), str) or not error["code"]:
+        return None
     return error if _is_delivered_value(error.get("delivered")) else None
 
 

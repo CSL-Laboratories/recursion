@@ -79,7 +79,6 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
-import math
 import os
 import re
 import stat
@@ -203,8 +202,8 @@ def _shown_client(ip: str | None) -> str | None:
 
 
 def _positive_number(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-        raise ValueError(f"{name} must be a positive number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= threading.TIMEOUT_MAX:
+        raise ValueError(f"{name} must be a positive number within the timeout limit")
     return value
 
 
@@ -297,8 +296,8 @@ class Relay:
         # At least one: a key that holds run.stop always has a Stop to send. A key that should not stop holds
         # no run.stop in its rights.
         self.max_stop_frames = _cap(max_stop_frames, "max_stop_frames", 1)
-        if isinstance(window_s, bool) or not isinstance(window_s, (int, float)) or not math.isfinite(window_s) \
-                or not window_s > 0:
+        if (isinstance(window_s, bool) or not isinstance(window_s, (int, float))
+                or not 0 < window_s <= sys.float_info.max):
             raise ValueError("window_s must be a positive finite number")
         if not callable(clock) or (record is not None and not callable(record)):
             raise ValueError("clock and record must be callable")

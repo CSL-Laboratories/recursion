@@ -193,45 +193,98 @@ def _text_rule(axis: str, text: str, where: str) -> str:
 # Coverage: does the grant ``g`` already allow everything the rule ``r`` allows?
 
 
-def _path_covers(g: str, r: str) -> bool:
-    return g == r or r.startswith(g if g.endswith("/") else g + "/")
-
-
-def _host_covers(g: str, r: str) -> bool:
-    if g == "*":
-        return True
-    if r == "*":
-        return False
-    if g.startswith("*."):
-        # The dot keeps a label boundary and leaves out the apex: *.example.com covers a.example.com and
-        # *.a.example.com, not example.com and not badexample.com.
-        return r.endswith(g[1:])
-    return g == r
-
-
-def _stem_covers(g: str, r: str) -> bool:
-    # ``*`` is everything; ``AWS_*`` or ``team/*`` covers what starts with ``AWS_`` or ``team/``.
-    if g == "*":
-        return True
-    if g.endswith("*"):
-        return r != "*" and r.startswith(g[:-1])
-    return g == r
-
-
 def _ring_covers(g: str, r: str) -> bool:
     return _RING_RANK[g] == _RING_RANK[r]
 
 
-def _covers(axis: str, g, r) -> bool:
+def _roots(path: str, root_lengths):
+    """Only materialize prefixes as long as an actual root, including / and C:/."""
+    shortest, lengths = root_lengths
+    root_length = path.index("/") + 1
+    end = len(path)
+    while end >= shortest:
+        if end in lengths:
+            yield path[:end]
+        if end == root_length:
+            break
+        end = max(root_length, path.rindex("/", 0, end))
+
+
+def _hosts(host: str):
+    yield host
+    if host != "*":
+        yield "*"
+        # A wildcard excludes the apex. Skip its own dot if the target is already a wildcard.
+        dot = host.find(".", 2 if host.startswith("*.") else 0)
+        while dot >= 0:
+            yield "*" + host[dot:]
+            dot = host.find(".", dot + 1)
+
+
+def _possible_grants(axis: str, rule, root_lengths):
+    """Enumerate exactly the normalized rules covering this rule, once each.
+
+    Look these up in the record's set. Work depends on the rule's own length
+    and component boundaries, independent of how many sibling rules there are.
+    """
     if axis == "filesystem":
-        return _path_covers(g[0], r[0]) and _MODE_RANK[g[1]] >= _MODE_RANK[r[1]]
-    if axis == "network":
-        return (g[1] == "*" or g[1] == r[1]) and _host_covers(g[0], r[0])
-    if axis == "surface_rings":
-        return _ring_covers(g, r)
-    if axis == "exec":
-        return g == "*" or g == r
-    return _stem_covers(g, r)
+        path, mode = rule
+        for root in _roots(path, root_lengths):
+            for grant, rank in _MODE_RANK.items():
+                if rank >= _MODE_RANK[mode]:
+                    yield root, grant
+    elif axis == "network":
+        host, port = rule
+        for grant in _hosts(host):
+            yield grant, port
+            if port != "*":
+                yield grant, "*"
+    elif axis == "surface_rings":
+        for grant in _RING_RANK:
+            if _ring_covers(grant, rule):
+                yield grant
+    else:
+        yield rule
+        if rule == "*":
+            return
+        yield "*"
+        if axis == "env":
+            # NAME* includes NAME itself. Do not emit the rule twice for a stem.
+            last = len(rule) - 2 if rule.endswith("*") else len(rule)
+            for end in range(1, last + 1):
+                yield rule[:end] + "*"
+        elif axis == "secret_scopes":
+            for i, ch in enumerate(rule.removesuffix("/*")):
+                if ch == "/":
+                    yield rule[:i + 1] + "*"
+
+
+def _covering(axis, grants):
+    """Index a single validated set of rules. No caller data survives the comparison."""
+    available = set(grants)
+    root_lengths = None
+    if axis == "filesystem":
+        lengths = {len(root) for root, _ in grants}
+        root_lengths = min(lengths, default=0), lengths
+
+    def covering(rule):
+        for grant in _possible_grants(axis, rule, root_lengths):
+            if grant in available:
+                yield grant
+    return covering
+
+
+def _coverage(axis, grants, targets):
+    """Both directions of coverage, preserving target order for consent text."""
+    covered, children = set(), {}
+    if not grants:
+        return covered, children
+    covering = _covering(axis, grants)
+    for rule in targets:
+        for grant in covering(rule):
+            covered.add(rule)
+            children.setdefault(grant, []).append(rule)
+    return covered, children
 
 
 def _render(axis: str, rule) -> str:
@@ -281,7 +334,10 @@ def _axis(axis: str, items: object, where: str) -> tuple:
         raise _refuse(AMBIGUOUS_RULE, where, "the same rule twice")
     if axis == "filesystem" and len({name.lower() for name in names}) != len(names):
         raise _refuse(AMBIGUOUS_RULE, where, "two roots that differ only by case")
-    kept = [r for r in rules if not any(g != r and _covers(axis, g, r) for g in rules)]
+    if len(rules) < 2:
+        return tuple(rules)
+    covering = _covering(axis, rules)
+    kept = [r for r in rules if not any(g != r for g in covering(r))]
     return tuple(sorted(kept, key=lambda rule: _sort_key(axis, rule)))
 
 
@@ -451,21 +507,25 @@ def _rejected(code: str, detail: str) -> CapabilityDiff:
 def _compare(axis: str, before: tuple, after: tuple) -> tuple[list[Change], list[Change]]:
     gains: list[Change] = []
     losses: list[Change] = []
+    if before == after:
+        return gains, losses
     if axis == "budgets":
         for (key, old), (_, new) in zip(before, after):
             if new != old:
                 change = Change(axis, "broadened" if new > old else "narrowed", (f"{key} {old}",), (f"{key} {new}",))
                 (gains if new > old else losses).append(change)
         return gains, losses
+    covered_after, by_old = _coverage(axis, before, after)
+    covered_before, by_new = _coverage(axis, after, before)
     for rule in after:
-        if any(_covers(axis, old, rule) for old in before):
+        if rule in covered_after:
             continue
-        widened = tuple(_render(axis, old) for old in before if _covers(axis, rule, old))
+        widened = tuple(_render(axis, old) for old in by_new.get(rule, ()))
         gains.append(Change(axis, "broadened" if widened else "added", widened, (_render(axis, rule),)))
     for rule in before:
-        if any(_covers(axis, new, rule) for new in after):
+        if rule in covered_before:
             continue
-        kept = tuple(_render(axis, new) for new in after if _covers(axis, rule, new))
+        kept = tuple(_render(axis, new) for new in by_old.get(rule, ()))
         losses.append(Change(axis, "narrowed" if kept else "removed", (_render(axis, rule),), kept))
     return gains, losses
 

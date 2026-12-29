@@ -81,8 +81,7 @@ class DioState(enum.Enum):
 
 class TaintLatch:
     def __init__(self):
-        self._lock, self._sync = threading.Lock(), threading.Lock()
-        self._state = DioState.CLEAN
+        self._lock, self._sync, self._state = threading.Lock(), threading.Lock(), DioState.CLEAN
 
     @property
     def state(self) -> DioState:
@@ -145,8 +144,7 @@ def _decode(text):
     return raw
 
 
-def sign_dsse_envelope(payload_type: str, payload: bytes,
-                       signers: Sequence[tuple[str, object]]) -> dict[str, object]:
+def sign_dsse_envelope(payload_type: str, payload: bytes, signers: Sequence[tuple[str, object]]) -> dict[str, object]:
     cls, _ = signing.signing_backend()
     msg, sigs = dsse_pae(payload_type, payload), []
     for principal, private in signers:
@@ -319,8 +317,7 @@ def _offline_verdict(bundles, trusted_root_path, key_registry):
         if not bundles or path is None or not path.is_file():
             return "UNVERIFIED"
         pinned = _pinned_keys(path, key_registry)
-        check = _offline_checker(importlib.import_module("sigstore"), path, pinned)
-        if check is None:
+        if (check := _offline_checker(importlib.import_module("sigstore"), path, pinned)) is None:
             return "UNVERIFIED"
         for bundle in bundles:
             envelope = bundle["dsseEnvelope"]
@@ -343,7 +340,7 @@ class PlaneBLedger:
         self._keys, self._lock, self._size = dict(key_registry), threading.RLock(), 0
         if sqlite_wal_affected(sqlite3.sqlite_version):
             raise PlaneBError(E_PLANE_B_SQLITE_WAL_AFFECTED, sqlite3.sqlite_version)
-        folder = Path(ledger_dir).absolute()
+        folder = (ledger_dir if isinstance(ledger_dir, Path) else Path(ledger_dir)).absolute()
         folder.mkdir(parents=True, exist_ok=True)
         self.log_path, self.index_path = folder / "ledger.intoto.jsonl", folder / "ledger.sqlite3"
         if os.name != "nt":
@@ -375,22 +372,27 @@ class PlaneBLedger:
             self._conn.close()
             raise
 
+    def _stat_size(self):
+        with suppress(FileNotFoundError):
+            return self.log_path.stat().st_size
+        return None
+
     def _length(self):
-        return self.log_path.stat().st_size if self.log_path.exists() else 0
+        return 0 if (size := self._stat_size()) is None else size
 
     def _begin_write(self, *, force_audit=False, bundles=None):
         # Reserve the writer slot before sampling either the index or the JSONL length.
         self._conn.execute("BEGIN IMMEDIATE")
-        actual = self._length()
-        if force_audit or actual != self._size:
+        if (actual := self._length()) != self._size or force_audit:
             return self._audit(bundles, expected_size=actual)
 
     def _append(self, line):
         with self._latch, ExitStack() as files:
-            if self._length() != self._size:
+            size = self._stat_size()
+            if (0 if size is None else size) != self._size:
                 raise _broken("log length changed, reopen and verify")
             flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
-            if fresh := not self.log_path.exists():
+            if fresh := size is None:
                 flags |= os.O_CREAT | os.O_EXCL
             fd = os.open(self.log_path, flags, 0o600)
             files.callback(os.close, fd)
@@ -469,8 +471,7 @@ class PlaneBLedger:
                 if row["kind"] == "entry":
                     if row.keys() != _ENTRY_KEYS or (indexed := next(entries, None)) is None:
                         raise _broken("unexpected entry keys or missing index row")
-                    seq = row["seq"]
-                    if type(seq) is not int or seq <= last:
+                    if type(seq := row["seq"]) is not int or seq <= last:
                         raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
                     gap |= seq != last + 1
                     digest = hashlib.sha256(raw).digest()
@@ -492,8 +493,7 @@ class PlaneBLedger:
                         raise _broken("unexpected seal keys or missing index row")
                     count += 1
                     target = _target(first, last, batch.digest())
-                    bundle = row["bundle_v03"]
-                    if not isinstance(bundle, dict) or bundle.keys() != _BUNDLE_KEYS:
+                    if not isinstance(bundle := row["bundle_v03"], dict) or bundle.keys() != _BUNDLE_KEYS:
                         raise _broken("unexpected bundle keys")
                     envelope = bundle["dsseEnvelope"]
                     _, _, body = verify_dsse_threshold(envelope, self._keys)

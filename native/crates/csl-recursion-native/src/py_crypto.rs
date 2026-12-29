@@ -1,4 +1,4 @@
-//! Python argument handling and detached work on private buffers.
+//! Python argument handling and detached work on immutable slices.
 
 use crate::alloc_guard::{alloc_large_guarded, copy_py_bytes_like, ensure_not_forked, Input};
 use crate::boundary::{self, GuardedBuf, RingRecordHeader};
@@ -32,6 +32,32 @@ pub fn output(py: Python<'_>, result: Status<Vec<u8>>) -> PyResult<Py<PyBytes>> 
     Ok(PyBytes::new(py, &bytes).unbind())
 }
 
+// Only slices cross detach. The attached frame owns either the exact immutable
+// bytes object or the private snapshot made under the exporter's critical section.
+pub enum InputRef<'py> {
+    Borrowed(Bound<'py, PyBytes>),
+    Owned(Input),
+}
+
+impl<'py> InputRef<'py> {
+    pub fn new(obj: &Bound<'py, PyAny>, cap: usize, code: &'static str) -> PyResult<Self> {
+        if let Ok(bytes) = obj.cast_exact::<PyBytes>() {
+            if bytes.as_bytes().len() > cap {
+                return Err(contract_err(obj.py(), code, "input length"));
+            }
+            return Ok(Self::Borrowed(bytes.clone()));
+        }
+        bounded_input(obj, cap, code).map(Self::Owned)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes.as_bytes(),
+            Self::Owned(owned) => owned,
+        }
+    }
+}
+
 #[pyfunction]
 pub fn ed25519_verify_strict(
     py: Python<'_>,
@@ -40,10 +66,12 @@ pub fn ed25519_verify_strict(
     sig: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     ensure_not_forked(py)?;
-    let key = bounded_input(pubkey, 32, "E_SIG_LEN")?;
-    let data = copy_py_bytes_like(msg, MAX_INPUT)?;
-    let signature = bounded_input(sig, 64, "E_SIG_LEN")?;
-    py.detach(|| crypto::verify_ed25519_strict(&key, &data, &signature))
+    let key = InputRef::new(pubkey, 32, "E_SIG_LEN")?;
+    let data = InputRef::new(msg, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let signature = InputRef::new(sig, 64, "E_SIG_LEN")?;
+    let (key, data, signature) = (key.as_bytes(), data.as_bytes(), signature.as_bytes());
+    let verify = || crypto::verify_ed25519_strict(key, data, signature);
+    (if data.len() > 4096 { py.detach(verify) } else { verify() })
         .status()
         .map_err(|code| contract_err(py, code, "Ed25519"))
 }
@@ -58,12 +86,15 @@ pub fn mldsa65_verify(
     ctx: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<bool> {
     ensure_not_forked(py)?;
-    let context = ctx.map(|v| bounded_input(v, 255, "E_SIG_CTX_LEN"))
+    let context = ctx.map(|v| InputRef::new(v, 255, "E_SIG_CTX_LEN"))
         .transpose()?;
-    let key = bounded_input(pubkey, 1952, "E_SIG_LEN")?;
-    let data = copy_py_bytes_like(msg, MAX_INPUT)?;
-    let signature = bounded_input(sig, 3309, "E_SIG_LEN")?;
-    py.detach(|| crypto::verify_mldsa65(&key, &data, &signature, context.as_deref().unwrap_or_default()))
+    let key = InputRef::new(pubkey, 1952, "E_SIG_LEN")?;
+    let data = InputRef::new(msg, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let signature = InputRef::new(sig, 3309, "E_SIG_LEN")?;
+    let (key, data, signature) = (key.as_bytes(), data.as_bytes(), signature.as_bytes());
+    let ctx = context.as_ref().map(InputRef::as_bytes).unwrap_or_default();
+    let verify = || crypto::verify_mldsa65(key, data, signature, ctx);
+    (if data.len() > 4096 { py.detach(verify) } else { verify() })
         .status()
         .map_err(|code| contract_err(py, code, "ML-DSA-65"))
 }
@@ -90,12 +121,14 @@ pub fn blake3_hash(
     if !(1..=MAX_FRAME_BYTES).contains(&out_len) {
         return Err(contract_err(py, "E_HASH_OUT_LEN", "output length"));
     }
-    let secret = key.map(|v| bounded_input(v, 32, "E_HASH_KEY_LEN")).transpose()?;
-    if secret.as_ref().is_some_and(|k| k.len() != 32) {
+    let secret = key.map(|v| InputRef::new(v, 32, "E_HASH_KEY_LEN")).transpose()?;
+    let secret = secret.as_ref().map(InputRef::as_bytes);
+    if secret.is_some_and(|k| k.len() != 32) {
         return Err(contract_err(py, "E_HASH_KEY_LEN", "key length"));
     }
-    let bytes = copy_py_bytes_like(data, MAX_INPUT)?;
-    let hash = || crypto::blake3_hash(&bytes, secret.as_deref(), derive_context.as_deref(), out_len).status();
+    let input = InputRef::new(data, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let bytes = input.as_bytes();
+    let hash = || crypto::blake3_hash(bytes, secret, derive_context.as_deref(), out_len).status();
     let large = bytes.len().max(out_len) > 4096 || derive_context.as_ref().is_some_and(|s| s.len() > 4096);
     output(py, if large { py.detach(hash) } else { hash() })
 }
@@ -103,13 +136,21 @@ pub fn blake3_hash(
 #[pyfunction]
 pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
     ensure_not_forked(py)?;
-    let bytes = copy_py_bytes_like(data, MAX_INPUT)?;
-    let checksum = || crypto::crc32c_masked(&bytes);
+    let input = InputRef::new(data, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let bytes = input.as_bytes();
+    let checksum = || crypto::crc32c_masked(bytes);
     Ok(if bytes.len() > 4096 { py.detach(checksum) } else { checksum() })
 }
 
-fn lz4_length(py: Python<'_>, value: i64) -> PyResult<usize> {
-    usize::try_from(value).map_err(|_| contract_err(py, "E_LZ4_BOUND", "length"))
+// Defer type and range checks until after fork and input validation:
+// None => non-int (TypeError); Some(MAX_FRAME_BYTES + 1) => out-of-range int (E_LZ4_BOUND).
+fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let Ok(n) = value.cast::<PyInt>() else { return Ok(None); };
+    Ok(Some(n.extract::<usize>().ok().filter(|&v| v <= MAX_FRAME_BYTES).unwrap_or(MAX_FRAME_BYTES + 1)))
+}
+
+fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
+    value.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("expected an int"))
 }
 
 #[pyfunction]
@@ -117,28 +158,29 @@ fn lz4_length(py: Python<'_>, value: i64) -> PyResult<usize> {
 pub fn lz4_compress_bounded(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    max_out: i64,
+    #[pyo3(from_py_with = lz4_length)] max_out: Option<usize>,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
-    let bytes = bounded_input(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
-    let max_out = lz4_length(py, max_out)?;
-    let compress = || boundary::compress_bounded(&bytes, max_out).status();
+    let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
+    let bytes = input.as_bytes();
+    let max_out = require_lz4_int(max_out)?;
+    let compress = || boundary::compress_bounded(bytes, max_out).status();
     output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, *, expected_len, max_out=1048576))]
+#[pyo3(signature = (data, *, expected_len, max_out=Some(1048576)))]
 pub fn lz4_decompress_bounded(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    expected_len: i64,
-    max_out: i64,
+    #[pyo3(from_py_with = lz4_length)] expected_len: Option<usize>,
+    #[pyo3(from_py_with = lz4_length)] max_out: Option<usize>,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
-    let bytes = bounded_input(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
-    let expected_len = lz4_length(py, expected_len)?;
-    let max_out = lz4_length(py, max_out)?;
-    let decompress = || boundary::decompress(&bytes, expected_len, max_out).status();
+    let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
+    let bytes = input.as_bytes();
+    let (expected_len, max_out) = (require_lz4_int(expected_len)?, require_lz4_int(max_out)?);
+    let decompress = || boundary::decompress(bytes, expected_len, max_out).status();
     let large = bytes.len().max(expected_len) > 4096;
     output(py, if large { py.detach(decompress) } else { decompress() })
 }

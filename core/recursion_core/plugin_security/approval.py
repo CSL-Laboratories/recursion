@@ -97,12 +97,7 @@ can add to it, never a plugin request.
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import heapq
-import re
-import secrets
-import threading
+import contextlib, hashlib, heapq, json, re, secrets, sys, threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
@@ -124,7 +119,11 @@ _FIELDS = frozenset({"schema", "kind", "plugin_id", "run_id", "connection", "sco
 # The K3 scope an effect names and its digest binds; the authority profile must match it
 # exactly (PRODUCT.md 4.1; K2 binds account, venue and mode).
 SCOPE_FIELDS = frozenset({"account", "venue", "contract_family", "adapter", "environment"})
-_KIND = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
+_FIELD_COUNT, _SCOPE_FIELD_COUNT = len(_FIELDS), len(SCOPE_FIELDS)
+_ID_FIELDS = ("plugin_id", "run_id", "connection")
+_KIND, _CURRENCY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+"), re.compile(r"[A-Z]{3}")
+_CANON_MOD = sys.modules["recursion_core.plugin_security.canonical"]
+_DEFAULT_CANONICAL, _DEFAULT_PARSE, _DEFAULT_DISPATCH = canonical, parse, _CANON_MOD._dispatch
 OPERATOR = "operator_ui"
 # The principal an approval record keeps for the operator's answer: approval.v1 names an owner or a
 # device as the one who answered (``approvals.record.APPROVER_KINDS``), and nothing else.
@@ -197,32 +196,77 @@ def _waker():
     return _wake_waiters_of
 
 
-def check_effect(effect: object) -> bytes:
-    """Return the effect's canonical bytes, or refuse a malformed effect."""
+def _use_py_fast_path() -> bool:
+    if _CANON_MOD._dispatch is not _DEFAULT_DISPATCH:
+        return False
     try:
-        raw = canonical(effect)
-        effect = parse(raw)  # Validate exactly the immutable bytes the approval will draw.
+        from . import _native_dispatch as _nd
+    except ImportError:
+        return True
+    if _nd.dispatch_mode() == "1" or _CANON_MOD.os.environ.get("RECURSION_NATIVE_SHADOW") == "1":
+        return False
+    return not (getattr(sys, "_is_gil_enabled", None) is _nd._REAL_GIL and _nd.native_available())
+
+
+def _check_effect_parsed(effect: object) -> tuple[bytes, dict]:
+    """Return ``(canonical_bytes, parsed_effect)``, or refuse a malformed effect."""
+    fast = (type(effect) is dict and canonical is _DEFAULT_CANONICAL and parse is _DEFAULT_PARSE
+            and _CANON_MOD.check_value is _CANON_MOD._ORIG_CHECK_VALUE
+            and _CANON_MOD.json.dumps is _CANON_MOD._ORIG_JSON_DUMPS
+            and _CANON_MOD.json.loads is _CANON_MOD._ORIG_JSON_LOADS
+            and _use_py_fast_path())
+    try:
+        parsed, raw = (_CANON_MOD._snapshot(effect), None) if fast else (None, canonical(effect))
+        if parsed is None:
+            parsed = parse(raw)
     except Refused:
         raise Refused("effect_noncanonical") from None
-    if type(effect) is not dict or set(effect) != _FIELDS or effect["schema"] != EFFECT_SCHEMA:
+    except (TypeError, ValueError, RecursionError, RuntimeError):
+        if not fast: raise
+        raise Refused("effect_noncanonical") from None
+    if (type(parsed) is not dict or len(parsed) != _FIELD_COUNT or not _FIELDS.issuperset(parsed)
+            or parsed["schema"] != EFFECT_SCHEMA
+            or any(type(parsed[f]) is not str or not parsed[f] for f in _ID_FIELDS)):
         raise Refused("effect_fields")
-    if type(effect["kind"]) is not str or not _KIND.fullmatch(effect["kind"]):
+    if type(parsed["kind"]) is not str or not _KIND.fullmatch(parsed["kind"]):
         raise Refused("effect_kind")
-    scope = effect["scope"]
-    if type(scope) is not dict or set(scope) != SCOPE_FIELDS \
-            or any(type(v) is not str or not v for v in scope.values()):
+    scope = parsed["scope"]
+    if (type(scope) is not dict or len(scope) != _SCOPE_FIELD_COUNT
+            or not SCOPE_FIELDS.issuperset(scope) or any(type(v) is not str or not v for v in scope.values())):
         raise Refused("effect_scope")
-    if type(effect["amount_minor"]) is not int or effect["amount_minor"] < 0:
+    if type(parsed["amount_minor"]) is not int or parsed["amount_minor"] < 0:
         raise Refused("effect_amount")
-    if type(effect["currency"]) is not str or not re.fullmatch(r"[A-Z]{3}", effect["currency"]):
+    if type(parsed["currency"]) is not str or not _CURRENCY.fullmatch(parsed["currency"]):
         raise Refused("effect_currency")
-    if type(effect["payload"]) is not dict:
+    if type(parsed["payload"]) is not dict:
         raise Refused("effect_payload")
-    return raw
+    if raw is None:
+        try:
+            raw = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                             allow_nan=False).encode("ascii")
+            if _CANON_MOD._BACKSLASH in raw and raw.find(_CANON_MOD._DEL_ESCAPE) >= 0:
+                raw = _CANON_MOD._as_written(parsed)
+        except (TypeError, ValueError, RecursionError, RuntimeError):
+            raise Refused("effect_noncanonical") from None
+    return raw, parsed
+
+
+def check_effect(effect: object) -> bytes:
+    """Return the effect's canonical bytes, or refuse a malformed effect."""
+    return _check_effect_parsed(effect)[0]
+
+
+_DEFAULT_CHECK_EFFECT = check_effect
 
 
 def effect_digest(effect: object) -> str:
     return hashlib.sha256(check_effect(effect)).hexdigest()
+
+
+def _run_key(run_id: object) -> tuple[type, object] | None:
+    try: hash(run_id)
+    except TypeError: return None
+    return (type(run_id), run_id)
 
 
 def _run_of(record: dict):
@@ -249,6 +293,8 @@ class ApprovalGate:
                  authenticate: Callable[[object], str | None], clock: Callable[[], int],
                  ttl_seconds: int = APPROVAL_DEADLINE_SECONDS, max_retained: int = TOMBSTONES_KEPT, *,
                  store=None, stall_seconds: int | None = STALL_SECONDS, declare_tables: bool = True) -> None:
+        if type(ttl_seconds) is not int or ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be a positive int")
         if type(max_retained) is not int or max_retained < 1:
             raise ValueError("max_retained must be a positive int")
         if stall_seconds is not None and (type(stall_seconds) is not int or stall_seconds < _STALL_SECONDS_LEAST):
@@ -274,7 +320,11 @@ class ApprovalGate:
         # max(max_retained, live), so a burst of use or veto cannot grow
         # the heap unbounded and rebuilds stay amortized.
         self._expiry: list[tuple[int, str]] = []
-        self._live = 0
+        self._live = self._seq = 0
+        # Per-(type(run_id), run_id) index + lazy max-heap so run_state() is O(1) on live top
+        # (amortized O(log k) on invalidation) with tombstones and bool != int.
+        self._by_run: dict[tuple[type, object], dict[str, tuple[int, int]]] = {}
+        self._run_heaps: dict[tuple[type, object], list[tuple[int, int, str]]] = {}
         # Digests the operator vetoed: final for that intent. Not tombstones, so
         # max_retained eviction never drops one. Digest only, no effect bytes. Growth
         # is bounded by operator veto decisions (operator_ui principal only), not by
@@ -296,6 +346,37 @@ class ApprovalGate:
         subscriber that asked this gate anything would wait on the lock for ever, and the gate with it."""
         return contextlib.nullcontext() if self._store is not None else self._lock
 
+    def _index_run(self, run_id: object, approval_id: str, requested_at: int, seq: int) -> None:
+        if (key := _run_key(run_id)) is None: return
+        self._by_run.setdefault(key, {})[approval_id] = (requested_at, seq)
+        heapq.heappush(self._run_heaps.setdefault(key, []), (-requested_at, -seq, approval_id))
+
+    def _unindex_run(self, run_id: object, approval_id: str) -> None:
+        if (key := _run_key(run_id)) is None or (bucket := self._by_run.get(key)) is None: return
+        bucket.pop(approval_id, None)
+        if not bucket:
+            self._by_run.pop(key, None); self._run_heaps.pop(key, None); return
+        if (heap := self._run_heaps.get(key)) is None: return
+        while heap and bucket.get(heap[0][2]) != (-heap[0][0], -heap[0][1]):
+            heapq.heappop(heap)
+        if len(heap) > 2 * len(bucket) + 64:
+            rebuilt = [(-at, -seq, aid) for aid, (at, seq) in bucket.items()]
+            heapq.heapify(rebuilt)
+            self._run_heaps[key] = rebuilt
+
+    def _newest_in_memory(self, key: tuple[type, object]) -> tuple[int, str, str] | None:
+        if not (bucket := self._by_run.get(key)) or not (heap := self._run_heaps.get(key)): return None
+        while heap:
+            neg_at, neg_seq, approval_id = heap[0]
+            if bucket.get(approval_id) != (-neg_at, -neg_seq):
+                heapq.heappop(heap)
+            elif (item := self._approvals.get(approval_id)) is None:
+                heapq.heappop(heap); bucket.pop(approval_id, None)
+            else:
+                return -neg_at, approval_id, item.state
+        self._by_run.pop(key, None); self._run_heaps.pop(key, None)
+        return None
+
     def _retire(self, approval_id: str, item: _Approval, state: str) -> None:
         """Make an entry terminal: drop its bytes, keep a bounded tombstone. Lock held."""
         item.state = state
@@ -304,7 +385,9 @@ class ApprovalGate:
         self._tombstones.move_to_end(approval_id)
         while len(self._tombstones) > self._max_retained:
             old, _ = self._tombstones.popitem(last=False)
-            self._approvals.pop(old, None)
+            evicted = self._approvals.pop(old, None)
+            if evicted is not None:
+                self._unindex_run(evicted.run_id, old)
         if self._live > 0:
             self._live -= 1
         self._compact_expiry_if_needed()
@@ -338,7 +421,11 @@ class ApprovalGate:
                 self._retire(approval_id, item, "expired")
 
     def request(self, effect: dict) -> tuple[str, str]:
-        raw = check_effect(effect)
+        if check_effect is _DEFAULT_CHECK_EFFECT:
+            raw, effect = _check_effect_parsed(effect)
+        else:
+            raw = check_effect(effect)
+            effect = parse(raw)  # Both storage paths use only the value bound to the drawn bytes.
         digest = hashlib.sha256(raw).hexdigest()
         if self._store is not None:
             return self._request_kept(effect, raw, digest)
@@ -349,12 +436,25 @@ class ApprovalGate:
             approval_id = "apr_" + secrets.token_hex(16)
             now = self._clock()
             self._sweep(now)
-            self._approvals[approval_id] = _Approval(digest, raw, now + self._end, run_id=effect["run_id"],
-                                                     requested_at=now)
+            self._seq += 1
+            run_id = effect["run_id"]
+            entry = _Approval(digest, raw, now + self._end, run_id=run_id, requested_at=now)
+            self._approvals[approval_id] = entry
+            self._index_run(run_id, approval_id, now, self._seq)
             self._live += 1
             heapq.heappush(self._expiry, (now + self._end, approval_id))
         # Drawn from the stored bytes, after storage: the caller cannot alter either.
-        self._draw(approval_id, digest, raw)
+        # Roll back an unsettled pending entry if draw raises so the run never stalls on an orphan.
+        try:
+            self._draw(approval_id, digest, raw)
+        except BaseException:
+            with self._lock:
+                if (current := self._approvals.get(approval_id)) is entry and current.state == "pending":
+                    self._approvals.pop(approval_id, None)
+                    self._unindex_run(run_id, approval_id)
+                    if self._live > 0: self._live -= 1
+                    self._compact_expiry_if_needed()
+            raise
         return approval_id, digest
 
     def decide(self, approval_id: str, digest: str, credential: object, approve: bool) -> str:
@@ -435,12 +535,9 @@ class ApprovalGate:
             if self._store is None:
                 now = self._clock()
                 self._sweep(now)
-                met = [(item.requested_at, number, approval_id, item.state, item.answered)
-                       for number, (approval_id, item) in enumerate(self._approvals.items())
-                       if item.run_id == run_id]
-                if not met:
+                if (key := _run_key(run_id)) is None or (found := self._newest_in_memory(key)) is None:
                     return None
-                at, _, approval_id, state, _ = max(met)
+                at, approval_id, state = found
             else:
                 found = self._newest_kept(run_id)
                 if found is None:
@@ -638,16 +735,17 @@ class ApprovalGate:
         approvals are found by their run, not by their log: one made through the approval queue with a session
         goes to that session's log, and an approval of another run in that session is not counted."""
         _, _, _, milliseconds, _ = _durable()
-        if type(run_id) is not str or not run_id.isascii():
+        if type(run_id) is not str or not run_id or not run_id.isascii():
             return None
 
         def work(tx):
             now = self._clock()  # read holding the store: a run that waited for it is told where it stands now
             newest = None
-            # The run's own log, or a record whose text names the run: a pattern that only narrows the rows read.
+            # Exact case-sensitive substring match on canonical JSON text: no SQL wildcard expansion.
+            needle = '"run_id":' + canonical(run_id).decode("utf-8")
             found = tx.execute("SELECT approval_id FROM approvals_records WHERE source = 'plugin_effect' "
-                               "AND (log_id = ? OR record LIKE ?) ORDER BY rowid",
-                               ("run:" + run_id, '%"run_id":' + canonical(run_id).decode("utf-8") + '%'))
+                               "AND (log_id = ? OR instr(record, ?) > 0) ORDER BY rowid",
+                               ("run:" + run_id, needle))
             for (approval_id,) in found:
                 try:
                     held = self._load(tx, approval_id, now)

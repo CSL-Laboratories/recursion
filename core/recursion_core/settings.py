@@ -468,6 +468,10 @@ def _allowed(row: Setting) -> str:
     return kind
 
 
+_MIN_INT_VALUE = -(1 << 63)
+_MAX_INT_VALUE = (1 << 63) - 1
+
+
 def _fits(row: Setting, value: object) -> bool:
     if row.type is bool:
         return isinstance(value, bool)
@@ -477,6 +481,8 @@ def _fits(row: Setting, value: object) -> bool:
         return (isinstance(value, list) and all(type(item) is str and LIST_ID.fullmatch(item) for item in value)
                 and len(set(value)) == len(value))
     if isinstance(value, bool) or not isinstance(value, (int, float) if row.type is float else int):
+        return False
+    if isinstance(value, int) and (value < _MIN_INT_VALUE or value > _MAX_INT_VALUE):
         return False
     if isinstance(value, float) and not math.isfinite(value):
         return False
@@ -514,13 +520,17 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
         else:
             fault = f"its mode is {stat.S_IMODE(info.st_mode):04o}; run chmod 600 on it"
         return None, f"must be a regular file (not a link) owned by this user and not group or other writable: {fault}"
+    if info.st_nlink > 1:
+        return None, "must not have multiple hard links; put an unlinked regular file there"
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         return None, f"cannot be opened ({type(exc).__name__})"
     try:
         opened = os.fstat(fd)
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not owner_only_file(opened):
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not owner_only_file(opened) or opened.st_nlink > 1):
             return None, "changed while it was opened"
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_BYTES + 1)

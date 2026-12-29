@@ -10,17 +10,25 @@ without one, and it says plainly at the end what it does not do.
 
 ## What you need
 
-- A Linux machine where the Recursion daemon is running for your user and reachable at
-  its control socket (`$XDG_RUNTIME_DIR/recursion/control.sock`). The daemon and that
-  socket are Linux only at this commit. How to install and start the daemon is in
-  [core/recursion_core/daemon/README.md](../core/recursion_core/daemon/README.md).
+- A daemon reachable through your user's private Unix socket. The Linux systemd
+  example uses `$XDG_RUNTIME_DIR/recursion/control.sock`. See the
+  [Linux user daemon instructions](../core/recursion_core/daemon/README.md).
+  `recursiond local-serve` also runs natively on Linux, macOS and Windows.
+  The `recursion-control` client in this script needs a POSIX Unix socket at
+  the path it expects. It cannot use the authenticated loopback transport
+  (`loopback_auth`) that Windows uses.
 - An engine set up for the daemon. A `start` can only succeed when the engine it names
   (`claude_code` or `codex`) is set up, so check that by hand once before you schedule it.
-- The control command. It is reached as `python -m recursion_core.control`.
-  `pyproject.toml` declares `recursion-control` (`[project.scripts]`); where the
-  `csl-recursion` package is installed, `recursion-control` runs the same parser as
-  `python -m recursion_core.control`. The documented install copies `core/` and installs
-  no package, so the examples below use the module form.
+- The control command. With the standard `README.md` package install (`csl-recursion`
+  installed in `~/.local/share/recursion/venv`), both
+  `~/.local/share/recursion/venv/bin/recursion-control` and
+  `~/.local/share/recursion/venv/bin/python3.14t -m recursion_core.control` work directly
+  without `PYTHONPATH`. On Linux, run `recursiond install` to configure the systemd user
+  daemon; on macOS, `recursiond install` returns `platform_unsupported`, so run
+  `recursiond local-serve` instead. `pyproject.toml` declares `recursion-control`
+  (`[project.scripts]`), running the same parser as `python -m recursion_core.control`.
+  On a legacy manual layout that copies `core/` to `~/.local/lib/recursion/core` with a
+  bare venv, use the module form with `PYTHONPATH` as shown below.
 
 The command this page calls is:
 
@@ -92,10 +100,17 @@ The file is read by the shell, so put the prompt on one line inside single quote
 prompt that holds a single quote needs it written as `'\''`). Put only text you trust in
 it: the file is run as shell text with your rights.
 
-The script's default command, `python3 -m recursion_core.control`, finds the package
-only when `PYTHONPATH` points at it. The systemd service below sets it. Any other way
-of calling the script (launchd, Task Scheduler, a shell) must set it in the routine file,
-which the script reads, for example with these lines at the end of the file:
+With the standard package install (`~/.local/share/recursion/venv` from `README.md` and
+`recursiond install`), point `RECURSION_PYTHON` at
+`"$HOME/.local/share/recursion/venv/bin/python3.14t"` with `PYTHON_GIL=0` (no `PYTHONPATH`
+needed), or put `$HOME/.local/share/recursion/venv/bin` on `PATH` and point
+`RECURSION_CONTROL` at the installed `recursion-control` executable.
+
+For the legacy manual source-copy layout (`core/` copied to `~/.local/lib/recursion/core`
+and a bare venv at `~/.local/lib/recursion/venv`), the script's default command needs
+`PYTHONPATH` to locate the copied package. The systemd service below sets it; for other
+schedulers, export the same settings in the routine file (skip `PYTHONPATH` when the
+selected interpreter already has `csl-recursion` installed):
 
 ```
 export PYTHONPATH="$HOME/.local/lib/recursion/core"
@@ -103,11 +118,10 @@ export RECURSION_PYTHON="$HOME/.local/lib/recursion/venv/bin/python3.14t"
 export PYTHON_GIL=0
 ```
 
-With the documented install (`core/` copied to `~/.local/lib/recursion/core` and a bare
-venv with nothing installed), set `PYTHONPATH` in every case; set `RECURSION_PYTHON`
+With that manual source-copy layout, set `PYTHONPATH` in every case; set `RECURSION_PYTHON`
 (and `PYTHON_GIL=0` for a free-threaded build) to name the interpreter, or set
 `RECURSION_CONTROL` to the path of a single control executable or wrapper script (no
-arguments inside the variable). Without `PYTHONPATH`, the command fails with
+arguments inside the variable). Without `PYTHONPATH` on a bare venv, the command fails with
 `No module named 'recursion_core'` before it reaches the daemon.
 
 ## The script
@@ -143,11 +157,11 @@ while :; do
   if [ -n "${RECURSION_CONTROL:-}" ]; then
     out=$("$RECURSION_CONTROL" start \
       --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
-      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+      --prompt="$ROUTINE_PROMPT" --client-key="$name-$slot") || rc=$?
   else
     out=$("${RECURSION_PYTHON:-python3}" -m recursion_core.control start \
       --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
-      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+      --prompt="$ROUTINE_PROMPT" --client-key="$name-$slot") || rc=$?
   fi
   if [ "$rc" -ne 1 ]; then
     if [ -n "$out" ]; then printf '%s\n' "$out"; fi
@@ -177,8 +191,10 @@ while :; do
 done
 ```
 
-The key is `NAME-SLOT`, for example `nightly-review-20261120`. Run it twice by hand
-and, when the first `start` launched, the second answer carries `"duplicate": true`.
+The key is `NAME-SLOT`, for example `nightly-review-20261120`. The `=` after
+`--prompt` and `--client-key` keeps a leading dash in either value from being read
+as an option. Run the script twice by hand. If the first `start` launched, the
+second answer carries `"duplicate": true`.
 
 The script retries `start` only when the command exits 1 with `control_api_unavailable`,
 for up to `ROUTINE_WAIT` seconds with `ROUTINE_PAUSE` seconds between tries (`ROUTINE_WAIT`
@@ -221,8 +237,12 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-The paths in the service match the daemon's own unit file (`core/systemd/recursion-daemon.service`):
-change them if you installed Recursion somewhere else. `Persistent=true` means that if
+If you installed Recursion using the standard `README.md` package install (`recursiond install`
+from `~/.local/share/recursion/venv`), omit the `PYTHONPATH` line and set
+`Environment="RECURSION_PYTHON=%h/.local/share/recursion/venv/bin/python3.14t"` (with
+`Environment="PYTHON_GIL=0"`). The paths in the unit example above match the legacy manual
+template (`core/systemd/recursion-daemon.service`): change them to match whichever
+environment runs your daemon. `Persistent=true` means that if
 the machine was off at 03:00, the timer fires once when it is next up. The key names the
 period in which the firing happens, not the period it was meant for; a catch-up and the
 next regular firing in the same period make one run.
@@ -256,13 +276,18 @@ the service ending does not stop the run.
 
 ## macOS: launchd (beta, not run)
 
-This form is written from launchd's documented format and has not been run. At this
-commit the daemon and its control socket are Linux only, so on a Mac the command answers
-`control_api_unavailable` unless it reaches a daemon on a Linux machine by some route of
-your own. The form below is the scheduling half only. Set `PYTHONPATH` (and
-`RECURSION_PYTHON` with `PYTHON_GIL=0` to name the interpreter, or `RECURSION_CONTROL`
-for a single control binary or wrapper) in the routine file, as described under
-the routine file above.
+This launchd example has not been run. On macOS, use `recursiond local-serve` with
+the Unix transport. Give the daemon and the launchd job the same `XDG_RUNTIME_DIR`,
+an absolute path to a private directory you own (mode 0700). With the default
+runtime settings, both then use the Unix socket `$XDG_RUNTIME_DIR/recursion/control.sock`.
+Check the daemon's `endpoint_path` before scheduling. Without `XDG_RUNTIME_DIR`, the
+daemon defaults to a folder under Application Support and the client looks under
+`/tmp/recursion-<uid>`. An unreachable socket gives `control_api_unavailable`.
+
+With the standard package install (`~/.local/share/recursion/venv`), set only
+`RECURSION_PYTHON` (with `PYTHON_GIL=0`) or `RECURSION_CONTROL` in the routine file
+(no `PYTHONPATH` needed). For the manual source-copy layout, also set `PYTHONPATH`,
+as described under the routine file above.
 
 `~/Library/LaunchAgents/recursion.routine.nightly-review.plist`:
 
@@ -299,9 +324,10 @@ carries the same key, so it makes one run.
 This form has not been run. The control socket needs POSIX; run natively on Windows the
 command answers `control_api_unavailable` with the detail `platform_unsupported`. So the
 task calls into a Linux distribution under WSL where the daemon runs and the script is
-installed. Set `PYTHONPATH` (and `RECURSION_PYTHON` with `PYTHON_GIL=0` to name the
-interpreter, or `RECURSION_CONTROL` for a single control binary or wrapper) in the
-routine file, as described under the routine file above. Under WSL the daemon may not be
+installed. With the standard package install (`~/.local/share/recursion/venv`), set only
+`RECURSION_PYTHON` (with `PYTHON_GIL=0`) or `RECURSION_CONTROL` in the routine file
+(no `PYTHONPATH` needed); for the manual source-copy layout, also set `PYTHONPATH`, as
+described under the routine file above. Under WSL the daemon may not be
 running when the task fires (the
 distribution can be idle, and its user session may not be up); in that case the firing
 answers `control_api_unavailable`.

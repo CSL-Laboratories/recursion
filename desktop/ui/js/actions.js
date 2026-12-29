@@ -198,3 +198,82 @@ export function makeActions(mint = commandIdMinter()) {
     },
   });
 }
+
+export const SUPERVISORY_ACTION_NAMES = Object.freeze(["story.open", "story.pin", "story.reply", "feed.post", "feed.save", "card.visible", "card.decide"]);
+const HUMAN_PRINCIPAL = /^human:[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function plainObject(value) {
+  if (!drawnLine(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function makeSupervisoryActions(mint = commandIdMinter()) {
+  const build = (method, params) => request(method, { command_id: mint(), ...params });
+  const story = (value) => ({ story_id: id(value, /^st_[0-9a-f]{16}$/, "story_id") });
+  const flag = (value, name) => {
+    need(typeof value === "boolean", name + " must be boolean");
+    return value;
+  };
+  const card = ({ principal_id, card_digest, params_digest }) => {
+    need(typeof principal_id === "string" && HUMAN_PRINCIPAL.test(principal_id), "E_CARD_AGENT_APPROVER");
+    const digest = /^sha256:[0-9a-f]{64}$/;
+    return { principal_id, card_digest: id(card_digest, digest, "card_digest"),
+      params_digest: id(params_digest, digest, "params_digest") };
+  };
+  const builders = {
+    "story.open": ({ story_id }) => build("story.open", story(story_id)),
+    "story.pin": ({ story_id, pinned }) => build("story.pin", { ...story(story_id), pinned: flag(pinned, "pinned") }),
+    "story.reply": ({ story_id, text: words }) => {
+      need(text(words, "text").trim(), "reply cannot be blank");
+      return build("story.reply", { ...story(story_id), text: words, is_approval: false });
+    },
+    "feed.post": ({ project_id, body }) => {
+      need(plainObject(body), "body must be a plain object");
+      return build("feed.post", { project_id: id(project_id, /^[a-z0-9_.-]{1,64}$/, "project_id"), body });
+    },
+    "feed.save": ({ story_id }) => build("feed.save", story(story_id)),
+    "card.visible": (input) => build("card.visible", card(input)),
+    "card.decide": (input) => {
+      const { decision, dwell_ms, story_id, card_id, decision_id, reread_scrolled, reread_suffix, signoff } = input;
+      const params = { ...card(input), decision, dwell_ms };
+      if (story_id !== undefined) Object.assign(params, story(story_id));
+      if (card_id !== undefined) params.card_id = id(card_id, /^[!-~]{1,128}$/, "card_id");
+      if (decision_id !== undefined) params.decision_id = id(decision_id, /^[!-~]{1,128}$/, "decision_id");
+      need(decision === "approve" || decision === "deny", "decision must be approve or deny");
+      count(dwell_ms, 0, Number.MAX_SAFE_INTEGER, "dwell_ms");
+      if (signoff !== undefined) {
+        need(plainObject(signoff), "signoff must be a plain object");
+        const { sig_b64u, nonce, user_presence_attested, issued_at_ms, ttl_ms, message } = signoff;
+        id(sig_b64u, /^[A-Za-z0-9_-]{86}$/, "sig_b64u");
+        id(nonce, /^[!-~]{1,128}$/, "nonce");
+        need(user_presence_attested === true, "user presence required");
+        params.signoff = { sig_b64u, nonce, user_presence_attested };
+        if (issued_at_ms !== undefined) params.signoff.issued_at_ms = count(issued_at_ms, 0, Number.MAX_SAFE_INTEGER, "issued_at_ms");
+        if (ttl_ms !== undefined) params.signoff.ttl_ms = count(ttl_ms, 1, 3600000, "ttl_ms");
+        if (message !== undefined) params.signoff.message = text(message, "message");
+      }
+      if (reread_scrolled !== undefined) params.reread_scrolled = flag(reread_scrolled, "reread_scrolled");
+      if (reread_suffix !== undefined) params.reread_suffix = id(reread_suffix, /^(?:[0-9a-f]{6})?$/, "reread_suffix");
+      return build("card.decide", params);
+    },
+  };
+  return Object.freeze(Object.fromEntries(SUPERVISORY_ACTION_NAMES.map((name) => [name, (input) => {
+    need(plainObject(input), "action input must be a plain object");
+    return builders[name](input);
+  }])));
+}
+
+export function toWorkspaceSupervisoryDispatch(built, context = {}) {
+  need(SUPERVISORY_ACTION_NAMES.includes(built?.method), "unknown supervisory action");
+  const params = { ...built.params };
+  if (built.method === "story.reply") {
+    params.is_approval = false;
+    if (context.author_principal !== undefined) {
+      params.author_principal = id(context.author_principal, HUMAN_PRINCIPAL, "author_principal");
+    }
+  } else if (built.method === "card.decide" && Object.hasOwn(params, "reread_suffix")) {
+    params.typed_digest_suffix = params.reread_suffix;
+  }
+  return { op: "supervisory." + built.method, params };
+}

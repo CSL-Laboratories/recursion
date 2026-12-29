@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 
 from ..child_env import build_child_env
 from ..plugin_host.polyglot_abi import HostGrant
@@ -180,6 +181,13 @@ class CodeModeWorker:
             return
         if self._proc is not None:
             self._reap(kill=True)
+        try:
+            self._start()
+        except BaseException:
+            self._reap(kill=True)
+            raise
+
+    def _start(self) -> None:
         self._home = tempfile.mkdtemp(prefix="csl-codemode-")
         parent = {k: v for k, v in os.environ.items() if k.upper() in _WANTED}
         env = build_child_env("codex", home=self._home, auth_mode="subscription", parent=parent).to_dict()
@@ -197,7 +205,6 @@ class CodeModeWorker:
         self._reader.start()
         hello = self._next(_START_TIMEOUT_S)
         if type(hello) is not dict or hello.get("op") != "ready":
-            self._reap(kill=True)
             raise RuntimeError("the code-mode worker did not start")
 
     @staticmethod
@@ -219,43 +226,45 @@ class CodeModeWorker:
 
     def _reap(self, *, kill: bool) -> None:
         proc, self._proc = self._proc, None
-        if proc is not None:
-            if kill and proc.poll() is None:
-                proc.kill()
-                self.kills += 1
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            self.last_returncode = proc.returncode
-        if self._reader is not None:
-            self._reader.join(timeout=10)
-            self._reader = None
-        if proc is not None:
-            proc.stdout.close()
+        reader, self._reader = self._reader, None
+        home, self._home = self._home, None
         self._frames = None
-        if self._home is not None:
-            shutil.rmtree(self._home, ignore_errors=True)
-            self._home = None
+        # Each release is independent, including during a partially completed start.
+        if proc is not None:
+            with suppress(Exception):
+                if kill and proc.poll() is None:
+                    proc.kill()
+                    self.kills += 1
+            with suppress(Exception):
+                proc.stdin.close()
+            with suppress(Exception):
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                self.last_returncode = proc.returncode
+        with suppress(Exception):
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=10)
+        if proc is not None:
+            with suppress(Exception):
+                proc.stdout.close()
+        if home is not None:
+            with suppress(OSError):
+                shutil.rmtree(home, ignore_errors=True)
 
     def close(self) -> None:
         with self._lock:
             proc = self._proc
-            if proc is not None and proc.poll() is None:
-                try:
+            try:
+                if proc is not None and proc.poll() is None:
                     _write(proc.stdin, {"op": "exit"})
-                except (OSError, ValueError):
-                    pass
-                try:
                     proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            self._reap(kill=True)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                self._reap(kill=True)
 
     # -- one cell ---------------------------------------------------------------------------
 

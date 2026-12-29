@@ -37,6 +37,7 @@ the unused bound.
 from __future__ import annotations
 
 import dataclasses
+import heapq
 import math
 import threading
 import time
@@ -102,7 +103,7 @@ class _RevokedConnection:
 def _key(conn_id: object) -> bool:
     try:
         hash(conn_id)
-    except TypeError:
+    except (TypeError, ValueError):
         return False
     return True
 
@@ -121,6 +122,8 @@ class DeviceBook:
     _devices: dict[str, DeviceRecord] = field(default_factory=dict, init=False, repr=False)
     _connections: dict[Hashable, str] = field(default_factory=dict, init=False, repr=False)
     _revoked: dict[Hashable, _RevokedConnection] = field(default_factory=dict, init=False, repr=False)
+    _revoked_heap: list[tuple[float, int, Hashable]] = field(default_factory=list, init=False, repr=False)
+    _revoked_seq: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         keep = self.revoked_connection_keep_s
@@ -155,12 +158,41 @@ class DeviceBook:
         with self._lock:
             return self._accepted(device_id, scope)
 
+    def peek(self, device_id: object, scope: str) -> Admission:
+        """Check admission without renewing inactivity time."""
+        with self._lock:
+            decision, _, _ = self._admit(device_id, scope)
+            return decision
+
+    def connection_owner(self, conn_id: Hashable) -> str | None:
+        """Return the active device id owning ``conn_id``, or ``None`` if unknown or revoked."""
+        if not _key(conn_id):
+            return None
+        with self._lock:
+            if self._held(conn_id):
+                return None
+            return self._connections.get(conn_id)
+
+    def has_live_connections(self, device_id: object) -> bool:
+        """Whether ``device_id`` currently holds at least one tracked live connection."""
+        if type(device_id) is not str:
+            return False
+        with self._lock:
+            return any(owner == device_id for owner in self._connections.values())
+
+    def has_any_live_connections(self) -> bool:
+        """Whether any paired device currently holds a tracked live connection."""
+        with self._lock:
+            return bool(self._connections)
+
     def connect(self, device_id: object, conn_id: Hashable, *, scope: str = "read") -> Admission:
         """Admit a new live connection for ``scope`` and remember it, so that a revocation can name it."""
         if not _key(conn_id):
             return Admission(False, "connection_invalid")
         with self._lock:
             decision, record, now = self._admit(device_id, scope)
+            if now is not None and self._revoked_heap:
+                self._sweep_revoked(now)
             if decision.ok and record is not None and now is not None:
                 if conn_id in self._connections:
                     return Admission(False, "connection_exists")
@@ -170,7 +202,8 @@ class DeviceBook:
                 self._note(record, now)
             return decision
 
-    def check_connection(self, conn_id: Hashable, scope: str) -> Admission:
+    def check_connection(self, conn_id: Hashable, scope: str, *,
+                         expected_device_id: object | None = None) -> Admission:
         """A request on a live connection, decided against the device as it is now."""
         if not _key(conn_id):
             return Admission(False, "connection_invalid")
@@ -180,20 +213,30 @@ class DeviceBook:
             device_id = self._connections.get(conn_id)
             if device_id is None:
                 return Admission(False, "connection_unknown")
+            if expected_device_id is not None and device_id != expected_device_id:
+                return Admission(False, "connection_mismatch")
             return self._accepted(device_id, scope)
 
-    def disconnect(self, conn_id: Hashable) -> None:
+    def disconnect(self, conn_id: Hashable, *, expected_device_id: object | None = None) -> None:
         """The door closed ``conn_id``. A connection a revocation named is then kept as the setting says."""
         if not _key(conn_id):
             return
         with self._lock:
-            self._connections.pop(conn_id, None)
+            if expected_device_id is None or self._connections.get(conn_id) == expected_device_id:
+                self._connections.pop(conn_id, None)
             revoked = self._revoked.get(conn_id)
-            if revoked is not None and revoked.released_at is None:
-                if self.revoked_connection_keep_s == 0:
+            if (revoked is not None and revoked.released_at is None
+                    and (expected_device_id is None or revoked.device_id == expected_device_id)):
+                keep = self.revoked_connection_keep_s
+                if keep == 0:
                     del self._revoked[conn_id]
                 else:
-                    self._revoked[conn_id] = dataclasses.replace(revoked, released_at=self.clock())
+                    now = self.clock()
+                    self._revoked[conn_id] = dataclasses.replace(revoked, released_at=now)
+                    if keep is not None and math.isfinite(keep):
+                        self._revoked_seq += 1
+                        heapq.heappush(self._revoked_heap, (now + keep, self._revoked_seq, conn_id))
+                        self._sweep_revoked(now)
 
     def revoke(self, device_id: str) -> tuple[Hashable, ...]:
         """Revoke a device for good and return its live connections, which the caller must close."""
@@ -201,13 +244,26 @@ class DeviceBook:
             record = self._devices.get(device_id) if type(device_id) is str else None
             if record is None:
                 raise PairingRefused("device_unknown")
+            now = self.clock() if record.revoked_at is None else None
             if record.revoked_at is None:
-                self._devices[device_id] = dataclasses.replace(record, revoked_at=self.clock())
+                self._devices[device_id] = dataclasses.replace(record, revoked_at=now)
             closing = tuple(conn for conn, owner in self._connections.items() if owner == device_id)
             for conn in closing:
                 del self._connections[conn]
                 self._revoked[conn] = _RevokedConnection(device_id)
+            if now is not None:
+                self._sweep_revoked(now)
             return closing
+
+    def _sweep_revoked(self, now: float) -> None:
+        keep = self.revoked_connection_keep_s
+        if keep is None or not math.isfinite(keep):
+            return
+        while self._revoked_heap and self._revoked_heap[0][0] <= now:
+            _, _, cid = heapq.heappop(self._revoked_heap)
+            rec = self._revoked.get(cid)
+            if rec is not None and rec.released_at is not None and rec.released_at + keep <= now:
+                del self._revoked[cid]
 
     def list(self) -> list[dict]:
         with self._lock:
@@ -221,14 +277,20 @@ class DeviceBook:
         if revoked is None:
             return False
         keep = self.revoked_connection_keep_s
-        if revoked.released_at is None or keep is None or self.clock() < revoked.released_at + keep:
+        if revoked.released_at is None or keep is None:
+            return True
+        now = self.clock()
+        if now < revoked.released_at + keep:
             return True
         del self._revoked[conn_id]
+        self._sweep_revoked(now)
         return False
 
     def _accepted(self, device_id: object, scope: str) -> Admission:
         """Admit, and when the call is allowed remember it as the last accepted call."""
         decision, record, now = self._admit(device_id, scope)
+        if now is not None and self._revoked_heap:
+            self._sweep_revoked(now)
         if decision.ok and record is not None and now is not None:
             self._note(record, now)
         return decision

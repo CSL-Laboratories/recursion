@@ -261,24 +261,25 @@ class _Scratch(threading.local):
         self.iosb = _IO_STATUS_BLOCK()
         self.handle = wintypes.HANDLE()
         self.info = _BY_HANDLE_FILE_INFORMATION()
-        self.fid = _FILE_ID_INFO()
         self.dev = _FILE_FS_DEVICE_INFORMATION()
         self.sd_buf = ctypes.create_string_buffer(512)
         self.sd_len = ctypes.c_ulong(0)
         self.read_buf = ctypes.create_string_buffer(65536)
         self.read_n = wintypes.DWORD(0)
-        self.open_depth = 0
+        self.info_depth = self.read_depth = self.open_depth = 0
 
 
 _TLS = _Scratch()
 
 
 def _last_error(action: str, path: str | None = None) -> OSError:
-    return OSError(ctypes.get_last_error(), action, path)
+    err = ctypes.get_last_error()
+    return OSError(err, action, path, err)
 
 
 def _status_error(status: int, action: str) -> OSError:
-    return OSError(_ntdll.RtlNtStatusToDosError(status), f"{action} failed (NTSTATUS 0x{status:08X})")
+    err = _ntdll.RtlNtStatusToDosError(status)
+    return OSError(err, f"{action} failed (NTSTATUS 0x{status:08X})", None, err)
 
 
 def _sid_string(psid: object) -> str:
@@ -358,9 +359,9 @@ def _sd_to_sddl(sd: object) -> str:
         _kernel32.LocalFree(raw)
 
 
-def _release(handle: object) -> None:
-    if handle and handle != _INVALID:
-        _kernel32.CloseHandle(handle)
+def _release(handle: object, *, check: bool = False) -> None:
+    if handle and handle != _INVALID and not _kernel32.CloseHandle(handle) and check:
+        raise _last_error("CloseHandle")
 
 
 def _one_name(name: str) -> str:
@@ -489,8 +490,8 @@ class Api:
         if handle in (None, 0, _INVALID):
             err = ctypes.get_last_error()
             if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
-                raise FileNotFoundError(err, "drive root not found", path)
-            raise OSError(err, "CreateFileW failed", path)
+                raise FileNotFoundError(err, "drive root not found", path, err)
+            raise OSError(err, "CreateFileW failed", path, err)
         return handle
 
     def open_dir(self, parent: object, name: str) -> object | None:
@@ -566,15 +567,16 @@ class Api:
 
     def file_meta(self, handle: object) -> tuple[bool, bool, int, int, int]:
         """Return ``(is_dir, is_reparse, links, volume_serial, file_size)`` from one syscall."""
-        info = _TLS.info if _NATIVE_WIN32_DLLS else _BY_HANDLE_FILE_INFORMATION()
-        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise _last_error("GetFileInformationByHandle")
-        attrs = info.dwFileAttributes
-        return (
-            bool(attrs & FILE_ATTRIBUTE_DIRECTORY), bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
-            info.nNumberOfLinks, info.dwVolumeSerialNumber,
-            (info.nFileSizeHigh << 32) | info.nFileSizeLow,
-        )
+        use_tls = _NATIVE_WIN32_DLLS and _TLS.info_depth == 0
+        if use_tls: _TLS.info_depth += 1
+        try:
+            info = _TLS.info if use_tls else _BY_HANDLE_FILE_INFORMATION()
+            if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)): raise _last_error("GetFileInformationByHandle")
+            attrs = info.dwFileAttributes
+            return (bool(attrs & FILE_ATTRIBUTE_DIRECTORY), bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT),
+                    info.nNumberOfLinks, info.dwVolumeSerialNumber, (info.nFileSizeHigh << 32) | info.nFileSizeLow)
+        finally:
+            if use_tls: _TLS.info_depth -= 1
 
     def file_info(self, handle: object) -> tuple[bool, bool, int]:
         """Return ``(is_dir, is_reparse, links)`` from one ``GetFileInformationByHandle`` syscall."""
@@ -583,10 +585,7 @@ class Api:
 
     def file_info_with_id(self, handle: object) -> tuple[bool, bool, int, tuple[int, int]]:
         """Return ``(is_dir, is_reparse, links, (st_dev, st_ino))`` matching ``os.fstat`` identity."""
-        if _NATIVE_WIN32_DLLS:
-            info, fid = _TLS.info, _TLS.fid
-        else:
-            info, fid = _BY_HANDLE_FILE_INFORMATION(), _FILE_ID_INFO()
+        info, fid = _BY_HANDLE_FILE_INFORMATION(), _FILE_ID_INFO()
         if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise _last_error("GetFileInformationByHandle")
         attrs = info.dwFileAttributes
@@ -635,43 +634,36 @@ class Api:
             raise Win32Refused("file_too_large")
         limit = max_bytes + 1
         chunk_cap = min(limit, 65536)
-        if _NATIVE_WIN32_DLLS:
-            buf, read = _TLS.read_buf, _TLS.read_n
-        else:
-            buf, read = ctypes.create_string_buffer(chunk_cap), wintypes.DWORD(0)
-        if regular_file and limit <= 65536:
-            if not _kernel32.ReadFile(handle, buf, limit, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = read.value
-            if got > max_bytes and strict_limit:
-                raise Win32Refused("file_too_large")
-            return buf[:got]
-        if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
-            buf_len = min(limit, len(buf), max(hint_size + 1, 64))
-            if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = read.value
-            if got <= hint_size and got < buf_len:
+        use_tls = _NATIVE_WIN32_DLLS and _TLS.read_depth == 0
+        if use_tls: _TLS.read_depth += 1
+        try:
+            buf, read = (_TLS.read_buf, _TLS.read_n) if use_tls else (ctypes.create_string_buffer(chunk_cap), wintypes.DWORD(0))
+            if regular_file and limit <= 65536:
+                if not _kernel32.ReadFile(handle, buf, limit, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = read.value
+                if got > max_bytes and strict_limit: raise Win32Refused("file_too_large")
                 return buf[:got]
-            if got > max_bytes:
-                if strict_limit:
-                    raise Win32Refused("file_too_large")
-                return buf[:limit]
-            chunks, total = [buf[:got]], got
-        else:
-            chunks, total = [], 0
-        while total < limit:
-            want = min(chunk_cap, limit - total)
-            if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None):
-                raise _last_error("ReadFile")
-            got = int(read.value)
-            if got == 0:
-                break
-            chunks.append(buf[:got])
-            total += got
-            if total > max_bytes and strict_limit:
-                raise Win32Refused("file_too_large")
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
+                buf_len = min(limit, len(buf), max(hint_size + 1, 64))
+                if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = read.value
+                if got <= hint_size and got < buf_len: return buf[:got]
+                if got > max_bytes:
+                    if strict_limit: raise Win32Refused("file_too_large")
+                    return buf[:limit]
+                chunks, total = [buf[:got]], got
+            else:
+                chunks, total = [], 0
+            while total < limit:
+                want = min(chunk_cap, limit - total)
+                if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None): raise _last_error("ReadFile")
+                got = int(read.value)
+                if got == 0: break
+                chunks.append(buf[:got]); total += got
+                if total > max_bytes and strict_limit: raise Win32Refused("file_too_large")
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        finally:
+            if use_tls: _TLS.read_depth -= 1
 
     def read_security_cached(self, handle: object) -> tuple[str, str]:
         """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""
@@ -697,7 +689,7 @@ class Api:
                 err = ctypes.get_last_error()
                 if err == ERROR_LOCK_VIOLATION:
                     raise SharingViolation(err, "the daemon lock is held")
-                raise OSError(err, "LockFileEx failed")
+                raise OSError(err, "LockFileEx failed", None, err)
             self._locked.add(held)
         except BaseException:
             _release(held)
@@ -705,11 +697,17 @@ class Api:
         return held
 
     def release_handle(self, handle: object) -> None:
-        if handle in self._locked:
-            self._locked.discard(handle)
-            overlapped = _OVERLAPPED()
-            _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
-        _release(handle)
+        locked = handle in self._locked
+        unlock_err: OSError | None = None
+        try:
+            if locked:
+                self._locked.discard(handle)
+                if not _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(_OVERLAPPED())):
+                    unlock_err = _last_error("UnlockFileEx")
+        finally:
+            _release(handle, check=locked and unlock_err is None)
+        if unlock_err is not None:
+            raise unlock_err
 
     def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
@@ -752,7 +750,7 @@ class Api:
             ctypes.byref(owner), None, None, None, ctypes.byref(sd),
         )
         if err:
-            raise OSError(err, "GetSecurityInfo failed")
+            raise OSError(err, "GetSecurityInfo failed", None, err)
         try:
             raw: bytes | None = None
             if _NATIVE_ADVAPI32 and sd.value:
@@ -791,6 +789,6 @@ class Api:
                 None, None, dacl, None,
             )
             if err:
-                raise OSError(err, "SetSecurityInfo failed")
+                raise OSError(err, "SetSecurityInfo failed", None, err)
         finally:
             _kernel32.LocalFree(sd)

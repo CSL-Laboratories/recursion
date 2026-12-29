@@ -77,6 +77,8 @@ def _refuse_repository_shape(path: Path, repo: dict) -> None:
     for key in ("path", "branch"):
         if not _nonempty_str(repo.get(key)):
             raise HarvestError(f"{path}: repository {name!r}: {key} must be a non-empty string")
+    if repo["branch"].startswith("-") or ".." in repo["branch"]:
+        raise HarvestError(f"{path}: repository {name!r}: branch must name one revision")
     globs = repo.get("test_globs")
     if not isinstance(globs, list) or not globs or not all(_nonempty_str(item) for item in globs):
         raise HarvestError(
@@ -220,7 +222,7 @@ def candidate_commits(repo: Path, branch: str, not_before: str) -> list:
     it left eligible commits out. (``--since-as-filter`` filters too, but only from git 2.37; this needs
     no particular git.)"""
     since = int(datetime.strptime(not_before, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
-    out = _git(repo, "rev-list", "--first-parent", "--reverse", "--timestamp", branch)
+    out = _git(repo, "rev-list", "--first-parent", "--reverse", "--timestamp", branch, "--")
     commits = []
     for line in out.decode().splitlines():
         stamp, sha = line.split()
@@ -231,7 +233,7 @@ def candidate_commits(repo: Path, branch: str, not_before: str) -> list:
 
 def tree_files(repo: Path, commit: str) -> dict:
     """path -> (bytes, mode) for every blob of the commit's tree. Submodules and symlinks refuse."""
-    listing = _git(repo, "ls-tree", "-r", "-z", "--full-tree", commit)
+    listing = _git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--")
     entries = []
     for item in listing.split(b"\0"):
         if not item:
@@ -272,7 +274,8 @@ def _cat_blobs(repo: Path, shas: list) -> dict:
 
 
 def changed(repo: Path, parent: str, commit: str) -> list:
-    out = _git(repo, "diff", "--no-renames", "--name-status", "-z", parent, commit)
+    out = _git(repo, "diff", "--no-renames", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
+               parent, commit, "--")
     parts = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
     return [(parts[i], parts[i + 1]) for i in range(0, len(parts), 2)]
 
@@ -280,7 +283,7 @@ def changed(repo: Path, parent: str, commit: str) -> list:
 def build_candidate(repo_cfg: dict, commit: str, issues: dict) -> tuple:
     """(task folder contents, None) or (None, reason)."""
     repo = Path(repo_cfg["path"])
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").decode().split()
     if len(parents) < 2:
         return None, "root commit"
     parent = parents[1]
@@ -306,8 +309,8 @@ def build_candidate(repo_cfg: dict, commit: str, issues: dict) -> tuple:
     modes = {p: "100755" for p in [*hidden, *(q for q, d in solution.items() if d is not None)]
              if after[p][1] == 0o755}
     commit_tree = _git(repo, "rev-parse", f"{commit}^{{tree}}").decode().strip()
-    message = _git(repo, "log", "-1", "--format=%B", commit).decode("utf-8", "replace")
-    created = _git(repo, "log", "-1", "--format=%cI", commit).decode().strip()
+    message = _git(repo, "log", "-1", "--no-show-signature", "--format=%B", commit, "--").decode("utf-8", "replace")
+    created = _git(repo, "log", "-1", "--no-show-signature", "--format=%cI", commit, "--").decode().strip()
     task_id = "h-" + hashlib.sha256(f"{repo_cfg['name']}:{commit}".encode()).hexdigest()[:12]
     meta = {
         "id": task_id,
@@ -346,8 +349,12 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
             max_per_repo: int | None = None, reruns: int = 2, issues_path: Path | None = None,
             tmp_base: Path = scratch_mod.DEFAULT_TMP_BASE, xdg_base: Path = scratch_mod.DEFAULT_XDG_BASE,
             log=print) -> dict:
-    if not DATE.match(not_before):
+    if not DATE.fullmatch(not_before):
         raise HarvestError("--not-before is a date, YYYY-MM-DD")
+    try:
+        datetime.strptime(not_before, "%Y-%m-%d")
+    except ValueError:
+        raise HarvestError("--not-before must be a valid calendar date") from None
     if not task_mod.TASK_ID.match(suite_id):
         raise HarvestError(f"bad suite id {suite_id!r}")
     # What would be refused for every candidate alike is the caller's, so it ends the run here, before
@@ -373,7 +380,8 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
     entries, rejects, heads = [], [], []
     for repo_cfg in repos:
         repo = Path(repo_cfg["path"])
-        head = _git(repo, "rev-parse", repo_cfg["branch"]).decode().strip()
+        head = _git(repo, "rev-parse", "--verify", "--end-of-options",
+                    repo_cfg["branch"] + "^{commit}").decode().strip()
         heads.append({"name": repo_cfg["name"], "branch": repo_cfg["branch"], "head": head})
         kept = 0
         for commit in candidate_commits(repo, head, not_before):

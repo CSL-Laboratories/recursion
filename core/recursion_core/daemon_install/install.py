@@ -602,25 +602,22 @@ def _lock_profile(paths: Owned, held: contextlib.ExitStack) -> str:
         fd = os.open(paths.home, _FOLDER_OPEN | getattr(os, "O_NONBLOCK", 0))  # the resolved home, never a link
     except OSError as exc:
         return _UNLOCKED.format(home=_shown(paths.home), why=errno.errorcode.get(exc.errno, str(exc.errno)))
+    owned = [fd]
+    held.callback(lambda: owned and os.close(owned.pop()))
     deadline = None if INSTALL_LOCK_WAIT is None else time.monotonic() + INSTALL_LOCK_WAIT
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if deadline is not None and time.monotonic() >= deadline:
-                os.close(fd)
                 raise InstallRefused("install_running", _RUNNING.format(home=_shown(paths.home))) from None
-            try:
-                time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
-                                                                                    deadline - time.monotonic())))
-            except BaseException:  # an interrupt while it waits (Ctrl+C) gives the folder back, as a refusal does
-                os.close(fd)
-                raise
+            time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
+                                                                                deadline - time.monotonic())))
             continue
         except OSError as exc:
-            os.close(fd)
+            if owned:
+                os.close(owned.pop())
             return _UNLOCKED.format(home=_shown(paths.home), why=errno.errorcode.get(exc.errno, str(exc.errno)))
-        held.callback(os.close, fd)  # closing the folder lets the lock go, after everything else the step holds
         return ""
 
 
@@ -660,6 +657,18 @@ _PUBLISHED = (" The unit at {unit} was put in place before this failure, so this
 _KEY_MOVED = (" The authority key this run made at {path} was moved or replaced while the command ran, so this run "
               "could not remove it: what is at {path} now is left as it is, and the key moved away is not bound to a "
               "ledger; remove it wherever it was moved, then run the command again.")
+
+
+def _remove_entry(fd: int, name: str, mine: tuple[int, int] | None) -> None:
+    """Remove ``name`` in the opened folder ``fd`` while it is ``mine`` (or before identity was read)."""
+
+    with contextlib.suppress(OSError):
+        if mine is None:
+            os.unlink(name, dir_fd=fd)
+        else:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (info.st_dev, info.st_ino) == mine:
+                os.unlink(name, dir_fd=fd)
 
 
 def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
@@ -974,14 +983,24 @@ class _Run:
             while view:
                 view = view[os.write(out, view):]
             os.fsync(out)
+            recorded = False
             try:
-                os.link(part, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
-                raise InstallRefused(f"{prefix}_exists", f"{path}: {name}") from None
-            except OSError as exc:
-                raise InstallRefused("store_not_created", f"{path}: cannot link the new store: {type(exc).__name__}: "
-                                     f"{exc}") from None
-            self.made.append(("file", fd, name, mine, path))
+                try:
+                    os.link(part, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    raise InstallRefused(f"{prefix}_exists", f"{path}: {name}") from None
+                except OSError as exc:
+                    raise InstallRefused("store_not_created", f"{path}: cannot link the new store: {type(exc).__name__}: "
+                                         f"{exc}") from None
+                self.made.append(("file", fd, name, mine, path))
+                recorded = True
+            except BaseException:
+                if not recorded:
+                    with contextlib.suppress(OSError):
+                        now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if (now.st_dev, now.st_ino) == mine:
+                            self.made.append(("file", fd, name, mine, path))
+                raise
             os.fsync(fd)
         except OSError as exc:
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
@@ -989,9 +1008,7 @@ class _Run:
             if info is None:
                 with contextlib.suppress(OSError):
                     info = os.stat(out)
-            with contextlib.suppress(OSError):
-                if info is None or os.path.samestat(info, os.stat(part, dir_fd=fd, follow_symlinks=False)):
-                    os.unlink(part, dir_fd=fd)
+            _remove_entry(fd, part, None if info is None else (info.st_dev, info.st_ino))
         self.proven(path, fd, name, mine)
         _open_store(path, magic, check_only=True)  # the store and the folders above it, by the stores' own rules
         self.stores.append((path, fd, name, mine))
@@ -1105,10 +1122,22 @@ class _Run:
         """Remove what this step made, newest first; the paths it could not remove."""
 
         left = []
+        ledger_kept = False
         for what, fd, name, mine, path in reversed(self.made):
             if what == "file":  # proven to be the very file made at the moment it is removed
-                _, kept = self._remove_file(fd, name, mine, os.path.dirname(path))
+                folder = os.path.dirname(path)
+                _, kept = self._remove_file(fd, name, mine, folder)
                 left += kept
+                if kept and name == LEDGER_FILE and kept[0] == os.path.join(folder, name):
+                    try:
+                        cur = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        ledger_kept = True
+                    else:
+                        if (cur.st_dev, cur.st_ino) == mine:
+                            ledger_kept = True
                 continue
             try:
                 info = os.stat(name, dir_fd=fd if fd >= 0 else None, follow_symlinks=False)
@@ -1126,14 +1155,18 @@ class _Run:
             except OSError:
                 left.append(path)
         if self.pem is not None:  # the key made now, with the ledger made for it (removed above, newest first)
-            removed, kept = self._key_by_path()
-            left += kept
-            for fd in self.key_dirs:
-                found, kept = self._key_in(fd)
-                removed = removed or found
-                left += [where for where in kept if where not in left]
-            if self.key_written and not removed:
-                self.notes.append(_KEY_MOVED.format(path=_shown(self.key_path)))
+            if ledger_kept:
+                if self.key_path and self.key_path not in left:
+                    left.append(self.key_path)
+            else:
+                removed, kept = self._key_by_path()
+                left += kept
+                for fd in self.key_dirs:
+                    found, kept = self._key_in(fd)
+                    removed = removed or found
+                    left += [where for where in kept if where not in left]
+                if self.key_written and not removed:
+                    self.notes.append(_KEY_MOVED.format(path=_shown(self.key_path)))
         return left
 
     def undone(self, exc: BaseException) -> BaseException:
@@ -1592,6 +1625,7 @@ def install(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
                 run.made_at(paths.homes)
             check_private_dir(paths.state_root, paths.homes, required=True)  # as made, or as another caller made it
             if present:
+                _fsync_dir(paths.unit_dir)
                 still_holds(paths.unit, read)  # the bytes read, first: an in-place rewrite shows here
                 still_names(paths.unit, info)  # last: the path still names the file that was read
             else:
@@ -1668,7 +1702,9 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
             # after it was judged above (``state_elsewhere``) is refused, never written over.
             still_holds(paths.unit, read)
             still_names(paths.unit, info)
-            if not current:
+            if current:
+                _fsync_dir(paths.unit_dir)
+            else:
                 replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append)
         except BaseException as exc:
             if published:  # the new unit replaced the old: what it needs stays with it

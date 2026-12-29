@@ -37,16 +37,19 @@ _SUCCESS_FINISH_REASONS = frozenset({"", "stop", "end_turn", "tool_calls", "tool
 _TOOL_FINISH_REASONS = frozenset({"tool_calls", "tool_use", "function_call"})
 ToolExecutor = Callable[..., Any]
 
+class _DeltaError(Exception): pass
+
 
 _ALIASES = {"cg", "pcp", "sp", "u"}
 _EXPORTS = {
     module_name: source for source, names in (
         ("recursion_core.child_env.egress_broker", "AuthProvider DEFAULT_POLICY EgressBroker EgressPolicy EgressRefused bearer_auth_provider"),
         (".._mcp_inject", "DirectLoopMcpBridge build_direct_loop_mcp_bridge resolve_direct_loop_mcp"),
-        ("._loop_helpers", "CombinedCancel TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas "
-                           "combine_cancel compact_history_records openai_messages openai_tools run_tool_cancellable"),
-        (".local_uds", "DEFAULT_LIMITS LocalUdsClient StreamCancelled StreamHttpError StreamLimitExceeded "
+        ("._loop_helpers", "CombinedCancel ToolCallAccumulator TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas "
+                           "combine_cancel compact_history_records openai_messages openai_tools run_tool_cancellable tool_arguments tool_output"),
+        (".local_uds", "DEFAULT_LIMITS LocalUdsClient StreamError StreamCancelled StreamHttpError StreamLimitExceeded "
                        "StreamLimits StreamProtocolError StreamTimeout ToolCallDelta resolve_local_profile"),
+        ("copy", "deepcopy"),
         ("datetime", "datetime timezone"),
     ) for module_name in names.split()
 }
@@ -169,9 +172,11 @@ def _cached_head_and_tools(
     key = (system_prompt, rules, settings, id(tools_ref))
     with _HEAD_CACHE_LOCK:
         hit = _HEAD_CACHE.get(key)
-        if hit is not None and hit[0] is tools_ref:
+        if hit is not None and _rt.pcp._unchanged(tools_ref, hit[0]):
             _HEAD_CACHE.move_to_end(key)
             return hit[1], hit[2], hit[3]
+    # An MCP bridge can share its mutable definitions across sessions.
+    tools_ref = _rt.deepcopy(tools_ref)
     blocks: list[tuple[str, Any]] = [("system", system_prompt)]
     blocks.extend(("tool", dict(tool)) for tool in tools_ref)
     blocks.extend(("policy", rule) for rule in rules)
@@ -209,7 +214,7 @@ class DirectLoopSession:
         self._client = client if client is not None else _rt.LocalUdsClient(
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
-        self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools) if cfg.tools else ()
+        self._tools = tuple(_rt.deepcopy(dict(tool)) for tool in cfg.tools) if cfg.tools else ()
         self._openai_tools_cache: list[dict[str, Any]] | None = None
         self._openai_tools_json: bytes | None = None
         self._tool_blocks_cache: tuple[tuple[str, dict[str, Any]], ...] | None = None
@@ -219,6 +224,7 @@ class DirectLoopSession:
         self._compactor = _rt.cg.CompactionController(self._profile, cfg.watermarks, capacity_tokens=cfg.capacity_tokens)
         self._display = _rt.cg.DisplaySyncState(stream_id)
         self._history: list[dict[str, Any]] = []
+        self._history_cache = _rt.pcp.HistoryCache()
         self._last_prompt: _rt.sp.Prompt | None = None
         self._last_turn_at: float | None = None
         self._turn_counter = self._display_rev = 0
@@ -232,7 +238,7 @@ class DirectLoopSession:
     def _attach_mcp_bridge(self, bridge: _rt.DirectLoopMcpBridge) -> None:
         self._mcp_bridge = bridge
         if not self._tools and self._tool_executor is None:
-            self._tools = bridge.tools
+            self._tools = bridge.tools if self._config.facts is None else _rt.deepcopy(bridge.tools)
             self._tool_executor = bridge.tool_executor
             self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
             return
@@ -251,7 +257,7 @@ class DirectLoopSession:
                 provider_names.add(name)
                 merged[name] = entry
             if provider_names:
-                self._tools = tuple(merged.values())
+                self._tools = _rt.deepcopy(tuple(merged.values()))
                 self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
             prev = self._tool_executor
             owned = frozenset(provider_names)
@@ -270,7 +276,7 @@ class DirectLoopSession:
 
     @property
     def tools(self) -> tuple[dict[str, Any], ...]:
-        with self._lock: return tuple(dict(item) for item in self._tools)
+        with self._lock: return _rt.deepcopy(self._tools)
     @property
     def mcp_bridge(self) -> _rt.DirectLoopMcpBridge | None: return self._mcp_bridge
     @property
@@ -283,7 +289,7 @@ class DirectLoopSession:
     def display_sync(self) -> _rt.cg.DisplaySyncState: return self._display
     @property
     def history(self) -> tuple[dict[str, Any], ...]:
-        with self._lock: return tuple(dict(item) for item in self._history)
+        with self._lock: return _rt.deepcopy(tuple(self._history))
 
     def close(self) -> None:
         if self._owns_broker:
@@ -297,18 +303,14 @@ class DirectLoopSession:
         return (*ledger.render_pinned_block(), *self._config.rules) if ledger is not None else self._config.rules
 
     def _tool_blocks(self) -> tuple[tuple[str, dict[str, Any]], ...]:
-        cached = self._tool_blocks_cache
-        if cached is None:
-            cached = tuple(("tool", dict(tool)) for tool in self._tools)
-            self._tool_blocks_cache = cached
-        return cached
+        if self._tool_blocks_cache is None:
+            self._tool_blocks_cache = tuple(("tool", dict(tool)) for tool in self._tools)
+        return self._tool_blocks_cache
 
     def _cached_openai_tools(self) -> list[dict[str, Any]]:
-        cached = self._openai_tools_cache
-        if cached is None:
-            cached = _rt.openai_tools(self._tools)
-            self._openai_tools_cache = cached
-        return cached
+        if self._openai_tools_cache is None:
+            self._openai_tools_cache = _rt.openai_tools(self._tools)
+        return _rt.deepcopy(self._openai_tools_cache)
 
     def _build_blocks(self, history: Sequence[Mapping[str, Any]], turn_prompt: str,
                       *, turn_index: int, now_rfc3339: str) -> list[tuple[str, Any]]:
@@ -326,10 +328,8 @@ class DirectLoopSession:
             return None
         if self._tools and (self._mcp_bridge is None or self._tools is not self._mcp_bridge.tools):
             return None
-        head, oa_tools, tools_json = _cached_head_and_tools(sys_prompt, rules, self._plan_settings, self._tools)
-        if self._openai_tools_cache is None:
-            self._openai_tools_cache = list(oa_tools)
-            self._openai_tools_json = tools_json or None
+        head, _, tools_json = _cached_head_and_tools(sys_prompt, rules, self._plan_settings, self._tools)
+        self._openai_tools_json = tools_json or None
         return head
 
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
@@ -341,12 +341,13 @@ class DirectLoopSession:
         stamp = _rfc3339_utc(now_wall)
         rules = self._pinned_rules()
         head = self._fast_compiled_head(rules)
+        if head is None: self._history_cache.reset()
         tail_blocks = (("clock", stamp), ("counter", ("turn", self._turn_counter)), ("turn", turn_prompt))
 
         def _make_plan(hist: Sequence[Mapping[str, Any]]) -> _rt.pcp.RequestPlan:
             if head is not None:
                 return _rt.pcp.plan_request_with_head(
-                    self._profile, head, hist, tail_blocks, headers=outbound_headers, settings=self._plan_settings,
+                    self._profile, head, hist, tail_blocks, headers=outbound_headers, history_cache=self._history_cache,
                 )
             blocks = self._build_blocks(hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
             return _rt.pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
@@ -397,7 +398,8 @@ class DirectLoopSession:
         else:
             self._display_rev += 1
             self._display.commit_turn(self._display_rev, transition.after_tokens)
-        reused_bytes = self._ledger.observe_with_head(plan, head) if head is not None else self._ledger.observe(plan)
+        reused_bytes = (self._ledger.observe_with_head(plan, head, history_cache=self._history_cache)
+                        if head is not None else self._ledger.observe(plan))
         self._last_prompt, self._last_turn_at = plan.prompt, now_mono
         events.append(c.event("cache_plan", f"{ENGINE}.prompt_cache_plan", {
             "profile_id": plan.profile_id, "head_sha256": plan.head_sha256[:16],
@@ -419,13 +421,7 @@ class DirectLoopSession:
             if self._clock() >= deadline_at:
                 raise _rt.StreamTimeout("deadline exceeded before tool call")
             name, call_id = str(call.get("name", "")), str(call.get("id", f"call_{idx}"))
-            raw_args = str(call.get("arguments", "{}"))
-            try:
-                parsed = json.loads(raw_args) if raw_args.strip() else {}
-                if not isinstance(parsed, Mapping):
-                    parsed = {"value": parsed}
-            except ValueError:
-                parsed = None
+            parsed = _rt.tool_arguments(str(call.get("arguments", "{}")))
             if parsed is None:
                 output: Any = {"error": "invalid_tool_arguments"}
             elif self._tool_executor is None:
@@ -438,7 +434,7 @@ class DirectLoopSession:
                 )
             if cancel_event is not None and cancel_event.is_set():
                 raise _rt.StreamCancelled("cancelled after tool call")
-            text_out = output if isinstance(output, str) else json.dumps(output, sort_keys=True, separators=(",", ":"))
+            text_out = _rt.tool_output(output)
             pending_events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
             raw_results.append((idx, {"role": "tool", "tool_call_id": call_id, "name": name, "content": text_out}))
         events.extend(pending_events)
@@ -466,12 +462,9 @@ class DirectLoopSession:
                 return c.result(request_id, code, text="".join(text_parts) if include_text else "",
                                 events=events, detail=detail)
 
-            outbound_headers = {
-                "accept": "text/event-stream", "content-type": "application/json",
-                "user-agent": f"{self._plan_settings.client_name}/1.0",
-            }
-            for k, v in (headers.items() if isinstance(headers, Mapping) else headers):
-                outbound_headers[k] = v
+            outbound_headers = {"accept": "text/event-stream", "content-type": "application/json",
+                                "user-agent": f"{self._plan_settings.client_name}/1.0"}
+            outbound_headers.update(headers)
             for round_idx in range(self._config.max_turns):
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
@@ -490,13 +483,9 @@ class DirectLoopSession:
                 messages = _rt.openai_messages(self._config.system_prompt, self._pinned_rules(),
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
-                if self._tools:
-                    if self._openai_tools_json is not None:
-                        payload["tools"] = self._openai_tools_json
-                    else:
-                        payload["tools"] = self._cached_openai_tools()
+                if self._tools: payload["tools"] = self._openai_tools_json or self._cached_openai_tools()
                 round_text: list[str] = []
-                tool_deltas: list[_rt.ToolCallDelta] = []
+                tool_deltas = _rt.ToolCallAccumulator()
                 round_finish_reason: str | None = None
                 round_usage: dict[str, int] = {}
                 try:
@@ -508,13 +497,21 @@ class DirectLoopSession:
                         )
                         with contextlib.closing(stream):
                             for chunk in stream:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise _rt.StreamCancelled()
                                 if chunk.kind == "text_delta" and chunk.text:
                                     round_text.append(chunk.text)
-                                    text_parts.append(chunk.text)
                                     if on_delta is not None:
-                                        on_delta(chunk.text)
+                                        try:
+                                            on_delta(chunk.text)
+                                        except (_rt.EgressRefused, _rt.StreamError, OSError):
+                                            raise
+                                        except Exception as exc:
+                                            raise _DeltaError from exc
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        raise _rt.StreamCancelled()
                                 elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
-                                    tool_deltas.append(chunk.tool_call)
+                                    tool_deltas.add(chunk.tool_call)
                                 elif chunk.kind == "usage" and chunk.usage is not None:
                                     for key in _rt.u.COUNTS:
                                         val = _rt.u.whole(chunk.usage.get(key))
@@ -523,6 +520,9 @@ class DirectLoopSession:
                                 elif chunk.kind == "done":
                                     round_finish_reason = chunk.finish_reason
                     finally:
+                        assistant_text = "".join(round_text)
+                        del round_text
+                        if assistant_text: text_parts.append(assistant_text)
                         usage_acc.record_round(round_usage)
                 except _rt.EgressRefused as exc:
                     return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
@@ -539,20 +539,20 @@ class DirectLoopSession:
                 except _rt.StreamHttpError as exc:
                     usage_acc.emit_turn(events)
                     return self._http_error_result(request_id, exc, text_parts, events)
-                except OSError as exc:
+                except (OSError, _DeltaError) as exc:
                     if cancel_event is not None and cancel_event.is_set():
                         return _finish(c.ENGINE_EXITED, detail="cancelled")
-                    return _finish(c.ENGINE_ERROR, detail=f"engine io: {type(exc).__name__}")
+                    detail = "delta callback failed" if isinstance(exc, _DeltaError) else f"engine io: {type(exc).__name__}"
+                    return _finish(c.ENGINE_ERROR, detail=detail)
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
-                calls = _rt.accumulate_tool_deltas(tool_deltas)
+                calls = tool_deltas.calls()
                 norm_reason = (round_finish_reason or "").strip().lower()
                 if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
                     safe_reason = "".join(
                         ch for ch in (round_finish_reason or "").strip() if 32 < ord(ch) < 127
                     )[:64] or "missing_tool_calls"
                     return _finish(c.ENGINE_ERROR, detail=f"incomplete stream: finish_reason={safe_reason}")
-                assistant_text = "".join(round_text)
                 if calls:
                     usage_acc.emit_call(events)
                     wire_calls = [

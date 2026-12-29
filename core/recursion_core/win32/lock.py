@@ -23,6 +23,8 @@ cancellation after the open releases every handle taken.
 """
 from __future__ import annotations
 
+import threading
+
 from recursion_core.win32.paths import (
     SharingViolation,
     Win32Refused,
@@ -40,6 +42,7 @@ LOCK_NAME = "recursion-daemon.lock"
 class UserLock:
     def __init__(self, api: object) -> None:
         self._api = api
+        self._lock = threading.Lock()
         self._real: object | None = None   # the backend that took the lock; release gives it back there
         self._handle: object | None = None
         self.path: str | None = None
@@ -48,16 +51,27 @@ class UserLock:
         self.state_repaired: bool = False
 
     def acquire(self) -> UserLock:
-        if self._handle is not None:
-            raise Win32Refused("already_running")
-        real = backend(self._api)
-        state, folder, _dir_sid, state_repaired = open_state_dir_checked(real)
-        return self.acquire_in_state_dir(real, state, folder, state_repaired=state_repaired)
+        with self._lock:
+            if self._handle is not None:
+                raise Win32Refused("already_running")
+            real = backend(self._api)
+            state, folder, _dir_sid, state_repaired = open_state_dir_checked(real)
+            return self._acquire_in_state_dir(real, state, folder, state_repaired)
 
     def acquire_in_state_dir(
         self, real: object, state: str, folder: object, *, state_repaired: bool = False,
     ) -> UserLock:
         """Take the lock inside an already-verified ``folder`` handle (always releases ``folder``)."""
+        handed_off = False
+        try:
+            with self._lock:
+                handed_off = True
+                return self._acquire_in_state_dir(real, state, folder, state_repaired)
+        finally:
+            if not handed_off:
+                real.release_handle(folder)
+
+    def _acquire_in_state_dir(self, real: object, state: str, folder: object, state_repaired: bool) -> UserLock:
         if self._handle is not None:
             real.release_handle(folder)
             raise Win32Refused("already_running")
@@ -96,13 +110,19 @@ class UserLock:
             self._handle, self._real, held = held, real, None
             return self
         finally:
-            if held is not None:
-                real.release_handle(held)
-            if opened is not None:
-                real.release_handle(opened)
+            try:
+                if held is not None:
+                    real.release_handle(held)
+            finally:
+                if opened is not None:
+                    real.release_handle(opened)
 
     def verify_held(self) -> None:
         """Re-verify owner, link count, local volume, and protected DACL on the live held handle."""
+        with self._lock:
+            self._verify_held()
+
+    def _verify_held(self) -> None:
         handle, real, sid = self._handle, self._real, self.owner
         if handle is None or real is None or not sid:
             raise Win32Refused("already_running")
@@ -121,10 +141,11 @@ class UserLock:
         check_owned(real, handle, sid, sddl, seen=seen)
 
     def release(self) -> None:
-        handle, real = self._handle, self._real
-        self._handle = self._real = None
-        if handle is not None:
-            real.release_handle(handle)
+        with self._lock:
+            handle, real = self._handle, self._real
+            self._handle = self._real = None
+            if handle is not None:
+                real.release_handle(handle)
 
     def __enter__(self) -> UserLock:
         return self.acquire()

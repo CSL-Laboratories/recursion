@@ -1422,12 +1422,7 @@ def _blocked_store_state(config: Path, store: Path) -> str:
 
 
 def _create_first_store(path: Path) -> None:
-    """Create ``path`` for a first install, or refuse and leave the file absent.
-
-    The checks and the modes are the ones ``ensure_revocation_store`` applies
-    before it calls ``create_revocation_store``: the directory is 0700 and
-    writable, and the file is the public create at 0600.
-    """
+    """Publish a checked 0600 store in a private directory only after initialization succeeds."""
     import sqlite3
 
     directory = path.parent
@@ -1444,8 +1439,11 @@ def _create_first_store(path: Path) -> None:
             raise InstallRefused("revocation_store_invalid")
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
             raise InstallRefused("revocation_store_invalid")
-        from recursion_core.plugin_security import create_revocation_store
-        create_revocation_store(str(path))
+        from .stores import create_revocation_store
+        try:
+            create_revocation_store(str(path))
+        except Refused as exc:
+            raise InstallRefused(exc.code, detail=exc.detail) from None
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             os.fchmod(fd, 0o600)

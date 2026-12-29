@@ -241,7 +241,7 @@ class DaemonSessionsBridge:
         if has_early and run_id is not None and (stop_info is None or stop_info.get("code") not in ("stopped", "pending")):
             if self._run_daemon_is_terminal(run_id):
                 with self._lock:
-                    if self._run_states.get(run_id) != "stopped":
+                    if self._run_states.get(run_id) not in ("stopped", "stop_pending"):
                         self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
                         out["_early_result"] = early_result
         return out
@@ -616,7 +616,7 @@ class DaemonSessionsBridge:
             return
         with self._lock:
             entry = self._managed_runs.get(run_id)
-            if entry is not None and (entry[0] != "subagent" or self._run_states.get(run_id) == "stopped"):
+            if entry is not None and (entry[0] != "subagent" or self._run_states.get(run_id) in ("stopped", "stop_pending")):
                 return
         payload, normalized = (self._normalize_result_payload(result), True) if entry is None else (result, False)
         if entry is None:
@@ -627,7 +627,7 @@ class DaemonSessionsBridge:
                         self._early_results.pop(next(iter(self._early_results)))
                     self._early_results[run_id] = payload
                     return
-                if entry[0] != "subagent" or self._run_states.get(run_id) == "stopped":
+                if entry[0] != "subagent" or self._run_states.get(run_id) in ("stopped", "stop_pending"):
                     return
         target_id = entry[1]
         sub = self.orchestrator.store.get_subagent(target_id)
@@ -638,12 +638,14 @@ class DaemonSessionsBridge:
         if not normalized:
             payload = self._normalize_result_payload(result)
         with self._lock:
-            if self._run_states.get(run_id) == "stopped":
+            if self._run_states.get(run_id) in ("stopped", "stop_pending"):
                 return
             self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
         terminal, res_val, err_val = _subagent_outcome_for_run(self._build_result_run_view(run_id, payload, normalized=True))
         if terminal is not None:
-            self.orchestrator.store.complete_subagent(target_id, status=terminal, result=res_val, error=err_val)
+            self.orchestrator.store.complete_subagent(
+                target_id, status=terminal, result=res_val, error=err_val, allow_from_stopping=(terminal != "completed"),
+            )
 
     def _apply_stop_code(self, run_id: str, code: str) -> None:
         with self._lock:
@@ -656,15 +658,11 @@ class DaemonSessionsBridge:
             if code in ("stopped", "ended"):
                 self._clear_pending_aborted(target_id, run_id)
             return
-        if kind == "subagent":
+        if kind == "subagent" and self.orchestrator.store.get_subagent(target_id) is not None:
             if code in ("stopped", "ended"):
-                sub = self.orchestrator.store.get_subagent(target_id)
-                if sub is not None and sub.status not in TERMINAL_SUBAGENT_STATUSES:
-                    self.orchestrator.store.complete_subagent(target_id, status="stopped")
+                self.orchestrator.store.complete_subagent(target_id, status="stopped")
             elif code == "pending":
-                sub = self.orchestrator.store.get_subagent(target_id)
-                if sub is not None and sub.status not in TERMINAL_SUBAGENT_STATUSES:
-                    self.orchestrator.store.mark_subagent_stopping(target_id)
+                self.orchestrator.store.mark_subagent_stopping(target_id)
             return
         if kind in ("session", "session_turn"):
             self._recompute_session_status(target_id)
@@ -774,12 +772,10 @@ class DaemonSessionsBridge:
         if terminal is None:
             return
         if terminal == "failed" and error == "result_publish_failed":
-            self.orchestrator.store.complete_subagent(subagent_id, status="failed", result=None, error=error)
+            self.orchestrator.store.complete_subagent(subagent_id, status="failed", error=error, allow_from_stopping=True)
             return
-        # If this run came from a non-full view or lacks a route result, check whether RouteStarter
-        # is still committing result.json before enriching once from the registry.
+        # Let RouteStarter finish committing result.json before enriching a partial run.
         rid = run.get("run_id")
-        effective_run: Mapping[str, Any] = run
         if (run.get("output") is None or run.get("result") is None) and type(rid) is str and self._registry is not None:
             if terminal == "completed" and run.get("result") is None and self._run_starter_active(rid):
                 return
@@ -788,11 +784,13 @@ class DaemonSessionsBridge:
             except Exception:  # noqa: BLE001 - best-effort enrichment
                 full_run = None
             if isinstance(full_run, Mapping):
-                effective_run = full_run
-                full_term, full_res, full_err = _subagent_outcome_for_run(full_run)
+                run = full_run
+                full_term, full_res, full_err = _subagent_outcome_for_run(run)
                 if full_term is not None:
                     terminal, result, error = full_term, full_res, full_err
-        if (terminal == "completed" and effective_run.get("result") is None
-                and type(rid) is str and self._run_starter_active(rid)):
+        if terminal == "completed" and run.get("result") is None and type(rid) is str and self._run_starter_active(rid):
             return
-        self.orchestrator.store.complete_subagent(subagent_id, status=terminal, result=result, error=error)
+        self.orchestrator.store.complete_subagent(
+            subagent_id, status=terminal, result=result, error=error,
+            allow_from_stopping=(terminal != "completed"), stop_if_stopping=True,
+        )

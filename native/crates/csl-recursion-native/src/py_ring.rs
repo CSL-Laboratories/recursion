@@ -6,7 +6,7 @@ use crate::alloc_guard::{ensure_not_forked, private_bytes, try_alloc_bounded, In
 use crate::boundary::{RingControl, RingRecordHeader, ShmView, DATA_OFF};
 use crate::{py_crypto, ring_err, Status, StatusExt, MAX_FRAME_BYTES};
 use csl_ring_verus::{Counters, RingState, KIND_PAD};
-use pyo3::{exceptions::{PyBufferError, PyRuntimeError}, ffi, prelude::*, sync::MutexExt, types::PyBytes};
+use pyo3::{exceptions::{PyBufferError, PyRuntimeError}, ffi, prelude::*, sync::MutexExt, types::{PyBytes, PyInt}};
 use std::{collections::VecDeque, ffi::c_int, time::Instant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -114,6 +114,9 @@ impl RingInner {
         let head = v.load_u64_acquire(64).status()?;
         if (head | cursor) & 63 != 0 { return Err(BAD); }
         if head == cursor { return Ok(None); }
+        // Refuse draining when inherited pins remain untracked in pending;
+        // unlike pure Python, native never advances tail over external leases.
+        if self.pending.is_empty() && self.active_leases != 0 { return Err(PINS); }
         let pos = cursor & (self.capacity - 1);
         let start = DATA_OFF + pos as usize;
         let bytes = v.copy_out(start, 32).status()?;
@@ -142,6 +145,7 @@ impl RingInner {
     fn commit(&mut self, v: &ShmView, lease: bool, frame: &Peek, at: (u64, u64)) -> Status<()> {
         let (h, _, _, total, cursor, seq) = *frame;
         if !self.consumer || self.pin.is_none() || (self.cursor, self.seq) != at { return Err(BAD); }
+        if self.pending.is_empty() && self.active_leases != 0 { return Err(PINS); }
         if self.position(v)? != (cursor, seq) { return Err(BAD); }
         let pinned = lease && h.kind != KIND_PAD;
         self.pending.try_reserve(1).map_err(|_| "E_ALLOC_BOUND")?;
@@ -182,13 +186,15 @@ impl NativeSpscRing {
         Ok(Self(Arc::new(RingCore(Mutex::new(inner)))))
     }
 
-    fn try_push(&self, py: Python<'_>, kind: u16, payload: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    fn try_push(&self, py: Python<'_>, kind: &Bound<'_, PyAny>, payload: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
         if !self.0.guard(py)?.producer { return Err(ring_err(py, BAD, "wrong role")); }
-        if !matches!(kind, 1 | 2) { return Err(ring_err(py, "E_RING_BAD_KIND", "kind")); }
+        let kind = kind.cast_exact::<PyInt>().ok().and_then(|v| v.extract::<u16>().ok())
+            .filter(|&k| matches!(k, 1 | 2)).ok_or_else(|| ring_err(py, "E_RING_BAD_KIND", "kind"))?;
         let body = py_crypto::bounded_input_with(payload, MAX_FRAME_BYTES, "E_ALLOC_BOUND", ring_err)?;
         self.0.access(py, |r, v| {
             if v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
             let epoch = v.load_u64_acquire(80).status()?;
+            if epoch <= v.load_u64_acquire(192).status()? { return Err(STALE); }
             let counts = Counters { head: v.load_u64_acquire(64).status()?, tail: v.load_u64_acquire(128).status()?,
                 prod_seq: v.load_u64_acquire(72).status()?, prod_epoch: epoch, ..Counters::default() };
             let Some(plan) = RingState::plan(r.capacity, counts, body.len(), r.key.is_some()).status()?
@@ -255,9 +261,10 @@ impl NativeSpscRing {
             Ok(next)
         })
     }
-    fn retire(&self, py: Python<'_>, epoch: u64) -> PyResult<bool> {
+    fn retire(&self, py: Python<'_>, epoch: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let parsed = epoch.cast_exact::<PyInt>().ok().and_then(|v| v.extract::<u64>().ok());
         self.0.access(py, |r, v| {
-            let cons = v.load_u64_acquire(144).status()?;
+            let (epoch, cons) = (parsed.ok_or(STALE)?, v.load_u64_acquire(144).status()?);
             if !r.producer || epoch < v.load_u64_acquire(192).status()? || epoch >= cons
                 || (epoch == cons - 1 && pins(v)?.1 != 0) { return Ok(false); }
             v.store_u64_release(192, epoch).status()?;

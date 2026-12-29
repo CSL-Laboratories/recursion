@@ -29,6 +29,8 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Environment :: No Input/Output (Daemon)",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -38,8 +40,6 @@ classifiers = [
 [project.optional-dependencies]
 # Plugin signatures are checked with cryptography; without it every plugin is refused, never loaded unchecked.
 plugins = ["cryptography>=43"]
-# Optional Rust micro-kernel accelerator; pure-Python fallback remains complete without it.
-native = ["csl-recursion-native==0.1.0b1"]
 
 [project.scripts]
 recursion = "recursion_core._entrypoints:main"
@@ -71,6 +71,29 @@ source-exclude = [
     "core/recursion_core/routes/engines/fixtures",
     "core/recursion_core/routes/tools",
     "core/recursion_core/control/mcp/fixtures",
+    # Test helpers & offline simulators (tested in-repo; never part of the shipped runtime archives)
+    "core/recursion_core/computer_site",
+    "core/recursion_core/routes/prefix_sim.py",
+    "core/recursion_core/tui/frame_oracle.py",
+    "core/recursion_core/win32/fake.py",
+    # Staged subsystems (tested in-repo; excluded from archives until wired into live runtime)
+    "core/recursion_core/approvals/soundgate.py",
+    "core/recursion_core/cgroup_leaf",
+    "core/recursion_core/control/operator_reads.py",
+    "core/recursion_core/control/operator_reads_socket.py",
+    "core/recursion_core/daemon/engine_user.py",
+    "core/recursion_core/daemon/host_units.py",
+    "core/recursion_core/plugin_host/ring_lease.py",
+    "core/recursion_core/plugin_security/capability_diff.py",
+    "core/recursion_core/plugin_security/confirm.py",
+    "core/recursion_core/plugin_security/destinations.py",
+    "core/recursion_core/plugin_security/handover.py",
+    "core/recursion_core/plugin_security/hybrid_trust.py",
+    "core/recursion_core/plugin_security/registry_list.py",
+    "core/recursion_core/remote/broker.py",
+    "core/recursion_core/remote/hand_frames.py",
+    "core/recursion_core/remote/ssh_transport.py",
+    "core/recursion_core/routing/privacy_cost_router.py",
 ]
 wheel-exclude = [
     "**/tests",

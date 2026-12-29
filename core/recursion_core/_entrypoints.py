@@ -54,7 +54,12 @@ DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _IMPORT_SOURCES = ("codex", "claude", "cursor")
 _CROSSOS_COMMANDS = frozenset({"doctor", "local-doctor", "local-serve", "serve"})
-_SETUP_COMMANDS = frozenset({"install", "upgrade", "uninstall"})
+_SETUP_SPECS = (
+    ("install", "create the daemon's stores and write its per-user systemd unit (twice changes nothing)"),
+    ("upgrade", "create any missing store and rewrite the unit for this interpreter and this version"),
+    ("uninstall", "remove the unit `install` wrote; the daemon's state folder and its stores stay"),
+)
+_SETUP_COMMANDS = frozenset(name for name, _ in _SETUP_SPECS)
 _DESCRIPTION = (
     "Linux only: systemd installation and service management. "
     "Recursion supports local doctor and serve on Windows, macOS and Linux. "
@@ -355,13 +360,12 @@ def main(argv=None) -> int:
         known = _SETUP_COMMANDS | {row[0] for row in SUBCOMMANDS} | {"serve", "tui"}
         if first in known and (argv[:1] == ["--"] or first not in _CROSSOS_COMMANDS):
             return _refuse_platform(human)
-    from recursion_core.control.commands import setup
-
     parser = _Parser(prog=_prog(), description=_DESCRIPTION, allow_abbrev=False)
     parser.add_argument("--version", action="store_true",
                         help="print the installed csl-recursion version and exit")
     commands = parser.add_subparsers(dest="command", metavar="command")
-    setup.parser(commands)
+    for name, help_text in _SETUP_SPECS:
+        commands.add_parser(name, help=help_text, description=help_text)
     commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
                         add_help=False)
     commands.add_parser("tui", help="open the terminal UI against the running daemon; options after it go to the TUI",
@@ -394,6 +398,8 @@ def main(argv=None) -> int:
             if args.command not in _SELF_RENDERING:
                 return _as_human(handlers[args.command], args)
         return handlers[args.command](args)
+    from recursion_core.control.commands import setup
+
     args.out, args.err = sys.stdout, sys.stderr
     if human:
         return _as_human(lambda parsed: setup.dispatch(parsed, None), args)

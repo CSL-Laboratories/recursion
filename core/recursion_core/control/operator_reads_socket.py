@@ -158,6 +158,16 @@ def _getuid() -> int:
 
 def _send_all_deadline(conn: socket.socket, data: bytes, deadline: float) -> None:
     """Write all of ``data`` before monotonic ``deadline`` instead of resetting timeout per syscall."""
+    if not data:
+        return
+    send = getattr(conn, "send", None)
+    if send is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("write_deadline_exceeded")
+        conn.settimeout(remaining)
+        conn.sendall(data)
+        return
     view = memoryview(data)
     sent, total = 0, len(view)
     while sent < total:
@@ -165,7 +175,7 @@ def _send_all_deadline(conn: socket.socket, data: bytes, deadline: float) -> Non
         if remaining <= 0:
             raise TimeoutError("write_deadline_exceeded")
         conn.settimeout(remaining)
-        written = conn.send(view[sent:])
+        written = send(view[sent:])
         if written <= 0:
             raise OSError("short_write_eof")
         sent += written

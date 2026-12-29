@@ -625,6 +625,7 @@ class OperatorReadsSocketHardeningTests(unittest.TestCase):
         class _SlowTrickleSocket:
             def __init__(self) -> None: self.sent, self.closed = bytearray(), False
             def settimeout(self, t: float) -> None: timeouts.append(t)
+            def sendall(self, _data) -> None: raise AssertionError("sendall must not bypass bounded send loop")
             def send(self, data) -> int:
                 time.sleep(0.06)
                 self.sent.append(data[0])
@@ -773,6 +774,23 @@ class OperatorReadsSocketHardeningTests(unittest.TestCase):
         st = os.lstat(sock_path)
         self.assertTrue(stat.S_ISSOCK(st.st_mode))
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+
+    def test_send_all_deadline_supports_sendall_only_sockets_and_enforces_deadline(self) -> None:
+        sent_chunks, seen_timeouts, chunks = [], [], iter([b'{"code":"ok"}\n'])
+        conn = types.SimpleNamespace(
+            connect=lambda _p: None, settimeout=lambda t: seen_timeouts.append(t),
+            sendall=lambda d: sent_chunks.append(bytes(d)),
+            recv=lambda _n: next(chunks, b""), close=lambda: None,
+        )
+        with self.assertRaises(TimeoutError):
+            transport._send_all_deadline(conn, b"ping\n", time.monotonic() - 0.1)
+        self.assertEqual(sent_chunks, [])
+        sock_mod = types.SimpleNamespace(SOCK_STREAM=1, socket=lambda *_a: conn)
+        with mock.patch.multiple(transport, socket=sock_mod, _AF_UNIX=1, _SO_PEERCRED=1, _getuid=lambda: 1, _peer_uid=lambda _s: 1):
+            reply = transport.OperatorReadsClient("local", timeout_s=2.0).call("operator.positions.inspect")
+        self.assertEqual(reply, {"code": "ok"})
+        self.assertEqual(len(sent_chunks), 1)
+        self.assertTrue(seen_timeouts and all(0 < t <= 2.0 for t in seen_timeouts))
 
 
 if __name__ == "__main__":

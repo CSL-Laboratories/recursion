@@ -8,6 +8,7 @@ contract result with a typed code, so the same tests can drive a later port thro
 from __future__ import annotations
 
 import functools
+import math
 import sys
 import threading
 from collections.abc import Callable, Mapping
@@ -246,6 +247,32 @@ def _custom_slot_candidates(breaker: object, connection: str, target_model: str 
 
 def _is_num(val: object) -> bool:
     return type(val) is int or type(val) is float
+
+
+def _finite_time(value: object) -> int | float | None:
+    try:
+        return value if _is_num(value) and math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _normalize_limit(res: dict) -> None:
+    """Keep the typed rejection even if the adapter supplied an unusable model bucket."""
+    if res.get("code") != c.PLAN_LIMIT:
+        return
+    res["retry_at"] = _finite_time(res.get("retry_at"))
+    sig = res.get("limit")
+    if not isinstance(sig, dict) or not isinstance(sig.get("source"), str):
+        return
+    scope = sig.get("scope")
+    if scope not in ("connection", "model"):
+        return
+    model = sig.get("model") if scope == "model" else None
+    if not isinstance(model, str) or not model:
+        scope, model = "connection", None
+    else:
+        model = str.__str__(model)  # a str subclass need not be hashable
+    res["limit"] = dict(sig, scope=scope, model=model, reset_at=_finite_time(sig.get("reset_at")))
 
 
 def _custom_open_snapshot(breaker: object, connection: str, target_model: str | None) -> dict[str, object]:
@@ -557,22 +584,31 @@ class RouteService:
             publish(res)
         return effect
 
+    def _validate(self, request: object) -> tuple[dict, dict, float]:
+        try:
+            req = c.validate_request(request, allowed_engines=self._allowed_engines)
+            deadline_s = float(req["deadline_s"])
+        except OverflowError:
+            # isfinite in validate_request also converts JSON integers to float.
+            raise c.RouteError(c.REQUEST_INVALID, "deadline_s") from None
+        limits = (
+            lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
+            if "limits" in req["route"]
+            else self._limits
+        )
+        return req, limits, deadline_s
+
     def prepare_in_process(self, request: object) -> tuple[dict | None, Callable[[], dict] | None]:
         """Validate, admit, and launch an in-process adapter synchronously; return ``(immediate_res, finish_fn)``."""
         rid = request.get("request_id") if isinstance(request, Mapping) else None
         rid = rid if isinstance(rid, str) else ""
         try:
-            req = c.validate_request(request, allowed_engines=self._allowed_engines)
-            limits = (
-                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
-                if "limits" in req["route"]
-                else self._limits
-            )
+            req, limits, deadline_s = self._validate(request)
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail), None
         if limits["on_limit"] == "fallback" and limits["fallback"]:
             return None, None
-        deadline_at = self._clock() + float(req["deadline_s"])
+        deadline_at = self._clock() + deadline_s
         route = req["route"]
         adapter = self._adapters.get(route["engine"])
         prep_fn = getattr(adapter, "prepare_run", None) if adapter is not None else None
@@ -605,6 +641,7 @@ class RouteService:
                         except Exception:
                             pass
                 finally:
+                    _normalize_limit(early_res)
                     early_res["breaker_effect"] = self._breaker.record(
                         connection, model, tenant, early_res, admit["probe"]
                     )
@@ -682,6 +719,7 @@ class RouteService:
                         else:
                             try:
                                 res = _clone_result(res)
+                                _normalize_limit(res)
                             except Exception:
                                 res = c.result(rid, c.ENGINE_ERROR, detail=owner_detail)
                         self._record_probe(
@@ -723,17 +761,12 @@ class RouteService:
         rid = request.get("request_id") if isinstance(request, Mapping) else None
         rid = rid if isinstance(rid, str) else ""
         try:
-            req = c.validate_request(request, allowed_engines=self._allowed_engines)
-            limits = (
-                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
-                if "limits" in req["route"]
-                else self._limits
-            )
+            req, limits, deadline_s = self._validate(request)
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail)
         # One absolute deadline for the request, shared by every fallback. A later attempt does not
         # get a fresh deadline_s (11.2: the request stops at the deadline the caller set).
-        deadline_at = self._clock() + float(req["deadline_s"])
+        deadline_at = self._clock() + deadline_s
         res = self._run(req, deadline_at)
         return self._finish_handle(req, limits, deadline_at, res)
 
@@ -760,5 +793,6 @@ class RouteService:
         finally:
             if res is None:
                 res = c.result(rid, c.ENGINE_ERROR, detail="adapter_failed")
+            _normalize_limit(res)
             res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
         return res

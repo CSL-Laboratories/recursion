@@ -7,8 +7,7 @@ from types import ModuleType, SimpleNamespace
 if __package__:
     from . import surface_a_anticheat as a, surface_b_ast_binder as b
 else:
-    import surface_a_anticheat as a
-    import surface_b_ast_binder as b
+    import surface_a_anticheat as a, surface_b_ast_binder as b
     sys.path.insert(0, str(a.ROOT))
 
 from verification.tla import specular_trace_driver as driver
@@ -21,15 +20,14 @@ _P1 = {"PK-02", "PK-05", "PT-02"}
 
 @dataclass
 class SurfaceCResult:
-    ok: bool
-    violations: list[SurfaceViolation]
-    metrics: dict
+    ok: bool; violations: list[SurfaceViolation]; metrics: dict
 
-def _floor(where, reason):
-    return SurfaceViolation("E_AV_KILL_FLOOR", "C", where, reason)
-
-def _priority(target):
-    return "P1" if target in _P1 else "P0"
+def _floor(where, reason): return SurfaceViolation("E_AV_KILL_FLOOR", "C", where, reason)
+def _priority(target): return "P1" if target in _P1 else "P0"
+def _id(row): return row.get("id", row.get("mutant_id"))
+def _killed(row):
+    code, ev = row.get("exit_code"), row.get("evidence")
+    return row.get("status") == "killed" and type(code) is int and code != 0 and not row.get("compile_error") and isinstance(ev, str) and bool(ev.strip())
 
 def apply_mutant_patch(source: str, patch: dict) -> str:
     old, new = (patch.get(k) if isinstance(patch, dict) else None for k in ("old", "new"))
@@ -46,36 +44,24 @@ def _validate_seeds(catalog):
     for seed in seeds if isinstance(seeds, list) else []:
         mid = seed.get("id") if isinstance(seed, dict) else None
         if not isinstance(mid, str) or mid not in _SEEDS or mid in seen:
-            errors.append(_floor(str(mid), "unknown or duplicate seed"))
-            continue
+            errors.append(_floor(str(mid), "unknown or duplicate seed")); continue
         seen.add(mid)
         target = _SEEDS[mid]
-        path = (bindings.get("PV-06", {}).get("proof_file") if target == "all"
-                else bindings.get(target, {}).get("prod_file"))
+        path = (bindings.get("PV-06", {}).get("proof_file") if target == "all" else bindings.get(target, {}).get("prod_file"))
         if (seed.get("target_id") != target or seed.get("priority") != _priority(target)
                 or seed.get("expect") != ("refinement_fail" if mid < "M-09" else "verify_fail")
                 or path != seed.get("file")
                 or not all(isinstance(seed.get(k), str) and seed[k].strip() for k in ("file", "invariant", "mutation"))
-                or not path.startswith(("verification/", "core/recursion_core/", "native/crates/"))
-                or ".." in Path(path).parts):
+                or not path.startswith(("verification/", "core/recursion_core/", "native/crates/")) or ".." in Path(path).parts):
             errors.append(_floor(mid, "invalid seeded mutant"))
         try:
             patch = seed.get("patch")
             apply_mutant_patch(patch.get("old") if isinstance(patch, dict) else "", patch)
         except ValueError as exc:
-            errors.append(SurfaceViolation("E_AV_MUTANT_COMPILE_ERROR", "C", mid, str(exc)))
-            errors.append(_floor(mid, "invalid patch"))
+            errors.extend([SurfaceViolation("E_AV_MUTANT_COMPILE_ERROR", "C", mid, str(exc)), _floor(mid, "invalid patch")])
     for mid in sorted(_SEEDS.keys() - seen):
         errors.extend([SurfaceViolation("E_AV_SEEDED_SURVIVOR", "C", mid, "missing seed"), _floor(mid, "missing seed")])
     return errors
-
-def _id(row):
-    return row.get("id", row.get("mutant_id"))
-
-def _killed(row):
-    code, ev = row.get("exit_code"), row.get("evidence")
-    return (row.get("status") == "killed" and type(code) is int and code != 0
-            and not row.get("compile_error") and isinstance(ev, str) and bool(ev.strip()))
 
 def _score_seeds(expected, results, errors):
     killed, survivors = [], []
@@ -84,16 +70,11 @@ def _score_seeds(expected, results, errors):
         row = rows[0] if len(rows) == 1 else {}
         if any(r.get("compile_error") or r.get("status") == "compile_error" for r in rows):
             errors.append(SurfaceViolation("E_AV_MUTANT_COMPILE_ERROR", "C", mid, str(row.get("evidence"))))
-        elif _killed(row):
-            killed.append(mid)
-            continue
-        else:
-            errors.append(SurfaceViolation("E_AV_SEEDED_SURVIVOR", "C", mid, "missing decisive kill"))
+        elif _killed(row): killed.append(mid); continue
+        else: errors.append(SurfaceViolation("E_AV_SEEDED_SURVIVOR", "C", mid, "missing decisive kill"))
         survivors.append(mid)
-    if survivors:
-        errors.append(_floor("seeded", f"only {len(killed)} of {len(expected)} killed"))
-    return SurfaceCResult(not errors, errors, dict(killed=killed, survivors=survivors,
-                          kill_rate=len(killed) / len(expected), total=len(expected)))
+    if survivors: errors.append(_floor("seeded", f"only {len(killed)} of {len(expected)} killed"))
+    return SurfaceCResult(not errors, errors, dict(killed=killed, survivors=survivors, kill_rate=len(killed) / len(expected), total=len(expected)))
 
 def evaluate_seeded_results(catalog, results):
     errors = _validate_seeds(catalog)
@@ -105,12 +86,9 @@ def _equivalents(config, errors):
     allowed = set()
     for item in config.get("equivalent_allowlist", []):
         if isinstance(item, dict):
-            reason = item.get("audit_rationale") or item.get("rationale") or item.get("reason")
-            mid = _id(item)
-            if (isinstance(reason, str) and reason.strip()
-                    and isinstance(mid, str) and mid in _GENERATED and mid not in allowed):
-                allowed.add(mid)
-                continue
+            reason, mid = item.get("audit_rationale") or item.get("rationale") or item.get("reason"), _id(item)
+            if isinstance(reason, str) and reason.strip() and isinstance(mid, str) and mid in _GENERATED and mid not in allowed:
+                allowed.add(mid); continue
         errors.append(_floor("equivalent_allowlist", "each exemption needs a unique generated ID and audit rationale"))
     return allowed
 
@@ -120,16 +98,12 @@ def evaluate_generated_results(catalog: dict, results: list[dict]) -> SurfaceCRe
     allowed = _equivalents(config, errors)
     expected = {mid: target for mid, (target, _) in _GENERATED.items()}
     if not isinstance(results, list):
-        errors.append(_floor("generated", "expected a list of generated results"))
-        results = []
+        errors.append(_floor("generated", "expected a list of generated results")); results = []
     for row in results:
-        if not isinstance(row, dict):
-            errors.append(_floor("generated", "invalid result row"))
-            continue
+        if not isinstance(row, dict): errors.append(_floor("generated", "invalid result row")); continue
         mid = _id(row)
         if not isinstance(mid, str) or mid not in expected or mid in seen:
-            errors.append(_floor(str(mid), "unknown or duplicate generated ID"))
-            continue
+            errors.append(_floor(str(mid), "unknown or duplicate generated ID")); continue
         seen.add(mid)
         target = row.get("target_id")
         if (not isinstance(target, str) or target != expected[mid]
@@ -147,17 +121,14 @@ def evaluate_generated_results(catalog: dict, results: list[dict]) -> SurfaceCRe
     for target, rate in rates.items():
         priority = _priority(target)
         minimum = 1.0 if priority == "P0" else max(0.60, config["p1_floor"])
-        if rate < minimum:
-            errors.append(_floor(target, f"{priority} kill rate {rate:.3f} below {minimum}"))
-    count = sum(map(len, totals.values()))
-    killed = sum(sum(group) for group in totals.values())
+        if rate < minimum: errors.append(_floor(target, f"{priority} kill rate {rate:.3f} below {minimum}"))
+    count, killed = sum(map(len, totals.values())), sum(sum(group) for group in totals.values())
     aggregate = killed / count if count else 0.0
     if count and aggregate < max(0.75, config["aggregate_floor"]):
         errors.append(_floor("aggregate", f"generated kill rate {aggregate:.3f}"))
-    return SurfaceCResult(not errors, errors, dict(total=count, killed=killed, aggregate_rate=aggregate,
-                          per_target=rates, excluded=len(results) - count))
+    return SurfaceCResult(not errors, errors, dict(total=count, killed=killed, aggregate_rate=aggregate, per_target=rates, excluded=len(results) - count))
 
-def _portable(mid, source, catalog):
+def _portable(mid, source, catalog, tla_jar=None):
     if mid == "M-16":
         binding = next(b for b in catalog["bindings"] if b["target_id"] == "PV-06")
         violations = a.forbidden_in_source(binding["proof_file"], source) + b.check_spec(binding, source)
@@ -168,8 +139,7 @@ def _portable(mid, source, catalog):
     patched = ModuleType(module.__name__)
     exec(compile(source, module.__file__, "exec"), vars(patched))
     if module is shm:
-        patched._native = SimpleNamespace(probe=lambda: None)
-        patched.ExecutionMode = shm.ExecutionMode
+        patched._native, patched.ExecutionMode = SimpleNamespace(probe=lambda: None), shm.ExecutionMode
         options = dict(ring_cls=patched.ShmRing)
     else:
         # The driver's ledger substitutions are scoped to the live replay module.
@@ -178,15 +148,22 @@ def _portable(mid, source, catalog):
         patched.publish_ledger = lambda *a, **kw: replay.publish_ledger(*a, **kw)
         options = dict(resume_gate_cls=patched.ConsumeOnceResumeGate)
     try:
-        driver.validate_trace_python(driver.record_live_shm_ring_trace(**options))
+        trace = driver.record_live_shm_ring_trace(**options)
     except driver.TraceValidationError as exc:
+        # Driver-level refusal (e.g. PT-02 resume gate) aborts before emitting a violating trace.
         return [exc.code]
-    return []
+    py_err = tlc_err = None
+    try: driver.validate_trace_python(trace)
+    except driver.TraceValidationError as exc: py_err = (exc.code, exc.step)
+    if tla_jar is not None:
+        try: driver.validate_traces_tlc([trace], tla_jar=tla_jar)
+        except driver.TraceValidationError as exc: tlc_err = (exc.code, exc.step)
+        if py_err != tlc_err: raise RuntimeError(f"engine disagreement: python={py_err!r}, tlc={tlc_err!r}")
+    return [py_err[0]] if py_err else []
 
-def _portable_result(mid, original, changed, catalog):
-    if _portable(mid, original, catalog):
-        raise ValueError("unmutated control failed")
-    codes = _portable(mid, changed, catalog)
+def _portable_result(mid, original, changed, catalog, tla_jar=None):
+    if _portable(mid, original, catalog, tla_jar): raise ValueError("unmutated control failed")
+    codes = _portable(mid, changed, catalog, tla_jar)
     expected = ["E_AV_FORBIDDEN_TOKEN", "E_AV_SPEC_DRIFT"] if mid == "M-16" else ["E_AV_TRACE_REJECT"]
     ok = codes == expected
     return dict(id=mid, status="killed" if ok else "survived", exit_code=int(ok), evidence=" ".join(codes))
@@ -197,21 +174,17 @@ def run_static_mutation_checks(catalog, repo_root):
         errors.append(_floor("catalog", "wrong schema or version"))
     config = catalog["generated"]
     _equivalents(config, errors)
-    if config.get("tool") != "deterministic-rust-python-mutator":
-        errors.append(_floor("generated", "unlocked generator"))
+    if config.get("tool") != "deterministic-rust-python-mutator": errors.append(_floor("generated", "unlocked generator"))
     for key, floor in (("p0_floor", 1.0), ("p1_floor", 0.60), ("aggregate_floor", 0.75)):
-        if config.get(key) != floor:
-            errors.append(_floor(key, "unexpected floor"))
+        if config.get(key) != floor: errors.append(_floor(key, "unexpected floor"))
     if not errors:
         for seed in catalog["seeded"]:
             mid, path = seed["id"], repo_root / seed["file"]
-            if mid < "M-14" and not path.exists():
-                continue
+            if mid < "M-14" and not path.exists(): continue
             try:
                 original = path.read_text("utf-8")
                 changed = apply_mutant_patch(original, seed["patch"])
-                if mid >= "M-14":
-                    rows.append(_portable_result(mid, original, changed, catalog))
+                if mid >= "M-14": rows.append(_portable_result(mid, original, changed, catalog))
             except (OSError, ValueError, SyntaxError, RuntimeError, LookupError) as exc:
                 errors.extend([SurfaceViolation("E_AV_MUTANT_COMPILE_ERROR", "C", mid, str(exc)), _floor(mid, "patch failed")])
     result = _score_seeds(("M-14", "M-15", "M-16"), rows, errors)
@@ -223,26 +196,21 @@ RUSTC = ["rustc", "+1.100.1", "--edition=2021", "--crate-type=lib", "--crate-nam
 VERUS = ["verus", "--compile", "--test", "--no-cheating", "--time-expanded", "--extern",
          "csl_ring_verus=libcsl_ring_verus.rlib", "verification/verus/src/ring_proofs.rs", "-o", "refinements"]
 MANIFEST = ["--manifest-path", "verification/kani/Cargo.toml"]
-
 def stage_lock(root):
     lock = root / "native/Cargo.lock"
-    if lock.is_file():
-        shutil.copyfile(lock, root / "verification/kani/Cargo.lock")
+    if lock.is_file(): shutil.copyfile(lock, root / "verification/kani/Cargo.lock")
 
 def _native_result(seed, root):
     mid, target = seed["id"], seed["target_id"]
-    refinement = target.startswith("PV-")
-    generated = mid.startswith("G-")
+    refinement, generated = target.startswith("PV-"), mid.startswith("G-")
     cargo = ["cargo", "+1.100.1"]
     tests = [*cargo, "test", *MANIFEST, "--lib", "--offline"]
     def run(argv, **extra):
         return subprocess.run(argv, cwd=root, timeout=900, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding="utf-8", errors="replace", env=dict(os.environ, CARGO_NET_OFFLINE="true",
                               CARGO_TARGET_DIR=str(root / "target"), **extra))
-
     check = [*tests, "--no-run"] if generated else [*cargo, "check", *MANIFEST, "--offline"]
-    builds = [RUSTC, VERUS] if refinement else [check]
-    for argv in builds:
+    for argv in ([RUSTC, VERUS] if refinement else [check]):
         proc = run(argv)
         if proc.returncode:
             return dict(id=mid, status="compile_error", compile_error=True, exit_code=proc.returncode, evidence=proc.stdout[-800:])
@@ -284,8 +252,7 @@ def _generate(binding, source, variant=0):
     if target.startswith("PT-"):
         method = b._python_symbols(source)[symbol]
         if target == "PT-01":
-            guards = ast.walk(method)
-            op, edit = ((ast.Gt, ast.LtE), (ast.Eq, ast.NotEq))[variant]
+            guards, (op, edit) = ast.walk(method), ((ast.Gt, ast.LtE), (ast.Eq, ast.NotEq))[variant]
         else:
             guards = (n.test for n in ast.walk(method) if isinstance(n, ast.If))
             op, edit = ((ast.Lt, ast.LtE), (ast.In, ast.Eq))[variant]
@@ -301,12 +268,10 @@ def _generate(binding, source, variant=0):
     match = spans[start + body.index(op)]
     return source[:match.start(1)] + edit + source[match.end(1):]
 
-def _sweep(catalog, repo_root, scratch, generated):
+def _sweep(catalog, repo_root, scratch, generated, tla_jar=None):
     errors, rows = _validate_seeds(catalog), []
-    if errors:
-        return SurfaceCResult(False, errors, dict(rows=[]))
-    bindings = {r["target_id"]: r for r in catalog["bindings"]}
-    seen = set()
+    if errors: return SurfaceCResult(False, errors, dict(rows=[]))
+    bindings, seen = {r["target_id"]: r for r in catalog["bindings"]}, set()
     mutants = [dict(id=mid, target_id=t, file=bindings[t]["prod_file"], variant=v)
                for mid, (t, v) in _GENERATED.items()] if generated else catalog["seeded"]
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
@@ -327,7 +292,7 @@ def _sweep(catalog, repo_root, scratch, generated):
                 else:
                     changed = apply_mutant_patch(original, mutant["patch"])
                 if target.startswith("PT-") or target == "all":
-                    row = _portable_result(mid, original, changed, catalog)
+                    row = _portable_result(mid, original, changed, catalog, tla_jar)
                 else:
                     try:
                         path.write_text(changed, encoding="utf-8", newline="\n")
@@ -341,8 +306,5 @@ def _sweep(catalog, repo_root, scratch, generated):
     result.metrics["rows"] = rows
     return result
 
-def run_live_seeded_mutations(catalog, repo_root, *, tla_jar=None, scratch=None):
-    return _sweep(catalog, repo_root, scratch, False)
-
-def run_live_generated_mutations(catalog, repo_root, *, scratch=None) -> SurfaceCResult:
-    return _sweep(catalog, repo_root, scratch, True)
+def run_live_seeded_mutations(catalog, repo_root, *, tla_jar=None, scratch=None): return _sweep(catalog, repo_root, scratch, False, tla_jar)
+def run_live_generated_mutations(catalog, repo_root, *, tla_jar=None, scratch=None) -> SurfaceCResult: return _sweep(catalog, repo_root, scratch, True, tla_jar)

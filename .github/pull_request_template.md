@@ -1,5 +1,5 @@
 Related to CSL-___
-<!-- Use `Fixes` instead of `Related to` only when this PR completes the issue's acceptance criteria (AGENTS.md, "Filing and shipping"). -->
+<!-- Use `Fixes` instead of `Related to` only when this PR completes the issue's acceptance criteria (docs/AGENT-GOVERNANCE.md#linear-first-workflow, "Filing and shipping"). -->
 Touches other repos? (link the cross-repo Linear issue)
 
 ## Summary
@@ -12,7 +12,7 @@ Touches other repos? (link the cross-repo Linear issue)
 <!-- Commands, checks, or review steps that prove this change. -->
 
 ## Checklist
-- [ ] Agent PRs: confirmed claim record on the Linear issue (link it); the human assignee stays unchanged (AGENTS.md, "Bounded issue execution and shared evidence"). Human authors: N/A
+- [ ] Agent PRs: confirmed claim record on the Linear issue (link it); the human assignee stays unchanged (docs/AGENT-GOVERNANCE.md#bounded-issue-execution-and-shared-evidence). Human authors: N/A
 - [ ] CSL key in branch name and PR title
 - [ ] Linear issue updated, and any follow-ups filed to Triage
 - [ ] No secrets in tracked files, logs, or notifications

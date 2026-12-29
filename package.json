@@ -1,6 +1,6 @@
 {
   "name": "csl-recursion",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "private": true,
   "description": "Repo-root UI test entry point for Recursion.",
   "license": "Apache-2.0",

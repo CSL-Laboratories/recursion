@@ -2,7 +2,7 @@
 #
 # core/tests/test_core_list.py reads this file. It is red when a package stands under the core with no row,
 # when a row has no package, when something under the core is skipped by a rule below that does not hold, and
-# when the count of packages that wait for the owner differs from for_owner_max. The scan reads the entries
+# when the count of packages awaiting placement review differs from for_owner_max. The scan reads the entries
 # directly under core/recursion_core/ only; what stands inside a package is that package's own.
 #
 # A row is keyed by name, the folder or module name directly under core/recursion_core/. Any other reader of this
@@ -11,8 +11,8 @@
 # Sections:
 #   core        a line of the pinned product contract, or a decision cited by role and date, places the package
 #               in the core.
-#   for_owner   the list does not place the package: no cited line is taken as placing it. builds_it names the
-#               lane or section that builds it. The owner decides: core, separate package or plugin.
+#   for_owner   placement pending maintainer review (core, separate package, or plugin): no cited contract line
+#               assigns a permanent home yet; builds_it lists the lane or section cites that build it.
 #   leaving     a placing decision moves the package out; moves_to and leave_by (YYYY-MM-DD) are required.
 #   expected    a name the hooks seam (control/hooks.py REGISTRANTS) already presumes whose package does not
 #               stand yet. A row whose package stands is red: give it its real section.
@@ -20,7 +20,7 @@
 # A cite is one of:
 #   a lane      the row of section 7 of the pinned contract that begins with the lane id, such as F3;
 #   a section   ONE line inside the numbered section, such as 3.3, that places the package (never the heading);
-#   a decision  given by role and date only, such as 'the owner, 2026-11-24'.
+#   a decision  validated by test_core_list.py in the literal form 'the owner, YYYY-MM-DD' or 'the founder, YYYY-MM-DD'.
 # The pinned contract is named by contract/PRODUCT.pin.json; it lives in a private research repository, and this
 # file copies none of its words and holds no digest of any of its lines. The digests that name each cited line
 # are kept in a file outside this repository; the test reads them, with the pinned bytes, only where a local clone
@@ -211,7 +211,7 @@ builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
-# settings entered recursion_core upon landing the user settings configuration slice (owner decision, 2026-11-25).
+# settings entered recursion_core upon landing the user settings configuration slice (recorded 2026-11-25).
 [[package]]
 name = "settings"
 section = "for_owner"

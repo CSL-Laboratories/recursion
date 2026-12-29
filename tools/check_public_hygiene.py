@@ -99,18 +99,29 @@ def _git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() not in _GIT_REPO_ENV_VARS}
 
 
+def _safe_resolve(path: Path, *, strict: bool = True) -> Path | None:
+    """Resolve a path while catching cyclic symlinks (RuntimeError on 3.12, OSError on 3.13+)."""
+    try:
+        return path.resolve(strict=strict)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _run_git(root: Path, args: list[str], *, stdin: bytes | None = None) -> bytes:
-    safe_dir = root.resolve().as_posix()
+    root_resolved = _safe_resolve(root, strict=True)
+    if root_resolved is None or not root_resolved.is_dir():
+        raise GitError(f"cannot read repository root: {root}")
+    safe_dir = root_resolved.as_posix()
     cmd = [
         "git", "--no-optional-locks", "-c", "core.longpaths=true",
         "-c", "core.quotePath=false", "-c", f"safe.directory={safe_dir}", *args,
     ]
     try:
         proc = subprocess.run(
-            cmd, cwd=root, env=_git_env(), input=stdin,
+            cmd, cwd=root_resolved, env=_git_env(), input=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=30,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(f"git command unavailable or timed out: {exc}") from exc
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} exited {proc.returncode}"
@@ -121,9 +132,16 @@ def _run_git(root: Path, args: list[str], *, stdin: bytes | None = None) -> byte
 def _resolve_commit(root: Path, rev: str) -> str:
     if not rev or rev.startswith("-"):
         raise GitError("commit revision must be non-empty and must not start with '-'")
-    if not (root / ".git").exists():
+    root_resolved = _safe_resolve(root, strict=True)
+    if root_resolved is None or not root_resolved.is_dir():
+        raise GitError(f"cannot read repository root: {root}")
+    try:
+        has_git = (root_resolved / ".git").exists()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise GitError(f"cannot read repository root: {exc}") from exc
+    if not has_git:
         raise GitError(f"{root} is not a git repository root")
-    return _run_git(root, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"]).decode("ascii", "replace").strip()
+    return _run_git(root_resolved, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"]).decode("ascii", "replace").strip()
 
 
 def _commit_tree_index(root: Path, commit: str) -> tuple[dict[str, str], set[str], dict[str, str]]:
@@ -204,21 +222,44 @@ def _resolve_commit_path(
     return None, "missing"
 
 
-def _normalize_rel_path(raw_path: str) -> str | None:
+def _derive_commit_dirs(
+    commit_blobs: dict[str, str], commit_symlinks: dict[str, str] | None = None,
+) -> set[str]:
+    dirs = {""}
+    for rel in (*commit_blobs, *(commit_symlinks or ())):
+        parent = posixpath.dirname(rel)
+        while parent and parent not in dirs:
+            dirs.add(parent)
+            parent = posixpath.dirname(parent)
+    return dirs
+
+
+def _prepare_raw_rel_path(raw_path: str) -> tuple[str | None, str | None]:
+    """Validate repo-relative input; return (raw_posix_with_dotdot, lexical_norm) or (None, None)."""
     cleaned = raw_path.strip().replace("\\", "/")
-    if not cleaned or "\x00" in cleaned or cleaned.startswith("/") or _DRIVE_RE.match(cleaned): return None
+    if not cleaned or "\x00" in cleaned or cleaned.startswith("/") or _DRIVE_RE.match(cleaned):
+        return None, None
     norm = posixpath.normpath(cleaned)
-    return None if norm in ("", ".", "..") or norm.startswith("../") else norm
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        return None, None
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    raw_posix = ("/".join(parts) + ("/" if cleaned.endswith("/") else "")) or norm
+    return raw_posix, norm
+
+
+def _normalize_rel_path(raw_path: str) -> str | None:
+    return _prepare_raw_rel_path(raw_path)[1]
 
 
 def _is_autocrlf_clean_checkout(root: Path, rel: str, raw: bytes) -> bool:
-    if os.name != "nt" or not (root / ".git").exists() or shutil.which("git") is None: return False
+    if os.name != "nt" or shutil.which("git") is None: return False
     try:
+        if not (root / ".git").exists(): return False
         if _run_git(root, ["config", "--default", "false", "--get", "core.autocrlf"]).strip().lower() != b"true": return False
         if not _run_git(root, ["ls-tree", "--name-only", "HEAD", "--", rel]).strip(): return False
         if _run_git(root, ["status", "--porcelain", "--", rel]).strip(): return False
         blob = _run_git(root, ["show", f"HEAD:{rel}"])
-    except GitError: return False
+    except (GitError, OSError, RuntimeError, ValueError): return False
     return b"\r" not in blob and raw == blob.replace(b"\n", b"\r\n")
 
 
@@ -270,10 +311,12 @@ def _resolve_worktree_path(root_resolved: Path, raw_joined: str) -> tuple[Path |
         cur_parts.append(comp)
     final = root_resolved.joinpath(*cur_parts)
     try:
-        resolved = final.resolve()
-    except (OSError, ValueError):
+        resolved = final.resolve(strict=True)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, RuntimeError, ValueError):
         return None, "invalid"
-    if not resolved.is_relative_to(root_resolved) or not resolved.exists():
+    if not resolved.is_relative_to(root_resolved):
         return None, "missing"
     return resolved, "ok"
 
@@ -322,9 +365,10 @@ def _validate_link_dest(
         return Violation(rel, lineno, "broken_link", f"link escapes repository root: {dest}")
     if joined.startswith(("/", "//")) or _DRIVE_RE.match(joined):
         return Violation(rel, lineno, "broken_link", f"rooted, UNC, or drive-letter link not allowed: {dest}")
-    if commit_blobs is not None and commit_dirs is not None:
+    if commit_blobs is not None:
+        dirs_idx = commit_dirs if commit_dirs is not None else _derive_commit_dirs(commit_blobs, commit_symlinks)
         _res, status = _resolve_commit_path(
-            raw_joined, commit_blobs, commit_dirs, commit_symlinks or {}, sym_targets or {},
+            raw_joined, commit_blobs, dirs_idx, commit_symlinks or {}, sym_targets or {},
         )
         if status == "path_escape":
             return Violation(rel, lineno, "broken_link", f"symlink link target escapes repository root: {dest}")
@@ -345,8 +389,18 @@ def check_document_bytes(
     rel: str, raw: bytes, root: Path, *, from_commit: bool = False,
     commit_blobs: dict[str, str] | None = None, commit_dirs: set[str] | None = None,
     commit_symlinks: dict[str, str] | None = None, sym_targets: dict[str, str] | None = None,
+    check_markdown: bool | None = None,
 ) -> list[Violation]:
-    """Run all public hygiene checks against raw document bytes."""
+    """Run all public hygiene checks against raw document bytes.
+
+    ``rel`` must be the resolved canonical repo-relative document path; relative links are
+    validated against its directory. ``check_markdown`` defaults to whether ``rel`` ends in
+    ``.md``; callers pass True when any requested alias of the document ends in ``.md``.
+    Supplying ``commit_blobs`` makes the commit index authoritative for every check, so the
+    working tree is never consulted.
+    """
+    if check_markdown is None:
+        check_markdown = rel.lower().endswith(".md")
     if not raw:
         return [Violation(rel, 1, "empty_file", "document is empty")]
     violations: list[Violation] = []
@@ -358,7 +412,8 @@ def check_document_bytes(
             break
     if b"\r" in body:
         bare_cr = bool(re.search(rb"\r(?!\n)", body))
-        if from_commit or bare_cr or not _is_autocrlf_clean_checkout(root, rel, raw):
+        commit_mode = from_commit or commit_blobs is not None
+        if commit_mode or bare_cr or not _is_autocrlf_clean_checkout(root, rel, raw):
             for idx, raw_line in enumerate(body.split(b"\n"), 1):
                 if b"\r" in raw_line:
                     violations.append(Violation(rel, idx, "crlf_or_cr", "carriage return found (LF required)"))
@@ -380,8 +435,17 @@ def check_document_bytes(
             violations.append(Violation(rel, idx, "local_host_path", f"local host path or private IP: {host_m.group(0)}"))
         for jargon_m in _INTERNAL_JARGON_RE.finditer(line):
             violations.append(Violation(rel, idx, "internal_jargon", f"internal process token: {jargon_m.group(0)}"))
-    if rel.lower().endswith(".md"):
-        root_resolved, rel_dir = root.resolve(), posixpath.dirname(rel)
+    if check_markdown:
+        if commit_blobs is not None:
+            if commit_dirs is None:
+                commit_dirs = _derive_commit_dirs(commit_blobs, commit_symlinks)
+            root_resolved = root
+        else:
+            root_resolved = _safe_resolve(root, strict=True)
+            if root_resolved is None or not root_resolved.is_dir():
+                violations.append(Violation(rel, 0, "missing_file", "unreadable repository root"))
+                return violations
+        rel_dir = posixpath.dirname(rel)
         for lineno, dest in _iter_markdown_links(text):
             if (vio := _validate_link_dest(
                 rel, lineno, dest, root, root_resolved, rel_dir,
@@ -396,17 +460,37 @@ def run_check(root: Path, paths: list[str] | None = None, *, rev: str | None = N
     """Check selected public documents in working tree or git revision."""
     raw_paths = list(DEFAULT_PUBLIC_DOCS) if paths is None else list(paths)
     violations: list[Violation] = []
-    checked, seen = [], set()
+    candidates: list[str] = []
     for item in raw_paths:
-        norm = _normalize_rel_path(item)
-        if norm is None:
+        raw_posix, norm = _prepare_raw_rel_path(item)
+        if raw_posix is None or norm is None:
             violations.append(Violation(item, 0, "path_escape", "path must be relative and stay inside root"))
-        elif norm not in seen:
-            seen.add(norm)
-            checked.append(norm)
-    checked.sort()
+        elif raw_posix not in candidates:
+            candidates.append(raw_posix)
+    candidates.sort()
+
+    # Unresolvable requests are labelled by their raw path; resolved documents are labelled,
+    # deduplicated, and link-checked by their canonical repo-relative path. Markdown eligibility
+    # is merged across every requested alias before the single per-document check runs.
+    checked: list[str] = []
+    checked_seen: set[str] = set()
+    md_wanted: dict[str, bool] = {}
+
+    def _want_md(canonical: str, raw_posix: str) -> bool:
+        alias_md = raw_posix.lower().endswith(".md") or canonical.lower().endswith(".md")
+        first = canonical not in md_wanted
+        md_wanted[canonical] = md_wanted.get(canonical, False) or alias_md
+        return first
+
+    def _record_checked(label: str) -> bool:
+        if label in checked_seen:
+            return False
+        checked_seen.add(label)
+        checked.append(label)
+        return True
 
     resolved_commit: str | None = None
+    root_resolved = _safe_resolve(root, strict=True)
     if rev is not None:
         resolved_commit = _resolve_commit(root, rev)
         commit_blobs, commit_dirs, commit_symlinks = _commit_tree_index(root, resolved_commit)
@@ -415,14 +499,17 @@ def run_check(root: Path, paths: list[str] | None = None, *, rev: str | None = N
             for k, v in _read_commit_blobs(root, list(commit_symlinks.items())).items()
         }
         present_oids: list[tuple[str, str]] = []
-        for rel in checked:
-            resolved_rel, status = _resolve_commit_path(rel, commit_blobs, commit_dirs, commit_symlinks, sym_targets)
+        for raw_posix in candidates:
+            resolved_rel, status = _resolve_commit_path(raw_posix, commit_blobs, commit_dirs, commit_symlinks, sym_targets)
             if status == "path_escape":
-                violations.append(Violation(rel, 0, "path_escape", "symlink escapes repository root"))
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "path_escape", "symlink escapes repository root"))
             elif status == "blob" and resolved_rel is not None:
-                present_oids.append((rel, commit_blobs[resolved_rel]))
+                if _want_md(resolved_rel, raw_posix) and _record_checked(resolved_rel):
+                    present_oids.append((resolved_rel, commit_blobs[resolved_rel]))
             else:
-                violations.append(Violation(rel, 0, "missing_file", f"not present in commit {resolved_commit}"))
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "missing_file", f"not present in commit {resolved_commit}"))
         blob_map = _read_commit_blobs(root, present_oids)
         for rel, _oid in present_oids:
             violations.extend(
@@ -430,32 +517,57 @@ def run_check(root: Path, paths: list[str] | None = None, *, rev: str | None = N
                     rel, blob_map[rel], root, from_commit=True,
                     commit_blobs=commit_blobs, commit_dirs=commit_dirs,
                     commit_symlinks=commit_symlinks, sym_targets=sym_targets,
+                    check_markdown=md_wanted[rel],
                 ),
             )
+    elif root_resolved is None or not root_resolved.is_dir():
+        for raw_posix in candidates:
+            _record_checked(raw_posix)
+            violations.append(Violation(raw_posix, 0, "missing_file", "unreadable repository root"))
     else:
-        root_resolved = root.resolve()
-        for rel in checked:
-            full = root / rel
-            try: resolved = full.resolve()
-            except (OSError, ValueError) as exc:
-                violations.append(Violation(rel, 0, "missing_file", f"unreadable path: {type(exc).__name__}"))
+        targets: dict[str, Path] = {}
+        for raw_posix in candidates:
+            target_path, status = _resolve_worktree_path(root_resolved, raw_posix)
+            if status == "path_escape":
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "path_escape", "symlink escapes repository root"))
                 continue
-            if not resolved.is_relative_to(root_resolved):
-                violations.append(Violation(rel, 0, "path_escape", "symlink escapes repository root"))
+            if status in ("broken_link", "invalid"):
+                _record_checked(raw_posix)
+                reason = "symlink loop" if status == "broken_link" else "invalid path"
+                violations.append(Violation(raw_posix, 0, "missing_file", f"unreadable path: {reason}"))
                 continue
-            if not full.is_file():
-                violations.append(Violation(rel, 0, "missing_file", "file does not exist"))
+            if status != "ok" or target_path is None:
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "missing_file", "file does not exist"))
                 continue
-            try: raw = full.read_bytes()
+            try:
+                is_reg = stat.S_ISREG(os.stat(target_path).st_mode)
             except OSError as exc:
-                violations.append(Violation(rel, 0, "missing_file", f"read failed: {type(exc).__name__}"))
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "missing_file", f"unreadable path: {type(exc).__name__}"))
                 continue
-            violations.extend(check_document_bytes(rel, raw, root, from_commit=False))
+            if not is_reg:
+                _record_checked(raw_posix)
+                violations.append(Violation(raw_posix, 0, "missing_file", "file does not exist"))
+                continue
+            canonical = target_path.relative_to(root_resolved).as_posix()
+            if _want_md(canonical, raw_posix) and _record_checked(canonical):
+                targets[canonical] = target_path
+        for canonical, target_path in targets.items():
+            try: raw = target_path.read_bytes()
+            except OSError as exc:
+                violations.append(Violation(canonical, 0, "missing_file", f"read failed: {type(exc).__name__}"))
+                continue
+            violations.extend(check_document_bytes(
+                canonical, raw, root_resolved, from_commit=False, check_markdown=md_wanted[canonical],
+            ))
 
+    checked.sort()
     violations.sort(key=lambda v: (v.path, v.line, v.code, v.detail))
     return {
         "checked_count": len(checked), "checked_paths": checked, "ok": not violations,
-        "rev": resolved_commit, "root": root.resolve().as_posix(),
+        "rev": resolved_commit, "root": (root_resolved if root_resolved is not None else root).as_posix(),
         "violation_count": len(violations), "violations": [v.to_dict() for v in violations],
     }
 
@@ -471,6 +583,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = run_check(args.root, args.paths, rev=args.rev)
     except GitError as exc:
+        if args.json:
+            root_resolved = _safe_resolve(args.root, strict=True)
+            err_report = {
+                "checked_count": 0,
+                "checked_paths": [],
+                "error": str(exc),
+                "ok": False,
+                "rev": args.rev,
+                "root": (root_resolved if root_resolved is not None else args.root).as_posix(),
+                "violation_count": 0,
+                "violations": [],
+            }
+            print(json.dumps(err_report, indent=2, sort_keys=True))
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

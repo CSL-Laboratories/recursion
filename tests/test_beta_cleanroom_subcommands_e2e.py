@@ -295,12 +295,19 @@ class BetaCleanroomSubcommands(unittest.TestCase):
                 if command == "tui":
                     self.assertTrue(out.startswith("usage: recursion-tui "), out)
                     self.assertIn("--plain", out)
-                elif LINUX and command == "serve":
+                    return
+                if LINUX and command == "serve":
                     self.assertTrue(out.startswith("usage: "), out)
                     self.assertIn("--sweep-seconds", out)
                 else:
                     self.assertTrue(out.startswith(f"usage: {script} {command} "), out)
-                    self.assertIn("--gui-port" if command.endswith("serve") else "--help", out)
+                if command in {"serve", "local-serve"}:
+                    self.assertIn("--gui-port", out)
+                else:
+                    self.assertIn("--help", out)
+                if command == "observe":
+                    self.assertIn("--json", out)
+                    self.assertNotIn("--gui-port", out)
 
         self.run_cases(DAEMONS, [(name, "--help") for name in COMMANDS], check)
 

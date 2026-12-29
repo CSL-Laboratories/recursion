@@ -105,9 +105,7 @@ class DurableTripEpochTests(unittest.TestCase):
 
         # A's original lease fails, and conditional renewal pinned to revision 1 fails closed.
         self.assertFalse(a.reset_after_probe(CONN, lease_a, True))
-        with self.assertRaises(Refused) as caught:
-            a.begin_probe(CONN, expected_revision=1)
-        self.assertEqual(caught.exception.code, "trip_revision_mismatch")
+        self.assertIsNone(a.begin_probe(CONN, expected_revision=1))
         self.assertTrue(a.tripped(CONN))
         self.assertTrue(b.tripped(CONN))
         with self.assertRaises(Refused) as check_err:

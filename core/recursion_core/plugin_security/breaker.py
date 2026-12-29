@@ -273,11 +273,12 @@ class ConnectionBreaker:
         with self._lock:
             return self._reported_revisions.get(connection)
 
-    def begin_probe(self, connection: str, *, expected_revision: int | None = None) -> str:
+    def begin_probe(self, connection: str, *, expected_revision: int | None = None) -> str | None:
         """Lease the one probe allowed on a tripped connection. Returns the lease id.
 
         When ``expected_revision`` is provided, the lease is granted only if the connection's
-        durable trip revision still matches it (otherwise refuses ``trip_revision_mismatch``).
+        durable trip revision still matches it; otherwise returns ``None`` without disturbing
+        the newer trip or any lease on it.
         """
         connection = _check_id(connection, "invalid_connection")
         if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
@@ -296,7 +297,7 @@ class ConnectionBreaker:
                 revision, owner, issued, expires = self._db.execute(
                     "SELECT revision, owner, issued, expires FROM probes WHERE connection=?", (connection,)).fetchone()
                 if expected_revision is not None and revision != expected_revision:
-                    raise Refused("trip_revision_mismatch")
+                    return None
                 if owner is not None and issued is not None and expires is not None and issued <= now < expires:
                     raise Refused("probe_lease_held")
                 lease = secrets.token_hex(16)
@@ -305,7 +306,7 @@ class ConnectionBreaker:
                     (self._owner, now, deadline, connection, revision),
                 ).rowcount
                 if updated != 1:
-                    raise Refused("trip_revision_mismatch")
+                    return None
             self._leases[connection] = (lease, revision)
             return lease
 

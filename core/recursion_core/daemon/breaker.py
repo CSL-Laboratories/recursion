@@ -329,10 +329,13 @@ class DurableRouteBreaker:
                 log.error('breaker store trip not cleared: missing durable trip revision for renewal')
                 return False
             renewed = self._stored.begin_probe(connection, expected_revision=revision)
+            if renewed is None:
+                log.error('breaker store trip not cleared: durable trip revision superseded')
+                return False
             if lease is not None:
                 log.warning("the breaker store's probe lease ended before the probe did; leasing again to clear the trip")
             return self._stored.reset_after_probe(connection, renewed, True)
-        except (Refused, sqlite3.Error) as exc:  # e.g. probe_lease_held, trip_revision_mismatch: trip stays
+        except (Refused, sqlite3.Error) as exc:  # e.g. probe_lease_held: the trip stays in the store
             log.error('breaker store trip not cleared: %s', _code(exc))
             return False
 

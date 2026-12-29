@@ -1,5 +1,7 @@
 # CI event-to-check contract
 
+> **Scope (maintainer-internal):** This contract documents repository CI workflows, event-to-check routing, and maintainer automation; it is not a user-facing product or API guide.
+
 - **Contract version:** v3.1. Live workflow trigger and `merge_group` notes reflect `master` (`.github/workflows/ci.yml`, `wave3a-*.yml`, `wave3b-*.yml`, `claude.yml`, `claude-conflict-writer.yml`, and `tools/ci_gate.py`). The October 2026 run-log observations and historical ruleset snapshot retain their v2.2 observation window. Check the workflow file at the event's commit for any later change.
 - **Historical contract:** v2.2 (2026-10-22) traced the October 2026 CI matrix after moving to GitHub-hosted runners in CSL-408 (#263); v3 traced the writer workflows (`claude.yml`, `claude-conflict-writer.yml`) at `cd3c6a9c8069e2a122b977f351bc8417d5bf1c96`. Historical `file:line` citations in the event tables refer to that v2.2 snapshot (`45fd109a0e5737d5978255139c0d4f2a99646016`) unless updated below; consult job and function names on `master` when line numbers shift.
 - **Which workflow version runs:** a pull-request run uses the workflow file from the PR merge ref. `workflow_dispatch` and `push` use the file at the event's commit. A row applies only where that file matches this base; otherwise the behaviour depends on that version.

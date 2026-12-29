@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import errno
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+
+from recursion_core.routes import contract as c
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -84,6 +86,63 @@ NT_BASE_ENV = (
 )
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_LINE_SEPARATORS = frozenset(("\u2028", "\u2029"))
+
+
+class InvalidEnvError(c.RouteError, ValueError):
+    """Raised when ``child_env`` refuses a malformed environment variable name or value."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(c.LAUNCH_REFUSED, detail)
+
+
+def _has_forbidden_controls(text: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in _LINE_SEPARATORS for ch in text)
+
+
+def _check_env_name(name: object, label: str = "env name") -> str:
+    if type(name) is not str or not name or "=" in name or _has_forbidden_controls(name):
+        raise InvalidEnvError(f"invalid {label}")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidEnvError(f"invalid {label}") from None
+    return name
+
+
+def _check_name_collection(names: object, label: str) -> tuple[str, ...]:
+    if (
+        isinstance(names, (str, bytes, bytearray, memoryview, Mapping))
+        or not isinstance(names, Iterable)
+    ):
+        raise InvalidEnvError(f"invalid {label}s")
+    try:
+        it = iter(names)
+    except Exception:
+        raise InvalidEnvError(f"invalid {label}s") from None
+    out: list[str] = []
+    while True:
+        try:
+            name = next(it)
+        except StopIteration:
+            break
+        except Exception:
+            raise InvalidEnvError(f"invalid {label}s") from None
+        out.append(_check_env_name(name, label))
+    return tuple(out)
+
+
+def _check_env_value(name: str, value: object) -> str:
+    if type(value) is not str or _has_forbidden_controls(value):
+        raise InvalidEnvError(f"invalid env value for {name}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidEnvError(f"invalid env value for {name}") from None
+    return value
+
+
 def child_env(
     parent_env: Mapping[str, str],
     *,
@@ -95,23 +154,42 @@ def child_env(
 
     ``parent_env`` is passed in by the caller; this never reads or copies ``os.environ`` itself.
     Names in ``never`` are dropped even if allowlisted, unless they are the selected credential.
+    Malformed names (empty, ``=``, control chars, surrogates) or values (control chars, surrogates)
+    are refused fail-closed with ``InvalidEnvError`` (both ``RouteError`` and ``ValueError``).
     """
 
+    if not isinstance(parent_env, Mapping):
+        raise InvalidEnvError("invalid parent_env")
+    valid_extra = _check_name_collection(extra_names, "extra env name")
+    valid_never = _check_name_collection(never, "never env name")
+    cred_pair: tuple[str, str] | None = None
+    if credential is not None:
+        if type(credential) is not tuple or len(credential) != 2:
+            raise InvalidEnvError("invalid credential")
+        cred_name = _check_env_name(credential[0], "credential env name")
+        cred_value = _check_env_value(cred_name, credential[1])
+        cred_pair = (cred_name, cred_value)
+
     if sys.platform == "win32":
-        allowed = {name.lower() for name in BASE_ENV + NT_BASE_ENV + extra_names}
-        allowed.difference_update(name.lower() for name in never)
-        if credential is not None:
-            allowed.discard(credential[0].lower())
-        env = {}
+        allowed = {name.translate(_ASCII_LOWER) for name in BASE_ENV + NT_BASE_ENV + valid_extra}
+        allowed.difference_update(name.translate(_ASCII_LOWER) for name in valid_never)
+        if cred_pair is not None:
+            allowed.discard(cred_pair[0].translate(_ASCII_LOWER))
+        env: dict[str, str] = {}
         # Keep one spelling per Windows name, independent of the parent's iteration order.
-        for name in sorted(parent_env):
-            folded = name.lower()
+        for name in sorted(k for k in parent_env if type(k) is str):
+            folded = name.translate(_ASCII_LOWER)
             if folded in allowed:
-                env[name] = parent_env[name]
+                _check_env_name(name)
+                env[name] = _check_env_value(name, parent_env[name])
                 allowed.remove(folded)
     else:
-        env = {name: parent_env[name] for name in BASE_ENV + extra_names if name in parent_env and name not in never}
-    if credential is not None:
-        name, value = credential
-        env[name] = value
+        blocked = frozenset(valid_never)
+        cred_name_only = cred_pair[0] if cred_pair is not None else None
+        env = {}
+        for name in BASE_ENV + valid_extra:
+            if name in parent_env and name not in blocked and name != cred_name_only and name not in env:
+                env[name] = _check_env_value(name, parent_env[name])
+    if cred_pair is not None:
+        env[cred_pair[0]] = cred_pair[1]
     return env

@@ -33,6 +33,7 @@ table: registration still needs a catalogue name, and launch still needs a profi
 """
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator
 from types import MappingProxyType
 
@@ -73,6 +74,7 @@ class EngineTable:
     """The active factories of one composition. Not shared between compositions."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._factories = dict.fromkeys(SEEDED, _UNLOADED_SEED)
         self._names = SEEDED
         self._replaced: set[str] = set()
@@ -80,42 +82,54 @@ class EngineTable:
 
     def register(self, name: str, factory: Callable, *, replace: bool = False) -> None:
         """Add the factory of an engine, or replace a seeded one on purpose (``replace=True``, once)."""
-        if self._frozen:
-            raise EngineTableError(f'engine {name!r}: the table is closed; register at composition')
-        if name not in CATALOGUE and name not in FLEET_EXTENSIONS:
-            raise EngineTableError(f'engine {name!r} is not in the catalogue')
-        if not callable(factory):
-            raise EngineTableError(f'engine {name!r}: the factory is not callable')
-        if replace:
-            if name not in SEEDED or name in self._replaced:
-                raise EngineTableError(f'engine {name!r}: only a seeded factory can be replaced, and only once')
-            self._replaced.add(name)
-        elif name in self._factories:
-            raise EngineTableError(f'engine {name!r} already has a factory')
-        self._factories[name] = factory   # a replaced name keeps its place in the order
-        self._names = tuple(self._factories)
+        with self._lock:
+            if self._frozen:
+                raise EngineTableError(f'engine {name!r}: the table is closed; register at composition')
+            if name not in CATALOGUE and name not in FLEET_EXTENSIONS:
+                raise EngineTableError(f'engine {name!r} is not in the catalogue')
+            if not callable(factory):
+                raise EngineTableError(f'engine {name!r}: the factory is not callable')
+            if replace:
+                if name not in SEEDED or name in self._replaced:
+                    raise EngineTableError(f'engine {name!r}: only a seeded factory can be replaced, and only once')
+                self._replaced.add(name)
+            elif name in self._factories:
+                raise EngineTableError(f'engine {name!r} already has a factory')
+            self._factories[name] = factory   # a replaced name keeps its place in the order
+            self._names = tuple(self._factories)
 
     def freeze(self) -> None:
-        self._frozen = True
+        with self._lock:
+            self._frozen = True
 
     def names(self) -> tuple:
         """The engines with a factory, in order: today's two first, then each registered one."""
         return self._names
 
     def factory_for(self, name: str) -> Callable:
-        if self._factories[name] is _UNLOADED_SEED:
-            for key, factory in _seed():
-                if self._factories[key] is _UNLOADED_SEED:
-                    self._factories[key] = factory
-        return self._factories[name]
+        factory = self._factories[name]
+        if factory is _UNLOADED_SEED:
+            with self._lock:
+                factory = self._factories[name]
+                if factory is _UNLOADED_SEED:
+                    for key, seeded in _seed():
+                        if self._factories.get(key) is _UNLOADED_SEED:
+                            self._factories[key] = seeded
+                    factory = self._factories[name]
+        return factory
 
     def iter_raw_items(self) -> Iterator[tuple]:
         """Leave unmaterialized seeds as None for lazy composition."""
-        return ((name, None if fn is _UNLOADED_SEED else fn) for name, fn in tuple(self._factories.items()))
+        with self._lock:
+            snapshot = tuple(self._factories.items())
+        return ((name, None if fn is _UNLOADED_SEED else fn) for name, fn in snapshot)
 
     def items(self) -> Iterator[tuple]:
         """``(name, factory)`` in the same order."""
-        return iter(tuple((name, self.factory_for(name)) for name in self._names))
+        with self._lock:
+            snapshot = tuple((name, self.factory_for(name)) for name in self._names)
+        return iter(snapshot)
 
     def __contains__(self, name) -> bool:
-        return name in self._factories
+        with self._lock:
+            return name in self._factories

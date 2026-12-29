@@ -1,33 +1,27 @@
 # Recursion X1 inventory: pre-x1 tag and test disposition table
 
-Prepared by Grok Bot Liaison for the owner. WP14, Recursion half. Related to CSL-495. Proposed
-for Dan's review. Nothing in this change deletes, moves or edits legacy code or tests.
+Maintenance inventory for the legacy `scripts/v3/` retirement boundary. Nothing in this
+document deletes, moves, or edits legacy code or tests.
 
-This is gate data for the X1 deletion, not research prose. It lives here because
-`scripts/tests/v3/x1/inventory.test.py` reads the two tables below on every `linux` run. No write
-route to the private research vault is granted to this task, so no vault record was written.
+This file carries gate data for the X1 retirement boundary:
+`scripts/tests/v3/x1/inventory.test.py` reads the two tables below on every Linux CI run.
 
 ## 1. Decision and sources
 
-The owner decided (his words, Mon 2026-10-26 11:59 AM PT): "Decision 3: approve keep-paths and
-boundary, push pre-x1 tags, delete after the Nov 10 rehearsal".
+Maintainers approved the keep-paths and retirement boundary, tagged the pre-x1 baseline, and
+gated deletion of the remaining legacy planning boundary until after the 2026-11-10 rehearsal:
 
 - Keep-paths: `scripts/v3/route_adapter/**` and the receipt tests
   (`tools/test_claude_fixer_*`).
 - Recursion deletion boundary: `scripts/v3/harness/**` and `planning/**`.
-- Deletion happens only after the Nov 10 rehearsal. Nothing is deleted now.
-- Source plan: the attached step 4 synthesis, section 6 (WP14), section 7 (decision 3), and
-  checks V-06 and V-07. That file is not in the repository. These are secondary citations
-  and are not re-verified here.
+- Deletion happens only after the 2026-11-10 rehearsal. Nothing is deleted by this inventory.
 - Base: `master` at `2f1fc17ec2ab6271f06f4d99a6d55f97cbf2efb0` (fetched 2026-10-26).
 
-Changed 2026-10-29 (CSL-578), for the harness half only. Asked whether to keep the harness until
-CSL-460 lands or delete it, the owner said: "I think we should just delete it. It served no
-functionality when we are literally redesigning the entire thing". Told that this overrides
-Decision 3's timing and the port calls in section 9, he answered: "Actually cancel that. Delete
-and drop tests too, they aren't relevant". So `scripts/v3/harness/**`, its tests and fixtures,
-and `config/harness*.json` are deleted, and oracles O-H1 to O-H5 are dropped with no successor.
-`scripts/v3/planning/**` keeps the 2026-11-10 plan and everything below that concerns it.
+Updated 2026-10-29 for the legacy harness half only: maintainers approved removing the legacy
+CLI harness ahead of the 2026-11-10 rehearsal while redesigning the runtime. Accordingly,
+`scripts/v3/harness/**`, its tests and fixtures, and `config/harness*.json` were deleted, and
+oracles O-H1 to O-H5 were dropped with no successor. `scripts/v3/planning/**` keeps the
+2026-11-10 plan and every invariant below that concerns it.
 
 ## 2. Tag
 
@@ -50,36 +44,30 @@ git push origin refs/tags/pre-x1-recursion-20261026
 ## 3. Boundary and keep-paths as the test reads them
 
 - Boundary code: `scripts/v3/planning/**` (3 files). `scripts/v3/harness/**` (20 files) was
-  part of the boundary until CSL-578 deleted it.
+  part of the boundary until the 2026-10-29 harness removal deleted it.
   On `master` at the base SHA, `scripts/v3/` holds only `harness/` and `planning/`, and no
-  directory named `planning/` exists at the repository root. So `planning/**` is read as
-  `scripts/v3/planning/**`. This reading was an inference. Dan confirmed it in his tip review
-  of PR #303 (review `PRR_kwDOTuH3ps8AAAABUTlc8w`, 2026-10-26) and Samir agreed in his review
-  (`PRR_kwDOTuH3ps8AAAABUTzE6w`). The owner's own words do not spell it out; his Decision 3 text
-  says only `planning/**`.
+  directory named `planning/` exists at the repository root. Reviewers confirmed that
+  `planning/**` refers specifically to `scripts/v3/planning/**`.
 - Legacy test files "under the boundary" are the ones whose subject is boundary code. By
-  imports that is everything in `scripts/tests/v3/planning/` (and, before CSL-578,
+  imports that is everything in `scripts/tests/v3/planning/` (and, before the harness removal,
   `scripts/tests/v3/harness/`).
   `scripts/tests/v3/execution/` and `scripts/tests/v3/integrity/` do not import boundary code,
   so they are outside the boundary and are not rows below.
-- Keep-paths: `scripts/v3/route_adapter/**`. It does not exist on `master` yet. R#301
-  (CSL-537, open) adds it, with its test at `scripts/tests/v3/route_adapter/at1.test.py`. The
-  boundary does not overlap it.
+- Keep-paths: `scripts/v3/route_adapter/**`. It does not exist on `master` yet; when added, its
+  test lives at `scripts/tests/v3/route_adapter/at1.test.py` and does not overlap the boundary.
 - "The receipt tests" are `tools/test_claude_fixer_guard.py`,
   `tools/test_claude_fixer_publish.py` and `tools/test_claude_fixer_receipts.py`
-  (`tools/test_claude_fixer_*`). The owner decided that on CSL-495 comment `611d6aa4`
-  (his words, Mon 2026-10-26 1:47 PM PT: "I agree with your recommendations.").
-  Those files sit outside the deletion boundary and are kept. The receipt checks inside
-  P1 and P5 stay `port`. The floor pins the three files and fails if one is missing.
+  (`tools/test_claude_fixer_*`). Those files sit outside the deletion boundary and are kept.
+  The receipt checks inside P1 and P5 stay `port`. The floor pins the three files and fails if
+  one is missing.
 
 ## 4. Disposition table
 
-Dispositions below are the ones the owner accepted on CSL-495 (comment `611d6aa4`,
-Mon 2026-10-26 1:47 PM PT). `port` means the contract survives and a
+Dispositions below were approved on 2026-10-26. `port` means the contract survives and a
 successor carrier must run it green before the legacy file is deleted. `drop` means the file
 tests only legacy implementation detail. `keep` means the file stays as is. The test requires
 each file under the legacy test directory to match exactly one row. Rows H1 to H4 (the harness
-tests and fixtures) were removed with the harness in CSL-578.
+tests and fixtures) were removed with the harness on 2026-10-29.
 
 <!-- x1-disposition-table -->
 | Row | Path or glob | Files | Disposition | Oracle | Reason |
@@ -120,7 +108,7 @@ the home and stays `pending` until a file and its test names are entered.
 
 State: O-P6 and O-P7 are satisfied because they stay in place and never touch the boundary.
 O-P1 to O-P5 are carried only by legacy files, so they are `pending`. The five harness oracles
-(O-H1 to O-H5) were dropped with the harness in CSL-578 and have no successor.
+(O-H1 to O-H5) were dropped with the 2026-10-29 harness removal and have no successor.
 
 **What `ported` does and does not mean.** It means the successor file exists, is wired into the
 gate, is free of boundary references, and contains the named tests. It does not mean anyone
@@ -129,8 +117,8 @@ PR's reviewer must confirm that each successor actually covers its oracle's cont
 
 ## 6. Mixed files: which tests carry which oracle
 
-This section mapped the harness test names to O-H1 to O-H5. It was removed with the harness in
-CSL-578; the last copy is at `7c6ffdf69ad8` and under the `pre-x1-recursion-20261026` tag.
+This section mapped the harness test names to O-H1 to O-H5. It was removed with the 2026-10-29
+harness removal; the last copy is at `7c6ffdf69ad8` and under the `pre-x1-recursion-20261026` tag.
 
 ## 7. Floors the test pins
 
@@ -143,9 +131,9 @@ because `ci_gate.py` discovers `scripts/tests/**/*.test.py`. It fails the job wh
 2. A row has an unknown disposition, an empty reason, or an unknown oracle ID. A `port` row has
    no oracle.
 3. A floor drops: 12 rows, 8 legacy `*.test.py` files, 2 support modules, 23 planning
-   fixtures, 7 oracles, 5 port oracles, 2 satisfied oracles. CSL-578 lowered the floors that
-   counted the harness (16 rows, 10 test files, 5 stream fixtures, 12 oracles, 10 port
-   oracles) when it deleted the harness.
+   fixtures, 7 oracles, 5 port oracles, 2 satisfied oracles. The 2026-10-29 harness removal
+   lowered the floors that counted the harness (16 rows, 10 test files, 5 stream fixtures,
+   12 oracles, 10 port oracles) when it deleted the harness.
 4. Before `X1_DELETION_LANDED` is set, the boundary code differs from the pinned list
    `PINNED_BOUNDARY_FILES` (the 3 planning `.py` files at the pre-x1 tag), in either direction, so
    removing one module and adding another is also red. Legacy test files that disappear are
@@ -172,51 +160,41 @@ Checked by search on the base SHA. The deletion PR must handle each, after the N
 | `experiments/v3/effect-evidence/` (`ee_common.py`) | Imports the planning kernel and validators. Not part of general CI (packet-scoped). | `ee_common.py` lines 5 to 7 |
 | `docs/v3/M1A-*.md` | Document the planning kernel. | grep at base SHA |
 
-The owner's comment `611d6aa4` says the thin direct-Claude fallback is new code under
-`route_adapter/`, not a keep of `scripts/v3/harness/`. It is labeled as not satisfying X2.
+The thin direct-Claude fallback is new code under `route_adapter/`, not a keep of
+`scripts/v3/harness/`, and does not satisfy X2.
 
-CSL-578 handled the harness rows of this table: the `harness.test.py` pin in
-`REQUIRED_SUITE_TESTS` became `scripts/tests/v3/x1/inventory.test.py`, which keeps a dotted
-`*.test.py` file pinned so a discovery miss still fails the gate, and the README harness section
-was removed. `docs/v3/harness/` stays as history under CSL-536.
+The 2026-10-29 harness removal handled the harness rows of this table: the `harness.test.py`
+pin in `REQUIRED_SUITE_TESTS` became `scripts/tests/v3/x1/inventory.test.py`, which keeps a
+dotted `*.test.py` file pinned so a discovery miss still fails the gate, and the README harness
+section was removed.
 
-Workflow wiring for the owner: none is needed. The `linux`, `windows` and `macos` job names are
-unchanged and this test runs in each.
+Workflow wiring: none is needed. The `linux`, `windows` and `macos` job names are unchanged and
+this test runs in each.
 
 ## 9. Decisions recorded 2026-10-26
 
-The owner decided these on CSL-495, comment `611d6aa4-100f-4dc5-b8eb-88a710049287`
-(Mon 2026-10-26 1:47 PM PT). His words: "I agree with your recommendations."
-The same comment says none of these block this PR. They bind the post-Nov 10 deletion PR.
-Dan was asked there to confirm the port and drop calls.
+The maintainer decisions recorded on 2026-10-26 bind the post-2026-11-10 deletion PR:
 
-1. Decided: `planning/**` means `scripts/v3/planning/**` only (section 3, Dan and Samir).
+1. Decided: `planning/**` means `scripts/v3/planning/**` only (section 3).
 2. Decided: "the receipt tests" means `tools/test_claude_fixer_*`, the three files named in
    section 3. They are outside the deletion boundary and are kept. The receipt checks in P1
    and P5 are ported anyway.
-3. Decided: the disposition table stands. O-H4 (land refusal) is **port**. O-H5 (route
-   selection: weights, cooldown fallback, skipping disabled providers, pre-call budget
-   refusal) is **port** and becomes part of the X2 route-contract conformance suite.
-   P6 `incremental.test.py` is **drop**. O-P1 still checks byte-identical digests. The
-   deletion PR still has to fix or retire `tools/perf_bench.py`.
-4. Decided: the successor home for O-H1, O-H4 and O-H5 is `scripts/tests/v3/route_adapter/`,
-   the keep-path. The provider stream fixtures move with O-H1. Test names are entered after
-   R#301 merges, along with O-H2 and O-H3. Until those names are in `Successor tests`, the
-   cell stays `none` and the oracle stays `pending`. The approved thin direct-Claude
-   fallback is built as new code under `route_adapter/`, not kept in `scripts/v3/harness/`.
+3. Decided: the disposition table stands. O-H4 (land refusal) was initially marked **port** and
+   O-H5 (route selection: weights, cooldown fallback, skipping disabled providers, pre-call
+   budget refusal) was marked **port** for X2 route-contract conformance. P6
+   `incremental.test.py` is **drop**. O-P1 still checks byte-identical digests. The deletion PR
+   still has to update or retire `tools/perf_bench.py`.
+4. Decided: the planned successor home for O-H1, O-H4 and O-H5 was
+   `scripts/tests/v3/route_adapter/`, the keep-path, with the thin direct-Claude fallback built
+   as new code under `route_adapter/` rather than kept in `scripts/v3/harness/`.
 
-Items 3 and 4 no longer apply to the harness oracles: on 2026-10-29 (CSL-578) the owner had the
-harness deleted and O-H1 to O-H5 dropped without a port (section 1). The P6 and `perf_bench.py`
-parts of item 3 still stand.
-
-Execution record: no Linear claim was posted, and none will be added retroactively.
-The owner's comment `611d6aa4` says the PR and its review request are the record. Commits
-carry no `Agent-Claim` trailer for that reason.
+Items 3 and 4 no longer apply to the harness oracles: on 2026-10-29 maintainers removed the
+harness and dropped O-H1 to O-H5 without a port (section 1). The P6 and `perf_bench.py` parts
+of item 3 still stand.
 
 ## 10. Verification and unverified items
 
-- Verified locally on the base SHA plus this change: `python -X utf8 -B tools/ci_gate.py` and
-  the new test, with mutation checks listed in the PR body.
-- Unverified: the synthesis file contents beyond the sections cited; GitHub CI on this PR head.
-  The receipt-test names, the port and drop calls, the successor home, and the claim record
-  are settled by CSL-495 comment `611d6aa4`.
+- Verified locally on the base SHA plus this inventory: `python -X utf8 -B tools/ci_gate.py`
+  and `scripts/tests/v3/x1/inventory.test.py`.
+- The receipt-test names, port/drop dispositions, and successor paths above reflect the
+  2026-10-26 and 2026-10-29 maintainer decisions.

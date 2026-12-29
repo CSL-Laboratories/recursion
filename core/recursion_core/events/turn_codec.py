@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import struct
 import zlib
@@ -67,6 +68,7 @@ LZ4_MFLIMIT = 12
 LZ4_MAX_OFFSET = 65535
 _LZ4_HASH_MUL = 2654435761
 _LZ4_U32 = struct.Struct('<I').unpack_from
+_NATIVE_LZ4_MAX_BYTES = 1 << 20
 
 
 class TurnFrameError(ValueError):
@@ -216,6 +218,26 @@ def frame_digest(frame: bytes) -> bytes:
     return hashlib.sha256(frame).digest()
 
 
+def _lz4_frame_compress(data: bytes) -> bytes:
+    if not data or len(data) > _NATIVE_LZ4_MAX_BYTES or (os.environ.get('RECURSION_NATIVE') or '').strip() == '0':
+        return lz4_block_compress(data)
+    from recursion_core.events import _lz4_native
+    return _lz4_native.compress_frame_lz4(data)
+
+
+def _lz4_frame_decompress(body: bytes, length: int) -> bytes:
+    if (
+        not body
+        or length < 0
+        or length > _NATIVE_LZ4_MAX_BYTES
+        or len(body) > _NATIVE_LZ4_MAX_BYTES
+        or (os.environ.get('RECURSION_NATIVE') or '').strip() == '0'
+    ):
+        return lz4_block_decompress(body, length)
+    from recursion_core.events import _lz4_native
+    return _lz4_native.decompress_frame_lz4(body, length)
+
+
 def encode_frame(record, prev_digest: bytes, codec: int = CODEC_ZLIB) -> bytes:
     """The TBW1 frame of ``record`` chained to the frame whose digest is ``prev_digest``."""
     validate_record(record)
@@ -229,7 +251,7 @@ def encode_frame(record, prev_digest: bytes, codec: int = CODEC_ZLIB) -> bytes:
     if codec == CODEC_ZLIB:
         body = zlib.compress(data, 6)
     elif codec == CODEC_LZ4:
-        body = lz4_block_compress(data)
+        body = _lz4_frame_compress(data)
     else:
         raise TurnFrameError('codec_unknown')
     return _HEADER.pack(MAGIC, codec, len(data), zlib.crc32(data), prev_digest) + body
@@ -246,7 +268,7 @@ def _decompress(codec: int, body: bytes, length: int) -> bytes:
             raise TurnFrameError('frame_truncated')
         return data
     if codec == CODEC_LZ4:
-        return lz4_block_decompress(body, length)
+        return _lz4_frame_decompress(body, length)
     raise TurnFrameError('codec_unknown')
 
 

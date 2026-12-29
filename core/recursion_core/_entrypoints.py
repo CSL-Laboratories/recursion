@@ -61,9 +61,9 @@ _SETUP_SPECS = (
 )
 _SETUP_COMMANDS = frozenset(name for name, _ in _SETUP_SPECS)
 _DESCRIPTION = (
-    "Linux only: systemd installation and service management. "
-    "Recursion supports local doctor and serve on Windows, macOS and Linux. "
-    "Use local-doctor or local-serve for the cross-OS runtime. "
+    "Cross-OS local runtime on Windows, macOS and Linux: local-doctor, local-serve, doctor, serve. "
+    "Linux only: systemd management (install, upgrade, uninstall, provision, up) and "
+    "Linux-only CLI commands (tui, config-view, observe, import, explain). "
     "--version prints the installed csl-recursion version."
 )
 
@@ -466,8 +466,8 @@ def _daemon_build() -> bool:
 
 def _platform_detail() -> str:
     prog = _prog()
-    return (f"{prog} runs on Linux (a systemd user service); this system is {sys.platform}. "
-            "Windows and macOS are not supported yet. "
+    return (f"This {prog} command is currently available only on Linux; this system is {sys.platform}. "
+            "Windows and macOS are not supported yet for this command. "
             f"For the local runtime, run {prog} local-doctor or {prog} local-serve --with-gui "
             "(add --once for a smoke check).")
 

@@ -15,6 +15,7 @@ deduplicated side-blobs on top of ``turnlog`` and ``turn_codec``.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sys
@@ -45,32 +46,19 @@ def __getattr__(name):
 
 
 __all__ = [
-    'EffectTicket',
-    'EventStore',
-    'Resumed',
-    'STORE_FILE',
-    'StoreError',
-    'TURNLOG_FILE',
-    'TurnConflict',
-    'TurnLog',
-    'TurnLogRefusal',
-    'append_flight_turn',
-    'bind_turnlog',
-    'decode_flight_frame',
-    'encode_flight_frame',
-    'export_compliance_bundle',
-    'open_store',
-    'open_turnlog',
-    'register',
-    'turnlog_of',
-    'unbind_turnlog',
+    'EffectTicket', 'EventStore', 'Resumed', 'STORE_FILE', 'StoreError', 'TURNLOG_FILE',
+    'TurnConflict', 'TurnLog', 'TurnLogRefusal', 'append_flight_turn', 'bind_turnlog',
+    'decode_flight_frame', 'encode_flight_frame', 'export_compliance_bundle',
+    'open_store', 'open_turnlog', 'register', 'turnlog_of', 'unbind_turnlog',
 ]
 
 STORE_FILE = 'events.sqlite3'
 TURNLOG_FILE = 'flight_turns.tbw1.sqlite3'
 _SAFE_TURNLOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 _TURNLOG_LOCK = threading.Lock()
+_TURNLOG_COND = threading.Condition(_TURNLOG_LOCK)
 _TURNLOGS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+_TURNLOG_INFLIGHT: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
 _REAPER_LOCK = threading.Lock()
 _REAPER_QUEUE = None
 _REAPER_THREAD: threading.Thread | None = None
@@ -112,85 +100,86 @@ def _target_turnlog_path(state_dir, filename: str) -> str:
 
 
 def open_turnlog(
-    state_dir,
-    *,
-    filename: str = TURNLOG_FILE,
-    k: int = 9,
-    inline_threshold: int = 4096,
-    codec: str = 'zlib',
-    synchronous: str = 'FULL',
-    clock=None,
+    state_dir, *, filename: str = TURNLOG_FILE, k: int = 9, inline_threshold: int = 4096,
+    codec: str = 'zlib', synchronous: str = 'FULL', clock=None,
 ) -> _hooks.TurnLog:
     """Open a live TBW1 ``TurnLog`` inside ``state_dir`` with SHA-256 blob deduplication."""
     from recursion_core.events import turnlog
 
     target = _target_turnlog_path(state_dir, filename)
     return turnlog.TurnLog(
-        target,
-        k=k,
-        inline_threshold=inline_threshold,
-        codec=codec,
-        synchronous=synchronous,
-        clock=clock,
+        target, k=k, inline_threshold=inline_threshold, codec=codec, synchronous=synchronous, clock=clock,
     )
 
 
 def _run_close_quietly(log_handle) -> None:
-    try:
+    with contextlib.suppress(Exception):
         log_handle.close()
-    except Exception:
-        pass
+
+
+def _reap_turnlog_item(item) -> None:
+    log_handle, retired_flag = item if isinstance(item, tuple) and len(item) == 2 else (item, None)
+    if retired_flag is not None:
+        if retired_flag[0]:
+            return
+        retired_flag[0] = True
+    _run_close_quietly(log_handle)
 
 
 def _turnlog_reaper_loop(reaper_queue) -> None:
     while True:
-        _run_close_quietly(reaper_queue.get())
+        _reap_turnlog_item(reaper_queue.get())
+
+
+def _start_clean_daemon_thread(target, args: tuple, *, name: str) -> threading.Thread:
+    """Start a daemon thread without inheriting caller ContextVar bindings."""
+    import contextvars
+
+    kwargs = {'target': target, 'args': args, 'name': name, 'daemon': True}
+    if hasattr(sys.flags, 'thread_inherit_context'):
+        kwargs['context'] = contextvars.Context()
+    try:
+        thread = threading.Thread(**kwargs)
+    except TypeError:
+        kwargs.pop('context', None)
+        thread = threading.Thread(**kwargs)
+    contextvars.Context().run(thread.start)
+    return thread
+
+
+def _reaper_alive(pid: int) -> bool:
+    return _REAPER_PID == pid and _REAPER_QUEUE is not None and _REAPER_THREAD is not None and _REAPER_THREAD.is_alive()
 
 
 def _ensure_turnlog_reaper():
     global _REAPER_QUEUE, _REAPER_THREAD, _REAPER_PID
     pid = os.getpid()
-    if (
-        _REAPER_PID == pid
-        and _REAPER_QUEUE is not None
-        and _REAPER_THREAD is not None
-        and _REAPER_THREAD.is_alive()
-    ):
+    if _reaper_alive(pid):
         return _REAPER_QUEUE
     with _REAPER_LOCK:
-        if (
-            _REAPER_PID == pid
-            and _REAPER_QUEUE is not None
-            and _REAPER_THREAD is not None
-            and _REAPER_THREAD.is_alive()
-        ):
+        if _reaper_alive(pid):
             return _REAPER_QUEUE
         import queue
 
         reaper_queue = _REAPER_QUEUE if (_REAPER_PID == pid and _REAPER_QUEUE is not None) else queue.SimpleQueue()
-        thread = threading.Thread(
-            target=_turnlog_reaper_loop,
-            args=(reaper_queue,),
-            name='turnlog-finalizer-reaper',
-            daemon=True,
-        )
-        thread.start()
-        _REAPER_QUEUE = reaper_queue
-        _REAPER_THREAD = thread
-        _REAPER_PID = pid
+        thread = _start_clean_daemon_thread(_turnlog_reaper_loop, (reaper_queue,), name='turnlog-finalizer-reaper')
+        _REAPER_QUEUE, _REAPER_THREAD, _REAPER_PID = reaper_queue, thread, pid
         return reaper_queue
 
 
-def _close_turnlog_quietly(log_handle, reaper_queue=None) -> None:
-    if getattr(log_handle, '_writer', None) is threading.current_thread():
-        if reaper_queue is not None:
-            reaper_queue.put(log_handle)
-            return
-        try:
-            _ensure_turnlog_reaper().put(log_handle)
-        except Exception:
-            pass
+def _close_turnlog_quietly(log_handle, reaper_queue=None, retired_flag=None) -> None:
+    if retired_flag is not None and retired_flag[0]:
         return
+    # GC can run this inside a _TURNLOG_LOCK region, where joining a writer that needs the lock never returns.
+    lock_free = _TURNLOG_LOCK.acquire(blocking=False)
+    if lock_free:
+        _TURNLOG_LOCK.release()
+    if not lock_free or getattr(log_handle, '_writer', None) is threading.current_thread():
+        with contextlib.suppress(Exception):
+            (_ensure_turnlog_reaper() if reaper_queue is None else reaper_queue).put((log_handle, retired_flag))
+        return
+    if retired_flag is not None:
+        retired_flag[0] = True
     _run_close_quietly(log_handle)
 
 
@@ -203,18 +192,15 @@ def _same_turnlog_path(existing_path: object, target_path: str) -> bool:
     existing_abs, target_abs = os.path.abspath(existing_path), os.path.abspath(target_path)
     if os.path.normcase(os.path.realpath(existing_abs)) == os.path.normcase(os.path.realpath(target_abs)):
         return True
-    try:
+    with contextlib.suppress(OSError):
         if os.path.samefile(existing_abs, target_abs):
             return True
-    except OSError:
-        pass
-    try:
+    with contextlib.suppress(OSError):
         return (
             os.path.normcase(os.path.basename(existing_abs)) == os.path.normcase(os.path.basename(target_abs))
             and os.path.samefile(os.path.dirname(existing_abs), os.path.dirname(target_abs))
         )
-    except OSError:
-        return False
+    return False
 
 
 def _validate_turnlog_options(kwargs: dict, existing_handle=None) -> None:
@@ -223,10 +209,9 @@ def _validate_turnlog_options(kwargs: dict, existing_handle=None) -> None:
     extra = set(kwargs) - _TURNLOG_KWARGS
     if extra:
         raise TypeError(f"open_turnlog() got an unexpected keyword argument {sorted(extra)[0]!r}")
-    k = kwargs.get('k', 9)
+    k, threshold = kwargs.get('k', 9), kwargs.get('inline_threshold', 4096)
     if not isinstance(k, int) or isinstance(k, bool) or k < 1:
         raise TurnLogRefusal('k_invalid')
-    threshold = kwargs.get('inline_threshold', 4096)
     if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold < 1:
         raise TurnLogRefusal('inline_threshold_invalid')
     if kwargs.get('codec', 'zlib') not in _CODECS:
@@ -237,75 +222,267 @@ def _validate_turnlog_options(kwargs: dict, existing_handle=None) -> None:
     if clock is not None and not callable(clock):
         raise TypeError('clock must be callable or None')
     if existing_handle is not None:
-        existing_k = getattr(existing_handle, '_k', None)
-        existing_threshold = getattr(existing_handle, '_threshold', None)
-        if (isinstance(existing_k, int) and not isinstance(existing_k, bool) and k != existing_k) or (
-            isinstance(existing_threshold, int)
-            and not isinstance(existing_threshold, bool)
-            and threshold != existing_threshold
-        ):
+        ek, et = getattr(existing_handle, '_k', None), getattr(existing_handle, '_threshold', None)
+        if ((isinstance(ek, int) and not isinstance(ek, bool) and k != ek)
+                or (isinstance(et, int) and not isinstance(et, bool) and threshold != et)):
             raise TurnLogRefusal('config_mismatch')
 
 
+class _SlotLease:
+    __slots__ = ('__weakref__',)
+
+
+def _on_lease_gone(_ref, token_box: list) -> None:
+    token, token_box[0] = token_box[0], None
+    # A waiter's probe can drop the last reference under the lock; it then evicts the slot on its next recheck.
+    if token is not None and not _TURNLOG_LOCK.locked():
+        with _TURNLOG_LOCK:
+            for ref, val in list(_TURNLOG_INFLIGHT.data.items()):
+                if val is token:
+                    _TURNLOG_INFLIGHT.data.pop(ref, None)
+                    _TURNLOG_COND.notify_all()
+                    break
+
+
+def _is_reentrant_transition(state: list) -> bool:
+    cur = threading.current_thread()
+    return cur is state[0] or any(getattr(m[0], '_writer', None) is cur for m in state[1])
+
+
+def _claim_turnlog_slot_locked(hooks, claimed: list, slot: tuple) -> None:
+    while True:
+        state = _TURNLOG_INFLIGHT.get(hooks)
+        if state is not None and (state[2] is None or state[2]() is None):
+            _TURNLOG_INFLIGHT.pop(hooks, None)
+            state = None
+        if state is None:
+            lease_ref, box = slot
+            token = [threading.current_thread(), [], lease_ref, box]
+            box[0] = claimed[0] = token
+            _TURNLOG_INFLIGHT[hooks] = token
+            return
+        if _is_reentrant_transition(state):
+            return
+        _TURNLOG_COND.wait(0.05)
+
+
+def _release_turnlog_slot_locked(hooks, claimed: list) -> None:
+    token = claimed[0]
+    if token is None:
+        return
+    interrupted: BaseException | None = None
+    try:
+        if _TURNLOG_INFLIGHT.get(hooks) is token:
+            _TURNLOG_INFLIGHT.pop(hooks, None)
+        claimed[0] = None
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            interrupted = exc
+        for ref, val in list(_TURNLOG_INFLIGHT.data.items()):
+            if val is token:
+                _TURNLOG_INFLIGHT.data.pop(ref, None)
+                break
+        claimed[0] = None
+    finally:
+        for _ in range(4):
+            try:
+                token[3][0] = None
+                token[2] = None
+                _TURNLOG_COND.notify_all()
+                break
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+    if interrupted is not None:
+        raise interrupted
+
+
+def _release_after(hooks, body, claimed: list, slot: tuple):
+    try:
+        try:
+            return body(claimed, slot)
+        finally:
+            if claimed[0] is not None:
+                with _TURNLOG_LOCK:
+                    _release_turnlog_slot_locked(hooks, claimed)
+    finally:
+        if claimed[0] is not None:
+            with _TURNLOG_LOCK:
+                _release_turnlog_slot_locked(hooks, claimed)
+
+
+def _run_transition(hooks, body):
+    """Run ``body(claimed, slot)`` with the slot's lease referenced only from this frame's value stack.
+
+    A traceback keeps frame locals alive but never the value stack, so the lease dies when ``body`` exits,
+    however often its release was interrupted and however long a caller retains the exception.
+    """
+    holder, box = [_SlotLease()], [None]
+    slot = (weakref.ref(holder[0], lambda ref, b=box: _on_lease_gone(ref, b)), box)
+    return (holder.pop(), _release_after(hooks, body, [None], slot))[1]
+
+
+class _ClosingHandle:
+    """Not a generator: an abandoned ``__enter__`` leaves no finalizer for GC to run under the lock.
+
+    Transitions are found by participating thread: a failing user ``__hash__`` must not hide a retiring writer.
+    """
+    __slots__ = ('_marker', '_closing_lists')
+
+    def __init__(self, _hooks, log_handle) -> None:
+        self._marker, self._closing_lists = (log_handle,), []
+
+    def __enter__(self) -> None:
+        try:
+            with _TURNLOG_LOCK:
+                for state in list(_TURNLOG_INFLIGHT.data.values()):
+                    if _is_reentrant_transition(state):
+                        self._closing_lists.append(state[1])
+                        state[1].append(self._marker)
+                _TURNLOG_COND.notify_all()
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_exc) -> None:
+        with _TURNLOG_LOCK:
+            for closing in self._closing_lists:
+                with contextlib.suppress(ValueError):
+                    closing.remove(self._marker)
+
+
+def _close_candidate(hooks, log_handle, finalizer, retired_flag: list) -> None:
+    try:
+        with _ClosingHandle(hooks, log_handle):
+            try:
+                retired_flag[0] = True
+                log_handle.close()
+            except BaseException:
+                retired_flag[0] = False
+                raise
+    finally:
+        if finalizer is not None and retired_flag[0]:
+            finalizer.detach()
+
+
+def _try_close_candidate(hooks, log_handle, finalizer, retired_flag: list) -> None:
+    with contextlib.suppress(Exception):
+        _close_candidate(hooks, log_handle, finalizer, retired_flag)
+
+
+def _close_entry(hooks, entry) -> None:
+    _close_candidate(hooks, entry[0], entry[1], entry[2])
+
+
+def _try_close_entry(hooks, entry) -> None:
+    _try_close_candidate(hooks, entry[0], entry[1], entry[2])
+
+
+def _return_live_bound_handle(hooks, new_entry, log_handle):
+    with _TURNLOG_LOCK:
+        live_entry = _TURNLOGS.get(hooks)
+    if live_entry is new_entry:
+        return log_handle
+    if live_entry is not None:
+        return live_entry[0]
+    from recursion_core.events.turnlog import TurnLogRefusal
+    raise TurnLogRefusal('turnlog_closed')
+
+
+def _open_and_publish_turnlog(
+    hooks, state_dir, kwargs: dict, reaper_queue, *, check_existing_winner: bool, quiet_retire: bool,
+):
+    retired_flag = [False]
+    log_handle = finalizer = new_entry = prior = existing_winner = None
+    published = False
+    try:
+        log_handle = open_turnlog(state_dir, **kwargs)
+        finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue, retired_flag)
+        new_entry = (log_handle, finalizer, retired_flag)
+        with _TURNLOG_LOCK:
+            cur_entry = _TURNLOGS.get(hooks)
+            if check_existing_winner and cur_entry is not None:
+                existing_winner = cur_entry
+            else:
+                prior = cur_entry
+                _TURNLOGS[hooks] = new_entry
+                published = True
+        if existing_winner is not None:
+            _close_candidate(hooks, log_handle, finalizer, retired_flag)
+            return _return_live_bound_handle(hooks, existing_winner, existing_winner[0])
+        if prior is not None:
+            (_try_close_entry if quiet_retire else _close_entry)(hooks, prior)
+    except BaseException:
+        dispose = True
+        if new_entry is not None:
+            with _TURNLOG_LOCK:
+                if _TURNLOGS.get(hooks) == new_entry:
+                    if prior is not None and not prior[2][0]:
+                        _TURNLOGS[hooks] = prior
+                    else:
+                        _TURNLOGS.pop(hooks, None)
+                elif published:
+                    dispose = False
+        if dispose and log_handle is not None and not retired_flag[0]:
+            _try_close_candidate(hooks, log_handle, finalizer, retired_flag)
+        raise
+    if prior is not None:
+        return _return_live_bound_handle(hooks, new_entry, log_handle)
+    return log_handle
+
+
 def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks.TurnLog:
-    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` under a synchronization lock."""
+    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` without holding locks across close.
+
+    Reentrancy is recognized for the owning thread and every active closing handle writer it
+    waits on, not helper threads or independent cross-hooks lock cycles. If a reentrant mutation
+    replaces the newly bound handle while retiring a prior handle, the live bound handle is
+    returned; if it unbinds ``hooks`` entirely, ``TurnLogRefusal('turnlog_closed')`` is raised.
+    """
     if hooks is None:
         raise TypeError('hooks')
     # Verify hooks supports weak references before opening any TurnLog handle.
     weakref.ref(hooks)
     filename = kwargs.get('filename', TURNLOG_FILE)
     target_path = _target_turnlog_path(state_dir, filename)
-    with _TURNLOG_LOCK:
-        existing = _TURNLOGS.get(hooks)
-        if existing is not None and not replace:
-            return existing[0]
-        if existing is not None and replace:
-            existing_path = getattr(existing[0], '_path', None)
-            if _same_turnlog_path(existing_path, target_path):
-                _validate_turnlog_options(kwargs, existing[0])
-                reaper_queue = _ensure_turnlog_reaper()
-                existing[0].close()
-                _TURNLOGS.pop(hooks, None)
-                existing[1].detach()
-            else:
-                reaper_queue = _ensure_turnlog_reaper()
-                log_handle = open_turnlog(state_dir, **kwargs)
-                finalizer = None
-                try:
-                    finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
-                    existing[0].close()
-                    _TURNLOGS[hooks] = (log_handle, finalizer)
-                    existing[1].detach()
-                except BaseException:
-                    if finalizer is not None:
-                        finalizer.detach()
-                    log_handle.close()
-                    raise
-                return log_handle
-        else:
-            reaper_queue = _ensure_turnlog_reaper()
-        log_handle = open_turnlog(state_dir, **kwargs)
-        finalizer = None
+
+    def transition(claimed, slot):
+        popped_existing = None
         try:
-            finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
-            _TURNLOGS[hooks] = (log_handle, finalizer)
+            with _TURNLOG_LOCK:
+                _claim_turnlog_slot_locked(hooks, claimed, slot)
+                existing = _TURNLOGS.get(hooks)
+                if existing is not None and not replace:
+                    return existing[0]
+                same_path = existing is not None and _same_turnlog_path(
+                    getattr(existing[0], '_path', None), target_path)
+                if same_path:
+                    _validate_turnlog_options(kwargs, existing[0])
+                    popped_existing = _TURNLOGS.pop(hooks, None)
+            reaper_queue = _ensure_turnlog_reaper()
+            if popped_existing is not None:
+                _close_entry(hooks, popped_existing)
         except BaseException:
-            if finalizer is not None:
-                finalizer.detach()
-            log_handle.close()
+            if popped_existing is not None and not popped_existing[2][0]:
+                with _TURNLOG_LOCK:
+                    if hooks not in _TURNLOGS:
+                        _TURNLOGS[hooks] = popped_existing
             raise
-        return log_handle
+        return _open_and_publish_turnlog(
+            hooks, state_dir, kwargs, reaper_queue,
+            check_existing_winner=(existing is None and not replace), quiet_retire=same_path)
+
+    return _run_transition(hooks, transition)
 
 
 def turnlog_of(hooks) -> _hooks.TurnLog | None:
-    """Return the TBW1 ``TurnLog`` bound to ``hooks``, or None."""
+    """Return the TBW1 ``TurnLog`` bound to ``hooks``, or None (including mid-transition)."""
     if hooks is None:
         return None
     with _TURNLOG_LOCK:
-        try:
+        entry = None
+        with contextlib.suppress(TypeError):
             entry = _TURNLOGS.get(hooks)
-        except TypeError:
-            return None
         return entry[0] if entry is not None else None
 
 
@@ -313,57 +490,54 @@ def unbind_turnlog(hooks) -> None:
     """Detach and shut down any TBW1 ``TurnLog`` bound to ``hooks`` without leaking handles."""
     if hooks is None:
         return
-    with _TURNLOG_LOCK:
+
+    def transition(claimed, slot) -> None:
+        entry = None
         try:
-            entry = _TURNLOGS.get(hooks)
-        except TypeError:
-            return
-        if entry is not None:
-            entry[0].close()
-            _TURNLOGS.pop(hooks, None)
-            entry[1].detach()
+            try:
+                with _TURNLOG_LOCK:
+                    _claim_turnlog_slot_locked(hooks, claimed, slot)
+                    entry = _TURNLOGS.pop(hooks, None)
+                    if entry is None:
+                        return
+            except TypeError:
+                return
+            _close_entry(hooks, entry)
+        except BaseException:
+            if entry is not None and not entry[2][0]:
+                with _TURNLOG_LOCK:
+                    if hooks not in _TURNLOGS:
+                        _TURNLOGS[hooks] = entry
+            raise
+
+    _run_transition(hooks, transition)
 
 
 def append_flight_turn(
-    log_handle: _hooks.TurnLog,
-    *,
-    turn_id: str,
-    kind: str,
-    payload: dict,
+    log_handle: _hooks.TurnLog, *, turn_id: str, kind: str, payload: dict,
     ticket: _hooks.EffectTicket | None = None,
 ) -> int:
     """Append one zero-truncation turn record to ``log_handle`` (deduplicating large blobs)."""
-    return log_handle.append_turn(
-        {'turn_id': turn_id, 'kind': kind, 'payload': payload},
-        ticket=ticket,
-    )
+    return log_handle.append_turn({'turn_id': turn_id, 'kind': kind, 'payload': payload}, ticket=ticket)
 
 
 _UNSET = object()
 
 
-def encode_flight_frame(
-    record: dict,
-    prev_digest: bytes = _UNSET,
-    *,
-    codec: int = _UNSET,
-) -> tuple[bytes, bytes]:
+def encode_flight_frame(record: dict, prev_digest: bytes = _UNSET, *, codec: int = _UNSET) -> tuple[bytes, bytes]:
     """Encode a validated TBW1 turn record and return ``(frame_bytes, sha256_digest)``."""
     from recursion_core.events import turn_codec
 
-    if prev_digest is _UNSET:
-        prev_digest = turn_codec.GENESIS
-    if codec is _UNSET:
-        codec = turn_codec.CODEC_ZLIB
     turn_codec.validate_record(record)
-    frame = turn_codec.encode_frame(record, prev_digest, codec=codec)
+    frame = turn_codec.encode_frame(
+        record,
+        turn_codec.GENESIS if prev_digest is _UNSET else prev_digest,
+        codec=turn_codec.CODEC_ZLIB if codec is _UNSET else codec,
+    )
     return frame, turn_codec.frame_digest(frame)
 
 
-def decode_flight_frame(
-    frame: bytes,
-    expected_prev: bytes = _UNSET,
-) -> dict:
+def decode_flight_frame(frame: bytes, expected_prev: bytes = _UNSET) -> dict:
     """Decode and validate one chained TBW1 turn frame."""
     from recursion_core.events import turn_codec
 

@@ -278,13 +278,7 @@ def _confidence_sequence(test):
     return test.dbar - radius, test.dbar + radius
 
 
-def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, alpha=0.05,
-                        hl_rel_min=0.15, require_claim=False, lower_is_better=True, min_k=10, max_k=20):
-    """Evaluate paired trials against a relative MDE from the runner's 24h A/A calibration."""
-    _guard()
-    runner = verify_runner_attestation(attestation)
-    if not runner["ok"]:
-        return {**runner, "claim_recorded": False}
+def _validate_t2_samples(base_samples, head_samples, min_k=10, max_k=20):
     if any(not isinstance(side, Sequence) or isinstance(side, (str, bytes, bytearray))
            for side in (base_samples, head_samples)):
         raise ValueError("expected paired sample arrays")
@@ -292,12 +286,24 @@ def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, 
     if (type(min_k) is not int or type(max_k) is not int
             or not 2 <= min_k <= n <= max_k <= 20 or n != len(head_samples)):
         raise ValueError("invalid number of paired samples")
+    for name, samples in (("baseline", base_samples), ("candidate", head_samples)):
+        if any(not _number(x) or x <= 0 for x in samples):
+            raise ValueError(f"relative shift undefined: {name} samples must be finite and positive")
+    return n
+
+
+def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, alpha=0.05,
+                        hl_rel_min=0.15, require_claim=False, lower_is_better=True, min_k=10, max_k=20):
+    """Evaluate paired trials against a relative MDE from the runner's 24h A/A calibration."""
+    _guard()
+    runner = verify_runner_attestation(attestation)
+    if not runner["ok"]:
+        return {**runner, "claim_recorded": False}
+    n = _validate_t2_samples(base_samples, head_samples, min_k, max_k)
     if (not _number(alpha) or not 0 < alpha < 1 or not _number(hl_rel_min) or hl_rel_min < 0
             or not _number(aa_mde_rel) or aa_mde_rel < 0
             or type(lower_is_better) is not bool or type(require_claim) is not bool):
         raise ValueError("invalid T2 configuration")
-    if any(not _number(x) or x < 0 for side in (base_samples, head_samples) for x in side):
-        raise ValueError("samples must be finite and nonnegative")
 
     # Negate both latency series to preserve the absolute baseline median.
     direction = -1 if lower_is_better else 1
@@ -451,6 +457,9 @@ def _run(args):
                                  attestation=report.get("attestation"), aa_mde_rel=report.get("aa_mde_rel"),
                                  lower_is_better=report.get("lower_is_better", True),
                                  require_claim=args.require_claim)
+    # Runner refusal skips evaluation, but supplied CLI samples must still be valid.
+    if result["results_discarded"] and ("base_samples" in report or "head_samples" in report):
+        _validate_t2_samples(report.get("base_samples"), report.get("head_samples"))
     if result["ok"]:
         slos = evaluate_slos(report["metrics"] if "metrics" in report else {})
         if not slos["ok"]:

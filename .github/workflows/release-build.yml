@@ -95,7 +95,11 @@ jobs:
 
       - name: Check the archives
         shell: bash
-        run: '"$RUNNER_TEMP/release-tools/bin/python" -P -m twine check --strict dist/*'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/release-tools/bin/python" -P -m twine check --strict dist/*
+          python -X utf8 -B tools/release/licence_checks.py --release
+          python -X utf8 -B tools/check_beta_packaging.py --json --dist-dir dist
 
       - name: Verify sdist PKG-INFO and wheel METADATA parity
         env:
@@ -172,6 +176,10 @@ jobs:
           "$RUNNER_TEMP/smoke-env/bin/recursion-control" --help >/dev/null
           if [[ -x "$RUNNER_TEMP/smoke-env/bin/recursion" ]]; then
             "$RUNNER_TEMP/smoke-env/bin/recursion" --help >/dev/null
+            "$RUNNER_TEMP/smoke-env/bin/recursion" --version
+          else
+            echo "The recursion CLI is missing or not executable" >&2
+            exit 1
           fi
           "$RUNNER_TEMP/smoke-env/bin/recursiond" --version
           "$RUNNER_TEMP/smoke-env/bin/recursion-control" --version
@@ -206,7 +214,7 @@ jobs:
           (cd dist && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
           (cd dist && sha256sum -c ../SHA256SUMS.txt)
 
-      - name: SBOM of the wheel and its runtime dependencies
+      - name: SBOMs for the wheel and optional plugins
         working-directory: ${{ runner.temp }}
         env:
           REQUIREMENTS_RUNTIME: ${{ github.workspace }}/requirements-runtime.txt
@@ -215,11 +223,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m venv "$RUNNER_TEMP/sbom-env"
-          "$RUNNER_TEMP/sbom-env/bin/python" -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_RUNTIME"
-          "$RUNNER_TEMP/sbom-env/bin/python" -P -m pip install --only-binary=:all: --no-index --no-deps "$DIST"/*.whl
+          unset PYTHONPATH
+          rm -rf "$RUNNER_TEMP/sbom-wheel-env" "$RUNNER_TEMP/sbom-plugins-env"
+          python -m venv --without-pip "$RUNNER_TEMP/sbom-wheel-env"
+          "$RUNNER_TEMP/release-tools/bin/python" -P -m pip --python "$RUNNER_TEMP/sbom-wheel-env/bin/python" install --only-binary=:all: --no-index --no-deps "$DIST"/*.whl
+          python -m venv --without-pip "$RUNNER_TEMP/sbom-plugins-env"
+          "$RUNNER_TEMP/release-tools/bin/python" -P -m pip --python "$RUNNER_TEMP/sbom-plugins-env/bin/python" install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_RUNTIME"
+          "$RUNNER_TEMP/release-tools/bin/python" -P -m pip --python "$RUNNER_TEMP/sbom-plugins-env/bin/python" install --only-binary=:all: --no-index --no-deps "$DIST"/*.whl
           mkdir -p "$SBOM"
-          "$RUNNER_TEMP/release-tools/bin/cyclonedx-py" environment --spec-version 1.7 --output-reproducible --output-format JSON --output-file "$SBOM/csl-recursion.cdx.json" "$RUNNER_TEMP/sbom-env/bin/python"
+          "$RUNNER_TEMP/release-tools/bin/cyclonedx-py" environment --spec-version 1.7 --output-reproducible --output-format JSON --output-file "$SBOM/csl-recursion.cdx.json" "$RUNNER_TEMP/sbom-wheel-env/bin/python"
+          "$RUNNER_TEMP/release-tools/bin/cyclonedx-py" environment --spec-version 1.7 --output-reproducible --output-format JSON --output-file "$SBOM/csl-recursion-plugins-cp312-linux.cdx.json" "$RUNNER_TEMP/sbom-plugins-env/bin/python"
+          python -X utf8 -B - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def canonical(value):
+              return re.sub(r"[-_.]+", "-", value).lower()
+
+          def read_sbom(filename):
+              path = Path(os.environ["SBOM"]) / filename
+              doc = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX" or doc.get("specVersion") != "1.7":
+                  raise SystemExit(f"{filename} must be CycloneDX 1.7")
+              components = doc.get("components")
+              if not isinstance(components, list) or not components:
+                  raise SystemExit(f"{filename} must have a non-empty component list")
+              names = []
+              for item in components:
+                  if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                      raise SystemExit(f"{filename} has a component without a string name")
+                  names.append(canonical(item["name"]))
+              return doc, names
+
+          wheel, wheel_names = read_sbom("csl-recursion.cdx.json")
+          if wheel_names != ["csl-recursion"]:
+              raise SystemExit(f"Expected only csl-recursion in the wheel SBOM, got {wheel_names}")
+          dependencies = wheel.get("dependencies", [])
+          if not isinstance(dependencies, list) or any(
+              not isinstance(item, dict) or item.get("dependsOn", []) != [] for item in dependencies
+          ):
+              raise SystemExit("The wheel SBOM must have no dependency edges")
+
+          _, plugin_names = read_sbom("csl-recursion-plugins-cp312-linux.cdx.json")
+          requirements = Path(os.environ["REQUIREMENTS_RUNTIME"]).read_text(encoding="utf-8")
+          runtime_pins = {canonical(name) for name in re.findall(r"^([A-Za-z0-9_.-]+)==", requirements, re.M)}
+          if not runtime_pins:
+              raise SystemExit("No runtime pins found")
+          if "pip" in plugin_names:
+              raise SystemExit("The plugins SBOM must omit pip")
+          expected = {"csl-recursion"} | runtime_pins
+          if set(plugin_names) != expected or len(plugin_names) != len(expected):
+              raise SystemExit(f"Expected {sorted(expected)} in the plugins SBOM, got {plugin_names}")
+          PY
 
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

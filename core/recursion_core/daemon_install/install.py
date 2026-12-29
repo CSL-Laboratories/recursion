@@ -41,6 +41,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 
+from . import _install_recovery as _recovery
 from .errors import InstallRefused
 from .layout import (BREAKER_FILE, LEDGER_FILE, REVOCATION_FILE, STATE_FOLDER, STORE_FOLDER, Owned, Roots,
                      check_dirs, check_private_dir, check_state_root, default_state_home, ensure_dir,
@@ -660,95 +661,15 @@ _KEY_MOVED = (" The authority key this run made at {path} was moved or replaced 
 
 
 def _remove_entry(fd: int, name: str, mine: tuple[int, int] | None) -> None:
-    """Remove ``name`` in the opened folder ``fd`` while it is ``mine`` (or before identity was read)."""
-
-    with contextlib.suppress(OSError):
-        if mine is None:
-            os.unlink(name, dir_fd=fd)
-        else:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (info.st_dev, info.st_ino) == mine:
-                os.unlink(name, dir_fd=fd)
+    _recovery.remove_entry(fd, name, mine, os_mod=os)
 
 
 def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
-    """Rename before comparing identity. Report a displaced replacement separately from our own leftovers."""
-
-    aside = f".{name}.{secrets.token_hex(8)}.gone"
-    try:
-        os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileNotFoundError:
-        return "gone", ""
-    except OSError:
-        return "left", name
-    try:
-        info = os.stat(aside, dir_fd=fd, follow_symlinks=False)
-    except OSError:
-        return "left", aside
-    if (info.st_dev, info.st_ino) == mine:
-        try:
-            os.unlink(aside, dir_fd=fd)
-        except FileNotFoundError:
-            return "gone", ""
-        except OSError:
-            return "left", aside
-        return "removed", ""
-    try:  # another program's file: back at its name, never over one put there since
-        os.link(aside, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        os.unlink(aside, dir_fd=fd)
-    except OSError:
-        try:
-            os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            try:
-                os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
-            except OSError:
-                return "unrestored", aside
-        except OSError:
-            return "unrestored", aside
-        else:  # A new entry occupies the original name.
-            return "unrestored", aside
-    return "other", ""
+    return _recovery.take_away(fd, name, mine, os_mod=os, secrets_mod=secrets)
 
 
 def _open_store(path: str, magic: str, *, check_only: bool = False) -> str | None:
-    """Probe existing application tables without running migrations. Return the ledger anchor if present."""
-    from recursion_core.plugin_security import Refused, stores
-
-    try:
-        if check_only:
-            stores.check_store(path, magic)
-            return None
-        tables = {
-            stores.BREAKER_MAGIC: {"runs": "run_id connection plugin_id provider model_version",
-                                   "faulted": "run_id", "tripped": "connection event_type"},
-            stores.REVOCATION_MAGIC: {"revoked": "key_id generation"},
-            stores.LEDGER_MAGIC: {"profiles": "profile_id digest", "charges": "idempotency_key profile_id amount_minor"},
-        }[magic]
-        with contextlib.closing(stores.open_store(path, magic)) as db:
-            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
-                raise sqlite3.DatabaseError("quick_check failed")
-            names = db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND rootpage>0")
-            if not tables.keys() <= {row[0] for row in names}:
-                raise sqlite3.DatabaseError("missing application table")
-            for table, fields in tables.items():
-                # Touch the table b-tree even when a covering index is intact.
-                probe = db.execute(f"SELECT * FROM {table} NOT INDEXED LIMIT 1")
-                probe.fetchone()
-                columns = {col[0] for col in probe.description}
-                if table == "revoked" and columns == {"key_id"}:  # before generation was added
-                    continue
-                if not columns.issuperset(fields.split()):
-                    raise sqlite3.DatabaseError(f"invalid columns in {table}")
-            if magic == stores.LEDGER_MAGIC:
-                row = db.execute("SELECT v FROM meta WHERE k='anchor'").fetchone()
-                return None if row is None else row[0]
-    except Refused as refusal:
-        raise InstallRefused(refusal.code, f"{path}: {refusal.detail}") from None
-    except sqlite3.Error as exc:
-        raise InstallRefused(f"{stores.KINDS[magic]}_invalid", f"{path}: {exc}") from None
-    except OSError as exc:
-        raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
+    return _recovery.open_store(path, magic, check_only=check_only, sqlite3_mod=sqlite3)
 
 
 def _scratch_trusted(build: str) -> bool:
@@ -1129,15 +1050,7 @@ class _Run:
                 _, kept = self._remove_file(fd, name, mine, folder)
                 left += kept
                 if kept and name == LEDGER_FILE and kept[0] == os.path.join(folder, name):
-                    try:
-                        cur = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        ledger_kept = True
-                    else:
-                        if (cur.st_dev, cur.st_ino) == mine:
-                            ledger_kept = True
+                    ledger_kept = ledger_kept or _recovery.ledger_still_at(fd, name, mine, os_mod=os)
                 continue
             try:
                 info = os.stat(name, dir_fd=fd if fd >= 0 else None, follow_symlinks=False)

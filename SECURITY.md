@@ -1,9 +1,5 @@
 # Security policy
 
-> **Draft.** Beta `v0.1.0b1` pre-tag security policy. GitHub private
-> vulnerability reporting will be enabled in repository settings before tagging
-> `v0.1.0b1`; until that switch is active, use the mailbox below.
-
 ## Reporting a vulnerability
 
 Please do not report a suspected vulnerability in a public issue, pull request or

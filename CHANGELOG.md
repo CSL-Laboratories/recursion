@@ -60,10 +60,9 @@ Python releases.
   - Optional four-crate Rust micro-kernel workspace (`native/`:
     `csl-crypto-jcs`, `csl-ffi-kani`, `csl-ring-verus`,
     `csl-recursion-native`) with runtime `RECURSION_NATIVE` probing and
-    pure-Python fallback. Companion `csl-recursion-native` wheels are planned
-    separately after the pure-Python `0.1.0b1` beta release, so the optional
-    `[native]` extra (`csl-recursion-native==0.1.0b1`) is not installable from
-    PyPI until those wheels are published.
+    pure-Python fallback. The pure-Python `0.1.0b1` package metadata omits a
+    `[native]` extra; companion `csl-recursion-native` wheels are staged for a
+    subsequent release.
 
 ### Known Beta Limitations
 

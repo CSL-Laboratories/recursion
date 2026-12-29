@@ -13,7 +13,7 @@ method; the TUI has the same command.
 (``tui.protocol.list_all_runs``), so every run is read even when the daemon pages the list to fit its frame
 (ADV1-5). A list that fits one page prints exactly what the daemon answered.
 
-``--version`` as the first argument prints the installed csl-recursion version and exits 0. It is answered
+A lone ``--version`` prints the installed csl-recursion version and exits 0. It is answered
 before the arguments are parsed and before the API factory runs, so it needs no daemon and no socket.
 
 Command families of other lanes (seam S2, ``control/commands/``) join the five through ``shipped_commands()``:
@@ -72,19 +72,22 @@ def _nonempty(value: str) -> str:
 
 
 def _parser(commands=None) -> argparse.ArgumentParser:
-    p = _Parser(prog="recursion-control")
+    p = _Parser(
+        prog="recursion-control",
+        epilog="Lean health probe: recursion-control ping (answers without loading argparse).",
+    )
     p.add_argument("--version", action="store_true",
                    help="print the installed csl-recursion version and exit")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("list")
-    sub.add_parser("status").add_argument("run_id", type=_nonempty)
-    sub.add_parser("stop").add_argument("run_id", type=_nonempty)
-    start = sub.add_parser("start")
+    sub.add_parser("list", help="list all runs from the daemon")
+    sub.add_parser("status", help="show one run record by id").add_argument("run_id", type=_nonempty)
+    sub.add_parser("stop", help="request and confirm Stop for a run").add_argument("run_id", type=_nonempty)
+    start = sub.add_parser("start", help="start a new supervised run")
     start.add_argument("--tenant", required=True, type=_nonempty)
     start.add_argument("--engine", required=True, type=_nonempty)
     start.add_argument("--prompt", required=True, type=_nonempty)
     start.add_argument("--client-key")
-    sub.add_parser("conditions")
+    sub.add_parser("conditions", help="summarize refused, uncertain, stale, or unreconciled runs")
     if commands is not None:  # after the five; a family is handed a facade that reaches only its own names
         commands.add_parsers(sub)
     return p
@@ -147,7 +150,14 @@ def _dispatch(out, argv, api, err, commands):
         # Older argparse versions treat a leading "--" as the subcommand.
         if len(args) >= 2 and args[0] == "--" and not args[1].startswith("-"):
             args = args[1:]
-        ns = argparse.Namespace(version=True) if args[:1] == ["--version"] else _parser(commands).parse_args(args)
+        if args[:1] == ["--version"]:
+            if len(args) != 1:
+                raise _Usage("--version takes no other arguments")
+            ns = argparse.Namespace(version=True)
+        elif args and args[0].startswith("-") and args[0] not in ("-h", "--help", "--"):
+            raise _Usage(f"unrecognized arguments: {args[0]}")
+        else:
+            ns = _parser(commands).parse_args(args)
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fnmatch
 import hashlib
 import json
@@ -262,19 +263,44 @@ def _group_has_live_members(pgid, proc_root=None):
     return not saw_member
 
 
+def _is_darwin_eperm(exc):
+    return sys.platform == "darwin" and exc.errno == errno.EPERM
+
+
+def _recorded_returncode(proc):
+    rc = getattr(proc, "returncode", None)
+    return rc if type(rc) is int else None
+
+
+def _proc_exited(proc):
+    if _recorded_returncode(proc) is not None:
+        return True
+    polled = proc.poll()
+    return type(polled) is int and _recorded_returncode(proc) is not None
+
+
 def _wait_for_group_exit(pgid, deadline, *, allow_zombies=False):
     """Return whether POSIX process group pgid exited by deadline."""
+    last_eperm = None
     while True:
-        if allow_zombies:
-            if not _group_has_live_members(pgid):
-                return True
-        else:
-            try:
+        try:
+            if allow_zombies:
+                if not _group_has_live_members(pgid):
+                    return True
+            else:
                 os.killpg(pgid, 0)
-            except ProcessLookupError:
-                return True
+        except ProcessLookupError:
+            return True
+        except PermissionError as exc:
+            if not _is_darwin_eperm(exc):
+                raise
+            last_eperm = exc
+        else:
+            last_eperm = None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if last_eperm is not None:
+                raise last_eperm
             return False
         time.sleep(min(0.02, remaining))
 
@@ -286,23 +312,42 @@ def _stop_posix_group(proc):
     except ProcessLookupError:
         proc.wait(timeout=5)
         return
+    except PermissionError as exc:
+        if not (_is_darwin_eperm(exc) and _proc_exited(proc)):
+            raise
 
-    try:
-        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        pass
-    else:
+    if _recorded_returncode(proc) is None:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    if _recorded_returncode(proc) is not None:
         # Descendants can outlive the group leader and ignore SIGTERM.
-        if _wait_for_group_exit(proc.pid, deadline):
-            return
+        try:
+            if _wait_for_group_exit(proc.pid, deadline):
+                return
+        except PermissionError as exc:
+            if not _is_darwin_eperm(exc):
+                raise
 
+    sigkill_eperm = None
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if proc.returncode is None:
-        proc.wait(timeout=5)
+    except PermissionError as exc:
+        if not _is_darwin_eperm(exc):
+            raise
+        sigkill_eperm = exc
+    if _recorded_returncode(proc) is None:
+        if sigkill_eperm is not None:
+            if not _proc_exited(proc):
+                raise sigkill_eperm
+        else:
+            proc.wait(timeout=5)
     if not _wait_for_group_exit(proc.pid, time.monotonic() + 5, allow_zombies=True):
+        if sigkill_eperm is not None:
+            raise sigkill_eperm
         raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
 
 
@@ -316,10 +361,15 @@ def stop_tree(proc, job=None):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=5, check=True)
         proc.wait(timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        if os.name == "nt" or proc.returncode is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if os.name == "nt" or _recorded_returncode(proc) is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError) as fallback_exc:
+                orig = str(exc) or type(exc).__name__
+                fb = str(fallback_exc) or type(fallback_exc).__name__
+                raise RuntimeError(f"{orig}; fallback cleanup failed: {fb}") from exc
         raise
 
 

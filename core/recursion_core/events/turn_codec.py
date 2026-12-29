@@ -57,7 +57,7 @@ RECORD_FIELDS = frozenset({'seq', 'turn_id', 'kind', 'at', 'payload', 'refs'})
 _TURN_ID = re.compile(r'turn-[A-Za-z0-9_-]{1,59}')
 _FIELD = re.compile(r'[a-z][a-z0-9_]{0,31}')
 _HEX = re.compile(r'[0-9a-f]{64}')
-_AT = re.compile(r'(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z')
+_AT = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})\.([0-9]{3})Z', re.ASCII)
 _DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 # LZ4 block format constants (the reference implementation's names).
@@ -65,6 +65,8 @@ LZ4_MINMATCH = 4
 LZ4_LASTLITERALS = 5
 LZ4_MFLIMIT = 12
 LZ4_MAX_OFFSET = 65535
+_LZ4_HASH_MUL = 2654435761
+_LZ4_U32 = struct.Struct('<I').unpack_from
 
 
 class TurnFrameError(ValueError):
@@ -317,13 +319,17 @@ def lz4_block_compress(src: bytes) -> bytes:
         return bytes(out)
     match_limit = size - LZ4_LASTLITERALS
     last_start = size - LZ4_MFLIMIT
-    table: dict = {}
+    hash_log = 12 if size <= 4096 else 14
+    shift = 32 - hash_log
+    table = [-1] * (1 << hash_log)
+    unpack = _LZ4_U32
     anchor = ip = 0
     while ip <= last_start:
-        key = src[ip:ip + 4]
-        ref = table.get(key)
-        table[key] = ip
-        if ref is None or ip - ref > LZ4_MAX_OFFSET:
+        val = unpack(src, ip)[0]
+        slot = ((val * _LZ4_HASH_MUL) & 0xFFFFFFFF) >> shift
+        ref = table[slot]
+        table[slot] = ip
+        if ref < 0 or ip - ref > LZ4_MAX_OFFSET or unpack(src, ref)[0] != val:
             ip += 1
             continue
         while ip > anchor and ref > 0 and src[ip - 1] == src[ref - 1]:
@@ -386,9 +392,14 @@ def lz4_block_decompress(src: bytes, size: int) -> bytes:
         start = len(out) - offset
         if offset >= length:
             out += out[start:start + length]
+        elif offset == 1:
+            out += bytes([out[start]]) * length
         else:
-            for index in range(length):
-                out.append(out[start + index])
+            chunk = out[start:]
+            reps, rem = divmod(length, offset)
+            out += chunk * reps
+            if rem:
+                out += chunk[:rem]
     if len(out) != size:
         raise TurnFrameError('lz4_size_mismatch')
     return bytes(out)

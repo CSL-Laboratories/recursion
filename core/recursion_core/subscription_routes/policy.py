@@ -355,7 +355,7 @@ def check_route(
         raise SubscriptionRouteRefused(engine, "claude_store_env", ",".join(stores))
     if not env.get(credential):
         raise SubscriptionRouteRefused(engine, "credential_missing", credential)
-    if env[credential].startswith(_OAUTH_PREFIXES):
+    if env[credential].strip().lower().startswith(_OAUTH_PREFIXES):
         raise SubscriptionRouteRefused(engine, "claude_oauth_token_in_api_key_env", credential)
     others = sorted(
         name for name in env if name != credential and any(name in p.credential_env for p in spec.providers.values())
@@ -629,6 +629,9 @@ def _check_own_store(engine: str, route_home: str, real_home: str, entry: str) -
             raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
         seen_dirs.add(real_current)
         for top, dirs, files in os.walk(current, followlinks=False):
+            seen += len(dirs) + len(files)
+            if seen > _STORE_WALK_CAP:
+                raise SubscriptionRouteRefused(engine, "own_store_too_large", entry)
             linked_dirs: list[str] = []
             for name in list(dirs):
                 item = os.path.join(top, name)
@@ -636,16 +639,10 @@ def _check_own_store(engine: str, route_home: str, real_home: str, entry: str) -
                     dirs.remove(name)
                     linked_dirs.append(item)
             for name in files:
-                seen += 1
-                if seen > _STORE_WALK_CAP:
-                    raise SubscriptionRouteRefused(engine, "own_store_too_large", entry)
                 item = os.path.join(top, name)
                 if os.path.islink(item) and not _within(os.path.realpath(item), real_home):
                     raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
             for item in linked_dirs:
-                seen += 1
-                if seen > _STORE_WALK_CAP:
-                    raise SubscriptionRouteRefused(engine, "own_store_too_large", entry)
                 target = os.path.realpath(item)
                 if not _within(target, real_home):
                     raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
@@ -687,7 +684,7 @@ _HERMES_ADOPT_YAML = b"auth:\n  adopt_external_logins: false\n"  # 37 bytes
 # Staging names the adopt-switch write makes in the route home. Not a store entry: a leftover one
 # (a crash between mkdir and rename) is never read as Hermes state.
 _HERMES_STAGING_PREFIX = ".hermes.recursion-"
-_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
 @dataclass(frozen=True)
@@ -793,7 +790,8 @@ def _hermes_config_is_ours(engine: str, route_home: str) -> bool:
     except OSError:
         raise _refuse_hermes_config(engine, ".hermes") from None
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             fd = os.open("config.yaml", flags, dir_fd=dir_fd)
         except OSError:
@@ -865,7 +863,7 @@ def _fsync_dir(directory: str | int) -> None:
 def _create_adopt_switch(path: str, dir_fd: int | None = None) -> None:
     """Create ``path`` (it must not exist) mode 0600 holding exactly the adopt switch, and fsync it."""
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, flags, 0o600, dir_fd=dir_fd)
     try:
         if os.write(fd, _HERMES_ADOPT_YAML) != len(_HERMES_ADOPT_YAML):

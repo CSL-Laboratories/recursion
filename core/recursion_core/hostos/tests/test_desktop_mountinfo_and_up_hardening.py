@@ -6,6 +6,7 @@ import io
 import json
 import os
 import posixpath
+import shutil
 import socket
 import stat
 import struct
@@ -21,6 +22,7 @@ from recursion_core.daemon_install import mountinfo
 from recursion_core.hostos import _desktop_win32 as desktop_win32
 from recursion_core.hostos._computer_use_host import HostDesktopBackend, _minimal_desktop_env
 from recursion_core.hostos.computer_use import MAX_CLICKS, ComputerUseError
+from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.setup import up
 
 
@@ -102,15 +104,26 @@ class HostDesktopHardeningTests(unittest.TestCase):
             os.mkdir(sub_dir)
             for folder in (real_dir, sub_dir):
                 Path(folder, "tool.exe").write_bytes(b"stub")
-            junc_dir = os.path.join(td, "junc_bin")
-            subprocess.check_call(
-                ["cmd", "/c", "mklink", "/J", junc_dir, real_dir],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(junc_dir,))._resolve_binary("tool.exe"))
-            self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(os.path.join(junc_dir, "nested"),))._resolve_binary("tool.exe"))
+            if is_native_win32() and shutil.which("cmd") is not None:
+                junc_dir = os.path.join(td, "junc_bin")
+                subprocess.check_call(
+                    ["cmd", "/c", "mklink", "/J", junc_dir, real_dir],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(junc_dir,))._resolve_binary("tool.exe"))
+                self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(os.path.join(junc_dir, "nested"),))._resolve_binary("tool.exe"))
+            elif not is_native_win32():
+                sym_dir = os.path.join(td, "sym_bin")
+                os.symlink(real_dir, sym_dir)
+                self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(sym_dir,))._resolve_binary("tool.exe"))
             self.assertEqual(HostDesktopBackend(trusted_bin_dirs=(real_dir,))._resolve_binary("tool.exe"),
                              os.path.join(real_dir, "tool.exe"))
+            reparse_st = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o755,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400),
+            )
+            with mock.patch("os.lstat", return_value=reparse_st):
+                self.assertIsNone(HostDesktopBackend(trusted_bin_dirs=(real_dir,))._resolve_binary("tool.exe"))
         for unc in (r"\\server\share\bin", "//server/share/bin"):
             with (
                 self.subTest(unc=unc),
@@ -273,6 +286,31 @@ class MountinfoHardeningTests(unittest.TestCase):
                 fifo_st = types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
                 with mock.patch("os.fstat", return_value=fifo_st), self.assertRaises(OSError):
                     mountinfo.read_mountinfo(real_file)
+
+    def test_read_mountinfo_win32_isjunction_handles_stub_lstat_without_reparse_tag(self) -> None:
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+        def _py312_isjunction(path: object) -> bool:
+            return bool(os.lstat(path).st_reparse_tag == mount_tag)
+
+        with tempfile.TemporaryDirectory(prefix="mi-ntstub-") as td:
+            real_file = Path(td) / "real"
+            payload = b"29 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            real_file.write_bytes(payload)
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(os.path, "isjunction", _py312_isjunction, create=True),
+            ):
+                reparse_only = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_file_attributes=reparse_bit)
+                with mock.patch("os.lstat", return_value=reparse_only), self.assertRaises(OSError):
+                    mountinfo.read_mountinfo(real_file)
+                tag_only = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_reparse_tag=mount_tag)
+                with mock.patch("os.lstat", return_value=tag_only), self.assertRaises(OSError):
+                    mountinfo.read_mountinfo(real_file)
+                plain_stub = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
+                with mock.patch("os.lstat", return_value=plain_stub):
+                    self.assertEqual(mountinfo.read_mountinfo(real_file), payload)
 
     def test_mount_lines_preserves_options_optional_source_and_super_options(self) -> None:
         raw = (

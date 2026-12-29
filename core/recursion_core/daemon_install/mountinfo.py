@@ -39,6 +39,24 @@ class MountLine(NamedTuple):
     super_options: bytes = b""
 
 
+def _is_win32_reparse_or_link(target: str | bytes, lst: os.stat_result) -> bool:
+    reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if (
+        stat.S_ISLNK(lst.st_mode)
+        or bool((getattr(lst, "st_file_attributes", 0) or 0) & reparse_bit)
+        or ((getattr(lst, "st_reparse_tag", 0) or 0) == mount_tag)
+    ):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(target))
+    except AttributeError:
+        return False
+
+
 def read_mountinfo(source=None, *, max_bytes: int = MAX_MOUNTINFO_BYTES) -> bytes:
     """The table's bytes: ``source`` (a path), or this process's ``/proc/self/mountinfo``. Errors are the caller's."""
 
@@ -47,13 +65,7 @@ def read_mountinfo(source=None, *, max_bytes: int = MAX_MOUNTINFO_BYTES) -> byte
     target = os.fspath(MOUNTINFO if source is None else source)
     if os.name == "nt":
         lst = os.lstat(target)
-        reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        isjunction = getattr(os.path, "isjunction", None)
-        if (
-            stat.S_ISLNK(lst.st_mode)
-            or (isjunction is not None and isjunction(target))
-            or bool(getattr(lst, "st_file_attributes", 0) & reparse_bit)
-        ):
+        if _is_win32_reparse_or_link(target, lst):
             raise OSError(errno.ELOOP, "mountinfo source cannot be a link or reparse point", target)
     flags = (
         os.O_RDONLY

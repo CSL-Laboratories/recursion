@@ -79,20 +79,31 @@ def _minimal_desktop_env() -> dict[str, str]:
     return env
 
 
-def _has_win32_reparse_component(path: str) -> bool:
+def _is_win32_reparse_stat(path: str, st: Any) -> bool:
     reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or bool((getattr(st, "st_file_attributes", 0) or 0) & reparse_bit)
+        or ((getattr(st, "st_reparse_tag", 0) or 0) == mount_tag)
+    ):
+        return True
     isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except AttributeError:
+        return False
+
+
+def _has_win32_reparse_component(path: str) -> bool:
     cur = os.path.abspath(path)
     while True:
         parent = os.path.dirname(cur)
         if parent == cur:
             return False
-        st = os.lstat(cur)
-        if (
-            stat.S_ISLNK(st.st_mode)
-            or (isjunction is not None and isjunction(cur))
-            or bool(getattr(st, "st_file_attributes", 0) & reparse_bit)
-        ):
+        if _is_win32_reparse_stat(cur, os.lstat(cur)):
             return True
         cur = parent
 
@@ -304,6 +315,7 @@ class HostDesktopBackend:
                     resolved_trusted.append(os.path.realpath(raw_dir))
                 except (OSError, ValueError):
                     continue
+        nt_paths = os.name == "nt" and getattr(os.path, "__name__", "") == "ntpath"
         for directory in self._trusted_bin_dirs:
             if type(directory) is not str or "\x00" in directory or not (directory.startswith("/") or os.path.isabs(directory)):
                 continue
@@ -314,11 +326,18 @@ class HostDesktopBackend:
             if not stat.S_ISDIR(dir_st.st_mode):
                 continue
             if os.name == "nt":
-                drive = os.path.splitdrive(directory)[0]
-                if not drive or drive.startswith(("\\\\", "//")) or len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+                if directory.startswith(("\\\\", "//")):
                     continue
+                if nt_paths:
+                    drive = os.path.splitdrive(directory)[0]
+                    if not drive or drive.startswith(("\\\\", "//")) or len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+                        continue
                 try:
-                    if _has_win32_reparse_component(directory):
+                    if (
+                        _has_win32_reparse_component(directory)
+                        if nt_paths
+                        else _is_win32_reparse_stat(directory, os.lstat(directory))
+                    ):
                         continue
                 except (OSError, ValueError):
                     continue
@@ -336,10 +355,10 @@ class HostDesktopBackend:
             full = os.path.join(directory, binary)
             try:
                 if os.name == "nt":
-                    if _has_win32_reparse_component(full):
+                    if nt_paths and _has_win32_reparse_component(full):
                         continue
                     lst = os.lstat(full)
-                    if not stat.S_ISREG(lst.st_mode):
+                    if _is_win32_reparse_stat(full, lst) or not stat.S_ISREG(lst.st_mode):
                         continue
                     real_dir = os.path.realpath(directory)
                     real_full = os.path.realpath(full)

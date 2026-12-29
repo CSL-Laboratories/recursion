@@ -1,7 +1,7 @@
 """Offline verification of hardware-backed DSSE quorums against a signed RSL policy."""
 from __future__ import annotations
 
-import base64, hashlib, json, os, re, time
+import base64, hashlib, json, re, time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -202,61 +202,66 @@ def _signed_policy(policy, policy_store) -> PolicyRslRecord:
 _NATIVE_CACHE: tuple[object, ...] = ()
 
 
+def _nd(): from recursion_core.plugin_security import _native_dispatch; return _native_dispatch
+
+
+def _is_native_fault(exc, nd) -> bool:
+    code = getattr(exc, "code", "")
+    return isinstance(exc, nd.NativeDispatchError) or (type(code) is str and code.startswith(("E_NATIVE_", "E_FT_")))
+
+
 def _resolve_native(probe, enabled: bool, pid: int):
-    """Lock-free per-PID probe cache so fork children reject poisoned handles."""
     global _NATIVE_CACHE
-    cached = _NATIVE_CACHE
-    if len(cached) == 4 and cached[0] is probe and cached[1] is enabled and cached[2] == pid:
-        return cached[3]
-    engine = probe() if enabled else None
-    poisoned = getattr(engine, "is_fork_poisoned", None)
-    selected = None if (callable(poisoned) and poisoned()) else engine
-    _NATIVE_CACHE = (probe, enabled, pid, selected)
+    nd = _nd()
+    if not enabled: return None
+    key = (probe, enabled, pid, nd.dispatch_mode(), nd._GIL_REENABLED, nd._SHADOW_DISABLED)
+    c = _NATIVE_CACHE
+    if len(c) == 2 and c[0] == key and not nd._poisoned(c[1]): return c[1]
+    selected = nd._admit_probed(probe())
+    _NATIVE_CACHE = (key, selected)
     return selected
 
 
-def _engine():
-    return _resolve_native(_native.probe, os.environ.get(_native.SWITCH) != "0", os.getpid())
+def _engine(): return _nd()._probe_checked()
 
 
-def _pae_digest(envelope) -> bytes:
-    return hashlib.sha256(_bound_pae(envelope)).digest()
+_DEFAULT_ENGINE = _engine
+
+
+def _dispatch_op(name: str):
+    nd = _nd()
+    if _engine is _DEFAULT_ENGINE: return nd.impl(name)
+    mod = _engine()
+    admitted = None if mod is None else nd._admit_probed(mod)
+    return fn if admitted is not None and callable(fn := getattr(admitted, name, None)) else nd._PURE[name]
+
+
+def _pae_digest(envelope) -> bytes: return hashlib.sha256(_bound_pae(envelope)).digest()
 
 
 def _bound_pae(envelope, active: PolicyRslRecord | None = None) -> bytes:
-    from recursion_core.plugin_security import _native_dispatch
-
+    nd = _nd()
     try:
         raw = b64url_decode(envelope["payload_jcs_b64"])
-        native = _engine()
-        if (callable(getattr(native, "jcs_parse_strict", None))
-                and callable(getattr(native, "jcs_canonicalize", None))):
-            canonical = native.jcs_canonicalize(native.jcs_parse_strict(raw))
-        else:
-            parsed = _native_dispatch._parse(raw, profile=_native_dispatch.RFC)
-            canonical = _native_dispatch._canonicalize(parsed, profile=_native_dispatch.RFC)
-        if raw != canonical:
-            raise ValueError("noncanonical payload")
-        policy = envelope["policy"] if active is None else active
-        return dsse_policy_pae(envelope["payloadType"], raw, policy)
-    except (ValueError, TypeError, OverflowError, RecursionError, _native_dispatch.NativeDispatchError):
+        parsed = _dispatch_op("jcs_parse_strict")(raw, profile=nd.RFC)
+        canonical = _dispatch_op("jcs_canonicalize")(parsed, profile=nd.RFC)
+        if raw != canonical: raise ValueError("noncanonical payload")
+        return dsse_policy_pae(envelope["payloadType"], raw, envelope["policy"] if active is None else active)
+    except (ValueError, TypeError, OverflowError, RecursionError, nd.NativeDispatchError) as exc:
+        code = getattr(exc, "code", "")
+        if _is_native_fault(exc, nd) and not (type(code) is str and (code.startswith("E_JCS_") or code == "E_ALLOC_BOUND")): raise
         raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "invalid JCS payload") from None
 
 
 def _verify_ed25519_default(pub_bytes: bytes, sig_bytes: bytes, signed_msg: bytes) -> bool:
-    native = _engine()
-    if callable(getattr(native, "ed25519_verify_strict", None)):
-        # The native ABI takes the message second. The signing seam takes hex.
-        try:
-            return native.ed25519_verify_strict(pub_bytes, signed_msg, sig_bytes)
-        except ValueError as exc:
-            # py_crypto marks strict encoding rejections with this detail.
-            if getattr(exc, "detail", None) == "Ed25519":
-                return False
-            raise
-    from recursion_core.plugin_security import signing
-
-    return signing.verify(pub_bytes.hex(), sig_bytes.hex(), signed_msg)
+    nd = _nd()
+    try:
+        # The native ABI takes the message second; _ed25519 delegates to signing._oracle(False).
+        return _dispatch_op("ed25519_verify_strict")(pub_bytes, signed_msg, sig_bytes)
+    except (nd.NativeDispatchError, ValueError) as exc:
+        code = getattr(exc, "code", "")
+        if (type(code) is str and code.startswith("E_SIG_")) or (not _is_native_fault(exc, nd) and getattr(exc, "detail", None) == "Ed25519"): return False
+        raise
 
 
 _P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
@@ -363,16 +368,15 @@ def _assertion_message(sig, pin: PinnedHardwareKey, expected_challenge: str) -> 
 
 def _verify_signature(sig, pub_bytes: bytes, signed_msg: bytes, verify) -> bool:
     from recursion_core.plugin_security.errors import Refused
-
     try:
         sig_bytes = b64url_decode(sig["sig_b64"])
-        if len(sig_bytes) != 64:
-            raise ValueError("invalid signature length")
+        if len(sig_bytes) != 64: raise ValueError("invalid signature length")
     except ValueError:
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature encoding") from None
     try:
         return verify(pub_bytes, sig_bytes, signed_msg) is True
-    except (Refused, ImportError, OSError, RuntimeError, ValueError, TypeError):
+    except (Refused, ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        if _is_native_fault(exc, _nd()): raise
         raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "Ed25519 verifier refused") from None
 
 
@@ -409,8 +413,9 @@ def verify_dsse_multisig(
         elapsed_us = (time.perf_counter_ns() - start) / 1000.0
         if enforce_perf_budget and elapsed_us > DSSE_PERF_BUDGET_US:
             raise MeshError(E_PERF_DSSE_MULTISIG, "verification exceeded budget")
-    except MeshError as exc:
-        _emit(plane_b_sink, "dsse_multisig", exc.code)
+    except Exception as exc:
+        if isinstance(exc, MeshError) or _is_native_fault(exc, _nd()):
+            _emit(plane_b_sink, "dsse_multisig", exc.code)
         raise
 
     receipt = QuorumVerifyReceipt(

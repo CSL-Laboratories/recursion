@@ -725,6 +725,7 @@ class Pull:
     head_sha: str = ""
     reviews: tuple[Comment, ...] = ()
     required_checks_green: bool = False
+    is_fork: bool = False
 
 
 @dataclass(frozen=True)
@@ -2008,35 +2009,23 @@ def existing_author_notes(description: str, marker: str) -> str:
     return text.replace(marker, "").strip()
 
 
-def is_approved_on_head_with_green_checks(pull: Pull) -> bool:
-    """Skip only when the first query and the later head/checks snapshot agree."""
-    if (pull.review_decision or "").upper() != "APPROVED":
-        return False
-    if (pull.checks_state or "").upper() != "SUCCESS":
-        return False
-    if not pull.head_oid or pull.head_oid not in pull.approved_head_oids:
-        return False
-    # load_pr reads review_decision/checks_state/head_oid first, then
-    # _load_head_state. A push or check restart between those calls must
-    # not skip stuck threads on the newer head.
-    if not pull.head_sha or pull.head_sha != pull.head_oid:
-        return False
-    if not pull.required_checks_green:
-        return False
-    return True
+def _load_fork_guard():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().with_name("_stuck_thread_fork_guard.py")
+    spec = importlib.util.spec_from_file_location("_stuck_thread_fork_guard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def skip_pr_reason(pull: Pull) -> str:
-    if pull.is_draft:
-        return "draft"
-    state = (pull.state or "").upper()
-    if state in {"MERGED", "CLOSED"}:
-        return "closed"
-    if state and state != "OPEN":
-        return "not-open"
-    if is_approved_on_head_with_green_checks(pull):
-        return "approved-green"
-    return ""
+_fork_guard = _load_fork_guard()
+_is_cross_repo = _fork_guard._is_cross_repo
+is_approved_on_head_with_green_checks = _fork_guard.is_approved_on_head_with_green_checks
+skip_pr_reason = _fork_guard.skip_pr_reason
 
 
 def stuck_threads(
@@ -2187,7 +2176,7 @@ class GitHubClient:
           repository(owner: $owner, name: $name) {
             pullRequests(first: 50, states: OPEN, after: $cursor) {
               pageInfo { hasNextPage endCursor }
-              nodes { number isDraft }
+              nodes { number isDraft isCrossRepository headRepository { nameWithOwner } }
             }
           }
         }
@@ -2199,9 +2188,7 @@ class GitHubClient:
                 self.cfg.github_token,
             )
             conn = ((data.get("repository") or {}).get("pullRequests") or {})
-            for node in conn.get("nodes") or []:
-                if node and not node.get("isDraft"):
-                    numbers.append(int(node["number"]))
+            numbers.extend(_fork_guard.open_same_repo_pr_numbers(conn.get("nodes"), self.cfg.repo))
             page = conn.get("pageInfo") or {}
             if not page.get("hasNextPage"):
                 break
@@ -2216,6 +2203,8 @@ class GitHubClient:
               number
               url
               isDraft
+              isCrossRepository
+              headRepository { nameWithOwner }
               state
               headRefOid
               reviewDecision
@@ -2340,6 +2329,7 @@ class GitHubClient:
             head_sha=head_sha or normalize_sha(head_oid),
             reviews=reviews,
             required_checks_green=checks_green,
+            is_fork=_is_cross_repo(pr_meta, self.cfg.repo),
         )
 
     def _thread_comment_page(self, thread_id: str, cursor: str) -> dict[str, Any]:
@@ -3291,6 +3281,9 @@ def scan(
             continue
         seen_prs.add(pull.number)
         skip = skip_pr_reason(pull)
+        if skip == "fork":
+            log(said("skip (fork): PR #{}", pull.number))
+            continue
         rollup = stuck_threads(pull, cfg, for_rollup=True)
         if skip in {"draft", "closed", "not-open"}:
             if skip == "closed" and linear is not None:
@@ -3477,6 +3470,8 @@ def scan(
                     if (issue.state_type or "").lower() in {"canceled", "completed"}:
                         continue
                     extra = github.load_pr(pr_number)
+                    if extra and skip_pr_reason(extra) == "fork":
+                        continue
                     if extra and skip_pr_reason(extra) == "draft" and open_failure_handoffs(extra, issue):
                         continue
                     if extra is None or skip_pr_reason(extra) in {"closed", "not-open", "draft"}:

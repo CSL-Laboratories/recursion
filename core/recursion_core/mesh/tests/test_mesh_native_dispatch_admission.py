@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib, importlib.abc, importlib.machinery
 import json
 import os
 import pathlib
@@ -315,6 +316,7 @@ class MeshNativeDispatchAdmissionTests(unittest.TestCase):
 
         # Pure fallback path (no native, no pip blake3): nd._select runs once, then _HASH_CACHE serves all hashes.
         with (
+            patch.dict(sys.modules, {_native.MODULE: None}),
             patch.object(_native, "probe", return_value=None) as probe_mock,
             patch.object(nd, "_select", wraps=nd._select) as select_spy,
             patch.dict(os.environ, {_native.SWITCH: "auto"}, clear=False),
@@ -718,6 +720,79 @@ class MeshNativeDispatchAdmissionTests(unittest.TestCase):
             with self.assertRaises(nd.NativeDispatchError) as err:
                 nd._probe_for("1", "1")
             self.assertEqual(err.exception.code, nd.E_FT_GIL_REENABLED)
+
+    def test_real_probe_aba_reload_and_cache_soundness(self) -> None:
+        msg, golden, dig = b"csl.merkle.empty.v1\x00", sync._subtree(memoryview(b"csl.merkle.empty.v1\x00"), 0, True), b"\x88" * 32
+        mod, mod2, real_select, absent = _make_native_module(blake3_fn=lambda _d: dig), _make_native_module(blake3_fn=lambda _d: b"\x99" * 32), nd._select, object()
+        def _restore(prev): sys.modules.pop(_native.MODULE, None) if prev is absent else sys.modules.__setitem__(_native.MODULE, prev)
+        def _once_zero(fn, restore):
+            done = [False]
+            def _w(*a, **kw):
+                if done[0]: return fn(*a, **kw)
+                done[0] = True; os.environ[_native.SWITCH] = "0"
+                try: return fn(*a, **kw)
+                finally: os.environ[_native.SWITCH] = restore
+            return _w
+        for reloaded in (False, True):
+            if reloaded: importlib.reload(_native)
+            for env_v in ("1", "auto"):
+                with self.subTest(case="real_aba", reloaded=reloaded, env=env_v), patch.dict(sys.modules, {_native.MODULE: mod}), patch.dict(os.environ, {_native.SWITCH: env_v}, clear=False), patch.object(nd, "_select", side_effect=_once_zero(real_select, env_v)):
+                    self._reset_dispatch(); self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg), nd._probe_checked()), (dig, dig, mod))
+        class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+            def __init__(self, fail: bool = False): self.fail = fail
+            def find_spec(self, fullname, path, target=None):
+                if fullname != _native.MODULE: return None
+                if self.fail: raise RuntimeError("finder boom")
+                return importlib.machinery.ModuleSpec(fullname, self)
+            def create_module(self, spec): return mod
+            def exec_module(self, module): pass
+        orig_entry, finder, cur_real_probe = sys.modules.get(_native.MODULE, absent), _Finder(), _native.probe
+        sys.meta_path.insert(0, finder)
+        try:
+            for env_v in ("1", "auto"):
+                with self.subTest(case="cold_wrapped", env=env_v), patch.dict(os.environ, {_native.SWITCH: env_v}, clear=False), patch.object(_native, "probe", side_effect=_once_zero(cur_real_probe, env_v)):
+                    sys.modules.pop(_native.MODULE, None); self._reset_dispatch()
+                    if env_v == "1":
+                        with self.assertRaises(nd.NativeDispatchError) as err: sync._blake3_hash(msg)
+                        self.assertEqual(err.exception.code, "E_NATIVE_REQUIRED")
+                    else: self.assertEqual(sync._blake3_hash(msg), golden)
+                    self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg)), (dig, dig))
+                with self.subTest(case="tombstone_removed", env=env_v), patch.dict(os.environ, {_native.SWITCH: env_v}, clear=False):
+                    sys.modules[_native.MODULE] = None; self._reset_dispatch()
+                    if env_v == "1":
+                        with self.assertRaises(nd.NativeDispatchError): sync._blake3_hash(msg)
+                    else: self.assertEqual(sync._blake3_hash(msg), golden)
+                    sys.modules.pop(_native.MODULE, None); self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg)), (dig, dig))
+            with patch.dict(os.environ, {_native.SWITCH: "auto"}, clear=False):
+                self._reset_dispatch(); sys.modules[_native.MODULE] = None
+                with patch.object(_native, "probe", return_value=None): self.assertEqual(sync._blake3_hash(msg), golden)
+                sys.modules.pop(_native.MODULE, None); sync._HASH_CACHE = ()
+                with patch.object(_native, "probe", side_effect=_once_zero(cur_real_probe, "auto")): self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg)), (golden, dig))
+            finder.fail = True; sys.modules.pop(_native.MODULE, None); self._reset_dispatch()
+            with patch.dict(os.environ, {_native.SWITCH: "auto"}, clear=False), patch.object(_native, "probe", return_value=None): self.assertEqual((sync._blake3_hash(msg), nd._CACHE), (golden, (None,) * 4))
+        finally: sys.meta_path.remove(finder); _restore(orig_entry)
+        self.assertIs(sys.modules.get(_native.MODULE, absent), orig_entry)
+        orig_e2 = sys.modules.get(_native.MODULE, absent)
+        try:
+            with patch.dict(os.environ, {_native.SWITCH: "auto"}, clear=False), patch.object(_native.importlib, "import_module", return_value=mod):
+                sys.modules.pop(_native.MODULE, None); self._reset_dispatch(); fl_p = [False]
+                with patch.object(_native, "probe", side_effect=lambda: mod if fl_p[0] else (fl_p.__setitem__(0, True), None)[1]): self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg)), (golden, dig))
+        finally: _restore(orig_e2)
+        for src in ("def probe(): return None", "def probe(*a, **k): return None"):
+            ns = {"__name__": _native.__name__}; exec(compile(src, _native.__file__, "exec"), ns); self.assertFalse(nd._is_real_probe(ns["probe"]))
+        with patch.object(_native, "__file__", None): self.assertFalse(nd._is_real_probe(_native.probe))
+        rc = subprocess.run([sys.executable, "-S", "-B", "-c", f"import importlib,sys;sys.path.insert(0,{str(CORE_DIR)!r});from recursion_core import _native;c=[];_native.probe=lambda:(c.append(1),None)[1];from recursion_core.plugin_security import _native_dispatch as d;d=importlib.reload(d);assert not d._is_real_probe(_native.probe);d._select('auto','auto');assert c==[1]"], capture_output=True, text=True, cwd=str(CORE_DIR), timeout=60); self.assertEqual(rc.returncode, 0, rc.stderr)
+        for label, init_m, probed_m, swap_m in (("load_miss", None, None, mod), ("swap_admit", mod, mod, mod2)):
+            orig_admit, swapped = nd._admit_probed, [False]
+            def _mut(m, mode=None, tgt=swap_m, fl=swapped):
+                if not fl[0]: fl[0] = True; sys.modules[_native.MODULE] = tgt
+                return orig_admit(m, mode)
+            with self.subTest(case=label), patch.dict(sys.modules, {}), patch.object(_native, "probe", return_value=probed_m), patch.object(nd, "_admit_probed", side_effect=_mut):
+                _restore(absent if init_m is None else init_m); self._reset_dispatch(); nd._select("auto", "auto"); self.assertEqual(nd._CACHE, (None,) * 4)
+        no_b3 = _make_native_module(); delattr(no_b3, "blake3_hash")
+        for label, loaded_m in (("missing_blake3", no_b3), ("mismatched_tag", _make_native_module(build_tag="cp000"))):
+            with self.subTest(case=label), patch.dict(sys.modules, {_native.MODULE: loaded_m}), patch.dict(os.environ, {_native.SWITCH: "auto"}, clear=False), patch.object(nd, "_select", wraps=nd._select) as spy:
+                self._reset_dispatch(); self.assertEqual((sync._blake3_hash(msg), sync._blake3_hash(msg), sync._blake3_hash(msg), spy.call_count), (golden, golden, golden, 1))
 
 
 if __name__ == "__main__":

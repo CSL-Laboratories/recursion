@@ -93,11 +93,11 @@ def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
     mods, env, ef = sys.modules, os.environ, _ENV_FAST
     if (nd := mods.get("recursion_core.plugin_security._native_dispatch")) is None:
         from recursion_core.plugin_security import _native_dispatch as nd
-    nat = nd._native; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
+    nat, miss = nd._native, nd._MISSING; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
     raw, shadow = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
     p, tag = (nat.probe, None) if probe is None else (probe, bool(enabled))
     gil = getattr(sys, "_is_gil_enabled", None); gil_on = None if gil is None else gil()
-    m_nat, m_b3, nd_c, ft_b, gil_r, sh_d = mods.get(nat.MODULE), mods.get("blake3"), nd._CACHE, nat.free_threaded_build, nd._GIL_REENABLED, nd._SHADOW_DISABLED
+    m_nat, m_b3, nd_c, ft_b, gil_r, sh_d = mods.get(nat.MODULE, miss), mods.get("blake3", miss), nd._CACHE, nat.free_threaded_build, nd._GIL_REENABLED, nd._SHADOW_DISABLED
     if (len(c := _HASH_CACHE) == 14 and c[0] == pid and c[1] == raw and c[2] == shadow and c[3] is p and c[4] is tag and c[5] is m_nat
             and c[6] is m_b3 and c[7] is nd_c and c[8] is ft_b and c[9] is gil_r and c[10] is sh_d and c[11] == gil_on and (c[12] is None or not nd._poisoned(c[12]))): return c[13]
     raw_str = None if raw is None else os.fsdecode(raw)
@@ -111,7 +111,6 @@ def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
             if mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "blake3_hash")
         elif (fn := getattr(engine, "blake3_hash", None)) is None:
             if mode == "1" and nd._is_lockstep_module(engine): raise nd.NativeDispatchError(nd.E_NATIVE_UNAVAILABLE, "blake3_hash")
-            engine = None
         elif c_snap[3] is not engine: return fn
     elif enabled:
         engine = nd._admit_probed(p())
@@ -122,10 +121,11 @@ def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
             if via and enabled and mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "BLAKE3 unavailable") from exc
             fn = lambda data: _subtree(memoryview(data), 0, True)
     cur_env = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
-    m_nat_post, m_b3_post = mods.get(nat.MODULE), mods.get("blake3")
+    m_nat_post, m_b3_post = mods.get(nat.MODULE, miss), mods.get("blake3", miss)
     if (cur_env == (raw, shadow) and nd._CACHE is c_snap and nat.free_threaded_build is ft_b and nd._GIL_REENABLED is gil_r
             and nd._SHADOW_DISABLED is sh_d and (None if gil is None else gil()) == gil_on
-            and (m_nat_post is m_nat or (m_nat is None and m_nat_post is engine)) and (m_b3_post is m_b3 or (m_b3 is None and b3_used))):
+            and (m_nat_post is m_nat or (m_nat is miss and m_nat_post is engine)) and (m_b3_post is m_b3 or (m_b3 is miss and b3_used))
+            and (not (via and enabled) or (c_snap[1] is p and c_snap[0] == (pid, raw_str, id(p), id(m_nat_post), gil_r, sh_d) and c_snap[3] is engine))):
         _HASH_CACHE = (pid, raw, shadow, p, tag, m_nat_post, m_b3_post, c_snap, ft_b, gil_r, sh_d, gil_on, engine, fn)
     return fn
 

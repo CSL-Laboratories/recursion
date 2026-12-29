@@ -1,10 +1,8 @@
-# control: control API, CLI and Control MCP descriptors with truthful Stop (CSL-798)
+# control: control API, CLI and Control MCP descriptors with truthful Stop
 
-Candidate code for build item 8. Spec: PRODUCT.md at csl-research `055cc7a5c793b7135e5d0565dc4198cf96230531`
-(SHA-256 `e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`, receipt pointer CSLR-D-011; first written
-against `398cd812`, whose 3.4 S6, 11.3, 11.8 and O41 text 055cc7a5 keeps): 3.4 S6 (Stop), 11.3 (#916
-procedure), 11.8 (control API), O41 (Codex control-tool posture, decided Nov 7 "All picks"; Q48 is
-recorded on F60, CSL-762).
+Control API, CLI, and Control MCP descriptors with truthful Stop semantics, following the
+product control-plane specification (Stop, process-tree cleanup, control API, and Control MCP
+tool posture).
 
 ## What it is
 
@@ -12,7 +10,7 @@ recorded on F60, CSL-762).
   `run.stop`, each answering with a typed code. The CLI, GUI and Control MCP all use the
   daemon's Stop path.
 - Stop: the first `run.stop` asks the injected cleanup layer (`KillTree`, a cgroup v2 + pidfd
-  abstraction running the #916 procedure) to stop the run's tree, then to confirm. Both an empty
+  process-tree cleanup abstraction) to stop the run's tree, then to confirm. Both an empty
   cgroup and its verified removal after the empty walk can attest `stopped`. A populated cgroup,
   a confirm timeout, an unknown answer or a cleanup error returns `pending` with the reason.
   A repeat stop on a stopped
@@ -34,8 +32,8 @@ recorded on F60, CSL-762).
   that raised is relaunched under the same run id (unless a Stop was asked for it, which answers
   `start_failed` / `stop_requested`), and a `starting` record with no known cgroup (the starter handed
   back none, or a daemon restart lost the in-memory cgroup) answers `start_unconfirmed`. Reconciling such
-  a record against the host after a restart (the startup sweep) belongs to the durable-registry item,
-  CSL-738.
+  a record against the host after a restart (the startup sweep) belongs to the durable-registry
+  implementation in `daemon/`.
 - Registry errors never escape `ControlAPI.call`: a read, a stop lookup or the launch-intent write that
   fails answers `registry_unavailable`. Once the cleanup layer has answered, Stop returns `stopped` or
   `pending` even if writing that back fails, with `"recorded": false`; the next stop then sees the old
@@ -63,7 +61,7 @@ recorded on F60, CSL-762).
   return every tenant's records, and `run.stop` stops any run by id, whoever asks. Tenant is only a
   namespace for `client_key`, not an access boundary. Caller scopes (11.8 / D3) are not built here.
 - Reads (`run.status`, `run.list`) return copies, change no state and never call the cleanup layer.
-- **`run.list` paging (ADV1-5).** Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 3.6 (the TUI is a
+- **`run.list` paging (ADV1-5).** Per the product specification (section 3.6, the TUI is a
   client of the same control API as the CLI and GUI, and anything the TUI can do the CLI can do).
   Records are never pruned, so a full list can outgrow the socket's 1 MiB frame (about 1075 runs).
   `run.list` takes two optional params, both additive:
@@ -105,7 +103,7 @@ recorded on F60, CSL-762).
 - `cli.py`: `recursion-control list | status RUN | stop RUN | start --tenant TENANT --engine ENGINE --prompt PROMPT [--client-key KEY]`.
   These commands print a JSON answer and exit 0 (ok, started, stopped),
   3 (pending), 4 (run_unknown), 1 (other error) or 2 (usage). It imports no `os`, `signal` or
-  `subprocess`. `recursion-control conditions` (CSL-799) reads `run.list` and prints the conditions it
+  `subprocess`. `recursion-control conditions` reads `run.list` and prints the conditions it
   exposes with the TUI's labels and words (`{"code": ..., "conditions": [{"label", "text"}]}`); the TUI
   has the same command, and no control API method was added. `list` and `conditions` read every
   `run.list` page (`list_all_runs`) and print one joined answer; a list that fits one page prints as
@@ -122,8 +120,7 @@ recorded on F60, CSL-762).
   | `recursion_run_stop` | false | true | true | false |
   | `recursion_run_start` | false | false | false | true |
 
-  Stop carries `destructiveHint: true` per 055cc7a5 O41; the older CSL-762/F60 handoff wording
-  (`destructiveHint: false` on start and stop) is superseded.
+  Stop carries `destructiveHint: true` (overriding earlier non-destructive hints on stop).
 - `codex_config.py`: `codex_operator_snippet(server_id, command, args)` writes the operator's Codex TOML,
   setting `approval_mode = "approve"` under `mcp_servers.<id>.tools.recursion_run_stop`, so stop does not
   prompt where that setting is in place. `strict_auto_review` or a managed approval requirement can still
@@ -148,8 +145,8 @@ recorded on F60, CSL-762).
   `source_unavailable`, `source_invalid`, `row_invalid`, `venue_refused`; from the socket also
   `request_too_large`, `request_timeout`, `busy`, `peer_refused`, `reply_too_large`; from the client
   alone `control_api_unavailable`. A refusal has `result` `{}`: a read is served whole or not at all.
-- **Sources.** Recursion has no paper order book, approval-decision store or authority ledger on this
-  branch, so this code owns no state. The host that composes the server injects one zero-argument
+- **Sources.** Recursion has no paper order book, approval-decision store or authority ledger wired in
+  this package, so this code owns no state. The host that composes the server injects one zero-argument
   callable per read (`sources={"positions": ..., "decisions": ..., "budgets": ...}`), each returning
   `{"venue": "paper" | "stock", "rows": [...], "stale"?, "unreconciled"?, "empty_reason"?, "extra"?}`.
   Once composed, positions are meant to come from the order book of the paper venue, decisions from the
@@ -192,7 +189,7 @@ No host composes or starts this server yet; that belongs to the daemon adapter b
 
 `credentials.py` and `scopes.py` are the control API's caller scopes (`read`, `run`, `approve`,
 `manage`, the method table's scope column). Nothing in the daemon calls them yet: the authorizer is
-registered into seam S5 (`control/hooks.py`, lane SPINE) by a later pull request, after the seams land.
+registered into seam S5 (`control/hooks.py`) once the host wiring is enabled.
 
 - **Credentials.** Each principal kind has a ceiling: `owner` and `internal` hold all four and are never
   tokens; `device` (the page and paired devices) never holds `manage`; `plugin`, `session` and `agent`
@@ -208,8 +205,8 @@ registered into seam S5 (`control/hooks.py`, lane SPINE) by a later pull request
   to an `emit` callback without the token or its digest, a revocation once it is durable. Failed token
   checks are limited per peer (`FailedAuthLimit`) and logged without the token. Every refusal is
   `scope_refused`.
-- **Token principals.** A principal made from a verified token names its grant (`grant`, a field this
-  lane asks SPINE to add to `Principal`) and holds only that grant's live scopes (`grant_scopes`); a
+- **Token principals.** A principal made from a verified token names its grant (`grant`, a field
+  expected on `Principal`) and holds only that grant's live scopes (`grant_scopes`); a
   device, session or agent principal without one holds nothing, and a principal whose `grant` cannot be
   read holds nothing at all. A plugin the host attributes by identity
   holds the union of its identity's live grants (`held`).

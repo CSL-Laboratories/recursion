@@ -1,4 +1,4 @@
-# Same-uid cgroup v2 leaf launch (CSL-728)
+# Same-uid cgroup v2 leaf launch
 
 `DelegatedRoot(path).launch(name, argv)` starts `argv` in a new leaf
 `<root>/run-<id>` and returns a `LeafRun`. Use it as a context manager: every exit
@@ -25,7 +25,7 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   `cgroup.events` reads `populated 0` and the main process's exit was seen by
   `waitpid`. Otherwise it is `running` (still populated) or `unknown`. This
   launcher never books `terminated`: a same-uid escapee is unseen (see Limits),
-  so an empty leaf does not prove the tree ended (PRODUCT.md 055cc7a5 section 3.4 S5 and
+  so an empty leaf does not prove the tree ended (PRODUCT.md section 3.4 S5 and
   the Stop bullet, C1-27). Every outcome carries `escape_observable=False`;
   `terminated` is reserved for a launch path that can observe escapes. A populated
   or unobserved leaf is never removed: populated `0` with the main exit unseen is
@@ -36,10 +36,10 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   the registry still owns, including another launcher's on the same root; those
   leaves are untouched. `adopt(name)` returns a handle for a kept leaf so the
   restarted daemon can kill it later; its best outcome is `empty`
-  (PRODUCT.md 055cc7a5 section 3.1, Q38/O53).
+  (PRODUCT.md section 3.1, Q38/O53).
 - Errors: a cleanup problem never replaces the original exception; it is added
   as a note. On a clean exit, incomplete cleanup raises `CleanupIncomplete`.
-- Interrupted cleanup: `finally` can be interrupted (PRODUCT.md 055cc7a5 section 3.4,
+- Interrupted cleanup: `finally` can be interrupted (PRODUCT.md section 3.4,
   C2-10), so an exception raised inside cleanup (a second `KeyboardInterrupt`, for example)
   is noted and the kill retried, up to 5 attempts, on every exit path; the
   interrupt still propagates. Only a final outcome (leaf removed) is cached; any
@@ -55,11 +55,11 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   This is not a containment or security boundary against a same-uid process.
 - Cross-uid (B6 proper) comes later and must require that the engine user has no
   user manager during runs: no linger and no running `user@<engine uid>.service`.
-  Engine linger plus an operator-owned leaf is not containment. The owner, 2026-11-07,
-  recorded on B6 and B9: "linger for the engine user and leaf containment
-  conflict ... design the cross-uid path so the engine has no user manager during
-  runs." Owner-reported host evidence (Linux test host, Ubuntu 26.04.1, kernel 7.0,
-  systemd 259, 2026-11-07; recorded on CSL-728 and CSL-738, not re-measured here): a
+  Engine linger plus an operator-owned leaf is not containment. Design
+  requirement (2026-11-07, B6/B9): linger for the engine user and leaf
+  containment conflict, so the cross-uid path must ensure the engine has no user
+  manager during runs. Recorded host observation (Linux test host, Ubuntu
+  26.04.1, kernel 7.0, systemd 259, 2026-11-07, not re-measured here): a
   lingering engine user inside a root-created wrapper unit ran
   `systemd-run --user` (exit 0) and started a process in its own
   `user@.service/app.slice` tree, outside the wrapper. It was still the same uid,
@@ -68,19 +68,19 @@ path (normal return, exception, launch failure, cancellation) kills the leaf.
   processes. They exercise the trampoline, pidfd and evidence logic, not kernel
   cgroup behaviour. The live cell runs only when `RECURSION_CGROUP_ROOT` points at
   a writable delegated root. The hd18/escgrp/dwdump cells are not run here.
-- Open for the owner (CSL-738 wiring): the launcher must sit in the delegated
+- Open design item (daemon unit wiring): the launcher must sit in the delegated
   subtree, so if the daemon unit is the launcher, its runs sit inside the
   daemon's own unit and a default `KillMode=control-group` stop ends them,
   against section 3.1 ("runs live outside the daemon's own unit"). Which process
   launches, and where the delegated root sits, is not decided here.
 - Child environment (B1) is not handled here: `env` is passed through as given.
 
-## B6 evidence contract (the owner, 2026-11-08)
+## B6 evidence contract
 
-The owner's 2026-11-08 call: the engine user gets no linger and no systemd user manager;
-the operator keeps linger. `b6_evidence.evaluate(record)` judges a recorded host
-run against every B6 bar. It runs no probe, touches no systemd or cgroup, and
-switches no uid.
+Contract requirement (2026-11-08): the engine user gets no linger and no systemd
+user manager; the operator keeps linger. `b6_evidence.evaluate(record)` judges a
+recorded host run against every B6 bar. It runs no probe, touches no systemd or
+cgroup, and switches no uid.
 
 - Kept bars: escapers 0/120; engine `cgroup.procs` writes refused 10/10;
   `systemd-run --user` refused or inside the leaf 10/10; `terminated` never booked
@@ -118,7 +118,7 @@ switches no uid.
   `long_lived: true`, and `spawn_tids`, every one equal to `tid`. The signal
   fires when the forking thread exits, so a missing, short-lived or second
   spawning thread fails. This same-uid
-  launcher still never arms it, and cleanup never relies on it (CSL-706).
+  launcher still never arms it, and cleanup never relies on it.
 - Verdicts: `pass` needs `evidence_class: host` plus host, kernel, systemd,
   capture time and the command log's SHA-256 (64 lowercase hex characters; the
   contract reads no files, so matching it to the log is the reviewer's check).

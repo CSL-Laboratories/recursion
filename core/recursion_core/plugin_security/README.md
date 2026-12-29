@@ -1,8 +1,8 @@
-# core/recursion_core/plugin_security (build-order item 9, candidate)
+# core/recursion_core/plugin_security
 
-In-process plugin loader (lane G2), the core approval gate and connection-keyed engine
-breaker (O11), and installer-signed authority profiles (lane K3). Candidate code, not
-reviewed or accepted. The user daemon calls it (see "Called by the daemon" below).
+In-process plugin loader, core approval gate, connection-keyed engine breaker, and
+installer-signed authority profiles. Candidate code, not reviewed or accepted. The user daemon
+calls it (see "Called by the daemon" below).
 
 - `loader.PluginLoader` checks a signed `csl-plugin-manifest/vNext` and the artifact
   bytes, grants the intersection of requested and granted permissions bound to the
@@ -35,7 +35,7 @@ reviewed or accepted. The user daemon calls it (see "Called by the daemon" below
   `Grant.order_after_revocation_generation` to it (PRODUCT.md 4.4).
 - `approval.ApprovalGate` draws every approval from the effect's canonical bytes,
   accepts only the `operator_ui` principal, binds the decision to the digest and allows
-  one use. A veto is final for that effect digest (CSL-743): a later request for the
+  one use. A veto is final for that effect digest: a later request for the
   same effect, an approve of another pending approval for it, and a take of one
   approved earlier all refuse `approval_vetoed`; a retry is a new intent with a
   different digest. Expired, used and still-pending approvals do not block a re-request.
@@ -82,7 +82,7 @@ Same-uid is not a security boundary. The real boundary is a separate OS user or 
 
 > "it should have permission to run paper testing nov 11 regardless"
 
-Implementation explanation (not the owner's quoted words): under the same-uid fallback the signed authority profile is tamper evidence, not a
+Implementation explanation: under the same-uid fallback the signed authority profile is tamper evidence, not a
 boundary: it binds honest plugins and records what happened, and the mutants above
 still rewrite it. An in-process paper-order plugin holds paper-order permission on 2026-11-11.
 Paper only, by PRODUCT.md 5.2 / CP0-v2 ("order authority stays paper-first"), not by O69: O69 is
@@ -105,7 +105,7 @@ plugin at all (next section).
 
 ## Called by the daemon
 
-Spec: PRODUCT.md d84cdd26 (CSLR-D-012), sections 4.1 to 4.3. `daemon/plugins.py`
+Spec: PRODUCT.md sections 4.1 to 4.3. `daemon/plugins.py`
 (`PluginHost`, built by `daemon/control_adapter.compose_control` at daemon start) is the
 Linux plugin host. Windows and macOS use `CrossOSPluginLoaderHost`. Both paths
 read installed plugins as bytes and use `PluginLoader.load` to execute them.

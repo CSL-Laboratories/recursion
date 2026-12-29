@@ -1,11 +1,10 @@
-# core/recursion_core/child_env (CSL-785, candidate)
+# core/recursion_core/child_env
 
-New-core child environment for engine children. Candidate code: called by the daemon's
-launcher (`daemon/launcher.py`, `ProductionLauncher.child_environment`), and not reviewed or
-accepted.
+Child environment policy and spawn boundary for engine children. Candidate code: called by the
+daemon's launcher (`daemon/launcher.py`, `ProductionLauncher.child_environment`), and not
+reviewed or accepted.
 
-Spec: CSLR-D-012, PRODUCT.md `d84cdd26a4de2366f3c5d34c4aec5215f822a494` (SHA-256
-`e1d5fb8c02594b2ca88281113ffc14e6f3125daded2a00d45739cfb9d2ed04dd`), section 3.3.
+Spec: PRODUCT.md section 3.3.
 
 - `policy.build_child_env(engine, home=..., auth_mode=..., route=..., parent=...)` builds the
   child environment from an exact-name allowlist per engine profile (`claude_code`, `codex`),
@@ -17,26 +16,25 @@ Spec: CSLR-D-012, PRODUCT.md `d84cdd26a4de2366f3c5d34c4aec5215f822a494` (SHA-256
 - Allowlist: the 29 names the Nov 5 tree carried plus `ALL_PROXY`, `all_proxy` and
   `XDG_RUNTIME_DIR` (32 names, both engines), and for Claude Code also
   `CLAUDE_CODE_CLIENT_CERT`, `CLAUDE_CODE_CLIENT_KEY`, `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE` and
-  `CLAUDE_CODE_CERT_STORE` (PRODUCT.md 43c17cf0 section 11.5, C1-46). `ALL_PROXY` meets the proxy
+  `CLAUDE_CODE_CERT_STORE` (PRODUCT.md section 11.5, C1-46). `ALL_PROXY` meets the proxy
   rule with SOCKS schemes allowed and counts as a set proxy for the `NO_PROXY` rule; the client
   cert and key meet the file rule when inherited; `XDG_RUNTIME_DIR` meets the directory rule;
   `CLAUDE_CODE_CERT_STORE` must be a comma list of `bundled` / `system`. The client
   certificate, its private key and the passphrase are carried from the parent and cannot be
   set by an override (`override_denied`); for a Codex child the certificate name is not on
   the allowlist at all (`override_not_allowed`).
-- `CLAUDE_CODE_SIMPLE` is on the Claude scrub list by name (PRODUCT.md d84cdd26 section 3.3), so
+- `CLAUDE_CODE_SIMPLE` is on the Claude scrub list by name (PRODUCT.md section 3.3), so
   it never reaches a Claude Code child and an override naming it is refused.
 - The user's own `CLAUDE_CODE_OAUTH_TOKEN` reaches a Claude Code child unchanged when the
-  parent has it (PRODUCT.md d84cdd26 section 3.3, Nov 8 fleet correction: nothing removes a
-  built-in sign-in method from every run). This passthrough is accepted (owner call). What
-  holds in every auth mode:
+  parent has it (PRODUCT.md section 3.3: nothing removes a built-in sign-in method from
+  every run). This passthrough is accepted by design. What holds in every auth mode:
   - absent in the parent means absent in the child;
   - an override naming it is refused (`override_denied`);
   - a Codex child never gets it;
   - The package checks only that the parent-provided value is a string without NUL, retains it in
     the returned environment, and passes it unchanged. It does not obtain it from another source,
     write it to disk, or log it. `ChildRoute` has no field for it.
-- A Claude Code child may update its own binary. This is intended (owner call):
+- A Claude Code child may update its own binary. This is intended by design:
   `DISABLE_AUTOUPDATER` is not on the Claude allowlist and the core does not set it, so the
   parent's value does not reach the child. An override naming `DISABLE_AUTOUPDATER` is still
   refused (`override_not_allowed`).
@@ -67,8 +65,7 @@ allow-list instead (see `policy.py`), and `spawn` and the owner helpers still re
 
 ## Auth mode and the route
 
-Decided by the owner and implemented here (CSLR-D-011; PRODUCT.md 055cc7a5 section 3.3, "Every
-route starts with an explicit auth mode").
+Every route starts with an explicit auth mode (PRODUCT.md section 3.3).
 
 `auth_mode` is required and is exactly one of `subscription`, `api_key`, `cloud_provider`
 (`policy.AUTH_MODES`). Omitted refuses with `auth_mode_missing`; anything else refuses with
@@ -99,11 +96,11 @@ Foundry switches are dropped. The child gets one only from the route:
   and the same host in a proxy value refuses with `proxy_malformed`. On an `api_key` or `cloud_provider`
   route a URL that meets this rule is set as it is. On a `subscription` route it must also
   pass the rule in [Subscription base URL](#subscription-base-url).
-- **`NO_PROXY` may not name the route host (CSL-839).** While a proxy is set (`HTTP_PROXY`,
+- **`NO_PROXY` may not name the route host.** While a proxy is set (`HTTP_PROXY`,
   `HTTPS_PROXY`, `ALL_PROXY` or a lowercase name), a `NO_PROXY` / `no_proxy` entry that matches
   the host of the route's `base_url` refuses with `no_proxy_route_host`: the child would reach
   the route gateway around the proxy.
-  - No `NO_PROXY` refusal shows any text of an entry (owner call, 2026-11-10). That holds for all
+  - No `NO_PROXY` refusal shows any text of an entry (fail-closed privacy rule). That holds for all
     four causes: `no_proxy_wildcard`, `no_proxy_engine_host`, `no_proxy_route_host` and
     `no_proxy_unparseable`. Each names only the variable, the entry's position in it and the
     reason, on one line, for example
@@ -211,11 +208,10 @@ Foundry switches are dropped. The child gets one only from the route:
 
 ### Subscription base URL
 
-Decided by the owner (CSLR-D-011; PRODUCT.md `055cc7a5c793b7135e5d0565dc4198cf96230531`, SHA-256
-`e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`, section 3.3 and the
-full-access passages Q20, O44 and H-06): refuse a subscription base URL by default, allow
-official Anthropic without a prompt, trust a named endpoint once and remember it, and let the
-named full-access profile skip the check with its danger notice.
+Policy (PRODUCT.md section 3.3 and full-access rules Q20, O44, and H-06): refuse a
+subscription base URL by default, allow official Anthropic without a prompt, trust a named
+endpoint once and remember it, and let the named full-access profile skip the check with its
+danger notice.
 
 A `subscription` route with `base_url` set refuses with `ANTHROPIC_BASE_URL` /
 `route_base_url_untrusted` by default. The reason: the accepted `CLAUDE_CODE_OAUTH_TOKEN`
@@ -236,8 +232,8 @@ The inputs, both on `ChildRoute`:
   `route_trusted_base_urls_malformed`. A list that holds a different origin does not help:
   the route still refuses with `route_base_url_untrusted`.
 - `full_access_acknowledged: bool = False` means this run uses the named full-access profile
-  and the user acknowledged it for this run (CSL-460's full-access mode; PRODUCT.md 055cc7a5
-  Q20, O44, H-06). Only the bool `True` counts. Any value that is not a bool (`"true"`, `1`,
+  and the user acknowledged it for this run (named full-access mode; PRODUCT.md Q20, O44,
+  H-06). Only the bool `True` counts. Any value that is not a bool (`"true"`, `1`,
   `None`) refuses with `route_full_access_malformed`. With it set, a subscription base URL
   launches without the trust check; the base URL value rule (`base_url_malformed`,
   `base_url_userinfo`) still applies.
@@ -315,12 +311,9 @@ both, correctly. The fixtures now use their own `usr/bin`, `bin`, `usr/local/bin
 and the `hosted` cells keep the runner layout as a refusal. A real child launched on such a
 host with `/usr/local/bin` on `PATH` is refused (`PATH` / `value_chain_unsafe`).
 `tools/ci_gate.py` discovers `core/**/test_*.py` and puts `core/` on `PYTHONPATH` for
-those tests (CSL-795). The commands above run this package on its own.
+those tests. The commands above run this package on its own.
 
 ## Evidence
 
-Rules and cells come from candidate csl-research records (links only; the research stays there):
-
-- `submissions/20261102-csl678-value-check-v3-01` (C2-37, rule N5h)
-- `submissions/20261103-csl678-envpath-path-noproxy-01` (C2-38, rule N5i)
-- `submissions/20261107-csl785-child-env-allowlist-01` (this change's record)
+The allowlist, path-chain, and `NO_PROXY` validation rules are verified by the unit and cell
+suites above.

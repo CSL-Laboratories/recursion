@@ -1,4 +1,4 @@
-# core/recursion_core/daemon_install (lane INSTALL)
+# core/recursion_core/daemon_install
 
 The per-user daemon's systemd user unit and its stores: `recursiond install`, `upgrade` and
 `uninstall` (`control/commands/setup.py` is the command family; `recursion_core._entrypoints` is
@@ -63,7 +63,7 @@ on and one of the plan's `filesystem` lines says so.
 
 ### The install's own authority key
 
-The owner answered that the ledger's anchor is the install's own key. On a profile with no key and no
+The authority ledger is anchored to the install's own key. On a profile with no key and no
 ledger, `recursiond install` (and `upgrade`, for a profile installed before) makes one Ed25519 key pair
 through `cryptography`, writes its private half to `~/.config/recursion/authority/anchor.key` (PKCS#8
 PEM, unencrypted; file 0600 in a folder 0700, under the same link and owner checks as every folder here;
@@ -110,7 +110,7 @@ published list (`install.CSL_KEY_IDS`; none is published yet) is `anchor_is_csl_
 user could change, or not exactly owner-only, is `folder_untrusted`; a key file open to anyone else is
 `anchor_key_untrusted`; one that is not an unencrypted Ed25519 PKCS#8 PEM key is `anchor_key_invalid`.
 `install.json` is read through the daemon's own reader and never written here: its `authority_anchor` is
-written by the plugin installer's commit path, which is not on this branch, so it stays null for now.
+written by the plugin installer's commit path, which is not yet wired here, so it stays null for now.
 Where the interpreter cannot import `cryptography` (the optional `plugins` extra), no key is made and the
 ledger step's detail says so; the daemon then refuses to start an installed profile, as it does without a
 ledger. `uninstall` leaves the key, as it leaves the stores.
@@ -142,10 +142,10 @@ will (`-I`, from `/`) and refuses unless it is free-threaded CPython 3.14
 `Environment=XDG_STATE_HOME=%h/.local/state` (or the chosen place, above), and a finite stop:
 `TimeoutStopSec=90` with `SendSIGKILL=yes`. A stop that runs past it is a daemon crash: the run
 units (their own transient `recursion-run-*.service` units) stay alive, and the daemon recovers at
-its next start (seams S1 and S13 in SPINE's brief).
+its next start (seams S1 and S13).
 
 Each command returns the `systemctl --user` commands that apply it and runs none of them:
-install `daemon-reload`, `enable` (no `--now`: `recursiond up`, slice 4, starts it); upgrade
+install `daemon-reload`, `enable` (no `--now`: `recursiond up` starts it); upgrade
 `daemon-reload`, `try-restart`; uninstall `stop`, `daemon-reload`. This package starts no process,
 opens no socket and touches no system unit.
 
@@ -186,15 +186,14 @@ store, how to check its disk and to remove it. A person's setting to accept the
 risk is not read yet; `check_store_ground` takes it as an argument (`accept_risk`), and no caller passes
 it.
 
-## Ported from branch `cursor/csl-758-daemon-install-b4bd` (59b96a7b), not merged
+## Unit and installer invariants
 
-Kept: the unit text and its reader, the closed `ExecStart` grammar, the user-manager-only plans,
-install twice equals install once, refusing links, the no-process-or-network import rule.
-Changed, because master is not the branch's base:
+This installer maintains a closed `ExecStart` grammar, user-manager-only plans, idempotent
+re-installation, symlink refusal, and a process/network-free import contract:
 
-- No grant pointer (`grants/engine-user.json`). Nothing on master reads it; the engine user is lane
-  STOP's.
-- No `registry/` folder and no socket removal. On master the run registry is
+- No grant pointer (`grants/engine-user.json`) is written; engine-user configuration lives outside
+  this installer.
+- No `registry/` folder and no socket removal. The run registry is
   `$XDG_STATE_HOME/recursion/runs.sqlite3`, and the control socket is
   `$XDG_RUNTIME_DIR/recursion/control.sock`, which the daemon creates and removes itself. Install made
   neither, so uninstall touches neither.
@@ -205,12 +204,11 @@ Changed, because master is not the branch's base:
 - Temporary files have fresh names (a leftover one no longer blocks), new files are linked into place
   exclusively, and writes fsync the file and its folder.
 - A root's own links are resolved instead of refused; links under it are still refused.
-- `crash_restart` (a model of `scripts/v3`'s serve-fake token check) is gone: this unit has no token
-  gate, and the test that the unit has no `ExecStartPre` stands in for it.
+- The unit has no `ExecStartPre` token gate, verified by unit tests.
 
 ## Tests
 
-From the repository root, with the scratch folders from the lane preamble:
+From the repository root:
 
 ```
 PYTHONPATH=core python -B -m unittest recursion_core.daemon_install.tests.test_daemon_install

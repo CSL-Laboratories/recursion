@@ -5,8 +5,10 @@ import collections
 import contextlib
 import gc
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -17,13 +19,17 @@ from unittest import mock
 from recursion_core import settings
 from recursion_core.fleet import arbitration as arb
 from recursion_core.fleet import quota_broker as quota
+from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.subscription_routes import policy as sub_policy
 
 
 def _make_junction(link: Path, target: Path) -> bool:
-    if os.name != "nt":
+    if sys.platform != "win32" or not is_native_win32():
         return False
-    done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+    cmd = shutil.which("cmd")
+    if not cmd:
+        return False
+    done = subprocess.run([cmd, "/c", "mklink", "/J", str(link), str(target)],
                           capture_output=True, text=True, check=False)
     return done.returncode == 0
 
@@ -34,6 +40,25 @@ def _try_symlink(target: Path, link: Path, *, is_dir: bool) -> bool:
         return True
     except OSError:
         return False
+
+
+def _make_dir_alias(link: Path, target: Path) -> tuple[bool, bool]:
+    if _make_junction(link, target):
+        return True, True
+    if _try_symlink(target, link, is_dir=True):
+        return True, False
+    return False, False
+
+
+def _remove_dir_alias(link: Path, *, is_junction: bool) -> None:
+    if is_junction:
+        if link.exists() or os.path.islink(link):
+            os.rmdir(link)
+    elif os.path.islink(link):
+        try:
+            os.unlink(link)
+        except OSError:
+            os.rmdir(link)
 
 
 def _calibrated_judge(index: int, accuracy: float = 0.8) -> arb.JudgeProfile:
@@ -160,7 +185,7 @@ class FleetQuotaBrokerHardeningTests(unittest.TestCase):
             secret_dir = root / ".claude"
             secret_dir.mkdir()
             alias = root / "alias"
-            linked = _make_junction(alias, secret_dir) or _try_symlink(secret_dir, alias, is_dir=True)
+            linked, is_junction = _make_dir_alias(alias, secret_dir)
             if not linked:
                 self.skipTest("symlink and junction creation unavailable")
             try:
@@ -168,10 +193,7 @@ class FleetQuotaBrokerHardeningTests(unittest.TestCase):
                     quota.forbid_oauth_store_access(alias / "state.json")
                 self.assertEqual(caught.exception.code, quota.E_QUOTA_OAUTH_EXTRACTION)
             finally:
-                if os.name == "nt" and alias.exists():
-                    os.rmdir(alias)
-                elif os.path.islink(alias):
-                    os.unlink(alias)
+                _remove_dir_alias(alias, is_junction=is_junction)
 
     def test_forbid_oauth_store_access_allows_relative_paths_under_store_named_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,17 +208,14 @@ class FleetQuotaBrokerHardeningTests(unittest.TestCase):
                     quota.forbid_oauth_store_access(Path("..") / ".." / "settings.json")
                 self.assertEqual(caught.exception.code, quota.E_QUOTA_OAUTH_EXTRACTION)
                 escape = worktree / "state" / "escape"
-                linked = _make_junction(escape, outside) or _try_symlink(outside, escape, is_dir=True)
+                linked, is_junction = _make_dir_alias(escape, outside)
                 if linked:
                     try:
                         with self.assertRaises(quota.QuotaBrokerError) as caught:
                             quota.forbid_oauth_store_access(Path("state") / "escape" / "cfg.json")
                         self.assertEqual(caught.exception.code, quota.E_QUOTA_OAUTH_EXTRACTION)
                     finally:
-                        if os.name == "nt" and escape.exists():
-                            os.rmdir(escape)
-                        elif os.path.islink(escape):
-                            os.unlink(escape)
+                        _remove_dir_alias(escape, is_junction=is_junction)
 
     def test_sticky_until_prunes_expired_and_bounds_live_entries(self) -> None:
         now = 100.0

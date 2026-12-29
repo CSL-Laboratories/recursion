@@ -355,12 +355,45 @@ class TuiFullWidthRightmostCellTests(unittest.TestCase):
         self.assertTrue(out_none_h.startswith("\x1b[H\x1b[J"))
 
     def test_nfd_hangul_jamo_and_non_ascii_width_disagreement_clear_stale_rightmost_cells(self) -> None:
-        # Independent wcwidth-aligned oracle: U+1160..U+11FF and U+D7B0..U+D7FF are zero width.
+        # cell_width keeps Hangul vowel/trailing jamo conservative (1 cell) so wrap/clip never overflows on
+        # nonzero-width jamo terminals, while has_uncertain_width pre-clears so wcwidth terminals leave no stale X.
         nfd_han = unicodedata.normalize("NFD", "\ud55c")
         self.assertEqual([ord(ch) for ch in nfd_han], [0x1112, 0x1161, 0x11AB])
         for cp in (0x1161, 0x11AB, 0x11FF, 0xD7B0, 0xD7CB, 0xD7FF):
-            self.assertEqual(sanitize.cell_width(chr(cp)), 0)
+            self.assertEqual(sanitize.cell_width(chr(cp)), 1)
             self.assertTrue(view.has_uncertain_width(chr(cp)))
+
+        # Three NFD Hangul syllables clipped to width 6 followed by a prompt must NOT overflow or scroll on
+        # either nonzero-width jamo terminals (4 cells/syllable) or wcwidth zero-width jamo terminals (2 cells/syllable).
+        three_nfd = nfd_han * 3
+        clipped_nfd = sanitize.clip(three_nfd, 6)
+        self.assertLessEqual(sum(_wcwidth_char_width(ch, jamo_zero_width=False) for ch in clipped_nfd), 6)
+        self.assertLessEqual(sum(_wcwidth_char_width(ch, jamo_zero_width=True) for ch in clipped_nfd), 6)
+        wrapped_nfd = sanitize.wrap(three_nfd, 6)
+        self.assertGreater(len(wrapped_nfd), 1)
+        for row in wrapped_nfd:
+            self.assertLessEqual(sum(_wcwidth_char_width(ch, jamo_zero_width=False) for ch in row), 6)
+            self.assertLessEqual(sum(_wcwidth_char_width(ch, jamo_zero_width=True) for ch in row), 6)
+        prev_six: list[view.Row] = [("XXXXXX", None), ("YYYYYY", None)]
+        next_six: list[view.Row] = [(clipped_nfd, None), ("cmd>", "prompt")]
+        for jamo_zero in (False, True):
+            for color in (False, True):
+                exp_six = _expected_cells(next_six, 6, 2, color, jamo_zero_width=jamo_zero)
+                for mode in ("unsized", "sized", "damage"):
+                    with self.subTest(case="three_nfd_clip_no_scroll", jamo_zero=jamo_zero, color=color, mode=mode):
+                        scr = DelayedWrapScreen(6, 2, jamo_zero_width=jamo_zero)
+                        scr.feed(view.to_ansi(prev_six, color))
+                        if mode == "unsized":
+                            scr.feed(view.to_ansi(next_six, color))
+                        elif mode == "sized":
+                            scr.feed(view.to_ansi(next_six, color, width=6, height=2))
+                        else:
+                            scr.feed(damage.apply_ansi(damage.plan(prev_six, next_six, 6, 2), color))
+                        self.assertEqual(scr.cells, exp_six)
+                        self.assertEqual(scr.row_text(1).rstrip(), "cmd>")
+                        self.assertNotIn("X", scr.row_text(0))
+                        self.assertNotIn("Y", scr.row_text(1))
+                        self.assertEqual(scr.scrolls, 0)
 
         jamo_cases = (
             ("nfd_single_row", [("XXXX", None)], [(nfd_han, None)], 4, 1),
@@ -492,32 +525,42 @@ class TuiFullWidthRightmostCellTests(unittest.TestCase):
         pool = ("a", "Z", " ", "|", "\u4e2d", "e\u0301", "a\u20dd", "\u65e5", "\U0001f44d\U0001f3fd", nfd_han, "9")
         styles = (None, "header", "selected", "error", "prompt")
         width, height = 14, 6
-        for combine in (True, False):
-            for color in (False, True):
-                rng = random.Random(20261229 + int(color) + 2 * int(combine))
-                scr_unsized = DelayedWrapScreen(width, height, combine_emoji_modifiers=combine)
-                scr_sized = DelayedWrapScreen(width, height, combine_emoji_modifiers=combine)
-                scr_dmg = DelayedWrapScreen(width, height, combine_emoji_modifiers=combine)
-                prev: list[view.Row] | None = None
-                for step in range(30):
-                    frame = [
-                        (clip("".join(rng.choice(pool) for _ in range(rng.randint(0, width + 4))), width),
-                         rng.choice(styles))
-                        for _ in range(height)
-                    ]
-                    exp = _expected_cells(frame, width, height, color, combine_emoji_modifiers=combine)
-                    scr_unsized.feed(view.to_ansi(frame, color))
-                    scr_sized.feed(view.to_ansi(frame, color, width=width, height=height))
-                    plan = damage.plan(prev, frame, width, height)
-                    scr_dmg.feed(damage.apply_ansi(plan, color))
-                    with self.subTest(combine=combine, color=color, step=step):
-                        self.assertEqual(scr_unsized.cells, exp)
-                        self.assertEqual(scr_sized.cells, exp)
-                        self.assertEqual(scr_dmg.cells, exp)
-                        self.assertEqual(scr_unsized.scrolls, 0)
-                        self.assertEqual(scr_sized.scrolls, 0)
-                        self.assertEqual(scr_dmg.scrolls, 0)
-                    prev = frame
+        for jamo_zero in (True, False):
+            for combine in (True, False):
+                for color in (False, True):
+                    rng = random.Random(20261229 + int(color) + 2 * int(combine) + 4 * int(jamo_zero))
+                    scr_unsized = DelayedWrapScreen(
+                        width, height, combine_emoji_modifiers=combine, jamo_zero_width=jamo_zero,
+                    )
+                    scr_sized = DelayedWrapScreen(
+                        width, height, combine_emoji_modifiers=combine, jamo_zero_width=jamo_zero,
+                    )
+                    scr_dmg = DelayedWrapScreen(
+                        width, height, combine_emoji_modifiers=combine, jamo_zero_width=jamo_zero,
+                    )
+                    prev: list[view.Row] | None = None
+                    for step in range(30):
+                        frame = [
+                            (clip("".join(rng.choice(pool) for _ in range(rng.randint(0, width + 4))), width),
+                             rng.choice(styles))
+                            for _ in range(height)
+                        ]
+                        exp = _expected_cells(
+                            frame, width, height, color,
+                            combine_emoji_modifiers=combine, jamo_zero_width=jamo_zero,
+                        )
+                        scr_unsized.feed(view.to_ansi(frame, color))
+                        scr_sized.feed(view.to_ansi(frame, color, width=width, height=height))
+                        plan = damage.plan(prev, frame, width, height)
+                        scr_dmg.feed(damage.apply_ansi(plan, color))
+                        with self.subTest(jamo_zero=jamo_zero, combine=combine, color=color, step=step):
+                            self.assertEqual(scr_unsized.cells, exp)
+                            self.assertEqual(scr_sized.cells, exp)
+                            self.assertEqual(scr_dmg.cells, exp)
+                            self.assertEqual(scr_unsized.scrolls, 0)
+                            self.assertEqual(scr_sized.scrolls, 0)
+                            self.assertEqual(scr_dmg.scrolls, 0)
+                        prev = frame
 
     def test_merge_regions_matches_reference_tie_breaking_and_scales_linearly(self) -> None:
         # Exact equivalence across random patterns + deterministic linear key-evaluation count (no wall-clock flake).

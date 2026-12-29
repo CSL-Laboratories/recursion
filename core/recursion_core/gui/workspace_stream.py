@@ -67,22 +67,73 @@ class _Reader:
     def __init__(self):
         self.text, self.tools, self.by_id, self.usage, self.lines = [], [], {}, {}, 0
         self.deltas, self._text_chars = {}, 0
+        self._delta_links = {}
+        self._delta_head = _MISSING
+        self._delta_tail = _MISSING
         self._tx_active = False
+        self._rollback_pending = False
+        self._delta_order_dirty = False
+        self._rollback_text_len = 0
+        self._rollback_tools_len = 0
+        self._rollback_text_chars = 0
+        self._rollback_usage = None
         self._undo_by_id = None
         self._undo_tool = None
-        self._saved_deltas = None
+        self._undo_deltas = None
 
-    def _checkpoint_deltas(self) -> None:
-        if self._tx_active and self._saved_deltas is None:
-            self._saved_deltas = {k: list(v) for k, v in self.deltas.items()}
+    def _link_delta_tail(self, key: str, node: list) -> None:
+        self._delta_links[key] = node
+        tail = self._delta_tail
+        if tail is _MISSING:
+            self._delta_head = key
+        else:
+            self._delta_links[tail][1] = key
+        self._delta_tail = key
+
+    def _unlink_delta(self, key: str) -> None:
+        prev_k, next_k = self._delta_links.pop(key)
+        if prev_k is _MISSING:
+            self._delta_head = next_k
+        else:
+            self._delta_links[prev_k][1] = next_k
+        if next_k is _MISSING:
+            self._delta_tail = prev_k
+        else:
+            self._delta_links[next_k][0] = prev_k
+
+    def _restore_delta_link(self, key: str, prev_k, next_k) -> None:
+        self._delta_links[key] = [prev_k, next_k]
+        if prev_k is _MISSING:
+            self._delta_head = key
+        else:
+            self._delta_links[prev_k][1] = key
+        if next_k is _MISSING:
+            self._delta_tail = key
+        else:
+            self._delta_links[next_k][0] = key
+
+    def _pop_delta(self, key: str) -> list[str]:
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
+        removed = self.deltas[key]
+        prev_k, next_k = self._delta_links[key]
+        if self._tx_active:
+            self._undo_deltas.append(("pop", key, removed, (prev_k, next_k)))
+        self.deltas.pop(key)
+        self._unlink_delta(key)
+        return removed
 
     def _set_tool_result(self, entry: dict, output: str, status: str) -> None:
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if self._tx_active:
             self._undo_tool.append((entry, entry["output"], entry["status"]))
         entry["output"] = output
         entry["status"] = status
 
     def _append_text(self, chunk: str) -> None:
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if not chunk or self._text_chars > MAX_TEXT + 4096:
             return
         cap = MAX_TEXT + 4096 - self._text_chars + 1
@@ -92,18 +143,30 @@ class _Reader:
         self._text_chars += len(chunk)
 
     def _append_delta(self, key: str, chunk: str) -> None:
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if not chunk or self._text_chars > MAX_TEXT + 4096:
             return
         cap = MAX_TEXT + 4096 - self._text_chars + 1
         if len(chunk) > cap:
             chunk = chunk[:cap]
-        self._checkpoint_deltas()
         if key not in self.deltas:
-            self.deltas[key] = []
-        self.deltas[key].append(chunk)
+            buf = [chunk]
+            node = [self._delta_tail, _MISSING]
+            if self._tx_active:
+                self._undo_deltas.append(("new", key, None, None))
+            self.deltas[key] = buf
+            self._link_delta_tail(key, node)
+        else:
+            buf = self.deltas[key]
+            if self._tx_active:
+                self._undo_deltas.append(("append", key, len(buf), None))
+            buf.append(chunk)
         self._text_chars += len(chunk)
 
     def tool(self, ident, name, given):
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if len(self.tools) >= MAX_TOOLS:
             return None
         entry = {"id": ident if type(ident) is str else "", "name": name if type(name) is str else "tool",
@@ -116,6 +179,8 @@ class _Reader:
         return entry
 
     def claude(self, line):
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         kind = line.get("type")
         message = line.get("message") if type(line.get("message")) is dict else {}
         content = message.get("content") if type(message.get("content")) is list else []
@@ -149,6 +214,8 @@ class _Reader:
                 self._append_text(line["result"])
 
     def _codex_item(self, completed: bool, item):
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if type(item) is not dict:
             return
         sort = item.get("type")
@@ -156,8 +223,7 @@ class _Reader:
         if sort in ("agent_message", "agentMessage"):
             if completed and type(item.get("text")) is str:
                 if ident in self.deltas:
-                    self._checkpoint_deltas()
-                    removed = self.deltas.pop(ident, ())
+                    removed = self._pop_delta(ident)
                     self._text_chars = max(0, self._text_chars - sum(len(s) for s in removed))
                 self._append_text(item["text"])
         elif sort in ("command_execution", "commandExecution", "mcp_tool_call", "mcpToolCall",
@@ -178,6 +244,8 @@ class _Reader:
                 self._set_tool_result(entry, _clip(out if out is not None else ""), "error" if failed else "done")
 
     def codex(self, line):
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         kind, item = line.get("type"), line.get("item")
         if type(item) is dict:
             self._codex_item(kind == "item.completed", item)
@@ -188,6 +256,8 @@ class _Reader:
                                "cache_read_tokens": _count(usage.get("cached_input_tokens"))})
 
     def codex_rpc(self, method: str, params):
+        if self._rollback_pending and not self._tx_active:
+            self._finish_rollback()
         if type(params) is not dict:
             return
         if method in ("item/started", "item/completed"):
@@ -206,7 +276,64 @@ class _Reader:
                     "cache_write_tokens": _count(span.get("cacheWriteInputTokens")),
                 })
 
+    def _rebuild_delta_order(self) -> None:
+        rebuilt = {}
+        cur = self._delta_head
+        while cur is not _MISSING:
+            rebuilt[cur] = self.deltas[cur]
+            cur = self._delta_links[cur][1]
+        self.deltas = rebuilt
+
+    def _finish_rollback(self) -> None:
+        if len(self.text) > self._rollback_text_len:
+            del self.text[self._rollback_text_len:]
+        if len(self.tools) > self._rollback_tools_len:
+            del self.tools[self._rollback_tools_len:]
+        self._text_chars = self._rollback_text_chars
+        if self._rollback_usage is not None:
+            self.usage = self._rollback_usage
+            self._rollback_usage = None
+        while self._undo_by_id:
+            key, prev = self._undo_by_id[-1]
+            if prev is _MISSING:
+                self.by_id.pop(key, None)
+            else:
+                self.by_id[key] = prev
+            self._undo_by_id.pop()
+        while self._undo_tool:
+            entry, prev_out, prev_status = self._undo_tool[-1]
+            entry["output"] = prev_out
+            entry["status"] = prev_status
+            self._undo_tool.pop()
+        while self._undo_deltas:
+            op, key, val, extra = self._undo_deltas[-1]
+            if op == "append":
+                if key in self.deltas and len(self.deltas[key]) > val:
+                    del self.deltas[key][val:]
+            elif op == "new":
+                if key in self._delta_links:
+                    self._unlink_delta(key)
+                self.deltas.pop(key, None)
+            elif op == "pop":
+                prev_k, next_k = extra
+                if key not in self.deltas:
+                    self.deltas[key] = val
+                if key not in self._delta_links:
+                    self._restore_delta_link(key, prev_k, next_k)
+                if next_k is not _MISSING:
+                    self._delta_order_dirty = True
+            self._undo_deltas.pop()
+        if self._delta_order_dirty:
+            self._rebuild_delta_order()
+            self._delta_order_dirty = False
+        self._undo_by_id = None
+        self._undo_tool = None
+        self._undo_deltas = None
+        self._rollback_pending = False
+
     def feed(self, raw):
+        if self._rollback_pending:
+            self._finish_rollback()
         try:
             line = json.loads(raw)
         except (TypeError, ValueError, RecursionError):
@@ -217,10 +344,13 @@ class _Reader:
         tools_len = len(self.tools)
         text_chars = self._text_chars
         usage_prev = dict(self.usage)
+        undo_by_id = []
+        undo_tool = []
+        undo_deltas = []
+        self._undo_by_id = undo_by_id
+        self._undo_tool = undo_tool
+        self._undo_deltas = undo_deltas
         self._tx_active = True
-        self._undo_by_id = []
-        self._undo_tool = []
-        self._saved_deltas = None
         try:
             kind = line.get("type")
             method = line.get("method")
@@ -234,29 +364,23 @@ class _Reader:
             elif kind == "text" and type(line.get("text")) is str:
                 self._append_text(line["text"])
         except BaseException:
-            del self.text[text_len:]
-            del self.tools[tools_len:]
-            self._text_chars = text_chars
-            self.usage = usage_prev
-            for key, prev in reversed(self._undo_by_id):
-                if prev is _MISSING:
-                    self.by_id.pop(key, None)
-                else:
-                    self.by_id[key] = prev
-            for entry, prev_out, prev_status in reversed(self._undo_tool):
-                entry["output"] = prev_out
-                entry["status"] = prev_status
-            if self._saved_deltas is not None:
-                self.deltas = self._saved_deltas
-            raise
-        finally:
             self._tx_active = False
-            self._undo_by_id = None
-            self._undo_tool = None
-            self._saved_deltas = None
+            self._rollback_text_len = text_len
+            self._rollback_tools_len = tools_len
+            self._rollback_text_chars = text_chars
+            self._rollback_usage = usage_prev
+            self._rollback_pending = True
+            self._finish_rollback()
+            raise
+        self._tx_active = False
+        self._undo_by_id = None
+        self._undo_tool = None
+        self._undo_deltas = None
         self.lines += 1
 
     def full_text(self) -> str:
+        if self._rollback_pending:
+            self._finish_rollback()
         parts = [t for t in self.text if t]
         for chunks in self.deltas.values():
             if chunks:
@@ -267,6 +391,8 @@ class _Reader:
 
 
     def snapshot(self, complete: bool) -> dict:
+        if self._rollback_pending:
+            self._finish_rollback()
         text = self.full_text()
         if len(text) > MAX_TEXT:
             text = text[:MAX_TEXT] + "\n[... answer shortened by the workspace]"

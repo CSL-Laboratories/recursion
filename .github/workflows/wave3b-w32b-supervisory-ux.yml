@@ -1,0 +1,540 @@
+name: Wave 3B W3.2b supervisory UX
+
+on:
+  pull_request:
+    branches: [master]
+  merge_group:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  WAVE3B_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+  WAVE3B_ANCHOR: 64ac7d66803b43377eefe8e7b448510aa1499d96
+  WAVE3B_MANIFEST_SHA256: 92990d18800f7d3063f6d524c6709992059577f91d1b911856bea27df7ffde57
+  WAVE3B_CONTRACT_OVERLAY: "0"
+
+jobs:
+  g-own:
+    if: startsWith(github.head_ref, 'wave3b/') || github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      wave3b_active: ${{ steps.own.outputs.wave3b_active }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: G-OWN ownership and frozen boundaries
+        id: own
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Step 0. A queue ref names a synthetic merge, never the source branch.
+          skip() {
+            echo SKIP_NON_WAVE3B
+            echo "wave3b_active=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            unset WAVE3B_PR_REF
+            export WAVE3B_CONTRACT_OVERLAY=0 EXACT=1
+          else
+            export WAVE3B_PR_REF="$GITHUB_HEAD_REF" EXACT=0
+            [[ "$WAVE3B_PR_REF" == wave3b/* ]] || skip
+          fi
+
+          cat > "$RUNNER_TEMP/wave3b.manifest" <<'MANIFEST'
+          W3.2a M core/recursion_core/plugin_security/_native_dispatch.py
+          W3.2a M core/recursion_core/plugin_security/canonical.py
+          W3.2a M core/recursion_core/plugin_security/signing.py
+          W3.2a M core/recursion_core/plugin_host/shm_ring.py
+          W3.2a M core/recursion_core/plugin_host/__init__.py
+          W3.2a A core/recursion_core/plugin_host/_ring_host_bridge.py
+          W3.2a M core/recursion_core/daemon/_crossos_plugins.py
+          W3.2a M core/recursion_core/daemon/crossos_runtime.py
+          W3.2a M core/recursion_core/daemon/_fleet_compose.py
+          W3.2a A core/recursion_core/daemon/_runtime_wave3b.py
+          W3.2a M native/crates/csl-recursion-native/src/py_jcs.rs
+          W3.2a M native/crates/csl-recursion-native/src/py_crypto.rs
+          W3.2a M native/crates/csl-recursion-native/src/lib.rs
+          W3.2a A tools/perf_two_tier_gate.py
+          W3.2a A native/benches_gungraun/Cargo.toml
+          W3.2a A native/benches_gungraun/src/lib.rs
+          W3.2a A native/benches_gungraun/benches/hotpath_gungraun.rs
+          W3.2a A core/recursion_core/daemon/tests/test_wave3b_runtime_wiring.py
+          W3.2a A tests/native_parity/test_live_hotpath_dispatch.py
+          W3.2a A tools/test_perf_two_tier_gate.py
+          W3.2a A .github/workflows/wave3b-w32a-runtime-perf.yml
+          W3.2b A schemas/control/v2/agent-story.v1.json
+          W3.2b A schemas/control/v2/supervisory-rung.v1.json
+          W3.2b A core/recursion_core/approvals/principal_registry.py
+          W3.2b M core/recursion_core/approvals/effect_card.py
+          W3.2b A core/recursion_core/gui/supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/agent_stories.py
+          W3.2b A core/recursion_core/gui/mobile_bridge.py
+          W3.2b A core/recursion_core/gui/jhm3_monitor.py
+          W3.2b M core/recursion_core/gui/workspace_bridge.py
+          W3.2b M core/recursion_core/gui/workspace.py
+          W3.2b A desktop/ui/js/supervisory.js
+          W3.2b M desktop/ui/js/effect_card.js
+          W3.2b M desktop/ui/js/actions.js
+          W3.2b M desktop/ui/js/app.js
+          W3.2b M desktop/ui/index.html
+          W3.2b M desktop/ui/style.css
+          W3.2b A core/recursion_core/approvals/tests/test_principal_registry.py
+          W3.2b A core/recursion_core/gui/tests/test_supervisory_rungs.py
+          W3.2b A core/recursion_core/gui/tests/test_agent_stories_bridge.py
+          W3.2b A core/recursion_core/gui/tests/test_jhm3_attention.py
+          W3.2b A desktop/tests/js/check_supervisory.mjs
+          W3.2b A .github/workflows/wave3b-w32b-supervisory-ux.yml
+          W3.2c A schemas/control/v2/dsse-multisig.v1.json
+          W3.2c A schemas/control/v2/storm-contract.v1.json
+          W3.2c M core/CORE-PACKAGES.toml
+          W3.2c M core/recursion_core/remote/__main__.py
+          W3.2c A core/recursion_core/mesh/__init__.py
+          W3.2c A core/recursion_core/mesh/pq_transport.py
+          W3.2c A core/recursion_core/mesh/two_store_sync.py
+          W3.2c A core/recursion_core/mesh/storm_rsl.py
+          W3.2c A core/recursion_core/mesh/hw_dsse_multisig.py
+          W3.2c M native/Cargo.toml
+          W3.2c M native/Cargo.lock
+          W3.2c M native/crates/csl-crypto-jcs/Cargo.toml
+          W3.2c A native/crates/csl-ring-verus/src/rsl_fence.rs
+          W3.2c M native/crates/csl-ring-verus/src/lib.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/bao_iblt.rs
+          W3.2c A native/crates/csl-crypto-jcs/src/dsse_multisig.rs
+          W3.2c M native/crates/csl-crypto-jcs/src/lib.rs
+          W3.2c A core/recursion_core/mesh/tests/test_pq_transport.py
+          W3.2c A core/recursion_core/mesh/tests/test_two_store_sync.py
+          W3.2c A core/recursion_core/mesh/tests/test_storm_rsl.py
+          W3.2c A core/recursion_core/mesh/tests/test_hw_dsse_multisig.py
+          W3.2c A .github/workflows/wave3b-w32c-mesh.yml
+          W3.2d A eval/flywheel/__init__.py
+          W3.2d A eval/flywheel/stage_controller.py
+          W3.2d A eval/flywheel/verifier_quarantine.py
+          W3.2d A eval/flywheel/zdr_safety_merge.py
+          W3.2d M core/recursion_core/events/hooks.py
+          W3.2d A core/recursion_core/events/compliance_export.py
+          W3.2d A tools/release/signing_prep.py
+          W3.2d A eval/tests/tests_flywheel_stage_controller.py
+          W3.2d A eval/tests/tests_flywheel_quarantine_and_zdr.py
+          W3.2d A core/recursion_core/events/tests/test_compliance_export.py
+          W3.2d A tools/test_signing_prep.py
+          W3.2d A .github/workflows/wave3b-w32d-flywheel-release-prep.yml
+          W3.2-join M pyproject.toml
+          W3.2-join M? tools/test_beta_packaging.py
+          MANIFEST
+
+          # Step 1. The anchor freezes the wave. The event base isolates this change.
+          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then export WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          git merge-base --is-ancestor "$WAVE3B_ANCHOR" HEAD
+          git merge-base --is-ancestor "$WAVE3B_DIFF_BASE" HEAD
+          WAVE3B_PR=$(python -I -B - "$RUNNER_TEMP/wave3b.manifest" "$RUNNER_TEMP/diff.txt" <<'PY'
+          import hashlib
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          raw = Path(sys.argv[1]).read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == os.environ["WAVE3B_MANIFEST_SHA256"]
+          assert raw.endswith(b"\n") and not re.search(rb"[^\x20-\x7e\n]", raw)
+          rows = [line.split(" ") for line in raw.decode("ascii").splitlines()]
+          assert len(rows) == 79 and len({path for _, _, path in rows}) == 79
+          assert all(op in {"A", "M", "M?"} for _, op, _ in rows)
+          assert Counter(owner for owner, _, _ in rows) == {
+              "W3.2a": 21, "W3.2b": 22, "W3.2c": 22, "W3.2d": 12, "W3.2-join": 2,
+          }
+
+          # Step 2. Disable rename detection so both sides must be owned.
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          base = os.environ["WAVE3B_DIFF_BASE"]
+          fields = git("diff", "--no-renames", "--name-status", "-z", base, "HEAD", "--").split(b"\0")[:-1]
+          changes = {os.fsdecode(p): s.decode("ascii") for s, p in zip(fields[::2], fields[1::2], strict=True)}
+          if os.environ.get("GITHUB_EVENT_NAME") == "merge_group" and subprocess.run(
+              ["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", base],
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0:
+              w32b = {path for owner, _, path in rows if owner == "W3.2b"} | {"pyproject.toml"}
+              if not (changes.keys() & w32b):
+                  print("SKIP_NON_WAVE3B")
+                  sys.exit(0)
+              Path(sys.argv[2]).write_text("".join(p + "\n" for p in sorted(changes)), encoding="ascii")
+              print("POST_W3B")
+              sys.exit(0)
+          ref = os.getenv("WAVE3B_PR_REF")
+          if ref:
+              match = re.fullmatch(r"wave3b/(?:w?3\.?2-?)?([abcd]|join)(?:[-_/].+)?", ref.lower())
+              if not match:
+                  raise SystemExit(f"E_UNKNOWN_WAVE3B_REF {ref!r}")
+              pr = "W3.2-join" if match[1] == "join" else "W3.2" + match[1]
+          else:
+              owners = {owner for owner, _, path in rows if path in changes}
+              if not owners:
+                  print("SKIP_NON_WAVE3B")
+                  sys.exit(0)
+              if len(owners) != 1:
+                  raise SystemExit(f"E_AMBIGUOUS_OWNER {sorted(owners)}")
+              pr, = owners
+
+          # Step 3. PRs can be partial. Queue entries must include every required row.
+          owned = {path: op for owner, op, path in rows if owner == pr}
+          if pr in {"W3.2a", "W3.2c"}:
+              owned["verification/anti_vacuity/mutants_catalog.json"] = "M?"
+          extra = changes.keys() - owned.keys()
+          missing = {p for p, op in owned.items() if op != "M?" and p not in changes}
+          if extra or (os.environ["EXACT"] == "1" and missing):
+              raise SystemExit(f"E_OWNERSHIP {pr} extra={sorted(extra)} missing={sorted(missing)}")
+
+          # Step 4. Verify both the operation in this diff and existence at the anchor.
+          anchor = os.environ["WAVE3B_ANCHOR"]
+          existed = set(git("ls-tree", "-r", "--name-only", "-z", anchor, "--", *owned).decode().split("\0"))
+          for path, status in changes.items():
+              op = owned[path].rstrip("?")
+              if status != op or (path in existed) != (op == "M") or Path(path).is_symlink():
+                  raise SystemExit(f"E_OPERATION {path} expected={op} actual={status}")
+          Path(sys.argv[2]).write_text("".join(p + "\n" for p in changes), encoding="ascii")
+          print(pr)
+          PY
+          )
+          [[ "$WAVE3B_PR" != SKIP_NON_WAVE3B ]] || skip
+          echo "G-OWN $WAVE3B_PR EXACT=$EXACT"
+
+          # Step 5. Compare whole trees so additions and removals under a glob count too.
+          frozen=(
+            core/recursion_core/_native.py core/recursion_core/plugin_host/polyglot_abi.py
+            core/recursion_core/events/db.py eval/FROZEN.sha256 eval/PROTOCOL.md
+            eval/analyze.py eval/passk.py eval/scorecard/stats.py AGENTS.md CLAUDE.md
+            .github/workflows/ci.yml '.claude/**' '.github/workflows/release*.yml'
+            '.github/workflows/wave3a-*.yml'
+          )
+          # Only the join owns the packaging change.
+          [[ "$WAVE3B_PR" == W3.2-join ]] || frozen+=(pyproject.toml)
+          [[ "$WAVE3B_PR" == POST_W3B ]] || git diff --exit-code "$WAVE3B_DIFF_BASE" HEAD -- "${frozen[@]}"
+          (cd eval && sha256sum -c --strict --quiet FROZEN.sha256)
+
+          # Step 6. Entry 533 applies to changed lines only, without diff context.
+          git diff --no-renames -U0 "$WAVE3B_DIFF_BASE" HEAD -- > "$RUNNER_TEMP/wave3b.patch"
+          if grep -Ei '^[+-].*(liaison[-]alignment|Meta[-]Governor|Layer-0[ ]rollout)' "$RUNNER_TEMP/wave3b.patch"; then
+            echo E_ENTRY_533
+            exit 1
+          fi
+
+          # Step 7. Human-gated release lock. Assemble patterns away from their targets.
+          python -I -B - "$RUNNER_TEMP/diff.txt" <<'PY'
+          import ast
+          import re
+          import sys
+          from pathlib import Path
+
+          FORBIDDEN_YML = re.compile("|".join((
+              "pypa/" + "gh-action-pypi-publish", "softprops/" + "action-gh-release",
+              "actions/" + "create-release", "id-token" + r"\s*:\s*write",
+              "contents" + r"\s*:\s*write", "permissions" + r"\s*:\s*write-all",
+              "uv" + r"\s+publish", "twine" + r"\s+upload", "git" + r"\s+tag\b",
+              "git" + r"\s+push\b[^\n]*--tags\b", "gh" + r"\s+release\s+create",
+              "upload" + r"\.pypi\.org",
+          )), re.IGNORECASE)
+
+          for workflow in Path(".github/workflows").glob("wave3b-*.yml"):
+              if FORBIDDEN_YML.search(workflow.read_text(encoding="utf-8")):
+                  raise SystemExit(f"E_RELEASE_HUMAN_GATED {workflow}")
+
+          blocked = {"subprocess", "socket", "requests", "httpx", "http", "urllib", "twine"}
+          for name in Path(sys.argv[1]).read_text(encoding="ascii").splitlines():
+              if not (name.startswith("tools/release/") and name.endswith(".py")) or name == "tools/release/licence_checks.py":
+                  continue
+              path = Path(name)
+              if not path.is_file():
+                  continue
+              for node in ast.walk(ast.parse(path.read_bytes(), filename=name)):
+                  if isinstance(node, ast.Import):
+                      names = [alias.name for alias in node.names]
+                  elif isinstance(node, ast.ImportFrom):
+                      names = [node.module or ""]
+                  elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                      if node.func.attr in {"system", "popen"}:
+                          raise SystemExit(f"E_RELEASE_HUMAN_GATED {name}:{node.lineno}")
+                      continue
+                  else:
+                      continue
+                  if any(mod.split(".")[0] in blocked for mod in names):
+                      raise SystemExit(f"E_RELEASE_HUMAN_GATED {name}:{node.lineno}")
+          PY
+
+          # Step 8. G-BAN59
+          python -X utf8 -B - <<'PY'
+          from eval.scorecard.sequential_savi import assert_no_banned_estimators
+          assert_no_banned_estimators()
+          PY
+          echo "wave3b_active=true" >> "$GITHUB_OUTPUT"
+
+  g-static-reach-scope:
+    needs: g-own
+    if: needs.g-own.outputs.wave3b_active == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned test dependencies
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        shell: bash
+        run: |
+          python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"
+      - name: Check W3.2b ASCII, LF and line budgets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then export WAVE3B_DIFF_BASE="$(git rev-parse HEAD^1)"; fi
+          git merge-base --is-ancestor "$WAVE3B_DIFF_BASE" HEAD
+          python -I -B - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          workflow = Path(".github/workflows/wave3b-w32b-supervisory-ux.yml")
+          source = workflow.read_bytes()
+          rows = [line.split() for line in source.decode("ascii").splitlines()
+                  if line.lstrip().startswith("W3.2b ")]
+          assert len(rows) == len({path for _, _, path in rows}) == 22
+          own, rest = source.split(b"\n  g-static-reach-scope:\n")
+          assert len(own.splitlines()) <= 290 and 1 + len(rest.splitlines()) <= 260
+
+          def code(raw):
+              return sum(bool(s) and not s.startswith((b"#", b"//", b"/*", b"<!--"))
+                         for s in map(bytes.strip, raw.splitlines()))
+
+          production = tests = 0
+          for _, op, name in rows:
+              path = Path(name)
+              data = path.read_bytes()
+              assert data.endswith(b"\n") and not re.search(rb"[^\x20-\x7e\n]", data), name
+              lines = data.count(b"\n")
+              assert lines <= (550 if path == workflow else 800), (name, lines)
+              if path == workflow:
+                  continue
+              if "tests" in path.parts:
+                  tests += lines
+                  continue
+              # Count new production code and growth of existing files, without deletion credits.
+              old = b""
+              if op == "M":
+                  old = subprocess.check_output(["git", "show", os.environ["WAVE3B_DIFF_BASE"] + ":" + name])
+              production += max(0, code(data) - code(old))
+          print("W3.2b production growth", production, "raw test lines", tests)
+          assert production <= 2400 and tests <= 3000
+          PY
+      - name: Wheel reachability, public scope and workflow contracts
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tools/check_wheel_reachability.py
+          python -X utf8 -B tools/test_wheel_reachability.py
+          python -X utf8 -B tools/check_public_scope.py
+          python -X utf8 -B tools/test_ci_scheduling.py
+          python -X utf8 -B tools/test_claude_publish_share_0.py
+          python -X utf8 -B tools/test_claude_publish_share_1.py
+          python -X utf8 -B tools/test_claude_publish_share_2.py
+          python -X utf8 -B tools/test_claude_publish_share_3.py
+          python -X utf8 -B core/recursion_core/plugin_security/tests/test_lazy_backend.py
+          python -X utf8 -B core/recursion_core/shown_address/tests/test_shown_address.py
+      - name: G-BAN59 supervisory and approval code
+        shell: bash
+        run: |
+          python -X utf8 -B - <<'PY'
+          from pathlib import Path
+          from eval.scorecard.sequential_savi import assert_no_banned_estimators
+          assert_no_banned_estimators(roots=[
+              Path("core/recursion_core/gui/"), Path("core/recursion_core/approvals/"),
+          ])
+          PY
+
+  g-unit-adv-ui:
+    needs: g-own
+    if: needs.g-own.outputs.wave3b_active == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.14t"
+          - os: ubuntu-24.04
+            python: "3.14"
+          - os: windows-2025
+            python: "3.14t"
+          - os: macos-15
+            python: "3.14t"
+    steps:
+      - name: Keep Windows checkout LF and allow long paths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pinned test dependencies
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        shell: bash
+        run: |
+          python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"
+      - name: AT-W32B, Effect Card and live workspace
+        shell: bash
+        env:
+          PYTHONPATH: core
+          PYTHON_GIL: ${{ matrix.python == '3.14t' && '0' || '1' }}
+          WAVE3B_CONTRACT_OVERLAY: "1"
+        run: |
+          set -euo pipefail
+          python -X utf8 -B -m unittest -v \
+            core/recursion_core/approvals/tests/test_principal_registry.py \
+            core/recursion_core/gui/tests/test_supervisory_rungs.py \
+            core/recursion_core/gui/tests/test_agent_stories_bridge.py \
+            core/recursion_core/gui/tests/test_jhm3_attention.py \
+            core/recursion_core/approvals/tests/test_effect_card.py \
+            core/recursion_core/gui/tests/test_workspace_live.py
+      - name: Desktop static checks and supervisory interactions
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          python -X utf8 -B desktop/tests/check_ui_static.py
+          node desktop/tests/js/check_supervisory.mjs
+          node --test desktop/tests/js/check_*.mjs
+
+  g-cdp-probe:
+    needs: g-own
+    if: needs.g-own.outputs.wave3b_active == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+      - name: O3 real browser surface at 120 Hz
+        shell: bash
+        env:
+          PYTHONPATH: core
+        run: |
+          set -euo pipefail
+          export PYTHON=$(python -P -c 'import sys; print(sys.executable)')
+          affected=$("$PYTHON" -P -c 'import sqlite3; from recursion_core.events.db import sqlite_wal_affected; print(int(sqlite_wal_affected(sqlite3.sqlite_version)))')
+          unset RECURSION_ALLOW_SQLITE_WAL_STUB
+          flags=(--require-browser)
+          if [[ "$affected" == 1 ]]; then
+            # --require-browser strips the stub. Enforce real CDP on the measured result below.
+            export RECURSION_ALLOW_SQLITE_WAL_STUB=1
+            flags=()
+          fi
+          node desktop/tests/measure_surface_fps.mjs "${flags[@]}" | tee "$RUNNER_TEMP/surface.json"
+          python -X utf8 -B - "$RUNNER_TEMP/surface.json" <<'PY'
+          import json, sys, unittest
+          from pathlib import Path
+          m = json.loads(Path(sys.argv[1]).read_bytes())
+          assert m["passed"] and m["surface_mode"] == "real_browser_cdp"
+          assert m["end_to_end_fps"] >= 120 and m["browser_render_fps"] >= 120
+          assert m["cdp_errors"] == 0
+          res = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover("tests", "test_ui_surface.py"))
+          assert res.wasSuccessful() and not res.skipped and res.testsRun, res.skipped
+          PY
+      - name: B4 Effect Card render and layout p99 below 4 ms
+        shell: bash
+        run: |
+          node --input-type=module - <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import { createServer } from "node:http";
+          import { findBrowserBinary, launchHeadlessBrowser } from "./desktop/tests/_cdp_driver.mjs";
+          const assets = new Map([
+            ["/", ["text/html", '<!doctype html><link rel="stylesheet" href="/style.css"><aside id="core-approval"></aside>']],
+            ["/style.css", ["text/css", readFileSync("desktop/ui/style.css")]],
+          ]);
+          for (const file of ["effect_card.js", "supervisory.js", "sanitize.js"]) {
+            assets.set("/" + file, ["text/javascript", readFileSync("desktop/ui/js/" + file)]);
+          }
+          const server = createServer((req, res) => {
+            if (!assets.has(req.url)) return res.writeHead(404).end();
+            const [type, body] = assets.get(req.url);
+            res.writeHead(200, {"Content-Type": type}).end(body);
+          });
+          async function benchmark() {
+            const { renderEffectCard } = await import("/effect_card.js");
+            const root = document.getElementById("core-approval");
+            const model = {
+              action: "Apply change", gate: {kind: "change", risk: "low"}, reversible: true,
+              target: {kind: "branch", ref: "topic"}, binding: {session_id: "test", branch_id: "topic"},
+              card_digest: "sha256:" + "a".repeat(64), params_digest: "sha256:" + "b".repeat(64),
+              params_rows: [["mode", "fast"]], plan_assumptions: [],
+              prose: {policy: "collapsed", lines: ["Review the change"]},
+            };
+            function render(i) {
+              model.card_id = String(i);
+              const start = performance.now();
+              renderEffectCard(model, root);
+              if (!root.querySelector("article footer button")?.offsetHeight) throw Error("Card missing");
+              return performance.now() - start;
+            }
+            for (let i = 0; i < 100; i++) render(i);
+            const rounds = [];
+            for (let r = 0; r < 5; r++) {
+              const samples = [];
+              for (let i = 0; i < 400; i++) {
+                if (i % 20 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+                samples.push(render(i));
+              }
+              rounds.push(samples.sort((a, b) => a - b)[395]);
+            }
+            return rounds;
+          }
+          const browser = await launchHeadlessBrowser(findBrowserBinary().path);
+          try {
+            await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+            const { cdp } = browser;
+            await cdp.send("Page.enable");
+            const loaded = cdp.waitForEvent("Page.loadEventFired");
+            await cdp.send("Page.navigate", {url: "http://127.0.0.1:" + server.address().port + "/"});
+            await loaded;
+            const result = await cdp.send("Runtime.evaluate", {
+              expression: "(" + benchmark.toString() + ")()", awaitPromise: true, returnByValue: true,
+            });
+            assert.ifError(result.exceptionDetails);
+            const rounds = result.result.value, medianP99 = rounds.toSorted((a, b) => a - b)[2];
+            console.log("Effect Card round p99s and median (ms)", rounds, medianP99);
+            assert.ok(rounds.every(Number.isFinite) && medianP99 >= 0 && medianP99 < 4);
+          } finally { server.closeAllConnections(); server.close(); await browser.close(); }
+          JS

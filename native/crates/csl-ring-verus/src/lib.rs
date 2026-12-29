@@ -3,6 +3,7 @@
 pub mod capability_lattice;
 pub mod escrow_ledger;
 pub mod ring_state;
+pub mod rsl_fence;
 pub mod wire_bounds;
 
 pub use capability_lattice::{
@@ -16,6 +17,9 @@ pub use ring_state::{
     CommitRecord, Counters, Reservation, RingError, RingState, MAX_CAPACITY, MAX_CURSOR,
     MAX_FRAME_BYTES, MIN_CAPACITY, REC_ALIGN,
 };
+#[cfg(not(verus_keep_ghost))]
+pub use rsl_fence::{rsl_fence_check, rsl_verify_chain};
+pub use rsl_fence::{RslDigest, RslEntry, RslFenceError};
 pub use wire_bounds::{
     crc32c, decode_header, mask_crc32c, parse_record, serialize_record, verify_seal, WireError,
     WireHeader, WireRecord, MAX_SLOTS,

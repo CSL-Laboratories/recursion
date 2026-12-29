@@ -16,7 +16,7 @@ _SIDECAR_LOCKS: dict[str, threading.Lock] = {}
 
 def sidecar_lock(target: str | Path) -> threading.Lock:
     """Return a process-local lock guarding DWPD sidecar operations for ``target``."""
-    key = os.path.abspath(os.fspath(persist.dwpd_sidecar_path(target)))
+    key = os.path.normcase(os.path.abspath(os.fspath(persist.dwpd_sidecar_path(target))))
     with _SIDECAR_LOCKS_GUARD:
         return _SIDECAR_LOCKS.setdefault(key, threading.Lock())
 

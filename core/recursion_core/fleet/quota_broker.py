@@ -1,15 +1,8 @@
 """Credential admission, single-flight prefix writes and broker-local secrets."""
 from __future__ import annotations
 
-import base64
-import enum
-import hashlib
-import json
-import math
-import os
-import sys
-import threading
-import time
+import base64, enum, hashlib, json, math, os, sys, threading, time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,10 +17,8 @@ E_QUOTA_PREFIX_FANOUT = "E_QUOTA_PREFIX_FANOUT"
 E_FLEET_IDLE_SPEND = "E_FLEET_IDLE_SPEND"
 E_QUOTA_BACKPRESSURE = "E_QUOTA_BACKPRESSURE"
 E_QUOTA_NO_CREDENTIAL = "E_QUOTA_NO_CREDENTIAL"
-T_STREAM_S = 120
-GRACE_S = 120
-CACHE_TTL_S = 300
-K_MAX = 1
+T_STREAM_S = GRACE_S = 120
+K_MAX, CACHE_TTL_S, _MAX_STICKY = 1, 300, 4096
 assert T_STREAM_S + GRACE_S <= CACHE_TTL_S - 60
 
 
@@ -59,9 +50,13 @@ class QuotaBrokerError(RuntimeError):
 
 
 def forbid_oauth_store_access(path: str | Path):
-    parts = str(path).casefold().replace("\\", "/").split("/")
     stores = (".claude", ".codex", "auth.json", ".credentials", "credentials.json", "oauth", "tokens.json")
-    if any(part.strip().startswith(stores) for part in parts):
+    raw, real = str(path), os.path.realpath(str(path))
+    if not os.path.isabs(raw) and not raw.startswith(("/", "\\")):
+        cwd, norm = os.path.normcase(os.path.realpath(os.getcwd())), os.path.normcase(real)
+        if os.path.splitdrive(cwd)[0] == os.path.splitdrive(norm)[0] and os.path.commonpath((cwd, norm)) == cwd:
+            real = os.path.relpath(norm, cwd)
+    if any(p.strip().startswith(stores) for c in (raw, real) for p in c.casefold().replace("\\", "/").split("/")):
         raise QuotaBrokerError(E_QUOTA_OAUTH_EXTRACTION)
 
 
@@ -93,17 +88,42 @@ class PrefixLeaderGate:
     compute_prefix_key = staticmethod(compute_prefix_key)
 
     def __init__(self, *, clock=time.monotonic):
-        self._clock = clock
-        self._condition = threading.Condition()
-        self._next_generation = 0
-        self._leaders = {}
-        self.sticky_until = {}
+        self._clock, self._condition, self._next_generation = clock, threading.Condition(), 0
+        self._leaders, self.sticky_until, self._idle_sticky = OrderedDict(), {}, OrderedDict()
 
-    def _prune_expired_leader(self, prefix_key):
-        leader = self._leaders.get(prefix_key)
-        if leader and self._clock() - leader[1] >= T_STREAM_S:
-            leader[0].set()
-            del self._leaders[prefix_key]
+    def _sync_sticky(self, now: float, key: str | None = None) -> None:
+        if key is not None:
+            self.sticky_until[key] = until = now + GRACE_S
+            if key in self._leaders:
+                self._idle_sticky.pop(key, None)
+            else:
+                self._idle_sticky[key] = until
+                self._idle_sticky.move_to_end(key)
+        while self._idle_sticky:
+            evict = next(iter(self._idle_sticky))
+            if self._idle_sticky[evict] > now and len(self.sticky_until) <= _MAX_STICKY:
+                break
+            self._idle_sticky.popitem(last=False)
+            self.sticky_until.pop(evict, None)
+
+    def _expire_leader(self, key: str, now: float) -> bool:
+        leader = self._leaders.get(key)
+        if leader is None or now - leader[1] < T_STREAM_S:
+            return False
+        leader[0].set()
+        del self._leaders[key]
+        if (until := self.sticky_until.get(key)) is not None:
+            if until <= now:
+                del self.sticky_until[key]
+            else:
+                self._idle_sticky[key] = until
+        return True
+
+    def _prune_expired_leaders(self, now: float, key: str | None = None) -> None:
+        woke = key in self._leaders and self._expire_leader(key, now)
+        while self._leaders and now - self._leaders[head := next(iter(self._leaders))][1] >= T_STREAM_S:
+            woke = self._expire_leader(head, now) or woke
+        if woke:
             self._condition.notify_all()
 
     def begin_prefix_write(self, prefix_key: str, *, allow_wait: bool = False, timeout_s: float = T_STREAM_S,
@@ -111,24 +131,24 @@ class PrefixLeaderGate:
         if requested_k != K_MAX:
             raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
         with self._condition:
-            self._prune_expired_leader(prefix_key)
+            now = self._clock()
+            self._prune_expired_leaders(now, prefix_key)
             leader = self._leaders.get(prefix_key)
             if leader is None:
-                started = self._clock()
                 self._next_generation += 1
-                self._leaders[prefix_key] = threading.Event(), started, self._next_generation
-                self.sticky_until[prefix_key] = started + GRACE_S
+                self._leaders[prefix_key] = threading.Event(), now, self._next_generation
+                self._sync_sticky(now, prefix_key)
                 return PrefixLeaderTicket(prefix_key, self._next_generation)
             if not allow_wait:
                 raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
             # A subsequent writer has its own signal. It cannot strand this follower.
             event, started, _ = leader
-            remaining = T_STREAM_S - (self._clock() - started)
+            remaining = T_STREAM_S - (now - started)
             if not self._condition.wait_for(event.is_set, timeout=max(0.0, min(timeout_s, remaining))):
-                self._prune_expired_leader(prefix_key)
+                self._prune_expired_leaders(self._clock(), prefix_key)
                 if not event.is_set():
                     raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "prefix leader timed out")
-            self.sticky_until[prefix_key] = self._clock() + GRACE_S
+            self._sync_sticky(self._clock(), prefix_key)
             return False
 
     @staticmethod
@@ -144,14 +164,15 @@ class PrefixLeaderGate:
     def _signal_leader(self, prefix_key_or_ticket, generation, *, finish: bool) -> bool:
         key, gen = self._resolve_ticket(prefix_key_or_ticket, generation)
         with self._condition:
-            self._prune_expired_leader(key)
+            now = self._clock()
+            self._prune_expired_leaders(now, key)
             leader = self._leaders.get(key)
             if leader is None or leader[2] != gen:
                 return False
             leader[0].set()
-            self.sticky_until[key] = self._clock() + GRACE_S
             if finish:
                 del self._leaders[key]
+            self._sync_sticky(now, key)
             self._condition.notify_all()
             return True
 
@@ -165,8 +186,9 @@ class PrefixLeaderGate:
 
     def is_sticky(self, prefix_key):
         with self._condition:
-            self._prune_expired_leader(prefix_key)
-            return prefix_key in self._leaders or self._clock() < self.sticky_until.get(prefix_key, 0)
+            self._prune_expired_leaders(now := self._clock(), prefix_key)
+            self._sync_sticky(now)
+            return prefix_key in self._leaders or now < self.sticky_until.get(prefix_key, 0)
 
 
 class IdleSpendMeter:
@@ -373,9 +395,7 @@ class SecretBroker:
     def __init__(self, backend=None, *, namespace="agent"):
         if namespace not in ("agent", "human"):
             raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED)
-        self._namespace = namespace
-        self._backend = backend
-        self._lock = threading.RLock()
+        self._namespace, self._backend, self._lock = namespace, backend, threading.RLock()
         self._idle = threading.Condition(self._lock)
         self._active_calls = 0
         self._thread_calls: dict[int, int] = {}
@@ -401,11 +421,8 @@ class SecretBroker:
 
     @staticmethod
     def backend_name() -> str:
-        if sys.platform == "darwin":
-            return "macos_data_protection_keychain"
-        if sys.platform == "win32":
-            return "win32_lpac_broker"
-        return "linux_systemd_creds"
+        return {"darwin": "macos_data_protection_keychain", "win32": "win32_lpac_broker"}.get(
+            sys.platform, "linux_systemd_creds")
 
     def _key(self, name, namespace):
         if namespace != self._namespace or not isinstance(name, str) or not name:

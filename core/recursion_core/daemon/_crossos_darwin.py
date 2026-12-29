@@ -231,8 +231,11 @@ def parse_darwin_create_time(create_time: str | None) -> tuple[int, int] | None:
     return (sec, usec) if (sec > 0 or usec > 0) and sec >= 0 and usec >= 0 else None
 
 
-def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> bool:
-    """On macOS, verify via ``proc_listpids(PROC_PGRP_ONLY)`` that a live member started at/after leader."""
+def darwin_pgroup_has_verified_descendant(
+    pgid: int, create_time: str | None, *,
+    member_pids: list[tuple[int, str]] | tuple[tuple[int, str], ...] | None = None,
+) -> bool:
+    """Verify a live member of the original session, using persisted identities when leaderless."""
     if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
         return False
     leader_start = parse_darwin_create_time(create_time)
@@ -241,11 +244,39 @@ def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) ->
     lib = _darwin_lib()
     if lib is None:
         return False
+    # FINDZOMB also sees a replacement leader that the live PID lookup skipped.
+    leader = darwin_proc_bsdinfo(pgid)
+    persisted_set: set[tuple[int, tuple[int, int]]] = set()
+    if leader is not None:
+        start = (int(leader.pbi_start_tvsec), int(leader.pbi_start_tvusec))
+        if start != leader_start or int(leader.pbi_pgid) != pgid:
+            return False
+    else:
+        non_leader = [(pid, ct) for pid, ct in (member_pids or ()) if pid != pgid]
+        for pid, ct in non_leader:
+            identity = parse_darwin_create_time(ct)
+            if identity is not None:
+                persisted_set.add((pid, identity))
+        if non_leader and not persisted_set:
+            return False
+    for pid, bsd in _live_pgroup_members(lib, pgid):
+        if leader is None and not _session_matches(pid, pgid):
+            return False
+        mstart = (int(bsd.pbi_start_tvsec), int(bsd.pbi_start_tvusec))
+        if mstart < leader_start:
+            continue
+        if persisted_set and (pid, mstart) not in persisted_set:
+            continue
+        return True
+    return False
+
+
+def _live_pgroup_members(lib, pgid: int):
     ctypes = _darwin_ctypes()[0]
     buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
     ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
     if ret <= 0:
-        return False
+        return
     count = min(_MAX_PGRP_PIDS, ret // ctypes.sizeof(ctypes.c_int32))
     for i in range(count):
         pid = int(buf[i])
@@ -256,9 +287,32 @@ def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) ->
             continue
         if int(bsd.pbi_pgid) != pgid or int(bsd.pbi_status) == _SZOMB:
             continue
-        if (int(bsd.pbi_start_tvsec), int(bsd.pbi_start_tvusec)) >= leader_start:
-            return True
-    return False
+        yield pid, bsd
+
+
+def _session_matches(pid: int, pgid: int) -> bool:
+    getsid = getattr(os, "getsid", None)
+    if getsid is None:
+        return False
+    try:
+        return getsid(pid) == pgid
+    except OSError:
+        return False
+
+
+def darwin_pgroup_session_matches(pgid: int) -> bool | None:
+    """Check the session of every visible live member, or return None if none are visible."""
+    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+        return None
+    lib = _darwin_lib()
+    if lib is None:
+        return None
+    saw_live = False
+    for pid, _ in _live_pgroup_members(lib, pgid):
+        if not _session_matches(pid, pgid):
+            return False
+        saw_live = True
+    return True if saw_live else None
 
 
 def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = None) -> bool:
@@ -302,6 +356,7 @@ __all__ = [
     "_DarwinProcBsdInfo", "_DarwinSigInfo", "_PROC_BSDINFO_SIZE",
     "_PROC_PGRP_ONLY", "_PROC_PIDTBSDINFO", "_PROC_PIDTBSDINFO_FINDZOMB", "_SZOMB",
     "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "darwin_pgroup_session_matches",
     "darwin_proc_bsdinfo", "darwin_read_create_time", "darwin_waitid_exited_nowait",
     "parse_darwin_create_time",
 ]

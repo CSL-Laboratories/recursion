@@ -38,9 +38,11 @@ from __future__ import annotations
 import collections
 import contextlib
 import errno
+import io
 import os
 import select
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -50,10 +52,13 @@ from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, FRAME_HZ_DEFAULT,
 from recursion_core.tui.events import speech_lines
 from recursion_core.tui.keymap import Keymap, default_toml, load
 from recursion_core.tui.keys import ESC_WAIT_S, Key, KeyDecoder
+from recursion_core.tui.sanitize import field
 from recursion_core.tui.view import InlinePainter, to_ansi
 
 PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"  # bracketed paste mode (xterm), off again on every exit
 READ_BYTES = 4096
+MAX_CONTINUATION_READS = 64
+MAX_KEYMAP_BYTES = 1 << 20
 FLAGS = {"--plain": "plain", "--screen-reader": "plain", "--no-alt-screen": "no_alt_screen", "--no-color": "no_color",
          "--print-keys": "print_keys"}
 USAGE = ("usage: recursion-tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] "
@@ -74,20 +79,39 @@ def load_keymap(path: str | None, *, explicit: bool) -> Keymap:
 
     if path is None:
         return Keymap.default()
+
+    def fallback(reason: str) -> Keymap:
+        km = Keymap.default()
+        km.notes.append(f"binding file not used: {path} {reason}")
+        return km
+
+    def opener(name, flags):
+        # A FIFO could otherwise block on open, before we can check its type.
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(path, "rb", opener=opener) as f:
+            try:
+                fd = f.fileno()
+            except (AttributeError, io.UnsupportedOperation):  # in-memory streams
+                pass
+            else:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return fallback("is not a regular file")
+            data = f.read(MAX_KEYMAP_BYTES + 1)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        if len(data) > MAX_KEYMAP_BYTES:
+            return fallback(f"is too large (limit {MAX_KEYMAP_BYTES} bytes)")
+        text = data.decode("utf-8")
     except FileNotFoundError:
-        if not explicit:
-            return Keymap.default()
-        km = Keymap.default()
-        km.notes.append(f"binding file not used: {path} does not exist")
-        return km
-    except (OSError, UnicodeDecodeError, ValueError) as err:  # ValueError: a NUL in the path
-        km = Keymap.default()
-        km.notes.append(f"binding file not used: {path} could not be read ({type(err).__name__})")
-        return km
-    return load(text)
+        return fallback("does not exist") if explicit else Keymap.default()
+    except (OSError, ValueError) as err:  # includes a NUL in the path and invalid UTF-8
+        return fallback(f"could not be read ({type(err).__name__})")
+    try:
+        return load(text)
+    except (RecursionError, ValueError) as err:
+        return fallback(f"could not be parsed ({type(err).__name__})")
 
 
 class LogReader:
@@ -244,8 +268,13 @@ class Tty:
         decoder, keys = self._decoder, []
         held_before = decoder.holding  # part of a key held from an earlier read
         discarded_before = decoder.discarded
-        data = self._read(timeout)
-        while data is not None:
+        # Leave any unfinished ESC with the decoder when this batch reaches its limit.
+        for _ in range(1 + MAX_CONTINUATION_READS):
+            data = self._read(self.esc_wait_s if decoder.waiting else timeout)
+            if data is None:
+                if decoder.waiting:
+                    keys += decoder.timeout()
+                break
             if not data:
                 self.eof = True
                 keys += decoder.end()
@@ -253,9 +282,6 @@ class Tty:
             keys += decoder.feed(data)
             if not decoder.waiting:
                 break
-            data = self._read(self.esc_wait_s)
-            if data is None:
-                keys += decoder.timeout()  # a lone ESC becomes esc; a longer unfinished sequence is dropped
         # Other input in the same read: another key; part of one held before or after it; a sequence that
         # ended without a key however it ended (dropped by the wait or the end of input, completed as an
         # unknown sequence, broken by another character); or a paste begun beside it, an unfinished
@@ -283,7 +309,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         now = terminal.size()
         return now.columns, now.lines
 
-    app = TuiApp(api, clock=time.monotonic, environ=environ, width=size()[0], height=size()[1],
+    width, height = size()
+    app = TuiApp(api, clock=time.monotonic, environ=environ, width=width, height=height,
                  keymap=keymap, close_stop_wait_ms=close_stop_wait_ms, frame_hz=frame_hz)
     if on_app is not None:
         on_app(app)
@@ -309,31 +336,39 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         slot_s = frame_budget.SLOT_NS_120HZ / 1e9
         idle_s = slot_s / 4
         tick = {"tick_s": slot_s, "drain_budget_s": slot_s / 2, "pace_slots": True}
+    rendered_size = (app.width, app.height)
+
+    def render():
+        nonlocal rendered_size
+        with app._lock:
+            rendered_size = (app.width, app.height)
+            return app.frame()
+
     if alt_screen and sched is not None:
         shown: list = [None, None]  # the rows painted last and the size they were painted at
 
-        def present(frame) -> None:
-            now = (app.width, app.height)
+        def present(frame, now) -> None:
             full = sched.take_full_repaint() or now != shown[1]  # first, resized, or after a stopped epoch
             plan = damage.plan(None if full else shown[0], frame, *now)
             shown[0], shown[1] = list(frame), now
             write(damage.apply_ansi(plan, app.color))
 
         def paint(frame) -> None:  # after sched.stop() the fence refuses every paint
-            if sched.offer(frame_budget.VIEWPORT, "frame", 1, lambda _at, _ops: present(frame)):
+            now = rendered_size  # a queued presentation can outlive the next render
+            if sched.offer(frame_budget.VIEWPORT, "frame", 1, lambda _at, _ops: present(frame, now)):
                 sched.run_frame()
 
-        loop = Loop(app, api, sink=paint, size=size, **tick)
+        loop = Loop(app, api, sink=paint, render=render, size=size, **tick)
     elif alt_screen:
-        painted = [(app.width, app.height)]
+        painted = [rendered_size]
 
         def paint(frame) -> None:
-            now = (app.width, app.height)
+            now = rendered_size
             clear = "\x1b[2J" if now != painted[0] else ""  # a new size: no row of the old layout stays
             painted[0] = now
             write(clear + to_ansi(frame, app.color))
 
-        loop = Loop(app, api, sink=paint, size=size)
+        loop = Loop(app, api, sink=paint, render=render, size=size)
     else:  # the full-screen painter homes the cursor and clears below; inline mode never uses it
         painter, reader = InlinePainter(app.color), LogReader(app)
         loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
@@ -412,7 +447,7 @@ def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: Te
         else:
             unknown.append(arg)
     if unknown:  # diagnostics go to stderr, never into the transcript stream
-        print(f"usage error: unrecognized arguments: {' '.join(unknown)}; {USAGE}", file=stderr)
+        print(f"usage error: unrecognized arguments: {' '.join(map(field, unknown))}; {USAGE}", file=stderr)
         return 2
     if "print_keys" in modes:  # the default binding file, to copy and edit; reads nothing, sends nothing
         stdout.write(default_toml())

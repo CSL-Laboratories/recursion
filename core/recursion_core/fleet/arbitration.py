@@ -73,8 +73,8 @@ multi_round_revision = request_debate_round
 
 def mutual_information(xs, ys) -> float:
     """Empirical mutual information on the same sequence of historical tasks."""
-    if len(xs) != len(ys):
-        raise ArbitrationError(E_ARB_PANEL_INVALID, "unaligned verdict histories")
+    if not xs or len(xs) != len(ys):
+        raise ArbitrationError(E_ARB_PANEL_INVALID, "empty or unaligned verdict histories")
     n = len(xs)
     left, right = Counter(xs), Counter(ys)
     joint = Counter(zip(xs, ys))
@@ -94,6 +94,7 @@ def select_panel(judges: Sequence[JudgeProfile], *, tau_mi: float = 0.25, min_ju
     if (not 3 <= min_judges <= max_judges <= 5 or not math.isfinite(tau_mi) or tau_mi < 0
             or len({j.judge_id for j in judges}) != len(judges)):
         raise ArbitrationError(E_ARB_PANEL_INVALID)
+    judges = tuple(j for j in judges if len(set(j.historical_verdicts)) >= 2)
     ordered = sorted(judges, key=lambda j: (-judge_weight(j.accuracy), j.judge_id))
     compatible = set()
     for a, b in combinations(ordered, 2):

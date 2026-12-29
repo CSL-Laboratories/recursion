@@ -1,9 +1,9 @@
 """The workspace's live bridge over the GUI's ``ControlClient``: engines, sessions, runs, widgets, Stop.
 
-Every read and every act goes through the client, as the operator page's do: the route inventory
+Engine, session and run operations go through the client, as the operator page's do: the route inventory
 (``client.routes``), the page methods (``client.control``, seam S11: ``session.*`` and ``run.*``)
 and the run Stop (``client.stop_run``). Answers come back as the control API gave them, with the
-workspace's own reading beside them, never in their place.
+workspace's own reading beside them, never in their place. Supervisory views stay local to the bridge.
 
 Engines. The nine routed engines of the catalogue (``routes.engines.ROUTED``) are always listed. An
 engine with a route in the daemon's inventory carries that route; one without is listed from the
@@ -32,9 +32,12 @@ import re
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
+from ..approvals import effect_card, principal_registry
+from ..fleet.blackboard import BlackboardError
 from ..routes.engines import MATURITY, ROUTED
+from . import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
 from .client import ControlError
 from .workspace_stream import StreamAccumulator, usage_of
 from .workspace_widgets import WorkspaceWidgets, extract_documents
@@ -59,9 +62,13 @@ MAX_SESSIONS = 64
 MAX_TURNS = 128
 MAX_RUNS = 512
 MAX_TRACE = 32768
+MAX_OPEN_DECISIONS_PER_AUTHOR = 64
 _KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
 _RUN = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _SESSION = re.compile(r"ses-[A-Za-z0-9_-]{1,60}", re.ASCII)
+_STORY = re.compile(r"st_[0-9a-f]{16}")
+_PROJECT = re.compile(r"[a-z0-9_.-]{1,64}")
+_REF = re.compile(r"[!-~]{1,128}")
 
 
 class BadInput(ValueError):
@@ -132,13 +139,315 @@ def _bounded(value, limit=MAX_TRACE):
 
 
 class WorkspaceBridge:
-    def __init__(self, client, *, clock=time.time) -> None:
-        self._client, self._clock = client, clock
-        self._lock = threading.Lock()
-        self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
-        self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
-        self._streams: OrderedDict = OrderedDict()    # run_id -> bounded StreamAccumulator
+    def __init__(self, client, *, clock=None, device_book=None, on_plane_b=None, blackboard=None,
+                 default_human_principal=None, convergence_records=None, project_events=None, source_reader=None,
+                 principals=None, signoff_verifier=None, plane_b_ledger=None, plane_b_signers=None,
+                 on_close_connection=None, audit_decisions=False, require_mobile_connection=False,
+                 max_open_decisions_per_author=MAX_OPEN_DECISIONS_PER_AUTHOR) -> None:
+        self._client, self._clock = client, time.time if clock is None else clock
+        self._elapsed = time.monotonic if clock is None else clock
+        if plane_b_ledger is not None:
+            sink = jhm3_monitor.make_plane_b_ledger_sink(plane_b_ledger, plane_b_signers)
+            listener = on_plane_b
+
+            def on_plane_b(event):
+                sink(event)
+                if listener is not None:
+                    listener(event)
+        self._on_plane_b, self._signoff_verifier = on_plane_b, signoff_verifier
+        self._audit_decisions = bool(audit_decisions)
+        self._require_mobile_connection = bool(require_mobile_connection)
+        self._max_open_per_author = max_open_decisions_per_author
+        self._decision_audit = deque(maxlen=512)
+        self._audit_seq, self._audit_next_emit, self._audit_pending = 0, 1, {}
+        self._audit_queue, self._audit_draining, self._audit_errors, self._audit_delivered = deque(), False, {}, 0
+        self._lock = threading.RLock()
+        self._hem05_lock = threading.RLock()
+        self._hem05_events = threading.local()
+        self._sessions, self._runs, self._streams = OrderedDict(), OrderedDict(), OrderedDict()
+        self._resolved_refs: OrderedDict = OrderedDict()
         self._widgets = WorkspaceWidgets()
+        self._default_human_principal = default_human_principal
+        self._provenance = dict(convergence_records=set() if convergence_records is None else convergence_records,
+                                project_events={} if project_events is None else project_events,
+                                source_reader=source_reader, require_source=True)
+        self._principals = principal_registry.PrincipalRegistry(on_plane_b=on_plane_b) if principals is None else principals
+        self._rungs = supervisory_rungs.SupervisoryRungController(on_plane_b=on_plane_b, clock=self._elapsed)
+        self._stories = agent_stories.AgentStoryFeed(blackboard=blackboard, on_plane_b=on_plane_b)
+        self._quiet_window = agent_stories.QuietWindowScheduler(on_plane_b=on_plane_b, clock=self._elapsed)
+        self._mobile = mobile_bridge.MobileBridge(
+            device_book, on_plane_b=on_plane_b, on_close_connection=on_close_connection,
+            card_gate_resolver=self._stories.card_gate_for, require_connection=require_mobile_connection)
+        self._jhm3 = jhm3_monitor.Jhm3Monitor(on_plane_b=on_plane_b)
+
+        def _hem05_emit(event):
+            pending = getattr(self._hem05_events, "pending", None)
+            if pending is not None:
+                pending.append(event)
+            elif self._on_plane_b is not None:
+                self._on_plane_b(event)
+
+        self._hem05 = effect_card.SupervisoryHem05Gate(on_plane_b=_hem05_emit)
+
+    def _deliver_refusal_events(self, events, *, suppress_errors=False):
+        if self._on_plane_b is None: return
+        for event in events:
+            try: self._on_plane_b(event)
+            except Exception:
+                if not suppress_errors: raise
+
+    def _call_hem05(self, fn, *, assign_seq=False):
+        pending, prev, failed = [], getattr(self._hem05_events, "pending", None), False
+        self._hem05_events.pending = pending
+        try:
+            with self._hem05_lock:
+                out = fn(int(self._elapsed() * 1000))
+                if not assign_seq: return out
+                self._audit_seq += 1
+                return out, self._audit_seq
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._hem05_events.pending = prev
+            if pending:
+                if prev is not None: prev.extend(pending)
+                else:
+                    flush = lambda evs=pending, sup=failed: self._deliver_refusal_events(evs, suppress_errors=sup)
+                    if not principal_registry.defer_post_consume(flush): flush()
+
+    def _drain_audit_queue(self) -> None:
+        with self._lock:
+            if self._audit_draining or not self._audit_queue: return
+            self._audit_draining = True
+        first_base = None
+        try:
+            while True:
+                with self._lock:
+                    if not self._audit_queue:
+                        self._audit_draining = False
+                        break
+                    entry = self._audit_queue.popleft()
+                err = None
+                try: self._on_plane_b(dict(entry))
+                except Exception as exc: err = type(exc).__name__
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)): raise
+                    err = type(exc).__name__
+                    if first_base is None: first_base = exc
+                with self._lock:
+                    self._audit_delivered = max(self._audit_delivered, entry["seq"])
+                    if err is not None:
+                        self._audit_errors[entry["seq"]] = err
+                        if len(self._audit_errors) > 512: self._audit_errors.pop(next(iter(self._audit_errors)))
+        except BaseException:
+            with self._lock: self._audit_draining = False
+            raise
+        if first_base is not None: raise first_base
+
+    def _finish_audit(self, seq: int, audit: dict | None) -> tuple[str | None, bool]:
+        if principal_registry.defer_post_consume(lambda: self._finish_audit(seq, audit)):
+            return None, bool(audit is not None and self._audit_decisions and self._on_plane_b is not None)
+        with self._lock:
+            self._audit_pending[seq] = audit
+            while self._audit_next_emit in self._audit_pending:
+                item = self._audit_pending.pop(self._audit_next_emit)
+                self._audit_next_emit += 1
+                if item is not None:
+                    self._decision_audit.append(item)
+                    if self._audit_decisions and self._on_plane_b is not None: self._audit_queue.append(item)
+        self._drain_audit_queue()
+        with self._lock:
+            return (self._audit_errors.pop(seq, None),
+                    bool(audit is not None and self._audit_decisions and self._on_plane_b is not None
+                         and seq > self._audit_delivered))
+
+    def _mobile_conn_id(self, params, authenticated_conn_id):
+        if self._require_mobile_connection and authenticated_conn_id is None:
+            raise BadInput(mobile_bridge.E_BRIDGE_DEVICE_STATE_UNAVAILABLE)
+        conn_id = params.get("conn_id")
+        if authenticated_conn_id is not None:
+            if conn_id is not None and conn_id != authenticated_conn_id:
+                raise BadInput(mobile_bridge.E_BRIDGE_DEVICE_STATE_UNAVAILABLE)
+            return authenticated_conn_id
+        return conn_id
+
+    def _require_registered_agent(self, author):
+        if self._principals.trusted_proposers() and self._principals.get_agent(author) is None:
+            self._principals.refuse("E_CARD_AGENT_APPROVER", "registered agent required")
+
+    def _banner_sets(self, stories=None):
+        stories = self._stories.stories if stories is None else stories
+        story_needs, pending_refs, resolved_refs, resolved = set(), set(), set(), self._stories.resolved_ids()
+        for s in stories:
+            refs = [r for r in agent_stories.decision_refs(s) if type(r) is str and r.strip()]
+            if s["ring_state"] == "needs_you": story_needs.add(s["id"]); pending_refs.update(refs)
+            elif s["id"] in resolved: resolved_refs.update(refs)
+        with self._lock: remembered = frozenset(self._resolved_refs)
+        return story_needs, pending_refs, (resolved | resolved_refs | remembered) - pending_refs
+
+    def _retire_resolved(self, sids, extra=()) -> None:
+        refs = [r for sid in sids if (st := self._stories.get(sid)) for r in agent_stories.decision_refs(st)]
+        ref_targets = tuple(dict.fromkeys(r for r in (*refs, *extra) if type(r) is str and r.strip()))
+        if ref_targets:
+            with self._lock:
+                for ref in ref_targets:
+                    self._resolved_refs[ref] = True; self._resolved_refs.move_to_end(ref)
+                    if len(self._resolved_refs) > 1024: self._resolved_refs.popitem(last=False)
+        pending = self._banner_sets()[1]
+        for ref in dict.fromkeys((*sids, *ref_targets)):
+            if ref not in pending: self._quiet_window.retire_header(ref)
+
+    def _supervisory(self, op, params, *, authenticated_conn_id=None) -> dict:
+        if op == "supervisory.observe":
+            return {"code": "ok", **self._rungs.observe(**params)}
+        if op == "supervisory.quiet.schedule":
+            item = self._quiet_window.admit(**params)
+            if item.get("state") == "HEADER_COUNT" and (ident := agent_stories.banner_identity(item)) in self._banner_sets()[2]:
+                self._quiet_window.retire_header(ident)
+            return {"code": "ok", **item}
+        if op == "supervisory.mobile.action":
+            call = dict(params)
+            conn_id = self._mobile_conn_id(params, authenticated_conn_id)
+            if conn_id is not None: call["conn_id"] = conn_id
+            return {"code": "ok", **self._mobile.handle_phone_action(**call)}
+        if op == "supervisory.story.storm_overlap":
+            self._require_registered_agent(params.get("author_principal"))
+            story = agent_stories.story_from_storm_overlap(**params, on_plane_b=self._on_plane_b)
+            return dict(code="ok", story=self._stories.publish(
+                story, max_open_per_author=self._max_open_per_author, **self._provenance))
+        if op == "supervisory.jhm3.verdict":
+            params = params.copy()
+            if not params.keys() <= {"merged_changes", "surviving_changes", "changed_lines", "rework_lines", "reviewed",
+                                     "injected", "detected", "operator_alarms_per_hr", "agent_escalations_per_hr",
+                                     "agents_active", "canary_outcomes"}:
+                raise BadInput("params")
+            return {"code": "ok", **self._jhm3.evaluate_verdict(**params)}
+        if op == "supervisory.mobile.project":
+            conn_id = self._mobile_conn_id(params, authenticated_conn_id)
+            target = self._mobile.peek_device(params.get("device_id"), "read", conn_id=conn_id)
+            return {"code": "ok", **self._mobile.project_for_phone(
+                target, self._stories.stories, cards=params.get("cards", ()), conn_id=conn_id)}
+        if op == "supervisory.snapshot":
+            stories = self._stories.stories
+            story_needs, pending_refs, resolved_ids = self._banner_sets(stories)
+            pending_banners = [b for b in self._quiet_window.header_needs_you_snapshot()
+                               if agent_stories.banner_identity(b) not in resolved_ids]
+            count = len(story_needs) + len({agent_stories.banner_identity(b) for b in pending_banners} - story_needs - pending_refs)
+            return dict(code="ok", rung=self._rungs.snapshot(), header=agent_stories.calm_exception_header(count),
+                        stories=stories, exception_header_visible=True, header_needs_you=pending_banners,
+                        quiet_queue=self._quiet_window.queue, quiet_digests=self._quiet_window.digest_stories)
+        if op == "supervisory.pin":
+            rung = self._rungs.unpin() if params.get("rung") is None else self._rungs.pin(params["rung"])
+            return dict(code="ok", rung=rung, exception_header_visible=True)
+        if op == "supervisory.story.publish":
+            if "story" not in params:
+                raise BadInput("story")
+            if type(params["story"]) is dict:
+                self._require_registered_agent(params["story"].get("author_principal"))
+            return dict(code="ok", story=self._stories.publish(
+                params["story"], max_open_per_author=self._max_open_per_author, **self._provenance))
+        if op in ("supervisory.story.open", "supervisory.story.pin", "supervisory.story.resolve", "supervisory.feed.save"):
+            sid = _ident(params, "story_id", _STORY)
+            if op == "supervisory.feed.save":
+                self._stories.bookmark(sid)
+                return dict(code="ok", story_id=sid, saved=True)
+            if op == "supervisory.story.open":
+                return dict(code="ok", story_id=sid, story=self._stories.open(sid))
+            if op == "supervisory.story.resolve":
+                if self._principals.trusted_approvers() or self._default_human_principal is not None:
+                    self._principals.refuse("E_CARD_AGENT_APPROVER", "verified card decision required")
+                resolved_sids = self._stories.resolve_decision_ids(sid)
+                self._retire_resolved(resolved_sids)
+                return dict(code="ok", story_id=sid, resolved=bool(resolved_sids))
+            pinned = params.get("pinned")
+            if type(pinned) is not bool:
+                raise BadInput("pinned")
+            return dict(code="ok", story_id=sid, pinned=pinned, updated=self._stories.pin(sid, pinned))
+        if op == "supervisory.story.reply":
+            author = params.get("author_principal", self._default_human_principal)
+            if not (author and author == self._default_human_principal or self._principals.get_human(author)
+                    or self._principals.get_agent(author)):
+                raise BadInput("E_CARD_AGENT_APPROVER")
+            return {"code": "ok", **self._stories.reply(params.get("story_id"), params.get("text"), author)}
+        if op == "supervisory.feed.post":
+            pid = _ident(params, "project_id", _PROJECT)
+            if type(params.get("body")) is not dict:
+                raise BadInput("body")
+            self._stories.post_to_blackboard(params["body"], lease=params.get("lease"), author=params.get("author"),
+                                             entry_type=params.get("entry_type", "fact"))
+            return dict(code="ok", project_id=pid, posted=True)
+        if op in ("supervisory.card.visible", "supervisory.card.decide"):
+            visible = op == "supervisory.card.visible"
+            pid, decision = params.get("principal_id"), params.get("decision")
+            rec = self._principals.get_human(pid)
+            if rec is None and not ((visible or decision == "deny") and self._default_human_principal is not None
+                                    and pid == self._default_human_principal):
+                self._principals.refuse("E_CARD_AGENT_APPROVER", "registered human required")
+            binding = dict(principal_id=pid, card_digest=params.get("card_digest"), params_digest=params.get("params_digest"))
+            if any(type(d) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", d)
+                   for d in (binding["card_digest"], binding["params_digest"])):
+                self._principals.refuse("E_CARD_DIGEST_MISMATCH", "invalid card or parameter digest")
+            if visible:
+                self._call_hem05(lambda now_ms: self._hem05.record_visible(**binding, now_ms=now_ms))
+                return {"code": "ok"}
+            sid = _ident(params, "story_id", _STORY, required=False)
+            decision_id = _ident(params, "decision_id", _REF, required=False)
+            card_id = _ident(params, "card_id", _REF, required=False)
+            story = self._stories.get(sid)
+            if story:
+                blocking_ref, card_ref = agent_stories.decision_refs(story)
+                pairs = ((blocking_ref, decision_id), (card_ref, card_id))
+                digest = binding["card_digest"]
+                conflict = any((ref.startswith("sha256:") and ref != digest) or (expected is not None and ref != expected)
+                               for ref, expected in pairs if ref)
+                matched = any(ref in (digest, expected) for ref, expected in pairs if ref)
+                if conflict or ((blocking_ref or card_ref) and not matched):
+                    self._principals.refuse("E_CARD_DIGEST_MISMATCH", "story references a different card")
+            seq_holder: list[int] = []
+
+            def decide():
+                out, seq = self._call_hem05(lambda now_ms: self._hem05.decide(
+                    **binding, decision=decision, now_ms=now_ms, dwell_ms=params.get("dwell_ms"),
+                    reread_scrolled=params.get("reread_scrolled", False), reread_suffix=params.get("reread_suffix"),
+                    typed_digest_suffix=params.get("typed_digest_suffix", "")), assign_seq=True)
+                seq_holder.append(seq)
+                return out
+
+            signed_deny = decision == "deny" and (
+                params.get("signoff") is not None or params.get("sig_b64u") is not None)
+            if decision == "approve" or signed_deny:
+                signed = params.get("signoff", params)
+                if type(signed) is not dict:
+                    self._principals.refuse("E_CARD_AGENT_APPROVER", "invalid sign-off")
+                fields = ("sig_b64u", "nonce", "user_presence_attested", "issued_at_ms", "ttl_ms", "message")
+                try:
+                    result = self._principals.verify_human_signoff(
+                        **binding, decision=decision, now_ms=int(self._clock() * 1000), verifier=self._signoff_verifier,
+                        before_commit=decide, **{k: signed[k] for k in fields if k in signed})["outcome"]
+                except BaseException:
+                    if seq_holder:
+                        self._finish_audit(seq_holder[-1], None)
+                    raise
+            else:
+                result = decide()
+            seq = seq_holder[-1]
+            try:
+                resolved_sids = self._stories.resolve_decision_ids(sid, decision_ref=binding["card_digest"])
+                self._retire_resolved(resolved_sids, (binding["card_digest"],))
+                result["story_resolved"] = bool(resolved_sids)
+                audit = dict(code="E_CARD_DECIDED", seq=seq, principal_id=pid, card_digest=binding["card_digest"],
+                             params_digest=binding["params_digest"], decision=decision, state=result.get("state"),
+                             story_resolved=result["story_resolved"], signed=bool(decision == "approve" or signed_deny))
+            except BaseException:
+                self._finish_audit(seq, None)
+                raise
+            audit_error, audit_pending = self._finish_audit(seq, audit)
+            response = {"code": "ok", **result}
+            if audit_error is not None: response.update(audit_delivery_failed=True, audit_error=audit_error)
+            elif audit_pending: response["audit_delivery_pending"] = True
+            return response
+        raise BadInput("op")
 
     # -- the control API ---------------------------------------------------------------------
     def _control(self, method, params) -> dict:
@@ -455,9 +764,20 @@ class WorkspaceBridge:
         )
 
     # -- the dispatch table ------------------------------------------------------------------
-    def dispatch(self, op, params) -> dict:
+    def dispatch(self, op, params, *, authenticated_conn_id=None) -> dict:
         if type(params) is not dict:
             raise BadInput("params")
+        if type(op) is str and op.startswith("supervisory."):
+            try:
+                return self._supervisory(op, params, authenticated_conn_id=authenticated_conn_id)
+            except principal_registry.PrincipalRegistryError as exc:
+                if self._on_plane_b is not None and self._on_plane_b != getattr(self._principals, "on_plane_b", None):
+                    self._on_plane_b(dict(code=exc.code, detail=exc.detail))
+                raise BadInput(exc.code) from exc
+            except (supervisory_rungs.SupervisoryError, BlackboardError, effect_card.EffectCardError) as exc:
+                raise BadInput(exc.code) from exc
+            except TypeError as exc:
+                raise BadInput("params") from exc
         if op == "run.stop":
             if params.get("confirm") != "explicit":
                 raise BadInput("confirm")

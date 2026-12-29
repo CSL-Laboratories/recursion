@@ -54,6 +54,7 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -1304,9 +1305,8 @@ class SurfaceAuthority:
             return self._ws_epoch
 
     def events(self, after=0) -> list:
-        """The volatile tail: (sequence, event) pairs after ``after``."""
         with self._mu:
-            return [(seq, dict(event)) for seq, event in self._events if seq > after]
+            return [(seq, deepcopy(event)) for seq, event in self._events if seq > after]
 
     # -- S0 approval channel ----------------------------------------------------------------
 

@@ -26,7 +26,7 @@ __all__ = ["spawn"]
 
 # Keyword arguments a caller may not pass: each would replace or widen what the child gets.
 _FORBIDDEN = frozenset({"env", "shell", "executable", "preexec_fn", "close_fds", "pass_fds", "user", "group", "extra_groups",
-                        "process_group"})
+                        "process_group", "umask"})
 
 
 def spawn(

@@ -15,10 +15,14 @@ THREADS = 16
 BAD_NUMBERS = (float("nan"), float("inf"), float("-inf"), True, False, "1", None)
 
 
+def _panel():
+    return [arb.JudgeProfile(f"j{i}", 0.75, tuple((row >> i) & 1 for row in range(8))) for i in range(3)]
+
+
 class ArbitrationTests(unittest.TestCase):
     def test_invalid_winner_rejected_before_scoring_or_discard(self):
         artifacts = {"a": "return 0", "b": "return 1", "c": "return 2"}
-        panel = [arb.JudgeProfile(f"j{i}", 0.75) for i in range(3)]
+        panel = _panel()
 
         class UnhashableStr(str):
             __hash__ = None
@@ -38,7 +42,7 @@ class ArbitrationTests(unittest.TestCase):
 
     def test_duplicate_pair_order_independent_and_invalid_quote_containers_discarded(self):
         artifacts = {"a": "alpha", "b": "beta"}
-        panel = [arb.JudgeProfile(f"j{i}", 0.75) for i in range(3)]
+        panel = _panel()
         grounded = arb.PairwiseVote("j0", "a", "b", "a", "a", ("alpha",))
         ungrounded = arb.PairwiseVote("j0", "a", "b", "a", "a", ("missing",))
         for pair in ([ungrounded, grounded], [grounded, ungrounded], [ungrounded, ungrounded]):

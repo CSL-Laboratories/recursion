@@ -11,7 +11,7 @@ Run from the repository root:
 
 from __future__ import annotations
 
-import argparse, json, os, posixpath, re, shutil, subprocess, sys
+import argparse, json, os, posixpath, re, shutil, stat, subprocess, sys
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
@@ -60,6 +60,7 @@ _INTERNAL_JARGON_RE = re.compile(
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_MD_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_OR_SETEXT_RE = re.compile(
     r"^[ ]{0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,}|=+|-+)[ \t]*$"
@@ -143,17 +144,29 @@ def _read_commit_blobs(root: Path, oids: list[tuple[str, str]]) -> dict[str, byt
     return out
 
 
+def _split_path_parts(raw: str, *, normalize_sep: bool) -> list[str]:
+    norm = raw.replace("\\", "/") if normalize_sep else raw
+    parts = [p for p in norm.split("/") if p]
+    if norm.endswith("/"):
+        parts.append(".")
+    return parts
+
+
 def _resolve_commit_path(
     rel: str, blobs: dict[str, str], dirs: set[str], symlinks: dict[str, str], sym_targets: dict[str, str],
 ) -> tuple[str | None, str]:
     """Resolve a repo-relative commit path sequentially with POSIX symlink semantics."""
     if "\x00" in rel or rel.startswith(("/", "\\")) or _DRIVE_RE.match(rel):
         return None, "path_escape"
-    queue = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+    queue = _split_path_parts(rel, normalize_sep=True)
+    if any(_DRIVE_RE.match(p) for p in queue):
+        return None, "path_escape"
     resolved: list[str] = []
     hops = 0
     while queue:
         comp = queue.pop(0)
+        if comp == ".":
+            continue
         if comp == "..":
             if not resolved: return None, "path_escape"
             resolved.pop()
@@ -167,9 +180,11 @@ def _resolve_commit_path(
             if "\x00" in raw_target or not raw_target or raw_target.startswith(("/", "\\")) or _DRIVE_RE.match(raw_target):
                 return None, "path_escape"
             resolved.pop()
-            t_parts = [p for p in raw_target.replace("\\", "/").split("/") if p and p != "."]
+            t_parts = _split_path_parts(raw_target, normalize_sep=False)
+            if any(_DRIVE_RE.match(p) for p in t_parts):
+                return None, "path_escape"
             queue = t_parts + queue
-        elif queue and cur in blobs:
+        elif queue and cur not in dirs:
             return None, "missing"
     final = "/".join(resolved)
     if not final: return "", "dir"
@@ -486,6 +501,62 @@ def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
     return results
 
 
+def _resolve_worktree_path(root_resolved: Path, raw_joined: str) -> tuple[Path | None, str]:
+    """Resolve a repo-relative working-tree path sequentially with POSIX symlink semantics."""
+    if "\x00" in raw_joined or raw_joined.startswith(("/", "\\")) or _DRIVE_RE.match(raw_joined):
+        return None, "path_escape"
+    is_nt = os.name == "nt"
+    queue = _split_path_parts(raw_joined, normalize_sep=is_nt)
+    if any(_DRIVE_RE.match(p) for p in queue):
+        return None, "path_escape"
+    cur_parts: list[str] = []
+    hops = 0
+    while queue:
+        comp = queue.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            if not cur_parts: return None, "path_escape"
+            cur_parts.pop()
+            continue
+        if _DRIVE_RE.match(comp):
+            return None, "path_escape"
+        if is_nt and ":" in comp:
+            return None, "invalid"
+        cand = root_resolved.joinpath(*cur_parts, comp)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return None, "missing"
+        except (OSError, ValueError):
+            return None, "invalid"
+        if stat.S_ISLNK(st.st_mode) or (is_nt and getattr(st, "st_reparse_tag", 0) != 0):
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS: return None, "broken_link"
+            try:
+                raw_target = os.readlink(cand)
+            except OSError:
+                return None, "invalid"
+            if "\x00" in raw_target or not raw_target or raw_target.startswith(("/", "\\")) or _DRIVE_RE.match(raw_target):
+                return None, "path_escape"
+            t_parts = _split_path_parts(raw_target, normalize_sep=is_nt)
+            if any(_DRIVE_RE.match(p) for p in t_parts):
+                return None, "path_escape"
+            queue = t_parts + queue
+            continue
+        if queue and not stat.S_ISDIR(st.st_mode):
+            return None, "missing"
+        cur_parts.append(comp)
+    final = root_resolved.joinpath(*cur_parts)
+    try:
+        resolved = final.resolve()
+    except (OSError, ValueError):
+        return None, "invalid"
+    if not resolved.is_relative_to(root_resolved) or not resolved.exists():
+        return None, "missing"
+    return resolved, "ok"
+
+
 def _validate_link_dest(
     rel: str, lineno: int, dest: str, root: Path, root_resolved: Path, rel_dir: str,
     *, commit_blobs: dict[str, str] | None, commit_dirs: set[str] | None,
@@ -503,7 +574,17 @@ def _validate_link_dest(
         if dest.lower().startswith("file:"):
             return Violation(rel, lineno, "broken_link", f"file URI link not allowed: {dest}")
         return None
-    raw_part = dest.partition("#")[0].partition("?")[0]
+    unescaped = _MD_ESCAPE_RE.sub(r"\1", dest)
+    if not unescaped or unescaped.startswith("#"): return None
+    if unescaped.startswith(("//", "\\\\")):
+        return Violation(rel, lineno, "broken_link", f"UNC or scheme-relative link not allowed: {dest}")
+    if _DRIVE_RE.match(unescaped):
+        return Violation(rel, lineno, "broken_link", f"drive-letter link not allowed: {dest}")
+    if _URI_SCHEME_RE.match(unescaped):
+        if unescaped.lower().startswith("file:"):
+            return Violation(rel, lineno, "broken_link", f"file URI link not allowed: {dest}")
+        return None
+    raw_part = unescaped.partition("#")[0].partition("?")[0]
     if not raw_part: return None
     target_part = unquote(raw_part)
     if "\x00" in target_part:
@@ -530,11 +611,12 @@ def _validate_link_dest(
         if status not in ("blob", "dir"):
             return Violation(rel, lineno, "broken_link", f"unresolved link target: {dest}")
         return None
-    try:
-        target_path = (root / joined).resolve()
-    except (OSError, ValueError):
+    _target_path, status = _resolve_worktree_path(root_resolved, raw_joined)
+    if status == "path_escape":
+        return Violation(rel, lineno, "broken_link", f"symlink link target escapes repository root: {dest}")
+    if status == "invalid":
         return Violation(rel, lineno, "broken_link", f"invalid link target: {dest}")
-    if not target_path.is_relative_to(root_resolved) or not target_path.exists():
+    if status != "ok":
         return Violation(rel, lineno, "broken_link", f"unresolved link target: {dest}")
     return None
 

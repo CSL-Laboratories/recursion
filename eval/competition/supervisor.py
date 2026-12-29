@@ -11,7 +11,8 @@
 * The lifecycle is parent-owned: setup -> turns -> snapshot -> grade -> teardown (always). The grade comes
   only from the grader over the parent's snapshot; the agent's verdict file is kept as ``agent_claim``.
 * ``run_suite`` runs jobs on 1 or more worker threads and returns receipts in job order, so a serial and a
-  parallel run give byte-identical receipts.
+  parallel run give byte-identical receipts. It refuses more workers than live-attempt slots, and a failing
+  job aborts the others without waiting for them; each job keeps the suite scratch until it returns.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ import threading
 import time
 import shutil
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 
 from eval.competition import attribution
@@ -32,6 +33,101 @@ SEED_DOMAIN = b"recursion-competition-seed/1\x00"
 REPLAY_KINDS = ("primary", "control", "tool_repair", "history_trim")
 HISTORY_TRIM_KEEP = 4  # the history-trim replay shows a policy only its last four observations
 MAX_WORKERS = 64
+MAX_LIVE_ATTEMPTS = 256
+
+
+class _ScratchLease:
+    """Reference-counted ownership of a suite scratch root across live attempts."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._holders = 1
+        self._removed = False
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._holders <= 0 or self._removed:
+                return False
+            self._holders += 1
+            return True
+
+    def release(self) -> None:
+        remove = False
+        with self._lock:
+            if self._holders <= 0:
+                return
+            self._holders -= 1
+            if self._holders == 0 and not self._removed:
+                self._removed = True
+                remove = True
+        if remove:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+
+class _AttemptOwnership:
+    """One attempt's acquired resources, released exactly once: by the parent until a worker claims them."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._held: list = []
+        self._owner = "parent"
+
+    def take(self, resource) -> bool:
+        """Acquire ``resource`` (a scratch lease or live-attempt cap) for the parent; None needs nothing."""
+        if resource is None:
+            return True
+        with self._lock:
+            if self._owner != "parent" or not resource.acquire():
+                return False
+            self._held.append(resource)
+            return True
+
+    def claim(self) -> bool:
+        """The worker's first act: take ownership unless the parent has already given it up."""
+        with self._lock:
+            if self._owner != "parent":
+                return False
+            self._owner = "worker"
+            return True
+
+    def release(self, by: str) -> None:
+        """Release every held resource once, and only while ``by`` ("parent" or "worker") owns them."""
+        with self._lock:
+            if self._owner != by:
+                return
+            self._owner = "released"
+            held, self._held = self._held, []
+        for resource in reversed(held):
+            resource.release()
+
+
+class _LiveAttemptCap:
+    """Non-blocking cap on concurrently alive attempt threads (including timed-out ones)."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._active = 0
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._active >= self.limit:
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._active > 0:
+                self._active -= 1
+
+
+def _infra_outcome(run_id_hex: str, seed_hex: str, replay_kind: str, error: str, *,
+                   turns: int = 0, elapsed: int = 0, cost: int = 0) -> dict:
+    return {"run_id": run_id_hex, "seed": seed_hex, "replay_kind": replay_kind, "status": "infra_error",
+            "error": error, "passed": False, "agent_claim": None, "turns_used": turns,
+            "elapsed_ms": elapsed, "cost_micros": cost}
 
 
 def derive_seed(task: TaskSpec, attempt_index: int, replay_kind: str) -> int:
@@ -55,41 +151,92 @@ def fresh_policy(policy):
     return policy.clone() if hasattr(policy, "clone") else copy.deepcopy(policy)
 
 
-def run_once(adapter, task: TaskSpec, policy, attempt_index: int, replay_kind: str, scratch: Path) -> dict:
+def run_once(adapter, task: TaskSpec, policy, attempt_index: int, replay_kind: str, scratch: Path, *,
+             _lease: _ScratchLease | None = None, _live_budget: _LiveAttemptCap | None = None,
+             _abort: threading.Event | None = None) -> dict:
     """Refuse a late worker at a parent monotonic deadline; never grade its partial state.
 
     Threads support local fixture closures. A timed-out call cannot be forcibly killed in Python:
-    the worker remains responsible for teardown when the call returns. Cancellation
-    fences every subsequent lifecycle call, including snapshot capture. Untrusted live adapters need
-    a process sandbox; this offline runner does not admit them.
+    the worker remains responsible for teardown when the call returns, holding its scratch lease
+    and live-attempt slot until exit. Cancellation fences every subsequent lifecycle call,
+    including snapshot capture. Untrusted live adapters need a process sandbox; this offline
+    runner does not admit them. Ownership of the slot and lease passes to the worker exactly once,
+    when it starts running; an interrupted start releases them in the parent only if it never did.
     """
-    deadline = time.monotonic() + task.time_ms / 1000
-    cancelled = threading.Event()
-    acct_lock = threading.Lock()
-    acct = {"turns_used": 0, "cost_micros": 0, "clock_ms": 0}
-    result = []
+    run_id_hex = f"{derive_seed(task, attempt_index, replay_kind):016x}"
+    seed_hex = f"{derive_seed(task, attempt_index, 'primary'):016x}"
+    owner = _AttemptOwnership()
+    if not owner.take(_live_budget):
+        return _infra_outcome(run_id_hex, seed_hex, replay_kind, "LiveAttemptCapExceeded")
+    cancelled = None
+    try:
+        if not owner.take(_lease):
+            owner.release("parent")
+            return _infra_outcome(run_id_hex, seed_hex, replay_kind, "ScratchUnavailable")
+        deadline = time.monotonic() + task.time_ms / 1000
+        cancelled = threading.Event()
+        acct_lock = threading.Lock()
+        acct = {"turns_used": 0, "cost_micros": 0, "clock_ms": 0}
+        mailbox: Future = Future()
 
-    def check():
-        if cancelled.is_set() or time.monotonic() > deadline:
-            raise TimeoutError("parent_deadline")
+        def check():
+            if cancelled.is_set() or (_abort is not None and _abort.is_set()) or time.monotonic() > deadline:
+                raise TimeoutError("parent_deadline")
 
-    def work():
-        result.append(_run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check, acct_lock, acct))
+        def work():
+            if not owner.claim():
+                return
+            try:
+                outcome = _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check, acct_lock,
+                                    acct)
+            except Exception as err:
+                with acct_lock:
+                    turns = acct["turns_used"]
+                    cost = acct["cost_micros"]
+                    elapsed = acct["clock_ms"]
+                if not mailbox.done():
+                    mailbox.set_result(_infra_outcome(run_id_hex, seed_hex, replay_kind, type(err).__name__,
+                                                      turns=turns, elapsed=elapsed, cost=cost))
+            except BaseException as err:
+                if not mailbox.done():
+                    mailbox.set_exception(err)
+            else:
+                if not mailbox.done():
+                    mailbox.set_result(outcome)
+            finally:
+                owner.release("worker")
 
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    worker.join(max(0, deadline - time.monotonic()))
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+    except BaseException as err:
+        if cancelled is not None:
+            cancelled.set()
+        owner.release("parent")
+        if isinstance(err, Exception):
+            return _infra_outcome(run_id_hex, seed_hex, replay_kind, type(err).__name__)
+        raise
+    try:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    except BaseException:
+        cancelled.set()
+        raise
     if worker.is_alive() or time.monotonic() > deadline:
         cancelled.set()
         with acct_lock:
             turns = acct["turns_used"]
             cost = acct["cost_micros"]
             elapsed = max(acct["clock_ms"], task.time_ms)
-        return {"run_id": f"{derive_seed(task, attempt_index, replay_kind):016x}",
-                "seed": f"{derive_seed(task, attempt_index, 'primary'):016x}", "replay_kind": replay_kind,
+        return {"run_id": run_id_hex, "seed": seed_hex, "replay_kind": replay_kind,
                 "status": "timeout", "error": None, "passed": False, "agent_claim": None,
                 "turns_used": turns, "elapsed_ms": elapsed, "cost_micros": cost}
-    return result[0]
+    if mailbox.done():
+        return mailbox.result()
+    with acct_lock:
+        turns = acct["turns_used"]
+        cost = acct["cost_micros"]
+        elapsed = acct["clock_ms"]
+    return _infra_outcome(run_id_hex, seed_hex, replay_kind, "WorkerNoResult",
+                          turns=turns, elapsed=elapsed, cost=cost)
 
 
 def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check, acct_lock, acct) -> dict:
@@ -169,12 +316,15 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check,
 
 
 def run_job(adapter, task: TaskSpec, policy, attempt_index: int, scratch: Path, *, arm: str,
-            attribution_mode: str = "local", rerun_reason=None) -> dict:
+            attribution_mode: str = "local", rerun_reason=None, _lease: _ScratchLease | None = None,
+            _live_budget: _LiveAttemptCap | None = None, _abort: threading.Event | None = None) -> dict:
     """A primary attempt, its same-seed diagnostic replays when it failed, and its receipt."""
-    primary = run_once(adapter, task, policy, attempt_index, "primary", scratch)
+    primary = run_once(adapter, task, policy, attempt_index, "primary", scratch,
+                       _lease=_lease, _live_budget=_live_budget, _abort=_abort)
 
     def replay(kind: str):
-        outcome = run_once(adapter, task, policy, attempt_index, kind, scratch)
+        outcome = run_once(adapter, task, policy, attempt_index, kind, scratch,
+                           _lease=_lease, _live_budget=_live_budget, _abort=_abort)
         return None if outcome["status"] == "infra_error" else outcome["passed"]
 
     primary_ok = None if primary["status"] == "infra_error" else primary["passed"]
@@ -197,20 +347,55 @@ def jobs_for(adapters, k: int) -> list:
 
 
 def run_suite(adapters, policy, *, arm: str, k: int, workers: int = 1, attribution_mode: str = "local",
-              scratch_root=None) -> list:
-    """Every job's receipt, in job order, whatever the number of workers."""
+              scratch_root=None, max_live_attempts: int | None = None) -> list:
+    """Every job's receipt, in job order, whatever the number of workers.
+
+    ``max_live_attempts`` must be at least ``workers``: each worker runs one attempt at a time, so only a
+    timed-out attempt still unwinding can exhaust the cap, and scheduling alone never changes a receipt.
+    A job that raises aborts the run at once: queued jobs are cancelled, running ones are fenced at
+    their next lifecycle check, and none is waited for; each keeps the suite scratch until it returns.
+    """
     if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_WORKERS:
         raise ValueError(f"workers must be an int in 1..{MAX_WORKERS}")
+    if max_live_attempts is None:
+        live_cap = min(MAX_LIVE_ATTEMPTS, max(4, workers * 2))
+    else:
+        if (isinstance(max_live_attempts, bool) or not isinstance(max_live_attempts, int)
+                or not 1 <= max_live_attempts <= MAX_LIVE_ATTEMPTS):
+            raise ValueError(f"max_live_attempts must be an int in 1..{MAX_LIVE_ATTEMPTS}")
+        if max_live_attempts < workers:
+            raise ValueError("max_live_attempts must be at least workers")
+        live_cap = max_live_attempts
     jobs = jobs_for(adapters, k)
     scratch = Path(tempfile.mkdtemp(prefix="competition-", dir=scratch_root))
+    lease = _ScratchLease(scratch)
+    live_budget = _LiveAttemptCap(live_cap)
+    abort = threading.Event()
     try:
         def one(job):
-            adapter, task, index = job
-            return run_job(adapter, task, policy, index, scratch, arm=arm, attribution_mode=attribution_mode)
+            if abort.is_set() or not lease.acquire():
+                return None
+            try:
+                adapter, task, index = job
+                return run_job(adapter, task, policy, index, scratch, arm=arm, attribution_mode=attribution_mode,
+                               _lease=lease, _live_budget=live_budget, _abort=abort)
+            finally:
+                lease.release()
 
         if workers == 1:
             return [one(job) for job in jobs]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(one, jobs))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [pool.submit(one, job) for job in jobs]
+            done, pending = wait_futures(futures, return_when=FIRST_EXCEPTION)
+            if pending:  # a job raised while others still run: raise the first failure in job order
+                raise next(f for f in futures if f in done and f.exception() is not None).exception()
+            receipts = [future.result() for future in futures]
+        except BaseException:
+            abort.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return receipts
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        lease.release()

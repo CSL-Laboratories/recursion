@@ -1,4 +1,4 @@
-# Competition eval protocol, version 2
+# Competition eval protocol, version 3
 
 Written before any measured run. This file and the scoring code it names are hashed in
 `eval/competition/FROZEN.sha256`, a manifest separate from `eval/FROZEN.sha256` (which this protocol never
@@ -36,20 +36,30 @@ for audit and is never a grade.
   attempt_index, replay_kind)`, first 8 bytes big-endian. The sampling seed of attempt i is the value for
   `primary`; its replays reuse it. A run's identity (`run_id`) is the value for its own replay kind.
 - **Work folders.** A new temporary folder per attempt and per replay, removed after teardown. None is
-  ever reused.
+  ever reused. Suite scratch ownership is reference-counted across live attempts so final scratch
+  removal waits until the last attempt (including a timed-out worker unwinding teardown) releases it.
 - **Turn cap.** At most `turns` policy actions, `finish` included. An attempt that reaches the cap is
   graded on its state and marked `turn_cap`.
 - **Deadline.** A parent monotonic deadline of `time_ms` spans policy initialization, setup, every turn,
   grading and teardown. The parent refuses a late worker as `timeout`; cancellation fences its next
   lifecycle operation. Python threads cannot kill a blocked call: it may return later and tear down,
-  but its result is never graded or admitted. This fixture runner is not a sandbox for untrusted code.
-  SimClock remains separate and deterministic. Exceeding its budget also produces `timeout`.
+  but its result is never graded or admitted. Outstanding live attempts are bounded separately from
+  orchestration workers (`max_live_attempts`, which must be at least `workers`); exhausting live-attempt
+  capacity returns an `infra_error` outcome rather than spawning unbounded threads. An attempt's slot
+  and lease pass from the parent to its worker exactly once, when the worker starts running; a fault or
+  an interrupt before then releases them in the parent, and any setup fault after acquisition becomes
+  an `infra_error` outcome with both released. Worker outcomes and setup exceptions cross through a
+  single-outcome synchronized mailbox so setup faults become structured `infra_error` receipts. This
+  fixture runner is not a sandbox for untrusted code. SimClock remains separate and deterministic.
+  Exceeding its budget also produces `timeout`.
 - **Policy state.** Every run uses a new factory result, explicit `clone()`, or deep copy of the original
   policy. A factory can expose `name`; otherwise its receipt policy label is `factory`.
 - **Fault injection.** `flaky_first` affects only primary attempt index zero, independent of construction order.
 - **Faults.** A fault of the environment, policy or grader is `infra_error` and fails; it is never a pass.
 - **Order.** Receipts come back in job order (adapter, task, attempt). One worker and many workers give
-  byte-identical receipts when neither run exceeds the real deadline.
+  byte-identical receipts when neither run exceeds the real deadline. A job that raises aborts the run
+  without waiting: queued jobs are cancelled, running ones are fenced at their next lifecycle check,
+  and each running job keeps the suite scratch until it returns.
 
 ## 4. Attribution (rules version 1)
 
@@ -66,8 +76,9 @@ observations). The first matching row names the cause:
 | 5 | `unknown` | anything else (an infra failure in a replay, for one) |
 
 Only outcomes are evidence; the policy's name never is. `--attribution telemetry` asks the optional
-telemetry CLI as a subprocess and falls back to this table when it is absent or answers badly; the
-receipt names the source.
+telemetry CLI as a subprocess over UTF-8 JSON bytes (leaving stderr undecoded) and falls back to this
+table when it is absent, undecodable, nested too deeply to decode or answers badly; the receipt names
+the source.
 
 ## 5. Scores
 
@@ -101,3 +112,6 @@ its directories cannot be opened with `os.open` for `fsync`.
 
 - 1 (2026-12-14): first version.
 - 2 (2026-12-14): bounded execution and I/O, fresh policy state, authenticated metadata and strict ingestion.
+- 3 (2026-12-29): reference-counted suite scratch ownership, exactly-once attempt ownership handoff,
+  bounded live attempts no fewer than workers, bounded abort of a failing parallel run, worker
+  setup-error mailbox, and UTF-8 byte-mode telemetry transport with a depth-safe decode.

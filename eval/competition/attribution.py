@@ -70,25 +70,35 @@ def telemetry_label(outcomes: dict):
         return None
     import subprocess  # only this optional path starts a child
 
-    request = json.dumps({"rules_version": RULES_VERSION, "outcomes": outcomes}, sort_keys=True)
+    request = json.dumps({"rules_version": RULES_VERSION, "outcomes": outcomes}, sort_keys=True).encode("utf-8")
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
     try:
         done = subprocess.run([sys.executable, "-m", TELEMETRY_MODULE + ".cli", "attribute", "--rules-version",
-                               str(RULES_VERSION)], input=request, capture_output=True, text=True,
+                               str(RULES_VERSION)], input=request, capture_output=True, text=False,
                               timeout=TELEMETRY_TIMEOUT_S, env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
         return None
-    try:
-        answer = json.loads(done.stdout)
-    except ValueError:
+    raw_out = done.stdout
+    if isinstance(raw_out, (bytes, bytearray)):
+        try:
+            text_out = raw_out.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw_out, str):
+        text_out = raw_out
+    else:
         return None
-    if not isinstance(answer, dict) or answer.get("rules_version") != RULES_VERSION:
+    try:
+        answer = json.loads(text_out)
+    except (ValueError, RecursionError):  # malformed, or nested deeper than the decoder recurses
+        return None
+    if not isinstance(answer, dict) or type(answer.get("rules_version")) is not int or answer.get("rules_version") != RULES_VERSION:
         return None
     label = answer.get("label")
-    return label if label in LABELS else None
+    return label if type(label) is str and label in LABELS else None
 
 
 def attribute(primary_passed, run_replay, *, mode: str = "local") -> dict:

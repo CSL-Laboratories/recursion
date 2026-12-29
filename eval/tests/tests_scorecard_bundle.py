@@ -24,7 +24,7 @@ from eval.scorecard import bundle, register, stats, verify_bundle
 
 KEY = register.EXAMPLE_FIXTURE_KEY
 # Pinned across Windows and Linux, 3.12 and 3.14t (-X gil=0), and any PYTHONHASHSEED.
-GOLDEN_BUNDLE_SHA256 = '8a2227a6540a5db970287b03d8ad970f07e1252bbc5d96174ee215bdb99bf670'
+GOLDEN_BUNDLE_SHA256 = 'c9f13cebbe8d886de9161bb1408dc93c7a787b4fb91411faf9576d0e517a74d0'
 
 
 @functools.lru_cache(maxsize=1)

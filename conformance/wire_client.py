@@ -195,7 +195,7 @@ def _open_contained(root: Path, rel: Path, flags: int) -> int:
     finally:
         os.close(dfd)
 
-def _check_json_syntax(path: Path, raw: bytes) -> Any:
+def _check_json_syntax(path: Path, raw: bytes | bytearray | str) -> Any:
     def no_duplicates(pairs):
         seen = {}
         for k, v in pairs:
@@ -205,7 +205,7 @@ def _check_json_syntax(path: Path, raw: bytes) -> Any:
     def finite_float(tok):
         if not math.isfinite(val := float(tok)): raise ConformanceError(f"{path}: number outside the finite range")
         return val
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates,
+    return json.loads(raw if isinstance(raw, str) else raw.decode("utf-8"), object_pairs_hook=no_duplicates,
                       parse_constant=lambda n: (_ for _ in ()).throw(ConformanceError(f"{path}: {n} is not JSON")),
                       parse_float=finite_float)
 
@@ -226,8 +226,8 @@ def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON
         if root_path is None and not (_is_stdlib_read_text(Path.read_text) and _is_stdlib_read_text(getattr(type(path), "read_text", None))):
             text = path.read_text(encoding="utf-8")
             if not isinstance(text, str): raise ConformanceError(f"{path}: cannot read JSON (TypeError)")
-            if len(text) > max_bytes or len(raw := text.encode("utf-8")) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
-            return _check_json_syntax(path, raw)
+            if len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
+            return _check_json_syntax(path, text)
         norm = lambda p: os.path.normcase(os.path.normpath(_win_strip(p)))
         expected_base = norm(os.path.realpath(root_path if root_path is not None else path.parent)) if _WIN_FINAL is not None else None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -246,12 +246,13 @@ def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON
                 lst = os.lstat(path)
                 if _stat_is_link(lst) or not os.path.samestat(st, lst): raise ConformanceError(f"{path}: file changed during open")
             if st.st_size > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
-            chunks, total = [], 0
-            while chunk := os.read(fd, min(65536, max_bytes - total + 1)):
-                if (total := total + len(chunk)) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
-                chunks.append(chunk)
+            buf = bytearray()
+            while chunk := os.read(fd, min(max(65536, st.st_size - len(buf) + 1), MAX_JSON_BYTES + 1, max_bytes - len(buf) + 1)):
+                if len(buf) + len(chunk) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
+                buf.extend(chunk)
         finally: os.close(fd)
-        return _check_json_syntax(path, b"".join(chunks))
+        text = buf.decode("utf-8"); del buf
+        return _check_json_syntax(path, text)
     except ConformanceError: raise
     except RecursionError: raise ConformanceError(f"{path}: JSON nesting too deep") from None
     except OSError as exc: raise ConformanceError(f"{path}: cannot read JSON ({type(exc).__name__})") from None
@@ -395,42 +396,40 @@ def rules_of(schemas: SchemaSet) -> list[Rule]:
 
 def rules_broken_by(schemas: SchemaSet, ref: str, instance: Any, rules: dict) -> list[tuple]:
     """Which of ``rules`` (by key) refuse ``instance``, each with the place in the instance where it does."""
-    broken = []
+    broken, seen, seen_req = [], set(), set()
     for error in error_objects(schemas.validator(ref), instance):
-        if (kind := str(error.validator)) not in SWEPT:
-            continue
-        names = [n for n in error.validator_value if n not in error.instance] if (
-            kind == "required" and isinstance(error.instance, dict)) else [None]
-        broken.extend(((kind, id(error.schema), n), location_of(error))
-                      for n in names if (kind, id(error.schema), n) in rules)
+        if (kind := str(error.validator)) not in SWEPT: continue
+        sid, loc = id(error.schema), location_of(error)
+        if kind == "required" and isinstance(error.instance, dict):
+            if (sid, loc) in seen_req: continue
+            seen_req.add((sid, loc))
+            names = (n for n in error.validator_value if n not in error.instance)
+        else: names = (None,)
+        for n in names:
+            if (key := (kind, sid, n)) in rules and (item := (key, loc)) not in seen:
+                seen.add(item); broken.append(item)
     return broken
 
 def proofs_of(schemas: SchemaSet, rules: list[Rule]) -> dict:
     """For each rule (by key), the bad fixtures it refuses with the very error the fixture names."""
     by_key, found, fixtures_root, checked = {rule.key: rule for rule in rules}, {}, schemas.folder / "fixtures", set()
     for entry in load_index(schemas.folder):
-        if not entry["file"].startswith("bad/") or entry["expect"]["keyword"] not in SWEPT:
-            continue
+        if not entry["file"].startswith("bad/") or entry["expect"]["keyword"] not in SWEPT: continue
         instance = read_json(_safe_rel(fixtures_root, entry["file"], root=schemas.folder, checked=checked), root=schemas.folder)
         for key, location in rules_broken_by(schemas, entry["schema"], instance, by_key):
             if key[0] == entry["expect"]["keyword"] and location == entry["expect"]["at"]:
                 proofs = found.setdefault(key, [])
-                if not any(entry is listed for listed, _ in proofs):
-                    proofs.append((entry, instance))
+                if not any(entry is listed for listed, _ in proofs): proofs.append((entry, instance))
     return found
 
 def _data_file_notices_on(schemas: SchemaSet, rule: Rule) -> bool:
     for data_name, schema_name in DATA_FILES.items():
         path = schemas.folder / data_name
-        if rule.file != schema_name or rule.pointer:
-            continue
-        if _is_link(path):
-            raise ConformanceError(f"{path}: symlink or junction is not allowed")
-        if not path.is_file():
-            continue
+        if rule.file != schema_name or rule.pointer: continue
+        if _is_link(path): raise ConformanceError(f"{path}: symlink or junction is not allowed")
+        if not path.is_file(): continue
         spoiled = read_json(path, root=schemas.folder)
-        if not isinstance(spoiled, dict):
-            raise ConformanceError(f"{path}: data file must be a JSON object")
+        if not isinstance(spoiled, dict): raise ConformanceError(f"{path}: data file must be a JSON object")
         if rule.kind == "additionalProperties":
             spoiled["x-nobody-defined-this"] = True
         elif rule.kind == "required" and rule.name in spoiled:

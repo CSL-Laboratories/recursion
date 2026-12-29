@@ -406,24 +406,56 @@ def main(argv=None) -> int:
     return setup.dispatch(args, None)
 
 
+def _is_help_option(tok: str) -> bool:
+    return tok in ("-h", "--help", "--h", "--he", "--hel") or (
+        tok.startswith("-h") or tok.startswith(("--h=", "--he=", "--hel=", "--help="))
+    )
+
+
+def _parse_linux_serve_args(argv: list[str]) -> str | None:
+    parser = _Parser(prog=f"{_prog()} serve", add_help=False)
+    parser.add_argument("--gui-port", type=int, default=8765)
+    parser.add_argument("--sweep-seconds", type=float, default=None)
+    parser.add_argument("--plugin", action="append", default=[])
+    try:
+        parsed = parser.parse_args(argv)
+    except _Usage as exc:
+        return str(exc)
+    if not 0 <= parsed.gui_port <= 65535:
+        return "--gui-port must be between 0 and 65535"
+    if parsed.sweep_seconds is not None:
+        import threading
+
+        if not 0 < parsed.sweep_seconds <= threading.TIMEOUT_MAX:
+            return f"--sweep-seconds must be positive and at most {int(threading.TIMEOUT_MAX)}"
+    return None
+
+
 def serve(args) -> int:
     """Run the daemon in this process's place, with the GIL off. Returns only on a refusal."""
 
+    argv = list(args)
+    if argv in (["-h"], ["--help"]):
+        print(
+            f"usage: {_prog()} serve [options]\n\n"
+            "run the daemon in the foreground on Linux (options go to recursion_core.daemon) "
+            "or the cross-OS local runtime on Windows and macOS\n"
+            "options (Linux): --gui-port PORT, --sweep-seconds SECONDS, --plugin DIR\n"
+            "options (Windows/macOS): --routes PATH, --config-dir PATH, --state-dir PATH, "
+            "--runtime-dir PATH, --transport {auto,unix,loopback_auth}, --with-gui, --gui-port PORT, --once"
+        )
+        return EXIT_OK
+    if any(tok in ("-h", "--help") for tok in argv):
+        print("usage error: --help takes no extra arguments", file=sys.stderr)
+        return EXIT_USAGE
+    if (bad_help := next((tok for tok in argv if _is_help_option(tok)), None)) is not None:
+        print(f"usage error: unrecognized option {bad_help}", file=sys.stderr)
+        return EXIT_USAGE
     if not _linux():
-        argv = list(args)
-        if argv in (["-h"], ["--help"]):
-            print(
-                f"usage: {_prog()} serve [options]\n\n"
-                "run the daemon in the foreground on Linux (options go to recursion_core.daemon) "
-                "or the cross-OS local runtime on Windows and macOS\n"
-                "options (Windows/macOS): --state-dir PATH, --runtime-dir PATH, "
-                "--transport {auto,unix,loopback_auth}, --with-gui, --gui-port PORT, --once"
-            )
-            return EXIT_OK
-        if any(tok in ("-h", "--help") for tok in argv):
-            print("usage error: --help takes no extra arguments", file=sys.stderr)
-            return EXIT_USAGE
         return _local_serve(argv, prog=f"{_prog()} serve")
+    if (err := _parse_linux_serve_args(argv)) is not None:
+        print(f"usage error: {err}", file=sys.stderr)
+        return EXIT_USAGE
     if not _daemon_build():
         return _refuse("build_not_free_threaded",
                        f"the daemon needs free-threaded CPython 3.14 (python3.14t); this is "
@@ -432,7 +464,7 @@ def serve(args) -> int:
     if not sys.executable or not os.path.isabs(sys.executable):
         return _refuse("interpreter_unknown", "this interpreter does not know its own path")
     try:
-        os.execv(sys.executable, daemon_argv(sys.executable, args))
+        os.execv(sys.executable, daemon_argv(sys.executable, argv))
     except OSError as exc:  # execv returns only by raising
         return _refuse("interpreter_unknown", f"{sys.executable} could not be started: {type(exc).__name__}: {exc}")
     return EXIT_REFUSED  # not reached: execv either replaces the process or raises

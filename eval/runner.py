@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from eval import PACKAGE_ROOT, REPO_ROOT, __version__, runner_sha256
 from eval import arms as arms_mod
-from eval import gitutil, heldout
+from eval import analyze, gitutil, heldout
 from eval import record as record_mod
 from eval import scratch as scratch_mod
 from eval import suite as suite_mod
@@ -49,6 +49,7 @@ DEV_SUITE = PACKAGE_ROOT / "devset" / "suite.json"
 DEFAULT_OUT = PACKAGE_ROOT / "results"
 TASKS_ENV = "RECURSION_EVAL_TASKS"
 GRADER_ID = "hidden-tests/1"
+PASSED, FAILED, NOT_GRADED = record_mod.VERDICTS
 NO_TESTS_RAN = 5          # unittest and pytest both exit 5 when no test ran
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
@@ -78,6 +79,20 @@ def protocol_block() -> dict:
     return {"protocol_sha256": hashes["PROTOCOL.md"], "analysis_sha256": analysis}
 
 
+def _checked_protocol() -> dict:
+    """Check the exact block to be recorded against the analyzer's raw file hashes."""
+    try:
+        pinned = protocol_block()
+        implemented = analyze.implemented_protocol()
+    except (OSError, KeyError, ValueError) as exc:
+        raise RunRefused(f"cannot verify frozen protocol against eval/FROZEN.sha256: {exc}") from None
+    if pinned != implemented:
+        raise RunRefused("frozen protocol mismatch: raw bytes differ from eval/FROZEN.sha256. "
+                         "Restore eval/PROTOCOL.md, eval/analyze.py and eval/passk.py with LF endings "
+                         "(check for CRLF conversion).")
+    return pinned
+
+
 def build_plan(suite, arm, *, k: int, attempts: int, replacements: int, seed: int) -> dict:
     plan = {
         "k": k,
@@ -98,7 +113,7 @@ def blank_trial(trial_id: str, task_id: str, index: int, planned: bool, replacem
         "task_id": task_id,
         "attempt": {"index": index, "planned": planned, "replacement_for": replacement_for},
         "run_id": None,
-        "grade": {"verdict": "not_graded", "grader_id": None, "grader_sha256": None, "details_sha256": None,
+        "grade": {"verdict": NOT_GRADED, "grader_id": None, "grader_sha256": None, "details_sha256": None,
                   "exit": None},
         "error": {"class": "unclassified", "tier": "unknown", "detail": None},
         "engine": {"exit": None, "signal": None, "timed_out": False, "claimed_done": None},
@@ -128,18 +143,18 @@ def grade(task, work: Path, scratch) -> dict:
     try:
         done = arms_mod.run_process(task.command(), cwd=work, env=env, stdin=None, timeout_s=task.grading_timeout_s)
     except arms_mod.EngineMissing as exc:
-        return {"verdict": "not_graded", "error": "grader_failed", "detail": str(exc), "exit": None, "log": b"",
+        return {"verdict": NOT_GRADED, "error": "grader_failed", "detail": str(exc), "exit": None, "log": b"",
                 "seconds": None}
     log = done["stdout"] + done["stderr"]
     if done["timed_out"]:
-        return {"verdict": "unresolved", "error": "tests_failed", "exit": None, "log": log, "seconds": done["seconds"],
+        return {"verdict": FAILED, "error": "tests_failed", "exit": None, "log": log, "seconds": done["seconds"],
                 "detail": f"hidden tests ran past {task.grading_timeout_s:g} s"}
     if done["exit"] == 0:
-        return {"verdict": "resolved", "error": None, "detail": None, "exit": 0, "log": log, "seconds": done["seconds"]}
+        return {"verdict": PASSED, "error": None, "detail": None, "exit": 0, "log": log, "seconds": done["seconds"]}
     if done["exit"] == NO_TESTS_RAN:
-        return {"verdict": "not_graded", "error": "no_tests_ran", "exit": NO_TESTS_RAN, "log": log,
+        return {"verdict": NOT_GRADED, "error": "no_tests_ran", "exit": NO_TESTS_RAN, "log": log,
                 "seconds": done["seconds"], "detail": "the hidden-test command ran no test"}
-    return {"verdict": "unresolved", "error": "tests_failed", "exit": done["exit"], "log": log,
+    return {"verdict": FAILED, "error": "tests_failed", "exit": done["exit"], "log": log,
             "seconds": done["seconds"], "detail": f"hidden tests exit {done['exit']}"}
 
 
@@ -217,7 +232,7 @@ def run_attempt(ctx: Context, arm, task, index: int, *, planned: bool = True, re
         # anything else is not attributable from here (unknown). None of them is graded.
         cls = {"setup": "setup_failed", "grade": "grader_failed"}.get(stage, "unclassified")
         _set_error(trial, cls, f"{type(exc).__name__}: {exc}"[:500])
-        trial["grade"]["verdict"] = "not_graded"
+        trial["grade"]["verdict"] = NOT_GRADED
     finally:
         trial["timing"]["wall_seconds"] = time.monotonic() - started
         tmp = trial["scratch"]["tmpdir"]
@@ -235,12 +250,12 @@ def run_attempt(ctx: Context, arm, task, index: int, *, planned: bool = True, re
 
 
 def classify(trial: dict, graded: dict, outcome) -> None:
-    """Verdict comes from the hidden tests; the tier says whose failure an unresolved trial is."""
+    """The hidden tests determine the verdict. The tier attributes a failed trial."""
     verdict = graded["verdict"]
-    if verdict == "resolved":
+    if verdict == PASSED:
         trial["error"] = {"class": None, "tier": "none", "detail": None}
         return
-    if verdict == "not_graded":
+    if verdict == NOT_GRADED:
         _set_error(trial, graded["error"], graded["detail"])
         return
     if outcome.failure in ("vendor_limit", "auth_failed"):
@@ -384,6 +399,7 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
     attempts = attempts if attempts is not None else k
     check_plan(suite, arms, k=k, attempts=attempts, replacements=replacements, label=label, artifacts=artifacts,
                seed=seed)
+    protocol = _checked_protocol()
     if suite.split == "held_out" and artifacts is not None:
         heldout.check_path(artifacts, must_exist=False)  # held-out diffs and logs stay out of the repository too
     runner = {"version": __version__, "sha256": runner_sha256()}
@@ -423,7 +439,6 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
         return result
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     contexts, records = {}, {}
-    protocol = protocol_block()
     for arm, version in ready:
         record_id = f"{stamp}-{arm.name}-{secrets.token_hex(3)}"
         contexts[arm.name] = Context(record_id, Path(tmp_base), Path(xdg_base),

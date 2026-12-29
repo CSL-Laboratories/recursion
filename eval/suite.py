@@ -1,4 +1,4 @@
-"""A pinned suite: the manifest that fixes every task, its start tree, the engines and the runner.
+"""A suite manifest pins every task, its start tree, the engines and the runner.
 
 ``recursion-eval-suite/1`` (a file named suite.json):
 
@@ -151,6 +151,10 @@ def _parse(manifest_path: Path, *, allow_held_out: bool, checked=None) -> Suite:
             task.commit_tree = entry["commit_tree"]
         if "cluster" in entry:
             task.cluster = entry["cluster"]
+        for key in ("cluster", "created_at"):
+            value = getattr(task, key)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise SuiteError(f"{manifest_path}: task {task.id!r}: {key} must be a non-empty string or null")
         loaded.append(task)
     return Suite(
         id=suite_id, version=version, split=split, frozen=frozen,

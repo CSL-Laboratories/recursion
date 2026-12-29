@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import sysconfig
@@ -29,6 +30,18 @@ PUBLIC = set("""
     fleet gui hostos mesh plugin_host plugin_security remote routes routing
     sessions settings setup shown_address subscription_routes tui vfs win32 workspace
 """.split())
+# Shipped modules that cannot be imported elsewhere, with the sys.platform values
+# that support them. All other shipped modules must import on every platform.
+PLATFORM_ONLY_MODULES = {"recursion_core.win32._api": frozenset({"win32"})}
+
+
+def _partition_modules(modules, platform):
+    """Return the shipped modules to import and to skip on one sys.platform value."""
+    stale = PLATFORM_ONLY_MODULES.keys() - modules
+    if stale:
+        raise AssertionError(f"platform-only modules missing from wheel: {sorted(stale)}")
+    skipped = {name for name, supported in PLATFORM_ONLY_MODULES.items() if platform not in supported}
+    return modules - skipped, skipped
 
 
 def _packaging_tool():
@@ -279,11 +292,30 @@ class BetaInstalledImports(unittest.TestCase):
                 with self.subTest(utf8=utf8, module=name):
                     self.assertIn(name, self.probe(utf8, "public", name))
 
+    def test_platform_partition(self):
+        api = "recursion_core.win32._api"
+        for platform, expected in (("win32", set()), ("linux", {api}), ("darwin", {api})):
+            with self.subTest(platform=platform):
+                selected, skipped = _partition_modules(self.modules, platform)
+                self.assertEqual(skipped, expected)
+                self.assertEqual(selected, self.modules - expected)
+                with self.assertRaisesRegex(AssertionError, re.escape(api)):
+                    _partition_modules(self.modules - {api}, platform)
+
     def test_all_shipped_imports(self):
+        selected, skipped = _partition_modules(self.modules, sys.platform)
         for utf8 in (1, 0):
             with self.subTest(utf8=utf8):
-                delta = self.probe(utf8, "shipped", *sorted(self.modules))
-                self.assertEqual({m for m in delta if m.split(".")[0] == "recursion_core"}, self.modules)
+                delta = self.probe(utf8, "shipped", *sorted(selected))
+                loaded = {m for m in delta if m.split(".")[0] == "recursion_core"}
+                self.assertEqual(loaded, selected)
+                self.assertEqual(self.modules - loaded, skipped)
+            for name in sorted(skipped):
+                # A skip is valid only while the module's own import still fails here.
+                failure = re.escape(name.replace(".", "/")) + r'\.py", line \d+, in <module>'
+                with self.subTest(utf8=utf8, skipped=name):
+                    with self.assertRaisesRegex(AssertionError, failure):
+                        self.probe(utf8, "shipped", name)
 
     def test_excluded_imports(self):
         for utf8 in (1, 0):

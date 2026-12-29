@@ -79,10 +79,8 @@ _PARALLEL = _load_sibling("_ci_parallel")
 _DISCOVERY = _load_sibling("_ci_discovery")
 JOBS_ENV, DEFAULT_MAX_WORKERS = _PARALLEL.JOBS_ENV, _PARALLEL.DEFAULT_MAX_WORKERS
 SERIAL_TESTS, resolve_jobs = _PARALLEL.SERIAL_TESTS, _PARALLEL.resolve_jobs
-is_test_filename = _DISCOVERY.is_test_filename
 _glob_matches = _DISCOVERY.glob_matches
 _raise_walk_error = _DISCOVERY.raise_walk_error
-classify_tests = _DISCOVERY.classify_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_SHA = "0" * 40
@@ -392,6 +390,11 @@ def run_program(args: list[str], timeout: int = RUN_TIMEOUT) -> None:
 
 
 _DEFAULT_RUN_PROGRAM = run_program
+
+
+def is_test_filename(name: str) -> bool:
+    """True when ``name`` matches a repository test filename convention."""
+    return _DISCOVERY.is_test_filename(name)
 
 
 def _is_main_guard(node: ast.stmt) -> bool:
@@ -756,6 +759,17 @@ def discover_all_test_files(root: Path | None = None) -> list[str]:
 
 _DEFAULT_GLOB_SUITE_TESTS = glob_suite_tests
 _DEFAULT_DISCOVER_ALL_TEST_FILES = discover_all_test_files
+
+
+def classify_tests(
+    *,
+    discovered: list[str],
+    globbed: list[str],
+    exclude: set[str],
+    required: set[str],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return (run, unaccounted, stale_exclude, missing_required)."""
+    return _DISCOVERY.classify_tests(discovered=discovered, globbed=globbed, exclude=exclude, required=required)
 
 
 def assert_tests_accounted(root: Path | None = None) -> list[str]:

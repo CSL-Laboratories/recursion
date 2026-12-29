@@ -5,6 +5,43 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
+
+_DARWIN_SYSTEM_ALIASES = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _is_darwin() -> bool:
+    return sys.platform == "darwin"
+
+
+def _trusted_root_dir(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == 0
+        and (not (info.st_mode & 0o022) or bool(info.st_mode & stat.S_ISVTX))
+    )
+
+
+def _darwin_system_alias(current: str, os_mod) -> str | None:
+    """Resolve macOS root-owned ``/tmp``, ``/var``, ``/etc`` aliases to ``/private/...``."""
+
+    if not _is_darwin() or os_mod.sep != "/" or current not in _DARWIN_SYSTEM_ALIASES:
+        return None
+    canonical = "/private" + current
+    expected_targets = ("private" + current, canonical)
+    try:
+        link_info = os_mod.lstat(current)
+        if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != 0:
+            return None
+        if os_mod.readlink(current) not in expected_targets:
+            return None
+        priv_info = os_mod.lstat("/private")
+        dest_info = os_mod.lstat(canonical)
+    except (OSError, AttributeError):
+        return None
+    if not (_trusted_root_dir(priv_info) and _trusted_root_dir(dest_info)):
+        return None
+    return canonical
 
 
 def _separators(path: str, os_mod) -> str:
@@ -63,10 +100,17 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
         path = drive + (prefix or (os_mod.sep if rest.startswith(os_mod.sep) else "."))
         tail = raw[index:]
     norm_path = os_mod.path.abspath(path)
-    if base is not None and text_under(norm_path, os_mod.path.abspath(base), os_mod):
+    anchor_base = None
+    if base is not None:
         norm_base = os_mod.path.abspath(base)
-        current = os_mod.path.realpath(norm_base)
-        rel = os_mod.path.relpath(norm_path, norm_base)
+        real_base = os_mod.path.realpath(norm_base)
+        if text_under(norm_path, norm_base, os_mod):
+            anchor_base = norm_base
+        elif text_under(norm_path, real_base, os_mod):
+            anchor_base = real_base
+    if anchor_base is not None:
+        current = real_base
+        rel = os_mod.path.relpath(norm_path, anchor_base)
         parts = [] if rel == "." else [part for part in rel.split(os_mod.sep) if part]
     else:
         drive, rest = os_mod.path.splitdrive(norm_path)
@@ -80,6 +124,10 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
             continue
         current = os_mod.path.join(current, part)
         if os_mod.path.islink(current):
+            alias = _darwin_system_alias(current, os_mod)
+            if alias is not None:
+                current = alias
+                continue
             raise OSError(errno.ELOOP, "link", current)
         if not tail and not os_mod.path.lexists(current):
             return

@@ -441,8 +441,148 @@ class ObservationPathTests(unittest.TestCase):
                         with self.assertRaises(OSError) as caught:
                             paths.refuse_linked_component(str(base.joinpath("door", *tail)), base=anchor)
                         self.assertEqual(caught.exception.errno, errno.ELOOP)
-                    with self.assertRaises(OSError):
+                        self.assertEqual(os.path.basename(caught.exception.filename), "door")
+                    with self.assertRaises(OSError) as caught:
                         paths.refuse_linked_component(str(base / "missing" / ".." / "door"), base=anchor)
+                    self.assertEqual(caught.exception.errno, errno.ELOOP)
+                    self.assertEqual(os.path.basename(caught.exception.filename), "door")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
+    def test_symlinked_ancestor_above_base_allows_clean_paths_and_refuses_links_below(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(os.path.realpath(raw_root))
+            real_tmp = root / "private" / "tmp"
+            real_tmp.mkdir(parents=True)
+            link_tmp = root / "tmp"
+            link_tmp.symlink_to(real_tmp, target_is_directory=True)
+            base = link_tmp / "base"
+            base.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (base / "door").symlink_to(outside, target_is_directory=True)
+            (base / "plain").mkdir()
+            real_base = Path(os.path.realpath(base))
+
+            # Under an explicit base beneath a symlinked ancestor, non-linked paths pass
+            # while symlinks below base still raise ELOOP on the symlink component itself.
+            paths.refuse_linked_component(str(base / "plain" / ".." / "file"), base=str(base))
+            paths.refuse_linked_component(str(real_base / "plain" / ".." / "file"), base=str(base))
+            for candidate in (
+                base / "door" / ".." / "file",
+                base / "missing" / ".." / "door",
+                real_base / "door" / ".." / "file",
+            ):
+                with self.subTest(candidate=str(candidate)):
+                    with self.assertRaises(OSError) as caught:
+                        paths.refuse_linked_component(str(candidate), base=str(base))
+                    self.assertEqual(caught.exception.errno, errno.ELOOP)
+                    self.assertEqual(os.path.basename(caught.exception.filename), "door")
+
+            # Without a base, a non-system symlinked ancestor is still refused.
+            with self.assertRaises(OSError) as caught:
+                paths.refuse_linked_component(str(base / "plain" / ".." / "file"), base=None)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+            self.assertEqual(os.path.basename(caught.exception.filename), "tmp")
+
+    def test_darwin_root_system_aliases_require_root_owned_private_target(self):
+        def _stat(mode, uid=0):
+            return SimpleNamespace(st_mode=mode, st_uid=uid)
+
+        def _make_fs(*, link_uid=0, target="private/tmp", priv_mode=stat.S_IFDIR | 0o755,
+                     priv_uid=0, dest_mode=stat.S_IFDIR | 0o755, dest_uid=0,
+                     extra_links=()):
+            links = {"/tmp", "/var", *extra_links}
+            existing = {
+                "/", "/tmp", "/var", "/private", "/private/tmp", "/private/var",
+                "/private/tmp/work", "/private/tmp/work/plain", "/private/tmp/work/door",
+                "/private/var/folders", "/private/var/folders/work",
+                *extra_links,
+            }
+
+            class _Path:
+                sep = "/"
+                altsep = None
+                @staticmethod
+                def splitdrive(p): return posixpath.splitdrive(p)
+                @staticmethod
+                def abspath(p): return posixpath.normpath(p)
+                @staticmethod
+                def normcase(p): return p
+                @staticmethod
+                def normpath(p): return posixpath.normpath(p)
+                @staticmethod
+                def relpath(p, b): return posixpath.relpath(p, b)
+                @staticmethod
+                def dirname(p): return posixpath.dirname(p)
+                @staticmethod
+                def join(a, b): return posixpath.join(a, b)
+                @staticmethod
+                def realpath(p): return p.replace("/tmp", "/private/tmp", 1) if p.startswith("/tmp") else p
+                @staticmethod
+                def islink(p): return p in links
+                @staticmethod
+                def lexists(p): return p in existing
+
+            def fake_lstat(p):
+                if p == "/tmp":
+                    return _stat(stat.S_IFLNK | 0o777, link_uid)
+                if p == "/var":
+                    return _stat(stat.S_IFLNK | 0o777, 0)
+                if p == "/private":
+                    return _stat(priv_mode, priv_uid)
+                if p in ("/private/tmp", "/private/var"):
+                    return _stat(dest_mode, dest_uid)
+                if p in extra_links:
+                    return _stat(stat.S_IFLNK | 0o777, 0)
+                return _stat(stat.S_IFDIR | 0o755, 0)
+
+            def fake_readlink(p):
+                if p == "/tmp":
+                    return target
+                if p == "/var":
+                    return "private/var"
+                return "/outside"
+
+            return SimpleNamespace(path=_Path, sep="/", altsep=None, lstat=fake_lstat, readlink=fake_readlink)
+
+        with mock.patch.object(paths, "_is_darwin", return_value=True):
+            fs = _make_fs(dest_mode=stat.S_IFDIR | 0o1777, extra_links=("/private/tmp/work/door", "/Users"))
+            paths.refuse_linked_component("/tmp/work/plain/../file", base=None, os_mod=fs)
+            paths.refuse_linked_component("/var/folders/work/../file", base=None, os_mod=fs)
+            with self.assertRaises(OSError) as caught:
+                paths.refuse_linked_component("/tmp/work/door/../file", base=None, os_mod=fs)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+            self.assertEqual(caught.exception.filename, "/private/tmp/work/door")
+
+            # Non-system top-level links, non-root links, wrong targets, or linked /private refuse.
+            with self.assertRaises(OSError) as caught:
+                paths.refuse_linked_component("/Users/alice/file", base=None, os_mod=fs)
+            self.assertEqual(caught.exception.filename, "/Users")
+
+            for label, kwargs in (
+                ("non_root_link", {"link_uid": 501}),
+                ("wrong_target", {"target": "/attacker/tmp"}),
+                ("linked_private", {"priv_mode": stat.S_IFLNK | 0o777}),
+                ("non_root_private", {"priv_uid": 501}),
+                ("writable_private_no_sticky", {"priv_mode": stat.S_IFDIR | 0o777}),
+                ("linked_dest", {"dest_mode": stat.S_IFLNK | 0o777}),
+                ("non_root_dest", {"dest_uid": 501}),
+                ("writable_dest_no_sticky", {"dest_mode": stat.S_IFDIR | 0o777}),
+            ):
+                with self.subTest(case=label):
+                    bad_fs = _make_fs(**kwargs)
+                    with self.assertRaises(OSError) as caught:
+                        paths.refuse_linked_component("/tmp/work/plain/../file", base=None, os_mod=bad_fs)
+                    self.assertEqual(caught.exception.errno, errno.ELOOP)
+                    self.assertEqual(caught.exception.filename, "/tmp")
+
+        # On non-Darwin POSIX hosts, even a root-owned /tmp -> private/tmp symlink refuses.
+        with mock.patch.object(paths, "_is_darwin", return_value=False):
+            linux_fs = _make_fs()
+            with self.assertRaises(OSError) as caught:
+                paths.refuse_linked_component("/tmp/work/plain/../file", base=None, os_mod=linux_fs)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+            self.assertEqual(caught.exception.filename, "/tmp")
 
 
 class ConcurrentPolicyTests(unittest.TestCase):

@@ -116,20 +116,35 @@ def _resolve_plane_b_writer(db, writer, signers, load):
 class _PlaneB:
     """The borrowed store exposes reads only. Stage publication uses its own authority."""
 
-    def __init__(self, db, writer, signers=None, load=None):
+    def __init__(self, db, writer, signers=None, load=None, *, lock=None):
         self.read = getattr(db, "read", None)
         self.writer = _resolve_plane_b_writer(db, writer, signers, load or _lazy_import_table())
         self.stages = []
+        self._lock = lock or threading.RLock()
 
     def record(self, result):
-        self.stages.append(result)
-        if self.writer is not None:
-            self.writer(result)
+        with self._lock:
+            if self.writer is not None:
+                self.writer(result)
+            self.stages.append(result)
 
     def append_entry(self, *args, **kwargs):
         raise Wave3BRuntimeError("E_PLANE_B_IMMUTABLE")
 
     close_batch_seal = append_entry
+
+
+class _KeyProvider:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def get_key(self):
+        try:
+            return self._inner.get_key()
+        except (OSError, RuntimeError, LookupError) as exc:
+            if getattr(exc, "code", None) in ("E_PLANE_A_KEY", "E_PLANE_A_KEY_UNAVAILABLE"):
+                raise
+            raise Wave3BRuntimeError("E_PLANE_A_KEY_UNAVAILABLE", str(exc)) from exc
 
 
 def _durable(operation, *args, latch, **options):
@@ -183,14 +198,23 @@ class _LpacGuard:
     def launch(self, slot, attributes, flags):
         _check_lpac(slot.capabilities, self.backend)
         self.backend.launch(slot, attributes, flags)
+        _check_lpac(slot.capabilities, self.backend)
+
+    def access_check(self, slot):
+        _check_lpac(slot.capabilities, self.backend)
+        result = self.backend.access_check(slot)
+        _check_lpac(slot.capabilities, self.backend)
+        return result
 
     def resume_thread(self, slot):
         _check_lpac(slot.capabilities, self.backend)
         self.backend.resume_thread(slot)
+        _check_lpac(slot.capabilities, self.backend)
 
 
 def _copy_tier(value):
-    name = str(value).lower().replace("_", "-")
+    raw = value.value if hasattr(value, "value") else value
+    name = str(raw).lower().replace("_", "-")
     return name in ("fuse", "fuse-overlayfs", "copy", "byte-copy", "full-copy")
 
 
@@ -216,9 +240,12 @@ class _CowGuard:
 def _dispatch_mode(dispatch):
     if hasattr(dispatch, "resolve"):
         mode = dispatch.resolve()
-        if mode == MODE_PY and dispatch.dispatch_mode() == "auto" and "csl_recursion_native" in sys.modules:
-            report = dispatch.dispatch_report()
-            if "E_NATIVE_VERSION_SKEW" in report["diagnostics"]:
+        if mode == MODE_PY and dispatch.dispatch_mode() == "auto" and (loaded := sys.modules.get("csl_recursion_native")) is not None:
+            from recursion_core import _native
+            skew = (dispatch._version_skew(loaded) if dispatch._is_lockstep_module(loaded)
+                    else dispatch._has_static(loaded, "BUILD_TAG") and (
+                        type(getattr(loaded, "BUILD_TAG", None)) is not str or loaded.BUILD_TAG != _native.build_tag()))
+            if skew:
                 raise Wave3BRuntimeError("E_NATIVE_VERSION_SKEW")
         return mode
     # The per-operation dispatcher exposes the checked probe on older builds.
@@ -234,28 +261,62 @@ def _dispatch_mode(dispatch):
     return MODE_PY if native is None else "MODE_NATIVE_ACCEL"
 
 
-def _stage_property(stage, attr):
+def _stage_property(stage, attr, clear_attrs=None, reset_none=()):
     # A deferred resource belongs to its original stack, regardless of first-use order.
+    missing = object()
+    cleanup_attrs = (attr,) if clear_attrs is None else clear_attrs
+
+    def rollback(self, attempt, exc):
+        for name in cleanup_attrs:
+            if hasattr(self, name):
+                delattr(self, name)
+        for name in reset_none:
+            setattr(self, name, None)
+        try:
+            attempt.close()
+        except BaseException as cleanup:
+            exc.add_note(f"stage cleanup failed: {type(cleanup).__name__}: {cleanup}")
+
     @property
     def get(self):
         with self._lock:
-            if self._lazy and not self._closed and stage in self._stage_res and not hasattr(self, attr):
+            value = getattr(self, attr, missing)
+            if value is not missing:
+                return value
+            if self._lazy and not self._closed and stage in self._stage_res:
+                if stage in self._initializing:
+                    raise Wave3BRuntimeError("E_STAGE_REENTRANT", stage)
+                self._initializing.add(stage)
+                attempt = ExitStack()
                 try:
-                    state, reason = getattr(self, "_" + stage)(self._stage_res[stage])
+                    state, reason = getattr(self, "_" + stage)(attempt)
                 except BaseException as exc:
-                    self.plane_b.record(StageResult(stage, "failed", getattr(exc, "code", type(exc).__name__)))
+                    rollback(self, attempt, exc)
+                    try:
+                        self.plane_b.record(StageResult(stage, "failed", getattr(exc, "code", type(exc).__name__)))
+                    except BaseException as pub:
+                        exc.add_note(f"failure publication failed: {type(pub).__name__}: {pub}")
                     raise
-                self.plane_b.record(StageResult(stage, state, reason))
+                finally:
+                    self._initializing.discard(stage)
+                try:
+                    self.plane_b.record(StageResult(stage, state, reason))
+                    if self._closed:
+                        raise Wave3BRuntimeError("E_RUNTIME_CLOSED", stage)
+                except BaseException as exc:
+                    rollback(self, attempt, exc)
+                    raise
+                self._stage_res[stage].push(attempt.pop_all())
             return getattr(self, attr, None)
     return get
 
 
 class Wave3BRuntime:
     native_mode = _stage_property("S0_dispatch", "_native_mode")
-    plane_a = _stage_property("S1_split_plane", "_plane_a")
-    split_plane = _stage_property("S1_split_plane", "_split_plane")
-    cow_backend = _stage_property("S4_cow", "_cow_backend")
-    escrow_ledger = _stage_property("S5_escrow", "_escrow_ledger")
+    plane_a = _stage_property("S1_split_plane", "_plane_a", ("_plane_a", "_split_plane"))
+    split_plane = _stage_property("S1_split_plane", "_split_plane", ("_plane_a", "_split_plane"))
+    cow_backend = _stage_property("S4_cow", "_cow_backend", ("_cow_backend",), ("_cow",))
+    escrow_ledger = _stage_property("S5_escrow", "_escrow_ledger", ("_escrow_ledger",), ("_escrow",))
     fleet = _stage_property("S7_fleet", "_fleet")
 
     def __init__(self, cfg=None, db_handle=None, *, lazy=False):
@@ -269,17 +330,24 @@ class Wave3BRuntime:
         self._lazy = bool(lazy) and not self.cfg
         self._stage_res = {}
         self._load = _lazy_import_table()
+        self._stack, self._lock = ExitStack(), threading.RLock()
         self.plane_b = _PlaneB(db_handle, self.cfg.get("plane_b_writer"),
-                               self.cfg.get("plane_b_signers"), self._load)
+                               self.cfg.get("plane_b_signers"), self._load, lock=self._lock)
         self.stage_results = self.plane_b.stages
         self.started_stages: list[str] = []
         self.shutdown_order: list[str] = []
-        self._stack, self._lock = ExitStack(), threading.RLock()
-        self._closed = False
+        self._closed = self._draining = False
         self._teardown_cbs = []
         self._preexec, self._preexec_ready, self.lpac_pool = None, False, None
+        self._cow = self._cow_resources = self._escrow = self._ring_resources = None
+        self._pending_rings, self._initializing = set(), set()
+        self._owner_pid = os.getpid()
         self.escrow_token = self.cfg.get("escrow_token")
         self.rings = {}
+
+    def _check_pid(self):
+        if os.getpid() != self._owner_pid:
+            raise Wave3BRuntimeError("E_NATIVE_FORK_POISONED", "inherited runtime")
 
     def _stop(self, name, resources):
         self.shutdown_order.append(name)
@@ -292,8 +360,14 @@ class Wave3BRuntime:
                 state, reason = getattr(self, "_" + name)(resources, self._lazy)
             except BaseException as exc:
                 code = getattr(exc, "code", type(exc).__name__)
-                resources.close()
-                self.plane_b.record(StageResult(name, "failed", code))
+                try:
+                    resources.close()
+                except BaseException as cleanup:
+                    exc.add_note(f"stage rollback failed: {type(cleanup).__name__}: {cleanup}")
+                try:
+                    self.plane_b.record(StageResult(name, "failed", code))
+                except BaseException as pub:
+                    exc.add_note(f"failure publication failed: {type(pub).__name__}: {pub}")
                 if name == "S7_fleet" and code == "E_FLEET_QUOTA_LOCK" and not self.cfg.get("fleet_required"):
                     continue
                 if isinstance(exc, Wave3BRuntimeError) or not hasattr(exc, "code"):
@@ -309,8 +383,10 @@ class Wave3BRuntime:
     def _drain_teardown(self):
         pending = []
         first_err = None
-        while self._teardown_cbs:
-            cb = self._teardown_cbs.pop()
+        batch = list(self._teardown_cbs)
+        self._teardown_cbs.clear()
+        while batch:
+            cb = batch.pop()
             try:
                 cb()
             except BaseException as exc:
@@ -319,17 +395,30 @@ class Wave3BRuntime:
                     first_err = exc
         if pending:
             pending.reverse()
-            self._teardown_cbs.extend(pending)
+            self._teardown_cbs[:0] = pending
         return first_err
 
     def shutdown(self):
+        self._check_pid()
         with self._lock:
-            first_err = self._drain_teardown()
-            if not self._closed:
-                self._closed = True
-                self._stack.close()
-            if first_err is not None:
-                raise first_err
+            was_closed, self._closed = self._closed, True
+            if self._draining:
+                return
+            self._draining = True
+            try:
+                first_err = self._drain_teardown()
+                if not was_closed:
+                    try:
+                        self._stack.close()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                        else:
+                            first_err.add_note(f"stack shutdown failed: {type(exc).__name__}: {exc}")
+                if first_err is not None:
+                    raise first_err
+            finally:
+                self._draining = False
 
     def _S0_dispatch(self, resources, lazy=False):
         if lazy and (mode := os.environ.get("RECURSION_NATIVE", "").strip()) != "1":
@@ -372,11 +461,12 @@ class Wave3BRuntime:
         telemetry = self._load("plane_a_telemetry")
         path = self.cfg.get("plane_a_path")
         provider = self.cfg.get("plane_a_key_provider")
+        wrapped = _KeyProvider(provider) if (path and provider is not None and callable(getattr(provider, "get_key", None))) else provider
         try:
-            plane_a = telemetry.open_plane_a(path, key_provider=provider if path else None,
+            plane_a = telemetry.open_plane_a(path, key_provider=wrapped if path else None,
                                              driver=self.cfg.get("plane_a_driver"))
         except (OSError, RuntimeError, LookupError) as exc:
-            if getattr(exc, "code", "E_PLANE_A_KEY") not in ("E_PLANE_A_KEY", "E_PLANE_A_KEY_UNAVAILABLE"):
+            if getattr(exc, "code", None) not in ("E_PLANE_A_KEY", "E_PLANE_A_KEY_UNAVAILABLE"):
                 raise
             plane_a = split.NullTelemetry()
         resources.callback(plane_a.close)
@@ -410,7 +500,7 @@ class Wave3BRuntime:
 
     @staticmethod
     def _valid_preexec(seam):
-        return all(callable(getattr(seam, method, None)) for method in ("spawn_via_trampoline", "scrub_env"))
+        return callable(getattr(seam, "spawn_via_trampoline", None)) and callable(getattr(seam, "scrub_env", None))
 
     @property
     def preexec(self):
@@ -421,22 +511,39 @@ class Wave3BRuntime:
                     if self._lazy:
                         self.plane_b.record(StageResult("S2_preexec", "failed", getattr(exc, "code", type(exc).__name__)))
                     raise
-                if self._lazy: self.plane_b.record(StageResult("S2_preexec", "ready", ""))
+                if self._lazy:
+                    try:
+                        self.plane_b.record(StageResult("S2_preexec", "ready", ""))
+                    except BaseException:
+                        self._preexec = None
+                        raise
+                    if self._closed:
+                        self._preexec = None
             return self._preexec
 
     def assert_preexec_ready(self):
-        if self._closed or not (self._preexec_ready if self._preexec is None else self._valid_preexec(self._preexec)):
-            raise Wave3BRuntimeError("E_PREEXEC_SEAM_MISSING")
+        with self._lock:
+            if self._closed or not (self._preexec_ready if self._preexec is None else self._valid_preexec(self._preexec)):
+                raise Wave3BRuntimeError("E_PREEXEC_SEAM_MISSING")
 
     def spawn(self, spec, **options):
-        self.assert_preexec_ready()
-        return self.preexec.spawn_via_trampoline(spec, **options)
+        self._check_pid()
+        with self._lock:
+            self.assert_preexec_ready()
+            seam = self.preexec
+            self.assert_preexec_ready()
+            if not self._valid_preexec(seam):
+                raise Wave3BRuntimeError("E_PREEXEC_SEAM_MISSING")
+        # Release _lock before spawning so child process creation cannot block shutdown.
+        return seam.spawn_via_trampoline(spec, **options)
 
     def _S3_lpac(self, resources, lazy=False):
         cfg = self.cfg
         profile = dict(cfg.get("lpac_profile") or {})
         backend = cfg.get("lpac_backend")
-        requests = {k: v for k, v in cfg.items() if k.startswith("lpac_") and v is not None
+        profile_check = {k: v for k, v in profile.items() if k != "worker_argv"}
+        requests = {k: (profile_check if k == "lpac_profile" else v) for k, v in cfg.items()
+                    if k.startswith("lpac_") and v is not None
                     and k not in ("lpac_backend", "lpac_slot", "lpac_granted_mask")}
         if not requests.get("lpac_class46_calls"):
             requests.pop("lpac_class46_calls", None)
@@ -475,14 +582,16 @@ class Wave3BRuntime:
         return "ready", ""
 
     def _S4_cow(self, resources, lazy=False):
-        self._cow_resources = resources
+        if self._cow_resources is None:
+            self._cow_resources = resources
         if lazy: return _DEFERRED
         self._cow = self._load("cow_substrate")
         cfg = self.cfg
         src = cfg.get("cow_workspace_src")
         options = dict(cfg.get("cow_options") or {})
-        system = options.get("platform_override") or sys.platform
-        self._cow_backend = self._load("cow_" + ("linux" if system.startswith("linux") else system))
+        system = str(options.get("platform_override") or sys.platform).lower()
+        mod_suffix = "linux" if system.startswith("linux") else ("win32" if system.startswith("win") else system)
+        self._cow_backend = self._load("cow_" + mod_suffix)
         if cfg.get("cow_fallback"):
             options["fallback"] = cfg["cow_fallback"]
         if src is not None or cfg.get("cow_strict") or options.get("fallback"):
@@ -493,11 +602,12 @@ class Wave3BRuntime:
         return "standby", ""
 
     def provision_cow(self, src, n_files=0, isolation="adversarial", *, fallback=None, **options):
+        self._check_pid()
         if fallback or _copy_tier(options.get("fs_type_override")):
             raise Wave3BRuntimeError("E_COW_NO_FALLBACK", "copy and FUSE fallback prohibited")
         with self._lock:
             backend = self.cow_backend
-            if self._closed or src is None or self._cow is None:
+            if self._closed or src is None or self._cow is None or self._cow_resources is None:
                 raise Wave3BRuntimeError("E_COW_TIER_UNAVAILABLE")
             try:
                 if options.get("backends") is not None:
@@ -507,7 +617,22 @@ class Wave3BRuntime:
                 handle = self._cow.select(src, n_files, isolation, **options)
             except self._cow.CowRefused as exc:
                 raise Wave3BRuntimeError(exc.code, exc.detail) from exc
-            self._cow_resources.callback(handle.release)
+
+            def release_handle(h=handle):
+                try:
+                    h.release()
+                except BaseException:
+                    self._teardown_cbs.append(h.release)
+                    raise
+
+            if self._closed:
+                err = Wave3BRuntimeError("E_COW_TIER_UNAVAILABLE", "runtime closed during provision")
+                try:
+                    release_handle()
+                except BaseException as cleanup:
+                    err.add_note(f"cow release failed: {type(cleanup).__name__}: {cleanup}")
+                raise err
+            self._cow_resources.callback(release_handle)
             return handle
 
     def _S5_escrow(self, resources, lazy=False):
@@ -518,13 +643,15 @@ class Wave3BRuntime:
 
     def verify_escrow_target(self, l1, l2, l3, l4, l5, *, token=None):
         """Check a previously authorized, reserved capability against one live snapshot."""
-        token = self.escrow_token if token is None else token
-        cap_id = token.get("cap_id") if isinstance(token, Mapping) else getattr(token, "cap_id", None)
+        self._check_pid()
+        import copy
         with self._lock:
+            tok = self.escrow_token if token is None else token
+            cap_id = tok.get("cap_id") if isinstance(tok, Mapping) else getattr(tok, "cap_id", None)
             ledger = self.escrow_ledger
-            if self._closed or not cap_id:
-                raise Wave3BRuntimeError("E_CUA_ESCROW_LAYER", "missing active capability")
             escrow = self._escrow
+            if self._closed or not cap_id or ledger is None or escrow is None:
+                raise Wave3BRuntimeError("E_CUA_ESCROW_LAYER", "missing active capability")
             try:
                 if ledger.state_of(cap_id) != escrow.EscrowState.TRANSIT:
                     ledger.dispatch(cap_id)
@@ -533,7 +660,7 @@ class Wave3BRuntime:
                     for layer in (l1, l2, l3, l4, l5):
                         if not isinstance(layer, Mapping) or not layer or snapshot.keys() & layer.keys():
                             raise ValueError("missing or overlapping evidence")
-                        snapshot.update(layer)
+                        snapshot.update(copy.deepcopy(dict(layer)))
                     nonce = snapshot.get("chromium_frame_token")
                     if type(nonce) is bytes:
                         snapshot["chromium_frame_token"] = nonce.hex()
@@ -542,7 +669,7 @@ class Wave3BRuntime:
                             isinstance(proof.get(k), str) and re.fullmatch("[0-9a-fA-F]{64}", proof[k])
                             for k in ("hex", "digest", "value")):
                         raise ValueError("invalid crop digest")
-                    escrow.verify_five_layers(token, snapshot)
+                    escrow.verify_five_layers(tok, snapshot)
                 except BaseException:
                     ledger.quarantine(cap_id, "E_CUA_ESCROW_LAYER")
                     raise
@@ -556,40 +683,52 @@ class Wave3BRuntime:
         return "ready", ""
 
     def plugin_phase(self, plugin_host=None, **kwargs):
+        self._check_pid()
         options = self.cfg.get("ring_options")
         if options is None and not kwargs:
             return None
         with self._lock:
             self.assert_preexec_ready()
             bridge = self._load("_ring_host_bridge")
+            if bridge is None:
+                raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "ring host bridge unavailable")
             merged = {**(options or {}), **kwargs, "fallback_to_pipe": True}
             pid = merged.get("plugin_id")
             if pid is None:
                 pid = getattr(plugin_host, "_plugin_id", None) or getattr(plugin_host, "plugin_id", None)
-            existing = self.rings.get(pid) if pid is not None else None
-            if existing is not None and existing.state != bridge.DETACHED:
+            merged["plugin_id"] = pid
+            existing = self.rings.get(pid)
+            if pid in self._pending_rings or (existing is not None and existing.state != bridge.DETACHED):
                 raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "duplicate active plugin_id")
-            attachment = bridge.attach(plugin_host, **merged)
+            self._pending_rings.add(pid)
             try:
-                self.assert_preexec_ready()
-            except BaseException:
-                if getattr(plugin_host, "_ring_bridge", None) is attachment:
-                    bridge.detach(plugin_host)
-                else:
-                    attachment.detach()
-                raise
+                attachment = bridge.attach(plugin_host, **merged)
 
-            def release():
-                if getattr(plugin_host, "_ring_bridge", None) is attachment:
-                    bridge.detach(plugin_host)
-                else:
-                    attachment.detach()
-                if self.rings.get(attachment.plugin_id) is attachment:
-                    self.rings.pop(attachment.plugin_id, None)
+                def release():
+                    if plugin_host is not None:
+                        bridge.detach(plugin_host, expected=attachment)
+                    else:
+                        attachment.detach()
+                    if self.rings.get(attachment.plugin_id) is attachment:
+                        self.rings.pop(attachment.plugin_id, None)
 
-            self._teardown_cbs.append(release)
-            self.rings[attachment.plugin_id] = attachment
-            return attachment
+                try:
+                    self.assert_preexec_ready()
+                    cur = self.rings.get(attachment.plugin_id)
+                    if cur is not None and cur.state != bridge.DETACHED:
+                        raise Wave3BRuntimeError("E_RING_LEASE_REFUSED", "duplicate active plugin_id")
+                except BaseException as exc:
+                    try:
+                        release()
+                    except BaseException as cleanup:
+                        self._teardown_cbs.append(release)
+                        exc.add_note(f"ring rollback failed: {type(cleanup).__name__}: {cleanup}")
+                    raise
+                self._teardown_cbs.append(release)
+                self.rings[attachment.plugin_id] = attachment
+                return attachment
+            finally:
+                self._pending_rings.discard(pid)
 
     def _S7_fleet(self, resources, lazy=False):
         if lazy: return _DEFERRED
@@ -604,8 +743,11 @@ def compose(cfg=None, db_handle=None, *, lazy=False) -> Wave3BRuntime:
     runtime = Wave3BRuntime(cfg, db_handle, lazy=lazy)
     try:
         return runtime._start()
-    except BaseException:
-        runtime.shutdown()
+    except BaseException as exc:
+        try:
+            runtime.shutdown()
+        except BaseException as cleanup:
+            exc.add_note(f"runtime rollback failed: {type(cleanup).__name__}: {cleanup}")
         raise
 
 

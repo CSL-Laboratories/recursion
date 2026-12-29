@@ -33,8 +33,8 @@ def linux_boot_id() -> str | None:
     return None
 
 
-def _parse_linux_stat_bytes(raw: bytes) -> tuple[bytes, int, int] | None:
-    """Parse ``(state_bytes, pgrp, starttime)`` past the LAST ``)`` in ``/proc/<pid>/stat``."""
+def _parse_linux_stat_bytes(raw: bytes) -> tuple[bytes, int, int, int] | None:
+    """Parse ``(state_bytes, pgrp, starttime, session)`` past the LAST ``)`` in ``/proc/<pid>/stat``."""
     idx = raw.rfind(b")")
     if idx < 0:
         return None
@@ -42,13 +42,13 @@ def _parse_linux_stat_bytes(raw: bytes) -> tuple[bytes, int, int] | None:
     if len(fields) <= 19:
         return None
     try:
-        return fields[0], int(fields[2]), int(fields[19])
+        return fields[0], int(fields[2]), int(fields[19]), int(fields[3])
     except ValueError:
         return None
 
 
-def _linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
-    """Return ``(state, pgrp, starttime)`` from ``/proc/<pid>/stat``, or None."""
+def _linux_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """Return ``(state, pgrp, starttime, session)`` from ``/proc/<pid>/stat``, or None."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as fh:
             parsed = _parse_linux_stat_bytes(fh.read())
@@ -56,7 +56,7 @@ def _linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
         return None
     if parsed is None:
         return None
-    return parsed[0].decode("ascii", errors="replace"), parsed[1], parsed[2]
+    return parsed[0].decode("ascii", errors="replace"), parsed[1], parsed[2], parsed[3]
 
 
 def parse_linux_create_time(create_time: str | None) -> tuple[str, int] | None:
@@ -72,8 +72,11 @@ def parse_linux_create_time(create_time: str | None) -> tuple[str, int] | None:
         return None
 
 
-def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> bool:
-    """On Linux, verify same ``boot_id`` and at least one live ``/proc/<p>/stat`` member with ``pgrp == pgid``."""
+def linux_pgroup_has_verified_descendant(
+    pgid: int, create_time: str | None, *,
+    member_pids: list[tuple[int, str]] | tuple[tuple[int, str], ...] | None = None,
+) -> bool:
+    """Verify a live member of the original session, using persisted identities when leaderless."""
     parsed = parse_linux_create_time(create_time)
     if parsed is None:
         return False
@@ -81,6 +84,21 @@ def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> 
     cur_boot = linux_boot_id()
     if cur_boot is None or cur_boot != stored_boot:
         return False
+    # The live PID lookup excludes zombies. A newer group can have newer members too.
+    leader = _linux_proc_stat(pgid)
+    if leader is not None and (
+        len(leader) < 4 or leader[2] != leader_start or leader[1] != pgid or leader[3] != pgid
+    ):
+        return False
+    persisted_set: set[tuple[int, int]] = set()
+    non_leader = [(pid, ct) for pid, ct in (member_pids or ()) if pid != pgid]
+    if leader is None and non_leader:
+        for pid, ct in non_leader:
+            identity = parse_linux_create_time(ct)
+            if identity is not None and identity[0] == stored_boot:
+                persisted_set.add((pid, identity[1]))
+        if not persisted_set:
+            return False
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -88,13 +106,40 @@ def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> 
     for name in entries:
         if not name.isdigit():
             continue
-        info = _linux_proc_stat(int(name))
-        if info is None:
+        pid = int(name)
+        info = _linux_proc_stat(pid)
+        if info is None or info[1] != pgid:
             continue
-        st, pgrp, stime = info
-        if pgrp == pgid and st not in ("Z", "X", "x") and stime >= leader_start:
-            return True
+        if len(info) < 4 or info[3] != pgid:
+            return False
+        if info[0] in ("Z", "X", "x") or info[2] < leader_start:
+            continue
+        if persisted_set and (pid, info[2]) not in persisted_set:
+            continue
+        return True
     return False
+
+
+def linux_pgroup_session_matches(pgid: int) -> bool | None:
+    """Reject a different session or a failed scan. No live member leaves the result unknown."""
+    if not sys.platform.startswith("linux") or type(pgid) is not int or pgid <= 0:
+        return None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+    saw_live = False
+    for name in entries:
+        if not name.isdigit():
+            continue
+        info = _linux_proc_stat(int(name))
+        if info is None or info[1] != pgid:
+            continue
+        if len(info) < 4 or info[3] != pgid:
+            return False
+        if info[0] not in ("Z", "X", "x"):
+            saw_live = True
+    return True if saw_live else None
 
 
 def _linux_proc_mount_hides_pids() -> bool | None:
@@ -174,5 +219,6 @@ __all__ = [
     "linux_boot_id",
     "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",
+    "linux_pgroup_session_matches",
     "parse_linux_create_time",
 ]

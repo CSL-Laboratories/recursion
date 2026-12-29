@@ -19,6 +19,10 @@ ALLOWED_EVENT_FIELDS = frozenset({"event_kind", "ts_ms", "dwell_ms", "rung", "ga
 AFFECT_FIREWALL_RE = re.compile(r"reactions?|emoji|sentiment|affect|mood|emotion|feeling", re.IGNORECASE)
 CANARY_RATE_MIN, CANARY_RATE_MAX = 0.02, 0.04
 DWPD_TARGET, DWPD_HARD_CAP = 0.0045, 0.01
+MAX_VERDICT_COUNT = 1_000_000
+MAX_CANARY_OUTCOMES = 10_000
+MAX_VERDICT_AGENTS = 1024
+MAX_TIME_S = 4_102_444_800.0
 
 E_JHM3_AFFECT_LABEL_REFUSED = "E_JHM3_AFFECT_LABEL_REFUSED"
 E_PLANE_A_DWPD = "E_PLANE_A_DWPD"
@@ -151,7 +155,8 @@ class Jhm3Monitor(PlaneBSource):
 
     @locked
     def record_alarm(self, ts_s: float, project_id: str, summary: str) -> dict:
-        if (not _nonnegative(ts_s) or self._alarm_times and ts_s < self._alarm_times[-1]
+        if (not _nonnegative(ts_s) or ts_s > MAX_TIME_S
+                or self._alarm_times and ts_s < self._alarm_times[-1]
                 or type(project_id) is not str or not project_id or type(summary) is not str):
             self._refuse(E_UX_ALARM_BUDGET, "invalid alarm sample")
         window = [stamp for stamp in self._alarm_times if stamp > ts_s - 3600]
@@ -205,19 +210,36 @@ class Jhm3Monitor(PlaneBSource):
             return {"f1": False, "f2": False, "f3": False, "passed": False, "aor_lcb": 0.0,
                     "reasons": ["F2", "split_plane_unavailable"]}
 
+        if (any(type(count) is not int or not 0 <= count <= MAX_VERDICT_COUNT
+                for count in (reviewed, injected, detected))
+                or detected > injected):
+            self._refuse(E_PERF_EFFECT_CARD, "invalid verdict inputs")
+
         try:
-            outcomes = None if canary_outcomes is None else tuple(canary_outcomes)
+            if type(agent_escalations_per_hr) not in (list, tuple) or len(agent_escalations_per_hr) > MAX_VERDICT_AGENTS:
+                raise ValueError("invalid escalation rates")
+            rates = tuple(agent_escalations_per_hr)
+            outcomes = None
+            if canary_outcomes is not None:
+                if type(canary_outcomes) not in (list, tuple) or len(canary_outcomes) > MAX_CANARY_OUTCOMES:
+                    raise ValueError("invalid canary outcomes")
+                outcomes = tuple(canary_outcomes)
             metrics = split_plane.Jhm3Metrics(
                 merged_changes=merged_changes, surviving_changes=surviving_changes,
                 changed_lines=changed_lines, rework_lines=rework_lines, reviewed=reviewed,
                 injected=injected, detected=detected, operator_alarms_per_hr=operator_alarms_per_hr,
-                agent_escalations_per_hr=tuple(agent_escalations_per_hr), agents_active=agents_active,
+                agent_escalations_per_hr=rates, agents_active=agents_active,
                 canary_outcomes=outcomes,
             )
             thresholds = split_plane.Jhm3Thresholds(s_min=s_min, r_max=r_max, aor_min=aor_min,
                                                     survival_horizon_s=survival_horizon_s, alpha_aor=alpha_aor)
-            result = split_plane.evaluate_jhm3(metrics, thresholds)
-            lower = split_plane.anytime_bernoulli_lcb(detected, injected, alpha=alpha_aor, outcomes=outcomes)
+            with_lcb = getattr(split_plane, "evaluate_jhm3_with_lcb", None)
+            if callable(with_lcb):
+                result, lower = with_lcb(metrics, thresholds)
+            else:
+                result, lower = split_plane.evaluate_jhm3(metrics, thresholds), None
+            if lower is None:
+                lower = split_plane.anytime_bernoulli_lcb(detected, injected, alpha=alpha_aor, outcomes=outcomes)
         except (ValueError, TypeError, ArithmeticError):
             self._refuse(E_PERF_EFFECT_CARD, "invalid verdict inputs")
         # Report the failing factors, keeping the evaluator's private diagnostic

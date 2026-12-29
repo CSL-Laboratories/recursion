@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "recursion-eval-run/1",
+  "$id": "https://recursion.local/schemas/eval/recursion-eval-run-1.json",
   "title": "recursion-eval-run/1: one suite run of one arm, every trial in it",
   "description": "Lane EVAL's record (eval/record.py checks the same rules and the cross-trial ones: the plan hash, rows per plan, the replacement graph, finite numbers). Unknown values are null and counted unknown, never 0. No aggregate is stored: eval/analyze.py recomputes every score from the trials. Every planned trial has a row. arm.settings_sha256 hashes the settings both arms of a comparison share.",
   "type": "object",

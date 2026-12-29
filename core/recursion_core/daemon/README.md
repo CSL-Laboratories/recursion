@@ -22,7 +22,7 @@ when operator Linger is not `yes`.
 
 Operator linger is not engine linger. The owner (Nov 7, recorded on B6 and B9):
 linger for the engine user conflicts with leaf containment. Owner-reported host
-evidence (gs-worker-nbg, Nov 7, recorded on CSL-728 and CSL-738): a lingering
+evidence (Linux test host, Nov 7, recorded on CSL-728 and CSL-738): a lingering
 engine user inside a root-created wrapper unit ran `systemd-run --user` and
 started a process in its own `user@.service` tree, outside the wrapper. Nov 11 is
 same-uid only, so the daemon refuses to start when `RECURSION_ENGINE_USER` is set.

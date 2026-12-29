@@ -26,7 +26,10 @@ ARCHETYPES = ("digest_list", "live_progress", "evidence_converge_eureka", "sourc
               "conflict_overlap_decision", "verify_check")
 HELPERS_CAPTION = "Helpers post here. I read between steps, so nobody interrupts me."
 MAX_HELPERS = 8
+MAX_STORY_BYTES = 16_384
+MAX_TIME_S = 4_102_444_800.0
 _PRINCIPAL = re.compile(r"(?:agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+_DCOPY = dict.copy
 
 E_STORY_STATE_UNBOUND = "E_STORY_STATE_UNBOUND"
 E_STORY_SYNTHESIS_UNBACKED = "E_STORY_SYNTHESIS_UNBACKED"
@@ -51,8 +54,44 @@ def _text(value):
     return type(value) is str and bool(value.strip())
 
 
+def _clone_value(value):
+    kind = type(value)
+    if kind in (str, int, bool, float) or value is None: return value
+    if kind is dict: return {k: _clone_value(v) for k, v in value.items()}
+    if kind is list: return [_clone_value(item) for item in value]
+    return tuple(_clone_value(item) for item in value) if kind is tuple else deepcopy(value)
+
+
+def _clone_story(story):
+    if story is None: return None
+    out, body, kind = _DCOPY(story), story["body"], story["archetype"]
+    if kind == "digest_list": out["body"] = {"items": list(map(_DCOPY, body["items"]))}
+    elif kind in ("live_progress", "source_quote_in_place", "verify_check"): out["body"] = _DCOPY(body)
+    elif kind == "evidence_converge_eureka":
+        out["body"] = {"finding_ref": body["finding_ref"], "sources": list(map(_DCOPY, body["sources"]))}
+    else: out["body"] = _clone_value(body)
+    for field in ("synthesis_links", "helpers"):
+        if field in out: out[field] = list(map(_DCOPY, out[field]))
+    return out
+
+
+def _project_story(sid, story, pins, resolved, read):
+    out = _clone_story(story)
+    if sid in pins: out["pinned"] = pins[sid]
+    if sid in resolved: out["ring_state"] = "seen"
+    if sid in read:
+        out["read"] = True
+        if out["ring_state"] == "unseen": out["ring_state"] = "seen"
+    return out
+
+
 def decision_refs(story):
     return story.get("blocking_decision_ref"), story["body"].get("effect_card_ref")
+
+
+def banner_identity(banner: dict) -> str:
+    sid = banner.get("story_id")
+    return sid if _text(sid) else banner["id"]
 
 
 def _open_decision(story):
@@ -162,7 +201,9 @@ def _check_options(story, body):
             raise AgentStoryError(E_EFFECT_CARD_NARRATION_FORGED, "card digest mismatch")
 
     _require(type(options) is not str, "card digest mismatch", E_EFFECT_CARD_NARRATION_FORGED)
-    _require(_shape(body, "effect_card_ref options", "gate narration") and type(body.get("gate", {})) is dict
+    gate = body.get("gate", {})
+    _require(_shape(body, "effect_card_ref options", "gate narration") and type(gate) is dict
+             and ("kind" not in gate or gate["kind"] is None or _text(gate["kind"]))
              and _text(body["effect_card_ref"]), "invalid decision options", E_CARD_UNSOURCED_FIELD)
     try:
         validate_gain_cost_options(options)
@@ -259,7 +300,9 @@ def validate_story(story: dict, *, convergence_records=None, project_events=None
     try:
         _require(type(story) is dict, "invalid story")
         _check_payload(story)
-        story = deepcopy(story)
+        story = _clone_value(story)
+        _require(len(json.dumps(story, sort_keys=True, separators=(",", ":")).encode("utf-8")) <= MAX_STORY_BYTES,
+                 "story exceeds size limit")
         for field, pattern in (("id", r"st_[0-9a-f]{16}"), ("project_id", r"[a-z0-9_.-]{1,64}"),
                                ("author_principal", r"agent:[a-z0-9][a-z0-9._-]{0,63}")):
             _require(_text(story.get(field)) and re.fullmatch(pattern, story[field]), field)
@@ -293,29 +336,48 @@ def validate_story(story: dict, *, convergence_records=None, project_events=None
 class AgentStoryFeed(PlaneBSource):
     error = AgentStoryError
 
-    def __init__(self, blackboard=None, *, on_plane_b=None):
+    def __init__(self, blackboard=None, *, on_plane_b=None, max_open_decisions_per_author: int | None = None):
         super().__init__(on_plane_b=on_plane_b)
         self._published, self._pins, self._resolved, self._read = {}, {}, set(), set()
+        self._resolved_history = OrderedDict()
+        self._max_open_per_author = max_open_decisions_per_author
         self._owns_blackboard = blackboard is None
         self.blackboard = [] if blackboard is None else blackboard
         self.bookmarks, self._bookmark_order, self.user_replies = set(), deque(), []
 
     @property
-    @locked
     def stories(self):
-        return [self._copy(sid) for sid in self._published]
+        with self._lock:
+            entries = tuple(self._published.items())
+            pins = self._pins.copy()
+            resolved = self._resolved.copy()
+            read = self._read.copy()
+        return [_project_story(sid, story, pins, resolved, read) for sid, story in entries]
 
     def _copy(self, sid):
-        story = deepcopy(self._published.get(sid))
-        if sid in self._pins:
-            story["pinned"] = self._pins[sid]
-        if sid in self._resolved:
-            story["ring_state"] = "seen"
-        if sid in self._read:
-            story["read"] = True
-            if story["ring_state"] == "unseen":
-                story["ring_state"] = "seen"
-        return story
+        story = self._published.get(sid)
+        if story is None:
+            return None
+        return _project_story(sid, story, self._pins, self._resolved, self._read)
+
+    @locked
+    def resolved_ids(self) -> frozenset[str]:
+        return frozenset(self._resolved) | frozenset(self._resolved_history)
+
+    @locked
+    def card_gate_for(self, card_ref: str) -> str | None:
+        if not _text(card_ref): return None
+        found = set()
+        for story in self._published.values():
+            body = story.get("body")
+            if card_ref in decision_refs(story) and type(body) is dict:
+                gate = body.get("gate")
+                for raw in (gate.get("kind") if type(gate) is dict else gate, body.get("gate_kind")):
+                    if type(raw) is str and raw.strip():
+                        norm = raw.strip().lower()
+                        if norm in ("security", "merge"): return norm
+                        found.add(norm)
+        return next(iter(found)) if len(found) == 1 else None
 
     @locked
     def get(self, sid):
@@ -337,20 +399,30 @@ class AgentStoryFeed(PlaneBSource):
 
     @locked
     def pin(self, sid, pinned):
+        if type(pinned) is not bool:
+            self._refuse(E_STORY_STATE_UNBOUND, "invalid pin state")
         if sid not in self._published:
             return False
         self._pins[sid] = pinned
         return True
 
     @locked
-    def resolve_decision(self, sid=None, *, decision_ref=None):
+    def resolve_decision_ids(self, sid=None, *, decision_ref=None) -> tuple[str, ...]:
         matches = {k for k, s in self._published.items() if s["ring_state"] == "needs_you"
                    and (k == sid or decision_ref is not None and decision_ref in decision_refs(s))}
-        new = matches - self._resolved
+        new = sorted(matches - self._resolved)
         self._resolved.update(new)
-        return bool(new)
+        for resolved_sid in new:
+            self._resolved_history[resolved_sid] = True
+            self._resolved_history.move_to_end(resolved_sid)
+            while len(self._resolved_history) > 1024:
+                self._resolved_history.popitem(last=False)
+        return tuple(new)
 
-    def publish(self, story, *, downgrade_on_unbound=False, **ctx):
+    def resolve_decision(self, sid=None, *, decision_ref=None):
+        return bool(self.resolve_decision_ids(sid, decision_ref=decision_ref))
+
+    def publish(self, story, *, downgrade_on_unbound=False, max_open_per_author: int | None = None, **ctx):
         callback = ctx.pop("on_plane_b", None)
 
         def report(event):
@@ -365,6 +437,7 @@ class AgentStoryFeed(PlaneBSource):
                 raise
             validated = validate_story(exc.downgraded_story, on_plane_b=report, **ctx)
         sid = validated["id"]
+        author_cap = self._max_open_per_author if max_open_per_author is None else max_open_per_author
         with self._lock:
             prior = self._published.get(sid)
             if prior is not None:
@@ -373,19 +446,32 @@ class AgentStoryFeed(PlaneBSource):
                     return self._copy(sid)
                 detail = "story id conflict"
             else:
-                if len(self._published) >= 512:
-                    oldest = next((k for k, s in self._published.items()
-                                   if (s["ring_state"] != "needs_you" or k in self._resolved)
-                                   and not self._pins.get(k, s.get("pinned"))), None)
-                    if oldest is not None:
-                        del self._published[oldest]
-                        self._pins.pop(oldest, None)
-                        self._resolved.discard(oldest)
-                        self._read.discard(oldest)
-                if len(self._published) < 512:
-                    self._published[sid] = validated
-                    return deepcopy(validated)
-                detail = "open decision capacity reached"
+                if author_cap is not None and validated["ring_state"] == "needs_you":
+                    author = validated["author_principal"]
+                    open_by_author = sum(
+                        1 for k, s in self._published.items()
+                        if s["author_principal"] == author and s["ring_state"] == "needs_you" and k not in self._resolved
+                    )
+                    if open_by_author >= author_cap:
+                        detail = "author open decision capacity reached"
+                    else:
+                        detail = None
+                else:
+                    detail = None
+                if detail is None:
+                    if len(self._published) >= 512:
+                        oldest = next((k for k, s in self._published.items()
+                                       if (s["ring_state"] != "needs_you" or k in self._resolved)
+                                       and not self._pins.get(k, s.get("pinned"))), None)
+                        if oldest is not None:
+                            del self._published[oldest]
+                            self._pins.pop(oldest, None)
+                            self._resolved.discard(oldest)
+                            self._read.discard(oldest)
+                    if len(self._published) < 512:
+                        self._published[sid] = validated
+                        return _clone_story(validated)
+                    detail = "open decision capacity reached"
         report(dict(code=E_STORY_STATE_UNBOUND, detail=detail))
         raise AgentStoryError(E_STORY_STATE_UNBOUND, detail)
 
@@ -436,8 +522,9 @@ class QuietWindowScheduler(PlaneBSource):
     capacity = 2
     refill_per_hr = 6.0
 
-    def __init__(self, *, on_plane_b=None):
+    def __init__(self, *, on_plane_b=None, clock=None):
         super().__init__(on_plane_b=on_plane_b)
+        self._clock = clock
         self.tokens, self._last_s, self._serial = self.capacity, None, 0
         self._queue, self._digests, self.shown = OrderedDict(), OrderedDict(), OrderedDict()
         self.header_needs_you = []
@@ -445,12 +532,24 @@ class QuietWindowScheduler(PlaneBSource):
     @property
     @locked
     def queue(self):
-        return deepcopy(list(self._queue.values()))
+        return [_clone_value(item) for item in self._queue.values()]
 
     @property
     @locked
     def digest_stories(self):
-        return deepcopy(list(self._digests.values()))
+        return [_clone_value(item) for item in self._digests.values()]
+
+    @locked
+    def header_needs_you_snapshot(self):
+        return [_clone_value(item) for item in self.header_needs_you]
+
+    @locked
+    def retire_header(self, item_id: str | None) -> bool:
+        if not _text(item_id):
+            return False
+        before = len(self.header_needs_you)
+        self.header_needs_you = [item for item in self.header_needs_you if banner_identity(item) != item_id]
+        return len(self.header_needs_you) < before
 
     @staticmethod
     def _store(index, key, item, limit=256):
@@ -464,11 +563,20 @@ class QuietWindowScheduler(PlaneBSource):
                                                  "inspecting_card", "scrolled_in_diff"))
 
     def _available(self, now_s, ui_state):
-        if (type(ui_state) is not dict or type(now_s) not in (int, float) or not -math.inf < now_s < math.inf
+        ceiling = MAX_TIME_S
+        if self._clock is not None:
+            current = self._clock()
+            if type(current) not in (int, float) or not 0 <= current <= MAX_TIME_S:
+                self._refuse(E_BANNER_QUIET_WINDOW, "invalid scheduling sample")
+            if now_s is None:
+                now_s = current
+            ceiling = current
+        if (type(ui_state) is not dict or type(now_s) not in (int, float)
+                or not 0 <= now_s <= ceiling
                 or self._last_s is not None and now_s < self._last_s):
             self._refuse(E_BANNER_QUIET_WINDOW, "invalid scheduling sample")
         elapsed = 0 if self._last_s is None else now_s - self._last_s
-        return min(self.capacity, self.tokens + elapsed * self.refill_per_hr / 3600)
+        return now_s, min(self.capacity, self.tokens + elapsed * self.refill_per_hr / 3600)
 
     def _show(self, item, now_s, available):
         self.tokens, self._last_s = available - 1, now_s
@@ -477,10 +585,17 @@ class QuietWindowScheduler(PlaneBSource):
         return deepcopy(item)
 
     @locked
-    def enqueue(self, banner: dict, *, ui_state: dict, now_s: float) -> dict:
-        available = self._available(now_s, ui_state)
+    def enqueue(self, banner: dict, *, ui_state: dict, now_s: float | None = None) -> dict:
+        now_s, available = self._available(now_s, ui_state)
         if type(banner) is not dict or "project_id" in banner and not _text(banner["project_id"]):
             self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner")
+        try:
+            json.dumps(banner, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner")
+        for opt in ("story_id", "banner_id"):
+            if opt in banner and banner[opt] is not None and not _text(banner[opt]):
+                self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner id")
         key = banner.get("id", banner.get("banner_id", banner.get("story_id")))
         if key is None:
             # A blocking update can precede creation of its story.
@@ -531,8 +646,8 @@ class QuietWindowScheduler(PlaneBSource):
         return self._transition(banner_id, "DISMISSED")
 
     @locked
-    def flush(self, ui_state, now_s):
-        available = self._available(now_s, ui_state)
+    def flush(self, ui_state, now_s=None):
+        now_s, available = self._available(now_s, ui_state)
         promoted = []
         if not self.is_busy(ui_state):
             while self._queue and available >= 1:

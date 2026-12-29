@@ -114,7 +114,9 @@ On Windows the default state input is `%LOCALAPPDATA%\Recursion\state`.
 The runtime appends `\Recursion` unless the last component already equals
 `Recursion` (case-insensitive). This also applies to a custom state directory.
 Use the reported `state_dir` and `runtime_dir`. Windows `recursion-control`
-can show help and version, but cannot connect to `loopback_auth`.
+supports `--help` and `--version` but cannot connect to `loopback_auth`, so
+use the authenticated `/workspace` check in the [demo walkthrough](BETA-DEMO-WALKTHROUGH.md)
+to verify the Windows local runtime.
 
 On Linux and macOS, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` take precedence
 when set. Without `XDG_RUNTIME_DIR`, Linux uses a per-user directory under the

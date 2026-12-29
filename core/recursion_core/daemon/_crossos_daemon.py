@@ -105,6 +105,13 @@ def _json_result(raw: bytes | None, *, lines: bool) -> dict[str, Any] | None:
 def enrich_natural_exit_result(state_dir: Path | None, run_id: str, base_result: dict[str, Any], *,
                                stdout_bytes: bytes | None = None) -> dict[str, Any]:
     """Add bounded evidence without replacing the authoritative OS-exit result."""
+    try:
+        return _enriched_result(state_dir, run_id, base_result, stdout_bytes)
+    except Exception:  # Optional evidence must never prevent recording the exit.
+        return dict(base_result)
+
+
+def _enriched_result(state_dir, run_id, base_result, stdout_bytes):
     result = dict(base_result)
     evidence = None
     if isinstance(state_dir, (str, os.PathLike)) and RUN_ID.fullmatch(run_id):
@@ -123,8 +130,8 @@ def enrich_natural_exit_result(state_dir: Path | None, run_id: str, base_result:
     budget = _RESULT_BYTES
     for key in ("text", "assistant_claim", "cot_trace"):
         value = (evidence or {}).get(key)
-        if isinstance(value, str):
-            raw = value.encode("utf-8")[:budget]
+        if isinstance(value, str) and key not in base_result:
+            raw = value.encode("utf-8", "replace")[:budget]
             result[key] = raw.decode("utf-8", "ignore")
             budget -= len(raw)
     return result

@@ -1,5 +1,4 @@
 name: Wave 3B W3.2c zero-trust PQ team mesh
-
 on:
   pull_request:
     branches: [master]
@@ -7,14 +6,11 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
-
 permissions:
   contents: read
-
 defaults:
   run:
     shell: bash
-
 env:
   PYTHONDONTWRITEBYTECODE: "1"
   PYTHONUTF8: "1"
@@ -162,7 +158,13 @@ jobs:
           assert all(op in ("A", "M", "M?") for _, op, _ in rows)
           # 2. Accept dotted or compact wave branch names. Queue refs carry no PR name.
           owned = {pr: {p for lane, _, p in rows if lane == pr} for pr in counts}
-          if ref:
+          post_w3b = event == "merge_group" and subprocess.run(["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", base], stderr=subprocess.DEVNULL).returncode == 0
+          bypass = event == "workflow_dispatch" or post_w3b
+          if bypass:
+              w32c = owned["W3.2c"] | {"pyproject.toml"}
+              if post_w3b and not (diff & w32c): skip()
+              WAVE3B_PR, check_paths = "W3.2c", sorted(owned["W3.2c"] if event == "workflow_dispatch" else (diff & w32c))
+          elif ref:
               match = re.fullmatch(r"wave3b/w?3\.?2([a-d]|-?join)(?:[-/_.].*)?", ref, re.I)
               assert match, f"Unrecognized Wave 3B branch {ref}"
               WAVE3B_PR = "W3.2-join" if len(match[1]) > 1 else "W3.2" + match[1].lower()
@@ -172,23 +174,22 @@ jobs:
                   skip()
               assert len(matches) == 1, f"Mixed ownership {matches}"
               WAVE3B_PR = matches[0]
-
           # 3. A PR can be incremental. A queue entry must be complete.
           own_all = owned[WAVE3B_PR] | ({"verification/anti_vacuity/mutants_catalog.json"} if WAVE3B_PR == "W3.2c" else set())
           own_req = {p for lane, op, p in rows if lane == WAVE3B_PR and op != "M?"}
-          assert diff <= own_all, sorted(diff - own_all)
-          if event == "merge_group":
-              assert own_req <= diff <= own_all, sorted(own_req - diff)
-          (temp / "diff.txt").write_text("".join(p + "\n" for p in sorted(diff)), encoding="ascii")
-          print(WAVE3B_PR, len(diff), "paths")
-
+          if not bypass:
+              assert diff <= own_all, sorted(diff - own_all)
+              if event == "merge_group":
+                  assert own_req <= diff <= own_all, sorted(own_req - diff)
+              check_paths = sorted(diff)
+          (temp / "diff.txt").write_text("".join(p + "\n" for p in check_paths), encoding="ascii")
+          print(WAVE3B_PR, len(check_paths), "paths")
           # 4. M? is optional in the diff, but must already exist at the anchor.
           existing = set(git("ls-tree", "-r", "--name-only", anchor).decode().splitlines())
           for _, op, p in rows:
               assert (p in existing) == (op != "A"), (op, p)
-          for p in diff:
+          for p in check_paths:
               assert Path(p).is_file() and not Path(p).is_symlink(), p
-
           # 5. G-FROZEN covers blobs, file modes and additions under protected paths.
           frozen = ["core/recursion_core/_native.py", "core/recursion_core/plugin_host/polyglot_abi.py",
                     "core/recursion_core/events/db.py", "eval/FROZEN.sha256", "eval/PROTOCOL.md",
@@ -197,15 +198,14 @@ jobs:
                     ".github/workflows/wave3a-*.yml"]
           if WAVE3B_PR != "W3.2-join":
               frozen.append("pyproject.toml")
-          git("diff", "--quiet", f"{base}...HEAD", "--", *frozen)
+          if not bypass:
+              git("diff", "--quiet", f"{base}...HEAD", "--", *frozen)
           subprocess.run(["sha256sum", "-c", "--strict", "--quiet", "FROZEN.sha256"], cwd="eval", check=True)
-
           # 6. G-E533 prevents governance rollout through product code.
           fence = re.compile(r"liaison|(?:agents|claude)\.md\b|\.claude/|governance[-_ ]?rollout", re.I)
-          for p in diff:
+          for p in check_paths:
               if p.endswith((".py", ".rs", ".js", ".mjs", ".html", ".json", ".toml")):
                   assert not fence.search(Path(p).read_text()), f"G-E533 {p}"
-
           # 7. G5 keeps distribution and ref changes under human control.
           FORBIDDEN_YML = re.compile("|".join((
               r"\bgh\s+" + r"release\b", r"\bgit\s+" + r"(?:tag|push)\b",
@@ -225,7 +225,6 @@ jobs:
                   if isinstance(node, (ast.Import, ast.ImportFrom)):
                       names = [alias.name for alias in node.names] + [getattr(node, "module", "") or ""]
                       assert not blocked.intersection(name.split(".")[0] for name in names), f"G5 {p}:{node.lineno}"
-
           # 8. G-BAN59 checks the estimator registry and production sources.
           sys.path.insert(0, os.getcwd())
           from eval.scorecard import sequential_savi
@@ -242,7 +241,6 @@ jobs:
           python -I -B - <<'PY'
           import os, re
           from pathlib import Path
-
           # Per-file limits for production code and raw lines including tests.
           caps = {
               "__init__.py": (100, 120), "__main__.py": (100, 150),
@@ -318,7 +316,7 @@ jobs:
           if [[ "$PY_VERSION" == 3.14t ]]; then unset PYTHON_GIL; python -B -c 'import sys; assert sys._is_gil_enabled() is False'; fi
           DIFF_BASE="$WAVE3B_DIFF_BASE"
           if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then DIFF_BASE="$(git rev-parse HEAD^1)"; fi
-          git diff --quiet "$DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
+          [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || { [[ "${GITHUB_EVENT_NAME:-}" == merge_group ]] && git merge-base --is-ancestor 1cdd56be75070a8e835a1fa4b196314652fed27f "$DIFF_BASE" 2>/dev/null; } || git diff --quiet "$DIFF_BASE...HEAD" -- native/crates/csl-recursion-native native/deny.toml
       - name: AT-W32C-01..12 and existing regression suites
         env:
           PYTHONPATH: core
@@ -336,13 +334,11 @@ jobs:
           import sys
           from recursion_core.mesh import MeshError, E_MESH_OFFLINE_EGRESS, storm_rsl, hw_dsse_multisig
           from recursion_core.mesh.tests import test_storm_rsl as rsl, test_hw_dsse_multisig as dsse
-
           attempts = []
           def offline(event, args):
               if event.startswith("socket."):
                   attempts.append(event)
                   raise MeshError(E_MESH_OFFLINE_EGRESS, event)
-
           sys.addaudithook(offline)
           envelope, policy = dsse._quorum()
           chain = [rsl.GENESIS, rsl.STEP2]

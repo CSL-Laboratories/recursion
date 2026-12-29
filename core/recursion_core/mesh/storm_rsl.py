@@ -5,13 +5,8 @@ format. An injected CAS client owns the authenticated etcd transaction.
 """
 from __future__ import annotations
 
-import hashlib
-import os
-import re
-import shutil
-import subprocess
-import threading
-import time
+import hashlib, math, os, posixpath, re, shutil, subprocess, threading, time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Never
@@ -101,20 +96,27 @@ def _genesis_digest(entry: RslEntry, sink) -> bytes:
     return digest
 
 
+def _rsl_step(prev: RslEntry, nxt: RslEntry, previous: bytes, sink) -> bytes:
+    try:
+        digest = rsl_entry_digest(nxt)
+    except ValueError:
+        _stale(sink, "invalid entry fields")
+    if prev.seq in (0, _U64_MAX) or nxt.seq != prev.seq + 1:
+        _stale(sink, "sequence discontinuity")
+    if nxt.epoch < prev.epoch:
+        _stale(sink, "epoch rollback")
+    if nxt.ref_name_hash != prev.ref_name_hash or nxt.prev_digest != previous:
+        _stale(sink, "ref or predecessor mismatch")
+    return digest
+
+
 def rsl_fence_check(prev: RslEntry, nxt: RslEntry, *, plane_b_sink=None) -> bytes:
     """Validate both wire entries and the monotonic link between them."""
     try:
         previous = rsl_entry_digest(prev)
-        digest = rsl_entry_digest(nxt)
     except ValueError:
         _stale(plane_b_sink, "invalid entry fields")
-    if prev.seq in (0, _U64_MAX) or nxt.seq != prev.seq + 1:
-        _stale(plane_b_sink, "sequence discontinuity")
-    if nxt.epoch < prev.epoch:
-        _stale(plane_b_sink, "epoch rollback")
-    if nxt.ref_name_hash != prev.ref_name_hash or nxt.prev_digest != previous:
-        _stale(plane_b_sink, "ref or predecessor mismatch")
-    return digest
+    return _rsl_step(prev, nxt, previous, plane_b_sink)
 
 
 def verify_rsl_chain_offline(
@@ -128,7 +130,7 @@ def verify_rsl_chain_offline(
     digest = _genesis_digest(first, plane_b_sink)
     prev = first
     for nxt in it:
-        digest = rsl_fence_check(prev, nxt, plane_b_sink=plane_b_sink)
+        digest = _rsl_step(prev, nxt, digest, plane_b_sink)
         prev = nxt
     return digest
 
@@ -188,6 +190,10 @@ def _merge_tree_result(result) -> str | None:
     return tree if _OID.fullmatch(tree) else None
 
 
+def _norm_path(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/")).lstrip("/") or "/"
+
+
 class StormCoordinator:
     """Report overlaps at write time and refuse conflicting merges before push."""
 
@@ -202,9 +208,10 @@ class StormCoordinator:
         self, contract: Mapping[str, object], *, now_ms: int | None = None, plane_b_sink=None,
     ) -> dict[str, object]:
         doc = validate_storm_contract(contract)
-        principal = doc["agent_principal"]
-        contract_id = doc["contract_id"]
-        paths, symbols = set(doc["paths"]), set(doc["symbols"])
+        if now_ms is not None and not (type(now_ms) is int or (type(now_ms) is float and math.isfinite(now_ms))):
+            raise ValueError("invalid now_ms")
+        principal, contract_id = doc["agent_principal"], doc["contract_id"]
+        paths, symbols = {_norm_path(p) for p in doc["paths"]}, set(doc["symbols"])
         hits, shared_paths, shared_symbols = set(), set(), set()
         with self._lock:
             now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
@@ -216,7 +223,7 @@ class StormCoordinator:
                     continue
                 if other["agent_principal"] == principal:
                     continue
-                common_paths = paths.intersection(other["paths"])
+                common_paths = paths.intersection(_norm_path(p) for p in other["paths"])
                 common_symbols = symbols.intersection(other["symbols"])
                 if common_paths or common_symbols:
                     hits.add(other["contract_id"])
@@ -280,7 +287,7 @@ class InMemoryEtcdCas:
     def compare_and_swap(self, ref_key: str, seen_rev: int, value: bytes,
                          expected_prev_value: bytes | None = None) -> int | bool:
         with self._lock:
-            if self.mtls_verified is not True or type(seen_rev) is not int:
+            if self.mtls_verified is not True or type(seen_rev) is not int or type(ref_key) is not str:
                 return False
             current = self._refs.get(ref_key)
             if current is None:
@@ -294,7 +301,7 @@ class InMemoryEtcdCas:
 
 
 def _ref_hash(ref_key: str) -> bytes:
-    if not isinstance(ref_key, str) or not ref_key:
+    if type(ref_key) is not str or not ref_key:
         _stale(None, "invalid ref key")
     try:
         return hashlib.sha256(ref_key.encode("utf-8")).digest()
@@ -307,11 +314,10 @@ class RslRefFence:
 
     def __init__(self, cas_store, rsl_entries: Sequence[RslEntry] | None = None, plane_b_sink=None,
                  ref_key: str | None = None):
-        self.cas_store = cas_store
-        self.plane_b_sink = plane_b_sink
-        self._lock = threading.Lock()
+        self.cas_store, self.plane_b_sink = cas_store, plane_b_sink
+        self._lock, self._in_flight = threading.Lock(), False
         self._rsl_entries: list[RslEntry] = [] if rsl_entries is None else list(rsl_entries)
-        self._bound_ref_key = ref_key
+        self._bound_ref_key, self._sink_errors = ref_key, deque(maxlen=64)
         if self._rsl_entries:
             verify_rsl_chain_offline(self._rsl_entries)
         if ref_key is not None:
@@ -324,23 +330,32 @@ class RslRefFence:
         with self._lock:
             return tuple(self._rsl_entries)
 
+    @property
+    def sink_errors(self) -> tuple[tuple[str, Exception], ...]:
+        with self._lock:
+            return tuple(self._sink_errors)
+
     def append_ref_update(
         self, ref_key: str, seen_rev: int, next_entry: RslEntry, *, mtls_verified: bool = True,
     ) -> tuple[int, bytes]:
         try:
             with self._lock:
+                if self._in_flight:
+                    _stale(None, "append in flight")
+                self._in_flight = True
+                bound, last = self._bound_ref_key, (self._rsl_entries[-1] if self._rsl_entries else None)
+            try:
                 if mtls_verified is not True or getattr(self.cas_store, "mtls_verified", True) is not True:
                     _stale(None, "unverified transport")
-                if type(seen_rev) is not int or seen_rev < 0:
-                    _stale(None, "invalid revision")
-                if self._bound_ref_key is not None and ref_key != self._bound_ref_key:
+                if type(seen_rev) is not int or seen_rev < 0 or type(ref_key) is not str:
+                    _stale(None, "invalid revision or ref")
+                if bound is not None and ref_key != bound:
                     _stale(None, "ref changed")
-                previous = None
-                if self._rsl_entries:
-                    previous = rsl_entry_digest(self._rsl_entries[-1])
-                    digest = rsl_fence_check(self._rsl_entries[-1], next_entry)
+                if last is not None:
+                    previous = rsl_entry_digest(last)
+                    digest = _rsl_step(last, next_entry, previous, None)
                 else:
-                    digest = _genesis_digest(next_entry, None)
+                    previous, digest = None, _genesis_digest(next_entry, None)
                 if _ref_hash(ref_key) != next_entry.ref_name_hash:
                     _stale(None, "wrong ref hash")
                 read = getattr(self.cas_store, "read", None)
@@ -352,12 +367,20 @@ class RslRefFence:
                     revision = seen_rev + 1
                 if type(revision) is not int or revision <= seen_rev:
                     _stale(None, "stale CAS revision")
-                self._bound_ref_key = ref_key
-                self._rsl_entries.append(next_entry)
+                with self._lock:
+                    self._bound_ref_key = ref_key
+                    self._rsl_entries.append(next_entry)
+            finally:
+                with self._lock:
+                    self._in_flight = False
         except MeshError as exc:
             _emit(self.plane_b_sink, "rsl_append", exc.code)
             raise
-        _emit(self.plane_b_sink, "rsl_append", seq=next_entry.seq, revision=revision, digest=digest.hex())
+        try:
+            _emit(self.plane_b_sink, "rsl_append", seq=next_entry.seq, revision=revision, digest=digest.hex())
+        except Exception as exc:
+            with self._lock:
+                self._sink_errors.append(("rsl_append", exc))
         return revision, digest
 
 
@@ -371,7 +394,7 @@ class ActionCacheStore:
         self._lock = threading.Lock()
 
     def put(self, key: str, value: bytes, *, caller_ref: str, plane_b_sink=None) -> None:
-        if caller_ref != self.TRUSTED_WRITER_REF:
+        if type(caller_ref) is not str or caller_ref != self.TRUSTED_WRITER_REF:
             _emit(plane_b_sink, "action_cache_put", E_CACHE_POISON_REFUSED)
             raise MeshError(E_CACHE_POISON_REFUSED, "untrusted cache writer")
         if type(value) is not bytes:

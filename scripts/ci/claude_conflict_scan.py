@@ -28,7 +28,7 @@ SKIP_LABEL = "needs-decision"
 # Human pause shared with claude.yml (CSL-365): never select a paused PR.
 PAUSE_LABELS = frozenset({"claude:pause", "hold"})
 MAX_PRS = 3
-MAX_PAGES = 10
+MAX_PAGES = 100
 MERGEABLE_ATTEMPTS = 4
 MERGEABLE_BUDGET_SECONDS = 120.0
 MAX_RETRY_REQUESTS = 100
@@ -146,22 +146,98 @@ def _gh_json(path: str) -> Any:
     return json.loads(raw)
 
 
-def list_open_prs(repository: str, get: Callable[[str], Any] | None = None) -> list[dict[str, Any]]:
-    """All open PR listing entries, following pagination (bounded by MAX_PAGES x 100)."""
+def _list_open_prs_status(
+    repository: str,
+    get: Callable[[str], Any] | None = None,
+    *,
+    max_pages: int | None = None,
+    strict: bool = False,
+) -> tuple[list[dict[str, Any]], bool, str]:
+    """Return ``(entries, incomplete, reason)`` up to ``max_pages`` x 100.
+
+    Preserves every observed ``(number, state, base_ref)`` representation so
+    stacked-branch protection never loses a retargeted PR's base across
+    overlapping pages. Marks any non-list listing response (including page 1)
+    incomplete; in strict mode also rejects malformed entries and invalid PR
+    numbers before any detail request.
+    """
+    limit = MAX_PAGES if max_pages is None else max_pages
+    if type(limit) is not int or limit < 1:
+        raise ValueError("max_pages must be positive")
     get = get or _gh_json
     entries: list[dict[str, Any]] = []
-    for page in range(1, MAX_PAGES + 1):
+    seen_keys: set[tuple[int, str, str]] = set()
+    for page in range(1, limit + 1):
         listing = get(f"repos/{repository}/pulls?state=open&per_page=100&page={page}")
-        if not isinstance(listing, list) or not listing:
-            break
-        entries.extend(p for p in listing if isinstance(p, dict))
+        if not isinstance(listing, list):
+            return entries, True, f"invalid open PR listing response on page {page}"
+        if not listing:
+            return entries, False, ""
+        for pr in listing:
+            if not isinstance(pr, dict):
+                if strict:
+                    raise ValueError(f"invalid open PR entry on page {page}")
+                continue
+            num = pr.get("number")
+            if type(num) is int and num > 0:
+                base_obj = pr.get("base")
+                raw_ref = base_obj.get("ref") if isinstance(base_obj, dict) else None
+                if strict:
+                    if not isinstance(base_obj, dict) or not isinstance(raw_ref, str) or not raw_ref.strip():
+                        raise ValueError(f"invalid open PR entry on page {page}")
+                    base_ref = raw_ref
+                else:
+                    base_ref = str(raw_ref or "") if isinstance(base_obj, dict) else ""
+                key = (num, str(pr.get("state") or "open"), base_ref)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            elif strict:
+                raise ValueError(f"invalid open PR number on page {page}")
+            entries.append(pr)
         if len(listing) < 100:
-            break
+            return entries, False, ""
+    extra = get(f"repos/{repository}/pulls?state=open&per_page=100&page={limit + 1}")
+    if not isinstance(extra, list):
+        return entries, True, f"invalid open PR listing response on page {limit + 1}"
+    if extra:
+        return entries, True, f"open PR listing incomplete at {limit}-page safety limit"
+    return entries, False, ""
+
+
+def list_open_prs_checked(
+    repository: str,
+    get: Callable[[str], Any] | None = None,
+    *,
+    max_pages: int | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(open PR listing entries, incomplete)`` up to ``max_pages`` x 100."""
+    entries, incomplete, _reason = _list_open_prs_status(repository, get, max_pages=max_pages)
+    return entries, incomplete
+
+
+def list_open_prs(
+    repository: str,
+    get: Callable[[str], Any] | None = None,
+    *,
+    max_pages: int | None = None,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
+    """All open PR listing entries, following pagination up to ``max_pages`` x 100."""
+    entries, incomplete, reason = _list_open_prs_status(repository, get, max_pages=max_pages, strict=strict)
+    if strict and incomplete:
+        raise ValueError(reason or "incomplete open PR listing")
     return entries
 
 
-def list_open_numbers(repository: str, get: Callable[[str], Any] | None = None) -> list[str]:
-    return [str(p.get("number")) for p in list_open_prs(repository, get)]
+def list_open_numbers(
+    repository: str,
+    get: Callable[[str], Any] | None = None,
+    *,
+    max_pages: int | None = None,
+    strict: bool = False,
+) -> list[str]:
+    return list(dict.fromkeys(str(p.get("number")) for p in list_open_prs(repository, get, max_pages=max_pages, strict=strict)))
 
 
 def rotate_window(numbers: list[str], epoch: float, size: int = MAX_DETAIL_PRS) -> list[str]:
@@ -179,6 +255,9 @@ def fetch_prs(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     now: Callable[[], float] = time.time,
+    *,
+    max_pages: int | None = None,
+    strict: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Return (PR details, bases of all open PRs).
 
@@ -192,9 +271,10 @@ def fetch_prs(
     skipped.
     """
     get = get or _gh_json
-    listing = list_open_prs(repository, get)
+    listing = list_open_prs(repository, get, max_pages=max_pages, strict=strict)
     bases = open_bases(listing)
-    numbers = [only] if only else rotate_window([str(p.get("number")) for p in listing], now())
+    unique_numbers = list(dict.fromkeys(str(p.get("number")) for p in listing))
+    numbers = [only] if only else rotate_window(unique_numbers, now())
     deadline = clock() + MERGEABLE_BUDGET_SECONDS
     retries = 0
     details: list[dict[str, Any]] = []
@@ -290,7 +370,7 @@ def main() -> int:
         if fixer_busy(repository, os.environ.get("GITHUB_RUN_ID", "")):
             emit([], ["conflict-scan: skip=fixer-busy (an event-driven Claude run is active; next scan retries)"])
             return 0
-        prs, bases = fetch_prs(repository, only)
+        prs, bases = fetch_prs(repository, only, strict=True)
     except (OSError, ValueError, subprocess.CalledProcessError):
         emit([], ["conflict-scan: fetch-failed"])
         return 0

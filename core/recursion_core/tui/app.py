@@ -23,6 +23,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 
 from recursion_core.tui import protocol as p
 from recursion_core.tui import sessions as s
@@ -44,8 +45,8 @@ PARTIAL_CAP = 8192  # unfinished line with no newline; older cells are marked, n
 RUN_ROWS = 5
 HELP_ROWS = 3  # entries the open keys show at least; they take rows from the run list for them
 CONDITION_ROWS = 4
-_TRUNCATED = "⟦truncated⟧"
-_CURSOR = "▏"  # where the command line's cursor is, drawn only when it is not at the end
+_TRUNCATED = "\u27e6truncated\u27e7"
+_CURSOR = "\u258f"  # where the command line's cursor is, drawn only when it is not at the end
 SESSION_LIST = object()  # ``TuiApp.pane`` when the output pane shows the session list (review 1 of #405, Sol R1)
 _ERRORS_KEPT = 1000  # error lines a session keeps; older ones leave the list, the numbering goes on
 _OUTPUTS_KEPT = 64   # runs whose output a session keeps; the oldest one not attached leaves first
@@ -275,6 +276,7 @@ class TuiApp:
         self.keymap = (keymap or Keymap.default()).for_client()  # its own pending sequence (review 1 of #404)
         self.dispatch: Dispatch = dispatch or self._inline
         self.color = color_enabled(environ or {})
+        self._lock = threading.RLock()  # serialize state changes, resize, frame and close
         self.width = self.height = 0
         self.resize(width, height)
         self.stale_after_s = stale_after_s
@@ -317,11 +319,9 @@ class TuiApp:
         self.closing = False  # True while quit waits up to close_stop_wait_ms for in-flight Stop answers
         self._close_deadline: float | None = None
         self._in_flight_stops: list[object] = []  # run_ids of run.stop requests awaiting an answer
+        self._list_seq = 0
+        self._confirmed_stops: dict[str, tuple[int, object]] = {}  # last pre-confirmation list/status sequence, reason
         self.close_warning: str | None = None  # set by close() if any Stop was still unconfirmed
-        # Held while the app's state changes, by frame() (review 2 of #404, DeepSeek L5) and by close(); never
-        # while reading a caller's answer or logging engine output, so close() cannot wait on a stalled thread
-        # (reviews of a1f16a20, C4).
-        self._lock = threading.RLock()
         self._state = "live"
         self.skipped_events = 0  # engine output events a Loop dropped from its presentation queue
         self.outputs: dict[str, _Output] = {}
@@ -410,9 +410,7 @@ class TuiApp:
                 self._in_flight_stops.pop(0)
 
     def close(self) -> None:
-        """Closing sends nothing. After it the app takes no key, answer or output: nothing is logged,
-        sent or changed, so a thread that is still busy cannot add to the log or send a request. If
-        any ``run.stop`` request is still in flight, the close line names it honestly as unconfirmed."""
+        """Seal the log, naming any unconfirmed Stops. No further input or answers are accepted."""
 
         with self._lock:  # a state change already under way finishes first; none starts after this
             if self.closed:
@@ -429,12 +427,7 @@ class TuiApp:
             self._emit("close", "operator", text)
 
     def request_close(self, *, now: float | None = None) -> None:
-        """Handle an operator quit (``q``, ``quit``, ``app.quit``).
-
-        When no ``run.stop`` is in flight, when ``close_stop_wait_ms == 0``, or on a second quit while
-        already waiting, closes immediately. Otherwise waits up to ``close_stop_wait_ms`` for in-flight
-        Stop answers to arrive before sealing ``close()``.
-        """
+        """Wait up to ``close_stop_wait_ms`` for in-flight Stops. A second quit closes immediately."""
 
         with self._lock:
             if self.closed:
@@ -483,15 +476,19 @@ class TuiApp:
                 self._error(f"refused locally: start while watch_only ({self._stale_text()}); refresh first")
                 return
             self.in_flight[method] += 1
+            done = self.on_answer
             if method == "run.stop":
                 self._in_flight_stops.append(params.get("run_id"))
+            elif method in ("run.list", "run.status"):
+                self._list_seq += 1
+                done = partial(done, list_seq=self._list_seq)
             self._emit("request", "operator", f"request {method} {_fmt(params)}".rstrip())
-            self.dispatch(method, params, self.on_answer)
+            self.dispatch(method, params, done)
 
     def _inline(self, method: str, params: dict, done: Callable[[str, dict, dict], None]) -> None:
         done(method, params, call_api(self._api, method, params))
 
-    def on_answer(self, method: str, params: dict, answer: dict) -> None:
+    def on_answer(self, method: str, params: dict, answer: dict, *, list_seq: int | None = None) -> None:
         if not isinstance(answer, Mapping):  # as call_api says of it (review 2 of #405, DeepSeek L1)
             answer = {"code": p.UNAVAILABLE, "detail": "answer_not_object"}
         try:
@@ -507,31 +504,36 @@ class TuiApp:
             if self.closed:  # the TUI ended while the answer was read: it changes nothing
                 return
             try:
-                self._apply_answer(method, params, answer, code, kept)
+                self._apply_answer(method, params, answer, code, kept, list_seq)
             except Exception as exc:  # noqa: BLE001 - one answer that cannot be read must not end the loop
-                # A Loop runs this on its only thread, and raw mode turns Ctrl-C into a key: a raise here would
-                # leave a terminal no key can reach (review 1 of #405, DeepSeek H1). Said, and not taken.
                 self._error(f"the answer to {method} could not be read ({type(exc).__name__}); it was not taken")
+            if method in ("run.list", "run.status") and not (self.in_flight["run.list"] or self.in_flight["run.status"]):
+                self._confirmed_stops.clear()
             if self.closing and not self._in_flight_stops:
                 self.close()
 
-    def _apply_answer(self, method: str, params: dict, answer: dict, code, kept: dict | None = None) -> None:
+    def _overlay_stop(self, run: dict, list_seq: int | None) -> dict:
+        if (list_seq is not None and isinstance(run.get("run_id"), str)
+                and (stop := self._confirmed_stops.get(run["run_id"])) and list_seq <= stop[0]):
+            return {**run, "state": "stopped", "stop": {**(prev if isinstance(prev := run.get("stop"), dict) else {}), "reason": stop[1]}}
+        return run
+
+    def _apply_answer(self, method: str, params: dict, answer: dict, code, kept: dict, list_seq: int | None) -> None:
         self.in_flight[method] = max(0, self.in_flight[method] - 1)
         if method == "run.stop":
             self._clear_in_flight_stop(params.get("run_id"))
-        self.last, self.last_method = dict(answer) if kept is None else kept, method  # a plain copy (on_answer's)
-        # A Stop answer confirms only the run it was sent for (ADV2-11): one that names another run,
-        # or none, changes no run and is shown as a mismatch, never as this run's Stop.
+        self.last, self.last_method = kept, method
+        # A Stop answer confirms only the run it was sent for.
         mismatch = (method == "run.stop" and code in ("stopped", "pending")
                     and answer.get("run_id") != params.get("run_id"))
         if mismatch:
             pass
         elif method == "run.list":
             if code == "ok" and isinstance(answer.get("runs"), list):
-                self.runs = [r for r in answer["runs"] if isinstance(r, dict)]
+                self.runs = [self._overlay_stop(r, list_seq) for r in answer["runs"] if isinstance(r, dict)]
+                answer = self.last = {**kept, "runs": self.runs}
                 self.snapshot_at, self.refresh_failed = self._clock(), None
-                # A stale list stays stale until a later list is not. A status answer must not clear it
-                # (bot review 4503920848).
+                # Only a fresh list can clear a stale list.
                 self.list_stale = answer.get("stale") is True
                 ids = [str(r.get("run_id")) for r in self.runs]
                 if self.selected not in ids:
@@ -544,33 +546,33 @@ class TuiApp:
             if code == "ok":
                 self.status_refresh_failed = None
                 if isinstance(answer.get("run"), dict):
-                    self._merge(answer["run"])
+                    run = self._overlay_stop(answer["run"], list_seq)
+                    if run is not answer["run"]:
+                        answer = self.last = {**kept, "run": run}
+                    self._merge(run)
             elif code == p.UNAVAILABLE:
                 self.status_refresh_failed = f"run.status answered {field(code)}"
-        elif code == "ok" and isinstance(answer.get("run"), dict):
+        elif code in ("ok", "started") and isinstance(answer.get("run"), dict):
             self._merge(answer["run"])
         elif code in ("stopped", "pending") and isinstance(answer.get("run_id"), str):
             for run in self.runs:
                 if run.get("run_id") == answer["run_id"]:
                     run["state"] = "stopped" if code == "stopped" else "stop_pending"
                     run["stop"] = {**(run.get("stop") or {}), "reason": answer.get("reason")}
-        elif code == "started" and isinstance(answer.get("run"), dict):
-            self._merge(answer["run"])
         self._answer_keyed = p.keyed_conditions(answer)
         self.answer_conditions = [(label, text) for label, _, text in self._answer_keyed]
         self._uncertain.update({subject: text for label, subject, text in self._answer_keyed if label == p.UNCERTAIN})
-        # Only an attested stop clears it: the API lists the run as `stopped`, which the registry stores
-        # only with an attestation. A listed run with no stop record is not proof: a pending Stop whose
-        # write to the registry failed (recorded=false) leaves the run `running` with no stop (R2 finding
-        # 6). A later answer about another run, or a run absent from the list, does not clear it either.
+        # Only an attested stop clears uncertainty. A failed registry write can leave a run
+        # listed as running without a stop record, even after a pending Stop.
         attested = {f"run={r.get('run_id')}" for r in self.runs if r.get("state") == "stopped"}
         for subject in list(self._uncertain):
             if subject in attested:
                 del self._uncertain[subject]
-        # A stopped answer for a run that is not in this snapshot still confirms that Stop.
-        # The cleanup above keeps it when the run is absent (bot review 4504133355).
+        # Confirmation also counts for a run absent from this snapshot.
         if method == "run.stop" and code == "stopped" and not mismatch and isinstance(answer.get("run_id"), str):
             self._uncertain.pop(f"run={answer['run_id']}", None)
+            if self.in_flight.get("run.list") or self.in_flight.get("run.status"):
+                self._confirmed_stops[answer["run_id"]] = self._list_seq, answer.get("reason")
         labels = ",".join(sorted({label for label, _ in self.answer_conditions})) or "none"
         said = " ".join(x for x in (f"answer {method} status={field(code)}", self._answer_fields(answer)) if x)
         # The full line keeps the view state for the transcript; speech leaves it to the condition edges.
@@ -1001,7 +1003,7 @@ class TuiApp:
 
     # -- the output pager -------------------------------------------------------------------------
     def _pane_width(self) -> int:
-        return max(1, self.width - 2)  # the output pane's rows start with "│ "
+        return max(1, self.width - 2)  # leave room for the output pane prefix
 
     def _help_rows(self) -> list[str]:
         return [row for text in self.help_lines for row in wrap(text, self._pane_width())]
@@ -1220,9 +1222,7 @@ class TuiApp:
 
     # -- frame ----------------------------------------------------------------------------------
     def frame(self) -> list[Row]:
-        """One full-screen frame (``_frame``), made under the app's lock: engine output another thread hands
-        in meanwhile waits for it, so the lines it reads cannot change under it (review 2 of #404, DeepSeek
-        L5). It only reads and wraps; it calls nothing outside the app."""
+        """Render under the lock so neither the output nor the dimensions change mid-frame."""
 
         with self._lock:
             return self._frame()
@@ -1241,7 +1241,7 @@ class TuiApp:
         self.sync_conditions()
         w, h = self.width, self.height
 
-        def clip(text: str) -> str:  # a clipped row ends in "…"; the transcript has it all
+        def clip(text: str) -> str:  # clipped rows end in an ellipsis
             return _clip_row(text, w)
 
         def flow(text: str, style: str | None) -> list[tuple[str, str | None]]:
@@ -1333,8 +1333,6 @@ class TuiApp:
             if not lines:  # no row for an entry: name no range (review 2 of #404, Astra 2)
                 more = "; no room to show them here"
             rows.append((6, f"-- keys (Esc, q or ? closes{more}; the transcript has them too) --", None))
-            rows.extend((6, "│ " + line, None) for line in lines)
-            rows.extend((6, "│", None) for _ in range(rem - 1 - len(lines)))
         elif rem:
             self._out_rows = rem - 1
             out = self._pane_output()
@@ -1358,12 +1356,11 @@ class TuiApp:
                                                   if self.skipped_events else ""))
             rows.append((6, head + pager + " --", None))
             lines = out.tail(rem - 1, max(1, w - 2), self.scroll) if out else []
-            rows.extend((6, "│ " + line, None) for line in lines)
-            rows.extend((6, "│", None) for _ in range(rem - 1 - len(lines)))
-        # An empty "errors: none" row gives way before the prompt, and on a tie the prompt is kept, so a Stop
-        # confirmation or a typed command stays visible on a two-row terminal (bot review 4511540462).
-        # A real error outranks the condition rows: at two rows the frame keeps `error N:` and the prompt,
-        # and the condition text stays in the log (bot review 4517702948).
+        if rem:
+            rows.extend((6, "\u2502 " + line, None) for line in lines)
+            rows.extend((6, "\u2502", None) for _ in range(rem - 1 - len(lines)))
+        # On a two-row terminal keep the prompt and a real error ahead of conditions.
+        # An empty error row gives way first, and the prompt wins ties.
         rows += [(-1 if self.last_error else 2, self.error_row(), "error" if self.last_error else None),
                  (4, self.notice, None), (-2 if self.last_error else 1, self.prompt(), "prompt")]
         while len(rows) > h:  # a terminal shorter than the layout: drop the least needed row
@@ -1395,7 +1392,7 @@ class TuiApp:
             out.extend((text, style) for text, style, _ in shown)
             if k:
                 missing = len(by_label[label]) - sum(n for _, _, n in shown)
-                out.append((f"  … {missing} more not named here (terminal too small; --plain or a larger "
+                out.append((f"  \u2026 {missing} more not named here (terminal too small; --plain or a larger "
                             f"terminal names every one)", label))
         return out
 
@@ -1423,9 +1420,10 @@ class TuiApp:
         """Take the terminal's current size; True if it changed. No floor: the frame fits any size."""
 
         size = (max(int(width), 1), max(int(height), 1))
-        changed = size != (self.width, self.height)
-        self.width, self.height = size
-        return changed
+        with self._lock:
+            changed = size != (self.width, self.height)
+            self.width, self.height = size
+            return changed
 
     def status_row(self) -> str:
         if self.last is None:
@@ -1578,6 +1576,8 @@ class Loop:
             if item is None:
                 return
             method, params, done = item
+            if method != "run.stop" and (self._halt.is_set() or self.app.closed):
+                continue
             try:
                 answer = call_api(self._api, method, params)
             except BaseException as err:  # noqa: BLE001 - KeyboardInterrupt, SystemExit: an answer, so in_flight

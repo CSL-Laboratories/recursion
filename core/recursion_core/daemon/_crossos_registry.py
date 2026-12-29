@@ -137,40 +137,37 @@ def adopt_persisted_process(
             cur_boot = _proc.linux_boot_id()
             if cur_boot is not None and parsed_linux[0] != cur_boot:
                 return None, True  # Kernel boot_id changed: host rebooted, run is provably gone!
+        non_leader = tuple((m, c) for m, c in (member_pids or ())
+                           if type(m) is int and m > 0 and m != pid and isinstance(c, str) and c)
+
+        def adopted() -> TrackedRun:
+            return TrackedRun(run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
+                              adopted_posix=True, adopted_posix_members=non_leader, on_exit=on_exit)
+
         actual_ct = _proc.read_process_create_time(pid)
         if actual_ct == create_time:
             try:
                 actual_pgid: int | None = os.getpgid(pid)
             except OSError:
                 actual_pgid = None
-            if (
-                actual_pgid == pid
-                and (pgid is None or pgid == pid)
-                and (not hasattr(os, "getpgrp") or actual_pgid != os.getpgrp())
-            ):
-                return TrackedRun(
-                    run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
-                    adopted_posix=True, on_exit=on_exit,
-                ), False
+            if (actual_pgid == pid and (pgid is None or pgid == pid)
+                    and (not hasattr(os, "getpgrp") or actual_pgid != os.getpgrp())):
+                return adopted(), False
             if actual_pgid is not None:
                 return None, False
         # Leader gone (or exited between create_time and getpgid): check verified descendants or zombie leader.
         if (actual_ct is None or actual_ct == create_time) and (pgid is None or pgid == pid):
-            if (
-                _proc.linux_pgroup_has_verified_descendant(pid, create_time)
-                or (sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(pid, create_time))
+            members = non_leader or None
+            if _proc.linux_pgroup_has_verified_descendant(pid, create_time, member_pids=members):
+                return adopted(), False
+            if sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(
+                pid, create_time, member_pids=members
             ):
-                return TrackedRun(
-                    run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
-                    adopted_posix=True, on_exit=on_exit,
-                ), False
+                return adopted(), False
             if _proc.read_process_zombie_create_time(pid) == create_time:
                 try:
                     if os.getpgid(pid) == pid:
-                        return TrackedRun(
-                            run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
-                            adopted_posix=True, on_exit=on_exit,
-                        ), False
+                        return adopted(), False
                 except OSError:
                     pass
             try:

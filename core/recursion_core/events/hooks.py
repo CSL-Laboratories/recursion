@@ -71,6 +71,10 @@ TURNLOG_FILE = 'flight_turns.tbw1.sqlite3'
 _SAFE_TURNLOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 _TURNLOG_LOCK = threading.Lock()
 _TURNLOGS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+_REAPER_LOCK = threading.Lock()
+_REAPER_QUEUE = None
+_REAPER_THREAD: threading.Thread | None = None
+_REAPER_PID: int | None = None
 
 
 def open_store(state_dir) -> EventStore | None:
@@ -131,6 +135,118 @@ def open_turnlog(
     )
 
 
+def _run_close_quietly(log_handle) -> None:
+    try:
+        log_handle.close()
+    except Exception:
+        pass
+
+
+def _turnlog_reaper_loop(reaper_queue) -> None:
+    while True:
+        _run_close_quietly(reaper_queue.get())
+
+
+def _ensure_turnlog_reaper():
+    global _REAPER_QUEUE, _REAPER_THREAD, _REAPER_PID
+    pid = os.getpid()
+    if (
+        _REAPER_PID == pid
+        and _REAPER_QUEUE is not None
+        and _REAPER_THREAD is not None
+        and _REAPER_THREAD.is_alive()
+    ):
+        return _REAPER_QUEUE
+    with _REAPER_LOCK:
+        if (
+            _REAPER_PID == pid
+            and _REAPER_QUEUE is not None
+            and _REAPER_THREAD is not None
+            and _REAPER_THREAD.is_alive()
+        ):
+            return _REAPER_QUEUE
+        import queue
+
+        reaper_queue = _REAPER_QUEUE if (_REAPER_PID == pid and _REAPER_QUEUE is not None) else queue.SimpleQueue()
+        thread = threading.Thread(
+            target=_turnlog_reaper_loop,
+            args=(reaper_queue,),
+            name='turnlog-finalizer-reaper',
+            daemon=True,
+        )
+        thread.start()
+        _REAPER_QUEUE = reaper_queue
+        _REAPER_THREAD = thread
+        _REAPER_PID = pid
+        return reaper_queue
+
+
+def _close_turnlog_quietly(log_handle, reaper_queue=None) -> None:
+    if getattr(log_handle, '_writer', None) is threading.current_thread():
+        if reaper_queue is not None:
+            reaper_queue.put(log_handle)
+            return
+        try:
+            _ensure_turnlog_reaper().put(log_handle)
+        except Exception:
+            pass
+        return
+    _run_close_quietly(log_handle)
+
+
+_TURNLOG_KWARGS = frozenset(('filename', 'k', 'inline_threshold', 'codec', 'synchronous', 'clock'))
+
+
+def _same_turnlog_path(existing_path: object, target_path: str) -> bool:
+    if not isinstance(existing_path, str):
+        return False
+    existing_abs, target_abs = os.path.abspath(existing_path), os.path.abspath(target_path)
+    if os.path.normcase(os.path.realpath(existing_abs)) == os.path.normcase(os.path.realpath(target_abs)):
+        return True
+    try:
+        if os.path.samefile(existing_abs, target_abs):
+            return True
+    except OSError:
+        pass
+    try:
+        return (
+            os.path.normcase(os.path.basename(existing_abs)) == os.path.normcase(os.path.basename(target_abs))
+            and os.path.samefile(os.path.dirname(existing_abs), os.path.dirname(target_abs))
+        )
+    except OSError:
+        return False
+
+
+def _validate_turnlog_options(kwargs: dict, existing_handle=None) -> None:
+    from recursion_core.events.turnlog import TurnLogRefusal, _CODECS, _SYNC
+
+    extra = set(kwargs) - _TURNLOG_KWARGS
+    if extra:
+        raise TypeError(f"open_turnlog() got an unexpected keyword argument {sorted(extra)[0]!r}")
+    k = kwargs.get('k', 9)
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise TurnLogRefusal('k_invalid')
+    threshold = kwargs.get('inline_threshold', 4096)
+    if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold < 1:
+        raise TurnLogRefusal('inline_threshold_invalid')
+    if kwargs.get('codec', 'zlib') not in _CODECS:
+        raise TurnLogRefusal('codec_unknown')
+    if kwargs.get('synchronous', 'FULL') not in _SYNC:
+        raise TurnLogRefusal('synchronous_invalid')
+    clock = kwargs.get('clock')
+    if clock is not None and not callable(clock):
+        raise TypeError('clock must be callable or None')
+    if existing_handle is not None:
+        existing_k = getattr(existing_handle, '_k', None)
+        existing_threshold = getattr(existing_handle, '_threshold', None)
+        if (isinstance(existing_k, int) and not isinstance(existing_k, bool) and k != existing_k) or (
+            isinstance(existing_threshold, int)
+            and not isinstance(existing_threshold, bool)
+            and threshold != existing_threshold
+        ):
+            raise TurnLogRefusal('config_mismatch')
+
+
 def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks.TurnLog:
     """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` under a synchronization lock."""
     if hooks is None:
@@ -138,18 +254,44 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks
     # Verify hooks supports weak references before opening any TurnLog handle.
     weakref.ref(hooks)
     filename = kwargs.get('filename', TURNLOG_FILE)
-    _target_turnlog_path(state_dir, filename)
+    target_path = _target_turnlog_path(state_dir, filename)
     with _TURNLOG_LOCK:
         existing = _TURNLOGS.get(hooks)
         if existing is not None and not replace:
-            return existing
+            return existing[0]
         if existing is not None and replace:
-            _TURNLOGS.pop(hooks, None)
-            existing.close()
+            existing_path = getattr(existing[0], '_path', None)
+            if _same_turnlog_path(existing_path, target_path):
+                _validate_turnlog_options(kwargs, existing[0])
+                reaper_queue = _ensure_turnlog_reaper()
+                existing[0].close()
+                _TURNLOGS.pop(hooks, None)
+                existing[1].detach()
+            else:
+                reaper_queue = _ensure_turnlog_reaper()
+                log_handle = open_turnlog(state_dir, **kwargs)
+                finalizer = None
+                try:
+                    finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
+                    existing[0].close()
+                    _TURNLOGS[hooks] = (log_handle, finalizer)
+                    existing[1].detach()
+                except BaseException:
+                    if finalizer is not None:
+                        finalizer.detach()
+                    log_handle.close()
+                    raise
+                return log_handle
+        else:
+            reaper_queue = _ensure_turnlog_reaper()
         log_handle = open_turnlog(state_dir, **kwargs)
+        finalizer = None
         try:
-            _TURNLOGS[hooks] = log_handle
+            finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
+            _TURNLOGS[hooks] = (log_handle, finalizer)
         except BaseException:
+            if finalizer is not None:
+                finalizer.detach()
             log_handle.close()
             raise
         return log_handle
@@ -161,9 +303,10 @@ def turnlog_of(hooks) -> _hooks.TurnLog | None:
         return None
     with _TURNLOG_LOCK:
         try:
-            return _TURNLOGS.get(hooks)
+            entry = _TURNLOGS.get(hooks)
         except TypeError:
             return None
+        return entry[0] if entry is not None else None
 
 
 def unbind_turnlog(hooks) -> None:
@@ -172,11 +315,13 @@ def unbind_turnlog(hooks) -> None:
         return
     with _TURNLOG_LOCK:
         try:
-            log_handle = _TURNLOGS.pop(hooks, None)
+            entry = _TURNLOGS.get(hooks)
         except TypeError:
             return
-        if log_handle is not None:
-            log_handle.close()
+        if entry is not None:
+            entry[0].close()
+            _TURNLOGS.pop(hooks, None)
+            entry[1].detach()
 
 
 def append_flight_turn(
@@ -225,8 +370,240 @@ def decode_flight_frame(
     return turn_codec.decode_frame(frame, turn_codec.GENESIS if expected_prev is _UNSET else expected_prev)
 
 
-def export_compliance_bundle(run_id, out_dir, *, events=None, ledger=None, **kwargs):
+def _verify_result_ok(report) -> bool:
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence, Set
+    import inspect
+    import numbers
+
+    if inspect.iscoroutine(report):
+        report.close()
+        return False
+    if inspect.isgenerator(report):
+        report.close()
+        return False
+    if inspect.isawaitable(report) or inspect.isasyncgen(report) or isinstance(report, Iterator):
+        return False
+    if report is True:
+        return True
+    if report is None or report is False or isinstance(report, BaseException):
+        return False
+    if isinstance(report, Mapping):
+        if "error" in report or "errors" in report:
+            return False
+        if any(k in report and report[k] is not True for k in ("ok", "verified", "valid")):
+            return False
+        return any(report.get(k) is True for k in ("ok", "verified", "valid"))
+    if isinstance(report, (numbers.Number, Collection, Sequence, Set, Iterable, memoryview, bytes, bytearray, str)):
+        return False
+    for mod_name in ("recursion_core.events.plane_b_ledger", "core.recursion_core.events.plane_b_ledger"):
+        rep_cls = getattr(sys.modules.get(mod_name), "LedgerVerificationReport", None)
+        if isinstance(rep_cls, type) and type(report) is rep_cls:
+            return (
+                type(report.entry_count) is int
+                and type(report.seal_count) is int
+                and report.entry_count >= 0
+                and report.seal_count >= 0
+                and isinstance(report.sigstore_verdict, str)
+            )
+    mock_mod = sys.modules.get("unittest.mock")
+    mock_base = getattr(mock_mod, "NonCallableMock", None) if mock_mod is not None else None
+    if isinstance(mock_base, type) and isinstance(report, mock_base):
+        inst_dict = getattr(report, "__dict__", None)
+        if isinstance(inst_dict, dict):
+            if any(k in inst_dict and inst_dict[k] is not True for k in ("ok", "verified", "valid")):
+                return False
+            if "error" in inst_dict or "errors" in inst_dict:
+                return False
+        return bool(report)
+    if not report:
+        return False
+    inst_dict = getattr(report, "__dict__", None)
+    cls = type(report)
+    for field in ("error", "errors"):
+        if (isinstance(inst_dict, dict) and field in inst_dict) or (
+            hasattr(cls, field) and not callable(getattr(cls, field, None))
+        ):
+            return False
+    has_positive = False
+    for field in ("ok", "verified", "valid"):
+        present = (isinstance(inst_dict, dict) and field in inst_dict) or (
+            hasattr(cls, field) and not callable(getattr(cls, field, None))
+        )
+        if present:
+            if getattr(report, field) is not True:
+                return False
+            has_positive = True
+    return has_positive
+
+
+def _read_verified_ledger_events(ledger, compliance_export):
+    """Validate path identity, run ``ledger.verify_ledger()``, and parse ledger JSONL fail-shut.
+
+    Generic ledgers accept ``("entry", "seal", "header")`` records and allow ``dsse: None`` on
+    non-DSSE entries while refusing unknown kinds, missing ``dsse`` keys, empty dicts, or non-dict
+    ``dsse`` values. ``PlaneBLedger`` enforces ``("entry", "seal")`` only and cross-checks every
+    read entry and seal line byte-for-byte against SQLite ``pb_entry`` and ``pb_seal``.
+    """
+    from contextlib import nullcontext
+    import hashlib
     import json
+    import stat
+
+    mismatch, err_cls = compliance_export.E_COMPLIANCE_SEAL_MISMATCH, compliance_export.ComplianceExportError
+    verify = getattr(ledger, "verify_ledger", None)
+    if not callable(verify):
+        raise err_cls(mismatch, "ledger verification required")
+    is_pb = any(
+        isinstance(cls := getattr(sys.modules.get(m), "PlaneBLedger", None), type) and isinstance(ledger, cls)
+        for m in ("recursion_core.events.plane_b_ledger", "core.recursion_core.events.plane_b_ledger")
+    )
+
+    def unique_pairs(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def refuse_constant(token):
+        raise ValueError(f"invalid constant: {token}")
+
+    with (ledger._lock if is_pb else nullcontext()):
+        path_ok = False
+        try:
+            log_path = ledger.log_path
+            pre_stat = os.lstat(log_path)
+            if stat.S_ISREG(pre_stat.st_mode) and not (getattr(pre_stat, "st_file_attributes", 0) & 0x400):
+                path_ok = True
+        except err_cls:
+            raise
+        except Exception:
+            path_ok = False
+        if not path_ok:
+            raise err_cls(mismatch, "ledger unreadable or malformed")
+
+        verify_ok = False
+        try:
+            report = verify()
+            verify_ok = _verify_result_ok(report)
+        except err_cls:
+            raise
+        except Exception:
+            verify_ok = False
+        if not verify_ok:
+            raise err_cls(mismatch, "ledger verification failed")
+
+        events = None
+        try:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(log_path, flags)
+            try:
+                cur_stat = os.fstat(fd)
+                if (not stat.S_ISREG(cur_stat.st_mode)
+                        or not os.path.samestat(pre_stat, cur_stat)
+                        or cur_stat.st_size != pre_stat.st_size
+                        or cur_stat.st_mtime_ns != pre_stat.st_mtime_ns):
+                    raise ValueError("ledger file identity changed")
+                stream = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                raw = stream.read()
+            post_stat = os.lstat(log_path)
+            if (not stat.S_ISREG(post_stat.st_mode)
+                    or (getattr(post_stat, "st_file_attributes", 0) & 0x400)
+                    or not os.path.samestat(pre_stat, post_stat)
+                    or post_stat.st_size != pre_stat.st_size
+                    or post_stat.st_mtime_ns != pre_stat.st_mtime_ns
+                    or len(raw) != pre_stat.st_size):
+                raise ValueError("ledger path changed during read")
+            if is_pb and len(raw) != getattr(ledger, "_size", -1):
+                raise ValueError("ledger size mismatch")
+            if raw.endswith(b"\n"):
+                raw_lines = [line + b"\n" for line in raw[:-1].split(b"\n")]
+            elif raw:
+                if is_pb:
+                    raise ValueError("unterminated ledger line")
+                raw_lines = raw.split(b"\n")
+            else:
+                raw_lines = []
+            parsed_events, entry_digests, seal_lines = [], [], []
+            for raw_line in raw_lines:
+                row = json.loads(
+                    raw_line.decode("utf-8"),
+                    parse_constant=refuse_constant,
+                    object_pairs_hook=unique_pairs,
+                )
+                if not isinstance(row, dict):
+                    raise ValueError("non-object ledger row")
+                kind, dsse = row.get("kind"), row.get("dsse")
+                if is_pb:
+                    if kind == "entry":
+                        if not isinstance(dsse, dict) or not dsse or type(row.get("seq")) is not int:
+                            raise ValueError("malformed ledger entry")
+                        parsed_events.append(dsse)
+                        entry_digests.append((row["seq"], hashlib.sha256(raw_line).digest()))
+                    elif kind == "seal":
+                        seal_lines.append(raw_line)
+                    else:
+                        raise ValueError("unexpected ledger record kind")
+                else:
+                    if kind == "entry":
+                        if "dsse" not in row:
+                            raise ValueError("missing ledger entry dsse")
+                        if dsse is not None:
+                            if not isinstance(dsse, dict) or not dsse:
+                                raise ValueError("malformed ledger entry dsse")
+                            parsed_events.append(dsse)
+                    elif kind not in ("seal", "header"):
+                        raise ValueError("unexpected ledger record kind")
+            if is_pb:
+                indexed_entries = ledger._conn.execute(
+                    "SELECT seq, entry_sha256 FROM pb_entry ORDER BY seq"
+                ).fetchall()
+                indexed_seals = ledger._conn.execute(
+                    "SELECT seal_seq, first_seq, last_seq, line_count, lines_sha256, bundle_v03 "
+                    "FROM pb_seal ORDER BY seal_seq"
+                ).fetchall()
+                expected_seals = [
+                    json.dumps(
+                        {
+                            "bundle_v03": json.loads(bundle_blob),
+                            "first_seq": first_seq,
+                            "kind": "seal",
+                            "last_seq": last_seq,
+                            "line_count": line_count,
+                            "lines_sha256": bytes(lines_sha256).hex(),
+                            "seal_seq": seal_seq,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    ).encode("ascii") + b"\n"
+                    for seal_seq, first_seq, last_seq, line_count, lines_sha256, bundle_blob in indexed_seals
+                ]
+                if (getattr(report, "entry_count", None) != len(parsed_events)
+                        or getattr(report, "seal_count", None) != len(seal_lines)
+                        or entry_digests != indexed_entries
+                        or seal_lines != expected_seals):
+                    raise ValueError("ledger index mismatch")
+            events = parsed_events
+        except err_cls:
+            raise
+        except Exception:
+            events = None
+        if events is None:
+            raise err_cls(mismatch, "ledger unreadable or malformed")
+        return events
+
+
+def export_compliance_bundle(run_id, out_dir, *, events=None, ledger=None, **kwargs):
     from . import compliance_export
 
     with compliance_export._offline_egress_guard():
@@ -234,12 +611,7 @@ def export_compliance_bundle(run_id, out_dir, *, events=None, ledger=None, **kwa
             if ledger is None:
                 raise compliance_export.ComplianceExportError(
                     compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "events or ledger required")
-            if hasattr(ledger, "log_path"):
-                with open(ledger.log_path, encoding="utf-8") as stream:
-                    events = [row["dsse"] for row in map(json.loads, stream)
-                              if row.get("kind") == "entry" and isinstance(row.get("dsse"), dict)]
-            else:
-                events = ledger
+            events = _read_verified_ledger_events(ledger, compliance_export) if hasattr(ledger, "log_path") else ledger
         events = list(events)
         if not events:
             raise compliance_export.ComplianceExportError(

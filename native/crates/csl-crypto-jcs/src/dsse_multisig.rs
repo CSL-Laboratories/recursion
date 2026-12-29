@@ -2,8 +2,8 @@
 //! The caller supplies the pinned key set and the active policy from its
 //! trusted RSL state. The DSSE signature binds that policy, payload type and bytes.
 
-use crate::ed25519_strict::verify_ed25519_strict;
-use crate::jcs::{canonicalize_value, parse_strict, JcsProfile};
+use crate::ed25519_strict::Ed25519Verifier;
+use crate::jcs::{canonicalize_value, parse_strict, JcsProfile, JcsValue};
 use crate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH};
 use p256::ecdsa::signature::{hazmat::PrehashVerifier, Verifier};
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
@@ -216,15 +216,30 @@ pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-pub fn dsse_policy_pae(payload_type: &str, payload_jcs: &[u8], policy: &QuorumPolicy) -> Vec<u8> {
-    // JCS for this closed schema: sorted ASCII keys, bounded integers and ASCII strings.
-    let jcs = serde_json::json!({
-        "m": policy.m, "n": policy.n, "policy_rsl_entry": policy.policy_rsl_entry,
-        "principals": policy.principals
-    }).to_string();
-    let mut pae = dsse_pae("csl.dsse.policy-bound.v1", jcs.as_bytes());
+fn policy_jcs_bytes(policy: &QuorumPolicy) -> Result<Vec<u8>, DsseError> {
+    let m = i64::try_from(policy.m).map_err(|_| DsseError::JcsCanonicalMismatch)?;
+    let n = i64::try_from(policy.n).map_err(|_| DsseError::JcsCanonicalMismatch)?;
+    let principals = policy.principals.iter().cloned().map(JcsValue::Str).collect();
+    let obj = JcsValue::Object(vec![
+        ("principals".into(), JcsValue::Array(principals)),
+        ("policy_rsl_entry".into(), JcsValue::Str(policy.policy_rsl_entry.clone())),
+        ("n".into(), JcsValue::Int(n)), ("m".into(), JcsValue::Int(m)),
+    ]);
+    canonicalize_value(&obj, JcsProfile::Rfc8785V1, DEFAULT_MAX_DEPTH, DEFAULT_MAX_BYTES)
+        .map_err(|_| DsseError::JcsCanonicalMismatch)
+}
+
+pub fn dsse_policy_pae_checked(
+    payload_type: &str, payload_jcs: &[u8], policy: &QuorumPolicy,
+) -> Result<Vec<u8>, DsseError> {
+    let jcs = policy_jcs_bytes(policy)?;
+    let mut pae = dsse_pae("csl.dsse.policy-bound.v1", &jcs);
     pae.extend(dsse_pae(payload_type, payload_jcs));
-    pae
+    Ok(pae)
+}
+
+pub fn dsse_policy_pae(payload_type: &str, payload_jcs: &[u8], policy: &QuorumPolicy) -> Vec<u8> {
+    dsse_policy_pae_checked(payload_type, payload_jcs, policy).unwrap_or_default()
 }
 
 pub fn dsse_p256_verify(
@@ -260,7 +275,7 @@ fn human(s: &str) -> bool {
 }
 
 fn keyid(s: &str) -> bool {
-    (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    (8..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
 fn validate_envelope(envelope: &DsseEnvelope) -> Result<(), DsseError> {
@@ -268,13 +283,17 @@ fn validate_envelope(envelope: &DsseEnvelope) -> Result<(), DsseError> {
     if banned(&envelope.payload_type) || envelope.threshold_scheme.as_deref().is_some_and(banned) {
         return Err(DsseError::BannedThreshold);
     }
+    if !(1..=128).contains(&envelope.payload_type.chars().take(129).count())
+        || !(1..=196608).contains(&envelope.payload_jcs.len())
+    {
+        return Err(DsseError::JcsCanonicalMismatch);
+    }
     let mut members = BTreeSet::new();
     if policy.m < 2 || policy.m > policy.n || policy.n > 16 || policy.n != policy.principals.len()
         || policy.policy_rsl_entry.len() != 64
         || !policy.policy_rsl_entry.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         || policy.principals.iter().any(|p| !human(p) || !members.insert(p))
-        || !(1..=16).contains(&envelope.signatures.len()) || !(1..=128).contains(&envelope.payload_type.len())
-        || !(1..=196608).contains(&envelope.payload_jcs.len())
+        || !(1..=16).contains(&envelope.signatures.len())
     {
         return Err(DsseError::ThresholdUnmet);
     }
@@ -287,7 +306,7 @@ fn validate_envelope(envelope: &DsseEnvelope) -> Result<(), DsseError> {
             || (sig.authenticator == AuthenticatorKind::Fido2
                 && (sig.authenticator_data.is_none() || sig.client_data_json.is_none()))
             || sig.attestation_bytes.as_ref().is_some_and(|v| !(12..=6144).contains(&v.len()))
-            || sig.authenticator_data.as_ref().is_some_and(|v| !(36..=3072).contains(&v.len()))
+            || sig.authenticator_data.as_ref().is_some_and(|v| !(37..=3072).contains(&v.len()))
             || sig.client_data_json.as_ref().is_some_and(|v| !(24..=3072).contains(&v.len())) {
             return Err(DsseError::KeyNotHwAttested);
         }
@@ -303,7 +322,7 @@ fn validate_envelope(envelope: &DsseEnvelope) -> Result<(), DsseError> {
     Ok(())
 }
 
-type PinTable<'a> = BTreeMap<(&'a str, &'a str), (&'a PinnedKey, Vec<u8>)>;
+type PinTable<'a> = BTreeMap<(&'a str, &'a str), (&'a PinnedKey, Vec<u8>, Option<Ed25519Verifier>)>;
 
 fn pin_table(keys: &[PinnedKey]) -> Result<PinTable<'_>, DsseError> {
     let reject = DsseError::KeyNotHwAttested;
@@ -315,16 +334,20 @@ fn pin_table(keys: &[PinnedKey]) -> Result<PinTable<'_>, DsseError> {
             return Err(reject);
         }
         let raw = &pin.pubkey_bytes;
-        let canonical = match pin.alg {
-            SigAlg::Ed25519 if raw.len() == 32 => raw.clone(),
-            SigAlg::Ed25519 => return Err(reject),
-            SigAlg::P256 => P256VerifyingKey::from_sec1_bytes(raw).map_err(|_| reject)?
-                .to_sec1_point(true).as_bytes().to_vec(),
+        let (canonical, verifier) = match pin.alg {
+            SigAlg::Ed25519 => {
+                let v = Ed25519Verifier::new(raw).map_err(|_| reject)?.ok_or(reject)?;
+                (raw.clone(), Some(v))
+            }
+            SigAlg::P256 => (
+                P256VerifyingKey::from_sec1_bytes(raw).map_err(|_| reject)?.to_sec1_point(true).as_bytes().to_vec(),
+                None,
+            ),
         };
         if !unique.insert((pin.alg, canonical.clone())) {
             return Err(DsseError::DuplicatePrincipal);
         }
-        table.insert(pair, (pin, canonical));
+        table.insert(pair, (pin, canonical, verifier));
     }
     Ok(table)
 }
@@ -341,17 +364,22 @@ fn assertion_message(
         return Err(reject);
     }
 
-    // Reject duplicate fields before serde_json can collapse them. WebAuthn
-    // signs the original client bytes, including whitespace and field order.
-    parse_strict(json, JcsProfile::Rfc8785V1, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH).map_err(|_| reject)?;
-    let client = serde_json::from_slice::<serde_json::Value>(json).map_err(|_| reject)?;
-    if client["type"].as_str() != Some("webauthn.get")
-        || client["origin"].as_str() != Some(pinned.origin.as_str())
-        || client.get("crossOrigin").is_some_and(|v| v.as_bool() != Some(false))
+    // Single strict parse rejects duplicate fields and inspects values directly.
+    // WebAuthn signs the original client bytes, including whitespace and field order.
+    let JcsValue::Object(entries) =
+        parse_strict(json, JcsProfile::Rfc8785V1, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH).map_err(|_| reject)?
+    else {
+        return Err(reject);
+    };
+    let field = |name: &str| entries.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let str_eq = |name: &str, want: &str| matches!(field(name), Some(JcsValue::Str(s)) if s == want);
+    if !str_eq("type", "webauthn.get")
+        || !str_eq("origin", pinned.origin.as_str())
+        || field("crossOrigin").is_some_and(|v| !matches!(v, JcsValue::Bool(false)))
     {
         return Err(reject);
     }
-    if client["challenge"].as_str() != Some(expected_challenge) {
+    if !str_eq("challenge", expected_challenge) {
         return Err(DsseError::JcsCanonicalMismatch);
     }
     let mut message = auth.to_vec();
@@ -365,13 +393,13 @@ pub fn verify_quorum(envelope: &DsseEnvelope, active: &ActivePolicy) -> Result<Q
     }
     validate_envelope(envelope)?;
     let keys = pin_table(&active.pinned_keys)?;
-    let pae = dsse_policy_pae(&envelope.payload_type, &envelope.payload_jcs, &active.policy);
+    let pae = dsse_policy_pae_checked(&envelope.payload_type, &envelope.payload_jcs, &active.policy)?;
     let pae_sha256 = sha256(&pae);
     let challenge = b64url_encode_nopad(&pae_sha256);
     let (mut verified_principals, mut verified_keyids) = (Vec::new(), Vec::new());
     let mut verified_pubkeys = BTreeSet::new();
     for sig in &envelope.signatures {
-        let (pin, key) = keys.get(&(sig.principal.as_str(), sig.keyid.as_str())).ok_or(DsseError::KeyNotHwAttested)?;
+        let (pin, key, verifier) = keys.get(&(sig.principal.as_str(), sig.keyid.as_str())).ok_or(DsseError::KeyNotHwAttested)?;
         if pin.authenticator != sig.authenticator || pin.alg != sig.alg || !active.policy.principals.contains(&sig.principal)
             || sig.attestation_bytes.as_ref().is_some_and(|a| sha256(a) != pin.attestation_sha256) {
             return Err(DsseError::KeyNotHwAttested);
@@ -384,7 +412,7 @@ pub fn verify_quorum(envelope: &DsseEnvelope, active: &ActivePolicy) -> Result<Q
             &pae
         };
         let valid = match sig.alg {
-            SigAlg::Ed25519 => verify_ed25519_strict(key, message, &sig.sig_bytes) == Ok(true),
+            SigAlg::Ed25519 => verifier.as_ref().is_some_and(|v| v.verify(message, &sig.sig_bytes) == Ok(true)),
             SigAlg::P256 => dsse_p256_verify(key, message, &sig.sig_bytes, false)?,
         };
         if !valid {
@@ -406,6 +434,7 @@ pub fn verify_quorum(envelope: &DsseEnvelope, active: &ActivePolicy) -> Result<Q
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ed25519_strict::verify_ed25519_strict;
     use ed25519_dalek::{Signer, SigningKey};
 
     const PAYLOAD_TYPE: &str = "application/vnd.csl.mesh-policy+json";
@@ -413,19 +442,15 @@ mod tests {
     const GOLDEN_PAE_HEX: &str = "445353457631203336206170706c69636174696f6e2f766e642e63736c2e6d6573682d706f6c6963792b6a736f6e203334207b22616374696f6e223a226d6573682e726f74617465222c2265706f6368223a377d";
     const GOLDEN_PAE_SHA256_HEX: &str = "1caf7f0fc5f8a80874be9f8eb71f2ec41e06bf7635fb9098c95059a44435904e";
     const GOLDEN_CHALLENGE: &str = "HK9_D8X4qAh0vp-Otx8uxB4Gv3Y1-5CYyVBZpEQ1kE4";
-    const GOLDEN_AUTH_DATA_HEX: &str =
-        "4277ca2f977b73756ae557d455a1a3f1b0b8eeca813a322f63fc51a0474b359b0500000001";
+    const GOLDEN_AUTH_DATA_HEX: &str = "4277ca2f977b73756ae557d455a1a3f1b0b8eeca813a322f63fc51a0474b359b0500000001";
     const CLIENT: &[u8] = br#"{"type":"webauthn.get","challenge":"HK9_D8X4qAh0vp-Otx8uxB4Gv3Y1-5CYyVBZpEQ1kE4","origin":"https://mesh.example","crossOrigin":false}"#;
-
     // Ed25519 seeds 11, 22 and 33 (hex), each repeated 32 times.
-    const GOLDEN_ED25519_PUB_HEX: &str =
-        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
+    const GOLDEN_ED25519_PUB_HEX: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
     const GOLDEN_ED25519_SIG_HEX: &str = "bcb3c9f87f2287b3e842088a9c584632736bffe67d5944bfb28c4ba56f32c019a3664c09a947a81c0e4c52d06f7984851a93bf7485e86464312fd0612337eb04";
     const GOLDEN_ED25519_SIG_B_HEX: &str = "b22d57f5965638e9efc40a5f4747a4db604c4883b1290b25f379c481c51a8a0ec47b5c8ceaca2e787fe3b6809d67cd4e0a21ef836d258b3a177d13aac2aee504";
     const GOLDEN_ED25519_SIG_C_HEX: &str = "609fd9afc50408ef466dbf56b0cd3a2e8a878d112c25c0fbb044627b263f23c8e31803c77bce562958ea15839b5f7bd879533dd31c198d4b58fdfb8f9d90c60a";
     // P-256 scalar 44 (hex) repeated 32 times, RFC 6979, low S.
-    const GOLDEN_P256_SEC1_HEX: &str =
-        "025b36890dacbd7c9a96bb74a1ee28b3d2d75b72e09a20ef25cf8e6fd8a9f0350d";
+    const GOLDEN_P256_SEC1_HEX: &str = "025b36890dacbd7c9a96bb74a1ee28b3d2d75b72e09a20ef25cf8e6fd8a9f0350d";
     const GOLDEN_P256_DER_HEX: &str = "3045022100b1bf0ac5634c73d230bb4f60bc1504c48a0cd09ed75bc034792dcc74c9f9a1d6022067f867ed8a98fd064280f73e4e5341f71c9c9b2efa59839a4f2661d535f8598c";
     const GOLDEN_P256_SIG_HEX: &str = "3045022100b1bf0ac5634c73d230bb4f60bc1504c48a0cd09ed75bc034792dcc74c9f9a1d6022067f867ed8a98fd064280f73e4e5341f71c9c9b2efa59839a4f2661d535f8598c";
     const GOLDEN_P256_PAE_SIG_HEX: &str = "30440220178da6726019ace690e8afd4734bc7dd01a481017f4df57d4ff1ec38fafa136402201774f56a6c9208be61aa8a71e95c9f768f4b2ccc170a728e2f763a8787edba59";
@@ -442,22 +467,19 @@ mod tests {
             principals: ('a'..='e').map(|c| format!("human:{c}")).collect(),
         };
         let (mut pins, mut signatures) = (Vec::new(), Vec::new());
-        let vectors = [(0x11, GOLDEN_ED25519_SIG_HEX), (0x22, GOLDEN_ED25519_SIG_B_HEX),
-                       (0x33, GOLDEN_ED25519_SIG_C_HEX)];
+        let vectors = [(0x11, GOLDEN_ED25519_SIG_HEX), (0x22, GOLDEN_ED25519_SIG_B_HEX), (0x33, GOLDEN_ED25519_SIG_C_HEX)];
         for (principal, (seed, signature)) in policy.principals.iter().zip(vectors) {
             let keyid = format!("hardware:{principal}");
             let attestation = format!("attestation:{keyid}").into_bytes();
             let public = SigningKey::from_bytes(&[seed; 32]).verifying_key();
             pins.push(PinnedKey {
-                principal: principal.clone(), keyid: keyid.clone(),
-                alg: SigAlg::Ed25519, authenticator: AuthenticatorKind::Fido2,
-                pubkey_bytes: public.as_bytes().to_vec(), attestation_sha256: sha256(&attestation),
-                rp_id: "mesh.example".into(), origin: "https://mesh.example".into(),
+                principal: principal.clone(), keyid: keyid.clone(), alg: SigAlg::Ed25519,
+                authenticator: AuthenticatorKind::Fido2, pubkey_bytes: public.as_bytes().to_vec(),
+                attestation_sha256: sha256(&attestation), rp_id: "mesh.example".into(), origin: "https://mesh.example".into(),
             });
             signatures.push(DsseSignature {
-                principal: principal.clone(), keyid, alg: SigAlg::Ed25519,
-                authenticator: AuthenticatorKind::Fido2, sig_bytes: hex(signature)?,
-                authenticator_data: Some(hex(GOLDEN_AUTH_DATA_HEX)?),
+                principal: principal.clone(), keyid, alg: SigAlg::Ed25519, authenticator: AuthenticatorKind::Fido2,
+                sig_bytes: hex(signature)?, authenticator_data: Some(hex(GOLDEN_AUTH_DATA_HEX)?),
                 client_data_json: Some(CLIENT.to_vec()), attestation_bytes: Some(attestation),
             });
         }
@@ -523,31 +545,43 @@ mod tests {
         assert_eq!(dsse_pae(PAYLOAD_TYPE, PAYLOAD), hex(GOLDEN_PAE_HEX)?);
         let (env, keys) = fixture()?;
         let pae = dsse_policy_pae(PAYLOAD_TYPE, PAYLOAD, &env.policy);
+        assert_eq!(dsse_policy_pae_checked(PAYLOAD_TYPE, PAYLOAD, &env.policy)?, pae);
         assert_eq!(sha256(&pae).as_slice(), hex(GOLDEN_PAE_SHA256_HEX)?);
         assert_eq!(b64url_encode_nopad(&sha256(&pae)), GOLDEN_CHALLENGE);
         assert_eq!(b64url_decode(GOLDEN_CHALLENGE)?, sha256(&pae));
-        for bad in ["A", "AA=", "AB", "A+", "A/", "A A"] {
-            assert!(b64url_decode(bad).is_err());
-        }
+        for bad in ["A", "AA=", "AB", "A+", "A/", "A A"] { assert!(b64url_decode(bad).is_err()); }
         assert_eq!(keys.pinned_keys[0].pubkey_bytes, hex(GOLDEN_ED25519_PUB_HEX)?);
         let receipt = verify_quorum(&env, &keys)?;
         assert_eq!(receipt.verified_principals, env.policy.principals[..3]);
         assert_eq!(receipt.verified_keyids, ["hardware:human:a", "hardware:human:b", "hardware:human:c"]);
         assert_eq!(receipt.pae_sha256, sha256(&pae));
         let msg = assertion_message(&env.signatures[0], &keys.pinned_keys[0], GOLDEN_CHALLENGE)?;
-        let signatures = [GOLDEN_ED25519_SIG_HEX, GOLDEN_ED25519_SIG_B_HEX, GOLDEN_ED25519_SIG_C_HEX];
-        for (byte, signature) in [0x11, 0x22, 0x33].into_iter().zip(signatures) {
-            let sk = SigningKey::from_bytes(&[byte; 32]);
-            let sig = hex(signature)?;
+        for (byte, signature) in [0x11, 0x22, 0x33].into_iter()
+            .zip([GOLDEN_ED25519_SIG_HEX, GOLDEN_ED25519_SIG_B_HEX, GOLDEN_ED25519_SIG_C_HEX]) {
+            let (sk, sig) = (SigningKey::from_bytes(&[byte; 32]), hex(signature)?);
             assert_eq!(sk.sign(&msg).to_bytes().as_slice(), sig);
             assert_eq!(verify_ed25519_strict(sk.verifying_key().as_bytes(), &msg, &sig), Ok(true));
         }
-        let key = hex(GOLDEN_P256_SEC1_HEX)?;
-        let sig = hex(GOLDEN_P256_DER_HEX)?;
-        assert!(dsse_p256_verify(&key, &msg, &sig, false)?);
-        assert!(dsse_p256_verify(&key, &sha256(&msg), &sig, true)?);
-        assert!(!dsse_p256_verify(&key, &msg, &sig, true)?);
-        assert!(!dsse_p256_verify(&key, &pae, &sig, false)?);
+        let (key, sig) = (hex(GOLDEN_P256_SEC1_HEX)?, hex(GOLDEN_P256_DER_HEX)?);
+        assert!(dsse_p256_verify(&key, &msg, &sig, false)? && dsse_p256_verify(&key, &sha256(&msg), &sig, true)?);
+        assert!(!dsse_p256_verify(&key, &msg, &sig, true)? && !dsse_p256_verify(&key, &pae, &sig, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_pae_uses_rfc8785_jcs() -> Result<(), DsseError> {
+        let pol = QuorumPolicy {
+            m: 2, n: 3, policy_rsl_entry: "a\"\\\x08".into(),
+            principals: vec!["human:b".into(), "human:a".into()],
+        };
+        let want_jcs = br#"{"m":2,"n":3,"policy_rsl_entry":"a\"\\\b","principals":["human:b","human:a"]}"#;
+        let mut want = dsse_pae("csl.dsse.policy-bound.v1", want_jcs);
+        want.extend(dsse_pae(PAYLOAD_TYPE, PAYLOAD));
+        assert_eq!(dsse_policy_pae_checked(PAYLOAD_TYPE, PAYLOAD, &pol)?, want);
+        assert_eq!(dsse_policy_pae(PAYLOAD_TYPE, PAYLOAD, &pol), want);
+        let bad = QuorumPolicy { m: usize::MAX, ..pol };
+        assert_eq!(dsse_policy_pae_checked(PAYLOAD_TYPE, PAYLOAD, &bad), Err(DsseError::JcsCanonicalMismatch));
+        assert!(dsse_policy_pae(PAYLOAD_TYPE, PAYLOAD, &bad).is_empty());
         Ok(())
     }
 
@@ -555,31 +589,25 @@ mod tests {
     fn p256_requires_low_s_and_canonical_der() -> Result<(), DsseError> {
         let (mut env, mut active) = fixture()?;
         let key = hex(GOLDEN_P256_SEC1_HEX)?;
-        active.pinned_keys[1].alg = SigAlg::P256;
-        active.pinned_keys[1].pubkey_bytes = key.clone();
+        active.pinned_keys[1].alg = SigAlg::P256; active.pinned_keys[1].pubkey_bytes = key.clone();
         env.signatures[1].alg = SigAlg::P256;
         let msg = assertion_message(&env.signatures[1], &active.pinned_keys[1], GOLDEN_CHALLENGE)?;
         let der = hex(GOLDEN_P256_SIG_HEX)?;
         let low = P256Signature::from_der(&der).map_err(|_| DsseError::BackendUnavailable)?;
         let high = P256Signature::from_scalars(low.r(), -low.s()).map_err(|_| DsseError::BackendUnavailable)?;
-        assert_ne!(high, low);
-        assert_eq!(high.normalize_s(), low);
+        assert_ne!(high, low); assert_eq!(high.normalize_s(), low);
         let mut padded = der.clone();
-        padded[1] += 1;
-        padded[3] += 1;
-        padded.insert(4, 0);
+        padded[1] += 1; padded[3] += 1; padded.insert(4, 0);
         for (bytes, valid) in [(der, true), (high.to_der().as_bytes().to_vec(), false),
                                (low.to_bytes().to_vec(), false), (padded, false)] {
             assert_eq!(dsse_p256_verify(&key, &msg, &bytes, false)?, valid);
             assert_eq!(dsse_p256_verify(&key, &sha256(&msg), &bytes, true)?, valid);
             env.signatures[1].sig_bytes = bytes;
-            let result = verify_quorum(&env, &active).map(|_| ());
-            assert_eq!(result, valid.then_some(()).ok_or(DsseError::ThresholdUnmet));
+            assert_eq!(verify_quorum(&env, &active).map(|_| ()), valid.then_some(()).ok_or(DsseError::ThresholdUnmet));
         }
         let vk = P256VerifyingKey::from_sec1_bytes(&key).map_err(|_| DsseError::KeyNotHwAttested)?;
         let mut alias = active.pinned_keys[1].clone();
-        alias.principal = "human:d".into();
-        alias.pubkey_bytes = vk.to_sec1_point(false).as_bytes().to_vec();
+        alias.principal = "human:d".into(); alias.pubkey_bytes = vk.to_sec1_point(false).as_bytes().to_vec();
         active.pinned_keys.push(alias);
         assert_eq!(verify_quorum(&env, &active), Err(DsseError::DuplicatePrincipal));
         Ok(())
@@ -589,30 +617,22 @@ mod tests {
     fn banned_schemes_require_a_left_boundary() -> Result<(), DsseError> {
         let (mut env, mut active) = fixture()?;
         for token in ["defrost", "tbls", "2FROST"] {
-            env.payload_type = format!("application/vnd.csl.{token}+json");
-            validate_envelope(&env)?;
+            env.payload_type = format!("application/vnd.csl.{token}+json"); validate_envelope(&env)?;
         }
-        let banned = Err(DsseError::BannedThreshold);
         for token in ["frost", "csl-bls", "csl_FroStV1"] {
-            env.payload_type = token.into();
-            assert_eq!(validate_envelope(&env), banned);
+            env.payload_type = token.into(); assert_eq!(validate_envelope(&env), Err(DsseError::BannedThreshold));
         }
         env.payload_type = PAYLOAD_TYPE.into();
         let opaque = b64url_decode("-bls_frostAA-bls_frostAA")?;
         let pin = &mut active.pinned_keys[1];
-        pin.attestation_sha256 = sha256(&opaque);
-        pin.principal = "human:frost".into();
-        pin.keyid = "hardware:bls".into();
-        env.signatures[1].attestation_bytes = Some(opaque);
-        env.signatures[1].keyid = pin.keyid.clone();
-        env.signatures[1].principal = pin.principal.clone();
-        env.policy.principals[1] = pin.principal.clone();
+        pin.attestation_sha256 = sha256(&opaque); pin.principal = "human:frost".into(); pin.keyid = "hardware:bls".into();
+        env.signatures[1].attestation_bytes = Some(opaque); env.signatures[1].keyid = pin.keyid.clone();
+        env.signatures[1].principal = pin.principal.clone(); env.policy.principals[1] = pin.principal.clone();
         active.policy = env.policy.clone();
         let challenge = b64url_encode_nopad(&sha256(&dsse_policy_pae(PAYLOAD_TYPE, PAYLOAD, &env.policy)));
         let client = String::from_utf8_lossy(CLIENT).replace(GOLDEN_CHALLENGE, &challenge);
         for (i, seed) in [0x11, 0x22, 0x33].into_iter().enumerate() {
-            let sig = &mut env.signatures[i];
-            sig.client_data_json = Some(client.as_bytes().to_vec());
+            let sig = &mut env.signatures[i]; sig.client_data_json = Some(client.as_bytes().to_vec());
             let msg = assertion_message(sig, &active.pinned_keys[i], &challenge)?;
             sig.sig_bytes = SigningKey::from_bytes(&[seed; 32]).sign(&msg).to_bytes().to_vec();
         }
@@ -623,19 +643,14 @@ mod tests {
     #[test]
     fn policy_and_canonical_bytes() -> Result<(), DsseError> {
         let (mut env, keys) = fixture()?;
-        env.threshold_scheme = Some("fRoSt".into());
+        env.threshold_scheme = Some("fRoSt".into()); assert_eq!(verify_quorum(&env, &keys), Err(DsseError::BannedThreshold));
+        env.threshold_scheme = None; env.payload_type.push_str("+BLS");
         assert_eq!(verify_quorum(&env, &keys), Err(DsseError::BannedThreshold));
-        env.threshold_scheme = None;
-        env.payload_type.push_str("+BLS");
-        assert_eq!(verify_quorum(&env, &keys), Err(DsseError::BannedThreshold));
-        env.payload_type = PAYLOAD_TYPE.into();
-        env.payload_jcs.push(b' ');
+        env.payload_type = PAYLOAD_TYPE.into(); env.payload_jcs.push(b' ');
         assert_eq!(validate_envelope(&env), Err(DsseError::JcsCanonicalMismatch));
         assert_eq!(verify_quorum(&env, &keys), Err(DsseError::JcsCanonicalMismatch));
-        env.policy.m = 1;
-        assert_eq!(validate_envelope(&env), Err(DsseError::ThresholdUnmet));
-        env.policy.m = 2;
-        env.policy.principals[1] = "human:a".into();
+        env.policy.m = 1; assert_eq!(validate_envelope(&env), Err(DsseError::ThresholdUnmet));
+        env.policy.m = 2; env.policy.principals[1] = "human:a".into();
         assert_eq!(validate_envelope(&env), Err(DsseError::ThresholdUnmet));
         Ok(())
     }
@@ -698,17 +713,12 @@ mod tests {
         for change in 0..4 {
             let mut active = original.clone();
             match change {
-                0 => active.policy.m = 2,
-                1 => active.policy.policy_rsl_entry = "8".repeat(64),
+                0 => active.policy.m = 2, 1 => active.policy.policy_rsl_entry = "8".repeat(64),
                 2 => active.policy.principals.swap(3, 4),
-                _ => {
-                    active.policy.principals.pop();
-                    active.policy.n -= 1;
-                }
+                _ => { active.policy.principals.pop(); active.policy.n -= 1; }
             }
             assert_eq!(verify_quorum(&env, &active), Err(DsseError::ThresholdUnmet));
-            let mut replay = env.clone();
-            replay.policy = active.policy.clone();
+            let mut replay = env.clone(); replay.policy = active.policy.clone();
             assert_eq!(verify_quorum(&replay, &active), Err(DsseError::JcsCanonicalMismatch));
         }
         Ok(())
@@ -721,41 +731,43 @@ mod tests {
         let mut pin = active.pinned_keys[0].clone();
         active.pinned_keys.push(pin.clone());
         assert_eq!(verify_quorum(&env, &active), reject);
-        pin.principal = "human:d".into();
-        active.pinned_keys[3] = pin.clone();
+        pin.principal = "human:d".into(); active.pinned_keys[3] = pin.clone();
         assert_eq!(verify_quorum(&env, &active), Err(DsseError::DuplicatePrincipal));
-        pin.pubkey_bytes.pop();
-        active.pinned_keys[3] = pin;
+        pin.pubkey_bytes.pop(); active.pinned_keys[3] = pin;
         assert_eq!(verify_quorum(&env, &active), reject);
         active.pinned_keys.pop();
-        let mut malformed = env.signatures[0].clone();
-        malformed.sig_bytes.pop();
+        let mut malformed = env.signatures[0].clone(); malformed.sig_bytes.pop();
         env.signatures.push(malformed);
         assert_eq!(verify_quorum(&env, &active), Err(DsseError::ThresholdUnmet));
         env.signatures.pop();
-        let mut bad = env.clone();
         for n in [17, 0] {
-            bad.signatures.resize(n, env.signatures[0].clone());
+            let mut bad = env.clone(); bad.signatures.resize(n, env.signatures[0].clone());
             assert_eq!(validate_envelope(&bad), Err(DsseError::ThresholdUnmet));
         }
         for value in ["", "human:X", "human:", "human:a/b"] {
-            let mut bad = env.clone();
-            bad.policy.principals[0] = value.into();
+            let mut bad = env.clone(); bad.policy.principals[0] = value.into();
             assert!(validate_envelope(&bad).is_err());
         }
         for value in [String::new(), "A".repeat(64), "7".repeat(63)] {
-            let mut bad = env.clone();
-            bad.policy.policy_rsl_entry = value;
+            let mut bad = env.clone(); bad.policy.policy_rsl_entry = value;
             assert!(validate_envelope(&bad).is_err());
         }
-        for value in [String::new(), "a".repeat(129)] {
-            let mut bad = env.clone();
-            bad.signatures[0].keyid.clone_from(&value);
+        for value in [String::new(), "key-001".into(), "a".repeat(129)] {
+            let mut bad = env.clone(); bad.signatures[0].keyid.clone_from(&value);
             assert_eq!(verify_quorum(&bad, &active), reject);
-            bad = env.clone();
-            bad.payload_type = value;
-            assert!(validate_envelope(&bad).is_err());
+            if value.len() != 7 {
+                bad = env.clone(); bad.payload_type = value;
+                assert_eq!(validate_envelope(&bad), Err(DsseError::JcsCanonicalMismatch));
+            }
         }
+        let mut utf8_ok = env.clone(); utf8_ok.payload_type = "\u{e9}".repeat(65);
+        validate_envelope(&utf8_ok)?;
+        let mut short_auth = env.clone(); short_auth.signatures[0].authenticator_data = Some(vec![0; 36]);
+        assert_eq!(validate_envelope(&short_auth), Err(DsseError::KeyNotHwAttested));
+        let mut torsion = active.pinned_keys[0].clone();
+        torsion.principal = "human:d".into(); torsion.keyid = "hardware:human:d".into(); torsion.pubkey_bytes = vec![0; 32];
+        active.pinned_keys.push(torsion);
+        assert_eq!(verify_quorum(&env, &active), reject);
         Ok(())
     }
 
@@ -765,26 +777,18 @@ mod tests {
         let pae = dsse_policy_pae(PAYLOAD_TYPE, PAYLOAD, &env.policy);
         for (sig, seed) in env.signatures.iter_mut().zip([0x11, 0x22, 0x33]) {
             sig.sig_bytes = SigningKey::from_bytes(&[seed; 32]).sign(&pae).to_bytes().to_vec();
-            sig.authenticator_data = None;
-            sig.client_data_json = None;
+            sig.authenticator_data = None; sig.client_data_json = None;
         }
-        active.pinned_keys[1].alg = SigAlg::P256;
-        active.pinned_keys[1].pubkey_bytes = hex(GOLDEN_P256_SEC1_HEX)?;
-        env.signatures[1].alg = SigAlg::P256;
-        env.signatures[1].sig_bytes = hex(GOLDEN_P256_PAE_SIG_HEX)?;
+        active.pinned_keys[1].alg = SigAlg::P256; active.pinned_keys[1].pubkey_bytes = hex(GOLDEN_P256_SEC1_HEX)?;
+        env.signatures[1].alg = SigAlg::P256; env.signatures[1].sig_bytes = hex(GOLDEN_P256_PAE_SIG_HEX)?;
         for kind in [AuthenticatorKind::Piv, AuthenticatorKind::AppleSe, AuthenticatorKind::AndroidStrongbox] {
-            for sig in &mut env.signatures {
-                sig.authenticator = kind;
-            }
+            for sig in &mut env.signatures { sig.authenticator = kind; }
             let mut direct = active.clone();
             assert_eq!(verify_quorum(&env, &direct), Err(DsseError::KeyNotHwAttested));
-            for pin in &mut direct.pinned_keys {
-                pin.authenticator = kind;
-            }
+            for pin in &mut direct.pinned_keys { pin.authenticator = kind; }
             verify_quorum(&env, &direct)?;
             direct.policy.m = 2;
-            let mut replay = env.clone();
-            replay.policy = direct.policy.clone();
+            let mut replay = env.clone(); replay.policy = direct.policy.clone();
             assert_eq!(verify_quorum(&replay, &direct), Err(DsseError::ThresholdUnmet));
         }
         Ok(())

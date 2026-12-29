@@ -37,7 +37,7 @@ __all__ = [
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _MAX_CAPTURE_PIXELS = 33_554_432  # 32 MP cap (~128 MiB raw BGRA) before encoding
 _PNG_CHUNK_OVERHEAD = 8 + (12 + 13) + 12 + 12  # sig + IHDR + IDAT wrapper + IEND
-_WIN32_DOWNSCALE_STEPS: tuple[int, ...] = (2, 3, 4, 6, 8)
+_WIN32_DOWNSCALE_STEPS: tuple[int, ...] = (2, 3, 4, 6, 8, 9, 10, 12, 14, 16, 20, 24, 32, 48, 64)
 _MIN_DOWNSCALE_LONG_EDGE = 240
 
 WIN32_VK_MAP: dict[str, int] = {
@@ -102,11 +102,16 @@ def _encode_bgra_png_strided(
         or not (1 <= src_width <= MAX_SCREEN_DIM and 1 <= src_height <= MAX_SCREEN_DIM)
     ):
         raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot dimensions")
-    mv = memoryview(bgra).cast("B")
+    try:
+        mv = memoryview(bgra).cast("B")
+    except (TypeError, ValueError):
+        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid BGRA pixel buffer") from None
     expected = src_width * src_height * 4
     if len(mv) != expected:
         raise ComputerUseError("engine_error", "invalid_screenshot_png", "BGRA buffer size mismatch")
-    cap = max(0, int(max_bytes))
+    if type(max_bytes) is not int:
+        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot byte limit")
+    cap = max(0, max_bytes)
     if cap < _PNG_CHUNK_OVERHEAD:
         raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {cap} bytes")
 
@@ -301,12 +306,23 @@ class _Win32NativeApi:
         if fn is None:
             yield
             return
+        from recursion_core.hostos.computer_use import ComputerUseError
+
         prev = fn(self._ctypes.c_void_p(self.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        if not prev:
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: SetThreadDpiAwarenessContext failed")
+        exc_active = False
         try:
             yield
+        except BaseException:
+            exc_active = True
+            raise
         finally:
-            if prev:
-                fn(self._ctypes.c_void_p(prev))
+            restored = fn(self._ctypes.c_void_p(prev))
+            if not restored and not exc_active:
+                raise ComputerUseError(
+                    "unavailable", "host_desktop_unavailable", "desktop_unavailable: SetThreadDpiAwarenessContext restore failed",
+                )
 
     def is_interactive_station(self) -> bool:
         hws = self._u32.GetProcessWindowStation()
@@ -324,16 +340,25 @@ class _Win32NativeApi:
             return int(self._u32.GetSystemMetrics(self.SM_CXSCREEN)), int(self._u32.GetSystemMetrics(self.SM_CYSCREEN))
 
     def capture_bgra(self, width: int, height: int) -> memoryview:
-        from recursion_core.hostos.computer_use import ComputerUseError
+        from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
 
+        if (
+            type(width) is not int
+            or type(height) is not int
+            or not (1 <= width <= MAX_SCREEN_DIM and 1 <= height <= MAX_SCREEN_DIM)
+            or width * height > _MAX_CAPTURE_PIXELS
+        ):
+            raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid capture dimensions")
         with self._dpi_aware():
-            hdc_screen = self._u32.GetDC(None)
-            if not hdc_screen:
-                raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: GetDC failed")
+            hdc_screen = None
             hdc_mem = None
             hbm = None
             old_obj = None
+            restore_attempted = False
             try:
+                hdc_screen = self._u32.GetDC(None)
+                if not hdc_screen:
+                    raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: GetDC failed")
                 hdc_mem = self._g32.CreateCompatibleDC(hdc_screen)
                 if not hdc_mem:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: CreateCompatibleDC failed")
@@ -346,8 +371,8 @@ class _Win32NativeApi:
                 if not self._g32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, self.SRCCOPY | self.CAPTUREBLT):
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: BitBlt failed")
                 # Microsoft's GetDIBits contract requires that hbm not be selected into any DC.
-                prev_obj, old_obj = old_obj, None
-                if not self._g32.SelectObject(hdc_mem, prev_obj):
+                restore_attempted = True
+                if not self._g32.SelectObject(hdc_mem, old_obj):
                     raise ComputerUseError(
                         "unavailable", "host_desktop_unavailable", "desktop_unavailable: SelectObject restore failed",
                     )
@@ -364,13 +389,25 @@ class _Win32NativeApi:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: GetDIBits failed")
                 return memoryview(buf).cast("B")
             finally:
-                if hdc_mem and old_obj:
-                    self._g32.SelectObject(hdc_mem, old_obj)
-                if hbm:
-                    self._g32.DeleteObject(hbm)
-                if hdc_mem:
-                    self._g32.DeleteDC(hdc_mem)
-                self._u32.ReleaseDC(None, hdc_screen)
+                try:
+                    if hdc_mem and old_obj and not restore_attempted:
+                        self._g32.SelectObject(hdc_mem, old_obj)
+                finally:
+                    deleted = False
+                    try:
+                        if hbm:
+                            deleted = bool(self._g32.DeleteObject(hbm))
+                    finally:
+                        try:
+                            if hdc_mem:
+                                self._g32.DeleteDC(hdc_mem)
+                        finally:
+                            try:
+                                if hbm and not deleted:
+                                    self._g32.DeleteObject(hbm)
+                            finally:
+                                if hdc_screen:
+                                    self._u32.ReleaseDC(None, hdc_screen)
 
     def set_cursor_pos(self, x: int, y: int) -> bool:
         with self._dpi_aware():
@@ -428,14 +465,9 @@ def win32_display_available(api: object | None = None) -> bool:
         return False
 
 
-def win32_screen_size(api: object | None = None) -> tuple[int, int]:
-    """Query active Windows desktop screen dimensions (clamped to ``MAX_SCREEN_DIM``)."""
+def _raw_screen_size(real: Any) -> tuple[int, int]:
+    from recursion_core.hostos.computer_use import ComputerUseError
 
-    from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
-
-    real = _resolve_win32_api(api)
-    if real is None:
-        raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Windows desktop API unavailable")
     try:
         if not real.is_interactive_station():
             raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: non-interactive Windows session")
@@ -446,6 +478,18 @@ def win32_screen_size(api: object | None = None) -> tuple[int, int]:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", f"desktop_unavailable: {type(exc).__name__}") from None
     if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: no active Windows display")
+    return w, h
+
+
+def win32_screen_size(api: object | None = None) -> tuple[int, int]:
+    """Query active Windows desktop screen dimensions (clamped to ``MAX_SCREEN_DIM``)."""
+
+    from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
+
+    real = _resolve_win32_api(api)
+    if real is None:
+        raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Windows desktop API unavailable")
+    w, h = _raw_screen_size(real)
     return min(w, MAX_SCREEN_DIM), min(h, MAX_SCREEN_DIM)
 
 
@@ -454,18 +498,19 @@ def win32_capture_screenshot_with_size(
 ) -> tuple[bytes, tuple[int, int]]:
     """Capture the Windows primary desktop once and return ``(png_bytes, (screen_w, screen_h))``."""
 
-    from recursion_core.hostos.computer_use import ComputerUseError
+    from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
 
     real = _resolve_win32_api(api)
     if real is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Windows desktop API unavailable")
-    w, h = win32_screen_size(real)
+    w, h = _raw_screen_size(real)
     if type(max_dim) is not int or max_dim <= 0:
         raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot dimensions")
-    if w * h > _MAX_CAPTURE_PIXELS:
+    if w > MAX_SCREEN_DIM or h > MAX_SCREEN_DIM or w * h > _MAX_CAPTURE_PIXELS:
         raise ComputerUseError("scope_refused", "screenshot_too_large", "capture resolution exceeds safety cap")
     bgra = real.capture_bgra(w, h)
     min_step = (max(w, h) + max_dim - 1) // max_dim
+    last_detail = f"screenshot exceeds {max_bytes} bytes"
     try:
         if min_step > 1:
             return _encode_bgra_png_strided(bgra, w, h, step=min_step, max_bytes=max_bytes), (w, h)
@@ -473,21 +518,21 @@ def win32_capture_screenshot_with_size(
     except ComputerUseError as first_err:
         if first_err.reason != "screenshot_too_large" or max(w, h) <= _MIN_DOWNSCALE_LONG_EDGE:
             raise
-        last_err = first_err
-        for step in _WIN32_DOWNSCALE_STEPS:
-            if step <= min_step:
-                continue
-            out_w = (w + step - 1) // step
-            out_h = (h + step - 1) // step
-            if max(out_w, out_h) < _MIN_DOWNSCALE_LONG_EDGE:
-                break
-            try:
-                return _encode_bgra_png_strided(bgra, w, h, step=step, max_bytes=max_bytes), (w, h)
-            except ComputerUseError as exc:
-                if exc.reason != "screenshot_too_large":
-                    raise
-                last_err = exc
-        raise last_err from None
+        last_detail = first_err.detail
+    for step in _WIN32_DOWNSCALE_STEPS:
+        if step <= min_step:
+            continue
+        out_w = (w + step - 1) // step
+        out_h = (h + step - 1) // step
+        if max(out_w, out_h) < _MIN_DOWNSCALE_LONG_EDGE:
+            break
+        try:
+            return _encode_bgra_png_strided(bgra, w, h, step=step, max_bytes=max_bytes), (w, h)
+        except ComputerUseError as exc:
+            if exc.reason != "screenshot_too_large":
+                raise
+            last_detail = exc.detail
+    raise ComputerUseError("scope_refused", "screenshot_too_large", last_detail)
 
 
 def win32_capture_screenshot_png(*, max_bytes: int, max_dim: int, api: object | None = None) -> bytes:
@@ -497,11 +542,15 @@ def win32_capture_screenshot_png(*, max_bytes: int, max_dim: int, api: object | 
 
 
 def _win32_button_flags(button: str) -> tuple[int, int]:
+    from recursion_core.hostos.computer_use import ComputerUseError
+
     if button == "left":
         return _Win32NativeApi.MOUSEEVENTF_LEFTDOWN, _Win32NativeApi.MOUSEEVENTF_LEFTUP
     if button == "right":
         return _Win32NativeApi.MOUSEEVENTF_RIGHTDOWN, _Win32NativeApi.MOUSEEVENTF_RIGHTUP
-    return _Win32NativeApi.MOUSEEVENTF_MIDDLEDOWN, _Win32NativeApi.MOUSEEVENTF_MIDDLEUP
+    if button == "middle":
+        return _Win32NativeApi.MOUSEEVENTF_MIDDLEDOWN, _Win32NativeApi.MOUSEEVENTF_MIDDLEUP
+    raise ComputerUseError("request_invalid", "disallowed_button", f"unsupported button {button!r}")
 
 
 _WIN32_MOUSE_DOWN_TO_UP: dict[int, int] = {
@@ -511,16 +560,45 @@ _WIN32_MOUSE_DOWN_TO_UP: dict[int, int] = {
 }
 
 
+def _send_compensating(send_fn: Any, events: list[Any]) -> bool:
+    rem = list(events)
+    stalls = 0
+    for _ in range(len(rem) + 3):
+        if not rem:
+            return True
+        with contextlib.suppress(Exception):
+            sent = send_fn(rem)
+            if type(sent) is not int or sent < 0:
+                return False
+            if sent == 0:
+                stalls += 1
+                if stalls >= 3:
+                    return False
+                continue
+            stalls = 0
+            rem = rem[sent:]
+            continue
+        return False
+    return not rem
+
+
 def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: object | None = None) -> dict[str, Any]:
     """Dispatch one validated mutating input action through Win32 SetCursorPos and SendInput."""
 
     from recursion_core.hostos.computer_use import ComputerUseError
 
     real = _resolve_win32_api(api)
-    if real is None or not win32_display_available(real):
+    if real is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: no interactive Windows desktop")
+    scr_w, scr_h = _raw_screen_size(real)
 
     def _require_cursor(x: int, y: int) -> None:
+        if type(x) is not int or type(y) is not int or not (0 <= x < scr_w and 0 <= y < scr_h):
+            raise ComputerUseError(
+                "request_invalid",
+                "coordinate_out_of_bounds",
+                f"{action} coordinates ({x!r}, {y!r}) outside active screen {scr_w}x{scr_h}",
+            )
         if not real.set_cursor_pos(x, y):
             raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: SetCursorPos refused")
 
@@ -536,8 +614,7 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
                 elif flags in held_ups:
                     held_ups.remove(flags)
             if held_ups:
-                with contextlib.suppress(Exception):
-                    real.send_mouse([(up_flag, 0) for up_flag in reversed(held_ups)])
+                _send_compensating(real.send_mouse, [(up_flag, 0) for up_flag in reversed(held_ups)])
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
 
     def _require_keyboard(events: list[tuple[int, int, int]]) -> None:
@@ -558,49 +635,66 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
                     held_keys.append(key_id)
             if held_keys:
                 ups = [(vk, scan, fl | _Win32NativeApi.KEYEVENTF_KEYUP) for vk, scan, fl in reversed(held_keys)]
-                with contextlib.suppress(Exception):
-                    real.send_keyboard(ups)
+                _send_compensating(real.send_keyboard, ups)
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
 
     if action == "move":
         _require_cursor(arguments["x"], arguments["y"])
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "click":
+        clicks = arguments.get("clicks")
+        if type(clicks) is not int or clicks < 1:
+            raise ComputerUseError("request_invalid", "invalid_argument", "clicks must be a positive integer")
+        down, up = _win32_button_flags(arguments.get("button", ""))
         _require_cursor(arguments["x"], arguments["y"])
-        down, up = _win32_button_flags(arguments["button"])
         events: list[tuple[int, int]] = []
-        for _ in range(arguments["clicks"]):
+        for _ in range(clicks):
             events.append((down, 0))
             events.append((up, 0))
         _require_mouse(events)
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "drag":
-        down, up = _win32_button_flags(arguments["button"])
-        _require_cursor(arguments["x"], arguments["y"])
-        _require_mouse([(down, 0)])
+        down, up = _win32_button_flags(arguments.get("button", ""))
+        x, y, to_x, to_y = arguments["x"], arguments["y"], arguments["to_x"], arguments["to_y"]
+        for cx, cy in ((x, y), (to_x, to_y)):
+            if type(cx) is not int or type(cy) is not int or not (0 <= cx < scr_w and 0 <= cy < scr_h):
+                raise ComputerUseError(
+                    "request_invalid",
+                    "coordinate_out_of_bounds",
+                    f"drag coordinates ({cx!r}, {cy!r}) outside active screen {scr_w}x{scr_h}",
+                )
+        _require_cursor(x, y)
+        may_be_down = False
         drag_err: BaseException | None = None
         try:
-            _require_cursor(arguments["to_x"], arguments["to_y"])
+            may_be_down = True
+            if real.send_mouse([(down, 0)]) != 1:
+                may_be_down = False
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
+            _require_cursor(to_x, to_y)
             _require_mouse([(_Win32NativeApi.MOUSEEVENTF_MOVE, 0)])
         except BaseException as exc:  # noqa: BLE001 - ensure mouse-up is always attempted before re-raising
             drag_err = exc
-        sent_up = real.send_mouse([(up, 0)])
-        if sent_up != 1:
-            if drag_err is not None:
-                raise ComputerUseError(
-                    "unavailable",
-                    "host_desktop_unavailable",
-                    "desktop_unavailable: drag failed and Win32 mouse-up SendInput was blocked",
-                ) from drag_err
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 mouse-up SendInput blocked")
+        finally:
+            if may_be_down:
+                if not _send_compensating(real.send_mouse, [(up, 0)]):
+                    if drag_err is not None:
+                        raise ComputerUseError(
+                            "unavailable",
+                            "host_desktop_unavailable",
+                            "desktop_unavailable: drag failed and Win32 mouse-up SendInput was blocked",
+                        ) from drag_err
+                    raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 mouse-up SendInput blocked")
         if drag_err is not None:
             raise drag_err
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "scroll":
-        if "x" in arguments and "y" in arguments:
-            _require_cursor(arguments["x"], arguments["y"])
+        dy, dx = arguments.get("dy"), arguments.get("dx")
+        if type(dy) is not int or type(dx) is not int or (dy == 0 and dx == 0):
+            raise ComputerUseError("request_invalid", "invalid_argument", "scroll requires non-zero integer delta")
+        if "x" in arguments or "y" in arguments:
+            _require_cursor(arguments.get("x"), arguments.get("y"))
         events = []
-        dy, dx = int(arguments["dy"]), int(arguments["dx"])
         if dy != 0:
             notches = max(1, min(abs(dy) // 100 or 1, 20))
             delta = (-120 * notches) if dy > 0 else (120 * notches)
@@ -612,8 +706,10 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         _require_mouse(events)
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "key_press":
-        mods = list(arguments["modifiers"])
-        key = arguments["key"]
+        mods = list(arguments.get("modifiers", ()))
+        key = arguments.get("key")
+        if type(key) is not str or key not in WIN32_VK_MAP or any(type(m) is not str or m not in WIN32_VK_MAP for m in mods):
+            raise ComputerUseError("request_invalid", "disallowed_key", f"unsupported key {key!r}")
         k_events: list[tuple[int, int, int]] = []
         for mod in mods:
             fl = _Win32NativeApi.KEYEVENTF_EXTENDEDKEY if mod in WIN32_EXTENDED_KEYS else 0
@@ -627,7 +723,9 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         _require_keyboard(k_events)
         return {"executed": True, "action": action, "platform": "win32"}
     if action == "type_text":
-        text = arguments["text"]
+        text = arguments.get("text")
+        if type(text) is not str or not text:
+            raise ComputerUseError("request_invalid", "invalid_argument", "type_text requires a non-empty string")
         k_events = []
         for ch in text:
             if ch == "\n":
@@ -637,7 +735,10 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
                 k_events.append((WIN32_VK_MAP["tab"], 0, 0))
                 k_events.append((WIN32_VK_MAP["tab"], 0, _Win32NativeApi.KEYEVENTF_KEYUP))
             else:
-                encoded = ch.encode("utf-16-le")
+                try:
+                    encoded = ch.encode("utf-16-le")
+                except UnicodeEncodeError:
+                    raise ComputerUseError("request_invalid", "invalid_argument", "invalid unicode character") from None
                 for offset in range(0, len(encoded), 2):
                     code_unit = struct.unpack_from("<H", encoded, offset)[0]
                     k_events.append((0, code_unit, _Win32NativeApi.KEYEVENTF_UNICODE))

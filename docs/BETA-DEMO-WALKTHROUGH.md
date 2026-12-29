@@ -12,12 +12,14 @@ WAL-safe SQLite, free-threaded CPython 3.14 and the `[plugins]` extra.
 On Linux and macOS, use that interpreter as `python` except for the
 standard-GIL refusal check in step 2.
 
-Open two terminals at the root of a matching
+Open two terminals in the installed wheel's environment. Every core step
+below (daemon boot, plugin GIL refusal, wrong-node flight recorder replay,
+and authenticated `/workspace` CSP check) runs directly from the installed
+wheel without cloning the repository. Each step also lists an optional
+source-checkout proof script under `tests/` (or the Node.js probe under
+`desktop/tests/`) if you are running from a matching
 [CSL-Laboratories/recursion](https://github.com/CSL-Laboratories/recursion)
-checkout. The proof scripts and Node.js probe live in the repository.
-Run them once before presenting so you know the timing on this machine.
-For Python modules, use the wheel's environment or set `PYTHONPATH` to the
-checkout's `core/` directory for a source run.
+checkout (with `PYTHONPATH=core` when running from source).
 
 On Windows 11 with Smart App Control (SAC), install signed CPython from
 python.org with the Python Install Manager (`py install 3.14t`). It gives
@@ -105,22 +107,27 @@ With the GIL off, an unavailable Ed25519 backend gives
 `plugin_verification_unavailable`. An unsigned package fails signature
 enforcement with `signature_missing`. Both checks precede plugin execution.
 
-Switch back to **free-threaded CPython 3.14t** with `cryptography>=43`
-from `[plugins]` for the signed plugin and MCP extension proof. On Linux
-and macOS, run the following command.
+Before continuing to step 3, switch back to your **free-threaded CPython
+3.14t** environment (on Windows, use `python3.14t` for all remaining Python
+commands). Step 3 passes `-X gil=0`, which standard-GIL Python builds reject.
+
+**Optional: source-checkout proof.** With `cryptography>=43` from `[plugins]`
+at the root of a checkout, run the signed plugin and MCP extension proof. On
+Linux and macOS, run the following command.
 
 ```bash
 python -X gil=0 -X utf8 -B tests/test_ext.py
 ```
 
-On Windows, use `python3.14t` here and for the remaining Python commands.
+On Windows, run the PowerShell equivalent.
 
 ```powershell
 python3.14t -X gil=0 -X utf8 -B tests/test_ext.py
 ```
 
-Look for `signature_verified`, `plugin_loaded_from_disk` and
-`real_local_transport` all set to `true`.
+Require exit code `0`, `passed: true` and `p95_ms <= 15.0` for plugin loading.
+Also verify that `signature_verified`, `plugin_loaded_from_disk` and
+`real_local_transport` are all `true`.
 
 ## Step 3. Minutes 3-4 - Replay the wrong-node incident
 
@@ -147,7 +154,7 @@ correctly caught the failure.
 If the backend is in memory and `cold_start_disk_replay` is `null`, the
 SQLite guard prevented the disk proof. Check section 5 of the install guide.
 
-Now run the checkout's replay probe.
+**Optional: source-checkout proof.** From a checkout root, run the live replay probe.
 
 ```bash
 python -X gil=0 -X utf8 -B tests/test_replay.py
@@ -183,28 +190,35 @@ for auth in ({}, {'Authorization': 'Bearer ' + token}):
 ```
 
 Point out `default-src 'none'` and `require-trusted-types-for 'script'` on the
-page. Run the full checkout probe, which starts its own loopback GUI.
+page. **Optional: source-checkout proof.** From a checkout root, run the full
+GUI probe, which starts its own loopback GUI.
 
 ```bash
 python -X gil=0 -X utf8 -B tests/test_ui_surface.py
 ```
 
 The suite checks the strict CSP, Trusted Types and the frame budget
-`SLOT_NS_120HZ = 8_333_333` ns. It prints JSON with FPS, frame times and
-`passed`. Compare `value` with the `120.0` Hz minimum for incremental
+`SLOT_NS_120HZ = 8_333_333` ns. Require exit code `0` and `passed: true` in
+each timing report. Check `frame_p99_ms <= 8.333` for the in-process
+frame test. Check `value >= 120.0` Hz and `frame_p95_ms <= 8.333` for incremental
 `surface.compile` updates over HTTP/1.1 keep-alive. Only changed rectangles
 (scissor regions) need repainting. The measured rate can be well above
 120.0 Hz. Report this host's result.
 
-With Node.js 22+ and Chromium, Chrome or Edge available, the suite also verifies
-headless rendering over the Chrome DevTools Protocol (CDP). Run the standalone
-probe without npm dependencies to see its own JSON.
+**Optional: source-checkout proof.** With Node.js 22+ and Chromium, Chrome or
+Edge available, the suite also verifies headless rendering over the Chrome
+DevTools Protocol (CDP). From a checkout root, run the standalone probe without
+npm dependencies to see its own JSON. In Windows PowerShell, first run
+`$env:PYTHON = (Get-Command python3.14t.exe).Source` in the same terminal so
+Node uses the prepared interpreter even with a venv active.
 
 ```bash
 node desktop/tests/measure_surface_fps.mjs
 ```
 
-Check `surface_mode`. Only `real_browser_cdp` verifies rendered pixels.
+Require exit code `0`, `passed: true`, `live_server: true` and
+`live_http_verified: true`. Check `surface_mode`. Only `real_browser_cdp`
+with `pixels_verified: true` verifies rendered pixels.
 Without a browser, use `RECURSION_UI_NO_BROWSER=1` for the standalone
 loopback HTTP-only measurement (`live_loopback_http`).
 

@@ -96,7 +96,7 @@ pub fn bao_encode_range(
     let ob = PreOrderMemOutboard {
         root: (*root).into(),
         tree: BaoTree::new(total_len, BlockSize::from_chunk_log(BAO_CHUNK_LOG)),
-        data: outboard.to_vec(),
+        data: outboard,
     };
     let mut encoded = Vec::new();
     encode_ranges_validated(payload, &ob, &ranges, &mut encoded)
@@ -212,7 +212,9 @@ pub fn bao_verify_range(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, BaoIbltError> {
+    let cap = usize::try_from(end.saturating_sub(start)).unwrap_or(0).min(encoded.len());
     let mut verified = Vec::new();
+    verified.try_reserve_exact(cap).map_err(|_| BaoIbltError::ChunkVerify)?;
     bao_verify_stream_chunks(root, total_len, encoded, start, end, &mut |_, chunk| {
         verified.extend_from_slice(chunk);
     })?;
@@ -288,10 +290,7 @@ impl IbltCell {
     }
 
     fn subtract(&mut self, other: &Self) -> Result<(), BaoIbltError> {
-        self.count = self
-            .count
-            .checked_sub(other.count)
-            .ok_or(BaoIbltError::DecodePoison)?;
+        self.count = self.count.checked_sub(other.count).ok_or(BaoIbltError::DecodePoison)?;
         self.xor(&other.key_xor, other.hash_xor);
         Ok(())
     }
@@ -306,9 +305,7 @@ pub fn iblt_encode(keys: &[[u8; 32]], symbol_count: usize) -> Result<IbltSketch,
         return Err(BaoIbltError::DecodePoison);
     }
     let mut cells = Vec::new();
-    cells
-        .try_reserve_exact(symbol_count)
-        .map_err(|_| BaoIbltError::DecodePoison)?;
+    cells.try_reserve_exact(symbol_count).map_err(|_| BaoIbltError::DecodePoison)?;
     cells.resize(symbol_count, IbltCell::default());
     let mut seen = BTreeSet::new();
     for key in keys {
@@ -318,16 +315,16 @@ pub fn iblt_encode(keys: &[[u8; 32]], symbol_count: usize) -> Result<IbltSketch,
         let checksum = iblt_key_checksum(key);
         for index in mapped_indices(key, symbol_count)? {
             let cell = &mut cells[index];
-            cell.count = cell
-                .count
-                .checked_add(1)
-                .ok_or(BaoIbltError::DecodePoison)?;
+            cell.count = cell.count.checked_add(1).ok_or(BaoIbltError::DecodePoison)?;
             cell.xor(key, checksum);
         }
     }
     Ok(IbltSketch { cells })
 }
 
+/// Unauthenticated reconciliation hint: callers must verify `merkle_root_keys`
+/// against an independently authenticated peer root and fall back to
+/// `merkle_walk_diff` on any mismatch.
 pub fn iblt_decode(local: &IbltSketch, peer: &IbltSketch) -> Result<IbltDiff, BaoIbltError> {
     let m = local.cells.len();
     if !(K..=MAX_IBLT_SYMBOLS).contains(&m) || m != peer.cells.len() {
@@ -343,8 +340,7 @@ pub fn iblt_decode(local: &IbltSketch, peer: &IbltSketch) -> Result<IbltDiff, Ba
     }
 
     let mut peeled = BTreeSet::new();
-    let mut local_only = Vec::new();
-    let mut peer_only = Vec::new();
+    let (mut local_only, mut peer_only) = (Vec::new(), Vec::new());
     while let Some(index) = pending.pop_front() {
         let symbol = cells[index];
         // Another removal may already have emptied this cell.
@@ -356,7 +352,7 @@ pub fn iblt_decode(local: &IbltSketch, peer: &IbltSketch) -> Result<IbltDiff, Ba
         if key == [0; 32] || iblt_key_checksum(&key) != symbol.hash_xor {
             continue;
         }
-        if !peeled.insert(key) {
+        if peeled.len() >= m || !peeled.insert(key) {
             return Err(BaoIbltError::DecodePoison);
         }
         for slot in mapped_indices(&key, m)? {
@@ -484,7 +480,27 @@ impl MerkleTree {
 }
 
 pub fn merkle_root_keys(keys: &[[u8; 32]]) -> [u8; 32] {
-    MerkleTree::build(keys).root()
+    let mut nodes = keys.to_vec();
+    nodes.sort_unstable();
+    nodes.dedup();
+    if nodes.is_empty() {
+        return hash_parts(&[b"csl.merkle.empty.v1\0"]);
+    }
+    for node in &mut nodes {
+        *node = hash_parts(&[b"csl.merkle.leaf.v1\0", node]);
+    }
+    while nodes.len() > 1 {
+        let next_len = nodes.len().div_ceil(2);
+        for i in 0..next_len {
+            nodes[i] = if let Some(right) = nodes.get(2 * i + 1) {
+                hash_parts(&[b"csl.merkle.node.v1\0", &nodes[2 * i], right])
+            } else {
+                nodes[2 * i]
+            };
+        }
+        nodes.truncate(next_len);
+    }
+    nodes[0]
 }
 
 /// Recompute both commitments from the supplied key sets. Callers compare
@@ -551,13 +567,7 @@ mod tests {
         let data = payload(BAO_GROUP_BYTES * 3 + 7);
         let total = data.len() as u64;
         let (root, ob) = bao_create_outboard(&data)?;
-        for (start, end) in [
-            (0, 1),
-            (999, 18000),
-            (16384, total),
-            (0, total),
-            (total, total),
-        ] {
+        for (start, end) in [(0, 1), (999, 18000), (16384, total), (0, total), (total, total)] {
             let mut wire = bao_encode_range(&data, &root, &ob, start, end)?;
             let verified = bao_verify_range(&root, total, &wire, start, end)?;
             assert_eq!(verified, data[start as usize..end as usize]);
@@ -569,8 +579,7 @@ mod tests {
             assert_eq!(streamed, verified);
             let error = Err(BaoIbltError::ChunkVerify);
             if !wire.is_empty() {
-                let cut = &wire[..wire.len() - 1];
-                assert_eq!(bao_verify_range(&root, total, cut, start, end), error);
+                assert_eq!(bao_verify_range(&root, total, &wire[..wire.len() - 1], start, end), error);
                 assert_eq!(bao_verify_range(&[0; 32], total, &wire, start, end), error);
             }
             wire.push(0);
@@ -583,10 +592,7 @@ mod tests {
         }
         let (empty, _) = bao_create_outboard(&[])?;
         assert!(bao_verify_range(&empty, 0, &[], 0, 0)?.is_empty());
-        assert_eq!(
-            bao_verify_range(&root, 0, &[], 0, 0),
-            Err(BaoIbltError::ChunkVerify)
-        );
+        assert_eq!(bao_verify_range(&root, 0, &[], 0, 0), Err(BaoIbltError::ChunkVerify));
         Ok(())
     }
 
@@ -726,16 +732,11 @@ mod tests {
         let poison = BaoIbltError::DecodePoison;
         assert_eq!(iblt_encode(&[a, a], 3), Err(poison));
         assert_eq!(iblt_encode(&[], 2), Err(poison));
-        let small = IbltSketch {
-            cells: vec![IbltCell::default(); 2],
-        };
+        let small = IbltSketch { cells: vec![IbltCell::default(); 2] };
         assert_eq!(iblt_decode(&small, &small), Err(poison));
         let empty = iblt_encode(&[], 3)?;
         assert_eq!(iblt_decode(&empty, &iblt_encode(&[], 4)?), Err(poison));
-        assert_eq!(
-            iblt_decode(&iblt_encode(&[[0; 32]], 3)?, &empty),
-            Err(poison)
-        );
+        assert_eq!(iblt_decode(&iblt_encode(&[[0; 32]], 3)?, &empty), Err(poison));
         let crowded = iblt_encode(&[a, [0x22; 32]], 3)?;
         assert_eq!(iblt_decode(&crowded, &empty), Err(poison));
         let mut bad = empty.clone();
@@ -774,11 +775,17 @@ mod tests {
         check_iblt_speedup(merkle_bytes, iblt_bytes)?;
         check_iblt_speedup(5, 1)?;
         for (m, i) in [(4, 1), (0, 0), (u64::MAX, u64::MAX)] {
-            assert_eq!(
-                check_iblt_speedup(m, i),
-                Err(BaoIbltError::SpeedupBelowTarget)
-            );
+            assert_eq!(check_iblt_speedup(m, i), Err(BaoIbltError::SpeedupBelowTarget));
         }
         Ok(())
+    }
+
+    #[test]
+    fn inplace_merkle_root_matches_tree_across_sizes() {
+        for n in (0..=35).chain([64, 129, 513]) {
+            let mut ks: Vec<_> = (0..n).map(|i| key(i as u32)).collect();
+            if n > 2 { ks.push(key(0)); ks.reverse(); }
+            assert_eq!(merkle_root_keys(&ks), MerkleTree::build(&ks).root());
+        }
     }
 }

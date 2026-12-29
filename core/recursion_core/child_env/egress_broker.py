@@ -28,7 +28,7 @@ from ._egress_url import (
     _base_url_problem, _parse_host_ip, _parse_ip, validate_ip_address,
 )
 from recursion_core.child_env._egress_pool import (
-    EgressConnectionPool, StalePooledWriteError, close_socket_quietly as _safe_shut, send_all_track_zero,
+    EgressConnectionPool, StalePooledWriteError, _is_stale_write_error, close_socket_quietly as _safe_shut, send_all_track_zero,
 )
 
 __all__ = [
@@ -653,8 +653,8 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
     if total <= 65536 and prev_timeout is not None and 0.0 < prev_timeout <= 0.05 and (rem0 is None or rem0 >= prev_timeout):
         try: written = sock.send(view)
         except want_read + want_write + (BlockingIOError, TimeoutError, socket.timeout): written = -1
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            if track_zero_send: raise StalePooledWriteError("pooled socket closed before write") from None
+        except OSError as exc:
+            if track_zero_send and _is_stale_write_error(exc): raise StalePooledWriteError("pooled socket closed before write") from None
             raise
         if written == total: return
         if written == 0:
@@ -669,8 +669,8 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
             try: written = sock.send(view[sent:sent + 65536])
             except want_read: _wait_socket(sock, selectors.EVENT_READ, wait_s); continue
             except want_write + (BlockingIOError,): _wait_socket(sock, selectors.EVENT_WRITE, wait_s); continue
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                if sent == 0 and track_zero_send: raise StalePooledWriteError("pooled socket closed before write") from None
+            except OSError as exc:
+                if sent == 0 and track_zero_send and _is_stale_write_error(exc): raise StalePooledWriteError("pooled socket closed before write") from None
                 raise
             if written == 0:
                 if sent == 0 and track_zero_send: raise StalePooledWriteError("pooled socket closed before write")

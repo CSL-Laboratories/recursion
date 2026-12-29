@@ -288,7 +288,7 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         active_sessions = len(ctrl._live_runs) + len(getattr(ctrl, "_finalizing_runs", ()))
         backend = "sqlite_turnlog" if ctrl._disk_tbw1_eligible_locked() else "memory_only"
         tbw1_rotations = ctrl._tbw1_rotations
-        cache_ram_bytes = ctrl._cache_ram_bytes
+        cache_ram_bytes = ctrl._cache_ram_bytes + ctrl._store.summary_cache_bytes
         live_snapshot_ram_bytes = getattr(ctrl, "_live_snapshot_ram_bytes", 0)
     return {
         "code": "ok",
@@ -347,12 +347,22 @@ def handle_list(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str,
         mem_snapshot = list(ctrl._bundles.items())
     if use_disk:
         with ctrl._store_lock:
-            rows = store.list_summaries()
-    else:
-        rows = sorted(
-            (_summary_from_bundle(bid, b, m) for bid, (b, _r, m, _ram) in mem_snapshot),
-            key=lambda item: item["bundle_id"],
-        )
+            with ctrl._lock:
+                store = ctrl._store
+                summary_budget = max(0, ctrl._max_cache_ram_bytes - ctrl._cache_ram_bytes)
+            page, total_count, next_after, list_err = store.list_summaries_page(
+                limit=limit, after=after, outcome=outcome, max_cache_bytes=summary_budget,
+            )
+        if list_err is not None:
+            return {"code": "request_invalid", "detail": list_err}
+        result: dict[str, Any] = {"code": "ok", "total_count": total_count, "bundles": page}
+        if next_after is not None:
+            result["next_after"] = next_after
+        return result
+    rows = sorted(
+        (_summary_from_bundle(bid, b, m) for bid, (b, _r, m, _ram) in mem_snapshot),
+        key=lambda item: item["bundle_id"],
+    )
     if outcome is not None:
         rows = [row for row in rows if row["outcome"] == outcome]
     total_count = len(rows)
@@ -545,12 +555,15 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
             )
             if receipt.promoted and receipt.ssd_bytes_written > 0:
                 ctrl._rotate_tbw1_if_needed(reserve_bytes=0)
-        except (VfsError, ValueError, KeyError) as exc:
+        except (VfsError, ValueError, KeyError, RecursionError) as exc:
             session.abort()
             return {"code": "request_invalid", "detail": f"step_failed:{type(exc).__name__}"}
         except flight_recorder.RamBudgetExceeded:
             session.abort()
             return {"code": "budget_exceeded", "detail": "ram_budget_exceeded"}
+        except turnlog.TurnConflict:
+            session.abort()
+            return {"code": "conflict", "detail": "bundle_already_promoted", "bundle_id": bundle_id}
         except (turnlog.TurnLogRefusal, OSError) as exc:
             session.abort()
             return {"code": "unavailable", "detail": f"flight_recorder_io:{type(exc).__name__}"}
@@ -676,7 +689,7 @@ def handle_replay(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         )
     except replay.ReplayDriftError as exc:
         return {"code": "replay_drift", "detail": str(exc), "bundle_id": parsed["bundle_id"]}
-    except (VfsError, ValueError, KeyError) as exc:
+    except (VfsError, ValueError, KeyError, RecursionError) as exc:
         return {"code": "request_invalid", "detail": f"replay_failed:{type(exc).__name__}"}
     t0_hash = report.t0_boundary_pre_hash if report.detached_replay else report.t0_pre_state_hash
     post_hash = report.replayed_original_post_state_hash
@@ -707,8 +720,8 @@ def handle_grade(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str
         return err or {"code": "request_invalid", "detail": "params"}
     bundle = parsed["bundle"]
     rubric = parsed["rubric"]
-    original_verdict = ctrl._service.grade_bundle(bundle, rubric)
     try:
+        original_verdict = ctrl._service.grade_bundle(bundle, rubric)
         report = ctrl._service.replay_bundle(
             bundle,
             rubric,
@@ -718,7 +731,7 @@ def handle_grade(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[str
         )
     except replay.ReplayDriftError as exc:
         return {"code": "replay_drift", "detail": str(exc), "bundle_id": parsed["bundle_id"]}
-    except (VfsError, ValueError, KeyError) as exc:
+    except (VfsError, ValueError, KeyError, RecursionError) as exc:
         return {"code": "request_invalid", "detail": f"grade_replay_failed:{type(exc).__name__}"}
     corr = report.corrected_verdict
     return {

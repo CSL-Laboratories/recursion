@@ -37,7 +37,7 @@ jobs:
   publish:
     name: publish
     needs: [build]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: pypi
@@ -80,5 +80,8 @@ jobs:
           if [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+(\.post[0-9]+)?(\.dev[0-9]+)?|\.dev[0-9]+)$ ]]; then
             flags+=(--prerelease)
           fi
+          test -f sbom/csl-recursion.cdx.json
+          test -f sbom/csl-recursion-plugins-cp312-linux.cdx.json
           gh release create "$TAG" dist/* sbom/csl-recursion.cdx.json SHA256SUMS.txt \
+            sbom/csl-recursion-plugins-cp312-linux.cdx.json \
             --repo "$REPO" --title "$TAG" --verify-tag "${flags[@]}"

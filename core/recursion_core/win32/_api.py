@@ -261,7 +261,6 @@ class _Scratch(threading.local):
         self.iosb = _IO_STATUS_BLOCK()
         self.handle = wintypes.HANDLE()
         self.info = _BY_HANDLE_FILE_INFORMATION()
-        self.fid = _FILE_ID_INFO()
         self.dev = _FILE_FS_DEVICE_INFORMATION()
         self.sd_buf = ctypes.create_string_buffer(512)
         self.sd_len = ctypes.c_ulong(0)
@@ -274,11 +273,13 @@ _TLS = _Scratch()
 
 
 def _last_error(action: str, path: str | None = None) -> OSError:
-    return OSError(ctypes.get_last_error(), action, path)
+    err = ctypes.get_last_error()
+    return OSError(err, action, path, err)
 
 
 def _status_error(status: int, action: str) -> OSError:
-    return OSError(_ntdll.RtlNtStatusToDosError(status), f"{action} failed (NTSTATUS 0x{status:08X})")
+    err = _ntdll.RtlNtStatusToDosError(status)
+    return OSError(err, f"{action} failed (NTSTATUS 0x{status:08X})", None, err)
 
 
 def _sid_string(psid: object) -> str:
@@ -358,9 +359,9 @@ def _sd_to_sddl(sd: object) -> str:
         _kernel32.LocalFree(raw)
 
 
-def _release(handle: object) -> None:
-    if handle and handle != _INVALID:
-        _kernel32.CloseHandle(handle)
+def _release(handle: object, *, check: bool = False) -> None:
+    if handle and handle != _INVALID and not _kernel32.CloseHandle(handle) and check:
+        raise _last_error("CloseHandle")
 
 
 def _one_name(name: str) -> str:
@@ -489,8 +490,8 @@ class Api:
         if handle in (None, 0, _INVALID):
             err = ctypes.get_last_error()
             if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
-                raise FileNotFoundError(err, "drive root not found", path)
-            raise OSError(err, "CreateFileW failed", path)
+                raise FileNotFoundError(err, "drive root not found", path, err)
+            raise OSError(err, "CreateFileW failed", path, err)
         return handle
 
     def open_dir(self, parent: object, name: str) -> object | None:
@@ -584,10 +585,7 @@ class Api:
 
     def file_info_with_id(self, handle: object) -> tuple[bool, bool, int, tuple[int, int]]:
         """Return ``(is_dir, is_reparse, links, (st_dev, st_ino))`` matching ``os.fstat`` identity."""
-        if _NATIVE_WIN32_DLLS:
-            info, fid = _TLS.info, _TLS.fid
-        else:
-            info, fid = _BY_HANDLE_FILE_INFORMATION(), _FILE_ID_INFO()
+        info, fid = _BY_HANDLE_FILE_INFORMATION(), _FILE_ID_INFO()
         if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise _last_error("GetFileInformationByHandle")
         attrs = info.dwFileAttributes
@@ -691,7 +689,7 @@ class Api:
                 err = ctypes.get_last_error()
                 if err == ERROR_LOCK_VIOLATION:
                     raise SharingViolation(err, "the daemon lock is held")
-                raise OSError(err, "LockFileEx failed")
+                raise OSError(err, "LockFileEx failed", None, err)
             self._locked.add(held)
         except BaseException:
             _release(held)
@@ -699,13 +697,17 @@ class Api:
         return held
 
     def release_handle(self, handle: object) -> None:
+        locked = handle in self._locked
+        unlock_err: OSError | None = None
         try:
-            if handle in self._locked:
+            if locked:
                 self._locked.discard(handle)
-                overlapped = _OVERLAPPED()
-                _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
+                if not _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(_OVERLAPPED())):
+                    unlock_err = _last_error("UnlockFileEx")
         finally:
-            _release(handle)
+            _release(handle, check=locked and unlock_err is None)
+        if unlock_err is not None:
+            raise unlock_err
 
     def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
@@ -748,7 +750,7 @@ class Api:
             ctypes.byref(owner), None, None, None, ctypes.byref(sd),
         )
         if err:
-            raise OSError(err, "GetSecurityInfo failed")
+            raise OSError(err, "GetSecurityInfo failed", None, err)
         try:
             raw: bytes | None = None
             if _NATIVE_ADVAPI32 and sd.value:
@@ -787,6 +789,6 @@ class Api:
                 None, None, dacl, None,
             )
             if err:
-                raise OSError(err, "SetSecurityInfo failed")
+                raise OSError(err, "SetSecurityInfo failed", None, err)
         finally:
             _kernel32.LocalFree(sd)

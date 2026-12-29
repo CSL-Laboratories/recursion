@@ -35,6 +35,7 @@ __all__ = ["CANONICAL_PROFILE_JCS", "CANONICAL_PROFILE_V0", "MAX_INT", "canonica
 CANONICAL_PROFILE_V0 = "csl-cj/v0"
 CANONICAL_PROFILE_JCS = "rfc8785/v1"
 MAX_INT = 2**53 - 1
+_MIN_INT = -MAX_INT
 _MAX_DEPTH = 32
 _BACKSLASH = 0x5C  # every escape the encoder writes starts with one, and most canonical bytes hold none
 _DEL_ESCAPE = b"\\u007f"  # how ensure_ascii writes DEL; RFC 8785 writes DEL as itself
@@ -47,7 +48,7 @@ def check_value(value: object, depth: int = 0) -> None:
     if value is None or type(value) is bool:
         return
     if type(value) is int:
-        if -MAX_INT <= value <= MAX_INT:
+        if _MIN_INT <= value <= MAX_INT:
             return
         raise Refused("noncanonical_value", "integer out of range")
     if type(value) is str:
@@ -59,10 +60,13 @@ def check_value(value: object, depth: int = 0) -> None:
             check_value(item, depth + 1)
         return
     if type(value) is dict:
-        for key, item in value.items():
-            if type(key) is not str or not key.isascii():
-                raise Refused("noncanonical_value", "key")
-            check_value(item, depth + 1)
+        try:
+            for key, item in value.items():
+                if type(key) is not str or not key.isascii():
+                    raise Refused("noncanonical_value", "key")
+                check_value(item, depth + 1)
+        except RuntimeError:
+            raise Refused("noncanonical_value", "changed or unencodable value") from None
         return
     raise Refused("noncanonical_value", type(value).__name__)
 
@@ -84,11 +88,11 @@ def _snapshot(value: object, depth: int = 0) -> object:
             if type(key) is not str or not key.isascii():
                 raise Refused("noncanonical_value", "key")
             if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
-                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+                              or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
                 out[key] = _snapshot(item, depth + 1)
         return out
     return [item if leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
-                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))
+                              or (type(item) is int and _MIN_INT <= item <= MAX_INT))
             else _snapshot(item, depth + 1)
             for item in (value.copy() if kind is list else value)]
 
@@ -109,12 +113,12 @@ def _check_private(value: object, depth: int = 0) -> None:
             if type(key) is not str or not key.isascii():
                 raise Refused("noncanonical_value", "key")
             if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
-                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+                              or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
                 _check_private(item, depth + 1)
         return
     for item in value:
         if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
-                          or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+                          or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
             _check_private(item, depth + 1)
 
 
@@ -210,25 +214,55 @@ def _as_written(value: object) -> bytes:
 
 
 _ORIG_CHECK_VALUE, _ORIG_JSON_DUMPS, _ORIG_JSON_LOADS = check_value, json.dumps, json.loads
+_ND_NAME = (__package__ or "recursion_core.plugin_security") + "._native_dispatch"
 _E_JCS_DETAIL = {"E_JCS_NONCANONICAL": "not in canonical form", "E_JCS_DUP_KEY": "duplicate key", "E_JCS_FLOAT": "float",
                  "E_JCS_NONFINITE": "non-finite", "E_JCS_DEPTH": "too deep", "E_JCS_INT_RANGE": "integer out of range",
                  "E_JCS_NON_ASCII": "non-ASCII text", "E_JCS_LONE_SURROGATE": "non-ASCII text",
                  "E_JCS_ID_NOT_STRING": "key", "E_JCS_SYNTAX": "not JSON", "E_JCS_BOM": "not JSON"}
 
 
+class _StrictNativeUnavailable(RuntimeError):
+    def __init__(self, code: str, detail: str = ""):
+        self.code, self.detail = code, detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+_ND = None
+
+
+def _load_nd():
+    global _ND
+    mod = _ND
+    if mod is not None and sys.modules.get(_ND_NAME) is mod:
+        return mod
+    try:
+        from . import _native_dispatch as mod
+    except ImportError:
+        return None
+    _ND = mod
+    return mod
+
+
 def _dispatch(operation, value, profile, fallback):
     is_v0 = isinstance(profile, str) and profile == CANONICAL_PROFILE_V0
-    try: from . import _native_dispatch as _nd
-    except ImportError: _nd = None
+    _nd = _load_nd()
+    if _nd is None:
+        if os.environ.get("RECURSION_NATIVE", "").strip() == "1":
+            raise _StrictNativeUnavailable("E_NATIVE_REQUIRED", operation)
+        if is_v0: return fallback(value)
+        if isinstance(profile, str) and profile == CANONICAL_PROFILE_JCS:
+            raise Refused("noncanonical_value", "E_NATIVE_UNAVAILABLE")
+        raise Refused("noncanonical_value", "E_JCS_PROFILE")
+    raw, mode = _nd._raw_and_mode()
     if is_v0 and (check_value is not _ORIG_CHECK_VALUE or json.dumps is not _ORIG_JSON_DUMPS
                   or json.loads is not _ORIG_JSON_LOADS):
-        if _nd is None or (_nd.dispatch_mode() == "auto" and os.environ.get("RECURSION_NATIVE_SHADOW") != "1"):
+        if mode == "auto" and os.environ.get("RECURSION_NATIVE_SHADOW") != "1":
             return fallback(value)
     try:
-        if _nd is not None and (_nd.dispatch_mode() == "1" or (getattr(sys, "_is_gil_enabled", None) is _nd._REAL_GIL and _nd.native_available())):
-            return _nd.impl(operation)(value, profile=profile)
+        if mode == "1" or (mode == "auto" and getattr(sys, "_is_gil_enabled", None) is _nd._REAL_GIL):
+            fn = _nd._native_or_none(operation, mode, raw)
+            if fn is not None: return fn(value, profile=profile)
         if is_v0: return fallback(value)
-        if _nd is None: raise Refused("noncanonical_value", "E_JCS_PROFILE")
         return _nd._PURE[operation](value, profile=profile)
     except Exception as exc:
         reason = getattr(exc, "code", None)

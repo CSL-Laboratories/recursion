@@ -18,7 +18,7 @@ SEEN = ("shown", "code", "raw", "indented")
 PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 MAILTO_URI = re.compile(r"(?i)\bmailto:")
 _PCT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
-_URL_STRIP_EDGE = re.compile(r"^[\x00-\x20]+|[\x00-\x20]+$")
+_URL_EDGE_CHARS = "".join(chr(c) for c in range(0x21))
 _ANGLE_END = re.compile(r"[>\n\r]")
 _CLOSE_TAG_LINE = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t\f]*>[ \t\f]*")
 _RAW_HIDDEN = re.compile(r"<!--|<\?|<!\[CDATA\[|<![A-Za-z]")
@@ -523,7 +523,7 @@ def _emit_mailto_body(body: str, chunks: list[str]) -> None:
 
 def _normalize_whatwg_url(raw: str) -> str:
     decoded = DECODE_HTML5.sub(lambda m: _decode_entity(m.group(0)), raw) if "&" in raw else raw
-    return _URL_STRIP_EDGE.sub("", decoded.replace("\t", "").replace("\n", "").replace("\r", ""))
+    return decoded.replace("\t", "").replace("\n", "").replace("\r", "").strip(_URL_EDGE_CHARS)
 
 
 def _mailto_targets(text: str) -> list[str]:

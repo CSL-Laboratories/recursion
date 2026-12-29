@@ -528,6 +528,50 @@ class LicenceChecksHardeningTests(unittest.TestCase):
         self.assertLess(dt_large, max(dt_small * 10.0, 0.5), f"small={dt_small:.4f}s large={dt_large:.4f}s")
         self.assertLess(dt_large, 5.0, f"no-newline 20k scan took {dt_large:.3f}s")
 
+    def test_whatwg_url_edge_strip_linear_time_and_control_parity(self) -> None:
+        # Exact WHATWG U+0000..U+0020 edge stripping without stripping interior spaces or non-ASCII whitespace.
+        for code in range(0x21):
+            ch = chr(code)
+            self.assertEqual(lc._md._normalize_whatwg_url(f"{ch}mailto:a@b{ch}"), "mailto:a@b")
+        for non_ascii_ws in ("\u00a0", "\u2000", "\u3000"):
+            self.assertEqual(
+                lc._md._normalize_whatwg_url(f"{non_ascii_ws}mailto:a@b{non_ascii_ws}"),
+                f"{non_ascii_ws}mailto:a@b{non_ascii_ws}",
+            )
+        self.assertEqual(
+            lc._md._normalize_whatwg_url(" \x00\x0b\x0c\x1f&#32;mailto:\t\n\ra@b\x1f\x00 "),
+            "mailto:a@b",
+        )
+
+        spaced_url = f'mailto:{" " * 20000}{lc.CONTACT}'
+        t_norm = time.perf_counter()
+        self.assertEqual(lc._md._normalize_whatwg_url(spaced_url), spaced_url)
+        dt_norm = time.perf_counter() - t_norm
+        self.assertLess(dt_norm, 0.1, f"20k URL normalize took {dt_norm:.4f}s")
+
+        # Long internal space runs inside quoted HTML mailto: attributes scale linearly in security_problems().
+        sec_path = self.root / "SECURITY.md"
+        base_text = sec_path.read_text(encoding="utf-8")
+
+        def run_spaced(spaces: int, addr: str) -> tuple[float, list[str]]:
+            sec_path.write_text(
+                base_text + f'\n<a href="mailto:{" " * spaces}{addr}">Report</a>\n',
+                encoding="utf-8", newline="\n",
+            )
+            t0 = time.perf_counter()
+            found = lc.security_problems(self.root)
+            return time.perf_counter() - t0, found
+
+        run_spaced(250, lc.CONTACT)
+        dt_2k, ok_2k = run_spaced(2000, lc.CONTACT)
+        dt_20k, ok_20k = run_spaced(20000, lc.CONTACT)
+        _, bad_20k = run_spaced(20000, "evil@attacker.example")
+        self.assertEqual(ok_2k, [])
+        self.assertEqual(ok_20k, [])
+        self.assertIn(self.EMAIL_PROBLEM, bad_20k)
+        self.assertLess(dt_20k, max(dt_2k * 20.0, 0.3), f"2k={dt_2k:.4f}s 20k={dt_20k:.4f}s")
+        self.assertLess(dt_20k, 1.0, f"20k spaced mailto took {dt_20k:.4f}s")
+
     def test_single_markdown_parse_and_shared_reads_in_problems(self) -> None:
         orig_pieces = lc._md._pieces
         parse_calls = 0

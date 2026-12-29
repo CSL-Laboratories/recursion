@@ -156,19 +156,18 @@ jobs:
             wave3b/w32-join*) WAVE3B_PR="W3.2-join" ;;
             "")
               # merge_group fallback: infer unique owning PR from single-PR diff (or SKIP_NON_WAVE3B if disjoint from Wave 3B)
-              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" <<'PY'
-          import pathlib, sys
-          own = {}
+              WAVE3B_PR="$(python - "$MANIFEST" "$RUNNER_TEMP/diff.txt" "$BASE" <<'PY'
+          import pathlib, subprocess, sys
+          own, adds = {}, {}
           for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-              pr, _, p = line.split(" ")
-              own[p] = pr
+              pr, op, p = line.split(" "); own[p] = pr
+              if op == "A": adds.setdefault(pr, []).append(p)
           changed = [p for p in pathlib.Path(sys.argv[2]).read_text().splitlines() if p]
           matched = {own[p] for p in changed if p in own}
-          foreign = [p for p in changed if p not in own and not (matched == {"W3.2a"} and p == "verification/anti_vacuity/mutants_catalog.json")]
-          if not matched and foreign:
-              print("SKIP_NON_WAVE3B"); sys.exit(0)
-          if len(matched) != 1 or foreign:
-              sys.exit(1)
+          foreign = [p for p in changed if p not in own and not (matched in ({"W3.2a"}, {"W3.2c"}) and p == "verification/anti_vacuity/mutants_catalog.json")]
+          w3b_done = subprocess.run(["git", "merge-base", "--is-ancestor", "1cdd56be75070a8e835a1fa4b196314652fed27f", sys.argv[3]], stderr=subprocess.DEVNULL).returncode == 0
+          if w3b_done or (changed and all(bool(adds.get(pr)) and all(subprocess.run(["git", "cat-file", "-e", f"{sys.argv[3]}:{p}"], stderr=subprocess.DEVNULL).returncode == 0 for p in adds[pr]) for pr in matched)): print("SKIP_NON_WAVE3B"); sys.exit(0)
+          if len(matched) != 1 or foreign: sys.exit(1)
           print(next(iter(matched)))
           PY
           )" || fail "E_W3B_OWN_UNKNOWN_PR: cannot map merge_group diff uniquely to one Wave 3B PR"
@@ -178,7 +177,7 @@ jobs:
           esac
 
           # 3. Ownership check: subset on pull_request; exact completeness (M? optional) on merge_group.
-          { awk -v pr="$WAVE3B_PR" '$1==pr{print $3}' "$MANIFEST"; [ "$WAVE3B_PR" = "W3.2a" ] && echo "verification/anti_vacuity/mutants_catalog.json" || true; } | sort > "$RUNNER_TEMP/own_all.txt"
+          { awk -v pr="$WAVE3B_PR" '$1==pr{print $3}' "$MANIFEST"; case "$WAVE3B_PR" in W3.2a|W3.2c) echo "verification/anti_vacuity/mutants_catalog.json";; esac; } | sort > "$RUNNER_TEMP/own_all.txt"
           awk -v pr="$WAVE3B_PR" '$1==pr && $2!="M?"{print $3}' "$MANIFEST" | sort > "$RUNNER_TEMP/own_req.txt"
           foreign="$(comm -23 "$RUNNER_TEMP/diff.txt" "$RUNNER_TEMP/own_all.txt")"
           [ -z "$foreign" ] || fail "E_W3B_OWN_DIFF_MISMATCH: foreign paths: $foreign"

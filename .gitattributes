@@ -31,3 +31,21 @@ eval/FROZEN.sha256 text eol=lf
 eval/PROTOCOL.md text eol=lf
 eval/analyze.py text eol=lf
 eval/passk.py text eol=lf
+
+# eval/competition/FROZEN.sha256 pins LF bytes of the competition protocol and scoring files.
+eval/competition/FROZEN.sha256 text eol=lf
+eval/competition/COMPETITION-PROTOCOL.md text eol=lf
+eval/competition/attribution.py text eol=lf
+eval/competition/receipt.py text eol=lf
+eval/competition/supervisor.py text eol=lf
+eval/scorecard/stats.py text eol=lf
+
+# Protocol fixture corpus: exclude JSON/TOML fixture corpora from GitHub language stats and default PR diffs.
+schemas/**/fixtures/**/*.json linguist-generated=true
+schemas/**/fixtures/**/*.toml linguist-generated=true
+
+# Companion native wheel metadata and licence inputs must stay LF across OS runners so wheel METADATA hashes match.
+native/pyproject.toml text eol=lf
+native/README.md text eol=lf
+native/LICENSE text eol=lf
+native/NOTICE text eol=lf

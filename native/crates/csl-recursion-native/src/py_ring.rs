@@ -6,7 +6,7 @@ use crate::alloc_guard::{ensure_not_forked, private_bytes, try_alloc_bounded, In
 use crate::boundary::{RingControl, RingRecordHeader, ShmView, DATA_OFF};
 use crate::{py_crypto, ring_err, Status, StatusExt, MAX_FRAME_BYTES};
 use csl_ring_verus::{Counters, RingState, KIND_PAD, MAX_CURSOR};
-use pyo3::{exceptions::{PyBufferError, PyRuntimeError}, ffi, prelude::*, sync::MutexExt, types::PyBytes};
+use pyo3::{exceptions::{PyBufferError, PyRuntimeError}, ffi, prelude::*, sync::MutexExt, types::{PyBytes, PyInt}};
 use std::{collections::VecDeque, ffi::c_int, time::Instant};
 use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}, Arc, Mutex, MutexGuard, OnceLock};
 
@@ -122,6 +122,9 @@ impl RingInner {
     fn peek(&self, py: Python<'_>, v: &ShmView) -> Status<Option<Peek>> {
         let (cursor, seq) = self.position(v)?;
         let available = match self.available(v, cursor)? { 0 => return Ok(None), n => n };
+        // Refuse draining when inherited pins remain untracked in pending;
+        // unlike pure Python, native never advances tail over external leases.
+        if self.pending.is_empty() && self.active_leases != 0 { return Err(PINS); }
         let pos = cursor & (self.capacity - 1);
         let start = DATA_OFF + pos as usize;
         let (mut bytes, src) = ([0; 32], v.raw_ptr_at(start, 32).status()?);
@@ -150,11 +153,11 @@ impl RingInner {
 
     fn commit(&mut self, v: &ShmView, lease: bool, frame: &Peek) -> Status<()> {
         let (h, _, _, total, cursor, at) = *frame;
-        if (self.cursor, self.seq) != at || self.position(v)? != (cursor, h.seq) { return Err(BAD); }
+        if !self.consumer || (self.cursor, self.seq) != at { return Err(BAD); }
+        if self.pending.is_empty() && self.active_leases != 0 { return Err(PINS); }
+        if self.position(v)? != (cursor, h.seq) { return Err(BAD); }
         let next = (cursor.checked_add(total).ok_or(BAD)?, h.seq.checked_add(1).ok_or(BAD)?);
-        if !self.available(v, cursor).is_ok_and(|n| n >= total) {
-            return v.store_u64_release(208, 2).status().and(Err(BAD));
-        }
+        if !self.available(v, cursor).is_ok_and(|n| n >= total) { return v.store_u64_release(208, 2).status().and(Err(BAD)); }
         check_epoch(v, h.epoch)?;
         let pinned = lease && h.kind != KIND_PAD;
         let direct = !pinned && self.pending.is_empty();
@@ -197,10 +200,11 @@ impl NativeSpscRing {
         Ok(Self(Arc::new(RingCore { producer: role != "consumer", inner: Mutex::new(inner) })))
     }
 
-    fn try_push(&self, py: Python<'_>, kind: u16, payload: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    fn try_push(&self, py: Python<'_>, kind: &Bound<'_, PyAny>, payload: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
         ensure_not_forked(py)?;
         if !self.0.producer { return Err(ring_err(py, BAD, "wrong role")); }
-        if !matches!(kind, 1 | 2) { return Err(ring_err(py, "E_RING_BAD_KIND", "kind")); }
+        let kind = kind.cast_exact::<PyInt>().ok().and_then(|v| v.extract::<u16>().ok())
+            .filter(|&k| matches!(k, 1 | 2)).ok_or_else(|| ring_err(py, "E_RING_BAD_KIND", "kind"))?;
         // The call owns the immutable argument across detach. Other exporters
         // must be snapshotted before taking the mutex or releasing Python.
         let snapshot;
@@ -211,8 +215,7 @@ impl NativeSpscRing {
         if body.len() > MAX_FRAME_BYTES { return Err(ring_err(py, "E_ALLOC_BOUND", "input length")); }
         self.0.access(py, |r, v| {
             if v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
-            let epoch = v.load_u64_acquire(80).status()?;
-            let retire_epoch = v.load_u64_acquire(192).status()?;
+            let (epoch, retire_epoch) = (v.load_u64_acquire(80).status()?, v.load_u64_acquire(192).status()?);
             if epoch <= retire_epoch { return Err(STALE); }
             let counts = Counters { head: v.load_u64_acquire(64).status()?, tail: v.load_u64_acquire(128).status()?,
                 prod_seq: v.load_u64_acquire(72).status()?, prod_epoch: epoch, retire_epoch, ..Counters::default() };
@@ -223,9 +226,7 @@ impl NativeSpscRing {
                 let frame = if data.len() > 4096 { py.detach(seal)? } else { seal()? };
                 v.copy_in(DATA_OFF + off as usize, private_bytes(&frame)).status()
             };
-            if let Some((s, len)) = plan.pad_record().status()? {
-                write(r.capacity - plan.pad_bytes, KIND_PAD, s, &try_alloc_bounded(len, MAX_FRAME_BYTES)?)?;
-            }
+            if let Some((s, len)) = plan.pad_record().status()? { write(r.capacity - plan.pad_bytes, KIND_PAD, s, &try_alloc_bounded(len, MAX_FRAME_BYTES)?)?; }
             write(plan.offset, kind, plan.seq, body)?;
             v.store_u64_release(72, plan.seq + 1).status()?;
             v.store_u64_release(88, heartbeat()).status()?;
@@ -275,10 +276,11 @@ impl NativeSpscRing {
             v.store_u64_release(144, next).status().map(|_| next)
         })
     }
-    fn retire(&self, py: Python<'_>, epoch: u64) -> PyResult<bool> {
+    fn retire(&self, py: Python<'_>, epoch: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let parsed = epoch.cast_exact::<PyInt>().ok().and_then(|v| v.extract::<u64>().ok());
         self.0.access(py, |_, v| {
             if v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
-            let cons = v.load_u64_acquire(144).status()?;
+            let (epoch, cons) = (parsed.ok_or(STALE)?, v.load_u64_acquire(144).status()?);
             if !self.0.producer || epoch < v.load_u64_acquire(192).status()? || epoch >= cons
                 || (epoch == cons - 1 && pins(v)?.1 != 0) { return Ok(false); }
             v.store_u64_release(192, epoch).status().map(|_| true)
@@ -363,6 +365,8 @@ mod tests {
     use csl_ring_verus::MIN_CAPACITY;
     use pyo3::types::{PyByteArray, PyMemoryView};
 
+    fn py_int(py: Python<'_>, value: u64) -> Bound<'_, PyAny> { PyInt::new(py, value).into_any() }
+
     fn ring(py: Python<'_>, tagged: bool) -> PyResult<NativeSpscRing> {
         let control = RingControl {
             flags: 6 | u32::from(tagged),
@@ -406,24 +410,24 @@ mod tests {
             let r = ring(py, false)?;
             let data = PyBytes::new(py, b"x");
             assert_eq!(r.advance_cons_epoch(py)?, 2);
-            assert!(r.retire(py, 1)?);
-            refusal(py, r.try_push(py, 1, &data), STALE)?;
-            refusal(py, r.try_push(py, 3, &data), "E_RING_BAD_KIND")?;
+            assert!(r.retire(py, &py_int(py, 1))?);
+            refusal(py, r.try_push(py, &py_int(py, 1), &data), STALE)?;
+            refusal(py, r.try_push(py, &py_int(py, 3), &data), "E_RING_BAD_KIND")?;
             let oversized = PyBytes::new(py, &vec![0; MAX_FRAME_BYTES + 1]);
-            refusal(py, r.try_push(py, 1, &oversized), "E_ALLOC_BOUND")?;
+            refusal(py, r.try_push(py, &py_int(py, 1), &oversized), "E_ALLOC_BOUND")?;
             assert_eq!((load(&r, py, 64)?, load(&r, py, 72)?), (0, 0));
             assert_eq!(r.advance_epoch(py)?, 2);
-            assert_eq!(r.try_push(py, 1, &data)?, Some(0));
+            assert_eq!(r.try_push(py, &py_int(py, 1), &data)?, Some(0));
             store(&r, py, 208, 1)?;
-            refusal(py, r.try_push(py, 1, &data), BAD)?;
+            refusal(py, r.try_push(py, &py_int(py, 1), &data), BAD)?;
             refusal(py, r.advance_prod_epoch(py), BAD)?;
-            refusal(py, r.retire(py, 1), BAD)?;
+            refusal(py, r.retire(py, &py_int(py, 1)), BAD)?;
             assert!(r.try_pop(py, None)?.is_some());
             assert_eq!(r.advance_cons_epoch(py)?, 3);
             store(&r, py, 208, 2)?;
             refusal(py, r.advance_cons_epoch(py), "E_RING_DEAD")?;
             refusal(py, r.advance_epoch(py), BAD)?;
-            refusal(py, r.retire(py, 2), BAD)?;
+            refusal(py, r.retire(py, &py_int(py, 2)), BAD)?;
             assert_eq!((r.epoch(py)?, load(&r, py, 144)?, load(&r, py, 192)?), (2, 3, 1));
             r.close(py)
         })
@@ -445,7 +449,7 @@ mod tests {
             }
             for head in [0, 64, MIN_CAPACITY + 64, MAX_CURSOR + 64] {
                 let r = ring(py, false)?;
-                assert_eq!(r.try_push(py, 2, &PyBytes::new(py, &[1; 33]))?, Some(0));
+                assert_eq!(r.try_push(py, &py_int(py, 2), &PyBytes::new(py, &[1; 33]))?, Some(0));
                 let frame = r.0.access(py, |inner, v| inner.peek(py, v)?.ok_or(BAD))?;
                 // Model the unlocked interval across the seal callback.
                 store(&r, py, 64, head)?;
@@ -467,8 +471,8 @@ mod tests {
                 let body = vec![42; 8193];
                 let immutable = PyBytes::new(py, &body);
                 let mutable = PyByteArray::new(py, &body);
-                assert_eq!(r.try_push(py, 1, &immutable)?, Some(0));
-                assert_eq!(r.try_push(py, 2, &mutable)?, Some(1));
+                assert_eq!(r.try_push(py, &py_int(py, 1), &immutable)?, Some(0));
+                assert_eq!(r.try_push(py, &py_int(py, 2), &mutable)?, Some(1));
                 mutable.set_item(0, 1)?;
                 for expected in 0..2 {
                     let (seq, epoch, kind, data) = r.try_pop(py, None)?
@@ -492,7 +496,7 @@ mod tests {
         Python::attach(|py| {
             let r = ring(py, false)?;
             for i in 0..3 {
-                assert_eq!(r.try_push(py, 1, &PyBytes::new(py, b"lease"))?, Some(i));
+                assert_eq!(r.try_push(py, &py_int(py, 1), &PyBytes::new(py, b"lease"))?, Some(i));
             }
             let missing = || PyRuntimeError::new_err("missing lease");
             let first = Bound::new(py, r.pop_lease(py, None)?.ok_or_else(missing)?)?;
@@ -504,13 +508,13 @@ mod tests {
             r.advance_cons_epoch(py)?;
             drop(last);
             assert_eq!(r.pins(py)?, (0, 1));
-            assert!(!r.retire(py, 1)?);
+            assert!(!r.retire(py, &py_int(py, 1))?);
             assert_eq!(load(&r, py, 128)?, 0);
             drop(export);
             first.get().release(py)?;
             assert_eq!(r.pins(py)?, (0, 0));
             assert_eq!((load(&r, py, 128)?, load(&r, py, 136)?), (192, 3));
-            assert!(r.retire(py, 1)?);
+            assert!(r.retire(py, &py_int(py, 1))?);
             r.close(py)?;
             first.get().release(py)?;
             assert!(matches!(PyMemoryView::from(&first), Err(e) if e.is_instance_of::<PyBufferError>(py)));

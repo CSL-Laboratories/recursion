@@ -111,7 +111,7 @@ pub fn blake3_hash(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     key: Option<&Bound<'_, PyAny>>,
-    derive_context: Option<String>,
+    derive_context: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = hash_out_len)] out_len: usize,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
@@ -127,9 +127,10 @@ pub fn blake3_hash(
         return Err(contract_err(py, "E_HASH_KEY_LEN", "key length"));
     }
     let input = InputRef::new(data, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let context = derive_context.map(|v| v.extract::<String>()).transpose()?;
     let bytes = input.as_bytes();
-    let hash = || crypto::blake3_hash(bytes, secret, derive_context.as_deref(), out_len).status();
-    let large = bytes.len().max(out_len) > 4096 || derive_context.as_ref().is_some_and(|s| s.len() > 4096);
+    let hash = || crypto::blake3_hash(bytes, secret, context.as_deref(), out_len).status();
+    let large = bytes.len().max(out_len) > 4096 || context.as_ref().is_some_and(|s| s.len() > 4096);
     output(py, if large { py.detach(hash) } else { hash() })
 }
 
@@ -142,7 +143,7 @@ pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
     Ok(if bytes.len() > 4096 { py.detach(checksum) } else { checksum() })
 }
 
-// Defer type and range checks until after fork and input validation:
+// Defer type and range checks until after fork validation:
 // None => non-int (TypeError); Some(MAX_FRAME_BYTES + 1) => out-of-range int (E_LZ4_BOUND).
 fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     let Ok(n) = value.cast::<PyInt>() else { return Ok(None); };
@@ -161,9 +162,12 @@ pub fn lz4_compress_bounded(
     #[pyo3(from_py_with = lz4_length)] max_out: Option<usize>,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
+    let max_out = require_lz4_int(max_out)?;
+    if !(1..=MAX_FRAME_BYTES).contains(&max_out) {
+        return Err(contract_err(py, "E_LZ4_BOUND", "output bound"));
+    }
     let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
     let bytes = input.as_bytes();
-    let max_out = require_lz4_int(max_out)?;
     let compress = || boundary::compress_bounded(bytes, max_out).status();
     output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
 }

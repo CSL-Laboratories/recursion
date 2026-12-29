@@ -21,14 +21,7 @@ and breach cut-off). Pure result-cutting, server-text escaping, and error/call t
 
 from __future__ import annotations
 
-import collections
-import hashlib
-import heapq
-import itertools
-import math
-import re
-import threading
-import time
+import collections, contextvars, hashlib, heapq, itertools, math, re, sys, threading, time
 from collections.abc import Callable
 from typing import Any, BinaryIO
 
@@ -36,96 +29,39 @@ from recursion_core.control.mcp import jsonrpc
 from recursion_core.control.mcp.framing import decode_line, decode_line_with_finite, encode
 
 from ._result_cut import (
-    ANSWERS_DROPPED,
-    BAD_ANSWER,
-    CALL_ABANDONED,
-    CALL_CUT_CEILING,
-    CALL_TIMEOUT,
-    CLIENT_SHUT,
-    INITIALIZE_REFUSED,
-    LATEST_PROTOCOL,
-    LEGACY_PROTOCOL,
-    LIST_CUT_PAGES,
-    LIST_CUT_TIME,
-    MESSAGE_TOO_LARGE,
-    OUTPUT_FAILED,
-    PROTOCOL_UNSUPPORTED,
-    RESULT_CUT,
-    SERVER_CUT_OFF,
-    SERVER_ERROR,
-    SERVER_GONE,
-    SERVER_REQUEST_REFUSED,
-    SERVER_START_TIMEOUT,
-    SESSION_NOT_OPEN,
-    TOOL_LIST_CUT,
-    McpClientError,
-    McpServerError,
-    McpSessionEnded,
-    ToolCall,
-    ToolList,
-    _TEXTS,
-    _Pending,
-    _cut_result,
-    _finite,
-    _held,
-    _ignore,
-    _marked_copy,
-    _server_text,
-    _wire_size,
-    _without,
+    ANSWERS_DROPPED, BAD_ANSWER, CALL_ABANDONED, CALL_CUT_CEILING, CALL_TIMEOUT, CLIENT_SHUT,
+    INITIALIZE_REFUSED, LATEST_PROTOCOL, LEGACY_PROTOCOL, LIST_CUT_PAGES, LIST_CUT_TIME,
+    MESSAGE_TOO_LARGE, OUTPUT_FAILED, PROTOCOL_UNSUPPORTED, RESULT_CUT, SERVER_CUT_OFF,
+    SERVER_ERROR, SERVER_GONE, SERVER_REQUEST_REFUSED, SERVER_START_TIMEOUT, SESSION_NOT_OPEN,
+    TOOL_LIST_CUT, McpClientError, McpServerError, McpSessionEnded, ToolCall, ToolList,
+    _TEXTS, _Pending, _cut_result, _finite, _held, _ignore, _marked_copy, _server_text,
+    _wire_size, _without,
+)
+from ._session_sched import (
+    StartupGate, _Entry, _Outbox, check_deadline, finish_write_locked, next_due_locked,
+    next_job_locked, pop_pending, run_due_batch, settle_waiting, write_all,
 )
 from .limits import (
-    BREACH_WINDOW_S,
-    CALL_CEILING_S,
-    CALL_DEADLINE_S,
-    INITIALIZE_DEADLINE_S,
-    MAX_BREACHES,
-    MAX_LIST_PAGES,
-    MAX_MESSAGE_BYTES,
-    MAX_SERVER_TEXT_CHARS,
-    MAX_TOOL_RESULT_TEXT_BYTES,
-    MAX_TOOLS,
-    MAX_UNSENT_ANSWER_BYTES,
+    BREACH_WINDOW_S, CALL_CEILING_S, CALL_DEADLINE_S, INITIALIZE_DEADLINE_S, MAX_BREACHES,
+    MAX_LIST_PAGES, MAX_MESSAGE_BYTES, MAX_SERVER_TEXT_CHARS, MAX_TOOL_RESULT_TEXT_BYTES,
+    MAX_TOOLS, MAX_UNSENT_ANSWER_BYTES,
 )
 
 _ACCEPTED = {LATEST_PROTOCOL: (LATEST_PROTOCOL, LEGACY_PROTOCOL), LEGACY_PROTOCOL: (LEGACY_PROTOCOL,)}
 _CLIENT_INFO = {"name": "recursion", "version": "0.0.0"}
 _MAY_BE_NOT_FINITE = re.compile(rb"[0-9][eE][+-]?[0-9]|(?<![0-9])[0-9]{309}")
 _REAL_FINITE = _finite
+_REAL_THREAD = threading.Thread
+_THREAD_HAS_CONTEXT = sys.version_info >= (3, 14)
 _REEXPORTED = (CALL_ABANDONED, SERVER_ERROR, _TEXTS, _held, _wire_size, _without, ToolCall)
 
 
-# Message, answer byte charge, encoded line, request id (only for outgoing requests).
-_Entry = tuple[dict, int, bytes, int | None]
+def _make_thread(target: Callable[[], Any], name: str) -> threading.Thread:
+    """Create a daemon thread with an empty ``Context`` on Python 3.14+ so caller context vars are not retained."""
 
-
-class _Outbox:
-    """One FIFO under the client's condition, with direct removal of unsent requests."""
-
-    def __init__(self) -> None:
-        self._entries: collections.OrderedDict[object, _Entry] = collections.OrderedDict()
-
-    def __iter__(self):
-        return iter(self._entries.values())
-
-    def __len__(self) -> int:
-        return len(self._entries)
-
-    def append(self, entry: _Entry) -> None:
-        # Notices and answers can share wire ids with requests or with each other.
-        key = object() if entry[3] is None else entry[3]
-        self._entries[key] = entry
-
-    def popleft(self) -> _Entry:
-        return self._entries.popitem(last=False)[1]
-
-    def discard(self, request_id: int) -> None:
-        self._entries.pop(request_id, None)
-
-    def drop_requests(self) -> None:
-        self._entries = collections.OrderedDict(
-            (key, entry) for key, entry in self._entries.items() if entry[3] is None
-        )
+    if _THREAD_HAS_CONTEXT and threading.Thread is _REAL_THREAD:
+        return threading.Thread(target=target, name=name, daemon=True, context=contextvars.Context())
+    return threading.Thread(target=target, name=name, daemon=True)
 
 
 class McpClient:
@@ -141,9 +77,13 @@ class McpClient:
         self._outbox = _Outbox()
         self._unsent_answer_bytes = 0  # the answers owed and not yet written, the one being written included
         self._answers_dropped = 0  # in the stretch of drops under way
-        self._started = False
-        self._relisting = self._relist_again = False
-        self._relist_at_open = False  # a change notice came after initialized, before open finished
+        self._started = self._writer_started = self._out_closed = self._writing_deferred = False
+        self._startup = StartupGate(self._cond)
+        self._writing_id: int | None = None
+        self._due_claimed: set[int] = set()
+        self._settling_timeouts = 0
+        self._oom_ended = McpSessionEnded(CLIENT_SHUT)
+        self._relisting = self._relist_again = self._relist_at_open = False
         self._tools = ToolList()
         self._breach_times: collections.deque[float] = collections.deque()  # at most MAX_BREACHES, the newest
         self._timeout_records: collections.deque[dict] = collections.deque()
@@ -154,16 +94,24 @@ class McpClient:
         self.server_capabilities: dict = {}
         self.server_info: dict = {}
 
+    @property
+    def _deadline_thread(self) -> threading.Thread | None:
+        return self._startup.deadline
+
     # -- session ----------------------------------------------------------------------------------------
     def open(self, deadline_s: float = INITIALIZE_DEADLINE_S) -> dict:
         """Negotiate the session (see the module text); the server's ``initialize`` result."""
 
-        with self._cond:
-            if self._started:
-                raise RuntimeError("open is called once")
-            self._started = True
-        threading.Thread(target=self._read_loop, name="mcp-client-read", daemon=True).start()
-        threading.Thread(target=self._write_loop, name="mcp-client-write", daemon=True).start()
+        deadline_s = check_deadline(deadline_s)
+        self._startup.launch_workers(
+            self,
+            (
+                ("deadline", self._deadline_loop, "mcp-client-deadline"),
+                ("reader", self._read_loop, "mcp-client-read"),
+                ("writer", self._write_loop, "mcp-client-write"),
+            ),
+            _make_thread, McpSessionEnded, CLIENT_SHUT,
+        )
         limit_s = min(deadline_s, INITIALIZE_DEADLINE_S)  # the start limit used, named in its record
         deadline = time.monotonic() + limit_s
         start_bound = deadline_s >= INITIALIZE_DEADLINE_S  # equal counts as the start bound
@@ -179,13 +127,16 @@ class McpClient:
                     self._end(INITIALIZE_REFUSED)
                     raise McpSessionEnded(INITIALIZE_REFUSED, exc.detail) from exc
         except McpSessionEnded:
+            self._join_deadline()
             raise
         except McpClientError as exc:  # no answer within the deadline, a result that is not an object
             self._end(exc.code)
+            self._join_deadline()
             raise McpSessionEnded(self.ending or exc.code, exc.detail) from exc
         version = result.get("protocolVersion")
         if not isinstance(version, str) or version not in _ACCEPTED[asked]:
             self._end(PROTOCOL_UNSUPPORTED)
+            self._join_deadline()
             raise McpSessionEnded(PROTOCOL_UNSUPPORTED, _server_text(version, max_chars=MAX_SERVER_TEXT_CHARS))
         caps, info = result.get("capabilities"), result.get("serverInfo")
         self.protocol_version = version
@@ -198,6 +149,7 @@ class McpClient:
                 self._open = True
             relist, self._relist_at_open = self._relist_at_open, False
         if ending is not None:  # the session ended before open could return it open
+            self._join_deadline()
             raise McpSessionEnded(ending)
         if relist:  # the change notice the server sent once it read initialized is listed now
             self._schedule_relist()
@@ -220,34 +172,79 @@ class McpClient:
     def _init_params(version: str) -> dict:
         return {"protocolVersion": version, "capabilities": {}, "clientInfo": dict(_CLIENT_INFO)}
 
+    def _close_out_once(self) -> None:
+        with self._cond:
+            if self._out_closed:
+                return
+            self._out_closed = True
+        try:
+            self._out.close()
+        except Exception:  # noqa: BLE001 - already shut, or the owner shut it
+            pass
+
+    def _fallback_ended(self, ending: str) -> McpSessionEnded:
+        try:
+            return McpSessionEnded(ending)
+        except MemoryError:
+            return self._oom_ended
+
+    def _rollback_startup(self) -> None:
+        self._startup.rollback(self, CLIENT_SHUT, McpSessionEnded)
+
+    def _join_deadline(self) -> None:
+        with self._cond:
+            thread = self._startup.deadline
+        self._startup.join_thread("deadline", thread)
+
     def close(self) -> None:
         """End the session (``CLIENT_SHUT``) unless it has ended; never waits for the server."""
 
         self._end(CLIENT_SHUT)
+        me = threading.get_ident()
         with self._cond:
-            started = self._started
             self._started = True  # a later open is refused
-        if not started:  # no writer thread: shut the server's input here (nothing was queued)
-            try:
-                self._out.close()
-            except Exception:  # noqa: BLE001 - already shut, or the owner shut it
-                pass
+            while self._startup.state in ("starting", "aborting") and self._startup.opener_ident != me:
+                self._cond.wait()
+            if self._startup.state == "starting" and self._startup.opener_ident == me:
+                self._startup.abort()
+            writer_started = self._writer_started
+            incomplete = self._startup.workers() if self._startup.state == "abort_incomplete" else ()
+        if not writer_started:  # no writer thread owns outstream: shut the server's input here
+            self._close_out_once()
+        if incomplete:
+            if self._startup.join_started(incomplete):
+                with self._cond:
+                    self._startup.finish_abort()
+        else:
+            self._join_deadline()
+
+    def _end_locked(self, ending: str, waiting_out: list[_Pending] | None = None) -> list[_Pending]:
+        if self.ending is not None:
+            return []
+        if waiting_out is not None:
+            waiting_out.extend(self._pending.values())
+            waiting = waiting_out
+        else:
+            waiting = list(self._pending.values())
+        self.ending = ending
+        self._pending.clear()
+        self._deadlines.clear()
+        self._due_claimed.clear()
+        # A request not yet written is never written now: its caller is told the session ended. The writer
+        # finishes the write under way, sends the notices and answers it holds, then shuts outstream.
+        try:
+            self._outbox.drop_requests()
+        finally:
+            self._cond.notify_all()
+        return waiting
 
     def _end(self, ending: str) -> None:
-        with self._cond:
-            if self.ending is not None:
-                return
-            self.ending = ending
-            waiting = list(self._pending.values())
-            self._pending.clear()
-            self._deadlines.clear()
-            # A request not yet written is never written now: its caller is told the session ended. The writer
-            # finishes the write under way, sends the notices and answers it holds, then shuts outstream.
-            self._outbox.drop_requests()
-            self._cond.notify_all()
-        for pending in waiting:
-            pending.failure = McpSessionEnded(ending)
-            pending.done.set()
+        fallback, waiting = self._fallback_ended(ending), []
+        try:
+            with self._cond:
+                self._end_locked(ending, waiting)
+        finally:
+            settle_waiting(waiting, ending, McpSessionEnded, fallback)
 
     def _breach(self, code: str, detail: dict, wake: Callable[[], Any] | None = None) -> None:
         """Record a limit that fired and count it; at ``MAX_BREACHES`` within ``BREACH_WINDOW_S`` in this session
@@ -294,8 +291,12 @@ class McpClient:
         with self._cond:
             self._timeout_records.extend(records)
             if self._record_thread is None:
-                worker = threading.Thread(target=self._record_loop, name="mcp-client-record", daemon=True)
-                worker.start()
+                worker = _make_thread(self._record_loop, "mcp-client-record")
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # Leave records queued with no active worker; never block callers or kill the deadline loop.
+                    return
                 self._record_thread = worker
 
     def _record_loop(self) -> None:
@@ -319,6 +320,7 @@ class McpClient:
             return _marked_copy(self._tools)
 
     def list_tools(self, deadline_s: float = CALL_DEADLINE_S) -> ToolList:
+        deadline_s = check_deadline(deadline_s)
         limit_s = min(deadline_s, CALL_DEADLINE_S)
         deadline = time.monotonic() + limit_s  # one deadline for the whole listing
         tools = ToolList()
@@ -391,6 +393,7 @@ class McpClient:
     # -- requests ----------------------------------------------------------------------------------------
     def _request(self, method: str, params: dict, on_progress: Callable[[dict], Any] | None,
                  deadline_s: float, cancel: bool = True) -> ToolCall:
+        deadline_s = check_deadline(deadline_s)
         made = time.monotonic()
         limit_s, ceiling = min(deadline_s, CALL_DEADLINE_S), made + CALL_CEILING_S
         pending = _Pending(on_progress, method, min(made + limit_s, ceiling), limit_s, ceiling,
@@ -404,6 +407,7 @@ class McpClient:
             self._pending[request_id] = pending
             if cancel and pending.deadline < math.inf:
                 heapq.heappush(self._deadlines, (pending.deadline, request_id))
+                self._cond.notify_all()
         if method == "tools/call":  # always: a server may report progress only on a request that carries a token
             params = {**params, "_meta": {"progressToken": request_id}}
         try:
@@ -419,18 +423,16 @@ class McpClient:
     def _pop_pending(self, request_id: int) -> _Pending | None:
         """Under the lock, retire a request and bound stale timers even with a stalled writer."""
 
-        pending = self._pending.pop(request_id, None)
-        if not self._pending:
-            self._deadlines.clear()
-        elif len(self._deadlines) > 2 * len(self._pending) + 32:
-            self._deadlines = [pair for pair in self._deadlines if pair[1] in self._pending]
-            heapq.heapify(self._deadlines)
-        return pending
+        return pop_pending(self._pending, self._deadlines, request_id)
 
     def _time_out(self, request_id: int) -> bool:
         """End a call whose deadline has passed (``CALL_TIMEOUT``), from whichever path sees it first: its
-        caller's ``wait``, the writer's thread or the reader. ``False`` only while the call is in flight and its
-        deadline, which a progress report may have moved, has not passed."""
+        caller's ``wait``, the reader, the dedicated deadline worker, or the writer before transmitting an
+        overdue unsent frame. A request currently blocked inside ``_write`` defers background expiration
+        until ``_write`` completes (settling as ``CALL_TIMEOUT`` after a successful write or ``OUTPUT_FAILED``
+        after a failed write; a permanently blocked write retains its own pending request until unblocked,
+        answered, abandoned, or ended). ``False`` only while the call is in flight and its deadline, which a
+        progress report may have moved, has not passed."""
 
         return self._abandon(request_id, CALL_TIMEOUT, due=True) is not None
 
@@ -439,26 +441,43 @@ class McpClient:
         ended before its request was written is taken out of the outbox and never sent, and
         no cancel goes out for it; a timeout at the client's own deadline or at the ceiling is a breach."""
 
-        with self._cond:
-            pending = self._pending.get(request_id)
-            if pending is None:  # answered, abandoned or ended already
-                return False
-            if due and pending.deadline > time.monotonic():
-                return None
-            self._pop_pending(request_id)
-            ceiling = pending.method == "tools/call" and pending.deadline >= pending.ceiling
-            unsent = not pending.written
-            if unsent:  # the server never saw it: nothing of it goes out
-                self._outbox.discard(request_id)
-        pending.failure = McpClientError(code, f"request {request_id}")
-        if pending.cancel and not unsent:
-            self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                        "params": {"requestId": request_id, "reason": code}})
-        if code == CALL_TIMEOUT and (pending.at_limit or ceiling):  # counted, then the caller woken, then the record
-            self._breach(CALL_TIMEOUT, {"request": request_id, **({"reason": CALL_CUT_CEILING} if ceiling else {})},
-                         wake=pending.done.set)
-        else:
-            pending.done.set()
+        failure = McpClientError(code, f"request {request_id}")
+        pending: _Pending | None = None
+        settling = False
+        try:
+            with self._cond:
+                found = self._pending.get(request_id)
+                if found is None:  # answered, abandoned or ended already
+                    return False
+                if due and found.deadline > time.monotonic():
+                    return None
+                pending = found
+                pending.failure = failure
+                ceiling = pending.method == "tools/call" and pending.deadline >= pending.ceiling
+                unsent = not pending.written
+                if code == CALL_TIMEOUT:
+                    self._settling_timeouts += 1
+                    settling = True
+                try:
+                    self._pop_pending(request_id)
+                    if unsent:  # the server never saw it: nothing of it goes out
+                        self._outbox.discard(request_id)
+                except BaseException:
+                    self._pending.pop(request_id, None)
+                    raise
+            if pending.cancel and not unsent:
+                self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                            "params": {"requestId": request_id, "reason": code}})
+            if code == CALL_TIMEOUT and (pending.at_limit or ceiling):  # counted, then woken, then recorded
+                self._breach(CALL_TIMEOUT, {"request": request_id, **({"reason": CALL_CUT_CEILING} if ceiling else {})},
+                             wake=pending.done.set)
+        finally:
+            if settling:
+                with self._cond:
+                    self._settling_timeouts -= 1
+                    self._cond.notify_all()
+            if pending is not None:
+                pending.done.set()
         return True
 
     def _send(self, message: dict, request_id: int | None = None) -> bool:
@@ -467,7 +486,7 @@ class McpClient:
             if self.ending is not None or (request_id is not None and request_id not in self._pending):
                 return False
             self._outbox.append((message, 0, data, request_id))
-            self._cond.notify()
+            self._cond.notify_all()
             return True
 
     def _answer(self, message: dict) -> None:
@@ -488,90 +507,97 @@ class McpClient:
                     resumed, self._answers_dropped = self._answers_dropped, 0
                 self._unsent_answer_bytes += size
                 self._outbox.append((message, size, data, None))
-                self._cond.notify()
+                self._cond.notify_all()
         if started:
             self._breach(ANSWERS_DROPPED, {"pending_bytes": started, "limit_bytes": MAX_UNSENT_ANSWER_BYTES})
         elif resumed:
             self._callback(self._on_record, {"record": ANSWERS_DROPPED, "dropped": resumed})
 
     def _write_loop(self) -> None:
+        owns_out = False
         try:
+            if not self._startup.wait_ready():
+                return
+            owns_out = True
             while True:
                 with self._cond:
-                    due, entry = self._next_job()
+                    due, entry = self._next_job(track_writing=True)
                 if due:
-                    for request_id in due:
-                        self._time_out(request_id)
+                    run_due_batch(self, due, error_ending=OUTPUT_FAILED)
                     continue
                 if entry is None:
                     break
-                _message, size, data, _request = entry
-                written = self._write(data)
-                if size:
-                    with self._cond:
-                        self._unsent_answer_bytes -= size
-                if not written:
-                    self._end(OUTPUT_FAILED)
+                _message, size, data, request_id = entry
+                if not self._write(data):
+                    fallback, waiting = self._fallback_ended(OUTPUT_FAILED), []
+                    try:
+                        with self._cond:
+                            if size:
+                                self._unsent_answer_bytes -= size
+                            if request_id is not None and self._writing_id == request_id:
+                                self._writing_id = None
+                                self._writing_deferred = False
+                            self._end_locked(OUTPUT_FAILED, waiting)
+                    finally:
+                        settle_waiting(waiting, OUTPUT_FAILED, McpSessionEnded, fallback)
                     break
-        except BaseException:  # the stream raised what is not an Exception: the session still ends, typed
+                with self._cond:
+                    finish_write_locked(self, size, request_id)
+        except BaseException:  # gate or stream raised: the session still ends, typed
             self._end(OUTPUT_FAILED)
             raise
         finally:
-            try:
-                self._out.close()
-            except Exception:  # noqa: BLE001 - a failed or already shut stream
-                pass
+            with self._cond:
+                self._writing_id = None
+                self._writing_deferred = False
+                should_close = owns_out or self._writer_started
+            if should_close:
+                self._close_out_once()
 
-    def _next_job(self) -> tuple[list, tuple | None]:
-        """Under the lock, waiting for the first of them: the ids of the calls whose deadline has passed, or the
-        next message to write, or ``([], None)`` once the session has ended and the outbox is empty."""
+    def _next_job(self, *, track_writing: bool = False) -> tuple[list[int], _Entry | None]:
+        """Under the lock, wait for overdue request ids (due-before-write) or the next message to write,
+        or ``([], None)`` once the session has ended and the outbox is empty."""
 
-        while True:
-            now, first, due = time.monotonic(), math.inf, []
-            while self._deadlines:
-                deadline, request_id = self._deadlines[0]
-                pending = self._pending.get(request_id)
-                if pending is None:
-                    heapq.heappop(self._deadlines)
-                elif deadline > now:
-                    first = deadline
-                    break
-                elif pending.deadline > now:  # extended by progress since it was queued
-                    heapq.heapreplace(self._deadlines, (pending.deadline, request_id))
-                else:
-                    heapq.heappop(self._deadlines)
-                    due.append(request_id)
-            if due:
-                due.sort()  # preserve request order for cancellations and breach records
-                return due, None
-            if self._outbox:
-                entry = self._outbox.popleft()
-                taken = self._pending.get(entry[3]) if entry[3] is not None else None
-                if taken is not None:
-                    taken.written = True
-                return [], entry
-            if self.ending is not None:
-                return [], None
-            self._cond.wait(None if first == math.inf else first - now)
+        return next_job_locked(self, time.monotonic, track_writing=track_writing)
+
+    def _deadline_loop(self) -> None:
+        """Independently expire overdue requests even while the writer is blocked in ``_write``."""
+
+        try:
+            if not self._startup.wait_ready():
+                return
+            while True:
+                with self._cond:
+                    due = self._next_due()
+                if due is None:
+                    return
+                run_due_batch(self, due, error_ending=CLIENT_SHUT)
+        except Exception:  # noqa: BLE001 - never die silently and strand remaining pending requests
+            self._end(CLIENT_SHUT)
+            return
+        except BaseException:
+            self._end(CLIENT_SHUT)
+            raise
+
+    def _next_due(self) -> list[int] | None:
+        """Under the lock, return overdue request ids in order or ``None`` once the session has ended."""
+
+        return next_due_locked(self, time.monotonic)
 
     def _write(self, data: bytes) -> bool:
         """The bytes of one message, whole (a short write is given the rest), then flushed; ``False`` when the
         stream failed (a write took nothing, or raised): the rule of the Control MCP server's ``FrameWriter``."""
 
-        try:
-            view = memoryview(data)
-            while view:
-                taken = self._out.write(view)
-                if not taken or taken < 0:  # 0, None (a raw stream that would block) or a negative count
-                    return False
-                view = view[taken:]
-            self._out.flush()
-            return True
-        except Exception:  # noqa: BLE001 - a pipe the server stopped reading, a stream already shut
-            return False
+        return write_all(self._out, data)
 
     # -- reading -----------------------------------------------------------------------------------------
     def _read_loop(self) -> None:
+        try:
+            if not self._startup.wait_ready():
+                return
+        except BaseException:
+            self._end(SERVER_GONE)
+            raise
         ending = SERVER_GONE
         try:
             while self.ending is None:
@@ -733,7 +759,7 @@ class McpClient:
                 return
             self._relisting = True
         try:
-            threading.Thread(target=self._relist_loop, name="mcp-client-relist", daemon=True).start()
+            _make_thread(self._relist_loop, "mcp-client-relist").start()
         except RuntimeError:  # no thread: the next notice tries again
             with self._cond:
                 self._relisting = False

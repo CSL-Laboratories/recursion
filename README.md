@@ -170,7 +170,7 @@ hand.
 |---|---|
 | `core/` | Pure-Python reference runtime `recursion_core` (`core/recursion_core/`), its package list (`core/CORE-PACKAGES.toml`), and core contract and DST tests (`core/tests/`) |
 | `native/` | Four-crate Rust workspace (`native/Cargo.toml`): `csl-ring-verus`, `csl-ffi-kani`, `csl-crypto-jcs` and `csl-recursion-native`, plus `benches_gungraun` benchmarks and `fuzz` targets |
-| `verification/` | Formal verification suite ([verification/README.md](verification/README.md)): Verus model proofs with executable refinement `PV-01`..`PV-08`, Kani/CBMC harnesses `PK-01`..`PK-05`, Miri under Tree Borrows, TLA+/TLC `PT-01`..`PT-02` (`verification/tla/`), and a three-surface anti-vacuity mutation harness (`verification/anti_vacuity/`) |
+| `verification/` | Formal verification suite ([verification/README.md](https://github.com/CSL-Laboratories/recursion/blob/master/verification/README.md)): Verus model proofs with executable refinement `PV-01`..`PV-08`, Kani/CBMC harnesses `PK-01`..`PK-05`, Miri under Tree Borrows, TLA+/TLC `PT-01`..`PT-02` (`verification/tla/`), and a three-surface anti-vacuity mutation harness (`verification/anti_vacuity/`) |
 | `tests/` | Cross-layer native parity (`tests/native_parity/`), verification gate suites (`tests/verification/`), and replay, extension, UI surface and OS integration tests |
 | `schemas/` | JSON schemas for control (`schemas/control/v1/`, `schemas/control/v2/`), control-plane (`schemas/control-plane/v3/`), plugin (`schemas/plugin/v1/`) and settings (`schemas/settings/v1/`) surfaces |
 | `conformance/` | Wire-protocol conformance client, rules and tests |
@@ -185,9 +185,9 @@ hand.
 
 ## Governance and contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute. [SECURITY.md](SECURITY.md) is
-the security policy, still a draft. [ANCHOR.md](ANCHOR.md) says why the work exists;
-[CONTROL_PLANE.md](CONTROL_PLANE.md) says who decides.
+[CONTRIBUTING.md](https://github.com/CSL-Laboratories/recursion/blob/master/CONTRIBUTING.md) says how to contribute. [SECURITY.md](https://github.com/CSL-Laboratories/recursion/blob/master/SECURITY.md) is
+the security policy. [ANCHOR.md](https://github.com/CSL-Laboratories/recursion/blob/master/ANCHOR.md) says why the work exists;
+[CONTROL_PLANE.md](https://github.com/CSL-Laboratories/recursion/blob/master/CONTROL_PLANE.md) says who decides.
 
 ## Licence
 

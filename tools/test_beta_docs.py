@@ -357,8 +357,15 @@ class BetaDocsTests(unittest.TestCase):
 
     def test_readme_links(self):
         readme = (ROOT / "README.md").read_text(encoding="ascii")
-        found = re.findall(rf"\]\((https://github\.com/{re.escape(REPO)}/blob/master/[^)\s]+)\)", readme)
-        self.assertEqual(set(found), {f"https://github.com/{REPO}/blob/master/{rel}" for rel in self.docs})
+        prefix = f"https://github.com/{REPO}/blob/master/"
+        found = re.findall(rf"\]\(({re.escape(prefix)}[^)\s]+)\)", readme)
+        self.assertLessEqual({prefix + rel for rel in self.docs}, set(found))
+        for url in found:
+            target = (ROOT / url.removeprefix(prefix).partition("#")[0]).resolve()
+            self.assertTrue(target.is_relative_to(ROOT) and target.is_file(), url)
+        non_master = re.findall(rf"\]\((https://github\.com/{re.escape(REPO)}/blob/(?!master/)[^)\s]+)\)", readme)
+        self.assertEqual(non_master, [], f"non-master blob links in README.md: {non_master}")
+        self.assertNotIn("still a draft", readme.lower())
 
 
 if __name__ == "__main__":

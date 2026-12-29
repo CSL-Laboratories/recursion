@@ -20,20 +20,25 @@ to use, or raises ``Refused`` with one of three codes:
   the order met.
 
 An IPv4 address carried inside IPv6 (``::ffff:0:0/96``, ``::ffff:0:0:0/96``, ``::/96``,
-``64:ff9b::/96``, ``64:ff9b:1::/48``, 6to4 ``2002::/16`` and Teredo ``2001::/32``) is
-checked as the IPv4 address it carries, by the same rules; a form that carries
-several (Teredo's server and client, the readings of a local NAT64 address) passes only
-if each of them passes. A local NAT64 address is read under each standard layout, so
-under the /48 and /56 layouts, whose last four bytes are zero, its /96 reading is
-0.0.0.0 and it is refused whatever it carries; under /64 two of its readings take in the
-operator's own bits, and it passes only when those readings pass too. ``0.0.0.0/8``,
-``240.0.0.0/4`` and the old site-local ``fec0::/10`` are ``not_routable``. A known cloud
+``64:ff9b::/96``, ``64:ff9b:1::/48``, 6to4 ``2002::/16``, Teredo ``2001::/32`` and
+ISATAP ``*::0000:5efe:0:0`` / ``*::0200:5efe:0:0``) is checked as the IPv4 address it
+carries, by the same rules; a form that carries several (Teredo's server and client,
+the readings of a local NAT64 address, or ISATAP's outer IPv6 and embedded IPv4) passes
+only if each of them passes. Non-routable IANA special-purpose ranges (``0.0.0.0/8``,
+``192.0.0.0/24``, ``192.0.2.0/24``, ``192.88.99.0/24``, ``198.18.0.0/15``,
+``198.51.100.0/24``, ``203.0.113.0/24``, ``240.0.0.0/4``, ``100::/64``,
+``2001:2::/48``, ``2001:10::/28``, ``2001:20::/28``, ``2001:db8::/32``, ``3fff::/20``,
+and ``fec0::/10``) and any IPv6 address bearing a ``%zone_id`` are refused as
+``not_routable`` unless already refused under a more specific class. Whole-block refusal
+for ``192.0.0.0/24`` (including ``192.0.0.9`` and ``192.0.0.10`` protocol anycasts) and
+``2001:20::/28`` (RFC 7343 ORCHIDv2 overlay identifiers) is a deliberate fail-closed
+policy stricter than stdlib ``ipaddress.is_global``. A known cloud
 platform address that holds secrets (``_PLATFORM_ADDRESSES``) is ``platform_address``,
 looked at before every class and refused under every setting. The person's
-``allow_private_addresses`` (default off; it loosens safety) lets the class
-``private`` pass and no other. The address ranges are written out
-here rather than taken from ``ipaddress``'s ``is_private`` and similar properties,
-whose meaning has changed between Python versions.
+``allow_private_addresses`` (default off; it loosens safety) lets the class ``private``
+pass (without a zone id) and no other. The address ranges are written out here rather
+than taken from ``ipaddress``'s ``is_private`` and similar properties, whose meaning has
+changed between Python versions.
 """
 
 from __future__ import annotations
@@ -46,6 +51,8 @@ from .manifest import _HOST, ReservedEffects
 __all__ = ["check_destination"]
 
 _DEFAULT_PORT = 443
+_IPv6Address = ipaddress.IPv6Address
+_OCTETS: dict[str, int] = {str(i): i for i in range(256)}
 
 
 def _nets(*cidrs: str) -> tuple:
@@ -63,13 +70,16 @@ _CLASSES = (
     ("multicast", _nets("224.0.0.0/4", "ff00::/8")),
     ("broadcast", _nets("255.255.255.255/32")),
     # Looked at last, so 0.0.0.0 stays unspecified and 255.255.255.255 broadcast.
-    ("not_routable", _nets("0.0.0.0/8", "240.0.0.0/4", "fec0::/10")),
+    ("not_routable", _nets(
+        "0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+        "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+        "100::/64", "2001:2::/48", "2001:10::/28", "2001:20::/28",
+        "2001:db8::/32", "3fff::/20", "fec0::/10",
+    )),
 )
 # The known cloud platform addresses that hold secrets (instance metadata, credentials,
 # the platform's own services). Each is refused as platform_address under every setting,
-# before any class is looked at: some sit in public space, two inside fc00::/7 (which the
-# person's allow_private_addresses lets pass), and the rest stay refused here whatever a
-# later change does to their class.
+# before any class is looked at.
 _PLATFORM_ADDRESSES = frozenset(ipaddress.ip_address(a) for a in (
     "169.254.169.254",  # instance metadata on several clouds
     "169.254.170.2",    # one cloud's container credentials and metadata
@@ -78,72 +88,160 @@ _PLATFORM_ADDRESSES = frozenset(ipaddress.ip_address(a) for a in (
     "fd00:ec2::254",    # one cloud's IPv6 instance metadata
     "fd20:ce::254",     # another cloud's IPv6 instance metadata
 ))
-# The one class the person's allow_private_addresses lets pass.
-_PRIVATE_ALLOWED = frozenset({"private"})
-# IPv6 forms that carry an IPv4 address. Each is judged as the IPv4 address it carries,
-# by the same rules as that address written plainly.
-_V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
-_V4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
-_V4_COMPATIBLE = ipaddress.ip_network("::/96")
-_NAT64 = ipaddress.ip_network("64:ff9b::/96")
-_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
-_NAT64_LOCAL_96 = ipaddress.ip_network("64:ff9b:1::/96")
-_SIX_TO_FOUR = ipaddress.ip_network("2002::/16")
-_TEREDO = ipaddress.ip_network("2001::/32")
+_PLATFORM_V4 = frozenset(int(a) for a in _PLATFORM_ADDRESSES if a.version == 4)
+_PLATFORM_V6 = frozenset(int(a) for a in _PLATFORM_ADDRESSES if a.version == 6)
+
+# Integer prefix constants for carried IPv4-in-IPv6 forms.
+_NAT64_HI96 = 0x0064FF9B0000000000000000
+_NAT64_LOCAL_HI96 = 0x0064FF9B0001000000000000
+_NAT64_LOCAL_HI48 = 0x0064FF9B0001
+_DISCARD_V6_HI64 = 0x0100000000000000
 
 
 def _split(destination: str) -> tuple | None:
     """``(host, port)`` of a destination in the manifest's form, or ``None``."""
     if type(destination) is not str or not _HOST.fullmatch(destination):
         return None
-    host, sep, port = destination.partition(":")
-    if not sep:
-        return host, _DEFAULT_PORT
-    if port.startswith("0") or not 1 <= int(port) <= 65535:
+    if ":" not in destination:
+        return destination, _DEFAULT_PORT
+    host, _, port = destination.partition(":")
+    if port[0] == "0":
         return None
-    return host, int(port)
+    num = int(port)
+    if not 1 <= num <= 65535:
+        return None
+    return host, num
 
 
-def _carried_ipv4(address) -> tuple:
-    """The IPv4 addresses an IPv6 address carries, judged in its place (none: empty)."""
-    b = address.packed
-    v4 = ipaddress.IPv4Address
-    if any(address in n for n in (_V4_MAPPED, _V4_TRANSLATED, _NAT64, _NAT64_LOCAL_96)):
-        return (v4(b[12:16]),)
-    if address in _V4_COMPATIBLE and int(address) > 1:  # :: and ::1 keep their own class
-        return (v4(b[12:16]),)
-    if address in _NAT64_LOCAL:
-        # A local translator may use any standard layout (prefix /48, /56, /64 or /96):
-        # every IPv4 address one of them could read here must pass.
-        return tuple(v4(x) for x in (b[6:8] + b[9:11], b[7:8] + b[9:12], b[9:13], b[12:16]))
-    if address in _SIX_TO_FOUR:
-        return (v4(b[2:6]),)
-    if address in _TEREDO:
-        return address.teredo  # (server, client): both must pass
-    return ()
+def _parse_v4_int(text: str, _octets: dict[str, int] = _OCTETS) -> int | None:
+    """Parse a strict canonical dotted-quad IPv4 string to a 32-bit int, or ``None``."""
+    parts = text.split(".")
+    if len(parts) != 4:
+        return None
+    a = _octets.get(parts[0])
+    b = _octets.get(parts[1])
+    c = _octets.get(parts[2])
+    d = _octets.get(parts[3])
+    if a is None or b is None or c is None or d is None:
+        return None
+    return (a << 24) | (b << 16) | (c << 8) | d
 
 
-def _one_class(address) -> str | None:
-    # Compared without a zone id: ``fd20:ce::254%eth0`` is the same machine.
-    if ipaddress.ip_address(address.packed) in _PLATFORM_ADDRESSES:
+def _v4_class_int(ip: int, _platform: frozenset[int] = _PLATFORM_V4) -> str | None:
+    """Classify a 32-bit IPv4 integer with zero ipaddress allocations."""
+    if ip in _platform:
         return "platform_address"
-    for name, nets in _CLASSES:
-        if any(address.version == n.version and address in n for n in nets):
-            return name
+    hi = ip >> 24
+    if hi == 10:
+        return "private"
+    if hi == 127:
+        return "loopback"
+    if hi == 0:
+        return "unspecified" if ip == 0 else "not_routable"
+    if hi >= 224:
+        if hi < 240:
+            return "multicast"
+        return "broadcast" if ip == 0xFFFFFFFF else "not_routable"
+    if hi == 169:
+        return "link_local" if (ip >> 16) == 0xA9FE else None
+    if hi == 172:
+        return "private" if (ip >> 20) == 0xAC1 else None
+    if hi == 192:
+        if (ip >> 16) == 0xC0A8:
+            return "private"
+        top24 = ip >> 8
+        if top24 == 0xC00000 or top24 == 0xC00002 or top24 == 0xC05863:
+            return "not_routable"
+        return None
+    if hi == 100:
+        return "carrier_grade_nat" if (ip >> 22) == 0x191 else None
+    if hi == 198:
+        if (ip >> 17) == 0x6309 or (ip >> 8) == 0xC63364:
+            return "not_routable"
+        return None
+    if hi == 203:
+        return "not_routable" if (ip >> 8) == 0xCB0071 else None
     return None
 
 
-def _address_class(address, allowed: frozenset = frozenset()) -> str | None:
-    # Every address carried is judged: the first class met that ``allowed`` does not let
-    # pass names the address; when each one passes, the first class met (or None).
-    carried = _carried_ipv4(address) if address.version == 6 else ()
+def _v6_one_class_int(ip: int, _platform: frozenset[int] = _PLATFORM_V6) -> str | None:
+    """Classify a 128-bit IPv6 integer itself (without carried-IPv4 extraction)."""
+    if ip in _platform:
+        return "platform_address"
+    if ip <= 1:
+        return "unspecified" if ip == 0 else "loopback"
+    top16 = ip >> 112
+    if top16 >= 0xFC00:
+        if top16 >= 0xFF00:
+            return "multicast"
+        if top16 < 0xFE00:
+            return "private"
+        if top16 >= 0xFEC0:
+            return "not_routable"
+        return "link_local" if top16 >= 0xFE80 else None
+    if top16 == 0x0100:
+        return "not_routable" if (ip >> 64) == _DISCARD_V6_HI64 else None
+    if top16 == 0x2001:
+        top32 = ip >> 96
+        if top32 == 0x20010DB8 or (ip >> 80) == 0x200100020000 or 0x20010010 <= top32 <= 0x2001002F:
+            return "not_routable"
+        return None
+    if top16 == 0x3FFF and (ip >> 108) == 0x3FFF0:
+        return "not_routable"
+    return None
+
+
+def _judge_v4_many(v4s: tuple[int, ...], allow_private: bool) -> str | None:
     first = None
-    for one in carried or (address,):
-        name = _one_class(one)
-        if name is not None and name not in allowed:
+    for v4 in v4s:
+        name = _v4_class_int(v4)
+        if name is not None and not (allow_private and name == "private"):
             return name
-        first = first or name
+        if first is None:
+            first = name
     return first
+
+
+def _v6_class_int(ip: int, has_zone: bool, allow_private: bool) -> str | None:
+    """Classify a 128-bit IPv6 integer, all carried IPv4 forms, ISATAP, and %zone_id."""
+    if ip in _PLATFORM_V6:
+        return "platform_address"
+    hi96 = ip >> 32
+    check_isatap = False
+    if (hi96 == 0xFFFF or hi96 == 0xFFFF0000 or hi96 == _NAT64_HI96
+            or hi96 == _NAT64_LOCAL_HI96 or (hi96 == 0 and ip > 1)):
+        name = _v4_class_int(ip & 0xFFFFFFFF)
+    else:
+        top16 = ip >> 112
+        if top16 == 0x0064 and (ip >> 80) == _NAT64_LOCAL_HI48:
+            name = _judge_v4_many((
+                (((ip >> 64) & 0xFFFF) << 16) | ((ip >> 40) & 0xFFFF),
+                (((ip >> 64) & 0xFF) << 24) | ((ip >> 32) & 0xFFFFFF),
+                (ip >> 24) & 0xFFFFFFFF,
+                ip & 0xFFFFFFFF,
+            ), allow_private)
+        elif top16 == 0x2002:
+            name = _v4_class_int((ip >> 80) & 0xFFFFFFFF)
+            check_isatap = True
+        elif top16 == 0x2001 and (ip >> 96) == 0x20010000:
+            name = _judge_v4_many(
+                ((ip >> 64) & 0xFFFFFFFF, (ip & 0xFFFFFFFF) ^ 0xFFFFFFFF), allow_private,
+            )
+        else:
+            name = _v6_one_class_int(ip)
+            check_isatap = True
+    if check_isatap and (hi96 & 0xFCFFFFFF) == 0x00005EFE:
+        inner = _v4_class_int(ip & 0xFFFFFFFF)
+        if inner == "platform_address":
+            return "platform_address"
+        if name is None or (allow_private and name == "private"):
+            if inner is not None and not (allow_private and inner == "private"):
+                name = inner
+            elif name is None:
+                name = inner
+    if has_zone and (name is None or (allow_private and name == "private")):
+        return "not_routable"
+    return name
 
 
 def check_destination(destination: str, granted, reserved: ReservedEffects, addresses, *,
@@ -164,10 +262,16 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise TypeError("reserved must be a ReservedEffects")
     if isinstance(granted, (str, bytes)) or isinstance(addresses, (str, bytes)):
         raise TypeError("granted and addresses are lists of strings")
-    granted = tuple(granted)
-    addresses = tuple(addresses)
-    if any(type(g) is not str for g in granted) or any(type(a) is not str for a in addresses):
-        raise TypeError("granted and addresses are lists of strings")
+    if type(granted) is not tuple:
+        granted = tuple(granted)
+    if type(addresses) is not tuple:
+        addresses = tuple(addresses)
+    for g in granted:
+        if type(g) is not str:
+            raise TypeError("granted and addresses are lists of strings")
+    for a in addresses:
+        if type(a) is not str:
+            raise TypeError("granted and addresses are lists of strings")
 
     asked = _split(destination)
     # The grammar permits one spelling per port (no leading zeros). For
@@ -183,13 +287,45 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise Refused("destination_reserved")
     if not addresses:
         raise ValueError("no address given")
-    parsed = tuple(ipaddress.ip_address(a) for a in addresses)
-    allowed = _PRIVATE_ALLOWED if allow_private_addresses else frozenset()
-    refused = []
-    for address in parsed:
-        name = _address_class(address, allowed)
-        if name is None or name in allowed:
-            return str(address)
+
+    if len(addresses) == 1:
+        raw = addresses[0]
+        v4 = _parse_v4_int(raw)
+        if v4 is not None:
+            name = _v4_class_int(v4)
+            if name is None or (allow_private_addresses and name == "private"):
+                return raw
+            raise Refused("address_refused", name)
+        if ":" not in raw:
+            raise ValueError("invalid IP address")
+        try:
+            addr = _IPv6Address(raw)
+        except ValueError:
+            raise ValueError("invalid IP address") from None
+        name = _v6_class_int(int(addr), "%" in raw, allow_private_addresses)
+        if name is None or (allow_private_addresses and name == "private"):
+            return str(addr)
+        raise Refused("address_refused", name)
+
+    parsed = []
+    for raw in addresses:
+        v4 = _parse_v4_int(raw)
+        if v4 is not None:
+            parsed.append((4, v4, False, raw))
+        elif ":" in raw:
+            try:
+                addr = _IPv6Address(raw)
+            except ValueError:
+                raise ValueError("invalid IP address") from None
+            parsed.append((6, int(addr), "%" in raw, addr))
+        else:
+            raise ValueError("invalid IP address")
+
+    refused: list[str] = []
+    for ver, ip_int, has_zone, raw_or_addr in parsed:
+        name = _v4_class_int(ip_int) if ver == 4 else _v6_class_int(ip_int, has_zone, allow_private_addresses)
+        if name is None or (allow_private_addresses and name == "private"):
+            return raw_or_addr if ver == 4 else str(raw_or_addr)
         if name not in refused:
             refused.append(name)
     raise Refused("address_refused", ",".join(refused))

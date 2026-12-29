@@ -17,11 +17,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 
 __all__ = ["NAMES", "dispatch", "parser"]
 
 NAMES = ("approval",)
 _UNTRUSTED = "  | "  # the marker before a line that carries an engine's or a plugin's text
+_TRUST_LEVELS = frozenset({"trusted", "untrusted"})
+_LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 
 
 def _revision(value: str) -> int:
@@ -56,6 +61,19 @@ def _command_id() -> str:
     return "cli-" + secrets.token_hex(16)
 
 
+def _has_unsafe_terminal_chars(text: str) -> bool:
+    return _LINE_BREAKS.search(text) is not None or _CONTROL_CHARS.search(text) is not None
+
+
+def _escape_char(match: re.Match[str]) -> str:
+    code = ord(match.group(0))
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+
+
+def _sanitize_segment(text: str) -> str:
+    return _CONTROL_CHARS.sub(_escape_char, _ANSI_ESCAPE.sub("", text))
+
+
 def _print_lines(out, approval: dict) -> None:
     def write(text: str) -> None:
         try:
@@ -65,28 +83,41 @@ def _print_lines(out, approval: dict) -> None:
             out.write(text.encode(encoding, "backslashreplace").decode(encoding))
 
     for line in approval["rendered"]:
-        write((line["text"] if line["trust"] == "trusted" else _UNTRUSTED + line["text"]) + "\n")
-    write("revision: %d\ndigest: %s\nstate: %s\n" % (approval["revision"], approval["digest"], approval["state"]))
+        lead = "" if line.get("trust") == "trusted" else _UNTRUSTED
+        for segment in _LINE_BREAKS.split(line["text"]):
+            write(lead + _sanitize_segment(segment) + "\n")
+    digest = _sanitize_segment(_LINE_BREAKS.sub(" ", approval["digest"]))
+    state = _sanitize_segment(_LINE_BREAKS.sub(" ", approval["state"]))
+    write("revision: %d\ndigest: %s\nstate: %s\n" % (approval["revision"], digest, state))
 
 
 def _valid_approval(approval, action: str) -> bool:
-    if not isinstance(approval, dict) or not isinstance(approval.get("state"), str):
+    if not isinstance(approval, dict):
+        return False
+    state = approval.get("state")
+    if type(state) is not str or not state or _has_unsafe_terminal_chars(state):
         return False
     if action != "open":
         return True
+    revision = approval.get("revision")
+    digest = approval.get("digest")
     lines = approval.get("rendered")
     return (
-        type(approval.get("revision")) is int
-        and isinstance(approval.get("digest"), str)
+        type(revision) is int
+        and revision >= 1
+        and type(digest) is str
+        and bool(digest)
+        and not _has_unsafe_terminal_chars(digest)
         and isinstance(lines, list)
         and all(
             isinstance(line, dict)
-            and isinstance(line.get("text"), str)
-            and isinstance(line.get("trust"), str)
+            and type(line.get("trust")) is str
+            and line["trust"] in _TRUST_LEVELS
+            and type(line.get("text")) is str
+            and not _has_unsafe_terminal_chars(line["text"])
             for line in lines
         )
     )
-
 
 
 def dispatch(args, client) -> int:
@@ -95,6 +126,10 @@ def dispatch(args, client) -> int:
         params = {key: value for key, value in (("session_id", args.session), ("state", args.state),
                                                 ("after", getattr(args, "after", None))) if value is not None}
         answer = client.call("approval.list", params)
+        if not isinstance(answer, dict):
+            args.err.write(json.dumps({"code": "control_api_unavailable", "delivered": False,
+                                       "detail": "daemon:invalid_reply"}, sort_keys=True) + "\n")
+            return 1
         args.out.write(json.dumps(answer, sort_keys=True) + "\n")
         return 0 if answer.get("code") == "ok" else 1
     if action == "open":
@@ -104,6 +139,10 @@ def dispatch(args, client) -> int:
         answer = client.call("approval.answer", {"command_id": _command_id(), "approval_id": args.approval_id,
                                                  "surface": "cli", "expected_revision": args.revision,
                                                  "digest": args.digest, "answer": args.answer})
+    if not isinstance(answer, dict):
+        args.err.write(json.dumps({"code": "control_api_unavailable", "delivered": True,
+                                   "detail": "daemon:invalid_approval"}, sort_keys=True) + "\n")
+        return 1
     shown = {key: value for key, value in answer.items() if key != "approval"}
     if answer.get("code") != "ok":
         args.err.write(json.dumps(answer if action == "open" else shown, sort_keys=True) + "\n")

@@ -16,7 +16,7 @@ from recursion_core.plugin_security import signing
 from recursion_core.plugin_security.canonical import CANONICAL_PROFILE_JCS
 from recursion_core.plugin_security.errors import Refused
 from recursion_core.workspace._durable_io import (
-    DurableIOError, TaintLatch, fsync_or_taint, publish_ledger, replace_atomic,
+    DurableIOError, TaintLatch, _invalid_constant, _ledger_object, fsync_or_taint, publish_ledger, replace_atomic,
 )
 
 CARD_SCHEMA = "csl.effect-card/v1"
@@ -316,13 +316,6 @@ def sign_approval(unsigned_approval, private_key_or_signer, *, approver=None, de
     return jcs_bytes(body)
 
 
-def _no_dup_pairs(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs): raise ValueError("duplicate ledger key")
-    return obj
-
-def _bad_const(_token): raise ValueError("non-finite ledger number")
-
 @contextmanager
 def _ledger_file_lock(path: Path, latch: TaintLatch):
     latch.check_writable(); path.parent.mkdir(parents=True, exist_ok=True)
@@ -337,7 +330,7 @@ def _ledger_file_lock(path: Path, latch: TaintLatch):
                 win_locked = True
         else:
             try: import fcntl
-            except ImportError as exc: raise DurableIOError("ledger lock unavailable", code="E_DIO_REPLACE_NONRETRYABLE") from exc
+            except ImportError as exc: raise DurableIOError("ledger lock unavailable", "E_DIO_REPLACE_NONRETRYABLE") from exc
             fcntl.flock(fd, fcntl.LOCK_EX)
         latch.check_writable(); yield
     finally:
@@ -363,9 +356,9 @@ def _lock_ledgers(*entries):
         yield tuple(cp for cp, _, _, _ in snaps), soft_err
 
 def _parse_json_bytes(raw: bytes) -> dict:
-    try: state = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_bad_const)
-    except (ValueError, RecursionError) as err: raise DurableIOError("corrupt ledger json", code="E_DIO_CHAIN_BREAK") from err
-    if type(state) is not dict: raise DurableIOError("invalid ledger", code="E_DIO_CHAIN_BREAK")
+    try: state = json.loads(raw, object_pairs_hook=_ledger_object, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError) as err: raise DurableIOError("corrupt ledger json", "E_DIO_CHAIN_BREAK") from err
+    if type(state) is not dict: raise DurableIOError("invalid ledger", "E_DIO_CHAIN_BREAK")
     return state
 
 def _load_json_ledger(path: Path) -> dict:

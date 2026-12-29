@@ -297,8 +297,11 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
                 return raw
             raise Refused("address_refused", name)
         if ":" not in raw:
-            raise ValueError(f"{raw!r} does not appear to be an IPv4 or IPv6 address")
-        addr = _IPv6Address(raw)
+            raise ValueError("invalid IP address")
+        try:
+            addr = _IPv6Address(raw)
+        except ValueError:
+            raise ValueError("invalid IP address") from None
         name = _v6_class_int(int(addr), "%" in raw, allow_private_addresses)
         if name is None or (allow_private_addresses and name == "private"):
             return str(addr)
@@ -310,10 +313,13 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         if v4 is not None:
             parsed.append((4, v4, False, raw))
         elif ":" in raw:
-            addr = _IPv6Address(raw)
+            try:
+                addr = _IPv6Address(raw)
+            except ValueError:
+                raise ValueError("invalid IP address") from None
             parsed.append((6, int(addr), "%" in raw, addr))
         else:
-            raise ValueError(f"{raw!r} does not appear to be an IPv4 or IPv6 address")
+            raise ValueError("invalid IP address")
 
     refused: list[str] = []
     for ver, ip_int, has_zone, raw_or_addr in parsed:

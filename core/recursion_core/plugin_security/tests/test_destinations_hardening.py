@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import random
+import traceback
 import unittest
 
 from recursion_core.plugin_security import destinations as dest
@@ -285,6 +286,24 @@ class DestinationsZoneAndSsrfHardeningTests(unittest.TestCase):
 
         for sample in ("0.0.0.0", "1.2.3.4", "93.184.216.34", "169.254.169.254", "255.255.255.255"):
             self.assertEqual(dest._parse_v4_int(sample), int(ipaddress.IPv4Address(sample)))
+
+    def test_malformed_addresses_never_echo_raw_input_in_value_error(self) -> None:
+        secret = "s3cr3t-token-99182"
+        samples = (
+            secret,
+            f"https://user:{secret}@api.example.com/path",
+            f"{PUBLIC_V6}%{secret}%extra",
+            f"::bad:{secret}",
+        )
+        for bad in samples:
+            for candidates in ([bad], [PUBLIC_V4, bad]):
+                with self.subTest(candidates=candidates):
+                    with self.assertRaises(ValueError) as caught:
+                        dest.check_destination(HOST, GRANTS, RESERVED, candidates)
+                    rendered = "".join(traceback.format_exception(caught.exception))
+                    self.assertNotIn(secret, str(caught.exception))
+                    self.assertNotIn(secret, rendered)
+                    self.assertIsNone(caught.exception.__cause__)
 
     def test_differential_equivalence_against_independent_policy_oracle(self) -> None:
         # Exhaustive boundaries derived strictly from the independent _SPEC_* tables.

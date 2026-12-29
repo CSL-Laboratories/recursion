@@ -1,6 +1,7 @@
-//! One producer and one consumer per mapping. Attach while quiescent.
-//! Peers must respect ownership of published slots and use matching control
-//! word widths. No Rust reference ever borrows the shared payload.
+//! One producer and one consumer per mapping. Word-atomic control reads;
+//! attach must not overlap another consumer. Peers must respect ownership of
+//! published slots and use matching control word widths. No Rust reference ever
+//! borrows the shared payload.
 
 use crate::alloc_guard::{ensure_not_forked, private_bytes, try_alloc_bounded, Input, PinnedPyBuffer};
 use crate::boundary::{RingControl, RingRecordHeader, ShmView, DATA_OFF};
@@ -26,14 +27,28 @@ fn heartbeat() -> u64 {
 pub struct NativeSpscRing(Arc<RingCore>);
 struct RingCore { producer: bool, inner: Mutex<RingInner> }
 struct Ticket { start: u64, pinned: bool }
-struct RingInner {
-    pin: Option<Box<PinnedPyBuffer>>, key: Option<[u8; 32]>, capacity: u64, ring_id: u64, consumer: bool,
-    pending: VecDeque<Ticket>, cursor: u64, seq: u64, active_leases: u64,
-}
+struct RingInner { pin: Option<Box<PinnedPyBuffer>>, key: Option<[u8; 32]>, capacity: u64, ring_id: u64, consumer: bool, pending: VecDeque<Ticket>, cursor: u64, seq: u64, active_leases: u64 }
 
 fn pins(v: &ShmView) -> Status<(u32, u32)> { Ok((v.load_u32_acquire(200).status()?, v.load_u32_acquire(204).status()?)) }
-fn check_epoch(v: &ShmView, epoch: u64) -> Status<()> {
-    if epoch <= v.load_u64_acquire(192).status()? || epoch > v.load_u64_acquire(80).status()? { Err(STALE) } else { Ok(()) }
+fn check_epoch(v: &ShmView, epoch: u64) -> Status<()> { if epoch <= v.load_u64_acquire(192).status()? || epoch > v.load_u64_acquire(80).status()? { Err(STALE) } else { Ok(()) } }
+
+fn read_control(v: &ShmView) -> Status<RingControl> {
+    let mut buf = [0u8; 256];
+    buf[..64].copy_from_slice(&v.copy_out(0, 64).status()?);
+    for _ in 0..16 {
+        for off in (64..256).step_by(8) {
+            if off == 200 { for p in [200, 204] { buf[p..p + 4].copy_from_slice(&v.load_u32_acquire(p).status()?.to_le_bytes()); } }
+            else { buf[off..off + 8].copy_from_slice(&v.load_u64_acquire(off).status()?.to_le_bytes()); }
+        }
+        match RingControl::decode(&buf).status() {
+            Ok(c) if (v.load_u64_acquire(128).status()?, v.load_u64_acquire(136).status()?, v.load_u64_acquire(144).status()?,
+                v.load_u32_acquire(200).status()?, v.load_u32_acquire(204).status()?)
+                == (c.consumer[0], c.consumer[1], c.consumer[2], c.pins_live, c.pins_prev) => return Ok(c),
+            Err(code) if code != "E_SHM_BAD_HEADER" => return Err(code),
+            Ok(_) | Err(_) => std::hint::spin_loop(),
+        }
+    }
+    Err("E_SHM_BAD_HEADER")
 }
 
 impl RingCore {
@@ -42,9 +57,7 @@ impl RingCore {
         self.inner.lock_py_attached(py).map_err(|_| PyRuntimeError::new_err("ring poisoned"))
     }
 
-    fn access<T>(&self, py: Python<'_>, f: impl FnOnce(&mut RingInner, &ShmView) -> Status<T>) -> PyResult<T> {
-        self.with_inner(py, "shared ring", |r| f(r, &r.view()?))
-    }
+    fn access<T>(&self, py: Python<'_>, f: impl FnOnce(&mut RingInner, &ShmView) -> Status<T>) -> PyResult<T> { self.with_inner(py, "shared ring", |r| f(r, &r.view()?)) }
 
     fn with_inner<T>(&self, py: Python<'_>, detail: &str, f: impl FnOnce(&mut RingInner) -> Status<T>) -> PyResult<T> {
         // Drop the guard before constructing any Python exception.
@@ -186,15 +199,12 @@ impl NativeSpscRing {
         let pin = PinnedPyBuffer::acquire(buf)?;
         let admit = || -> Status<RingInner> {
             let v = pin.mapping()?;
-            let ctrl = RingControl::decode(&v.copy_out(0, 256).status()?).status()?;
-            if !matches!(role, "producer" | "consumer" | "both")
-                || v.map_len() != DATA_OFF + ctrl.data_len as usize { return Err("E_SHM_BAD_HEADER"); }
+            let ctrl = read_control(&v)?;
+            if !matches!(role, "producer" | "consumer" | "both") || v.map_len() != DATA_OFF + ctrl.data_len as usize { return Err("E_SHM_BAD_HEADER"); }
             if (ctrl.flags & 1 != 0) != key.is_some() { return Err("E_RING_MAC_UNAVAILABLE"); }
             let key = key.as_deref().map(TryInto::try_into).transpose().map_err(|_| "E_RING_MAC_UNAVAILABLE")?;
-            Ok(RingInner { pin: Some(pin), key, capacity: ctrl.data_len, ring_id: ctrl.ring_id,
-                consumer: role != "producer", pending: VecDeque::new(), cursor: ctrl.consumer[0], seq: ctrl.consumer[1],
-                active_leases: u64::from(ctrl.pins_live) + u64::from(ctrl.pins_prev),
-            })
+            Ok(RingInner { pin: Some(pin), key, capacity: ctrl.data_len, ring_id: ctrl.ring_id, consumer: role != "producer",
+                pending: VecDeque::new(), cursor: ctrl.consumer[0], seq: ctrl.consumer[1], active_leases: u64::from(ctrl.pins_live) + u64::from(ctrl.pins_prev) })
         };
         let inner = admit().map_err(|code| ring_err(py, code, "attach"))?;
         Ok(Self(Arc::new(RingCore { producer: role != "consumer", inner: Mutex::new(inner) })))
@@ -249,14 +259,9 @@ impl NativeSpscRing {
         }))
     }
 
-    fn epoch(&self, py: Python<'_>) -> PyResult<u64> {
-        self.0.access(py, |_, v| v.load_u64_acquire(if self.0.producer { 80 } else { 144 }).status())
-    }
+    fn epoch(&self, py: Python<'_>) -> PyResult<u64> { self.0.access(py, |_, v| v.load_u64_acquire(if self.0.producer { 80 } else { 144 }).status()) }
     fn pins(&self, py: Python<'_>) -> PyResult<(u32, u32)> { self.0.access(py, |_, v| pins(v)) }
-    fn advance_epoch(&self, py: Python<'_>) -> PyResult<u64> {
-        ensure_not_forked(py)?;
-        if self.0.producer { self.advance_prod_epoch(py) } else { self.advance_cons_epoch(py) }
-    }
+    fn advance_epoch(&self, py: Python<'_>) -> PyResult<u64> { ensure_not_forked(py)?; if self.0.producer { self.advance_prod_epoch(py) } else { self.advance_cons_epoch(py) } }
     fn advance_prod_epoch(&self, py: Python<'_>) -> PyResult<u64> {
         self.0.access(py, |_, v| {
             if !self.0.producer || v.load_u64_acquire(208).status()? != 0 { return Err(BAD); }
@@ -327,10 +332,7 @@ impl NativeLease {
         })
     }
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf }
-    fn __exit__(&self, py: Python<'_>, _exc_type: &Bound<'_, PyAny>, _exc_val: &Bound<'_, PyAny>,
-                _exc_tb: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.release(py).map(|()| false)
-    }
+    fn __exit__(&self, py: Python<'_>, _exc_type: &Bound<'_, PyAny>, _exc_val: &Bound<'_, PyAny>, _exc_tb: &Bound<'_, PyAny>) -> PyResult<bool> { self.release(py).map(|()| false) }
     unsafe fn __getbuffer__(slf: Bound<'_, Self>, view: *mut ffi::Py_buffer, flags: c_int) -> PyResult<()> {
         let lease = slf.get();
         if view.is_null() || flags & ffi::PyBUF_WRITABLE != 0 { return Err(PyBufferError::new_err(BUSY)); }

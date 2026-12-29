@@ -146,6 +146,13 @@ def resolve() -> str:
     return MODE_PY if _select(mode, raw) is None else (MODE_NATIVE_STRICT if mode == "1" else MODE_NATIVE_ACCEL)
 
 
+def _probe_for(mode, raw):
+    try: return _select(mode, raw)
+    except NativeDispatchError as exc:
+        if exc.code == E_NATIVE_UNAVAILABLE or (mode == "auto" and exc.code == E_FT_GIL_REENABLED): return None
+        raise
+
+
 def active_mode() -> str:
     raw, mode = _raw_and_mode()
     try: mod = _select(mode, raw)
@@ -156,11 +163,7 @@ def active_mode() -> str:
 
 
 def _probe_checked():
-    raw, mode = _raw_and_mode()
-    try: return _select(mode, raw)
-    except NativeDispatchError as exc:
-        if exc.code == E_NATIVE_UNAVAILABLE or (mode == "auto" and exc.code == E_FT_GIL_REENABLED): return None
-        raise
+    raw, mode = _raw_and_mode(); return _probe_for(mode, raw)
 
 
 def native_available() -> bool:

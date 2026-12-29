@@ -106,11 +106,7 @@ def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
     if probe is None: enabled = mode != "0"
     engine = fn = None; c_snap, b3_used = nd_c, False
     if enabled and via:
-        try: engine = nd._select(mode, raw_str); c_snap = nd._CACHE
-        except nd.NativeDispatchError as exc:
-            if exc.code == nd.E_NATIVE_UNAVAILABLE or (mode == "auto" and exc.code == nd.E_FT_GIL_REENABLED):
-                engine, c_snap = None, nd._CACHE
-            else: raise
+        engine = nd._probe_for(mode, raw_str); c_snap = nd._CACHE
         if engine is None:
             if mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "blake3_hash")
         elif (fn := getattr(engine, "blake3_hash", None)) is None:

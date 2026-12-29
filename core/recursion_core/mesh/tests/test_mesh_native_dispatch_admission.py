@@ -1,6 +1,7 @@
 """Admission latch and strict-dispatch contracts for mesh crypto modules."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import pathlib
@@ -675,6 +676,48 @@ class MeshNativeDispatchAdmissionTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), {"native": False, "cryptography": False})
+
+    def test_probe_for_boundary_and_mesh_no_direct_select(self) -> None:
+        # Mesh crypto modules must enter admission via _probe_for / _probe_checked / impl, never _select.
+        for rel in ("recursion_core/mesh/two_store_sync.py", "recursion_core/mesh/hw_dsse_multisig.py"):
+            tree = ast.parse((CORE_DIR / rel).read_text(encoding="utf-8"))
+            hits = [
+                node.lineno
+                for node in ast.walk(tree)
+                if (isinstance(node, ast.Name) and node.id == "_select")
+                or (isinstance(node, ast.Attribute) and node.attr == "_select")
+            ]
+            self.assertEqual(hits, [], rel)
+
+        mod = _make_native_module()
+        with (
+            patch.object(_native, "probe", return_value=mod),
+            patch.object(nd, "_raw_and_mode", side_effect=AssertionError("must not re-read env")),
+        ):
+            self._reset_dispatch()
+            self.assertIs(nd._probe_for("auto", "auto"), mod)
+            self.assertIs(nd._probe_for("1", "1"), mod)
+            self.assertIsNone(nd._probe_for("0", "0"))
+
+        with (
+            patch.object(_native, "probe", return_value=None),
+            patch.object(nd, "_raw_and_mode", side_effect=AssertionError("must not re-read env")),
+        ):
+            self._reset_dispatch()
+            self.assertIsNone(nd._probe_for("1", "1"))
+            self.assertIsNone(nd._probe_for("auto", "auto"))
+
+        with (
+            patch.object(_native, "probe", return_value=mod),
+            patch.object(_native, "free_threaded_build", return_value=True),
+            patch.object(sys, "_is_gil_enabled", return_value=True, create=True),
+            patch.object(nd, "_raw_and_mode", side_effect=AssertionError("must not re-read env")),
+        ):
+            self._reset_dispatch()
+            self.assertIsNone(nd._probe_for("auto", "auto"))
+            with self.assertRaises(nd.NativeDispatchError) as err:
+                nd._probe_for("1", "1")
+            self.assertEqual(err.exception.code, nd.E_FT_GIL_REENABLED)
 
 
 if __name__ == "__main__":

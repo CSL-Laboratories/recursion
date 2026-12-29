@@ -1,8 +1,8 @@
-# core/recursion_core/plugin_security (build-order item 9, candidate)
+# Plugin security (`core/recursion_core/plugin_security`)
 
-In-process plugin loader (lane G2), the core approval gate and connection-keyed engine
-breaker (O11), and installer-signed authority profiles (lane K3). Candidate code, not
-reviewed or accepted. The user daemon calls it (see "Called by the daemon" below).
+In-process plugin loader, core approval gate, connection-keyed engine breaker, and
+installer-signed authority profiles. The user daemon calls this package (see "Called by the
+daemon" below).
 
 - `loader.PluginLoader` checks a signed `csl-plugin-manifest/vNext` and the artifact
   bytes, grants the intersection of requested and granted permissions bound to the
@@ -21,7 +21,7 @@ reviewed or accepted. The user daemon calls it (see "Called by the daemon" below
   every load attempt to catch C extensions that enable the GIL during import.
   Either check poisons the core if the GIL is on. A key revoked while
   plugins run (host op `key.revoke`) turns off `order` for every active plugin under
-  that key at once (PRODUCT.md 4.4). The
+  that key at once. The
   revocation is written to an installer-created SQLite store
   (`create_revocation_store`) and read back when the trust store is built, so a restart
   keeps the key revoked; without a store, or when the SQLite write fails, `key.revoke`
@@ -32,10 +32,10 @@ reviewed or accepted. The user daemon calls it (see "Called by the daemon" below
   still needs `unsigned_order_acknowledged`). Naming the key covers the first revocation
   only (`revocation_generation` 1, returned by `key.revoke`). Each later revoke advances
   that generation in the store, and order stays off until a new grant sets
-  `Grant.order_after_revocation_generation` to it (PRODUCT.md 4.4).
+  `Grant.order_after_revocation_generation` to it.
 - `approval.ApprovalGate` draws every approval from the effect's canonical bytes,
   accepts only the `operator_ui` principal, binds the decision to the digest and allows
-  one use. A veto is final for that effect digest (CSL-743): a later request for the
+  one use. A veto is final for that effect digest: a later request for the
   same effect, an approve of another pending approval for it, and a take of one
   approved earlier all refuse `approval_vetoed`; a retry is a new intent with a
   different digest. Expired, used and still-pending approvals do not block a re-request.
@@ -72,7 +72,7 @@ after a repeated `key.revoke`, copy `revocation_generation` onto
 **Not a sandbox.** Plugins run as ordinary Python in the daemon's process and uid.
 `tests/test_mutants.py` shows four in-process attacks that succeed (swap the anchor,
 patch the verifier, rewrite the ledger, self-approve in memory). Containment needs a
-separate OS user or process (F11, F21, F35). Blocked in the same table: a profile forged
+separate OS user or process. Blocked in the same table: a profile forged
 with the plugin's own key, a replay after restart, a deleted ledger, and a plugin whose
 manifest names itself `host` to reach host-only ops (`host` is a reserved plugin id).
 Same-uid is not a security boundary. The real boundary is a separate OS user or process
@@ -105,7 +105,7 @@ plugin at all (next section).
 
 ## Called by the daemon
 
-Spec: PRODUCT.md d84cdd26 (CSLR-D-012), sections 4.1 to 4.3. `daemon/plugins.py`
+`daemon/plugins.py`
 (`PluginHost`, built by `daemon/control_adapter.compose_control` at daemon start) is the
 Linux plugin host. Windows and macOS use `CrossOSPluginLoaderHost`. Both paths
 read installed plugins as bytes and use `PluginLoader.load` to execute them.
@@ -132,7 +132,7 @@ read installed plugins as bytes and use `PluginLoader.load` to execute them.
   plugin_security/README.md`. Nothing is loaded as "unsigned" in that state and nothing
   is skipped quietly; the refusal is logged and shown on every surface.
 - A loaded plugin's `registry()` panels need the `panel` permission and its
-  `operator(command)` O7 reads need `read`. `bind_core(call)` receives the plugin's
+  `operator(command)` read endpoints need `read`. `bind_core(call)` receives the plugin's
   `csl-core/v0` client. The control CLI can answer approval requests with
   `recursion-control approval answer`. An order effect still requires an installer-made
   authority ledger. Without it the effect is refused with `authority_unconfigured`.

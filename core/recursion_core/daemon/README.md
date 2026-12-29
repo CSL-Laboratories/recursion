@@ -156,9 +156,7 @@ Workload checkpoint and restart after reboot is not implemented.
 
 ## Composition: control API, launcher and surfaces
 
-Contract provenance: this section was originally drafted against an earlier
-`contracts/PRODUCT.md` revision (`d84cdd26`, now superseded); the current
-pinned revision is `43c17cf0` (`contract/PRODUCT.pin.json`).
+Contract pin reference: see `contract/PRODUCT.pin.json` (pinned revision `43c17cf0`).
 
 `python3.14t -X gil=0 -m recursion_core.daemon` composes, after its startup sweep:
 
@@ -174,7 +172,7 @@ pinned revision is `43c17cf0` (`contract/PRODUCT.pin.json`).
 - **CLI.** `python -m recursion_core.control list|status|stop|start|conditions|approval`
   uses that socket. If the daemon is down, `list` returns `control_api_unavailable` and exits 1.
   `python -m recursion_core.control.mcp` serves Control MCP over stdio.
-- **Method table (seams S1, S5, S13).** `compose_control` calls `control.hooks.compose()` once,
+- **Method table.** `compose_control` calls `control.hooks.compose()` once,
   after the installed-profile refusal and before any store is opened: every installed lane's
   registrant registers and the tables freeze (a registrant that fails stops the start). The event
   store `events.sqlite3` (owner-only, WAL, its own lock file) is opened in the state folder and the
@@ -342,7 +340,7 @@ token, the TUI over the socket, and a breaker trip that survives SIGKILL and res
 daemon interpreter needs `cryptography`: set `RECURSION_EVIDENCE_PYTHON`, or put its path on
 the first line of `./evidence-python` when the wrapper's environment is reset.
 
-## B14: a recorded Stop survives a daemon crash (kill -9 cells)
+## Crash recovery: a recorded Stop survives a daemon crash (kill -9 cells)
 
 `Daemon.stop` commits the Stop intent (`stop=1`, state `stopping`) before any signal.
 `Registry.state` never writes `running` for a run with a recorded Stop, even from a
@@ -354,20 +352,20 @@ positively gone.
 (`tests/crash_child.py`) starts a real run in its own session and is killed with
 SIGKILL, n=10 per phase:
 
-- B8 `running` (no Stop): the run outlives the daemon, the kernel releases the
+- `running` (no Stop): the run outlives the daemon, the kernel releases the
   daemon lock, and a new daemon re-adopts the same pid as `running`.
-- B14 `before_signal`: killed after the Stop intent committed and before any
+- `before_signal`: killed after the Stop intent committed and before any
   signal. A first restart sweep whose Stop has not reached the run yet reads
   `stopping` with the run alive; the next sweep replays the Stop and reaches
   `terminated`.
-- B14 `after_signal`: killed after the manager's stop returned (SIGTERM sent,
+- `after_signal`: killed after the manager's stop returned (SIGTERM sent,
   grace wait and any SIGKILL done) and before the daemon recorded the outcome. The
   test manager's stop waits (up to 5 s) after a SIGKILL escalation until the run is
   dead or a zombie, so the cell's "run gone" check cannot race the kill
   (`StopEscalationWaits`, n=10). The run is already gone at the kill, so this
   measures the record step only. The restart sweep reads `terminated`; never
   `running`.
-- B14 `signal_sent`: the run records and ignores SIGTERM; killed right after
+- `signal_sent`: the run records and ignores SIGTERM; killed right after
   SIGTERM reached it, while the signalled run is still alive. A first restart sweep
   whose Stop has not reached the run yet reads `stopping` with the run alive; the
   next sweep replays the Stop and escalates to SIGKILL after a 1 s grace. It still
@@ -420,8 +418,6 @@ it is unset. `/panel?id=...` renders only the named O7 reads, through the one sh
 venue-data filter (`gui/panels.py` `filter_venue_rows`; the daemon has no copy of it), with
 no panel order verb and no panel Stop. Run Stop stays in the core page.
 
-Contract provenance: this section was written against `contracts/PRODUCT.md` at
-`055cc7a5c793b7135e5d0565dc4198cf96230531` (SHA-256
-`e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`), which is
-superseded; the current pinned revision is `43c17cf0`
-(`43c17cf0576eb941c6554c20c81751ea706292f4`, recorded in `contract/PRODUCT.pin.json`).
+Contract pin reference: superseded baseline `055cc7a5c793b7135e5d0565dc4198cf96230531`;
+current internal contract pin `43c17cf0` (`43c17cf0576eb941c6554c20c81751ea706292f4`,
+recorded in `contract/PRODUCT.pin.json`).

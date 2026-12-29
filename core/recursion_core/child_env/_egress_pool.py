@@ -8,6 +8,7 @@ and distinct ``SSLContext`` instances can never cross-reuse sockets.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import contextlib
 import itertools
@@ -68,6 +69,20 @@ def _is_finite_timestamp(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
+def _is_tls_eof_error(exc: BaseException) -> bool:
+    tls = sys.modules.get("ssl")
+    if tls is None:
+        return False
+    eof = getattr(tls, "SSLEOFError", None)
+    zero = getattr(tls, "SSLZeroReturnError", None)
+    tls_types = tuple(cls for cls in (eof, zero) if isinstance(cls, type) and issubclass(cls, BaseException))
+    return bool(tls_types) and isinstance(exc, tls_types)
+
+
+def _is_stale_write_error(exc: BaseException) -> bool:
+    return isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)) or _is_tls_eof_error(exc)
+
+
 def send_all_track_zero(
     sock: socket.socket,
     data: bytes,
@@ -89,8 +104,8 @@ def send_all_track_zero(
                 settimeout(rem)
         try:
             written = sock.send(view[sent:sent + 65536])
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            if sent == 0:
+        except OSError as exc:
+            if sent == 0 and _is_stale_write_error(exc):
                 raise StalePooledWriteError("pooled socket closed before write") from None
             raise
         if written == 0:
@@ -155,11 +170,41 @@ class _PoolEntry(NamedTuple):
     weak_id: int | None = None
 
 
+def _drain_dead_weak_locked(
+    weak_socks: dict[int, weakref.ReferenceType[Any]],
+    dead: deque[int],
+) -> None:
+    while True:
+        try:
+            key = dead.popleft()
+        except IndexError:
+            return
+        weak_socks.pop(key, None)
+
+
+def _on_weak_sock_dead(
+    _ref: weakref.ReferenceType[Any],
+    weak_socks: dict[int, weakref.ReferenceType[Any]],
+    key: int,
+    lock: threading.Lock,
+    dead: deque[int],
+) -> None:
+    dead.append(key)
+    while dead and lock.acquire(blocking=False):
+        try:
+            _drain_dead_weak_locked(weak_socks, dead)
+        finally:
+            lock.release()
+
+
 def _close_weak_sockets(
     weak_socks: dict[int, weakref.ReferenceType[Any]],
     lock: threading.Lock,
+    dead: deque[int] | None = None,
 ) -> None:
     with lock:
+        if dead is not None:
+            dead.clear()
         refs = list(weak_socks.values())
         weak_socks.clear()
     sockets = [sock for ref in refs if (sock := ref()) is not None]
@@ -199,7 +244,10 @@ class EgressConnectionPool:
         self._checked_out: dict[int, tuple[weakref.ReferenceType[Any], bool, PoolKey]] = {}
         self._weak_ids = itertools.count(1)
         self._weak_socks: dict[int, weakref.ReferenceType[Any]] = {}
-        self._finalizer = weakref.finalize(self, _close_weak_sockets, self._weak_socks, self._lock)
+        self._dead_weak_ids: deque[int] = deque()
+        self._finalizer = weakref.finalize(
+            self, _close_weak_sockets, self._weak_socks, self._lock, self._dead_weak_ids,
+        )
 
     def make_key(
         self,
@@ -315,6 +363,7 @@ class EgressConnectionPool:
         try:
             while True:
                 with self._lock:
+                    _drain_dead_weak_locked(self._weak_socks, self._dead_weak_ids)
                     if self._closed:
                         self._misses += 1
                         break
@@ -346,6 +395,7 @@ class EgressConnectionPool:
                         self._stale_dropped += 1
                     continue
                 with self._lock:
+                    _drain_dead_weak_locked(self._weak_socks, self._dead_weak_ids)
                     if self._closed:
                         stale.append(pending_sock)
                         pending_sock = None
@@ -396,18 +446,24 @@ class EgressConnectionPool:
                     reusable = False
             if not reusable:
                 return False
-            weak_id: int | None = None
-            sock_ref: weakref.ReferenceType[Any] | None = None
-            try:
-                wid = next(self._weak_ids)
-                sock_ref = weakref.ref(sock, lambda _r, ws=self._weak_socks, k=wid: ws.pop(k, None))
-                weak_id = wid
-            except TypeError:
-                sock_ref = None
             with self._lock:
                 self._checked_out.pop(id(sock), None)
                 untracked = True
                 if not self._closed:
+                    _drain_dead_weak_locked(self._weak_socks, self._dead_weak_ids)
+                    weak_id: int | None = None
+                    sock_ref: weakref.ReferenceType[Any] | None = None
+                    try:
+                        wid = next(self._weak_ids)
+                        sock_ref = weakref.ref(
+                            sock,
+                            lambda ref, ws=self._weak_socks, k=wid, lk=self._lock, dq=self._dead_weak_ids: (
+                                _on_weak_sock_dead(ref, ws, k, lk, dq)
+                            ),
+                        )
+                        weak_id = wid
+                    except TypeError:
+                        sock_ref = None
                     if self._total >= self._max_total or len(self._buckets.get(key, ())) >= self._max_per_key:
                         self._prune_expired_locked(ts, evicted)
                     bucket = self._buckets.setdefault(key, [])
@@ -485,6 +541,7 @@ class EgressConnectionPool:
             sockets = [entry.sock for entries in self._buckets.values() for entry in entries]
             self._buckets.clear()
             self._weak_socks.clear()
+            self._dead_weak_ids.clear()
             self._total = 0
             self._checked_out.clear()
         _close_sockets_quietly(sockets)

@@ -595,6 +595,9 @@ def _ensure_wsgi():
 
             def server_bind(self):
                 """Bind loopback directly without HTTPServer's blocking socket.getfqdn() reverse-DNS lookup."""
+                exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                self.allow_reuse_address = exclusive is None
+                if exclusive is not None: self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
                 globals()["TCPServer"].server_bind(self)
                 self.server_name, self.server_port = self.server_address[:2]
                 self.setup_environ()

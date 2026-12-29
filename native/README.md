@@ -68,15 +68,24 @@ Native probing lives in `core/recursion_core/_native.py` and admission lives in
 ## Building Locally (`CSL_BUILD_TAG` and `CARGO_TARGET_DIR`)
 
 `native/crates/csl-recursion-native/src/lib.rs` requires a compile-time
-`CSL_BUILD_TAG` environment variable and checks that its value is one of four
-allowed tags (`cp312`, `cp313`, `cp314`, or `cp314t`). It does not inspect the
-target Python interpreter at compile time; an ABI mismatch between a built wheel
-and the running interpreter is refused at runtime by `core/recursion_core/_native.py`
-(`probe()`) after import.
+`CSL_BUILD_TAG` environment variable matching one of the four supported tags
+(`cp312`, `cp313`, `cp314`, or `cp314t`) and enforces free-threaded ABI
+agreement at compile time (`FREE_THREADED_ABI == matches!(BUILD_TAG.as_bytes(),
+[.., b't'])` against the compiled PyO3 `PyObject` / `Py_GIL_DISABLED` layout).
+At runtime, `core/recursion_core/_native.py` (`probe()`) checks
+`RECURSION_NATIVE=0`, importability, and exact `BUILD_TAG == build_tag()`, while
+`core/recursion_core/plugin_security/_native_dispatch.py` enforces package
+version parity (`NATIVE_VERSION`), fork-poison state, and runtime GIL status
+before admitting the native module.
 
 Always set `CARGO_TARGET_DIR` outside the repository checkout: `native/target/`
 is intentionally not ignored in `.gitignore`, and CI fails if a `target/`
-directory exists inside the tree.
+directory exists inside the tree. On Windows PowerShell, set the environment
+variables before invoking `cargo` or `maturin`, matching `CSL_BUILD_TAG` to your
+target interpreter (`cp312`, `cp313`, `cp314`, or `cp314t`; for example, when
+building for free-threaded Python 3.14t:
+`$env:CARGO_TARGET_DIR = "$env:TEMP\csl-native-target"` and
+`$env:CSL_BUILD_TAG = "cp314t"`).
 
 Rust workspace tests (excluding the PyO3 extension crate, matching CI):
 

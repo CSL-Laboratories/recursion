@@ -1,6 +1,6 @@
 # eval/: the evaluation runner and task harvest
 
-Lane EVAL's harness for measuring an engine run directly against the same engine run under Recursion.
+Evaluation harness for measuring an engine run directly against the same engine run under Recursion.
 Nothing here is product code. Read `PROTOCOL.md` first: it says what is measured, how it is scored and
 how a result may be worded.
 
@@ -18,7 +18,10 @@ how a result may be worded.
 | `heldout.py` | the held-out guard |
 | `harvest.py`, `validate.py` | held-out tasks from merged commits; the fail-on-parent, pass-on-commit check |
 | `devset/`, `dev.py` | the 12-task dev set and its pin and check tool |
-| `tests/` | the lane's tests (`tests_*.py`, so the repository's gate does not count them as its own) |
+| `competition/` | competition benchmark protocol (`COMPETITION-PROTOCOL.md`, `FROZEN.sha256`), supervisor, receipt checks, and adapters (`osworld`, `swe_bench`, `terminal_bench`, `ui_e2e`) |
+| `scorecard/` | sequential SAVI scorecard (`sequential_savi.py`), stats, bundle builder, and bundle verification |
+| `flywheel/` | flywheel stage controller, verifier quarantine, and ZDR safety merge helpers |
+| `tests/` | evaluation unit tests (`tests_*.py`; `eval/` is outside `tools/ci_gate.py`'s `TEST_GLOBS` and runs via `python -m unittest discover -s eval -t .`) |
 
 Run the offline example from the repository root on Linux. The runner creates its scratch
 folders under `/var/tmp/csl-lanes-eval` and `/dev/shm/csl-lanes-eval` by default. Replace
@@ -33,4 +36,4 @@ Asking for both arms with `--arms direct,recursion` makes the runner exit 3 if t
 arm runs and the Recursion arm refuses. The direct record alone cannot compare the arms.
 
 Standard library only. Records go to `eval/results/<suite>/` and trial artifacts only where `--artifacts` says;
-neither is committed (`eval/.gitignore`): publishing any record is the owner's decision.
+neither is committed (`eval/.gitignore`): publishing any record is a maintainer decision.

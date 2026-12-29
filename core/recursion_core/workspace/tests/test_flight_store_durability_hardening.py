@@ -16,11 +16,14 @@ from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F40
 from recursion_core.workspace import _durable_io as dio
 from recursion_core.workspace import _dwpd_retry as dwpd_retry
 from recursion_core.workspace import _flight_store as flight_store
+from recursion_core.workspace import flight_recorder
 from recursion_core.workspace import hooks as workspace_hooks
 from recursion_core.workspace.tests.test_flight_live_control_wiring import (
     _make_composed_daemon,
     _shutdown_harness,
 )
+
+_HAS_TURNLOG_LOCK = turnlog.fcntl is not None or turnlog.msvcrt is not None
 
 
 def tearDownModule() -> None:
@@ -297,19 +300,35 @@ class FlightStoreDurabilityHardeningTests(unittest.TestCase):
         self.assertEqual(same["code"], "ok", same)
 
         # Conflicting overwrite of already-promoted bundle returns typed conflict.
-        conflict = control.call(
-            "flight.record",
-            {
-                "bundle_id": "prom-dup-001",
-                "failed": True,
-                "assistant_claim": "attempt two modified",
-                "base_files": {"/a.txt": "v2\n"},
-                "steps": [{"tool": "vfs.cat", "path": "/a.txt"}],
-            },
-        )
+        conflict_params = {
+            "bundle_id": "prom-dup-001",
+            "failed": True,
+            "assistant_claim": "attempt two modified",
+            "base_files": {"/a.txt": "v2\n"},
+            "steps": [{"tool": "vfs.cat", "path": "/a.txt"}],
+        }
+        if _HAS_TURNLOG_LOCK:
+            conflict = control.call("flight.record", conflict_params)
+        else:
+            # Simulated-Windows on POSIX hides fcntl and lacks msvcrt, so the
+            # controller falls back to memory_only without an on-disk TurnLog.
+            self.assertEqual(control.call("flight.status", {})["tbw1_backend"], "memory_only")
+            with mock.patch.object(
+                flight_recorder.RecordedSession,
+                "finish",
+                side_effect=turnlog.TurnConflict("turn_id_conflict"),
+            ):
+                conflict = control.call("flight.record", conflict_params)
         self.assertEqual(conflict["code"], "conflict", conflict)
         self.assertEqual(conflict["detail"], "bundle_already_promoted")
         self.assertEqual(conflict["bundle_id"], "prom-dup-001")
+        query = control.call("flight.record", {"mode": "query", "run_id": "prom-dup-001"})
+        self.assertEqual(query["code"], "ok", query)
+        self.assertEqual(query["summary"]["post_state_hash"], first["post_hash"])
+        svc = workspace_hooks.service_of(hooks)
+        rec = svc._flight_ctrl._recorder
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec._active_ram_bytes, {})
         hooks.stop_services(context)
         self.assertEqual(turnlog.open_handles(), 0)
 
@@ -363,12 +382,18 @@ class FlightStoreDurabilityHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             upper = os.path.join(tmp, "Daemon-TurnLog.sqlite3")
             lower = os.path.join(tmp, "daemon-turnlog.sqlite3")
-            with mock.patch.object(os.path, "normcase", side_effect=lambda s: s.lower()):
+            with mock.patch.object(os.path, "normcase", side_effect=lambda s: s.lower()) as mock_normcase:
                 lock_a = dwpd_retry.sidecar_lock(upper)
                 lock_b = dwpd_retry.sidecar_lock(lower)
+            self.assertEqual(mock_normcase.call_count, 2)
             self.assertIs(lock_a, lock_b)
-            if os.name == "nt":
+            # Real Windows binds os.path to ntpath (case-folding); simulated-Windows keeps posixpath.
+            if os.name == "nt" and os.path.normcase("A") == "a":
                 self.assertIs(dwpd_retry.sidecar_lock(upper), dwpd_retry.sidecar_lock(lower))
+                self.assertIs(
+                    dwpd_retry.sidecar_lock(upper.replace("\\", "/")),
+                    dwpd_retry.sidecar_lock(lower),
+                )
 
         # Free-threaded concurrent flight.list(limit=1) + flight.record sanity check.
         tmpdir, _state, hooks, control, _reg, _starter, context, store = _make_composed_daemon()

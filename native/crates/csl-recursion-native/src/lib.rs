@@ -16,6 +16,13 @@ const _: () = assert!(
     valid_build_tag(BUILD_TAG),
     "CSL_BUILD_TAG must be cp312, cp313, cp314, or cp314t"
 );
+// Free-threaded PyObject adds per-object locking and split refcount fields beyond 2 words.
+pub(crate) const FREE_THREADED_ABI: bool =
+    std::mem::size_of::<pyo3::ffi::PyObject>() > 2 * std::mem::size_of::<usize>();
+const _: () = assert!(
+    FREE_THREADED_ABI == matches!(BUILD_TAG.as_bytes(), [.., b't']),
+    "CSL_BUILD_TAG free-threaded flag must match Py_GIL_DISABLED"
+);
 pub const NATIVE_VERSION: &str =
     concat!("csl-native/", env!("CARGO_PKG_VERSION"), "/", env!("CSL_BUILD_TAG"));
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
@@ -86,6 +93,14 @@ statuses!(
 fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     alloc_guard::register_fork_guard();
     alloc_guard::ensure_not_forked(m.py())?;
+    if FREE_THREADED_ABI {
+        let py = m.py();
+        let globals = pyo3::types::PyDict::new(py);
+        globals.set_item("__builtins__", py.import("builtins")?)?;
+        let expr = c"type(memoryview(type('',(),{'__buffer__':lambda s,f:memoryview(b'')})()).obj)";
+        let ty = py.eval(expr, Some(&globals), Some(&globals))?;
+        alloc_guard::set_wrapper_type(ty.as_ptr() as usize);
+    }
     m.add_function(wrap_pyfunction!(alloc_guard::is_fork_poisoned, m)?)?;
     m.add("BUILD_TAG", BUILD_TAG)?;
     m.add("NATIVE_VERSION", NATIVE_VERSION)?;

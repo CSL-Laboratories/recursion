@@ -1,12 +1,11 @@
-# tui: a full-screen client of the control API (CSL-799)
+# tui: a full-screen client of the control API
 
-Candidate code for build item 8b. Spec: PRODUCT.md at csl-research `550cca0e4f10bcfc9b7610f104841d5f785defa8`
-(SHA-256 `c5730c36c55208e0e54f5e0a0ae00381ba7f665231c86edbe05dd38a4c925ce8`), section 3.6, amendment A36,
-lane G8. Operator presentation rules follow the operator plugin's O7 (`o7.operator.v0`).
+Terminal UI client for the Recursion control API. Operator presentation rules follow the
+`o7.operator.v0` operator read contract.
 
 ## What it is
 
-The TUI is a client of the same control API as the item 8 CLI (`recursion_core/control/`), the way
+The TUI is a client of the same control API as the control CLI (`recursion_core/control/`), the way
 OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` with
 `call(method, params) -> dict` and owns no transport, session, run, approval or plugin state.
 
@@ -35,7 +34,7 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   `output`, `command`, `help`), a matcher with a leader (`Ctrl+X`) and no timers (within a context no
   binding is a prefix of another; a pending sequence waits for its next key, Esc cancels it), and the
   binding file. Each action names its `--plain` command, or why the linear renderer needs none.
-- `sessions.py`: the session list and a session's transcript: the request frames (SPINE's recorded ones),
+- `sessions.py`: the session list and a session's transcript: the request frames (matching the control schema),
   the rows a transcript line prints (its own text, sanitized as engine output is), and the cursor a read
   goes on from. No request is sent from here, and no event is projected or parsed.
 - `view.py`: a frame is a list of `(text, style)` rows. It renders as plain text, as one full-screen
@@ -58,9 +57,9 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   - `--no-color` turns colour off in any mode, like `NO_COLOR`. Usage errors and a missing API client
     go to stderr; stdout carries only the screen or the transcript.
 
-  The toolkit is this package's own small driver. No dependency is added; prompt_toolkit stays the
-  candidate and Ratatui the fallback while O7 `cli-implementation-stack` is open.
-- The 120 Hz frame budget (W1.2, candidate, opt-in). `interactive(..., frame_hz=120)` (and `TuiApp`,
+  The toolkit is this package's own small driver. No dependency is added; prompt_toolkit and
+  Ratatui remain future options if a richer toolkit is adopted later.
+- The 120 Hz frame budget (opt-in). `interactive(..., frame_hz=120)` (and `TuiApp`,
   `term.main`) turn it on; `frame_hz=0`, the default, paints and polls exactly as before. No settings key
   or flag sets it yet. These modules are imported only when it is on, and the package exports none of them:
   - `frame_budget.py`: `FrameScheduler`, one 120 Hz slot (`SLOT_NS_120HZ = 8_333_333` ns) of ops shared by
@@ -108,8 +107,8 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   `start ...`, `conditions`, and the TUI's own `help` (also `keys`) and `quit`, which send nothing. A
   leading `/` is accepted. `sessions` reads `session.list`; `transcript SESSION` reads that session's
   transcript.
-- Sessions and transcripts (build step 4). `sessions` (or `Ctrl+X s`) reads `session.list` with SPINE's
-  recorded request (`state: "live"`, `limit: 20`) and logs one row per session in the record's own words;
+- Sessions and transcripts. `sessions` (or `Ctrl+X s`) reads `session.list` with the control
+  schema's request (`state: "live"`, `limit: 20`) and logs one row per session in the record's own words;
   in full screen the output pane shows that list (or "no sessions listed", or what the daemon answered
   instead), and the pager pages and searches it.
   `transcript SESSION` reads `events.read` with `projection: "transcript"` from the start (epoch 1, seq 0),
@@ -122,8 +121,8 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   so all three print the same rows. The same command again reads on, after a daemon restart too (the
   answer's newer epoch is said and kept), and checks first that the log still holds the last line shown
   (below). Attaching a run returns the pane to the run's output.
-  Until the verb lanes' CLI twins exist, the parity tests compare these requests with SPINE's recorded ones.
-  Each page is checked before anything of it is taken (rule (7), as SPINE's `conformance/rules.py` states it
+  Parity tests compare these requests with the recorded control schema fixtures.
+  Each page is checked before anything of it is taken (rule (7) of `conformance/rules.py`
   for a reader): a page in another projection, of another log, with a line out of order or of the wrong
   shape, a cursor that is not its last position, or an epoch that goes back is said as an error and changes
   nothing, neither rows nor cursor, and that page is not asked for again (a right page that says `more` is
@@ -140,7 +139,7 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   id as the value, `"none"` to remove a default), and `[safety]`, which can only make the fixed rules
   stricter: it may add keys to `never_bind` and restate `confirm_stop`, `esc_never_sends`,
   `plugins_under_leader_p` and `no_key_approves` as `true`. Plugin actions (`plugin.<plugin_id>.<command>`,
-  in SPINE's names: api.v1's `plugin_id`, which may hold dots, and `name`, which holds none) are bound only
+  matching `api.v1`'s `plugin_id`, which may hold dots, and `name`, which holds none) are bound only
   under `<leader> p`; until a plugin host exists, pressing one says so and sends nothing.
   A key name means the key a terminal sends: `ctrl+h` is Backspace, `ctrl+i` is Tab, `ctrl+j` and `ctrl+m`
   are Enter (and `ctrl+alt+` likewise), so a leader written `ctrl+i` is judged as Tab; a name no key arrives
@@ -200,28 +199,27 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
   API method was added.
 - The latest error stays on its own row (and in the inline live region) until a newer error replaces
   it, so output never redraws it away. `NO_COLOR` frames and the linear renderer carry the same words.
-- O7's `surface` allows only `gui` or `cli`, so the TUI labels itself `surface=cli` until O7 adds `tui`
-  (A36). The control API has no surface field, and TUI requests are byte-identical to the CLI's.
-- Approve and deny are not here. They wait for O11 and a later PR.
+- The operator surface contract allows only `gui` or `cli`, so the TUI labels itself `surface=cli`
+  until `tui` is added. The control API has no surface field, and TUI requests are byte-identical to the CLI's.
+- Approve and deny are not here. They are deferred to a later milestone.
 
 ## What a transcript relies on
 
-The rule (the Liaison's ruling on review 5 of #405): an operator's transcript never loses a line in silence
+Invariant: an operator's transcript never loses a line in silence
 and never shows one twice in silence. The user sees every line once, or a marker line that says the view
 was rebuilt.
 
 What the TUI relies on from the daemon about positions, as the store and the cursor state it:
 
 - A log's positions are gapless from 1, and a line at a position never changes: the event store appends one
-  row per event at the next seq and refuses every update and delete of the log in the file itself (lane
-  EVENTS, #373, merged: `core/recursion_core/events/db.py` lines 115-124 and 349-352, in this tree since the
-  merge of master; cited first at #373's `31ce13eb`).
+  row per event at the next seq and refuses every update and delete of the log in the file itself
+  (`core/recursion_core/events/db.py` lines 115-124 and 349-352, in this tree since the merge of master).
 - The epoch rises by one each time the store is opened, and a cursor carries it (the same file, lines 55-56
   and 574-576). An older epoch goes on with the same persistent log; `epoch_advanced` is not a reset; a seq
   past the high-water mark is `cursor_ahead`, and a seq at it is a valid empty read; a position that
-  retention skipped is a `replay.gap` line (SPINE's cursor, `schemas/control/v1/common.v1.json` line 245).
+  retention skipped is a `replay.gap` line (`schemas/control/v1/common.v1.json` line 245).
 - So, in an epoch and across the epochs of one store, the high-water mark never goes down and a position
-  shown never holds another line. Lane EVENTS' #403 (`45eedbcf`) lists `events.read` and `events.follow` as
+  shown never holds another line. The method table lists `events.read` and `events.follow` as
   read rows (`core/recursion_core/control/methods/__init__.py` line 206, there and in this tree) and
   changes none of this; its change reader, which is not in this tree, keeps the digest of the last image it
   logged for the same reason (`core/recursion_core/events/changes.py` lines 11-14 on #403's branch at
@@ -240,7 +238,7 @@ retention: it is shown when it covers more than that line, and the lines after i
 positions already shown or said since the last line shown is not shown again, and the next page of the
 same open reads on after gap lines instead of checking again, so what comes after them is reached. A page
 with more lines than the read asked for is refused before anything of it is taken. A gap line says where its gap
-ends, not where it starts (SPINE's transcript line leaves out the raw event's `from`), so every gap line shown
+ends, not where it starts (the transcript line schema leaves out the raw event's `from`), so every gap line shown
 is taken to cover everything from the last line shown up to it, and a marker row follows it: `-- lines may be
 missing before this point: a gap line says where its gap ends, not where it starts --`. The text before and
 after a gap is never joined as if nothing lay between. One transcript may be driven
@@ -272,15 +270,14 @@ The cases, what the user sees, and the test that holds each (in `tests/test_revi
 
 What it cannot see: a line rewritten in place before the last line shown, with the last line left as it
 was. A reader that resumes after a position sees nothing of what lies before it; the store refuses such a
-write, and noticing it would take a value per line that covers the log up to it (a field of SPINE's
-`transcript.line.v1`, filled from lane EVENTS' store).
+write, and noticing it would take a value per line that covers the log up to it (a field of
+`transcript.line.v1`, filled from the event store).
 
 ## Not wired yet
 
 The control API has no event stream. Engine output reaches the TUI through `TuiApp.on_event` /
 `Loop.post_event`, which tests feed from a fake driver. It also has no mid-run verbs (steer, queue,
-interrupt, resume, fork) and no per-client event scoping. Those gaps are raised on CSL-209; this package
-does not add them.
+interrupt, resume, fork) and no per-client event scoping. This package does not add those capabilities yet.
 
 ## Running it against the daemon
 
@@ -314,11 +311,11 @@ Run (a) as well as (b): `-X gil=0` forces the GIL off, so it can never show a C 
 back on. On a free-threaded build `test_imports` also starts a fresh interpreter with neither setting
 and with `-W error::RuntimeWarning`, loads the TUI and the CLI, and checks the GIL is still off.
 
-`tests/fixtures/*.json` (protocol parity, canned answers, the UI-10 / RJ-F21 injection corpus) and
+`tests/fixtures/*.json` (protocol parity, canned answers, the terminal-escape injection corpus) and
 `tests/transcripts/` are plain data, so a later TUI in another language can reuse them. The transcripts
 hold one JSON Lines event log per condition (`refusal`, `uncertainty`, `stale_watch_only`,
 `unreconciled`, `unavailable`, `error_stays`) with the fields `seq`, `time_rel_ms` (fake clock),
 `event_type`, `source` (`operator`, `recursion`, `engine`), `trust` (`untrusted` for engine text),
 `state`, `text`, `speech` and `focus`, plus the screen-reader transcript and the `NO_COLOR` frames, both
-rendered from the same kind of log. They are the CI form of O7's TUI evidence; real Orca captures are
+rendered from the same kind of log. They are the CI form of TUI accessibility evidence; real Orca captures are
 still owed before the TUI ships.

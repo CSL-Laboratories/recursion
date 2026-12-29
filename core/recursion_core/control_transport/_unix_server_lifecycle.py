@@ -8,6 +8,7 @@ the transport lock and the hostos state-root lock held until every SQLite store 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import selectors
 import socket
@@ -33,10 +34,32 @@ __all__ = [
 _fallback_cleanup_lock = threading.Lock()
 
 
+def _normalize_dir_path(directory: str) -> str:
+    """Strip redundant trailing separators and terminal ``.`` components while preserving ``/``."""
+    if not directory:
+        return directory
+    path = directory
+    while True:
+        stripped = path.rstrip("/")
+        if not stripped:
+            return "/"
+        if stripped.endswith("/."):
+            path = stripped[:-2] or "/"
+            continue
+        return stripped
+
+
+def _has_terminal_dotdot(path: str) -> bool:
+    return path in (".", "..") or path.endswith("/..")
+
+
 def open_private_dir(directory: str) -> int:
     """The checked socket folder, held open: what bind, chmod and unlink act in."""
+    target = _normalize_dir_path(directory)
+    if _has_terminal_dotdot(target):
+        raise InsecureSocketPath(f"{directory} cannot end with a traversal component")
     try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
     except OSError as exc:
         raise InsecureSocketPath(f"{directory} cannot be held open: {type(exc).__name__}") from None
     try:
@@ -181,6 +204,69 @@ def close_server(server: Any, *, release_lock: bool = True) -> None:
     _finish_close(server, release_lock)
 
 
+_SUPPORTS_DIR_FD_CLEANUP = (
+    os.name != "nt"
+    and hasattr(os, "O_DIRECTORY")
+    and os.stat in getattr(os, "supports_dir_fd", ())
+    and os.stat in getattr(os, "supports_follow_symlinks", ())
+    and os.unlink in getattr(os, "supports_dir_fd", ())
+)
+
+
+def _can_use_dir_fd() -> bool:
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return False
+    if _SUPPORTS_DIR_FD_CLEANUP:
+        return True
+    return (
+        os.stat in getattr(os, "supports_dir_fd", ())
+        and os.stat in getattr(os, "supports_follow_symlinks", ())
+        and os.unlink in getattr(os, "supports_dir_fd", ())
+    )
+
+
+def _unlink_bound_socket(server: Any, bound: tuple[int, int] | None) -> None:
+    if bound is None:
+        return
+    directory = getattr(server, "directory", None)
+    name = getattr(server, "_name", None)
+    if (
+        isinstance(directory, str)
+        and directory
+        and isinstance(name, str)
+        and name
+        and "/" not in name
+        and name not in (".", "..")
+        and _can_use_dir_fd()
+    ):
+        target = _normalize_dir_path(directory)
+        if _has_terminal_dotdot(target):
+            raise OSError(errno.EINVAL, "socket directory ends with traversal component", directory)
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        dfd = os.open(target, flags)
+        try:
+            dst = os.fstat(dfd)
+            if not stat.S_ISDIR(dst.st_mode):
+                raise OSError(errno.ENOTDIR, "socket directory changed", directory)
+            geteuid = getattr(os, "geteuid", None)
+            uid = geteuid() if callable(geteuid) else None
+            if uid is not None and (dst.st_uid != uid or (dst.st_mode & 0o022)):
+                raise PermissionError(errno.EPERM, "socket directory permissions changed", directory)
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (
+                bound == (st.st_dev, st.st_ino)
+                and stat.S_ISSOCK(st.st_mode)
+                and (uid is None or st.st_uid == uid)
+            ):
+                os.unlink(name, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        return
+    st = os.lstat(server._path)
+    if bound == (st.st_dev, st.st_ino):
+        os.unlink(server._path)
+
+
 def _finish_close(server: Any, release_lock: bool) -> None:
     # Never hold the cleanup lock across a join. The retiring thread may need it too.
     with getattr(server, "_cleanup_lock", _fallback_cleanup_lock):
@@ -200,9 +286,7 @@ def _finish_close(server: Any, release_lock: bool) -> None:
                 except OSError as exc:
                     cleanup_err = exc
                 try:
-                    st = os.lstat(server._path)
-                    if bound == (st.st_dev, st.st_ino):
-                        os.unlink(server._path)
+                    _unlink_bound_socket(server, bound)
                 except FileNotFoundError:
                     pass
                 except OSError as exc:

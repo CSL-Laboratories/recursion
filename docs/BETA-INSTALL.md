@@ -24,10 +24,10 @@ python -c "import sys, sqlite3; print(sys.executable, sqlite3.sqlite_version)"
 ```
 
 **WAL warning.** Ubuntu 24.04 system Python 3.12 with SQLite 3.45.1 and
-Windows Python 3.13 with SQLite 3.50.4 both hit `store_sqlite_wal_bug`
-when opening the store. We recommend `python3.14t` with SQLite 3.53.1.
-Builds vary. Check the printed version against section 5, including the
-accepted backports.
+stock Windows Python 3.13 builds bundling SQLite 3.49.1 or 3.50.4 hit
+`store_sqlite_wal_bug` when opening the store. We recommend `python3.14t`
+with SQLite 3.53.1. Builds vary. Check the printed version against section 5,
+including the accepted backports.
 
 | Task | Runtime | Platforms |
 | --- | --- | --- |
@@ -103,6 +103,21 @@ OS persistence lock, starts local control and serves an authenticated GUI on
 `transport`, `gui_url`, `gui_token_path`, `state_dir` and `runtime_dir`, then
 shuts down cleanly and exits `0`. The owner-only `gui-device-token` file and
 the listener are gone by then. Omit `--once` to keep them live.
+
+### Accessing the local GUI
+
+Opening the printed `gui_url` directly in a browser without credentials
+fails closed with HTTP `401` (`Refused: device_not_authenticated`). The beta
+runtime has no unauthenticated browser pairing page. Every request to the
+loopback GUI must first pass exact `Host: 127.0.0.1:PORT`, `Origin` (required
+on `POST`, exact `http://127.0.0.1:PORT`), and `Sec-Fetch-Site` checks (which
+return HTTP `403` before token validation), and then present either an
+`Authorization: Bearer <token>` header or a `recursion_device` session cookie
+carrying the secret read from the owner-only file named by `gui_token_path`
+(`gui-device-token`, stripping its trailing newline). Missing or invalid
+credentials return HTTP `401` (`device_not_authenticated`). See step 4 of the
+[demo walkthrough](BETA-DEMO-WALKTHROUGH.md) for a minimal authenticated
+`GET /workspace` check using `gui_url` and `gui_token_path`.
 
 | OS | Default state and runtime locations | Automatic control transport |
 | --- | --- | --- |
@@ -192,8 +207,22 @@ keeps working.
 
 **Standard-GIL fallback.** Use a separate Python Install Manager runtime
 or a separate environment. Check that `python.exe` (`python`) runs standard
-CPython 3.12+ and omit `-X gil=0`. Local checks, `local-serve` and replay
-work. Signed plugin loading fails closed with `core_poisoned_gil_enabled`.
+CPython 3.12+ and omit `-X gil=0`. Under Smart App Control, use the signed
+`python -m` entry points rather than unsigned console launchers (`recursion`
+is an alias for `recursiond`, and on Windows `recursion-control` only answers
+`--help` and `--version`): `python -m recursion_core._entrypoints --help` or
+`--version`, `python -m recursion_core.control --help` or `--version`, and
+in-memory replay (`python -m recursion_core.workspace.replay --demo-wrong-node`)
+work on any Python 3.12+. However, `local-doctor` and `local-serve` enforce a
+WAL-safe SQLite runtime check. On SQLite builds affected by the WAL-reset bug
+(for example, stock Windows CPython 3.13.5 bundling SQLite 3.49.1),
+`local-doctor` exits `1` with `"ok": false`, `storage.sqlite: fail`
+(`"wal_affected": true`), and `storage.event_store: fail`, while `local-serve`
+refuses with `"code": "store_sqlite_wal_bug"` and exits `1`. Passing
+`local-doctor` or running `local-serve` requires a WAL-safe SQLite build
+(`3.53.0+`, for example `3.53.1`, or an accepted repaired backport listed in
+section 5). Signed plugin loading on standard-GIL builds fails closed with
+`core_poisoned_gil_enabled`.
 
 ```powershell
 python -m pip install "csl-recursion==0.1.0b1"
@@ -216,11 +245,18 @@ execution. The Linux daemon requires this build for foreground
   authenticated `127.0.0.1` loopback with a user-only DACL on the endpoint
   descriptor.
 - **GUI access.** Use the port in `gui_url`. The GUI binds to `127.0.0.1`
-  and requires the device token and an exact `Host` of `127.0.0.1:PORT`.
-  POST requires `Origin`. Whenever present it must be exactly
-  `http://127.0.0.1:PORT`. Lists and `null` are refused. `Sec-Fetch-Site`
-  may be absent. If sent, use `same-origin`. Only GET also accepts `none`.
-  The workspace page requires Trusted Types and sets `default-src 'none'` in its CSP.
+  and checks `Host`, `Origin`, and `Sec-Fetch-Site` before checking the device
+  token, refusing failures with HTTP `403` (`host_not_allowed`,
+  `origin_required`, `origin_not_allowed`, or `cross_site_request`). `Host`
+  must be exact `127.0.0.1:PORT`. `POST` requires `Origin`; whenever present
+  it must be exact `http://127.0.0.1:PORT` (lists and `null` are refused).
+  `Sec-Fetch-Site` may be absent; if sent, use `same-origin` (only `GET` also
+  accepts `none`). After header checks pass, missing or invalid credentials
+  fail closed with HTTP `401` (`device_not_authenticated`); send
+  `Authorization: Bearer <token>` or the `recursion_device` cookie using the
+  secret from `gui_token_path` (`gui-device-token`, stripping its trailing
+  newline). The workspace page requires Trusted Types and sets
+  `default-src 'none'` in its CSP.
 - **Plugin checks.** The loader checks kernel-reported ownership and permissions
   or ACLs and verifies Ed25519 signatures before executing plugin code.
   Missing verification support yields `plugin_verification_unavailable` and

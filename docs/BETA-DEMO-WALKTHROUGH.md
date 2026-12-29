@@ -39,9 +39,13 @@ commands.
 
 For the refusal check in step 2 and the standard-GIL fallback, use a
 separate Python Install Manager runtime or a separate environment where
-`python.exe` (`python`) runs standard CPython 3.12+. Omit `-X gil=0`. To run
-the daemon there, use `python -m recursion_core._entrypoints` with the same
-daemon arguments.
+`python.exe` (`python`) runs standard CPython 3.12+. Omit `-X gil=0`.
+Running `local-doctor` or `local-serve` there
+(`python -m recursion_core._entrypoints` with the same daemon arguments)
+still requires a WAL-safe SQLite build: on affected builds, `local-doctor`
+exits `1` with `"ok": false`, `storage.sqlite: fail` (`"wal_affected": true`),
+and `storage.event_store: fail`, while `local-serve` refuses with
+`"code": "store_sqlite_wal_bug"` and exits `1`.
 
 **Optional disposable state.** Run this once. For both `local-serve` commands
 in step 1, append `--state-dir` and `--runtime-dir` with the absolute paths
@@ -168,10 +172,15 @@ probe, look for `"metric": "drift"`, `"value": 0.0` and `"limit": 0.0`.
 
 ## Step 4. Minute 5 - Check GUI access and the 120 Hz budget
 
-Use the live `gui_url` with `GET /workspace`. With `Sec-Fetch-Site: none`
-and no credentials, expect `401`. With `Authorization: Bearer <token>` from
-the live `gui_token_path`, expect `200`. This check prints only the status
-and Content-Security-Policy. Paste the live process's JSON when prompted.
+Use the live `gui_url` with `GET /workspace`. Opening `gui_url` directly in a
+browser without credentials fails closed with HTTP `401`
+(`Refused: device_not_authenticated`) because the beta has no pairing page;
+access requires `Authorization: Bearer <token>` or the `recursion_device`
+cookie using the secret from the live `gui_token_path` (stripping its trailing
+newline). The script below verifies that an unauthenticated request with
+`Sec-Fetch-Site: none` returns `401` and an authenticated request with
+`Authorization: Bearer <token>` returns `200`, printing only the status and
+Content-Security-Policy. Paste the live process's JSON when prompted.
 
 ```bash
 python -c "import http.client, json

@@ -148,10 +148,10 @@ class PublicHygieneMarkdownTests(unittest.TestCase):
             [(1, "target.md"), (3, "live.md")],
         )
 
-        # Autolinks, inline raw HTML, and multiline HTML comments protect their contents.
+        # URI autolinks emit their destination while protecting inner backticks; raw HTML/comments stay masked.
         self.assertEqual(
             hygiene._iter_markdown_links("<https://example.org/a`b> [Real](missing.md) `code`\n"),
-            [(1, "missing.md")],
+            [(1, "https://example.org/a`b"), (1, "missing.md")],
         )
         self.assertEqual(hygiene._iter_markdown_links("<!-- [Example](missing.md) -->\n"), [])
         self.assertEqual(
@@ -382,6 +382,67 @@ class PublicHygieneMarkdownTests(unittest.TestCase):
             [(v.line, v.code) for v in vios_multi],
             [(1, "control_char"), (2, "local_host_path"), (3, "broken_link")],
         )
+
+    def test_uri_autolinks_validate_file_uris_mask_html_and_scale_linearly(self) -> None:
+        # Autolink-only paragraphs (no '[' or '(') emit URI autolinks and skip email/raw HTML/escaped/code forms.
+        self.assertEqual(hygiene._iter_markdown_links("<file:///etc/passwd>\n"), [(1, "file:///etc/passwd")])
+        self.assertEqual(hygiene._iter_markdown_links("<file:///C:/Users/x>\n"), [(1, "file:///C:/Users/x")])
+        self.assertEqual(hygiene._iter_markdown_links("<https://example.com>\n"), [(1, "https://example.com")])
+        self.assertEqual(hygiene._iter_markdown_links("See\n\n<file:///etc/passwd>\n"), [(3, "file:///etc/passwd")])
+        self.assertEqual(hygiene._iter_markdown_links("<user@example.com>\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("<span>text</span>\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links('<a title="<file:///etc/passwd>">x</a>\n'), [])
+        self.assertEqual(hygiene._iter_markdown_links("<!-- <file:///etc/passwd> -->\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("\\<file:///etc/passwd>\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("`<file:///etc/passwd>`\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("    <file:///etc/passwd>\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("```\n<file:///etc/passwd>\n```\n"), [])
+        self.assertEqual(hygiene._iter_markdown_links("[<b>ok</b>](target.md)\n"), [(1, "target.md")])
+        self.assertEqual(hygiene._iter_markdown_links("[<https://example.com>](missing.md)\n"), [(1, "https://example.com")])
+        self.assertEqual(
+            hygiene._iter_markdown_links("![<file:///etc/passwd>](missing.md)\n"),
+            [(1, "file:///etc/passwd"), (1, "missing.md")],
+        )
+        self.assertEqual(hygiene._iter_markdown_links("<file:///a\x7fb>\n"), [])
+
+        # End-to-end validation rejects file URI autolinks in both working-tree and --rev modes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_hermetic(root, "init", "-q")
+            _git_hermetic(root, "config", "user.name", "Tester")
+            _git_hermetic(root, "config", "user.email", "tester@example.invalid")
+            _git_hermetic(root, "config", "commit.gpgsign", "false")
+            _git_hermetic(root, "config", "core.autocrlf", "false")
+            (root / "docs").mkdir()
+            (root / "docs" / "autolinks.md").write_bytes(
+                b"# Heading <https://example.com>\n\n"
+                b"<file:///etc/passwd>\n\n"
+                b"<file:///C:/Users/x>\n\n"
+                b"\\<file:///etc/ignored>\n\n"
+                b"`<file:///etc/in-code>`\n\n"
+                b"<user@example.com>\n\n"
+                b"<span><a title=\"<file:///etc/in-attr>\">ok</a></span>\n"
+            )
+            _git_hermetic(root, "add", "-A")
+            _git_hermetic(root, "commit", "-q", "--no-verify", "-m", "seed")
+
+            for rev_args in ([], ["--rev", "HEAD"]):
+                with self.subTest(rev=bool(rev_args)):
+                    rc, rep = _run_main(
+                        ["--root", str(root), *rev_args, "--paths", "docs/autolinks.md", "--json"]
+                    )
+                    self.assertEqual(rc, 1, rep)
+                    broken = [(v["line"], v["detail"]) for v in rep["violations"] if v["code"] == "broken_link"]
+                    self.assertEqual(len(broken), 2, rep["violations"])
+                    self.assertEqual(broken[0][0], 3)
+                    self.assertIn("file:///etc/passwd", broken[0][1])
+                    self.assertEqual(broken[1][0], 5)
+                    self.assertIn("file:///C:/Users/x", broken[1][1])
+
+        # Verify strict linear O(N) scaling on pathological angle-bracket and dense autolink inputs.
+        self._assert_linear_scaling("open_angle_brackets", "<" * 2000 + ":>", "<" * 16000 + ":>")
+        self._assert_linear_scaling("dense_uri_autolinks", "<http://a>" * 500, "<http://a>" * 4000)
+        self.assertEqual(len(hygiene._iter_markdown_links("<http://a>" * 4000)), 4000)
 
 
 if __name__ == "__main__":

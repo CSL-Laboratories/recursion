@@ -27,7 +27,7 @@ _HTML_TYPE6_RE = re.compile(
 )
 _HTML_TYPE7_CLOSE_RE = re.compile(r"^</[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*$")
 _HTML_BLANK_CLOSER = object()
-_AUTOLINK_URI_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*>")
+_AUTOLINK_URI_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>")
 _AUTOLINK_EMAIL_RE = re.compile(
     r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
@@ -457,33 +457,37 @@ def _match_inline_html_tag(text: str, i: int, n: int, no_close: dict[str, int]) 
     return None
 
 
-def _match_inline_angle(text: str, i: int, n: int, no_close: dict[str, int]) -> int | None:
-    """Match a CommonMark autolink or inline raw HTML construct at `<`, returning end index."""
-    if (m := _AUTOLINK_URI_RE.match(text, i)) is not None: return m.end()
-    if (m := _AUTOLINK_EMAIL_RE.match(text, i)) is not None: return m.end()
+def _match_inline_angle(text: str, i: int, n: int, no_close: dict[str, int]) -> tuple[int, str | None] | None:
+    """Match a CommonMark autolink or inline raw HTML at `<`, returning `(end, autolink_dest)`.
+
+    `autolink_dest` is the raw URI for URI autolinks, `""` for email autolinks, and `None` for raw HTML.
+    """
+    if (m := _AUTOLINK_URI_RE.match(text, i)) is not None: return m.end(), text[i + 1:m.end() - 1]
+    if (m := _AUTOLINK_EMAIL_RE.match(text, i)) is not None: return m.end(), ""
     if text.startswith("<!--", i):
         if text.startswith("<!-->", i) or text.startswith("<!--->", i): return None
         if i < no_close.get("<!--", -1): return None
         end = text.find("-->", i + 4)
         if end == -1: no_close["<!--"] = n; return None
-        return end + 3
+        return end + 3, None
     if text.startswith("<?", i):
         if i < no_close.get("<?", -1): return None
         end = text.find("?>", i + 2)
         if end == -1: no_close["<?"] = n; return None
-        return end + 2
+        return end + 2, None
     if text.startswith("<![CDATA[", i):
         if i < no_close.get("cdata", -1): return None
         end = text.find("]]>", i + 9)
         if end == -1: no_close["cdata"] = n; return None
-        return end + 3
+        return end + 3, None
     if i + 2 < n and text[i + 1] == "!" and text[i + 2].isascii() and text[i + 2].isalpha():
         if i < no_close.get("decl", -1): return None
         end = text.find(">", i + 3)
         if end == -1: no_close["decl"] = n; return None
-        return end + 1
-    if (m := _HTML_CLOSE_INLINE_RE.match(text, i)) is not None: return m.end()
-    return _match_inline_html_tag(text, i, n, no_close)
+        return end + 1, None
+    if (m := _HTML_CLOSE_INLINE_RE.match(text, i)) is not None: return m.end(), None
+    tag_end = _match_inline_html_tag(text, i, n, no_close)
+    return (tag_end, None) if tag_end is not None else None
 
 
 def _parse_inline_link_at(text: str, lparen: int, n: int, no_close: dict[str, int]) -> tuple[str, int] | None:
@@ -522,10 +526,10 @@ def _match_ref_at(raw: str, op_pos: int, is_img: bool, i: int, n: int, ref_label
 def _extract_paragraph_links(
     para_lines: list[tuple[int, str]], ref_labels: set[str] | None = None,
 ) -> list[tuple[int, str]]:
-    """Extract inline Markdown links in strict O(N) time with monotonic line tracking."""
+    """Extract inline Markdown links and URI autolinks in strict O(N) time with monotonic line tracking."""
     if not para_lines: return []
     raw = "\n".join(ln for _no, ln in para_lines)
-    if "(" not in raw or "[" not in raw: return []
+    if not (("(" in raw and "[" in raw) or ("<" in raw and ":" in raw and ">" in raw)): return []
     n = len(raw)
     has_ticks = "`" in raw
     by_len, open_at = _index_backticks(raw) if has_ticks else ({}, {})
@@ -561,8 +565,12 @@ def _extract_paragraph_links(
                 cursors[k] = c
                 if c < len(lst): i = lst[c][1]; continue
             i = end_op; continue
-        if ch == "<" and (html_end := _match_inline_angle(raw, i, n, no_close)) is not None:
-            i = html_end; continue
+        if ch == "<" and (angle_hit := _match_inline_angle(raw, i, n, no_close)) is not None:
+            angle_end, auto_dest = angle_hit
+            if auto_dest is not None:
+                if auto_dest: links.append((_lineno_monotonic(i), auto_dest))
+                deactivated_before = i
+            i = angle_end; continue
         if ch == "!" and i + 1 < n and raw[i + 1] == "[":
             openers.append((i, True)); i += 2; continue
         if ch == "[":

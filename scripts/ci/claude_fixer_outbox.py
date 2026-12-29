@@ -311,6 +311,20 @@ def selection(index_entry, oid):
     return "ref" if index_entry is not None and index_entry[1] == oid else "blob"
 
 
+def canonical_worktree_blob(index_entry, mode, data, digest, *, non_text=False):
+    """Return ``(op, oid, payload)`` against stage-0 index, normalizing CRLF-only text differences."""
+    raw_oid = digest(b"blob %d\0" % len(data) + data).hexdigest()
+    if selection(index_entry, raw_oid) == "ref":
+        return "ref", raw_oid, data
+    if (not non_text and index_entry is not None and mode != "120000"
+            and b"\r\n" in data and b"\x00" not in data):
+        norm = data.replace(b"\r\n", b"\n")
+        norm_oid = digest(b"blob %d\0" % len(norm) + norm).hexdigest()
+        if index_entry[1] == norm_oid:
+            return "ref", norm_oid, norm
+    return "blob", raw_oid, data
+
+
 def snapshot(out, gitbin, config):
     """Package step, after the model exits: write the data-only snapshot and copy the intent file.
 
@@ -323,9 +337,9 @@ def snapshot(out, gitbin, config):
     """
     env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
 
-    def run(*args):
+    def run(*args, input=None):
         return subprocess.run([gitbin, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
-                              env=env, capture_output=True, check=True, timeout=300).stdout
+                              env=env, input=input, capture_output=True, check=True, timeout=300).stdout
 
     if run("rev-parse", "--verify", "HEAD").decode().strip() != config["base"]:
         raise ValueError("HEAD moved during the model step")
@@ -381,6 +395,27 @@ def snapshot(out, gitbin, config):
             return ()  # a sandbox device mask or another special file: never content
         raise MaskedPath("a tracked path is not a regular file")
 
+    def non_text_paths(paths):
+        if not paths:
+            return set()
+        sources = [("--source=HEAD",)]
+        if config["mode"] == "conflict":
+            try:
+                run("rev-parse", "--verify", "MERGE_HEAD")
+                sources.append(("--source=MERGE_HEAD",))
+            except subprocess.CalledProcessError:
+                pass
+        excluded, payload = set(), b"\0".join(paths) + b"\0"
+        for src in sources:
+            fields = run("check-attr", "-z", "--stdin", *src, "text", "binary", "working-tree-encoding",
+                         input=payload).split(b"\0")
+            for p, attr, val in zip(fields[0::3], fields[1::3], fields[2::3]):
+                if ((attr == b"text" and val == b"unset") or (attr == b"binary" and val == b"set")
+                        or (attr == b"working-tree-encoding" and val not in {b"unspecified", b"unset"})):
+                    excluded.add(p)
+        return excluded
+
+    crlf_normalized = []
     for path in sorted(set(index) | unmerged):
         if not kept(path):
             found = worktree(path, False)
@@ -388,10 +423,20 @@ def snapshot(out, gitbin, config):
                 records[path] = ("delete", "000000", "0" * len(config["base"]), 0)
                 continue
             mode, data = found
-            oid = digest(b"blob %d\0" % len(data) + data).hexdigest()
-            records[path] = (selection(index.get(path), oid), mode, oid, len(data))
-            if records[path][0] == "blob":
-                blobs[oid] = data
+            op, oid, payload = canonical_worktree_blob(index.get(path), mode, data, digest)
+            records[path] = (op, mode, oid, len(payload))
+            if op == "blob":
+                blobs[oid] = payload
+            elif payload is not data:
+                crlf_normalized.append((path, mode, data))
+    if crlf_normalized:
+        excluded = non_text_paths([item[0] for item in crlf_normalized])
+        for path, mode, data in crlf_normalized:
+            if path in excluded:
+                op, oid, payload = canonical_worktree_blob(index.get(path), mode, data, digest, non_text=True)
+                records[path] = (op, mode, oid, len(payload))
+                if op == "blob":
+                    blobs[oid] = payload
     for path in filter(None, run(*UNTRACKED).split(b"\0")):
         found = worktree(path, True)
         if not kept(path) and found:

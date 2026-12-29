@@ -138,14 +138,11 @@ class HttpError(Exception):
 def http_json(method, url, token=None, body=None, timeout=20):
     """Minimal JSON client. Error text never includes headers or the token."""
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "claude-fixer-publish"}
-    if token is not None:
-        headers["Authorization"] = "Bearer " + token
+    if token is not None: headers["Authorization"] = "Bearer " + token
     data = None
     if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    if url.startswith(GITHUB_API):
-        headers["X-GitHub-Api-Version"] = "2022-11-28"
+        data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    if url.startswith(GITHUB_API): headers["X-GitHub-Api-Version"] = "2022-11-28"
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -154,8 +151,11 @@ def http_json(method, url, token=None, body=None, timeout=20):
     except urllib.error.HTTPError as error:
         try:
             parsed = json.loads(error.read(200_000) or b"null")
-        except ValueError:
+        except (OSError, ValueError, urllib.request.http.client.HTTPException):
             parsed = None
+        finally:
+            try: error.close()
+            except OSError: pass
         raise HttpError(error.code, parsed) from None
     except (urllib.error.URLError, OSError, ValueError):
         raise HttpError(0) from None

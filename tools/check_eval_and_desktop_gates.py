@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fnmatch
 import hashlib
 import json
@@ -64,6 +66,10 @@ if os.name == "nt":
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_OUTPUT_BYTES = 262_144
+_LOG_CHUNK_BYTES = 65_536
+_LINE_SCAN_LIMIT = 256
+_RAN_POSITIVE_RE = re.compile(r"^Ran [1-9][0-9]* tests? in ")
+_RAN_ZERO_RE = re.compile(r"^Ran 0 tests in ")
 # Pin membership independently of the digests. A truncated manifest must fail.
 MANIFESTS = {
     "eval/FROZEN.sha256": ("PROTOCOL.md", "analyze.py", "passk.py"),
@@ -262,47 +268,99 @@ def _group_has_live_members(pgid, proc_root=None):
     return not saw_member
 
 
+def _is_darwin_eperm(exc):
+    return sys.platform == "darwin" and exc.errno == errno.EPERM
+
+
+def _recorded_returncode(proc):
+    rc = getattr(proc, "returncode", None)
+    return rc if type(rc) is int else None
+
+
+def _proc_exited(proc):
+    if _recorded_returncode(proc) is not None:
+        return True
+    polled = proc.poll()
+    return type(polled) is int and _recorded_returncode(proc) is not None
+
+
 def _wait_for_group_exit(pgid, deadline, *, allow_zombies=False):
     """Return whether POSIX process group pgid exited by deadline."""
+    last_eperm = None
     while True:
-        if allow_zombies:
-            if not _group_has_live_members(pgid):
-                return True
-        else:
-            try:
+        try:
+            if allow_zombies:
+                if not _group_has_live_members(pgid):
+                    return True
+            else:
                 os.killpg(pgid, 0)
-            except ProcessLookupError:
-                return True
+        except ProcessLookupError:
+            return True
+        except PermissionError as exc:
+            if not _is_darwin_eperm(exc):
+                raise
+            last_eperm = exc
+        else:
+            last_eperm = None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if last_eperm is not None:
+                raise last_eperm
             return False
         time.sleep(min(0.02, remaining))
 
 
 def _stop_posix_group(proc):
     deadline = time.monotonic() + 0.5
+    sigterm_eperm = None
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         proc.wait(timeout=5)
         return
+    except PermissionError as exc:
+        if not _is_darwin_eperm(exc):
+            raise
+        if _recorded_returncode(proc) is None:
+            polled = proc.poll()
+            if not (type(polled) is int and _recorded_returncode(proc) is not None):
+                if getattr(proc, "returncode", None) is not None or polled is not None:
+                    raise
+                sigterm_eperm = exc
 
-    try:
-        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        pass
-    else:
-        # Descendants can outlive the group leader and ignore SIGTERM.
-        if _wait_for_group_exit(proc.pid, deadline):
-            return
+    if sigterm_eperm is None:
+        if _recorded_returncode(proc) is None:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        if _recorded_returncode(proc) is not None:
+            # Descendants can outlive the group leader and ignore SIGTERM.
+            try:
+                if _wait_for_group_exit(proc.pid, deadline):
+                    return
+            except PermissionError as exc:
+                if not _is_darwin_eperm(exc):
+                    raise
 
+    sigkill_eperm = None
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if proc.returncode is None:
-        proc.wait(timeout=5)
+    except PermissionError as exc:
+        if not _is_darwin_eperm(exc):
+            raise
+        sigkill_eperm = exc
+    if _recorded_returncode(proc) is None:
+        if sigkill_eperm is not None:
+            if not _proc_exited(proc):
+                raise sigterm_eperm or sigkill_eperm
+        else:
+            proc.wait(timeout=5)
     if not _wait_for_group_exit(proc.pid, time.monotonic() + 5, allow_zombies=True):
+        if sigkill_eperm is not None:
+            raise sigterm_eperm or sigkill_eperm
         raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
 
 
@@ -316,10 +374,15 @@ def stop_tree(proc, job=None):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=5, check=True)
         proc.wait(timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        if os.name == "nt" or proc.returncode is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if os.name == "nt" or _recorded_returncode(proc) is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError) as fallback_exc:
+                orig = str(exc) or type(exc).__name__
+                fb = str(fallback_exc) or type(fallback_exc).__name__
+                raise RuntimeError(f"{orig}; fallback cleanup failed: {fb}") from exc
         raise
 
 
@@ -335,13 +398,84 @@ def child_args(root, gate, path):
     return ["-m", "unittest", "discover", "-s", Path(path).parent.as_posix(), "-p", Path(path).name]
 
 
+def _read_log_and_scan_collection(log, *, scan_collection: bool) -> tuple[str, bool, bool]:
+    """Read bounded display output and stream-scan full log for unittest collection summary."""
+    log.seek(0)
+    if not scan_collection:
+        raw = log.read(MAX_OUTPUT_BYTES + 1)
+        truncated = len(raw) > MAX_OUTPUT_BYTES
+        output = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return output, truncated, False
+
+    retained = bytearray()
+    truncated = False
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+    skip_line = False
+    saw_positive = saw_zero = False
+
+    def inspect_line(line: str) -> None:
+        nonlocal saw_positive, saw_zero
+        if line.endswith("\r"):
+            line = line[:-1]
+        if _RAN_POSITIVE_RE.match(line):
+            saw_positive = True
+        elif _RAN_ZERO_RE.match(line):
+            saw_zero = True
+
+    def feed_text(text: str) -> None:
+        nonlocal pending, skip_line
+        if not text:
+            return
+        pos = 0
+        while pos < len(text):
+            nl = text.find("\n", pos)
+            if skip_line:
+                if nl < 0:
+                    return
+                skip_line = False
+                pos = nl + 1
+                continue
+            if nl >= 0:
+                inspect_line(pending + text[pos:min(nl, pos + _LINE_SCAN_LIMIT)])
+                pending = ""
+                pos = nl + 1
+                continue
+            need = _LINE_SCAN_LIMIT - len(pending)
+            if need > 0:
+                pending += text[pos:pos + need]
+            if len(pending) >= _LINE_SCAN_LIMIT:
+                inspect_line(pending)
+                pending = ""
+                skip_line = True
+            return
+
+    while True:
+        chunk = log.read(_LOG_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(retained) < MAX_OUTPUT_BYTES:
+            take = MAX_OUTPUT_BYTES - len(retained)
+            retained.extend(chunk[:take])
+            if len(chunk) > take:
+                truncated = True
+        else:
+            truncated = True
+        feed_text(decoder.decode(chunk, final=False))
+    feed_text(decoder.decode(b"", final=True))
+    if not skip_line and pending:
+        inspect_line(pending)
+    output = bytes(retained).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return output, truncated, (saw_positive and not saw_zero)
+
+
 def run_file(root, gate, path, timeout):
     start = time.perf_counter()
     spawn = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
              else {"start_new_session": True})
     proc = None
     reason = cleanup_error = output = ""
-    truncated = False
+    truncated = collected_ok = False
     try:
         argv = python_command() + child_args(root, gate, path)
         # Keep AF_UNIX socket paths short and collect even unremoved mkdtemp
@@ -371,10 +505,8 @@ def run_file(root, gate, path, timeout):
                     finally:
                         if job:
                             kernel32.CloseHandle(job)
-                log.seek(0)
-                raw = log.read(MAX_OUTPUT_BYTES + 1)
-                truncated = len(raw) > MAX_OUTPUT_BYTES
-                output = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").replace("\r\n", "\n")
+                need_scan = gate in ("eval", "desktop") and not reason and not proc.returncode
+                output, truncated, collected_ok = _read_log_and_scan_collection(log, scan_collection=need_scan)
     except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
         if reason:
             cleanup_error = f"{cleanup_error}; {exc}" if cleanup_error else str(exc)
@@ -383,10 +515,8 @@ def run_file(root, gate, path, timeout):
     returncode = proc.returncode if proc is not None else None
     if returncode and not reason:
         reason = f"exit {returncode}"
-    if gate in ("eval", "desktop") and not reason:
-        collected = re.search(r"(?m)^Ran [1-9]\d* tests? in ", output)
-        if not collected or re.search(r"(?m)^Ran 0 tests in ", output):
-            reason = "no tests collected"
+    if gate in ("eval", "desktop") and not reason and not collected_ok:
+        reason = "no tests collected"
     return result(path, "failed" if reason or cleanup_error else "passed", start,
                   returncode=returncode, output=output, truncated=truncated,
                   reason=reason, cleanup_error=cleanup_error)

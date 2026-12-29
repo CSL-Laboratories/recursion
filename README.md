@@ -125,8 +125,11 @@ recursiond up
 
 `up` refuses while any doctor check other than `daemon.socket` is `fail`. On success it
 prints `{"code": "ok", "gui": "http://127.0.0.1:8765"}` once the control socket answers.
-How a browser receives its device token for that page is not settled in this build, so
-this README does not use it.
+The runtime writes an owner-only `gui-device-token` file (reported as `gui_token_path` by
+`local-serve --with-gui`, or `$XDG_RUNTIME_DIR/recursion/gui-device-token` under the Linux
+daemon); see Step 4 of the
+[demo walkthrough](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-DEMO-WALKTHROUGH.md)
+for authenticated `/workspace` access with `Authorization: Bearer`.
 
 ## Verify
 
@@ -170,7 +173,7 @@ hand.
 |---|---|
 | `core/` | Pure-Python reference runtime `recursion_core` (`core/recursion_core/`), its package list (`core/CORE-PACKAGES.toml`), and core contract and DST tests (`core/tests/`) |
 | `native/` | Four-crate Rust workspace (`native/Cargo.toml`): `csl-ring-verus`, `csl-ffi-kani`, `csl-crypto-jcs` and `csl-recursion-native`, plus `benches_gungraun` benchmarks and `fuzz` targets |
-| `verification/` | Formal verification suite ([verification/README.md](verification/README.md)): Verus model proofs with executable refinement `PV-01`..`PV-08`, Kani/CBMC harnesses `PK-01`..`PK-05`, Miri under Tree Borrows, TLA+/TLC `PT-01`..`PT-02` (`verification/tla/`), and a three-surface anti-vacuity mutation harness (`verification/anti_vacuity/`) |
+| `verification/` | Formal verification suite ([verification/README.md](https://github.com/CSL-Laboratories/recursion/blob/master/verification/README.md)): Verus model proofs with executable refinement `PV-01`..`PV-08`, Kani/CBMC harnesses `PK-01`..`PK-05`, Miri under Tree Borrows, TLA+/TLC `PT-01`..`PT-02` (`verification/tla/`), and a three-surface anti-vacuity mutation harness (`verification/anti_vacuity/`) |
 | `tests/` | Cross-layer native parity (`tests/native_parity/`), verification gate suites (`tests/verification/`), and replay, extension, UI surface and OS integration tests |
 | `schemas/` | JSON schemas for control (`schemas/control/v1/`, `schemas/control/v2/`), control-plane (`schemas/control-plane/v3/`), plugin (`schemas/plugin/v1/`) and settings (`schemas/settings/v1/`) surfaces |
 | `conformance/` | Wire-protocol conformance client, rules and tests |
@@ -179,15 +182,16 @@ hand.
 | `tools/` | Provider-free CI gate (`tools/ci_gate.py`), mutation harnesses and repository checks |
 | `scripts/` | CI workflow helpers (`scripts/ci/`), v3 planning replay (`scripts/v3/`) and release tests (`scripts/tests/`) |
 | `docs/` | Operational and user docs, including extended agent governance (`docs/AGENT-GOVERNANCE.md`) |
-| `contract/PRODUCT.pin.json` | Pin to the product contract in csl-research (repository, full commit, path, SHA-256), checked by `tools/check_product_pin.py` |
+| `contract/PRODUCT.pin.json` | Pin to the internal (non-public) product contract (commit, path, SHA-256), validated offline by `tools/check_product_pin.py` |
 | `pyproject.toml` | The `csl-recursion` distribution and its three commands (`recursion`, `recursiond`, `recursion-control`) |
 | `package.json` | Repo-root `npm run test:ui` entrypoint via `tools/run_root_test_ui.mjs` (Node 22+) |
+| `AGENTS.md`, `CLAUDE.md`, `CONTROL_PLANE.md`, `ANCHOR.md`, `PUBLIC-RELEASE.md`, `state/`, `.claude/`, `.cursor/`, `.mcp.json`, `requirements-*.txt` | Maintainer, release-checklist, lockfile, and agent-tooling files kept in the repository root (not shipped in the `csl-recursion` package) |
 
 ## Governance and contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute. [SECURITY.md](SECURITY.md) is
-the security policy, still a draft. [ANCHOR.md](ANCHOR.md) says why the work exists;
-[CONTROL_PLANE.md](CONTROL_PLANE.md) says who decides.
+[CONTRIBUTING.md](https://github.com/CSL-Laboratories/recursion/blob/master/CONTRIBUTING.md) says how to contribute. [SECURITY.md](https://github.com/CSL-Laboratories/recursion/blob/master/SECURITY.md) is
+the security policy. [ANCHOR.md](https://github.com/CSL-Laboratories/recursion/blob/master/ANCHOR.md) says why the work exists;
+[CONTROL_PLANE.md](https://github.com/CSL-Laboratories/recursion/blob/master/CONTROL_PLANE.md) says who decides.
 
 ## Licence
 

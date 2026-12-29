@@ -111,7 +111,7 @@ pub fn blake3_hash(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     key: Option<&Bound<'_, PyAny>>,
-    derive_context: Option<String>,
+    derive_context: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = hash_out_len)] out_len: usize,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
@@ -127,9 +127,10 @@ pub fn blake3_hash(
         return Err(contract_err(py, "E_HASH_KEY_LEN", "key length"));
     }
     let input = InputRef::new(data, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let context = derive_context.map(|v| v.extract::<String>()).transpose()?;
     let bytes = input.as_bytes();
-    let hash = || crypto::blake3_hash(bytes, secret, derive_context.as_deref(), out_len).status();
-    let large = bytes.len().max(out_len) > 4096 || derive_context.as_ref().is_some_and(|s| s.len() > 4096);
+    let hash = || crypto::blake3_hash(bytes, secret, context.as_deref(), out_len).status();
+    let large = bytes.len().max(out_len) > 4096 || context.as_ref().is_some_and(|s| s.len() > 4096);
     output(py, if large { py.detach(hash) } else { hash() })
 }
 
@@ -142,8 +143,15 @@ pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
     Ok(if bytes.len() > 4096 { py.detach(checksum) } else { checksum() })
 }
 
-fn lz4_length(py: Python<'_>, value: i64) -> PyResult<usize> {
-    usize::try_from(value).map_err(|_| contract_err(py, "E_LZ4_BOUND", "length"))
+// Defer type and range checks until after fork validation:
+// None => non-int (TypeError); Some(MAX_FRAME_BYTES + 1) => out-of-range int (E_LZ4_BOUND).
+fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let Ok(n) = value.cast::<PyInt>() else { return Ok(None); };
+    Ok(Some(n.extract::<usize>().ok().filter(|&v| v <= MAX_FRAME_BYTES).unwrap_or(MAX_FRAME_BYTES + 1)))
+}
+
+fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
+    value.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("expected an int"))
 }
 
 #[pyfunction]
@@ -151,29 +159,31 @@ fn lz4_length(py: Python<'_>, value: i64) -> PyResult<usize> {
 pub fn lz4_compress_bounded(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    max_out: i64,
+    #[pyo3(from_py_with = lz4_length)] max_out: Option<usize>,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
+    let max_out = require_lz4_int(max_out)?;
+    if !(1..=MAX_FRAME_BYTES).contains(&max_out) {
+        return Err(contract_err(py, "E_LZ4_BOUND", "output bound"));
+    }
     let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
     let bytes = input.as_bytes();
-    let max_out = lz4_length(py, max_out)?;
     let compress = || boundary::compress_bounded(bytes, max_out).status();
     output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, *, expected_len, max_out=1048576))]
+#[pyo3(signature = (data, *, expected_len, max_out=Some(1048576)))]
 pub fn lz4_decompress_bounded(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    expected_len: i64,
-    max_out: i64,
+    #[pyo3(from_py_with = lz4_length)] expected_len: Option<usize>,
+    #[pyo3(from_py_with = lz4_length)] max_out: Option<usize>,
 ) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
     let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
     let bytes = input.as_bytes();
-    let expected_len = lz4_length(py, expected_len)?;
-    let max_out = lz4_length(py, max_out)?;
+    let (expected_len, max_out) = (require_lz4_int(expected_len)?, require_lz4_int(max_out)?);
     let decompress = || boundary::decompress(bytes, expected_len, max_out).status();
     let large = bytes.len().max(expected_len) > 4096;
     output(py, if large { py.detach(decompress) } else { decompress() })

@@ -6,10 +6,28 @@ build-backend = "maturin"
 name = "csl-recursion-native"
 version = "0.1.0b1"
 description = "Optional Rust micro-kernel accelerator for csl-recursion."
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "CSL Laboratories" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[project.urls]
+Homepage = "https://github.com/CSL-Laboratories/recursion"
+Repository = "https://github.com/CSL-Laboratories/recursion"
+Issues = "https://github.com/CSL-Laboratories/recursion/issues"
+Changelog = "https://github.com/CSL-Laboratories/recursion/releases"
 
 [tool.maturin]
 manifest-path = "crates/csl-recursion-native/Cargo.toml"

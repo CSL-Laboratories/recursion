@@ -1,27 +1,14 @@
 """Offline verification of hardware-backed DSSE quorums against a signed RSL policy."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
-import os
-import re
-import time
+import base64, hashlib, json, os, re, time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 
 from recursion_core import _native
-from recursion_core.mesh import (
-    E_DSSE_DUPLICATE_PRINCIPAL,
-    E_DSSE_JCS_CANONICAL_MISMATCH,
-    E_DSSE_KEY_NOT_HW_ATTESTED,
-    E_MULTISIG_BACKEND_UNAVAILABLE,
-    E_MULTISIG_BANNED_THRESHOLD,
-    E_MULTISIG_THRESHOLD_UNMET,
-    E_PERF_DSSE_MULTISIG,
-    MeshError,
-)
+from recursion_core.mesh import (E_DSSE_DUPLICATE_PRINCIPAL, E_DSSE_JCS_CANONICAL_MISMATCH,
+    E_DSSE_KEY_NOT_HW_ATTESTED, E_MULTISIG_BACKEND_UNAVAILABLE, E_MULTISIG_BANNED_THRESHOLD,
+    E_MULTISIG_THRESHOLD_UNMET, E_PERF_DSSE_MULTISIG, MeshError)
 from recursion_core.mesh.storm_rsl import _check_offline, _emit
 
 _BANNED_THRESHOLD_TOKENS = ("frost", "bls")
@@ -31,9 +18,8 @@ DSSE_PERF_BUDGET_US = 250.0
 
 _B64 = re.compile(r"[A-Za-z0-9_-]*")
 _HUMAN = re.compile(r"human:[a-z0-9_.-]{1,64}")
-_KEYID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-_ENTRY = re.compile(r"[0-9a-f]{64}")
-_ATTESTATION_HASH = re.compile(r"[0-9a-f]{64}")
+_KEYID = re.compile(r"[A-Za-z0-9_.:-]{8,128}")
+_ENTRY = _ATTESTATION_HASH = re.compile(r"[0-9a-f]{64}")
 _ENVELOPE = frozenset({"payloadType", "payload_jcs_b64", "policy", "signatures"})
 _POLICY = frozenset({"m", "n", "principals", "policy_rsl_entry"})
 _REQUIRED = frozenset({"principal", "keyid", "authenticator", "alg", "sig_b64"})
@@ -44,8 +30,7 @@ _AUTHENTICATORS = ("fido2", "piv", "apple_se", "android_strongbox")
 
 def dsse_pae(payload_type: str, payload: bytes) -> bytes:
     pt = payload_type.encode("utf-8")
-    return (b"DSSEv1 " + str(len(pt)).encode("ascii") + b" " + pt + b" "
-            + str(len(payload)).encode("ascii") + b" " + payload)
+    return b"DSSEv1 " + str(len(pt)).encode("ascii") + b" " + pt + b" " + str(len(payload)).encode("ascii") + b" " + payload
 
 
 def b64url_encode_nopad(raw: bytes) -> str:
@@ -54,12 +39,10 @@ def b64url_encode_nopad(raw: bytes) -> str:
 
 def b64url_decode(text: str) -> bytes:
     """Accept only canonical unpadded base64url, including zero unused bits."""
-    if type(text) is not str or len(text) % 4 == 1:
-        raise ValueError("invalid base64url")
+    if type(text) is not str or len(text) % 4 == 1: raise ValueError("invalid base64url")
     raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     # The round trip also rejects padding and characters ignored by the decoder.
-    if b64url_encode_nopad(raw) != text:
-        raise ValueError("noncanonical base64url")
+    if b64url_encode_nopad(raw) != text: raise ValueError("noncanonical base64url")
     return raw
 
 
@@ -74,15 +57,17 @@ class PinnedHardwareKey:
     alg: str = "ed25519"
     authenticator: str = "fido2"
 
+    def __post_init__(self) -> None:
+        if self.alg == "ed25519" and type(self.ed25519_pubkey_b64) is str:
+            try: _ed25519_valid_point(b64url_decode(self.ed25519_pubkey_b64))
+            except ValueError: pass
+
     @classmethod
     def from_policy_dict(cls, rec: Mapping[str, object]) -> PinnedHardwareKey:
         site = rec[_WEBAUTHN_SITE_KEY] if _WEBAUTHN_SITE_KEY in rec else rec["expected_site"]
-        return cls(
-            principal=rec["principal"], keyid=rec["keyid"],
-            ed25519_pubkey_b64=rec.get("ed25519_pubkey_b64", ""),
-            attestation_sha256=rec["attestation_sha256"], rp_id=rec["rp_id"],
-            expected_site=site, alg=rec.get("alg", "ed25519"), authenticator=rec.get("authenticator", "fido2"),
-        )
+        return cls(principal=rec["principal"], keyid=rec["keyid"], ed25519_pubkey_b64=rec.get("ed25519_pubkey_b64", ""),
+                   attestation_sha256=rec["attestation_sha256"], rp_id=rec["rp_id"], expected_site=site,
+                   alg=rec.get("alg", "ed25519"), authenticator=rec.get("authenticator", "fido2"))
 
 
 @dataclass(frozen=True)
@@ -106,30 +91,38 @@ class QuorumVerifyReceipt:
     elapsed_us: float
 
 
+_SCREEN_FIELDS = frozenset({"payloadType", "payload_type", "threshold_scheme", "scheme", "alg", "threshold"})
+_SKIP_BANNED = frozenset({"principal", "principals", "keyid", "policy_rsl_entry"})
+
+
+def _is_map(value) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
+
+
 def dsse_policy_pae(payload_type: str, payload_jcs: bytes, policy) -> bytes:
     # Valid policy fields contain only ASCII strings, arrays and small integers.
-    fields = {k: policy[k] if isinstance(policy, Mapping) else getattr(policy, k) for k in _POLICY}
+    fields = {k: policy[k] if _is_map(policy) else getattr(policy, k) for k in _POLICY}
     policy_jcs = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return dsse_pae("csl.dsse.policy-bound.v1", policy_jcs) + dsse_pae(payload_type, payload_jcs)
 
 
 def _reject_banned(envelope) -> None:
-    fields = {"payloadType", "payload_type", "threshold_scheme", "scheme", "alg", "threshold"}
     stack, visited = [(envelope, False)], set()
     while stack:
         item, screen = stack.pop()
         if isinstance(item, str):
-            if screen and _BANNED.search(item.lower()):
-                raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
-        elif isinstance(item, (Mapping, list, tuple)) and (id(item), screen) not in visited:
+            if screen:
+                low = item.lower()
+                if ("frost" in low or "bls" in low) and _BANNED.search(low):
+                    raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
+        elif ((is_map := _is_map(item)) or isinstance(item, (list, tuple))) and (id(item), screen) not in visited:
             visited.add((id(item), screen))
-            if isinstance(item, Mapping):
+            if is_map:
                 for key, value in item.items():
                     stack.append((key, True))
-                    if isinstance(key, str) and (key.endswith("_b64") or key in
-                                                 {"principal", "principals", "keyid", "policy_rsl_entry"}):
+                    if isinstance(key, str) and (key.endswith("_b64") or key in _SKIP_BANNED):
                         continue
-                    stack.append((value, key in fields))
+                    stack.append((value, key in _SCREEN_FIELDS))
             else:
                 stack.extend((value, screen) for value in item)
 
@@ -143,35 +136,25 @@ def _encoded(value, minimum: int, maximum: int) -> bool:
 
 
 def _validate_signature(sig) -> None:
-    if not isinstance(sig, Mapping) or not _SIGNATURE.issuperset(sig):
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected signature fields")
-    if not _matches(sig.get("keyid"), _KEYID):
-        raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid key id")
+    if not _is_map(sig) or not _SIGNATURE.issuperset(sig): raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected signature fields")
+    if not _matches(sig.get("keyid"), _KEYID): raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid key id")
     if (not _REQUIRED.issubset(sig) or not _matches(sig["principal"], _HUMAN)
             or sig["alg"] not in ("ed25519", "p256") or sig["authenticator"] not in _AUTHENTICATORS
             or not _encoded(sig["sig_b64"], 32, 256)):
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature structure")
-    if sig["authenticator"] == "fido2" and not _ASSERTION.issubset(sig):
-        raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "missing assertion")
-    for name, minimum, maximum in (("authenticator_data_b64", 48, 4096),
-                                   ("client_data_json_b64", 32, 4096),
-                                   ("attestation_b64", 16, 8192)):
-        if name in sig and not _encoded(sig[name], minimum, maximum):
-            raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid assertion encoding")
+    if sig["authenticator"] == "fido2" and not _ASSERTION.issubset(sig): raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "missing assertion")
+    for name, minimum, maximum in (("authenticator_data_b64", 50, 4096), ("client_data_json_b64", 32, 4096), ("attestation_b64", 16, 8192)):
+        if name in sig and not _encoded(sig[name], minimum, maximum): raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid assertion encoding")
 
 
 def _validate_envelope(envelope) -> None:
-    if not isinstance(envelope, Mapping):
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "expected an envelope")
+    if not _is_map(envelope): raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "expected an envelope")
     pt = envelope.get("payloadType")
-    if (type(pt) is not str or not 1 <= len(pt) <= 128
-            or not _encoded(envelope.get("payload_jcs_b64"), 1, 262144)):
+    if type(pt) is not str or not 1 <= len(pt) <= 128 or not _encoded(envelope.get("payload_jcs_b64"), 1, 262144):
         raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "invalid payload fields")
-    if set(envelope) != _ENVELOPE:
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected envelope fields")
+    if set(envelope) != _ENVELOPE: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "unexpected envelope fields")
     policy = envelope["policy"]
-    if not isinstance(policy, Mapping) or set(policy) != _POLICY:
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid policy fields")
+    if not _is_map(policy) or set(policy) != _POLICY: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid policy fields")
     principals = policy["principals"]
     if (not _matches(policy["policy_rsl_entry"], _ENTRY)
             or any(type(v) is not int or not 2 <= v <= 16 for v in (policy["m"], policy["n"]))
@@ -180,15 +163,13 @@ def _validate_envelope(envelope) -> None:
             or len(set(principals)) != len(principals)):
         raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid quorum policy")
     signatures = envelope["signatures"]
-    if type(signatures) is not list or not 1 <= len(signatures) <= 16:
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature count")
-    for sig in signatures:
-        _validate_signature(sig)
+    if type(signatures) is not list or not 1 <= len(signatures) <= 16: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature count")
+    for sig in signatures: _validate_signature(sig)
 
 
 def _signed_policy(policy, policy_store) -> PolicyRslRecord:
     entry = policy["policy_rsl_entry"]
-    record = policy_store.get(entry) if isinstance(policy_store, Mapping) else None
+    record = policy_store.get(entry) if _is_map(policy_store) else None
     if (not isinstance(record, PolicyRslRecord) or record.signature_verified is not True
             or record.policy_rsl_entry != entry or type(record.m) is not int or type(record.n) is not int
             or record.m != policy["m"] or record.n != policy["n"]
@@ -198,64 +179,132 @@ def _signed_policy(policy, policy_store) -> PolicyRslRecord:
     return record
 
 
-@lru_cache(maxsize=1)
-def _resolve_native(probe, enabled: bool):
-    """Resolve once per probe and runtime switch, including an absent extension."""
-    return probe() if enabled else None
+_NATIVE_CACHE: tuple[object, ...] = ()
 
 
-def _engine():
-    return _resolve_native(_native.probe, os.environ.get(_native.SWITCH) != "0")
+def _nd(): from recursion_core.plugin_security import _native_dispatch; return _native_dispatch
 
 
-def _pae_digest(envelope) -> bytes:
-    return hashlib.sha256(_bound_pae(envelope)).digest()
+def _is_native_fault(exc, nd) -> bool:
+    code = getattr(exc, "code", "")
+    return isinstance(exc, nd.NativeDispatchError) or (type(code) is str and code.startswith(("E_NATIVE_", "E_FT_")))
+
+
+def _resolve_native(probe, enabled: bool, pid: int):
+    global _NATIVE_CACHE
+    nd = _nd()
+    if not enabled: return None
+    key = (probe, enabled, pid, nd.dispatch_mode(), nd._GIL_REENABLED, nd._SHADOW_DISABLED)
+    c = _NATIVE_CACHE
+    if len(c) == 2 and c[0] == key and not nd._poisoned(c[1]): return c[1]
+    selected = nd._admit_probed(probe())
+    _NATIVE_CACHE = (key, selected)
+    return selected
+
+
+def _engine(): return _nd()._probe_checked()
+
+
+_DEFAULT_ENGINE = _engine
+
+
+def _dispatch_op(name: str):
+    nd = _nd()
+    if _engine is _DEFAULT_ENGINE: return nd.impl(name)
+    mod = _engine()
+    admitted = None if mod is None else nd._admit_probed(mod)
+    return fn if admitted is not None and callable(fn := getattr(admitted, name, None)) else nd._PURE[name]
+
+
+def _call_fused(admitted, fn, raw: bytes, shadow: bool, nd):
+    try:
+        if not shadow: out = fn(raw, profile=nd.RFC)
+        else:
+            s_args, s_kwargs = (raw,), {"profile": nd.RFC}
+            out, err = nd._outcome(fn, s_args, s_kwargs)
+            expected, other = nd._outcome(nd._verify_and_hash, s_args, s_kwargs)
+            if not isinstance(other, nd._OracleDepthError) and (
+                    getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not nd._same(out, expected)):
+                nd._diverge(admitted, "jcs_verify_and_hash", s_args, s_kwargs, other, err)
+            if err is not None: raise err
+    except Exception as exc:
+        code = getattr(exc, "code", "")
+        if type(code) is str and (code.startswith("E_JCS_") or code == "E_ALLOC_BOUND"): raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "invalid JCS payload") from None
+        if _is_native_fault(exc, nd): raise
+        raise nd.NativeDispatchError("E_NATIVE_CONTRACT", "jcs_verify_and_hash") from exc
+    if not (type(out) is tuple and len(out) == 2 and type(out[0]) is bytes and type(out[1]) is bytes and len(out[1]) == 32):
+        raise nd.NativeDispatchError("E_NATIVE_CONTRACT", "jcs_verify_and_hash")
+    return out[0]
+
+
+def _pae_digest(envelope) -> bytes: return hashlib.sha256(_bound_pae(envelope)).digest()
 
 
 def _bound_pae(envelope, active: PolicyRslRecord | None = None) -> bytes:
-    from recursion_core.plugin_security import _native_dispatch
-
+    nd = _nd()
     try:
         raw = b64url_decode(envelope["payload_jcs_b64"])
-        native = _engine()
-        if (callable(getattr(native, "jcs_parse_strict", None))
-                and callable(getattr(native, "jcs_canonicalize", None))):
-            canonical = native.jcs_canonicalize(native.jcs_parse_strict(raw))
+        if (engine := _engine) is _DEFAULT_ENGINE:
+            raw_env, mode = nd._raw_and_mode()
+            admitted = None if mode == "0" else nd._probe_for(mode, raw_env)
+            if admitted is None and mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "jcs_parse_strict")
         else:
-            parsed = _native_dispatch._parse(raw, profile=_native_dispatch.RFC)
-            canonical = _native_dispatch._canonicalize(parsed, profile=_native_dispatch.RFC)
-        if raw != canonical:
-            raise ValueError("noncanonical payload")
-        policy = envelope["policy"] if active is None else active
-        return dsse_policy_pae(envelope["payloadType"], raw, policy)
-    except (ValueError, TypeError, OverflowError, RecursionError, _native_dispatch.NativeDispatchError):
+            admitted = None if (mod := engine()) is None else nd._admit_probed(mod)
+        if admitted is None:
+            canonical = nd._canonicalize(nd._parse(raw, profile=nd.RFC), profile=nd.RFC)
+        elif nd._has_static(admitted, "jcs_verify_and_hash") and callable(fn := getattr(admitted, "jcs_verify_and_hash", None)):
+            shadow = engine is _DEFAULT_ENGINE and os.environ.get("RECURSION_NATIVE_SHADOW") == "1"
+            canonical = nd._canonicalize(nd._parse(raw, profile=nd.RFC), profile=nd.RFC) if (shadow and nd.dispatch_mode() == "0") else _call_fused(admitted, fn, raw, shadow, nd)
+        elif engine is _DEFAULT_ENGINE:
+            parsed = nd.impl("jcs_parse_strict")(raw, profile=nd.RFC); canonical = nd.impl("jcs_canonicalize")(parsed, profile=nd.RFC)
+        else:
+            parsed = (fn if callable(fn := getattr(admitted, "jcs_parse_strict", None)) else nd._parse)(raw, profile=nd.RFC)
+            canonical = (fn if callable(fn := getattr(admitted, "jcs_canonicalize", None)) else nd._canonicalize)(parsed, profile=nd.RFC)
+        if raw != canonical: raise ValueError("noncanonical payload")
+        return dsse_policy_pae(envelope["payloadType"], raw, envelope["policy"] if active is None else active)
+    except (ValueError, TypeError, OverflowError, RecursionError, nd.NativeDispatchError) as exc:
+        code = getattr(exc, "code", "")
+        if _is_native_fault(exc, nd) and not (type(code) is str and (code.startswith("E_JCS_") or code == "E_ALLOC_BOUND")): raise
         raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "invalid JCS payload") from None
 
 
 def _verify_ed25519_default(pub_bytes: bytes, sig_bytes: bytes, signed_msg: bytes) -> bool:
-    native = _engine()
-    if callable(getattr(native, "ed25519_verify_strict", None)):
-        # The native ABI takes the message second. The signing seam takes hex.
-        try:
-            return native.ed25519_verify_strict(pub_bytes, signed_msg, sig_bytes)
-        except ValueError as exc:
-            # py_crypto marks strict encoding rejections with this detail.
-            if getattr(exc, "detail", None) == "Ed25519":
-                return False
-            raise
-    from recursion_core.plugin_security import signing
-
-    return signing.verify(pub_bytes.hex(), sig_bytes.hex(), signed_msg)
+    nd = _nd()
+    try:
+        # The native ABI takes the message second; _ed25519 delegates to signing._oracle(False).
+        return _dispatch_op("ed25519_verify_strict")(pub_bytes, signed_msg, sig_bytes)
+    except (nd.NativeDispatchError, ValueError) as exc:
+        code = getattr(exc, "code", "")
+        if (type(code) is str and code.startswith("E_SIG_")) or (not _is_native_fault(exc, nd) and getattr(exc, "detail", None) == "Ed25519"): return False
+        raise
 
 
 _P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 _P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, -1, _ED_P)) % _ED_P
+_ED_Y8 = 0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7
+_ED_SMALL_Y = frozenset({0, 1, _ED_P - 1, _ED_Y8, _ED_P - _ED_Y8})
+_ED_POINT_CACHE: dict[bytes, bool] = {}
+
+
+def _ed25519_valid_point(raw: bytes) -> bool:
+    if len(raw) != 32: return False
+    cache = _ED_POINT_CACHE
+    if (cached := cache.get(raw)) is not None: return cached
+    p, y = _ED_P, int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    y2 = (y * y) % p
+    ok = (y < p and y not in _ED_SMALL_Y
+          and pow(((y2 - 1) * (_ED_D * y2 + 1)) % p, (p - 1) // 2, p) == 1)
+    if len(cache) >= 1024: globals()["_ED_POINT_CACHE"] = {raw: ok}
+    else: cache[raw] = ok
+    return ok
 
 
 def _canonical_key(pin):
     try:
         raw = b64url_decode(pin.ed25519_pubkey_b64)
-        if pin.alg == "ed25519" and len(raw) == 32:
+        if pin.alg == "ed25519" and _ed25519_valid_point(raw):
             return raw
         if pin.alg == "p256":
             p = _P256_P
@@ -275,19 +324,16 @@ def _canonical_key(pin):
 
 def _pinned_keys(record: PolicyRslRecord):
     keys, identities = {}, set()
-    if not isinstance(record.pinned_keys, (tuple, list)):
-        raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "missing hardware pins")
+    if not isinstance(record.pinned_keys, (tuple, list)): raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "missing hardware pins")
     for pin in record.pinned_keys:
         if (not isinstance(pin, PinnedHardwareKey) or not _matches(pin.keyid, _KEYID)
                 or not _matches(pin.principal, _HUMAN) or (pin.keyid, pin.principal) in keys
                 or not _matches(pin.attestation_sha256, _ATTESTATION_HASH)
                 or pin.alg not in ("ed25519", "p256") or pin.authenticator not in _AUTHENTICATORS
-                or (pin.authenticator == "fido2" and not all(type(s) is str and s for s in
-                                                             (pin.rp_id, pin.expected_site)))):
+                or (pin.authenticator == "fido2" and not all(type(s) is str and s for s in (pin.rp_id, pin.expected_site)))):
             raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid or ambiguous hardware pin")
         identity = pin.alg, _canonical_key(pin)
-        if identity in identities:
-            raise MeshError(E_DSSE_DUPLICATE_PRINCIPAL, "repeated pinned public key")
+        if identity in identities: raise MeshError(E_DSSE_DUPLICATE_PRINCIPAL, "repeated pinned public key")
         identities.add(identity)
         keys[pin.keyid, pin.principal] = pin, identity
     return keys
@@ -295,18 +341,13 @@ def _pinned_keys(record: PolicyRslRecord):
 
 def _check_pin(sig, record, keys):
     pin, identity = keys.get((sig["keyid"], sig["principal"]), (None, None))
-    if (pin is None or pin.principal not in record.principals or pin.alg != sig["alg"]
-            or pin.authenticator != sig["authenticator"]):
+    if pin is None or pin.principal not in record.principals or pin.alg != sig["alg"] or pin.authenticator != sig["authenticator"]:
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "untrusted hardware key")
     if "attestation_b64" in sig:
-        try:
-            attestation = b64url_decode(sig["attestation_b64"])
-        except ValueError:
-            raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid attestation") from None
-        if hashlib.sha256(attestation).hexdigest() != pin.attestation_sha256:
-            raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "attestation mismatch")
-    if pin.alg == "p256":
-        raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "unsupported hardware verifier")
+        try: attestation = b64url_decode(sig["attestation_b64"])
+        except ValueError: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid attestation") from None
+        if hashlib.sha256(attestation).hexdigest() != pin.attestation_sha256: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "attestation mismatch")
+    if pin.alg == "p256": raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "unsupported hardware verifier")
     return pin, identity
 
 
@@ -326,35 +367,27 @@ def _assertion_message(sig, pin: PinnedHardwareKey, expected_challenge: str) -> 
             or client_data.get("crossOrigin", False) is not False
             or auth_data[:32] != rp_hash or (auth_data[32] & 0x05) != 0x05):
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "WebAuthn binding failed")
-    if client_data.get("challenge") != expected_challenge:
-        raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "challenge mismatch")
+    if client_data.get("challenge") != expected_challenge: raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "challenge mismatch")
     # WebAuthn signs the hash of the exact received bytes, including whitespace.
     return auth_data + hashlib.sha256(client_data_raw).digest()
 
 
 def _verify_signature(sig, pub_bytes: bytes, signed_msg: bytes, verify) -> bool:
     from recursion_core.plugin_security.errors import Refused
-
     try:
         sig_bytes = b64url_decode(sig["sig_b64"])
-        if len(sig_bytes) != 64:
-            raise ValueError("invalid signature length")
-    except ValueError:
-        raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature encoding") from None
+        if len(sig_bytes) != 64: raise ValueError("invalid signature length")
+    except ValueError: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature encoding") from None
     try:
         return verify(pub_bytes, sig_bytes, signed_msg) is True
-    except (Refused, ImportError, OSError, RuntimeError, ValueError, TypeError):
+    except (Refused, ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        if _is_native_fault(exc, _nd()): raise
         raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "Ed25519 verifier refused") from None
 
 
 def verify_dsse_multisig(
-    envelope: Mapping[str, object],
-    policy_store: Mapping[str, PolicyRslRecord],
-    *,
-    ed25519_verify=None,
-    egress_guard=None,
-    plane_b_sink=None,
-    enforce_perf_budget=False,
+    envelope: Mapping[str, object], policy_store: Mapping[str, PolicyRslRecord], *,
+    ed25519_verify=None, egress_guard=None, plane_b_sink=None, enforce_perf_budget=False,
 ) -> QuorumVerifyReceipt:
     """Verify every assertion, counting distinct hardware signers in wire order."""
     start = time.perf_counter_ns()
@@ -373,20 +406,18 @@ def verify_dsse_multisig(
         for sig in envelope["signatures"]:
             pin, identity = _check_pin(sig, record, keys)
             signed_msg = _assertion_message(sig, pin, expected_challenge) if pin.authenticator == "fido2" else pae
-            if not _verify_signature(sig, identity[1], signed_msg, verify):
-                continue
+            if not _verify_signature(sig, identity[1], signed_msg, verify): continue
             if pin.principal in seen_principals or pin.keyid in seen_keyids or identity in seen_pubkeys:
                 raise MeshError(E_DSSE_DUPLICATE_PRINCIPAL, "repeated signer or key")
             seen_principals[pin.principal] = pin.keyid
             seen_keyids.add(pin.keyid)
             seen_pubkeys.add(identity)
-        if len(seen_principals) < record.m:
-            raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "insufficient verified signers")
+        if len(seen_principals) < record.m: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "insufficient verified signers")
         elapsed_us = (time.perf_counter_ns() - start) / 1000.0
-        if enforce_perf_budget and elapsed_us > DSSE_PERF_BUDGET_US:
-            raise MeshError(E_PERF_DSSE_MULTISIG, "verification exceeded budget")
-    except MeshError as exc:
-        _emit(plane_b_sink, "dsse_multisig", exc.code)
+        if enforce_perf_budget and elapsed_us > DSSE_PERF_BUDGET_US: raise MeshError(E_PERF_DSSE_MULTISIG, "verification exceeded budget")
+    except Exception as exc:
+        if isinstance(exc, MeshError) or _is_native_fault(exc, _nd()):
+            _emit(plane_b_sink, "dsse_multisig", exc.code)
         raise
 
     receipt = QuorumVerifyReceipt(

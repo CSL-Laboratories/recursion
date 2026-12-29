@@ -53,7 +53,8 @@ def _guard():
         raise PerfGateError(E_SAVI_BANNED_ESTIMATOR, "estimator check failed") from exc
 
 
-_guard()
+if __name__ != "__main__":
+    _guard()
 
 
 def _decision(code=None, **details):
@@ -61,7 +62,25 @@ def _decision(code=None, **details):
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return (type(value) is int and abs(value) <= sys.float_info.max) or (
+        type(value) is float and math.isfinite(value)
+    )
+
+
+def _ratio(value):
+    from fractions import Fraction
+    return Fraction(value) if type(value) is int else Fraction(str(value))
+
+
+def _common_units(a, b):
+    if all(type(x) is int for side in (a, b) for x in side):
+        return a, b, 1
+    values = [_ratio(x) for side in (a, b) for x in side]
+    scale = math.lcm(*(x.denominator for x in values))
+    units = [x.numerator * (scale // x.denominator) for x in values]
+    if scale > sys.float_info.max or max(map(abs, units)) > (1 << 51):
+        return a, b, 1
+    return units[:len(a)], units[len(a):], scale
 
 
 def _instructions(base, head, limit):
@@ -73,9 +92,19 @@ def _instructions(base, head, limit):
         for key, count in data.items():
             if not isinstance(key, str) or not key.strip() or not _number(count) or count <= 0:
                 raise ValueError(f"invalid measurement for {key!r}")
-    deltas = {k: (head[k] - base[k]) / base[k] for k in sorted(base.keys() & head.keys())}
+    exact_limit = _ratio(limit)
+    exact_deltas = {k: _ratio(head[k]) / _ratio(base[k]) - 1 for k in sorted(base.keys() & head.keys())}
+    deltas = {}
+    for k, ratio in exact_deltas.items():
+        try:
+            val = float(ratio)
+        except OverflowError as exc:
+            raise ValueError(f"derived delta overflow for {k!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"derived delta overflow for {k!r}")
+        deltas[k] = val
     missing = sorted(base.keys() - head.keys())
-    regressions = [k for k, delta in deltas.items() if delta > limit]
+    regressions = [k for k, ratio in exact_deltas.items() if ratio > exact_limit]
     code = E_PERF_T1_INSTR_REGRESSION if regressions or missing else None
     return _decision(code, deltas=deltas, regressions=regressions, missing=missing,
                      exempt_new=sorted(head.keys() - base.keys()))
@@ -96,15 +125,28 @@ def parse_gungraun(text):
     for line in text.splitlines():
         if not line.strip():
             continue
-        summary = json.loads(line)
-        name = summary["function_name"]
-        if name in counts or summary["version"] != "7":
-            raise ValueError("duplicate benchmark or unsupported summary schema")
-        profile, = (p for p in summary["profiles"] if p["tool"] == "Callgrind")
-        counts[name] = profile["data"]["total"]["metrics"]["Ir"]["values"]["new"]
+        summary = _loads_unique(line)
+        try:
+            if not isinstance(summary, Mapping):
+                raise ValueError("expected JSON object")
+            name = summary["function_name"]
+            if type(name) is not str or not name.strip() or name in counts or summary["version"] != "7":
+                raise ValueError("duplicate benchmark or unsupported summary schema")
+            profile, = (p for p in summary["profiles"] if isinstance(p, Mapping) and p.get("tool") == "Callgrind")
+            value = profile["data"]["total"]["metrics"]["Ir"]["values"]["new"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("malformed Gungraun summary") from exc
+        if not _number(value) or value <= 0:
+            raise ValueError(f"invalid instruction count for {name!r}")
+        counts[name] = value
     if not counts:
         raise ValueError("no Callgrind summaries")
     return counts
+
+
+_STRACE_FLOAT = re.compile(r"\d+(?:\.\d+)?")
+_STRACE_SYSCALL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASCII_WS = " \t\r\n\f\v"
 
 
 def parse_strace_summary(text):
@@ -112,9 +154,18 @@ def parse_strace_summary(text):
     counts = {}
     for line in text.splitlines():
         fields = line.split()
-        if not fields or fields[-1] in ("syscall", "total") or fields[0].startswith(("-", "strace:")):
+        if not fields or fields[0] == "strace:" or line.lstrip().startswith("strace:"):
             continue
-        if len(fields) not in (5, 6) or not fields[3].isdigit() or fields[-1] in counts:
+        if all(set(f) <= {"-"} for f in fields) or fields[-1] in ("syscall", "total"):
+            continue
+        if (len(fields) not in (5, 6)
+                or not _STRACE_FLOAT.fullmatch(fields[0])
+                or not _STRACE_FLOAT.fullmatch(fields[1])
+                or not (fields[2].isascii() and fields[2].isdigit())
+                or not (fields[3].isascii() and fields[3].isdigit())
+                or (len(fields) == 6 and not (fields[4].isascii() and fields[4].isdigit()))
+                or not _STRACE_SYSCALL.fullmatch(fields[-1])
+                or fields[-1] in counts):
             raise ValueError(f"invalid strace row: {line}")
         counts[fields[-1]] = int(fields[3])
     if not counts:
@@ -125,7 +176,8 @@ def parse_strace_summary(text):
 def _syscalls(run):
     if isinstance(run, str):
         run = parse_strace_summary(run)
-    if not isinstance(run, Mapping) or any(type(v) is not int or v < 0 for v in run.values()):
+    if (not isinstance(run, Mapping)
+            or any(type(k) is not str or not k.strip() or type(v) is not int or v < 0 for k, v in run.items())):
         raise ValueError("expected nonnegative syscall counts")
     return run
 
@@ -152,7 +204,7 @@ def _parse_cpuset(raw) -> set[int] | None:
     if not isinstance(raw, str) or not raw.isascii():
         return None
     cpus = set()
-    for part in raw.strip().split(","):
+    for part in raw.strip(_ASCII_WS).split(","):
         # Bound decimal conversion to five digits even with leading zeros.
         bounds = re.fullmatch(r"0*([0-9]{1,5})(?:-0*([0-9]{1,5}))?", part)
         if bounds is None:
@@ -169,17 +221,16 @@ def _parse_taskset_cpus(raw) -> set[int] | None:
     """Decode a hexadecimal taskset mask, with CPU 0 in the least significant bit."""
     if not isinstance(raw, str) or not raw.isascii():
         return None
-    text = raw.strip()
+    text = raw.strip(_ASCII_WS)
     if "," in text:
         # Linux prints 32-bit words most significant first. Only the first may be short.
         groups = text.split(",", 2048)
         if len(groups) > 2048:
             return None
-        mask = 0
         for index, group in enumerate(groups):
             if (index and len(group) != 8) or not re.fullmatch(r"[0-9a-fA-F]{1,8}", group):
                 return None
-            mask = (mask << 32) | int(group, 16)
+        mask = int("".join(groups), 16)
     else:
         if text.startswith(("0x", "0X")):
             text = text[2:]
@@ -188,6 +239,8 @@ def _parse_taskset_cpus(raw) -> set[int] | None:
         mask = int(text, 16)
     if mask <= 0:
         return None
+    if mask.bit_count() > 128:
+        return {i for i, bit in enumerate(bin(mask)[:1:-1]) if bit == "1"}
     cpus = set()
     while mask:
         lsb = mask & -mask
@@ -250,8 +303,16 @@ def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, 
     direction = -1 if lower_is_better else 1
     score_a = [direction * x for x in base_samples]
     score_b = [direction * x for x in head_samples]
+    score_a, score_b, scale = _common_units(score_a, score_b)
     test = sequential_savi.safe_t_test(score_a, score_b, alpha=alpha, hl_rel_min=hl_rel_min)
     low, high = _confidence_sequence(test)
+    if math.isfinite(test.mde_delta):
+        low, high = low / scale, high / scale
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError("derived confidence sequence overflowed")
+    hl = test.hl / scale
+    if not math.isfinite(hl):
+        raise ValueError("derived Hodges-Lehmann shift overflowed")
     excludes = low > 0.0 or high < 0.0
     # Positive signs in the rollback monitor represent a worse candidate.
     monitor = sequential_savi.ErtcMonitor(mode="paired", alpha_roll=alpha)
@@ -262,7 +323,7 @@ def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, 
     claim = False
     if test.e_minus >= threshold:
         code = E_PERF_T2_REGRESSION
-    elif aa_mde_rel > hl_rel_min or (n >= 20 and max(test.e_plus, test.e_minus) < threshold):
+    elif aa_mde_rel > hl_rel_min or (n >= max_k and max(test.e_plus, test.e_minus) < threshold):
         banner = "UNDERPOWERED -- NO CLAIM"
         if require_claim:
             code = E_PERF_UNDERPOWERED_NO_CLAIM
@@ -278,7 +339,7 @@ def evaluate_t2_samples(base_samples, head_samples, *, attestation, aa_mde_rel, 
         code = E_PERF_T2_EFFECT_TOO_SMALL if test.e_plus >= threshold else E_PERF_UNDERPOWERED_NO_CLAIM
     return _decision(code, k=n, results_discarded=False, claim_recorded=claim, banner=banner,
                      e_plus=test.e_plus, e_minus=test.e_minus, e_two_sided=test.e_two_sided,
-                     cs_low=low, cs_high=high, cs_excludes_zero=excludes, hl=test.hl, hl_rel=rel,
+                     cs_low=low, cs_high=high, cs_excludes_zero=excludes, hl=hl, hl_rel=rel,
                      ertc_crossed=monitor.crossed, ertc_e=monitor.e_value, aa_mde_rel=aa_mde_rel)
 
 
@@ -356,7 +417,17 @@ def _loads_unique(text):
                 raise ValueError(f"duplicate key: {k}")
             out[k] = v
         return out
-    return json.loads(text, object_pairs_hook=hook)
+
+    def bad_const(token):
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    def finite_float(token):
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite float: {token}")
+        return val
+
+    return json.loads(text, object_pairs_hook=hook, parse_constant=bad_const, parse_float=finite_float)
 
 
 def _read(path):
@@ -411,10 +482,15 @@ def main(argv=None):
     except PerfGateError as exc:
         print(json.dumps(_decision(exc.code)))
         return 1
-    except (KeyError, OSError, TypeError, ValueError, OverflowError, sequential_savi.SaviError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError, sequential_savi.SaviError) as exc:
         print(f"invalid gate input: {exc}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
+    try:
+        _guard()
+    except PerfGateError as exc:
+        print(json.dumps(_decision(exc.code)))
+        sys.exit(1)
     sys.exit(main())

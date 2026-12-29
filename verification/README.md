@@ -1,9 +1,9 @@
-# W3.1b verification
+# Formal verification suite
 
-Verify Sentry's Linux x86-64 digests and revisions against the [lock and waivers](toolchains.lock.json).
+Verify the pinned Linux x86-64 digests and revisions against the [lock and waivers](toolchains.lock.json).
 Verus 0.2026.12.20 bundles Z3 4.16.0, replacing the draft >=5.0 pin.
 
-| Check | Sentry toolchain |
+| Check | Pinned Linux x86-64 toolchain |
 | --- | --- |
 | PV-01 through PV-08 | Verus 0.2026.12.20.7c69201 on Rust 1.100.1 stable |
 | PK-01 through PK-05 | Kani 0.69.0 on beta-2026-12-22, CBMC 6.11.0, `cadical` and `kissat` |
@@ -11,7 +11,7 @@ Verus 0.2026.12.20 bundles Z3 4.16.0, replacing the draft >=5.0 pin.
 | PT-01 and PT-02 | TLC v1.8.0 with Java 21, [LeaseCommitPoint](tla/LeaseCommitPoint.tla) and the [action map](tla/transpec_bridge.md) |
 
 `soteria_rust` is deferred until a prebuilt Linux CI binary ships. Miri runs the
-aliasing checks. A7 must report only observed tools. Never synthesize Soteria observations from pins.
+aliasing checks. Attestation reports must record only observed tools; never synthesize Soteria observations from pins.
 
 ## Proof inventory
 
@@ -36,11 +36,11 @@ aliasing checks. A7 must report only observed tools. Never synthesize Soteria ob
 ## Run from the repository root
 
 Use one Bash shell with Python 3.12+ and the pinned tools on PATH.
-Set `TLA_JAR` to the absolute path of the pinned jar. Both W3.1a crates live in `native/crates`.
+Set `TLA_JAR` to the absolute path of the pinned jar. Both verified native crates (`csl-ring-verus` and `csl-ffi-kani`) live in `native/crates`.
 
 ```bash
 set -eu
-SCRATCH="$(mktemp -d /tmp/w31b.XXXXXXXX)"
+SCRATCH="$(mktemp -d /tmp/csl-verify.XXXXXXXX)"
 export CARGO_TARGET_DIR="$SCRATCH/cargo-out"
 export PYTHONPATH="$PWD/core:$PWD"
 export PYTHONDONTWRITEBYTECODE=1
@@ -48,8 +48,8 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ### Verus and executable refinement
 
-The coordinator and owner classify `PV-01..PV-08` as model proofs with executable
-refinement. W3.1a crate isolation keeps `csl-ring-verus` Verus-free. Verus proves
+`PV-01..PV-08` are classified as model proofs with executable refinement. Crate
+isolation keeps `csl-ring-verus` Verus-free. Verus proves
 the model invariants and executable helpers in `verification/verus/src/*.rs`.
 Each `witness_*` reaches its module's lemmas with preconditions. The binary runs
 8 executable differential refinement tests against the linked `csl_ring_verus`
@@ -92,10 +92,12 @@ covers complete and short Lease inputs and short Ring controls.
 `frame_codec_dispatch_ipc_raw_panic_free` checks short IPC and raw record inputs
 before payload CRC loops. Unit and Miri tests cover images up to 4,096 bytes.
 
-The owner waiver covers splitting Kani's `unwind(80)`/`unwind(40)` cases into
-24B/64B symbolic preflight (`Bound` before `Ratio`), 6B->7B match copy, 4B bounded
-decode and four dispatch paths, and using the deterministic AST/token mutator
-(`G-01..G-30`, two per target) in place of `cargo-mutants` in offline CI.
+Toolchain waivers in `toolchains.lock.json` cover `z3`, `rust`, and `soteria_rust`.
+A separate recorded maintainer waiver (outside `toolchains.lock.json`) covers splitting
+Kani's `unwind(80)`/`unwind(40)` cases into 24B/64B symbolic preflight (`Bound` before
+`Ratio`), 6B->7B match copy, 4B bounded decode and four dispatch paths, and using the
+deterministic AST/token mutator (`G-01..G-30`, two per target) in place of
+`cargo-mutants` in offline CI.
 
 Use a populated dependency cache and stage the harness and its lockfile in scratch.
 
@@ -145,10 +147,10 @@ python -X utf8 -B -m unittest tests/verification/test_anti_vacuity_gate.py
 Live review enforces role separation. CI reads two repository variables.
 It passes a nonempty `W31B_SPEC_FREEZE_SHA` to `--spec-freeze-sha` to reject
 later specification edits and enables `--require-signed` when
-`W31B_REQUIRE_SIGNED` is `true`. The owner waives both checks for unsigned
-local and web commits until branch protection requires signed commits.
+`W31B_REQUIRE_SIGNED` is `true`. The repository maintainers waive both checks for
+unsigned local and web commits until branch protection requires signed commits.
 
-## W3.1a Rust contracts
+## Native Rust contracts
 
 In `csl-ring-verus`, `GrantId` is `usize` and `CardHash` is `[u8; 32]`. The model counts
 wrap padding. Release advances the tail through the contiguous unpinned prefix.

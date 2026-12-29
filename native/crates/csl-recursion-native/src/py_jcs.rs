@@ -1,9 +1,11 @@
 //! Stream exact builtins. Only CBOR and the strict JSON fallback need a value tree.
-use crate::{alloc_guard::ensure_not_forked, contract_err, py_crypto::{output, InputRef}, StatusExt};
+use crate::{alloc_guard::ensure_not_forked, contract_err, py_crypto::{output, InputRef}, NativeContractError, StatusExt};
 use csl_crypto_jcs::{cbor, jcs, JcsProfile, JcsProfile::CslCjV0, JcsValue, DEFAULT_MAX_BYTES, MAX_SAFE_INT};
 use pyo3::{prelude::*, sync::critical_section::with_critical_section, IntoPyObjectExt,
     types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySlice, PyString, PyTuple}};
 use std::cmp::Ordering;
+
+const MAX_NODES: usize = DEFAULT_MAX_BYTES;
 
 fn compare(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() { a.cmp(b) } else { csl_crypto_jcs::cmp_utf16_be(a, b) }
@@ -26,20 +28,33 @@ fn run(bytes: &[u8]) -> usize {
     n + bytes[n..].iter().take_while(|&&b| b >= 32 && b != 34 && b != 92).count()
 }
 
-fn sequence<'py>(obj: &Bound<'py, PyAny>) -> Option<Vec<Bound<'py, PyAny>>> {
-    obj.cast_exact::<PyList>().ok().map(|v| with_critical_section(obj, || v.iter().collect()))
-        .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|v| with_critical_section(obj, || v.iter().collect())))
+fn seq_chunk<'py>(obj: &Bound<'py, PyAny>, start: usize, limit: usize) -> Option<(Vec<Bound<'py, PyAny>>, bool)> {
+    fn take<'py>(s: usize, cap: usize, len: usize, mut get: impl FnMut(usize) -> PyResult<Bound<'py, PyAny>>) -> (Vec<Bound<'py, PyAny>>, bool) {
+        let end = len.min(s.saturating_add(cap)); ((s..end).filter_map(|i| get(i).ok()).collect(), end < len)
+    }
+    let cap = limit.saturating_add(1).min(if start == 0 { 64 } else { 4096 });
+    obj.cast_exact::<PyList>().ok().map(|v| with_critical_section(obj, || take(start, cap, v.len(), |i| v.get_item(i))))
+        .or_else(|| obj.cast_exact::<PyTuple>().ok().map(|v| with_critical_section(obj, || take(start, cap, v.len(), |i| v.get_item(i)))))
 }
 
 fn integer(obj: &Bound<'_, PyAny>, code: &'static str) -> PyResult<i64> {
-    obj.extract::<i64>().ok().filter(|n| (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n))
-        .ok_or_else(|| contract_err(obj.py(), code, "integer"))
+    obj.extract::<i64>().ok().filter(|n| (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n)).ok_or_else(|| contract_err(obj.py(), code, "integer"))
 }
 
-struct Writer { prof: JcsProfile, out: Vec<u8>, overflow: bool, budget: Option<usize> }
+struct Writer { prof: JcsProfile, out: Vec<u8>, overflow: bool, budget: Option<usize>, nodes: usize, active: Vec<usize> }
 
 impl Writer {
-    // Saturate the output, but continue validating all subsequent values.
+    fn remaining(&self) -> usize { MAX_NODES.saturating_sub(self.nodes) }
+
+    fn charge(&mut self, py: Python<'_>, cost: usize, code: &'static str) -> PyResult<()> {
+        let prev = self.nodes;
+        self.nodes = self.nodes.saturating_add(cost);
+        if self.nodes > MAX_NODES { return Err(contract_err(py, code, "node budget")); }
+        if (prev >> 12) != (self.nodes >> 12) { py.check_signals()?; }
+        Ok(())
+    }
+
+    // Saturate the output, but continue validating siblings within the node ceiling.
     fn emit(&mut self, bytes: &[u8]) {
         self.overflow |= bytes.len() > DEFAULT_MAX_BYTES - self.out.len();
         if !self.overflow { self.out.extend_from_slice(bytes); }
@@ -66,15 +81,17 @@ impl Writer {
         self.emit(b"\"");
     }
 
-    fn text<'a>(&mut self, obj: &'a Bound<'_, PyAny>, invalid: &'static str) -> PyResult<&'a str> {
+    fn text<'a>(&mut self, obj: &'a Bound<'_, PyAny>, invalid: &'static str, size: &'static str) -> PyResult<&'a str> {
         let py = obj.py();
         let key = if invalid == "E_CBOR_KEY" { invalid } else { "E_JCS_ID_NOT_STRING" };
         let s = obj.cast_exact::<PyString>().map_err(|_| contract_err(py, key, "key"))?;
         let surrogate = |_| contract_err(py, invalid, "string");
         let (len, mut ascii) = (s.code_point_len()?, true);
+        if len >= 256 { self.charge(py, len / 256, size)?; }
         let text = if len > DEFAULT_MAX_BYTES {
             self.overflow = true;
             for start in (0..len).step_by(65536) {
+                py.check_signals()?;
                 let slice = PySlice::new(py, start as isize, (start + 65536).min(len) as isize, 1);
                 ascii &= obj.get_item(slice)?.cast::<PyString>()?.to_str().map_err(surrogate)?.is_ascii();
             }
@@ -84,9 +101,22 @@ impl Writer {
         Ok(text)
     }
 
+    fn walk_seq(&mut self, obj: &Bound<'_, PyAny>, ptr: usize, mut f: impl FnMut(&mut Self, &Bound<'_, PyAny>, usize) -> PyResult<()>) -> PyResult<Option<usize>> {
+        let Some((mut chunk, mut more)) = seq_chunk(obj, 0, self.remaining()) else { return Ok(None); };
+        self.active.push(ptr); let mut offset = 0usize;
+        loop {
+            for item in &chunk { f(self, item, offset)?; offset += 1; }
+            if !more || chunk.is_empty() { break; }
+            let Some((next, has_more)) = seq_chunk(obj, offset, self.remaining()) else { break; };
+            (chunk, more) = (next, has_more);
+        }
+        self.active.pop(); Ok(Some(offset))
+    }
+
     fn write(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<()> {
         let py = obj.py();
         if depth > self.prof.default_depth() { return Err(contract_err(py, "E_JCS_DEPTH", "depth")); }
+        self.charge(py, 1, "E_JCS_SIZE")?;
         if obj.is_none() { self.emit(b"null"); }
         else if obj.is_exact_instance_of::<PyBool>() { self.emit(if obj.extract()? { b"true" } else { b"false" }); }
         else if obj.is_exact_instance_of::<PyInt>() { self.number(integer(obj, "E_JCS_INT_RANGE")?); }
@@ -98,39 +128,55 @@ impl Writer {
                 self.emit(&jcs::canonicalize_value(&JcsValue::Float(f), self.prof, 1, 64)
                     .map_err(|e| contract_err(py, e.code(), "float"))?);
             }
-        } else if obj.is_exact_instance_of::<PyString>() {
-            let text = self.text(obj, "E_JCS_LONE_SURROGATE")?;
-            self.quote(text);
-        } else if let Some(items) = sequence(obj) {
-            self.emit(b"[");
-            for (i, child) in items.iter().enumerate() { if i != 0 { self.emit(b","); } self.write(child, depth + 1)?; }
-            self.emit(b"]");
-        } else if let Ok(dict) = obj.cast_exact::<PyDict>() {
-            let items = with_critical_section(obj, || dict.iter().collect::<Vec<_>>());
-            // Stream in wire order, but report faults in the original insertion order.
-            let (mut pairs, mut fault) = (Vec::with_capacity(items.len()), None);
-            for (index, (k, v)) in items.iter().enumerate() {
-                match self.text(k, "E_JCS_LONE_SURROGATE") {
-                    Ok(key) => pairs.push((key, index, v)),
-                    Err(e) => { fault = Some((index, e)); break; }
+        } else if obj.is_exact_instance_of::<PyString>() { let text = self.text(obj, "E_JCS_LONE_SURROGATE", "E_JCS_SIZE")?; self.quote(text); }
+        else {
+            let ptr = obj.as_ptr() as usize;
+            if self.active.contains(&ptr) { return Err(contract_err(py, "E_JCS_DEPTH", "depth")); }
+            if let Some(count) = self.walk_seq(obj, ptr, |w, child, i| { w.emit(if i == 0 { b"[" } else { b"," }); w.write(child, depth + 1) })? {
+                self.emit(if count == 0 { b"[]" } else { b"]" });
+            } else if let Ok(dict) = obj.cast_exact::<PyDict>() {
+                self.active.push(ptr);
+                let items = with_critical_section(obj, || dict.iter().take(self.remaining().saturating_add(1)).collect::<Vec<_>>());
+                // Stream in wire order, but report faults in the original insertion order.
+                let (mut pairs, mut fault, mut key_bytes) = (Vec::with_capacity(items.len()), None, 0usize);
+                for (index, (k, v)) in items.iter().enumerate() {
+                    match self.text(k, "E_JCS_LONE_SURROGATE", "E_JCS_SIZE") {
+                        Ok(key) => { key_bytes = key_bytes.saturating_add(key.len()); pairs.push((key, index, v)); }
+                        Err(e) if !e.is_instance_of::<NativeContractError>(py) || self.nodes > MAX_NODES => return Err(e),
+                        Err(e) => { fault = Some((index, e)); break; }
+                    }
                 }
-            }
-            pairs.sort_unstable_by(|a, b| compare(a.0, b.0));
-            self.emit(b"{");
-            for (i, (key, index, child)) in pairs.into_iter().enumerate() {
-                if fault.as_ref().is_some_and(|(first, _)| *first < index) { continue; }
-                if i != 0 { self.emit(b","); }
-                self.quote(key); self.emit(b":");
-                if let Err(e) = self.write(child, depth + 1) { fault = Some((index, e)); }
-            }
-            if let Some((_, e)) = fault { return Err(e); }
-            self.emit(b"}");
-        } else { return Err(contract_err(py, "E_JCS_SYNTAX", "unsupported value")); }
+                let (k, bits) = (pairs.len(), (usize::BITS - pairs.len().leading_zeros()) as usize);
+                let cost = k + (k + key_bytes / 16).saturating_mul(bits) / 4;
+                if cost > self.remaining() {
+                    self.overflow = true;
+                    for &(_, _, child) in &pairs { self.write(child, depth + 1)?; }
+                    if let Some((_, e)) = fault { return Err(e); }
+                }
+                self.charge(py, cost, "E_JCS_SIZE")?;
+                pairs.sort_unstable_by(|a, b| compare(a.0, b.0));
+                self.emit(b"{");
+                for (i, (key, index, child)) in pairs.into_iter().enumerate() {
+                    if fault.as_ref().is_some_and(|(first, _)| *first < index) { continue; }
+                    if i != 0 { self.emit(b","); }
+                    self.quote(key); self.emit(b":");
+                    let base_active = self.active.len();
+                    if let Err(e) = self.write(child, depth + 1) {
+                        self.active.truncate(base_active);
+                        if !e.is_instance_of::<NativeContractError>(py) || self.nodes > MAX_NODES { return Err(e); }
+                        fault = Some((index, e));
+                    }
+                }
+                self.active.pop();
+                if let Some((_, e)) = fault { return Err(e); }
+                self.emit(b"}");
+            } else { return Err(contract_err(py, "E_JCS_SYNTAX", "unsupported value")); }
+        }
         Ok(())
     }
 
     fn cbor_text(&mut self, obj: &Bound<'_, PyAny>, invalid: &'static str) -> PyResult<String> {
-        let text = self.text(obj, invalid)?;
+        let text = self.text(obj, invalid, "E_CBOR_SIZE")?;
         self.budget = self.budget.and_then(|n| n.checked_sub(text.len()));
         Ok(if self.overflow || self.budget.is_none() { String::new() } else { text.to_owned() })
     }
@@ -138,27 +184,28 @@ impl Writer {
     fn read_cbor(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<JcsValue> {
         let py = obj.py();
         if depth > cbor::MAX_DEPTH { return Err(contract_err(py, "E_CBOR_DEPTH", "depth")); }
+        self.charge(py, 1, "E_CBOR_SIZE")?;
         self.budget = self.budget.and_then(|n| n.checked_sub(1));
         if obj.is_none() { return Ok(JcsValue::Null); }
         if obj.is_exact_instance_of::<PyBool>() { return Ok(JcsValue::Bool(obj.extract()?)); }
         if obj.is_exact_instance_of::<PyInt>() { return integer(obj, "E_CBOR_INT_RANGE").map(JcsValue::Int); }
         if obj.is_exact_instance_of::<PyFloat>() { return Err(contract_err(py, "E_CBOR_FLOAT", "float")); }
         if obj.is_exact_instance_of::<PyString>() { return self.cbor_text(obj, "E_CBOR_SYNTAX").map(JcsValue::Str); }
-        if let Some(items) = sequence(obj) {
-            let mut values = Vec::new();
-            for item in items {
-                let v = self.read_cbor(&item, depth + 1)?;
-                if !self.overflow && self.budget.is_some() { values.push(v); }
-            }
+        let ptr = obj.as_ptr() as usize;
+        if self.active.contains(&ptr) { return Err(contract_err(py, "E_CBOR_DEPTH", "depth")); }
+        let mut values = Vec::new();
+        if self.walk_seq(obj, ptr, |w, item, _| { let v = w.read_cbor(item, depth + 1)?; if !w.overflow && w.budget.is_some() { values.push(v); } Ok(()) })?.is_some() {
             return Ok(JcsValue::Array(values));
         }
         if let Ok(dict) = obj.cast_exact::<PyDict>() {
+            self.active.push(ptr);
             let mut pairs = Vec::new();
-            for (k, v) in with_critical_section(obj, || dict.iter().collect::<Vec<_>>()) {
+            for (k, v) in with_critical_section(obj, || dict.iter().take(self.remaining().saturating_add(1)).collect::<Vec<_>>()) {
+                self.charge(py, 1, "E_CBOR_SIZE")?;
                 let (key, child) = (self.cbor_text(&k, "E_CBOR_KEY")?, self.read_cbor(&v, depth + 1)?);
                 if !self.overflow && self.budget.is_some() { pairs.push((key, child)); }
             }
-            return Ok(JcsValue::Object(pairs));
+            self.active.pop(); return Ok(JcsValue::Object(pairs));
         }
         Err(contract_err(py, "E_CBOR_SYNTAX", "unsupported value"))
     }
@@ -258,9 +305,7 @@ fn scan<'a, const VERIFY: bool>(mut src: &'a [u8], prof: JcsProfile, limit: usiz
     }
 }
 
-fn is_already_canonical_jcs(bytes: &[u8], prof: JcsProfile) -> bool {
-    bytes.len() <= DEFAULT_MAX_BYTES && scan::<true>(bytes, prof, prof.default_depth(), |_| Some(())).is_some()
-}
+fn is_already_canonical_jcs(bytes: &[u8], prof: JcsProfile) -> bool { bytes.len() <= DEFAULT_MAX_BYTES && scan::<true>(bytes, prof, prof.default_depth(), |_| Some(())).is_some() }
 
 fn fast_parse_py<'a>(py: Python<'_>, bytes: &'a [u8], prof: JcsProfile, max_depth: i64) -> Option<PyResult<Py<PyAny>>> {
     let limit = usize::try_from(max_depth).ok()?.min(prof.default_depth());
@@ -288,33 +333,26 @@ fn fast_parse_py<'a>(py: Python<'_>, bytes: &'a [u8], prof: JcsProfile, max_dept
     match status { Err(e) => Some(Err(e)), _ => parsed.and(root).map(Ok) }
 }
 
-fn profile_arg<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a str> {
-    obj.extract::<&str>().map_err(|_| contract_err(obj.py(), "E_JCS_PROFILE", "profile"))
-}
+fn profile_arg<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a str> { obj.extract::<&str>().map_err(|_| contract_err(obj.py(), "E_JCS_PROFILE", "profile")) }
 
 fn to_python(py: Python<'_>, value: JcsValue) -> PyResult<Py<PyAny>> {
     match value {
-        JcsValue::Null => Ok(py.None()),
-        JcsValue::Bool(v) => v.into_py_any(py),
-        JcsValue::Int(v) => v.into_py_any(py),
-        JcsValue::Float(v) => v.into_py_any(py),
-        JcsValue::Str(v) => v.into_py_any(py),
+        JcsValue::Null => Ok(py.None()), JcsValue::Bool(v) => v.into_py_any(py), JcsValue::Int(v) => v.into_py_any(py),
+        JcsValue::Float(v) => v.into_py_any(py), JcsValue::Str(v) => v.into_py_any(py),
         JcsValue::Array(items) => items.into_iter().map(|v| to_python(py, v)).collect::<PyResult<Vec<_>>>()?.into_py_any(py),
-        JcsValue::Object(entries) => {
-            let dict = PyDict::new(py);
-            for (key, item) in entries { dict.set_item(key, to_python(py, item)?)?; }
-            Ok(dict.into_any().unbind())
-        }
+        JcsValue::Object(entries) => { let dict = PyDict::new(py); for (key, item) in entries { dict.set_item(key, to_python(py, item)?)?; } Ok(dict.into_any().unbind()) }
     }
 }
+
+fn clamped_i64(value: &Bound<'_, PyAny>) -> PyResult<i64> { let n = value.cast::<PyInt>()?; n.extract::<i64>().or_else(|_| Ok(if n.lt(0)? { -1 } else { i64::MAX })) }
 
 fn jcs_options(kwargs: Option<&Bound<'_, PyDict>>, limits: bool) -> PyResult<(JcsProfile, i64, i64)> {
     let (mut prof, mut size, mut depth) = (JcsProfile::Rfc8785V1, 262144, 64);
     for (key, value) in kwargs.into_iter().flat_map(|d| d.iter()) {
         match key.extract::<&str>().ok() {
             Some("profile") => prof = profile_arg(&value)?.parse().map_err(|_| contract_err(value.py(), "E_JCS_PROFILE", "profile"))?,
-            Some("max_bytes") if limits => size = value.extract()?,
-            Some("max_depth") if limits => depth = value.extract()?,
+            Some("max_bytes") if limits => size = clamped_i64(&value)?,
+            Some("max_depth") if limits => depth = clamped_i64(&value)?,
             _ => return Err(pyo3::exceptions::PyTypeError::new_err("unexpected keyword argument")),
         }
     }
@@ -325,7 +363,7 @@ fn jcs_options(kwargs: Option<&Bound<'_, PyDict>>, limits: bool) -> PyResult<(Jc
 pub fn jcs_canonicalize(py: Python<'_>, obj: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
     let (prof, _, _) = jcs_options(kwargs, false)?;
-    let mut writer = Writer { prof, out: Vec::with_capacity(4096), overflow: false, budget: None };
+    let mut writer = Writer { prof, out: Vec::with_capacity(4096), overflow: false, budget: None, nodes: 0, active: Vec::new() };
     writer.write(obj, 0)?;
     if writer.overflow { return Err(contract_err(py, "E_JCS_SIZE", "output")); }
     Ok(PyBytes::new(py, &writer.out).unbind())
@@ -335,7 +373,8 @@ pub fn jcs_canonicalize(py: Python<'_>, obj: &Bound<'_, PyAny>, kwargs: Option<&
 pub fn jcs_parse_strict(py: Python<'_>, data: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
     ensure_not_forked(py)?;
     let (prof, max_bytes, max_depth) = jcs_options(kwargs, true)?;
-    let max_bytes = usize::try_from(max_bytes).map_err(|_| contract_err(py, "E_JCS_SIZE", "limit"))?;
+    if max_bytes < 0 { return Err(contract_err(py, "E_JCS_SIZE", "limit")); }
+    let max_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let input = InputRef::new(data, max_bytes, "E_JCS_SIZE")?;
     let bytes = input.as_bytes();
     if let Some(result) = fast_parse_py(py, bytes, prof, max_depth) { return result; }
@@ -368,7 +407,7 @@ pub fn jcs_verify_and_hash(py: Python<'_>, data: &Bound<'_, PyAny>, #[pyo3(from_
 #[pyfunction]
 pub fn cbor_canonicalize(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
     ensure_not_forked(py)?;
-    let mut reader = Writer { prof: JcsProfile::Rfc8785V1, out: Vec::new(), overflow: false, budget: Some(DEFAULT_MAX_BYTES) };
+    let mut reader = Writer { prof: JcsProfile::Rfc8785V1, out: Vec::new(), overflow: false, budget: Some(DEFAULT_MAX_BYTES), nodes: 0, active: Vec::new() };
     let value = reader.read_cbor(obj, 0)?;
     if reader.overflow || reader.budget.is_none() { return Err(contract_err(py, "E_CBOR_SIZE", "value budget")); }
     output(py, py.detach(|| cbor::encode_cbor(&value).status()))

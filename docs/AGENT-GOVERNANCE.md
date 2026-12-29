@@ -1,41 +1,44 @@
 # Agent Governance -- Recursion
 
+> **Scope (maintainer-internal):** This handbook defines repository-maintainer automation,
+> review-loop, and governance conventions; it is not a user-facing product or API document.
+
 Extended Linear, GitHub, research-vault, review-loop, and CI automation rules for
 Recursion. [AGENTS.md](../AGENTS.md) is the lean per-session entrypoint; `CONTROL_PLANE.md`
 is read first and wins on any conflict; `ANCHOR.md` limits product scope.
 
-> **How CSL works:** the Linear doc [How CSL works](https://linear.app/csl-laboratories/document/how-csl-works-922e0df6026f)
-> is background on the team and tooling. It does not change the reading order:
-> `CONTROL_PLANE.md` is still read first and wins on any conflict.
+> **Reading order:** internal workspace onboarding and background docs do not change the
+> reading order: `CONTROL_PLANE.md` is still read first and wins on any conflict.
 
-The former v3 specifications, research, and frozen decision logs (`state/DECISIONS.md` and
-`docs/v3/DECISION-REGISTER.md`, through D-044) moved byte for byte under CSL-536 to
-csl-research [`contracts/recursion/history/`](https://github.com/CSL-Laboratories/csl-research/tree/f9d8526acbaf02abb227b38d88ed95e170a1f6d4/contracts/recursion/history).
+The former v3 specifications, research, and frozen decision logs (through D-044) moved
+byte for byte under CSL-536 to the companion research vault (`CSL-Laboratories/csl-research`)
+under `contracts/recursion/history/`.
 
 ## Linear-first operations (applies to every agent and Grok Bot)
 
-Linear is the basis of operations (workspace **CSL laboratories**, team key **CSL**,
+Linear is the basis of operations (the repository's Linear workspace, team key **CSL**,
 project **recursion**). Before starting work, check Linear for overlapping issues and PRs.
 
 - Work only from a Linear issue (`CSL-N`). Keep it updated with status, milestone comments
   (started, blocked, PR opened, done), and PR links.
 - Every review request, blocker, or question for a dev must be posted as an @mention
   comment on the matching CSL Linear issue so the Linear bot notifies them. A GitHub
-  mention alone is not enough. Current Linear handles (check Linear if ownership has
-  changed): Chaandan = @chaandansaini101, Samir = @samirshahahmed, Lucas =
-  @lucassalvador987. This applies to interactive agents and Grok Bot. The GitHub-only
+  mention alone is not enough. Look up the current maintainer handle directly in Linear
+  rather than hardcoding handles here (use `.github/CODEOWNERS` only for GitHub
+  reviewer logins). This applies to interactive agents and Grok Bot. The GitHub-only
   Claude Code Action fixer has no Linear tooling; it replies on PR threads, and the PR
   author relays anything it cannot fix to the Linear issue.
 - **Formal GitHub review requests.** Every review ask also needs a formal GitHub review
   request, not only the Linear @mention above. Use
   `gh pr edit <n> --add-reviewer samir-shah-ahmed,CDanTheMan` (whichever reviewers apply).
-  PRs that touch protected or CODEOWNED paths also request the code owner (`@NotSkittlz` /
-  Lucas); do not copy the example above and skip him. If the PR author is a requested code
-  owner, skip requesting them: GitHub rejects review requests to the author. Request the
-  other founders (`samir-shah-ahmed`, `CDanTheMan`) for independent review instead. For
-  paths where the author is the sole code owner, note on the Linear issue that no eligible
-  code owner can be requested and that the founders' reviews are independent review, not
-  code-owner review. Both (a) the Linear @mention and (b) this GitHub request are required.
+  PRs that touch protected or CODEOWNED paths also request the code owner (`@NotSkittlz`,
+  per `.github/CODEOWNERS`); do not copy the example above and skip them. If the PR author
+  is a requested code owner, skip requesting them: GitHub rejects review requests to the
+  author. Request the other founders listed in `.github/CODEOWNERS` for independent review
+  instead. For paths where the author is the sole code owner, note on the Linear issue
+  that no eligible code owner can be requested and that the founders' reviews are
+  independent review, not code-owner review. Both (a) the Linear @mention and (b) this
+  GitHub request are required.
 - **Wait for jobs before human sign-off.** Order: the Codex review that the Codex gate
   requests on each non-draft head runs first, then required CI. No human approves or
   requests changes on a PR until both have finished on the current head commit. A review on
@@ -43,37 +46,39 @@ project **recursion**). Before starting work, check Linear for overlapping issue
 - Autonomously file research findings, ideas, and bugs to **Triage**, deduped, with one
   Type label, the repo label `recursion`, the `recursion` project, and a link back to the
   parent issue or PR.
-- **Research & csl-research vault.** Ground every issue and every execution in research
+- **Research and vault storage.** Ground every issue and every execution in research
   before the work; size it to the task. No specific tool is required, and there is no
   mandatory research pipeline. Research may use any deep-research source the team has, such
   as Parallel, Exa, Claude Deep Research, Open Deep Research, ChatGPT Deep Research, or the
   web. Current library docs (such as Context7), primary sources, and repo evidence also
   count. Prefer already-paid subscriptions; metered tools such as Exa stay within existing
-  per-person ceilings ($50 per person per month, Lucas's decision, CSL-378 comment
-  ff7227ac). Scheduled routines never start metered or paid research on their own. Each run
-  records its tool, its run id, and its cost (or `unknown + reason`) in its csl-research
+  approved per-person monthly spending ceilings (per reserved spending authority in
+  `CONTROL_PLANE.md`). Scheduled routines never start metered or paid research on their
+  own. Each run
+  records its tool, its run id, and its cost (or `unknown + reason`) in its research-vault
   record.
 - All research output (notes, briefs, findings, source tables, competitor or frontier
-  writeups, research registers or indexes) goes to
-  [CSL-Laboratories/csl-research](https://github.com/CSL-Laboratories/csl-research) as
+  writeups, research registers or indexes) goes to the research vault as
   `submissions/<record_id>/`, through a PR in that repo, with a digest on the Linear issue.
   Never commit research content to this repo; this repo only links to the vault record
   (repo, 40-hex commit, path, claim, limitations). New non-public docs (research, specs,
   decisions, evidence and receipts, gate artifacts, and runbooks that aren't public) go to
   that vault through a PR there, except operational contracts and runbooks that this
   repository's code, a gate, or CI reads: those stay here. Existing files stay out of this
-  repo now: CSL-536 moved the existing docs and frozen decision logs to csl-research
-  `contracts/recursion/history/`; new decision records go to csl-research. The only other
-  new docs allowed here are public knowledge-base, README, setup and implementation
-  instructions for outside readers, and agent instruction files. If csl-research is not
-  accessible, stop and post a blocker on the Linear issue; do not fall back to this repo.
+  repo now: CSL-536 moved the existing docs and frozen decision logs to the research vault
+  `contracts/recursion/history/`; new decision records go to the research vault. The only
+  other new docs allowed here are public knowledge-base, README, setup and implementation
+  instructions for outside readers, and agent instruction files. If the research vault is
+  not accessible, stop and post a blocker on the Linear issue; do not fall back to this
+  repo.
   A research body produced under an admitted issue is published there as part of that
   issue; no separate admission is needed. Follow that repo's README, AGENTS.md, templates,
   and `tools/check_submission.py`, and open the vault PR before releasing the issue claim.
   The record carries the sanitized report, its SHA-256, tool or processor, run id,
   retrieval time, cost or `unknown + reason`, source-to-claim mapping, and `issue_urls`. A
   Linear comment alone is not the record. A research pass on a Linear issue is complete
-  only when its record is in csl-research `submissions/` and the PR link is on the issue.
+  only when its record is in the research vault `submissions/` and the PR link is on the
+  issue.
 - **Decision briefs.** On a decision or direction issue, the assignee or claimant must
   post the cited brief (options, tradeoffs, recommendation, target metrics) on the Linear
   issue. A Grok Bot coordinator acting for its owner may prepare it, attributed exactly as
@@ -100,15 +105,16 @@ never empirical or product acceptance.
 
 When blocked, preserve work and record the blocker. The Linear issue comment is the
 canonical escalation; `state/INBOX.md` is optional. Flag required decision records for
-csl-research; never edit the frozen legacy log (`state/DECISIONS.md`). Release your claim
-with a release record (below). Releasing the claim does not release a hold. Product
-decisions are never inferred from silence, elapsed time, CI results, or issue status. Spec
-changes authored by Samir or Dan (or their attributed agents) are accepted when a founder
-other than the author submits a GitHub `APPROVED` review on the exact PR head SHA with a
-SHA-256 digest map of the accepted paths (`CONTROL_PLANE.md`, CSLR-D-001). Lucas-authored
-spec PRs keep Lucas's existing acceptance path. Agents do not invent receipts or present
-their own records as founder statements; the one exception is a developer-approved comment
-that counts under `CONTROL_PLANE.md` (D-043).
+the research vault; legacy decision logs were archived under CSL-536 and must not be
+edited here. Release your claim with a release record (below). Releasing the claim does not
+release a hold. Product decisions are never inferred from silence, elapsed time, CI
+results, or issue status. Product-spec changes follow the two author-specific acceptance
+paths in `CONTROL_PLANE.md` (Product-spec acceptance) and `ANCHOR.md`: spec PRs by other
+founders (or their attributed agents) require another founder's GitHub `APPROVED` review
+on the exact PR head SHA with a SHA-256 digest map of the accepted paths, while spec PRs
+by the designated founder retain that founder's existing personal acceptance path. Agents
+do not invent receipts or present their own records as founder statements; the one
+exception is a developer-approved comment that counts under `CONTROL_PLANE.md` (D-043).
 
 Moving to other work means taking only a separately admitted, already-authorised task that
 is next under an explicit human-approved priority or order. If ambiguous, propose the next
@@ -131,8 +137,7 @@ release-on: done | decision needed | handoff | lease expiry
 - **Claim** only admitted work that is next under the human-approved order, has no live
   claim, and is not held. Each claim covers one issue in one repository; a session may hold
   several claims at once, but no two in a repository may cover the same issue (counting a
-  `sub-issue CSL-M` scope) or name the same branch (Lucas's decisions, CSL-357 comments
-  0cdfd465 and 6749bdcb).
+  `sub-issue CSL-M` scope) or name the same branch.
 - **Confirm.** After at least 60 seconds, re-read all comments on the issue, parent issue,
   and any covered sub-issues, then search Linear for your exact branch name in quotes
   (including archived issues) and read every claim comment. The earliest Linear `createdAt`
@@ -196,16 +201,19 @@ Cursor, Codex, and Grok follow this section.
    `CSL-[0-9]+` case-sensitively). Agents never merge. No founder merges their own PR
    without another founder's approval.
 3. **Protected paths** require a separately recorded founder-approved authoring session
-   under `CONTROL_PLANE.md`: `CONTROL_PLANE.md`, `ANCHOR.md`, `state/DECISIONS.md`, `.env`,
-   `scripts/ci/**`, `scripts/tests/**/fixtures/**`, `tools/ci_gate.py`, and auth/credential
-   configuration. Outside that scope, propose changes in `state/PROPOSALS.md`.
+   under `CONTROL_PLANE.md` (Protected paths): `CONTROL_PLANE.md`, `ANCHOR.md`, `.env`,
+   `scripts/ci/**`, `scripts/tests/**/fixtures/**`, `tools/ci_gate.py`, auth/credential
+   configuration, and frozen legacy decision logs (archived under CSL-536 and never
+   edited here). See `.github/CODEOWNERS` for GitHub code-owner reviewer assignments.
+   Outside that scope, propose changes in `state/PROPOSALS.md`.
 4. **No secrets in tracked files, logs, or notifications.**
 5. **Every task needs a parent goal and a machine-checkable gate.** No gate, no work.
 6. **An implementer's PASS is not acceptance.** Independent verification reruns the exact
    candidate (prefer a different model family).
 7. **Generated output without verification is not progress.**
 8. **Live provider/host actions, spending, and quota resets are human-gated** per
-   `CONTROL_PLANE.md` (including the R2a prerequisite and Lucas's spending authority).
+   `CONTROL_PLANE.md` (including the landed R2a prerequisite for developer-approved live
+   actions and reserved spending authority).
 
 ## Engineering stack
 
@@ -215,17 +223,15 @@ Do not add paid services or raise spend limits.
   (`https://mcp.context7.com/mcp`) -- declared in `.cursor/mcp.json` and `.mcp.json`. Never
   put secrets, proprietary code, private data, or unreleased details in queries.
 - **Exa MCP** (`https://mcp.exa.ai/mcp`) -- deep research, key via `EXA_API_KEY` secret
-  only, capped at $50/person/month (CSL-378).
-- **Linear MCP** (`https://mcp.linear.app/mcp`) -- workspace **CSL laboratories**, team
+  only, capped at the existing approved per-person monthly spending limit (per
+  `CONTROL_PLANE.md` reserved spending authority).
+- **Linear MCP** (`https://mcp.linear.app/mcp`) -- the repository's Linear workspace, team
   **CSL**, project **recursion**.
-- **GitHub** -- org **CSL-Laboratories**; **GitHub Actions** (free GitHub-hosted runners,
-  CSL-408) is the only CI.
+- **GitHub** -- org **CSL-Laboratories**; **GitHub Actions** (free GitHub-hosted runners)
+  is the only CI.
 - **Codex** -- bot PR reviewer of record (CSL-645).
 - **Claude Code Action** (`.github/workflows/claude.yml`) -- PR fixer for human `@claude`
   mentions on open same-repo PRs by verified writers.
-- **Discord bot (`csl-bot-operations`)** -- commands `/issue`, `/plan`, `/debug`,
-  `/feature`, `/standup`, `/ci full|run`, `/telemetry`, `/help`, `/connect`; MCP token via
-  env var `CSL_DISCORD_BOT_MCP_TOKEN` only.
 
 ## Linear-first workflow
 
@@ -241,11 +247,10 @@ Do not add paid services or raise spend limits.
   upserts one Linear comment per PR, marked `<!-- pr-sync:<repo>#<n> -->` (edit in place,
   never a second comment), showing PR status, mergeable state, head SHA, Codex review on
   head, and top changed files. **Grok Bots must read those Linear PR-sync comments before
-  touching shared files** -- three people work at once. This workflow is not a required
-  check.
-- **Assignees.** Founders are Lucas (`NotSkittlz`), Chaandan (`CDanTheMan`), and Samir
-  (`samir-shah-ahmed`). Check the current assignee or project lead in Linear; never
-  hardcode owners.
+  touching shared files** -- multiple contributors work concurrently. This workflow is not
+  a required check.
+- **Assignees.** Maintainers and code owners are listed in `.github/CODEOWNERS`. Check the
+  current assignee or project lead in Linear; never hardcode owners.
 
 ## CI
 
@@ -256,8 +261,7 @@ Do not add paid services or raise spend limits.
   current head. A manual removal is a human hold on that head; a fresh READY on a later
   head can add the label again.
 - A red `watch` (stuck-thread watch) check showing `login_skip=1` and "API rate limit
-  exceeded" is a shared `CODEX_TRIGGER_PAT` rate limit, not a CI failure (Lucas's decision,
-  CSL-390 comment 242120cc).
+  exceeded" is a shared `CODEX_TRIGGER_PAT` rate limit, not a CI failure.
 - A new `tools/test_*.py` file needs no edit to `.claude/settings.json`: the allowed
   `tools/ci_gate.py --force` rule already runs it (`tools/test_claude_settings.py`).
 

@@ -264,6 +264,8 @@ jobs:
           python -X utf8 -B -m unittest tools/test_beta_packaging.py tools/test_ci_scheduling.py
           python -X utf8 -B tests/native_parity/test_allocator_and_abi_guards.py
           python -X utf8 -B tests/native_parity/test_native_differential.py
+          python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+          python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           PYTHONPATH=core python -X utf8 -B -m unittest \
             recursion_core.control.tests.test_recovery \
             recursion_core.shown_address.tests.test_shown_address \
@@ -332,8 +334,12 @@ jobs:
             unset PYTHON_GIL
             python -X utf8 -B -W error::RuntimeWarning -c 'import sys, csl_recursion_native; assert sys._is_gil_enabled() is False'
             python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
+            python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_ring_crypto_hardening.py
+            python -X utf8 -B -W error::RuntimeWarning tests/test_native_ring_jcs_crypto_hardening.py
           else
             python -X utf8 -B tests/native_parity/test_allocator_and_abi_guards.py
+            python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+            python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           fi
           python -I -B - <<'PY'
           import hashlib
@@ -426,6 +432,8 @@ jobs:
         run: |
           set -euo pipefail
           python -X utf8 -B tests/native_parity/test_native_differential.py
+          python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+          python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           export PYTHONPATH=core
           RECURSION_NATIVE=0 python -X utf8 -B -m unittest recursion_core.plugin_host.tests.test_shm_ring
           RECURSION_NATIVE=1 python -X utf8 -B - <<'PY'
@@ -536,6 +544,8 @@ jobs:
           PY
           python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
           python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_differential.py
+          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_ring_crypto_hardening.py
+          python -X utf8 -B -W error::RuntimeWarning tests/test_native_ring_jcs_crypto_hardening.py
 
   stage-b-tsan:
     needs: [changes]

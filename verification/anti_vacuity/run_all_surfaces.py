@@ -176,7 +176,7 @@ def _live(catalog, jar, scratch, metrics, repo_root, *, run_mutations=False, wri
     source = os.getenv("W31B_MUTATION_RESULTS")
     if run_mutations:
         seeded = c.run_live_seeded_mutations(catalog, repo_root, tla_jar=jar, scratch=scratch)
-        generated = c.run_live_generated_mutations(catalog, repo_root, scratch=scratch)
+        generated = c.run_live_generated_mutations(catalog, repo_root, tla_jar=jar, scratch=scratch)
         if write_mutations:
             data = json.dumps({"seeded": seeded.metrics["rows"], "generated": generated.metrics["rows"]}, indent=2) + "\n"
             write_mutations.write_text(data, encoding="utf-8", newline="\n")

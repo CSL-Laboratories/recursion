@@ -99,7 +99,7 @@ class RelayPathOutcome:
 
 
 def _supported_iroh(version: str) -> bool:
-    if not isinstance(version, str):
+    if type(version) is not str:
         return False
     match = re.fullmatch(r"v?([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?(?:\+[a-zA-Z0-9.-]+)?", version)
     return bool(match and tuple(map(int, match.groups("0"))) >= IROH_MIN_VERSION)
@@ -158,18 +158,27 @@ class PqTransportSession:
             if self._notifying or not self._pending:
                 return
             self._notifying = True
+        first_err: BaseException | None = None
         try:
             while True:
                 with self._lock:
                     if not self._pending:
                         self._notifying = False
-                        return
+                        break
                     record = self._pending.popleft()
-                self._plane_b_sink(record)
+                try:
+                    self._plane_b_sink(record)
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    if first_err is None or (isinstance(first_err, Exception) and not isinstance(exc, Exception)):
+                        first_err = exc
         except BaseException:
             with self._lock:
                 self._notifying = False
             raise
+        if first_err is not None:
+            raise first_err
 
     def _emit_plane_b(self, event: str, code: str, ok: bool, detail: str) -> None:
         record = {"event": event, "peer_id": self.peer_id, "state": self.state.value,
@@ -190,7 +199,7 @@ class PqTransportSession:
     def _check_rosenpass(self, status: RosenpassStatus | None) -> None:
         if not isinstance(status, RosenpassStatus) or status.active is not True:
             self._close_locked("Rosenpass inactive")
-        if status.mode != "strict":
+        if type(status.mode) is not str or status.mode != "strict":
             self._close_locked("strict Rosenpass required")
         if status.wireguard_pq is not True:
             self._close_locked("WireGuard peer lacks PQ protection")
@@ -207,7 +216,7 @@ class PqTransportSession:
             self._check_rosenpass(status)
             if not isinstance(quic, QuicHandshake) or not _supported_iroh(quic.iroh_version):
                 self._close_locked("unsupported Iroh version")
-            if quic.key_exchange_group != REQUIRED_QUIC_GROUP:
+            if type(quic.key_exchange_group) is not str or quic.key_exchange_group != REQUIRED_QUIC_GROUP:
                 self._close_locked("hybrid QUIC group required")
             if quic.zero_rtt_requested is not False or quic.zero_rtt_attempted is not False:
                 self._close_locked("QUIC early data refused")

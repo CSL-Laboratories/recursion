@@ -290,13 +290,11 @@ _RUNS_SCHEMA_SQL = (
     "updated_at REAL NOT NULL);"
 )
 
-
 def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(crossos_run_meta)")}
     if "member_pids_json" not in cols:
         conn.execute("ALTER TABLE crossos_run_meta ADD COLUMN member_pids_json TEXT")
         conn.commit()
-
 
 def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
     uid = os.geteuid()
@@ -338,7 +336,6 @@ def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
         raise events_db.StoreError("store_unavailable", f"runs_db_open:{type(exc).__name__}") from None
     return db_path
 
-
 def _posix_tighten_sidecars(db_path: str) -> None:
     uid = os.geteuid()
     for suffix in ("", "-wal", "-shm"):
@@ -351,7 +348,6 @@ def _posix_tighten_sidecars(db_path: str) -> None:
             with contextlib.suppress(OSError):
                 os.chmod(cand, 0o600)
 
-
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
@@ -359,6 +355,10 @@ def _init_runs_conn(db_path: str) -> sqlite3.Connection:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA wal_autocheckpoint=4000")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= _RUNS_SCHEMA_VERSION:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if version != _RUNS_SCHEMA_VERSION or not {"crossos_runs", "crossos_run_meta"} <= tables:
+                raise events_db.StoreError("store_corrupt", "runs_db_version_unsupported" if version > _RUNS_SCHEMA_VERSION else "runs_db_schema")
         if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             conn.execute("PRAGMA journal_mode=WAL")
         if version < _RUNS_SCHEMA_VERSION:

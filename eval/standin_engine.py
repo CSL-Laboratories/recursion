@@ -28,7 +28,7 @@ unknown (null), never 0.
 import json
 import os
 import posixpath
-import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -36,6 +36,7 @@ import time
 VERSION = "eval-standin/1"
 LABEL = "stand-in engine (lane EVAL): not Claude Code; no model, no network, no credential"
 BEHAVIOURS = ("solve", "wrong", "idle", "give_up", "crash", "limit", "auth", "hang")
+_WIN_REPARSE_POINT = 0x400
 
 
 def emit(**fields):
@@ -43,11 +44,126 @@ def emit(**fields):
     sys.stdout.flush()
 
 
-def _remove(name):
-    if os.path.isdir(name) and not os.path.islink(name):
-        shutil.rmtree(name)
+def _stat_is_link_or_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _WIN_REPARSE_POINT)
+
+
+def _is_link_or_reparse(name):
+    try:
+        st = os.lstat(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        exc.add_note(f"while inspecting {name!r}")
+        raise
+    return _stat_is_link_or_reparse(st)
+
+
+def _chmod_dir_safe(path):
+    if os.name != "nt" and hasattr(os, "fchmod") and hasattr(os, "O_NOFOLLOW"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+        try:
+            fd = os.open(path, flags)
+        except PermissionError:
+            fd = -1
+        if fd >= 0:
+            try:
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+            return
+    st = os.lstat(path)
+    if _stat_is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"refusing chmod on non-directory {path!r}")
+    os.chmod(path, 0o700)
+
+
+def _remove_link(name, st):
+    if os.name == "nt" and stat.S_ISDIR(st.st_mode):
+        os.rmdir(name)
+    elif os.name == "nt":
+        try:
+            os.unlink(name)
+        except (IsADirectoryError, PermissionError):
+            os.rmdir(name)
     else:
-        os.remove(name)
+        os.unlink(name)
+
+
+def _unlink_regular(name, st, *, parent=None):
+    try:
+        os.unlink(name)
+        return
+    except PermissionError:
+        if parent is not None:
+            _chmod_dir_safe(parent)
+            try:
+                os.unlink(name)
+                return
+            except PermissionError:
+                pass
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise
+        os.chmod(name, 0o600)
+        os.unlink(name)
+
+
+def _remove_tree(root):
+    stack = [(root, False, None)]
+    while stack:
+        current, visited, parent = stack.pop()
+        if visited:
+            try:
+                os.rmdir(current)
+            except PermissionError:
+                if parent is not None:
+                    _chmod_dir_safe(parent)
+                    try:
+                        os.rmdir(current)
+                        continue
+                    except PermissionError:
+                        pass
+                _chmod_dir_safe(current)
+                os.rmdir(current)
+            continue
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except PermissionError:
+            _chmod_dir_safe(current)
+            with os.scandir(current) as it:
+                entries = list(it)
+        stack.append((current, True, parent))
+        for entry in entries:
+            child = entry.path
+            try:
+                cst = os.lstat(child)
+            except PermissionError:
+                _chmod_dir_safe(current)
+                cst = os.lstat(child)
+            if _stat_is_link_or_reparse(cst):
+                try:
+                    _remove_link(child, cst)
+                except PermissionError:
+                    _chmod_dir_safe(current)
+                    _remove_link(child, cst)
+            elif stat.S_ISDIR(cst.st_mode):
+                stack.append((child, False, current))
+            else:
+                _unlink_regular(child, cst, parent=current)
+
+
+def _remove(name):
+    try:
+        st = os.lstat(name)
+    except FileNotFoundError:
+        return
+    if _stat_is_link_or_reparse(st):
+        _remove_link(name, st)
+    elif stat.S_ISDIR(st.st_mode):
+        _remove_tree(name)
+    else:
+        _unlink_regular(name, st)
 
 
 def _plain_above(name):
@@ -55,7 +171,7 @@ def _plain_above(name):
     parts = name.split("/")
     for i in range(1, len(parts)):
         above = "/".join(parts[:i])
-        if os.path.islink(above) or not os.path.isdir(above):
+        if _is_link_or_reparse(above) or not os.path.isdir(above):
             return False
     return True
 
@@ -79,7 +195,7 @@ def write_files(files, modes=None):
         parts = name.split("/")
         for i in range(1, len(parts)):
             above = "/".join(parts[:i])
-            if os.path.islink(above) or (os.path.lexists(above) and not os.path.isdir(above)):
+            if _is_link_or_reparse(above) or (os.path.lexists(above) and not os.path.isdir(above)):
                 _remove(above)
         if os.path.lexists(name):
             _remove(name)

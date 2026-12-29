@@ -700,18 +700,19 @@ class RouteService:
                             _publish(completed)
                         done_event.set()
             finally:
-                if owner_claim is not None and owner_claim[0] is my_token and not done_event.is_set():
+                if owner_claim is not None and owner_claim[0] is my_token:
                     try:
-                        try:
-                            if not exec_started:
-                                _abort_once()
-                        except Exception:
-                            pass
-                        if not record_attempted[0]:
-                            fallback = c.result(rid, c.ENGINE_ERROR, detail=owner_detail)
-                            self._record_probe(
-                                connection, model, tenant, fallback, admit["probe"], _publish, record_attempted
-                            )
+                        if not done_event.is_set():
+                            try:
+                                if not exec_started:
+                                    _abort_once()
+                            except Exception:
+                                pass
+                            if not record_attempted[0]:
+                                fallback = c.result(rid, c.ENGINE_ERROR, detail=owner_detail)
+                                self._record_probe(
+                                    connection, model, tenant, fallback, admit["probe"], _publish, record_attempted
+                                )
                     finally:
                         done_event.set()
             return _clone_result(completed)

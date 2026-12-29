@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 from recursion_core.routes import contract as c
@@ -19,16 +20,9 @@ from recursion_core.routes.service import RouteService, _call_exec, _call_exec_o
 
 def _route_request(rid: str = "r-int", engine: str = "codex", model: str = "gpt-5") -> dict:
     return {
-        "contract": c.CONTRACT_VERSION,
-        "request_id": rid,
-        "tenant": "tenant-a",
-        "deadline_s": 10.0,
-        "prompt": "hello",
-        "route": {
-            "engine": engine,
-            "model": model,
-            "connection": {"kind": "subscription", "id": "demo"},
-        },
+        "contract": c.CONTRACT_VERSION, "request_id": rid, "tenant": "tenant-a",
+        "deadline_s": 10.0, "prompt": "hello",
+        "route": {"engine": engine, "model": model, "connection": {"kind": "subscription", "id": "demo"}},
     }
 
 
@@ -195,15 +189,7 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
 
     def test_interrupt_at_outer_finally_entry_still_records_and_wakes_waiter(self) -> None:
         breaker, clock = _half_open_breaker()
-        svc = RouteService(
-            {
-                "codex": SimpleNamespace(
-                    prepare_run=lambda req, _d: (None, lambda: c.result(req["request_id"], None, text="ok"), lambda: None)
-                )
-            },
-            breaker,
-            lambda: clock[0],
-        )
+        svc = _svc(breaker, lambda: clock[0], lambda rid: c.result(rid, None, text="ok"))
         _, complete = svc.prepare_in_process(_route_request("r-fin-entry"))
         self.assertIsNotNone(complete)
 
@@ -253,15 +239,8 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
         for hook_mode in ("self_clearing", "returned_local", "returned_varargs"):
             breaker, clock = _half_open_breaker()
             aborts = [0]
-            svc = RouteService(
-                {
-                    "codex": SimpleNamespace(
-                        prepare_run=lambda _req, _d: (None, dict, lambda: aborts.__setitem__(0, aborts[0] + 1))
-                    )
-                },
-                breaker,
-                lambda: clock[0],
-            )
+            prep = lambda _req, _d: (None, dict, lambda: aborts.__setitem__(0, aborts[0] + 1))
+            svc = RouteService({"codex": SimpleNamespace(prepare_run=prep)}, breaker, lambda: clock[0])
             _, complete = svc.prepare_in_process(_route_request(f"r-c-dict-{hook_mode}"))
             self.assertIsNotNone(complete)
             fired = [False]
@@ -314,19 +293,8 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
         for interrupt_before in (False, True):
             breaker, clock = _half_open_breaker()
             aborts = [0]
-            svc = RouteService(
-                {
-                    "codex": SimpleNamespace(
-                        prepare_run=lambda _req, _d: (
-                            None,
-                            functools.partial(sys.exit, 1),
-                            lambda: aborts.__setitem__(0, aborts[0] + 1),
-                        )
-                    )
-                },
-                breaker,
-                lambda: clock[0],
-            )
+            prep_exit = lambda _req, _d: (None, functools.partial(sys.exit, 1), lambda: aborts.__setitem__(0, aborts[0] + 1))
+            svc = RouteService({"codex": SimpleNamespace(prepare_run=prep_exit)}, breaker, lambda: clock[0])
             _, complete = svc.prepare_in_process(_route_request(f"r-c-exit-{interrupt_before}"))
             self.assertIsNotNone(complete)
             if not interrupt_before:
@@ -407,21 +375,13 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
         outer_guard_lines = [
             start_line + idx
             for idx, text in enumerate(src_lines)
-            if "not done_event.is_set()" in text and "owner_claim[0] is my_token" in text
+            if "owner_claim is not None and owner_claim[0] is my_token:" in text
         ]
-        self.assertEqual(len(outer_guard_lines), 1)
-        target_line = outer_guard_lines[0]
+        self.assertEqual(len(outer_guard_lines), 2)
+        target_line = outer_guard_lines[-1]
 
         breaker, clock = _half_open_breaker()
-        svc = RouteService(
-            {
-                "codex": SimpleNamespace(
-                    prepare_run=lambda req, _d: (None, lambda: c.result(req["request_id"], None, text="ok"), lambda: None)
-                )
-            },
-            breaker,
-            lambda: clock[0],
-        )
+        svc = _svc(breaker, lambda: clock[0], lambda rid: c.result(rid, None, text="ok"))
         _, complete = svc.prepare_in_process(_route_request("r-outer-fin-guard"))
         self.assertIsNotNone(complete)
 
@@ -453,6 +413,75 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
         self.assertEqual(waiter_results[0]["status"], "ok")
         self.assertEqual(waiter_results[0]["breaker_effect"], "closed")
         self.assertEqual(complete(abort=True)["status"], "ok")
+
+    def test_interrupt_inside_event_set_after_flag_before_notify_still_wakes_waiter(self) -> None:
+        class _FlagBeforeNotifyEvent(threading.Event):
+            def __init__(self) -> None:
+                super().__init__()
+                self.interrupted = False
+                self.set_calls = 0
+
+            def set(self) -> None:
+                self.set_calls += 1
+                with self._cond:
+                    self._flag = True
+                    if not self.interrupted:
+                        self.interrupted = True
+                        raise KeyboardInterrupt("interrupted after _flag=True, before notify_all")
+                    self._cond.notify_all()
+
+        breaker, clock = _half_open_breaker()
+        record_calls = [0]
+        orig_record = breaker.record
+
+        def _counting_record(*args, **kwargs):
+            record_calls[0] += 1
+            return orig_record(*args, **kwargs)
+
+        breaker.record = _counting_record  # type: ignore[method-assign]
+        aborts = [0]
+        ev = _FlagBeforeNotifyEvent()
+        waiter_results: list[dict] = []
+        waiter_holder: list[threading.Thread] = []
+        complete_ref: list = []
+
+        def _exec_with_blocked_waiter(rid: str) -> dict:
+            t = threading.Thread(target=lambda: waiter_results.append(complete_ref[0](abort=True)), daemon=True)
+            waiter_holder.append(t)
+            t.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with ev._cond:
+                    if ev._cond._waiters:
+                        break
+                time.sleep(0.005)
+            with ev._cond:
+                self.assertTrue(bool(ev._cond._waiters), "waiter did not block on done_event.wait()")
+            return c.result(rid, None, text="ok")
+
+        prep_waiter = lambda req, _d: (
+            None,
+            lambda: _exec_with_blocked_waiter(req["request_id"]),
+            lambda: aborts.__setitem__(0, aborts[0] + 1),
+        )
+        svc = RouteService({"codex": SimpleNamespace(prepare_run=prep_waiter)}, breaker, lambda: clock[0])
+        with mock.patch.object(threading, "Event", return_value=ev):
+            _, complete = svc.prepare_in_process(_route_request("r-event-flag-only"))
+        self.assertIsNotNone(complete)
+        complete_ref.append(complete)
+
+        with self.assertRaises(KeyboardInterrupt):
+            complete(abort=False)
+
+        self.assertTrue(ev.interrupted)
+        self.assertEqual(ev.set_calls, 2)
+        self.assertEqual(aborts[0], 0)
+        self.assertEqual(record_calls[0], 1)
+        waiter_holder[0].join(3.0)
+        self.assertFalse(waiter_holder[0].is_alive(), "blocked waiter stayed asleep after flag-only Event.set()")
+        self.assertEqual(len(waiter_results), 1)
+        self.assertEqual(waiter_results[0]["status"], "ok")
+        self.assertEqual(waiter_results[0]["breaker_effect"], "closed")
 
     def test_custom_breaker_already_open_reopen_and_replaced_short_recovery(self) -> None:
         lim_sig = c.limit_signal("model", "header", model="gpt-5", reset_at=200.0)
@@ -718,55 +747,31 @@ class ServiceCompletionInterruptTests(unittest.TestCase):
         self.assertEqual(comp_d(abort=True)["breaker_effect"], "short_fault")
 
     def test_clone_rejects_metaclass_equality_bypass_on_scalar_subclasses(self) -> None:
-        class _EqStrMeta(type):
-            def __eq__(cls, other: object) -> bool:
-                return other is str or super().__eq__(other)
+        def _leaky(base: type, value):
+            class _EqMeta(type):
+                def __eq__(cls, other: object) -> bool:
+                    return other is base or super().__eq__(other)
 
-        class _EqIntMeta(type):
-            def __eq__(cls, other: object) -> bool:
-                return other is int or super().__eq__(other)
+            cls = _EqMeta(f"_Leaky_{base.__name__}", (base,), {})
+            obj = cls(value)
+            obj.state = ["mutable"]
+            return obj
 
-        class _EqFloatMeta(type):
-            def __eq__(cls, other: object) -> bool:
-                return other is float or super().__eq__(other)
-
-        class _EqBytesMeta(type):
-            def __eq__(cls, other: object) -> bool:
-                return other is bytes or super().__eq__(other)
-
-        class _LeakyStr(str, metaclass=_EqStrMeta):
-            pass
-
-        class _LeakyInt(int, metaclass=_EqIntMeta):
-            pass
-
-        class _LeakyFloat(float, metaclass=_EqFloatMeta):
-            pass
-
-        class _LeakyBytes(bytes, metaclass=_EqBytesMeta):
-            pass
-
-        ls = _LeakyStr("secret")
-        ls.state = ["mutable"]  # type: ignore[attr-defined]
-        li = _LeakyInt(42)
-        li.state = ["mutable"]  # type: ignore[attr-defined]
-        lf = _LeakyFloat(3.5)
-        lf.state = ["mutable"]  # type: ignore[attr-defined]
-        lb = _LeakyBytes(b"raw")
-        lb.state = ["mutable"]  # type: ignore[attr-defined]
-
+        samples = {
+            "s": (str, _leaky(str, "secret")),
+            "i": (int, _leaky(int, 42)),
+            "f": (float, _leaky(float, 3.5)),
+            "b": (bytes, _leaky(bytes, b"raw")),
+        }
         # Confirm the metaclass really fools `in` before testing _clone_result.
-        self.assertTrue(type(ls) in (str, int, float, bool, bytes))
+        self.assertTrue(type(samples["s"][1]) in (str, int, float, bool, bytes))
 
-        cloned = _clone_result({"s": ls, "i": li, "f": lf, "b": lb})
-        self.assertIs(type(cloned["s"]), str)
-        self.assertIs(type(cloned["i"]), int)
-        self.assertIs(type(cloned["f"]), float)
-        self.assertIs(type(cloned["b"]), bytes)
-        self.assertIsNot(cloned["s"], ls)
-        self.assertIsNot(cloned["b"], lb)
-        for key in ("s", "i", "f", "b"):
+        cloned = _clone_result({k: obj for k, (_, obj) in samples.items()})
+        for key, (base, orig) in samples.items():
+            self.assertIs(type(cloned[key]), base)
             self.assertFalse(hasattr(cloned[key], "state"))
+            if base in (str, bytes):
+                self.assertIsNot(cloned[key], orig)
 
 
 if __name__ == "__main__":

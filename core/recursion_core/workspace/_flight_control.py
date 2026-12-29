@@ -317,9 +317,9 @@ class DaemonFlightController:
         return True
 
     def _evict_from_cache_locked(self, bundle_id: str) -> None:
-        old = self._bundles.pop(bundle_id, None)
-        if old is not None:
-            self._cache_ram_bytes = max(0, self._cache_ram_bytes - old[3])
+        norm = bundle_id.casefold()
+        for k in [k for k in self._bundles if k == bundle_id or k.casefold() == norm]:
+            self._cache_ram_bytes = max(0, self._cache_ram_bytes - self._bundles.pop(k)[3])
 
     def _mark_finalized_locked(self, run_id: str) -> None:
         self._finalized_runs.pop(run_id, None)
@@ -354,28 +354,26 @@ class DaemonFlightController:
         evicted_ids: list[str] = []
         with self._store_lock:
             with self._lock:
-                if skip_if_finalized and bundle_id in self._finalized_runs:
-                    return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
+                if skip_if_finalized and bundle_id in self._finalized_runs: return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
             if use_disk:
-                ok, reason, _evicted = store.write_bundle(
-                    bundle_id, payload, recorded_seq=seq, on_evict=evicted_ids.append,
-                )
+                try: ok, reason, _evicted = store.write_bundle(bundle_id, payload, recorded_seq=seq, on_evict=evicted_ids.append)
+                except BaseException:
+                    with self._lock:
+                        for eid in (bundle_id, *evicted_ids): self._evict_from_cache_locked(eid)
+                    raise
                 if not ok:
-                    if evicted_ids:
-                        with self._lock:
-                            for eid in evicted_ids:
-                                self._evict_from_cache_locked(eid)
+                    with self._lock:
+                        for eid in (bundle_id, *evicted_ids): self._evict_from_cache_locked(eid)
                     return False, reason, meta
             else:
-                if len(payload) > MAX_BUNDLE_FILE_BYTES:
-                    return False, "bundle_exceeds_max_file_bytes", meta
-                if len(payload) > self._budget_bytes:
-                    return False, "bundle_exceeds_budget", meta
+                if len(payload) > MAX_BUNDLE_FILE_BYTES: return False, "bundle_exceeds_max_file_bytes", meta
+                if len(payload) > self._budget_bytes: return False, "bundle_exceeds_budget", meta
             if use_disk and entry_bytes <= self._max_cache_ram_bytes:
                 store.trim_summary_cache(self._max_cache_ram_bytes - entry_bytes)
             summary_bytes = store.summary_cache_bytes if use_disk else 0
             with self._lock:
                 for eid in evicted_ids: self._evict_from_cache_locked(eid)
+                if use_disk: self._evict_from_cache_locked(bundle_id)
                 superseded = skip_if_finalized and bundle_id in self._finalized_runs
                 cached = True if superseded else self._cache_bundle_locked(
                     bundle_id, bundle, rubric_dict, meta, disk_backed=use_disk,

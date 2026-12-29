@@ -2,7 +2,6 @@
 //! Size admission precedes output allocation and map scratch allocation.
 
 use crate::jcs::{JcsValue, MAX_SAFE_INT};
-use std::ops::Range;
 
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_BYTES: usize = 262_144;
@@ -59,7 +58,9 @@ fn argument(value: u64) -> (u8, usize) {
 fn header(out: &mut Vec<u8>, major: u8, n: u64) {
     let (info, width) = argument(n);
     out.push((major << 5) | info);
-    out.extend_from_slice(&n.to_be_bytes()[8 - width..]);
+    if width != 0 {
+        out.extend_from_slice(&n.to_be_bytes()[8 - width..]);
+    }
 }
 
 fn blob(out: &mut Vec<u8>, major: u8, bytes: &[u8]) {
@@ -135,52 +136,29 @@ pub fn encoded_len(
     Ok(cap - budget.remaining)
 }
 
-struct Member<'a> {
-    range: Range<usize>,
-    value: &'a JcsValue,
-}
-
-/// One key buffer and one index per map, independent of the number of
-/// allocations used to hold the caller's strings. Values stay borrowed.
-struct SortedMap<'a> {
-    keys: Vec<u8>,
-    members: Vec<Member<'a>>,
-}
-
-impl<'a> SortedMap<'a> {
-    fn new(entries: &'a [(String, JcsValue)]) -> Result<Self, CborError> {
-        // The entire tree has already passed the size check.
-        let capacity = entries
-            .iter()
-            .map(|(key, _)| 1 + argument(key.len() as u64).1 + key.len())
-            .sum();
-        let mut keys = allocate(capacity)?;
-        let mut members = allocate(entries.len())?;
-        for (key, value) in entries {
-            let start = keys.len();
-            blob(&mut keys, TEXT, key.as_bytes());
-            members.push(Member {
-                range: start..keys.len(),
-                value,
-            });
+fn write_map(out: &mut Vec<u8>, entries: &[(String, JcsValue)]) -> Result<(), CborError> {
+    header(out, MAP, entries.len() as u64);
+    if entries.len() <= 1 {
+        if let Some((key, value)) = entries.first() {
+            blob(out, TEXT, key.as_bytes());
+            write_value(out, value)?;
         }
-        members.sort_unstable_by(|a, b| keys[a.range.clone()].cmp(&keys[b.range.clone()]));
-        for pair in members.windows(2) {
-            if keys[pair[0].range.clone()] == keys[pair[1].range.clone()] {
-                return Err(CborError::DupKey);
-            }
-        }
-        Ok(Self { keys, members })
+        return Ok(());
     }
 
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), CborError> {
-        header(out, MAP, self.members.len() as u64);
-        for member in &self.members {
-            out.extend_from_slice(&self.keys[member.range.clone()]);
-            write_value(out, member.value)?;
-        }
-        Ok(())
+    // All keys have major type 3. Minimal length headers increase by width,
+    // then by big-endian argument. Equal lengths leave only UTF-8 bytes.
+    let mut members = allocate(entries.len())?;
+    members.extend(entries);
+    members.sort_unstable_by_key(|&entry| (entry.0.len(), entry.0.as_bytes()));
+    if members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(CborError::DupKey);
     }
+    for (key, value) in members {
+        blob(out, TEXT, key.as_bytes());
+        write_value(out, value)?;
+    }
+    Ok(())
 }
 
 fn write_value(out: &mut Vec<u8>, value: &JcsValue) -> Result<(), CborError> {
@@ -200,7 +178,7 @@ fn write_value(out: &mut Vec<u8>, value: &JcsValue) -> Result<(), CborError> {
                 write_value(out, item)?;
             }
         }
-        JcsValue::Object(entries) => SortedMap::new(entries)?.write(out)?,
+        JcsValue::Object(entries) => write_map(out, entries)?,
     }
     Ok(())
 }
@@ -300,5 +278,94 @@ mod tests {
         );
         let nested = (0..65).fold(Null, |v, _| Array(vec![v]));
         assert_eq!(encode_cbor(&nested), Err(CborError::Depth));
+    }
+
+    #[test]
+    fn text_order_matches_complete_encodings() -> Result<(), CborError> {
+        let mut keys: Vec<_> = [0, 23, 24, 255, 256, 65535, 65536]
+            .into_iter()
+            .map(|n| "x".repeat(n))
+            .collect();
+        keys.extend(["z", "aa", "\u{e9}", "a\u{301}", "\u{e000}", "\u{10000}", "xxxx"]
+            .map(String::from));
+        keys.reverse();
+        let entries: Vec<_> = keys.into_iter().enumerate()
+            .map(|(i, key)| (key, Int(i as i64))).collect();
+        let mut reference = Vec::new();
+        for (key, value) in &entries {
+            let mut encoded_key = Vec::new();
+            ciborium::ser::into_writer(key, &mut encoded_key).map_err(|_| CborError::Size)?;
+            reference.push((encoded_key, encode_cbor(value)?));
+        }
+        reference.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut expected = vec![0xa0 | entries.len() as u8];
+        for (key, value) in reference {
+            expected.extend(key);
+            expected.extend(value);
+        }
+        let obj = Object(entries);
+        assert_eq!(encoded_len(&obj, 1, usize::MAX)?, expected.len());
+        assert_eq!(encode_bounded(&obj, 1, expected.len())?, expected);
+        assert_eq!(encode_bounded(&obj, 1, expected.len() - 1), Err(CborError::Size));
+        Ok(())
+    }
+
+    #[test]
+    fn map_fast_paths_and_duplicate_order() {
+        assert_eq!(encode_cbor(&Object(vec![])), Ok(vec![0xa0]));
+        let single = Object(vec![("".into(), Null)]);
+        assert_eq!(encode_cbor(&single), Ok(vec![0xa1, 0x60, 0xf6]));
+        let key = "\u{1f680}".repeat(64);
+        let dup = Object(vec![(key.clone(), Null), ("z".into(), single), (key, Int(2))]);
+        assert_eq!(encode_cbor(&dup), Err(CborError::DupKey));
+        assert_eq!(encode_bounded(&dup, 1, MAX_BYTES), Err(CborError::Depth));
+        assert_eq!(encode_bounded(&dup, MAX_DEPTH, 1), Err(CborError::Size));
+        let invalid = Object(vec![("a".into(), Null), ("a".into(), Float(1.0))]);
+        assert_eq!(encode_cbor(&invalid), Err(CborError::Float));
+    }
+
+    #[test]
+    fn exact_depth_and_numeric_limits() -> Result<(), CborError> {
+        let nested = (0..64).fold(Null, |v, _| Array(vec![v]));
+        assert_eq!(encode_bounded(&nested, 64, 65)?.len(), 65);
+        assert_eq!(encode_bounded(&nested, 64, 64), Err(CborError::Size));
+        assert_eq!(encode_bounded(&nested, 63, 65), Err(CborError::Depth));
+        let deep = Array(vec![nested]);
+        assert_eq!(encode_bounded(&deep, usize::MAX, usize::MAX), Err(CborError::Depth));
+        for n in [i64::MIN, -MAX_SAFE_INT - 1, MAX_SAFE_INT + 1, i64::MAX] {
+            assert_eq!(encode_cbor(&Int(n)), Err(CborError::IntRange));
+        }
+        let mut budget = Budget { remaining: MAX_BYTES, depth_limit: 0 };
+        assert_eq!(budget.blob(usize::MAX), Err(CborError::Size));
+        Ok(())
+    }
+
+    #[test]
+    fn definite_bytes_and_array_caps() -> Result<(), CborError> {
+        assert_eq!(encode_byte_array(&[])?, [0x80]);
+        for (size, width) in [(0, 1), (23, 1), (24, 2), (255, 2), (256, 3),
+                              (65535, 3), (65536, 5)] {
+            let data = vec![0xab; size];
+            let encoded = encode_bytes(&data)?;
+            assert_eq!(encoded.len(), size + width);
+            assert_eq!(&encoded[width..], data);
+            let array = encode_byte_array(&[&data])?;
+            assert_eq!(array[0], 0x81);
+            assert_eq!(&array[1..], encoded);
+            let empty: &[u8] = &[];
+            let many = encode_byte_array(&vec![empty; size])?;
+            assert_eq!(many.len(), size + width);
+            assert_eq!(many[0], encoded[0] + 0x40);
+            assert!(many[width..].iter().all(|b| *b == 0x40));
+        }
+        let bytes = vec![42; MAX_BYTES - 4];
+        assert_eq!(encode_bytes(&bytes[1..])?.len(), MAX_BYTES);
+        assert_eq!(encode_bytes(&bytes), Err(CborError::Size));
+        assert_eq!(encode_byte_array(&[&bytes[2..]])?.len(), MAX_BYTES);
+        assert_eq!(encode_byte_array(&[&bytes[1..]]), Err(CborError::Size));
+        let text = Str("x".repeat(MAX_BYTES - 5));
+        assert_eq!(encode_bounded(&text, 0, usize::MAX)?.len(), MAX_BYTES);
+        assert_eq!(encode_bounded(&text, 0, MAX_BYTES - 1), Err(CborError::Size));
+        Ok(())
     }
 }

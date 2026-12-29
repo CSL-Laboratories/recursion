@@ -56,6 +56,8 @@ SECRET = re.compile(
     r"glpat-|xox[abp]-|AIza|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"
 )
 BINARY = (".so", ".pyd", ".dll", ".dylib", ".exe", ".bin", ".o", ".a", ".lib", ".class", ".jar", ".wasm")
+_TEXT_NAMES = frozenset({"LICENSE", "NOTICE", "py.typed"})
+_TEXT_EXTS = (".py", ".pyi", ".json", ".toml", ".md", ".txt", ".yml", ".yaml", ".cfg", ".ini", ".in", ".csv", ".tsv")
 COLD = "assert 'socket' not in sys.modules and 'ctypes' not in sys.modules"
 IMPORT = f"import sys, recursion_core; {COLD}; print(recursion_core.__version__)"
 _SCAN_CACHE, _SCAN_LOCK = OrderedDict(), threading.Lock()
@@ -92,23 +94,36 @@ def _stem(project):
     return project["name"].replace("-", "_") + "-" + project["version"]
 
 
+def _canonical_bytes(name, data):
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    low = base.lower()
+    if (b"\x00" in data or data.count(b"\r") != data.count(b"\r\n")
+            or (base not in _TEXT_NAMES and not low.endswith(_TEXT_EXTS))):
+        return data
+    try:
+        REACH._parse_source(data, name) if low.endswith((".py", ".pyi")) else data.decode("utf-8")
+    except (SyntaxError, UnicodeError, LookupError, ValueError, RecursionError):
+        return data
+    return data.replace(b"\r\n", b"\n")
+
+
+def _same_bytes(name, actual, expected):
+    return actual == expected or _canonical_bytes(name, actual) == _canonical_bytes(name, expected)
+
+
 def _metadata(repo, project):
     lines = [
-        "Metadata-Version: 2.4",
-        "Name: " + project["name"],
-        "Version: " + project["version"],
-        "Summary: " + project["description"],
-        "Author: " + ", ".join(a["name"] for a in project["authors"]),
+        "Metadata-Version: 2.4", "Name: " + project["name"], "Version: " + project["version"],
+        "Summary: " + project["description"], "Author: " + ", ".join(a["name"] for a in project["authors"]),
         "License-Expression: " + project["license"],
+        *("License-File: " + name for name in project["license-files"]),
+        *("Classifier: " + item for item in project["classifiers"]),
+        "Requires-Python: " + project["requires-python"],
+        *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
+        *("Requires-Dist: " + dep for dep in project["dependencies"]),
     ]
-    lines.extend("License-File: " + name for name in project["license-files"])
-    lines.extend("Classifier: " + item for item in project["classifiers"])
-    lines.append("Requires-Python: " + project["requires-python"])
-    lines.extend(f"Project-URL: {label}, {url}" for label, url in project["urls"].items())
-    lines.extend("Requires-Dist: " + dep for dep in project["dependencies"])
     for extra, deps in project["optional-dependencies"].items():
-        lines.append("Provides-Extra: " + extra)
-        lines.extend(f"Requires-Dist: {dep} ; extra == '{extra}'" for dep in deps)
+        lines.extend(("Provides-Extra: " + extra, *(f"Requires-Dist: {dep} ; extra == '{extra}'" for dep in deps)))
     lines.append("Description-Content-Type: text/markdown")
     body = (repo / project["readme"]).read_text(encoding="utf-8")
     return ("\n".join(lines) + "\n\n" + body).encode("utf-8")
@@ -153,16 +168,13 @@ _matches_exclusion = lru_cache(maxsize=4096)(REACH.is_excluded)
 
 
 def _expected_source_files(repo, backend, *, wheel=False):
-    def onerror(error):
-        raise error
-
     root = repo / backend["module-root"]
     package = root / backend["module-name"]
     _require(package.is_dir(), "missing module directory")
     patterns = _patterns(backend, "wheel-exclude" if wheel else "source-exclude")
     skip = (".pyc", ".pyo", ".sh") if wheel else (".pyc", ".pyo")
     files = set()
-    for folder, dirs, names in os.walk(package, onerror=onerror):
+    for folder, dirs, names in os.walk(package, onerror=REACH._raise_walk_error):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         prefix = Path(folder).relative_to(root if wheel else repo).as_posix() + "/"
         for name in names:
@@ -188,15 +200,13 @@ def build_stdlib(repo: Path, dist: Path, config: dict) -> None:
                           b"Root-Is-Purelib: true\nTag: py3-none-any\n"),
     }
     for name in project["license-files"]:
-        wheel[info + "/licenses/" + name] = (repo / name).read_bytes()
+        wheel[info + "/licenses/" + name] = _canonical_bytes(name, (repo / name).read_bytes())
     source = {"PKG-INFO": metadata}
-    for name in ("pyproject.toml", project["readme"], *backend["source-include"]):
-        source[name] = (repo / name).read_bytes()
-    for name in _expected_source_files(repo, backend):
-        source[name] = (repo / name).read_bytes()
+    for name in ("pyproject.toml", project["readme"], *backend["source-include"], *_expected_source_files(repo, backend)):
+        source[name] = _canonical_bytes(name, (repo / name).read_bytes())
     for name in _expected_source_files(repo, backend, wheel=True):
         src = backend["module-root"] + "/" + name
-        wheel[name] = source[src] if src in source else (root / name).read_bytes()
+        wheel[name] = source[src] if src in source else _canonical_bytes(name, (root / name).read_bytes())
     dist.mkdir(parents=True, exist_ok=True)
     _write_sdist(dist / (stem + ".tar.gz"), stem, source)
     _write_wheel(dist / (stem + "-py3-none-any.whl"), info, wheel)
@@ -443,9 +453,10 @@ def _check_wheel(wheel, repo, config, info):
     for name in LEGAL:
         expected = (repo / name).read_bytes()
         for path in ("recursion_core/" + name, prefix + "licenses/" + name):
-            _require(files[path] == expected, f"wheel {path} differs from repo")
+            _require(_same_bytes(path, files[path], expected), f"wheel {path} differs from repo")
     for name in package:
-        _require(files[name] == (repo / backend["module-root"] / name).read_bytes(), f"wheel {name} differs from repo")
+        _require(_same_bytes(name, files[name], (repo / backend["module-root"] / name).read_bytes()),
+                 f"wheel {name} differs from repo")
 
 
 def _check_sdist(source, repo, config, stem):
@@ -484,9 +495,8 @@ def _check_sdist(source, repo, config, stem):
     missing = required - root_files.keys()
     _require(not missing, f"missing sdist files: {sorted(missing)}")
     for name in LEGAL:
-        _require(root_files[name] == (repo / name).read_bytes(), f"sdist {name} differs from repo")
-    _require(root_files[readme].replace(b"\r\n", b"\n") == (repo / readme).read_bytes().replace(b"\r\n", b"\n"),
-             f"sdist {readme} differs from repo")
+        _require(_same_bytes(name, root_files[name], (repo / name).read_bytes()), f"sdist {name} differs from repo")
+    _require(_same_bytes(readme, root_files[readme], (repo / readme).read_bytes()), f"sdist {readme} differs from repo")
     # uv_build can reformat the project file while preserving the original alongside it.
     repo_toml = (repo / "pyproject.toml").read_bytes().replace(b"\r\n", b"\n")
     sdist_toml = root_files["pyproject.toml"].replace(b"\r\n", b"\n")
@@ -499,7 +509,7 @@ def _check_sdist(source, repo, config, stem):
                  "sdist pyproject.toml differs semantically from repo")
     _require(set(core_files) == expected_core, "sdist core files differ from repo")
     for name, data in core_files.items():
-        _require(data == (repo / name).read_bytes(), f"sdist {name} differs from repo")
+        _require(_same_bytes(name, data, (repo / name).read_bytes()), f"sdist {name} differs from repo")
 
 
 def wheel_contents_and_reachability(archives, repo, config, reach_report=None):
@@ -639,9 +649,7 @@ def _run(argv, cwd, env, *, check=True):
 
 
 def _executable(tmp, name):
-    if os.name == "nt":
-        return tmp / "venv" / "Scripts" / (name + ".exe")
-    return tmp / "venv" / "bin" / name
+    return tmp / "venv" / ("Scripts" if os.name == "nt" else "bin") / (name + (".exe" if os.name == "nt" else ""))
 
 
 def _install(wheel, tmp, cwd, env):
@@ -746,16 +754,13 @@ def run_checks(repo_dir=REPO, dist_dir=None, uv=None, require_uv=False):
         # Never install an artifact that failed static checks.
         cwd = tmp / "empty"
         cwd.mkdir()
-        if all(item["ok"] for item in checks.values()):
-            smoke = _check(isolated_venv_smoke, archives.wheel, tmp, cwd, project["version"])
-        else:
-            smoke = {"ok": False, "skipped": "archive validation failed"}
+        smoke = (_check(isolated_venv_smoke, archives.wheel, tmp, cwd, project["version"])
+                 if all(item["ok"] for item in checks.values())
+                 else {"ok": False, "skipped": "archive validation failed"})
         checks["isolated_venv_smoke"] = smoke
-        if smoke["ok"]:
-            network = _check(zero_outbound_network, tmp, cwd, project["version"])
-        else:
-            network = {"ok": False, "skipped": "isolated environment unavailable"}
-        checks["zero_outbound_network"] = network
+        checks["zero_outbound_network"] = (
+            _check(zero_outbound_network, tmp, cwd, project["version"])
+            if smoke["ok"] else {"ok": False, "skipped": "isolated environment unavailable"})
         return {"ok": all(item["ok"] for item in checks.values()), "builder": archives.builder,
                 "version": project["version"], "checks": checks}
 
@@ -775,10 +780,8 @@ def main(argv=None):
         report = run_checks(args.repo, args.dist_dir, args.uv, args.require_uv)
     except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         message = f"{type(exc).__name__}: {exc}"
-        if args.as_json:
-            print(json.dumps({"ok": False, "error": message}))
-        else:
-            print(f"error: {message}", file=sys.stderr)
+        print(json.dumps({"ok": False, "error": message}) if args.as_json else f"error: {message}",
+              file=sys.stdout if args.as_json else sys.stderr)
         return 2
     if args.as_json:
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))

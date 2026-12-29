@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
 import json
 import os
 import re
@@ -220,6 +221,56 @@ class WheelReachabilityReport(NamedTuple):
         }
 
 
+_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)?")
+_BLANK_OR_COMMENT_RE = re.compile(rb"^[ \t\f]*(?:#|$)")
+_COOKIE_RE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _normal_encoding(name: str) -> str:
+    low = name[:12].lower().replace("_", "-")
+    if low == "utf-8" or low.startswith("utf-8-"):
+        return "utf-8"
+    if low in ("latin-1", "iso-8859-1", "iso-latin-1") or low.startswith(("latin-1-", "iso-8859-1-", "iso-latin-1-")):
+        return "iso-8859-1"
+    return name
+
+
+def _decode_source(raw: bytes) -> str:
+    if b"\x00" in raw:
+        raise ValueError("source code string cannot contain null bytes")
+    has_bom = raw.startswith(codecs.BOM_UTF8)
+    body = raw[len(codecs.BOM_UTF8):] if has_bom else raw
+    encoding = None
+    first_two = [
+        m.group(0).rstrip(b"\r\n")
+        for _, m in zip(range(2), (m for m in _LINE_RE.finditer(body) if m.group(0)))
+    ]
+    for idx, line in enumerate(first_two):
+        if match := _COOKIE_RE.match(line):
+            encoding = _normal_encoding(match.group(1).decode("ascii"))
+            break
+        if idx == 0 and not _BLANK_OR_COMMENT_RE.match(line):
+            break
+    if encoding is None:
+        encoding = "utf-8"
+    elif has_bom and encoding != "utf-8":
+        raise SyntaxError(f"encoding problem: {encoding} with BOM")
+    info = codecs.lookup(encoding)
+    if not getattr(info, "_is_text_encoding", True) or b"#abc\r\n".decode(encoding) != "#abc\r\n":
+        raise SyntaxError(f"encoding problem: {encoding}")
+    return body.decode(encoding)
+
+
+def _parse_source(raw: bytes, filename: str = "<unknown>") -> ast.Module:
+    tree = ast.parse(raw, filename=filename)
+    _decode_source(raw)
+    return tree
+
+
 def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS) -> WheelReachabilityReport:
     """Read pyproject.toml wheel-exclude and verify AST reachability of all shipped .py files."""
     repo_abs = os.path.abspath(repo_dir)
@@ -231,21 +282,21 @@ def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS)
     if not os.path.isdir(pkg_abs):
         raise FileNotFoundError(f"package directory not found: {pkg_abs}")
     core_lead, sources = core_abs.rstrip("/\\") + os.sep, {}
-    for base, dirs, files in os.walk(pkg_abs):
-        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+    for base, dirs, files in os.walk(pkg_abs, onerror=_raise_walk_error):
         rel_dir = base[len(core_lead):].replace(os.sep, "/")
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not is_excluded(f"{rel_dir}/{d}", patterns))
         for name in sorted(files):
             rel_path = f"{rel_dir}/{name}"
             if name.endswith(".py") and not is_excluded(rel_path, patterns):
-                with open(os.path.join(base, name), "r", encoding="utf-8", errors="replace", newline="") as fh:
+                with open(os.path.join(base, name), "rb") as fh:
                     sources[rel_path] = fh.read()
     path_info = {p: path_to_module(p) for p in sorted(sources)}
     mod_to_path = {mod: p for p, (mod, _) in path_info.items() if mod}
     trees, pkg_all, pkg_shadowed, unparseable = {}, {}, {}, []
-    for rel_path, text in sorted(sources.items()):
+    for rel_path, raw in sorted(sources.items()):
         try:
-            tree = ast.parse(text.replace("\r\n", "\n"), filename=rel_path)
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = _parse_source(raw, rel_path)
+        except (SyntaxError, UnicodeError, LookupError, ValueError, RecursionError, MemoryError):
             unparseable.append(rel_path)
             continue
         trees[rel_path] = tree

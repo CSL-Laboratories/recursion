@@ -28,60 +28,64 @@ def _reject(sink, code: str, detail: str) -> Never:
 
 # The BLAKE3 hash mode needs only the first eight output words.
 _IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_IV0, _IV1, _IV2, _IV3 = _IV[:4]
 _PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
 _MASK, _WORDS = 0xFFFFFFFF, struct.Struct("<8I")
-_START, _END, _PARENT, _ROOT = 1, 2, 4, 8
+_BLOCK_STRUCT, _U3Q_STRUCT = struct.Struct("<16I"), struct.Struct("<3Q")
+_U16, _U16_FROM, _PACK8, _U3Q = _BLOCK_STRUCT.unpack, _BLOCK_STRUCT.unpack_from, _WORDS.pack, _U3Q_STRUCT.unpack_from
+_START, _END, _PARENT, _ROOT, _ZERO64 = 1, 2, 4, 8, bytes(64)
 
 
-def _rotate(x: int, n: int) -> int: return (x >> n) | ((x << (32 - n)) & _MASK)
-
-
-def _mix(v, a, b, c, d, x, y):
-    for word, right_d, right_b in ((x, 16, 12), (y, 8, 7)):
-        v[a] = (v[a] + v[b] + word) & _MASK
-        v[d] = _rotate(v[d] ^ v[a], right_d)
-        v[c] = (v[c] + v[d]) & _MASK
-        v[b] = _rotate(v[b] ^ v[c], right_b)
+def _compress_words(cv, m, c_lo: int, c_hi: int, blen: int, flags: int):
+    v0, v1, v2, v3, v4, v5, v6, v7 = cv
+    v8, v9, v10, v11, v12, v13, v14, v15 = _IV0, _IV1, _IV2, _IV3, c_lo, c_hi, blen, flags
+    m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15 = m
+    for r in range(7):
+        v0 = (v0 + v4 + m0) & 0xFFFFFFFF; t = v12 ^ v0; v12 = (t >> 16) | ((t & 0xFFFF) << 16); v8 = (v8 + v12) & 0xFFFFFFFF; t = v4 ^ v8; v4 = (t >> 12) | ((t & 0xFFF) << 20); v0 = (v0 + v4 + m1) & 0xFFFFFFFF; t = v12 ^ v0; v12 = (t >> 8) | ((t & 0xFF) << 24); v8 = (v8 + v12) & 0xFFFFFFFF; t = v4 ^ v8; v4 = (t >> 7) | ((t & 0x7F) << 25)
+        v1 = (v1 + v5 + m2) & 0xFFFFFFFF; t = v13 ^ v1; v13 = (t >> 16) | ((t & 0xFFFF) << 16); v9 = (v9 + v13) & 0xFFFFFFFF; t = v5 ^ v9; v5 = (t >> 12) | ((t & 0xFFF) << 20); v1 = (v1 + v5 + m3) & 0xFFFFFFFF; t = v13 ^ v1; v13 = (t >> 8) | ((t & 0xFF) << 24); v9 = (v9 + v13) & 0xFFFFFFFF; t = v5 ^ v9; v5 = (t >> 7) | ((t & 0x7F) << 25)
+        v2 = (v2 + v6 + m4) & 0xFFFFFFFF; t = v14 ^ v2; v14 = (t >> 16) | ((t & 0xFFFF) << 16); v10 = (v10 + v14) & 0xFFFFFFFF; t = v6 ^ v10; v6 = (t >> 12) | ((t & 0xFFF) << 20); v2 = (v2 + v6 + m5) & 0xFFFFFFFF; t = v14 ^ v2; v14 = (t >> 8) | ((t & 0xFF) << 24); v10 = (v10 + v14) & 0xFFFFFFFF; t = v6 ^ v10; v6 = (t >> 7) | ((t & 0x7F) << 25)
+        v3 = (v3 + v7 + m6) & 0xFFFFFFFF; t = v15 ^ v3; v15 = (t >> 16) | ((t & 0xFFFF) << 16); v11 = (v11 + v15) & 0xFFFFFFFF; t = v7 ^ v11; v7 = (t >> 12) | ((t & 0xFFF) << 20); v3 = (v3 + v7 + m7) & 0xFFFFFFFF; t = v15 ^ v3; v15 = (t >> 8) | ((t & 0xFF) << 24); v11 = (v11 + v15) & 0xFFFFFFFF; t = v7 ^ v11; v7 = (t >> 7) | ((t & 0x7F) << 25)
+        v0 = (v0 + v5 + m8) & 0xFFFFFFFF; t = v15 ^ v0; v15 = (t >> 16) | ((t & 0xFFFF) << 16); v10 = (v10 + v15) & 0xFFFFFFFF; t = v5 ^ v10; v5 = (t >> 12) | ((t & 0xFFF) << 20); v0 = (v0 + v5 + m9) & 0xFFFFFFFF; t = v15 ^ v0; v15 = (t >> 8) | ((t & 0xFF) << 24); v10 = (v10 + v15) & 0xFFFFFFFF; t = v5 ^ v10; v5 = (t >> 7) | ((t & 0x7F) << 25)
+        v1 = (v1 + v6 + m10) & 0xFFFFFFFF; t = v12 ^ v1; v12 = (t >> 16) | ((t & 0xFFFF) << 16); v11 = (v11 + v12) & 0xFFFFFFFF; t = v6 ^ v11; v6 = (t >> 12) | ((t & 0xFFF) << 20); v1 = (v1 + v6 + m11) & 0xFFFFFFFF; t = v12 ^ v1; v12 = (t >> 8) | ((t & 0xFF) << 24); v11 = (v11 + v12) & 0xFFFFFFFF; t = v6 ^ v11; v6 = (t >> 7) | ((t & 0x7F) << 25)
+        v2 = (v2 + v7 + m12) & 0xFFFFFFFF; t = v13 ^ v2; v13 = (t >> 16) | ((t & 0xFFFF) << 16); v8 = (v8 + v13) & 0xFFFFFFFF; t = v7 ^ v8; v7 = (t >> 12) | ((t & 0xFFF) << 20); v2 = (v2 + v7 + m13) & 0xFFFFFFFF; t = v13 ^ v2; v13 = (t >> 8) | ((t & 0xFF) << 24); v8 = (v8 + v13) & 0xFFFFFFFF; t = v7 ^ v8; v7 = (t >> 7) | ((t & 0x7F) << 25)
+        v3 = (v3 + v4 + m14) & 0xFFFFFFFF; t = v14 ^ v3; v14 = (t >> 16) | ((t & 0xFFFF) << 16); v9 = (v9 + v14) & 0xFFFFFFFF; t = v4 ^ v9; v4 = (t >> 12) | ((t & 0xFFF) << 20); v3 = (v3 + v4 + m15) & 0xFFFFFFFF; t = v14 ^ v3; v14 = (t >> 8) | ((t & 0xFF) << 24); v9 = (v9 + v14) & 0xFFFFFFFF; t = v4 ^ v9; v4 = (t >> 7) | ((t & 0x7F) << 25)
+        if r < 6: m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15 = m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8
+    return (v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15)
 
 
 def _compress(cv, block: bytes, counter: int, flags: int):
-    v = [*cv, *_IV[:4], counter & _MASK, counter >> 32, len(block), flags]
-    m = struct.unpack("<16I", block.ljust(64, b"\0"))
-    for _ in range(7):
-        for i in range(4):
-            _mix(v, i, i + 4, i + 8, i + 12, m[2 * i], m[2 * i + 1])
-        for i in range(4):
-            _mix(v, i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12, m[2 * i + 8], m[2 * i + 9])
-        m = [m[i] for i in _PERM]
-    return tuple(v[i] ^ v[i + 8] for i in range(8))
+    return _compress_words(cv, _U16(block if len(block) == 64 else block.ljust(64, b"\0")), counter & _MASK, counter >> 32, len(block), flags)
 
 
-def _parent_cv(pair: bytes, root: bool) -> bytes: return _WORDS.pack(*_compress(_IV, pair, 0, _PARENT | (_ROOT if root else 0)))
+def _parent_cv(pair: bytes, root: bool) -> bytes: return _PACK8(*_compress_words(_IV, _U16(pair), 0, 0, 64, _PARENT | (_ROOT if root else 0)))
 
 
 def _split(size: int) -> int: return 1 << ((size - 1).bit_length() - 1)  # largest power of 2 < size
 
 
-def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None = None) -> bytes:
-    if len(data) > 1024:
-        cut = _split(len(data))
+def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytearray | None) -> bytes:
+    if size > 1024:
+        cut = 1 << ((size - 1).bit_length() - 1)
         # Reserve the parent's slot before descending to get pre-order pairs.
-        record = out is not None and len(data) > BAO_GROUP_BYTES
-        if record:
-            slot = len(out)
-            out.extend(bytes(64))
-        pair = (_subtree(data[:cut], counter, False, out)
-                + _subtree(data[cut:], counter + cut // 1024, False, out))
-        if record:
-            out[slot:slot + 64] = pair
-        return _parent_cv(pair, root)
-    cv = _IV
-    for pos in range(0, max(1, len(data)), 64):
-        flags = _START if pos == 0 else 0
-        if pos + 64 >= len(data):
-            flags |= _END | (_ROOT if root else 0)
-        cv = _compress(cv, bytes(data[pos:pos + 64]), counter, flags)
-    return _WORDS.pack(*cv)
+        record = out is not None and size > BAO_GROUP_BYTES
+        if record: slot = len(out); out.extend(_ZERO64)
+        pair = _subtree_span(buf, off, cut, counter, False, out) + _subtree_span(buf, off + cut, size - cut, counter + (cut >> 10), False, out)
+        if record: out[slot:slot + 64] = pair
+        return _PACK8(*_compress_words(_IV, _U16(pair), 0, 0, 64, _PARENT | (_ROOT if root else 0)))
+    cv, c_lo, c_hi = _IV, counter & _MASK, counter >> 32
+    full = (size - 1) & ~63 if size else 0
+    for pos in range(off, off + full, 64):
+        cv = _compress_words(cv, _U16_FROM(buf, pos), c_lo, c_hi, 64, _START if pos == off else 0)
+    tail_off, tail_len = off + full, size - full
+    words = _U16_FROM(buf, tail_off) if tail_len == 64 else _U16(bytes(buf[tail_off:off + size]).ljust(64, b"\0"))
+    cv = _compress_words(cv, words, c_lo, c_hi, tail_len, (_START if full == 0 else 0) | _END | (_ROOT if root else 0))
+    return _PACK8(*cv)
+
+
+def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None = None) -> bytes:
+    if type(data) is not bytes and not (isinstance(data, memoryview) and data.c_contiguous and data.itemsize == 1 and data.ndim == 1):
+        with memoryview(data) as view: data = view.tobytes()
+    return _subtree_span(data, 0, len(data), counter, root, out)
 
 
 _HASH_CACHE: tuple[object, ...] = ()
@@ -153,9 +157,12 @@ def check_outboard_ratio(payload_bytes: int, outboard_bytes: int, *, plane_b_sin
 
 def bao_chunk_group_cv(data: bytes, group_index: int = 0, *, is_root: bool = False) -> bytes:
     # Hash one group with its absolute file chunk counter.
-    if len(data) > BAO_GROUP_BYTES or not _u64(group_index) or group_index >= 1 << 50 or (is_root and group_index):
-        raise ValueError("invalid Bao group")
-    return _subtree(memoryview(data), group_index * (BAO_GROUP_BYTES // 1024), is_root)
+    if type(data) is bytes:
+        if len(data) > BAO_GROUP_BYTES or not _u64(group_index) or group_index >= 1 << 50 or (is_root and group_index): raise ValueError("invalid Bao group")
+        return _subtree(data, group_index * (BAO_GROUP_BYTES // 1024), is_root)
+    with memoryview(data) as view:
+        if view.nbytes > BAO_GROUP_BYTES or not _u64(group_index) or group_index >= 1 << 50 or (is_root and group_index): raise ValueError("invalid Bao group")
+        return _subtree(view, group_index * (BAO_GROUP_BYTES // 1024), is_root)
 
 
 class BaoOutboard(NamedTuple):
@@ -219,10 +226,10 @@ def bao_stream_verified(root: bytes, total_len: int, encoded: bytes, start: int,
     lo, hi = _bounds(root, total_len, start, end, plane_b_sink)
     if not isinstance(encoded, (bytes, bytearray)) or (start == end and encoded): reject("invalid encoding")
     if start == end: return
-    expected, cursor, group = {0: root}, 0, bytearray()
+    expected, cursor, group, is_bytes = {0: root}, 0, bytearray(), type(encoded) is bytes
     for pos, size, _, parent in _nodes(0, total_len, 0, lo, hi):
         width = 64 if parent else size
-        block = bytes(encoded[cursor:cursor + width])
+        block = encoded[cursor:cursor + width] if is_bytes else bytes(encoded[cursor:cursor + width])
         cursor += width
         if len(block) != width: reject("truncated Bao encoding")
         is_root = size == total_len
@@ -230,7 +237,7 @@ def bao_stream_verified(root: bytes, total_len: int, encoded: bytes, start: int,
             if _parent_cv(block, is_root) != expected.pop(pos): reject("parent pair mismatch")
             expected[pos], expected[pos + _split(size)] = block[:32], block[32:]
         else:
-            if _subtree(memoryview(block), pos // 1024, is_root) != expected.pop(pos): reject("chunk group mismatch")
+            if _subtree_span(block, 0, width, pos >> 10, is_root, None) != expected.pop(pos): reject("chunk group mismatch")
             group.extend(block[max(0, start - pos):end - pos])
             if (pos + size) % BAO_GROUP_BYTES == 0 or pos + size >= end:
                 yield bytes(group)
@@ -251,7 +258,7 @@ def iblt_cell_indices(key: bytes, symbol_count: int) -> tuple[int, ...]:
         raise MeshError(E_IBLT_DECODE_POISON, "invalid symbol count")
     digest = _blake3_hash(b"csl.iblt.map.v1\x00" + _key(key))
     indices, counter = [], 0
-    for word in struct.unpack_from("<3Q", digest)[:symbol_count]:
+    for word in _U3Q(digest)[:symbol_count]:
         index = word % symbol_count
         while index in indices:
             if counter == 0xFFFFFFFF:
@@ -270,7 +277,7 @@ class IbltCell:
     hash_xor: int = 0
 
     def add(self, count: int, key: bytes, checksum: int) -> IbltCell:
-        return IbltCell(self.count + count, bytes(a ^ b for a, b in zip(self.key_xor, key)), self.hash_xor ^ checksum)
+        return IbltCell(self.count + count, (int.from_bytes(_key(self.key_xor), "little") ^ int.from_bytes(_key(key), "little")).to_bytes(32, "little"), self.hash_xor ^ checksum)
 
 
 @dataclass(frozen=True)
@@ -299,14 +306,20 @@ def _bounded_sketch(fn):
 def iblt_encode(keys: Sequence[bytes], symbol_count: int = 24, *, plane_b_sink=None) -> IbltSketch:
     if not _u64(symbol_count) or not IBLT_HASH_COUNT <= symbol_count <= MAX_IBLT_SYMBOLS:
         _reject(plane_b_sink, E_IBLT_DECODE_POISON, "invalid symbol count")
-    cells, seen = [IbltCell()] * symbol_count, set()
+    seen, touched = set(), {}
     for key in keys:
         if _key(key, plane_b_sink) in seen:
             _reject(plane_b_sink, E_IBLT_DECODE_POISON, "invalid or repeated inventory key")
         seen.add(key)
-        checksum = iblt_key_checksum(key)
+        checksum, key_int = iblt_key_checksum(key), int.from_bytes(key, "little")
         for index in iblt_cell_indices(key, symbol_count):
-            cells[index] = cells[index].add(1, key, checksum)
+            acc = touched.get(index)
+            if acc is None: touched[index] = [1, key_int, checksum]
+            else: acc[0] += 1; acc[1] ^= key_int; acc[2] ^= checksum
+    if not touched: return IbltSketch((IbltCell(),) * symbol_count)
+    cells = [IbltCell()] * symbol_count
+    for index, (c, kx, hx) in touched.items():
+        cells[index] = IbltCell(c, kx.to_bytes(32, "little"), hx)
     return IbltSketch(tuple(cells))
 
 
@@ -329,34 +342,31 @@ def iblt_decode(local_sketch: IbltSketch, peer_sketch: IbltSketch, *, plane_b_si
                     or not _u64(cell.hash_xor)):
                 poison("malformed cell")
     count = local_sketch.symbol_count
-    if count != peer_sketch.symbol_count:
-        poison("incompatible sketches")
-    cells = [a.add(-b.count, b.key_xor, b.hash_xor)
-             for a, b in zip(local_sketch.cells, peer_sketch.cells)]
-    if any(not _i64(cell.count) for cell in cells):
-        poison("cell count overflow")
-    pending = deque(i for i, cell in enumerate(cells) if abs(cell.count) == 1)
+    if count != peer_sketch.symbol_count: poison("incompatible sketches")
+    counts = [a.count - b.count for a, b in zip(local_sketch.cells, peer_sketch.cells)]
+    if any(not _i64(c) for c in counts): poison("cell count overflow")
+    key_xors = [int.from_bytes(a.key_xor, "little") ^ int.from_bytes(b.key_xor, "little")
+                for a, b in zip(local_sketch.cells, peer_sketch.cells)]
+    hash_xors = [a.hash_xor ^ b.hash_xor for a, b in zip(local_sketch.cells, peer_sketch.cells)]
+    pending = deque(i for i, c in enumerate(counts) if c == 1 or c == -1)
     seen, local_only, peer_only = set(), [], []
     while pending:
         index = pending.popleft()
-        cell = cells[index]
+        c = counts[index]
         # A net count of one can hide several keys until other slots peel.
-        if abs(cell.count) != 1 or cell.key_xor == _ZERO or iblt_key_checksum(cell.key_xor) != cell.hash_xor:
-            continue
-        key = cell.key_xor
+        if (c != 1 and c != -1) or not (kx := key_xors[index]): continue
+        key, hx = kx.to_bytes(32, "little"), hash_xors[index]
+        if iblt_key_checksum(key) != hx: continue
         indices = iblt_cell_indices(key, count)
-        if index not in indices or key in seen or len(seen) >= count:
-            poison("misplaced or duplicate key")
+        if index not in indices or key in seen or len(seen) >= count: poison("misplaced or duplicate key")
         seen.add(key)
-        (local_only if cell.count > 0 else peer_only).append(key)
+        (local_only if c > 0 else peer_only).append(key)
         for i in indices:
-            cells[i] = cells[i].add(-cell.count, key, cell.hash_xor)
-            if not _i64(cells[i].count):
-                poison("cell count overflow")
-            if abs(cells[i].count) == 1:
-                pending.append(i)
-    if any(cell != IbltCell() for cell in cells):
-        poison("nonzero residual")
+            nc = counts[i] - c
+            if not _i64(nc): poison("cell count overflow")
+            counts[i] = nc; key_xors[i] ^= kx; hash_xors[i] ^= hx
+            if nc == 1 or nc == -1: pending.append(i)
+    if any(counts) or any(key_xors) or any(hash_xors): poison("nonzero residual")
     return IbltDiff(tuple(sorted(local_only)), tuple(sorted(peer_only)))
 
 

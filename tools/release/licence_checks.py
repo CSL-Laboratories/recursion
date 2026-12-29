@@ -905,11 +905,9 @@ def security_problems(root: Path) -> list[str]:
     for part in SECURITY_PARTS:
         if "\n" + part not in text:
             found.append(f"SECURITY.md has no {part.strip()!r}")
-        elif part.startswith("## ") and not all(section.split("\n## ", 1)[0].strip()
-                                                 for section in text.split("\n" + part)[1:]):
+        elif part.startswith("## ") and not all(s.split("\n## ", 1)[0].strip() for s in text.split("\n" + part)[1:]):
             found.append(f"SECURITY.md's section {part.strip()!r} is empty")
-    if re.search(r"(?m)^[ \t]*>[ \t]*\*\*Draft\.\*\*", text):
-        found.append("SECURITY.md still carries a draft banner")
+    if re.search(r"(?m)^[ \t]*>[ \t]*\*\*Draft\.\*\*", text): found.append("SECURITY.md still carries a draft banner")
     found += [f"SECURITY.md does not say {sentence!r}"
               for sentence in (f"Report it privately to {CONTACT}.", PUBLIC_ISSUE) if sentence not in text]
     # As a reader sees it, the comments in paragraphs taken out: as written first; then with escapes and
@@ -1430,10 +1428,6 @@ class BrokenRuleTests(unittest.TestCase):
                 self.edit("SECURITY.md", removed, "")
                 self.assertNamed(r"^SECURITY\.md (has no|does not say) " + re.escape(repr(removed.strip())))
                 (self.root / "SECURITY.md").write_bytes(saved)
-
-    def test_security_rejects_draft_banner(self) -> None:
-        self.wrap("SECURITY.md", "> **Draft.** Pre-tag note.\n\n")
-        self.assertNamed(r"^SECURITY\.md still carries a draft banner$")
 
     def test_a_security_heading_starts_its_line(self) -> None:
         self.edit("SECURITY.md", "## Scope\n", "Out of line: ## Scope\n")

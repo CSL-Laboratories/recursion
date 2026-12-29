@@ -1,10 +1,7 @@
-# control: control API, CLI and Control MCP descriptors with truthful Stop (CSL-798)
+# control: control API, CLI and Control MCP descriptors with truthful Stop
 
-Candidate code for build item 8. Spec: PRODUCT.md at csl-research `055cc7a5c793b7135e5d0565dc4198cf96230531`
-(SHA-256 `e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`, receipt pointer CSLR-D-011; first written
-against `398cd812`, whose 3.4 S6, 11.3, 11.8 and O41 text 055cc7a5 keeps): 3.4 S6 (Stop), 11.3 (#916
-procedure), 11.8 (control API), O41 (Codex control-tool posture, decided Nov 7 "All picks"; Q48 is
-recorded on F60, CSL-762).
+Control API, CLI client, Control MCP tool descriptors, and read-only operator inspection
+surfaces for managing supervised runs and truthful Stop confirmation.
 
 ## What it is
 
@@ -12,7 +9,7 @@ recorded on F60, CSL-762).
   `run.stop`, each answering with a typed code. The CLI, GUI and Control MCP all use the
   daemon's Stop path.
 - Stop: the first `run.stop` asks the injected cleanup layer (`KillTree`, a cgroup v2 + pidfd
-  abstraction running the #916 procedure) to stop the run's tree, then to confirm. Both an empty
+  cleanup abstraction) to stop the run's tree, then to confirm. Both an empty
   cgroup and its verified removal after the empty walk can attest `stopped`. A populated cgroup,
   a confirm timeout, an unknown answer or a cleanup error returns `pending` with the reason.
   A repeat stop on a stopped
@@ -21,7 +18,7 @@ recorded on F60, CSL-762).
   `client_key` dedupes retries per tenant and is bound to that start's engine and prompt digest; reusing
   it for a different request is `request_invalid` / `client_key_reused`. The key and digest are stored in
   the run record (`start_key`) and found through `RunRegistry.find_start`, so a durable registry keeps
-  dedupe across a daemon restart (11.3, B-17).
+  dedupe across a daemon restart.
 - Launch intent first: `run.start` picks the run id, writes the record as `starting` (with its
   `start_key`) and only then calls the injected starter with that `run_id`. If that first write fails,
   nothing is launched (`registry_unavailable`). If the write after launch fails, the answer is
@@ -34,8 +31,8 @@ recorded on F60, CSL-762).
   that raised is relaunched under the same run id (unless a Stop was asked for it, which answers
   `start_failed` / `stop_requested`), and a `starting` record with no known cgroup (the starter handed
   back none, or a daemon restart lost the in-memory cgroup) answers `start_unconfirmed`. Reconciling such
-  a record against the host after a restart (the startup sweep) belongs to the durable-registry item,
-  CSL-738.
+  a record against the host after a restart (the startup sweep) belongs to the daemon's durable registry
+  (`core/recursion_core/daemon/`).
 - Registry errors never escape `ControlAPI.call`: a read, a stop lookup or the launch-intent write that
   fails answers `registry_unavailable`. Once the cleanup layer has answered, Stop returns `stopped` or
   `pending` even if writing that back fails, with `"recorded": false`; the next stop then sees the old
@@ -51,7 +48,7 @@ recorded on F60, CSL-762).
   over it. A failed start whose record cannot be re-read writes nothing, so it never erases a Stop
   intent recorded during the launch.
 - Stop decisions and launch records are serialised per run, not API-wide, so one hung cleanup never
-  queues another run's Stop (11.3, D2-55 / B-19), and a launch never overwrites a Stop that landed
+  queues another run's Stop, and a launch never overwrites a Stop that landed
   during it.
 - Starts are serialised only per `(tenant, client_key)`, so a slow or hung starter delays only a retry
   of that same start; a start without a key, or with another tenant or key, never waits on it. That
@@ -61,10 +58,10 @@ recorded on F60, CSL-762).
   `run.start`, keyed or not, and nothing is launched. The prompt digest is SHA-256 of the UTF-8 bytes.
 - **Unscoped (open decision).** `ControlAPI.call` takes no caller identity. `run.list` and `run.status`
   return every tenant's records, and `run.stop` stops any run by id, whoever asks. Tenant is only a
-  namespace for `client_key`, not an access boundary. Caller scopes (11.8 / D3) are not built here.
+  namespace for `client_key`, not an access boundary. Caller scopes are not enforced here yet.
 - Reads (`run.status`, `run.list`) return copies, change no state and never call the cleanup layer.
-- **`run.list` paging (ADV1-5).** Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 3.6 (the TUI is a
-  client of the same control API as the CLI and GUI, and anything the TUI can do the CLI can do).
+- **`run.list` paging.** The TUI is a
+  client of the same control API as the CLI and GUI, and anything the TUI can do the CLI can do.
   Records are never pruned, so a full list can outgrow the socket's 1 MiB frame (about 1075 runs).
   `run.list` takes two optional params, both additive:
 
@@ -101,11 +98,12 @@ recorded on F60, CSL-762).
   not under a thread id. One `acquire` sorts its keys, and a start key sorts before a run key, so a start
   and a stop cannot deadlock by taking those locks in opposite orders. A key is deleted once nobody holds
   it.
-  The durable registry (B8, B9) and the real cgroup/pidfd cleanup (B6) are other build items.
+  The durable registry and real cgroup/pidfd cleanup live in `core/recursion_core/daemon/` and
+  `core/recursion_core/cgroup_leaf/`.
 - `cli.py`: `recursion-control list | status RUN | stop RUN | start --tenant TENANT --engine ENGINE --prompt PROMPT [--client-key KEY]`.
   These commands print a JSON answer and exit 0 (ok, started, stopped),
   3 (pending), 4 (run_unknown), 1 (other error) or 2 (usage). It imports no `os`, `signal` or
-  `subprocess`. `recursion-control conditions` (CSL-799) reads `run.list` and prints the conditions it
+  `subprocess`. `recursion-control conditions` reads `run.list` and prints the conditions it
   exposes with the TUI's labels and words (`{"code": ..., "conditions": [{"label", "text"}]}`); the TUI
   has the same command, and no control API method was added. `list` and `conditions` read every
   `run.list` page (`list_all_runs`) and print one joined answer; a list that fits one page prints as
@@ -122,8 +120,7 @@ recorded on F60, CSL-762).
   | `recursion_run_stop` | false | true | true | false |
   | `recursion_run_start` | false | false | false | true |
 
-  Stop carries `destructiveHint: true` per 055cc7a5 O41; the older CSL-762/F60 handoff wording
-  (`destructiveHint: false` on start and stop) is superseded.
+  Stop carries `destructiveHint: true` because stopping a run terminates its supervised process tree.
 - `codex_config.py`: `codex_operator_snippet(server_id, command, args)` writes the operator's Codex TOML,
   setting `approval_mode = "approve"` under `mcp_servers.<id>.tools.recursion_run_stop`, so stop does not
   prompt where that setting is in place. `strict_auto_review` or a managed approval requirement can still
@@ -192,7 +189,7 @@ No host composes or starts this server yet; that belongs to the daemon adapter b
 
 `credentials.py` and `scopes.py` are the control API's caller scopes (`read`, `run`, `approve`,
 `manage`, the method table's scope column). Nothing in the daemon calls them yet: the authorizer is
-registered into seam S5 (`control/hooks.py`, lane SPINE) by a later pull request, after the seams land.
+staged for registration into `control/hooks.py` in a later milestone.
 
 - **Credentials.** Each principal kind has a ceiling: `owner` and `internal` hold all four and are never
   tokens; `device` (the page and paired devices) never holds `manage`; `plugin`, `session` and `agent`
@@ -208,8 +205,8 @@ registered into seam S5 (`control/hooks.py`, lane SPINE) by a later pull request
   to an `emit` callback without the token or its digest, a revocation once it is durable. Failed token
   checks are limited per peer (`FailedAuthLimit`) and logged without the token. Every refusal is
   `scope_refused`.
-- **Token principals.** A principal made from a verified token names its grant (`grant`, a field this
-  lane asks SPINE to add to `Principal`) and holds only that grant's live scopes (`grant_scopes`); a
+- **Token principals.** A principal made from a verified token names its grant (`grant` on
+  `Principal`) and holds only that grant's live scopes (`grant_scopes`); a
   device, session or agent principal without one holds nothing, and a principal whose `grant` cannot be
   read holds nothing at all. A plugin the host attributes by identity
   holds the union of its identity's live grants (`held`).

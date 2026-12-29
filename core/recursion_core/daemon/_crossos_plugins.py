@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import collections, hashlib, json, os, sqlite3, stat, sys, threading
+import hashlib, json, os, sqlite3, stat, sys, threading
 import importlib.machinery
 import importlib.util
 from collections.abc import Mapping, Sequence
@@ -11,6 +11,7 @@ from pathlib import Path
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.daemon._local_endpoint import is_native_win32
+from recursion_core.daemon._plugin_pool import _Win32PluginPool, _get_win32_pool
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -47,88 +48,6 @@ _MAX_SIGNATURE_BYTES = 4096
 _INSTALL_CACHE_LOCK = threading.Lock()
 _INSTALL_CACHE: dict[tuple[bytes, str], dict[str, Any]] = {}
 _INSTALL_CACHE_MAX = 8
-_WIN32_POOL_LOCK = threading.Lock()
-_WIN32_POOL: _Win32PluginPool | None = None
-
-class _Win32PluginPool:
-    """Zero-overhead Semaphore-woken warm daemon pool eliminating Future overhead on 3.14t."""
-
-    def __init__(self, *, max_workers: int = 4, idle_timeout_s: float = 30.0) -> None:
-        self._max_workers = max_workers
-        self._idle_timeout_s = idle_timeout_s
-        self._lock = threading.Lock()
-        self._idle: list[list[Any]] = []
-        self._queue: collections.deque[tuple[Any, ...]] = collections.deque()
-        self._workers = 0
-
-    def submit(
-        self, fn: Any, args: tuple[Any, ...], results: list[Any], errors: list[BaseException | None],
-        idx: int, done: threading.Semaphore,
-    ) -> None:
-        task = (fn, args, results, errors, idx, done)
-        with self._lock:
-            if self._idle:
-                slot = self._idle.pop()
-                slot[1] = task
-                slot[0].release()
-                return
-            if self._workers >= self._max_workers:
-                self._queue.append(task)
-                return
-            self._workers += 1
-        try:
-            threading.Thread(target=self._run, args=(task,), name="csl-win32-plug", daemon=True).start()
-        except BaseException:
-            with self._lock:
-                self._workers -= 1
-            raise
-
-    def _run(self, first_task: tuple[Any, ...]) -> None:
-        task: tuple[Any, ...] | None = first_task
-        slot: list[Any] = [threading.Semaphore(0), None]
-        try:
-            while task is not None:
-                fn, args, results, errors, idx, done = task
-                task = None
-                try:
-                    results[idx] = fn(*args)
-                except BaseException as exc:  # noqa: BLE001
-                    errors[idx] = exc
-                finally:
-                    done.release()
-                with self._lock:
-                    if self._queue:
-                        task = self._queue.popleft()
-                        continue
-                    slot[1] = None
-                    self._idle.append(slot)
-                acquired = slot[0].acquire(timeout=self._idle_timeout_s)
-                with self._lock:
-                    if slot[1] is not None:
-                        task = slot[1]
-                        slot[1] = None
-                        if not acquired:
-                            slot[0].acquire(blocking=False)
-                        continue
-                    if slot in self._idle:
-                        self._idle.remove(slot)
-                    self._workers -= 1
-                    return
-        except BaseException:
-            with self._lock:
-                self._workers -= 1
-            raise
-
-def _get_win32_pool() -> _Win32PluginPool:
-    global _WIN32_POOL
-    pool = _WIN32_POOL
-    if pool is None:
-        with _WIN32_POOL_LOCK:
-            pool = _WIN32_POOL
-            if pool is None:
-                pool = _Win32PluginPool(max_workers=min(4, max(2, os.cpu_count() or 2)), idle_timeout_s=30.0)
-                _WIN32_POOL = pool
-    return pool
 
 def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) -> Path:
     """Resolve the installed plugin config directory matching ``plugin_security._entrypoints._config_dir``."""
@@ -638,17 +557,16 @@ def _load_plugins_win32(
             n_tail = len(tail)
             results: list[Any] = [None] * n_tail
             errors: list[BaseException | None] = [None] * n_tail
-            done = threading.Semaphore(0)
-            submitted = 0
+            dones = [threading.Semaphore(0) for _ in range(n_tail)]
+            accepted = [False] * n_tail
             first_exc: BaseException | None = None
             try:
                 for idx, (dir_name, pkg_dir) in enumerate(tail):
                     pool.submit(
                         _win32_prepare_one_plugin,
                         (real, root_h, dir_name, pkg_dir, sid, allowed_owners, vol_serial, loader, labels),
-                        results, errors, idx, done,
+                        results, errors, idx, dones[idx], accepted=accepted,
                     )
-                    submitted += 1
                 try:
                     prepared.append(_win32_prepare_one_plugin(
                         real, root_h, candidate_dirs[0][0], candidate_dirs[0][1],
@@ -657,8 +575,9 @@ def _load_plugins_win32(
                 except BaseException as exc:
                     first_exc = exc
             finally:
-                for _ in range(submitted):
-                    done.acquire()
+                for idx in range(n_tail):
+                    if accepted[idx]:
+                        dones[idx].acquire()
             for idx in range(n_tail):
                 if errors[idx] is not None:
                     if first_exc is None:

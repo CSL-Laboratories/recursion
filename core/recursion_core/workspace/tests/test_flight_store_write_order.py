@@ -328,21 +328,16 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
 
     def test_case_insensitive_and_samefile_overwrite_protects_published_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
             budget = 4096
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=budget)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), budget)
 
             self.assertEqual(store.write_bundle("a", _payload(1, 1800), recorded_seq=1), (True, "ok", 0))
             self.assertEqual(store.write_bundle("b", _payload(2, 1800), recorded_seq=2), (True, "ok", 0))
             assert store.bundles_dir is not None
 
-            a_path = store.bundles_dir / "a.json"
-            upper_path = store.bundles_dir / "A.json"
+            a_path, upper_path = store.bundles_dir / "a.json", store.bundles_dir / "A.json"
             is_case_insensitive_fs = upper_path.exists() and os.path.samefile(a_path, upper_path)
-            new_blob = _payload(3, 2600)
-            evicted_cb: list[str] = []
+            new_blob, evicted_cb = _payload(3, 2600), []
             # Under simulated Windows (os.name == "nt" on posixpath), mirror ntpath.normcase folding
             # across both real case-insensitive disks (e.g. macOS APFS) and the POSIX shim path.
             need_nt_norm = os.name == "nt" and os.path.normcase("A") != os.path.normcase("a")
@@ -354,60 +349,34 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
                 if is_case_insensitive_fs:
                     ok, reason, ev = store.write_bundle("A", new_blob, recorded_seq=3, on_evict=evicted_cb.append)
                     self.assertTrue(ok, reason)
-                    self.assertEqual(ev, 1)
-                    self.assertEqual(evicted_cb, ["b"])
-                    self.assertTrue(upper_path.is_file())
-                    self.assertEqual(upper_path.read_bytes(), new_blob)
+                    self.assertEqual((ev, evicted_cb), (1, ["b"]))
+                    self.assertTrue(upper_path.is_file() and upper_path.read_bytes() == new_blob)
                     self.assertFalse((store.bundles_dir / "b.json").exists())
-                    self.assertIn("A", store._index)
-                    self.assertNotIn("a", store._index)
-                    tracked_before = store._tracked_bytes
-                    disk_after = store.total_flight_bytes()
-                    self.assertEqual(tracked_before, disk_after)
-                    self.assertLessEqual(disk_after, budget)
+                    self.assertTrue("A" in store._index and "a" not in store._index)
+                    self._assert_tracked_exact(store, budget)
                 else:
-                    orig_replace = os.replace
-                    orig_lstat = os.lstat
+                    orig_replace, orig_lstat = os.replace, os.lstat
 
                     def ci_lstat(path, *args, **kwargs):
-                        if Path(path) == upper_path:
-                            return orig_lstat(a_path, *args, **kwargs)
-                        return orig_lstat(path, *args, **kwargs)
+                        return orig_lstat(a_path if Path(path) == upper_path else path, *args, **kwargs)
 
                     def ci_replace(src, dst):
-                        if Path(dst) == upper_path:
-                            return orig_replace(src, a_path)
-                        return orig_replace(src, dst)
+                        return orig_replace(src, a_path if Path(dst) == upper_path else dst)
 
-                    with (
-                        mock.patch.object(os, "lstat", side_effect=ci_lstat),
-                        mock.patch.object(os, "replace", side_effect=ci_replace),
-                    ):
+                    with mock.patch.object(os, "lstat", side_effect=ci_lstat), mock.patch.object(os, "replace", side_effect=ci_replace):
                         ok, reason, ev = store.write_bundle("A", new_blob, recorded_seq=3, on_evict=evicted_cb.append)
                     self.assertTrue(ok, reason)
-                    self.assertEqual(ev, 1)
-                    self.assertEqual(evicted_cb, ["b"])
-                    self.assertTrue(a_path.is_file())
-                    self.assertEqual(a_path.read_bytes(), new_blob)
+                    self.assertEqual((ev, evicted_cb), (1, ["b"]))
+                    self.assertTrue(a_path.is_file() and a_path.read_bytes() == new_blob)
                     self.assertFalse((store.bundles_dir / "b.json").exists())
-                    self.assertIn("A", store._index)
-                    self.assertNotIn("a", store._index)
-                    tracked_before = store._tracked_bytes
-                    disk_after = store.total_flight_bytes()
-                    self.assertEqual(tracked_before, disk_after)
-                    self.assertLessEqual(disk_after, budget)
-                    # Also verify normcase alias guard directly on POSIX.
+                    self.assertTrue("A" in store._index and "a" not in store._index)
+                    self._assert_tracked_exact(store, budget)
                     with mock.patch.object(os.path, "normcase", side_effect=str.lower):
-                        self.assertTrue(
-                            flight_store._same_bundle_path(a_path, None, upper_path, orig_lstat(a_path)),
-                        )
+                        self.assertTrue(flight_store._same_bundle_path(a_path, None, upper_path, orig_lstat(a_path)))
 
     def test_candidate_stat_failure_fails_closed_without_mutating_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=4096)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), 4096)
 
             self.assertEqual(store.write_bundle("b-001", _payload(1, 1800), recorded_seq=1), (True, "ok", 0))
             self.assertEqual(store.write_bundle("b-002", _payload(2, 1800), recorded_seq=2), (True, "ok", 0))
@@ -458,11 +427,8 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
 
     def test_reconciled_external_shrinkage_never_double_counts_delta(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
             budget = 4096
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=budget)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), budget)
 
             self.assertEqual(store.write_bundle("b-001", _payload(1, 1800), recorded_seq=1), (True, "ok", 0))
             self.assertEqual(store.write_bundle("b-002", _payload(2, 1800), recorded_seq=2), (True, "ok", 0))
@@ -478,23 +444,15 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
             ok, reason, ev = store.write_bundle("b-003", _payload(3, 1800), recorded_seq=3)
             self.assertTrue(ok, reason)
             self.assertEqual(ev, 1)
-            tracked_before = store._tracked_bytes
-            disk_after = store.total_flight_bytes()
-            self.assertEqual(tracked_before, disk_after)
-            self.assertLessEqual(disk_after, budget)
+            self._assert_tracked_exact(store, budget)
 
     def test_external_in_place_growth_detected_even_when_dir_sig_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
             budget = 4096
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=budget)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), budget)
 
             for idx in range(1, 4):
-                ok, reason, ev = store.write_bundle(f"g-{idx:03d}", _payload(idx, 1000), recorded_seq=idx)
-                self.assertTrue(ok, reason)
-                self.assertEqual(ev, 0)
+                self.assertEqual(store.write_bundle(f"g-{idx:03d}", _payload(idx, 1000), recorded_seq=idx), (True, "ok", 0))
             assert store.bundles_dir is not None
 
             # Append +800 bytes in-place to g-001 while holding parent directory signature constant.
@@ -506,10 +464,7 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
                 ok, reason, ev = store.write_bundle("g-004", _payload(4, 500), recorded_seq=4)
             self.assertTrue(ok, reason)
             self.assertGreaterEqual(ev, 1)
-            tracked_before = store._tracked_bytes
-            disk_after = store.total_flight_bytes()
-            self.assertEqual(tracked_before, disk_after)
-            self.assertLessEqual(disk_after, budget)
+            self._assert_tracked_exact(store, budget)
 
             # Also verify growth on the 65th indexed file (beyond 64 entries) is caught before admission.
             s65 = self._make_store(Path(tmp) / "ring65", 4096, key=False)
@@ -525,6 +480,42 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
             self.assertTrue(ok_add, r_add)
             self.assertGreaterEqual(ev_add, 1)
             self._assert_tracked_exact(s65, 4096)
+
+            # Non-bundle regular file in bundles/ growing in place with frozen dir sig must trigger eviction.
+            other_store = self._make_store(Path(tmp) / "other_growth", 4096)
+            for idx in range(1, 4):
+                self.assertEqual(other_store.write_bundle(f"o-{idx:03d}", _payload(idx, 500), recorded_seq=idx), (True, "ok", 0))
+            assert other_store.bundles_dir is not None
+            other_file = other_store.bundles_dir / "other.dat"
+            other_file.write_bytes(b"0" * 10)
+            other_store.total_flight_bytes()
+            self.assertEqual(other_store._other_bundle_files, {"other.dat": 10})
+            self.assertEqual(other_store.write_bundle("o-004", _payload(4, 500), recorded_seq=4), (True, "ok", 0))
+            self.assertGreaterEqual(other_store._reconcile_stride, 3)
+            frozen_other = other_store._bundles_dir_sig
+            with open(other_file, "ab") as fh:
+                fh.write(b"Y" * 2190)
+            with mock.patch.object(flight_store, "_dir_stat_sig", return_value=frozen_other):
+                ok_o, r_o, ev_o = other_store.write_bundle("o-005", _payload(5, 500), recorded_seq=5)
+            self.assertTrue(ok_o, r_o)
+            self.assertGreaterEqual(ev_o, 1)
+            self.assertEqual(other_store._other_bundle_files, {"other.dat": 2200})
+            self._assert_tracked_exact(other_store, 4096)
+
+            # EACCES when verifying a tracked non-bundle file fails closed and resets accounting.
+            real_lstat = os.lstat
+
+            def deny_other_lstat(path, *args, **kwargs):
+                if os.path.basename(os.fspath(path)) == "other.dat":
+                    raise OSError(errno.EACCES, "other stat denied")
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(flight_store, "_dir_stat_sig", return_value=other_store._bundles_dir_sig), \
+                    mock.patch.object(os, "lstat", side_effect=deny_other_lstat), \
+                    self.assertRaises(OSError) as oerr:
+                other_store.write_bundle("o-006", _payload(6, 500), recorded_seq=6)
+            self.assertEqual(oerr.exception.errno, errno.EACCES)
+            self.assertIsNone(other_store._tracked_bytes)
 
     def test_throwing_on_evict_callback_still_delivers_all_notifications(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -557,9 +548,7 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
     def test_scan_and_stat_errors_fail_closed_and_never_return_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=8192)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(state_dir, 8192)
             self.assertTrue(store.write_bundle("k-001", _payload(1, 2000), recorded_seq=1)[0])
             self.assertTrue(store.write_bundle("k-002", _payload(2, 2000), recorded_seq=2)[0])
             assert store.bundles_dir is not None and store.flight_dir is not None
@@ -645,10 +634,7 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
 
     def test_indexed_writes_use_bounded_doubling_reconciliation_not_quadratic_rescans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=512_000)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), 512_000)
             store.seed_from_disk()
             assert store.bundles_dir is not None
 
@@ -743,11 +729,8 @@ class FlightStoreWriteOrderDurabilityTests(unittest.TestCase):
 
     def test_concurrent_ring_writes_and_evictions_preserve_budget_and_accounting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
             budget = 12_000
-            store = flight_store.FlightBundleStore(state_dir, budget_bytes=budget)
-            self.addCleanup(store.close)
-            store.get_or_create_hmac_key()
+            store = self._make_store(Path(tmp), budget)
             store.seed_from_disk()
 
             workers = 8

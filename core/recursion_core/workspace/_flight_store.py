@@ -103,6 +103,7 @@ class FlightBundleStore:
         self._seq_marker_names: set[str] = set()
         # bundle_id -> (gen, recorded_seq | None, mtime_ns, size_bytes, ino)
         self._index: dict[str, tuple[int, int | None, int, int, int]] = {}
+        self._other_bundle_files: dict[str, int] = {}
         self._summary_cache = BoundedSummaryCache(resolved_summary_cap)
         self._tracked_bytes: int | None = None
         self._bundles_bytes: int | None = None
@@ -391,6 +392,7 @@ class FlightBundleStore:
     def _reset_accounting_locked(self) -> None:
         self._tracked_bytes = self._bundles_bytes = None
         self._bundles_dir_sig = None
+        self._other_bundle_files.clear()
 
     def _sync_index_with_scan_locked(self, seen: dict[str, tuple[int, int, int]]) -> None:
         if not self._indexed: return
@@ -412,18 +414,22 @@ class FlightBundleStore:
             try:
                 if not _dirs_verified and not self._dir_present(self._flight_dir):
                     self._sync_index_with_scan_locked({})
+                    self._other_bundle_files.clear()
                     self._flight_bytes = self._bundles_bytes = self._tracked_bytes = self._writes_since_reconcile = 0
                     self._reconcile_stride, self._bundles_dir_sig = 1, None
                     return 0
                 flight_bytes = self._scan_flight_meta(self._flight_dir, strict=True)[0]
-                bundles_bytes, seen, is_nt = 0, {}, os.name == "nt"
+                bundles_bytes, seen, others, is_nt = 0, {}, {}, os.name == "nt"
                 if self._bundles_dir is not None and (_dirs_verified or self._dir_present(self._bundles_dir)):
                     for entry, info in self._iter_regular_entries(self._bundles_dir, strict=True):
                         sz = max(0, int(info.st_size))
                         bundles_bytes += sz
                         if (valid := _valid_bundle_name(entry.name)) is not None:
                             seen[valid] = (int(info.st_mtime_ns), sz, 0 if is_nt else int(info.st_ino))
+                        else:
+                            others[entry.name] = sz
                 self._sync_index_with_scan_locked(seen)
+                self._other_bundle_files = others
             except OSError:
                 self._reset_accounting_locked()
                 raise
@@ -434,10 +440,13 @@ class FlightBundleStore:
             return total
 
     def _verify_index_locked(self) -> bool:
-        if self._bundles_dir is None or not self._index: return False
+        if self._bundles_dir is None or not (self._index or self._other_bundle_files): return False
         for bid, row in self._index.items():
             info, is_reg = self._lstat_reg_strict(self._bundles_dir / f"{bid}.json")
             if not is_reg or info is None or max(0, int(info.st_size)) != row[3]: return True
+        for fname, expected_sz in self._other_bundle_files.items():
+            info, is_reg = self._lstat_reg_strict(self._bundles_dir / fname)
+            if not is_reg or info is None or max(0, int(info.st_size)) != expected_sz: return True
         return False
 
     def _current_flight_bytes_locked(self, *, was_indexed: bool) -> tuple[int, bool]:
@@ -473,7 +482,7 @@ class FlightBundleStore:
                     self._flight_bytes, self._bundles_bytes, self._tracked_bytes = flight_bytes, 0, flight_bytes
                     self._indexed, self._seq_seeded, self._writes_since_reconcile, self._reconcile_stride = True, True, 0, 1
                     return
-                bundles_bytes, saw_tmp, is_nt = 0, False, os.name == "nt"
+                bundles_bytes, saw_tmp, others, is_nt = 0, False, {}, os.name == "nt"
                 for entry, info in self._iter_regular_entries(self._bundles_dir, strict=True):
                     fname = entry.name
                     if fname.startswith(".") and fname.endswith(".tmp"):
@@ -487,6 +496,8 @@ class FlightBundleStore:
                     bundles_bytes += sz
                     if (valid := _valid_bundle_name(fname)) is not None:
                         self._index[valid] = (0, None, int(info.st_mtime_ns), sz, 0 if is_nt else int(info.st_ino))
+                    else:
+                        others[fname] = sz
                 flight_bytes = self._apply_flight_meta_locked(empty_bundles=not self._index, strict=True)
             except OSError:
                 self._index.clear()
@@ -494,6 +505,7 @@ class FlightBundleStore:
                 self._reset_accounting_locked()
                 raise
             if _sweep_temps or not saw_tmp: self._swept_temps = True
+            self._other_bundle_files = others
             self._flight_bytes, self._bundles_bytes = flight_bytes, bundles_bytes
             self._tracked_bytes = flight_bytes + bundles_bytes
             self._bundles_dir_sig, self._indexed = _dir_stat_sig(self._bundles_dir), True

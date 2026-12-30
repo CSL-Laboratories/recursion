@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from ..shown_address import shown_address
+from . import _text_scan
 
 __all__ = [
     "AdmissionError", "ActionBinding", "SurfaceAuthority", "VetoLedger",
@@ -161,9 +162,8 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
         raise AdmissionError(f"{path}: expected text")
     if not (0 if allow_empty else 1) <= len(value) <= max_len:
         raise AdmissionError(f"{path}: text length outside 1..{max_len}")
-    for ch in value:
-        if not displayable(ch):
-            raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
+    if not _text_scan.all_displayable(value, displayable):
+        raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
     folded = _UCD.normalize("NFKC", value).casefold()
     if _UNSAFE.search(folded):
         raise AdmissionError(f"{path}: markup or script text")
@@ -176,15 +176,13 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
 
 def escape_text(text: str, *, ascii_only: bool = False) -> str:
     """Visible, reversible escapes for anything not displayable (defense in depth on output)."""
-    out = []
-    for ch in text:
-        if ch == "\\":
-            out.append("\\\\")
-        elif not displayable(ch) or (ascii_only and ord(ch) > 0x7E):
-            out.append(("\\u%04x" if ord(ch) <= 0xFFFF else "\\U%08x") % ord(ch))
-        else:
-            out.append(ch)
-    return "".join(out)
+    if type(text) is not str or type(ascii_only) is not bool:
+        return _text_scan.escape_iterable(text, ascii_only, displayable)
+    if len(text) <= 1:
+        if not text or " " <= text <= "~":
+            return "\\\\" if text == "\\" else text
+        return _text_scan.escape_char(text, ascii_only, displayable)
+    return _text_scan.escape_sparse(text, ascii_only, displayable)
 
 
 def _ident(value, path):

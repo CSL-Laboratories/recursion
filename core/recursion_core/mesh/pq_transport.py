@@ -113,14 +113,21 @@ def _finite(value: float) -> bool:
 
 
 class PqTransportSession:
-    """One peer, with a pinned key shared by the QUIC and direct paths."""
+    """One peer, with a pinned key shared by the QUIC and direct paths.
+
+    sent_frames keeps the most recent committed frames (None keeps all).
+    sent_frame_count includes frames evicted from this history.
+    """
 
     def __init__(
         self, peer_id: str, expected_peer_key_hex: str,
         plane_b_sink: Callable[[dict[str, object]], None] | None = None,
+        *, max_retained_frames: int | None = 256,
     ) -> None:
         if not _canonical_key(expected_peer_key_hex):
             raise MeshError(E_MESH_PQ_DEGRADED, "invalid peer key")
+        if max_retained_frames is not None and (type(max_retained_frames) is not int or max_retained_frames < 1):
+            raise ValueError("max_retained_frames must be a positive integer or None")
         self.peer_id = peer_id
         self.expected_peer_key_hex = expected_peer_key_hex
         self._plane_b_sink = plane_b_sink
@@ -128,8 +135,17 @@ class PqTransportSession:
         self._pending: deque[dict[str, object]] = deque()
         self._notifying = False
         self.state = PeerState.PROBING
+        self._max_retained_frames = max_retained_frames
+        self.sent_frame_count = 0
         self.sent_frames: list[bytes] = []
         self.plane_b_events: list[dict[str, object]] = []
+
+    def _commit_frame_locked(self, payload: bytes) -> None:
+        cap = self._max_retained_frames
+        if cap is not None and len(self.sent_frames) >= cap:
+            del self.sent_frames[0]
+        self.sent_frames.append(payload)
+        self.sent_frame_count += 1
 
     # Publish one state so readers never see a partially updated tunnel or path.
     @property
@@ -246,7 +262,7 @@ class PqTransportSession:
                 raise MeshError(E_RELAY_FIRST_STALL, detail)
 
             self.state = PeerState.RELAY_UP
-            self.sent_frames.append(payload)
+            self._commit_frame_locked(payload)
             self._emit_plane_b("relay_up", "", True, "first frame sent")
             key = path.direct_peer_key_hex
             if key is not None and not _canonical_key(key):
@@ -270,4 +286,4 @@ class PqTransportSession:
                 self._close_locked("invalid frame")
             if self.state not in _UP:
                 self._close_locked("no authenticated path")
-            self.sent_frames.append(payload)
+            self._commit_frame_locked(payload)

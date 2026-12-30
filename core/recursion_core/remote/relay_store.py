@@ -207,13 +207,30 @@ class RefusalRecord:
                 return
             lines = _read_all(fd).splitlines(keepends=True)
             lines.append(line)
-            own = [n for n, kept in enumerate(lines) if self.key is None or _key_of(kept) == self.key]
+            own = _own_indices(lines, self.key)
             if len(own) > self.max_entries:
                 dropped = set(own[:len(own) - self.max_entries])
                 _replace(self.path, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
             else:
                 os.lseek(fd, 0, os.SEEK_END)
                 _write_at_end(fd, line)
+
+
+def _own_indices(lines: list[bytes], key: str | None) -> list[int] | range:
+    if key is None:
+        return range(len(lines))
+    key_bytes = json.dumps(key, ensure_ascii=True).encode("ascii")
+    # A hand-edited line can use raw UTF-8 instead of the writer's ASCII escapes.
+    # Escaped spellings always reach the parser via the backslash check below.
+    if b"\\" in key_bytes:
+        key_bytes = b'"' + key.encode("utf-8", "surrogatepass") + b'"'
+
+    # A UTF-16/32 object always has NUL bytes in its punctuation. In UTF-8
+    # without escapes a matching string must contain the exact quoted literal.
+    # Only reject impossible matches; the parser resolves nesting and duplicates.
+    escape = ord("\\")
+    return [n for n, line in enumerate(lines)
+            if (line.find(key_bytes) >= 0 or escape in line or 0 in line) and _key_of(line) == key]
 
 
 def _key_of(line: bytes) -> object:

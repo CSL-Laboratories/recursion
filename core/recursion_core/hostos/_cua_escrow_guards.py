@@ -217,7 +217,8 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
                 raise error_cls("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
             snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
                            depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
-        return value
+        if not isinstance(value, (list, tuple)):
+            return value  # a sequence subclass also has items, which are checked and copied below
     if isinstance(value, Mapping):
         try:
             items = list(value.items())
@@ -232,13 +233,14 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
                                       depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
         return out
     if isinstance(value, (list, tuple)):
+        base = tuple if isinstance(value, tuple) else list
         try:
-            seq = list(value)
+            seq = list(base.__iter__(value))  # the stored items: a subclass's own __iter__ could hide some
         except (RuntimeError, TypeError) as exc:
             raise error_cls("E_CUA_SCHEMA_INVALID") from exc
         copied = [snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
                                  depth=depth + 1, proof=proof) for item in seq]
-        return tuple(copied) if isinstance(value, tuple) else copied
+        return base(copied)
     return value
 
 

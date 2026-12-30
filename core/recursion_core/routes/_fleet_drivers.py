@@ -12,10 +12,10 @@ import json
 import math
 import re
 import sys
-import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
+from itertools import chain
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
@@ -31,7 +31,6 @@ from recursion_core.routes.launch import ReadTimeout, child_env
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
-_MISSING = object()
 _HOLDERS = object()  # the key, which no JSON has, of what holds the hints of an error read from several copies
 _CHECK_EVERY = 64  # messages of one frame between two looks at the deadline
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
@@ -72,12 +71,7 @@ def _count_measure(value: object) -> dict:
 
 
 def _cost_measure(value: object) -> dict:
-    if type(value) is int:
-        number: int | float | None = u.whole(value)
-    elif type(value) is float and math.isfinite(value) and value >= 0:
-        number = value
-    else:
-        number = None
+    number = value if type(value) is float and math.isfinite(value) and value >= 0 else u.whole(value)
     if number is None:
         return u.unknown()
     return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
@@ -88,16 +82,13 @@ def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: s
     """Convert a typed usage/stats object from a JSONL frame into a canonical ``routes.usage`` event."""
     if not isinstance(raw, Mapping):
         return None
-    input_val = _first_present(raw, "input_tokens", "input")
     output_val = u.whole(_first_present(raw, "output_tokens", "output"))
     reasoning_val = u.whole(_first_present(raw, "reasoning_tokens", "thoughts", "reasoning"))
-    cache_read_val = _first_present(raw, "cache_read_tokens", "cacheRead", "cached")
-    cache_write_val = _first_present(raw, "cache_write_tokens", "cacheWrite")
     counts = {
-        "input_tokens": _count_measure(input_val),
+        "input_tokens": _count_measure(_first_present(raw, "input_tokens", "input")),
         "reasoning_tokens": _count_measure(reasoning_val),
-        "cache_read_tokens": _count_measure(cache_read_val),
-        "cache_write_tokens": _count_measure(cache_write_val),
+        "cache_read_tokens": _count_measure(_first_present(raw, "cache_read_tokens", "cacheRead", "cached")),
+        "cache_write_tokens": _count_measure(_first_present(raw, "cache_write_tokens", "cacheWrite")),
     }
     if output_val is not None and reasoning_val is not None and output_val + reasoning_val <= u.MAX_EXACT:
         total_out = output_val + reasoning_val
@@ -289,41 +280,14 @@ def _classify_error_frame(rid: str, msg: Mapping, limit: dict | None, events: li
     return c.result(rid, c.ENGINE_ERROR, events=events, detail=detail)
 
 
-def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
-                        events: list[dict], recorded: list[_Report], *,
-                        collect_text: bool, record_usage: bool) -> bool:
-    """Take the text and the usage of an assistant message. Returns whether it reported any usage."""
-    if not isinstance(message, Mapping) or message.get("role") != "assistant":
-        return False
-    if collect_text:
-        text_parts.extend(_extract_content_text(message.get("content")))
-    if record_usage and isinstance(message.get("usage"), Mapping):
-        ev = usage_event_from_dict(engine, message["usage"], conn_id, model, span="turn")
-        if ev is not None:
-            events.append(ev)
-            recorded.append(_report(ev["data"], message))
-            return True
-    return False
-
-
 def _pi_error(message: object) -> dict | None:
     """The error that an assistant message ended with, as an error frame."""
     if not isinstance(message, Mapping) or message.get("role") != "assistant":
         return None
     if message.get("stopReason") not in ("error", "aborted"):
         return None
-    return {
-        "type": "error",
-        "error": message.get("error"),
-        "code": message.get("code"),
-        "status": message.get("status"),
-        "message": message.get("errorMessage"),
-        "retry_after_s": message.get("retry_after_s"),
-        "resets_at": message.get("resets_at"),
-        "resetsAt": message.get("resetsAt"),
-        "scope": message.get("scope"),
-        "model": message.get("model"),
-    }
+    names = ("error", "code", "status", "retry_after_s", "resets_at", "resetsAt", "scope", "model")
+    return {"type": "error", "message": message.get("errorMessage"), **{name: message.get(name) for name in names}}
 
 
 def _error_key(err: Mapping, latest: float = math.inf) -> tuple:
@@ -410,9 +374,14 @@ class _ErrorLog:
         self.unbound: Counter[tuple] = Counter()  # those stated while no message was open, until a message repeats it
         self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
         self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
-        self.spent: set[str] = set()  # the messages that the last frame names, or that one without an id repeated
+        self._said: dict[object, list[tuple]] = {}  # the keys of the errors that each message with an id stated
         self._listed: set[tuple] = set()  # the errors that only the last frame stated so far, by key and message
-        self._spare: dict[tuple, Iterator[str]] = {}  # by key, the messages of ``_ids`` that may be unspent
+        # Who repeats which message in the last frame. One that was streamed without an id is (key, number) here.
+        self._spare: dict[tuple, Iterator] = {}  # by key, the messages that may be free
+        self._taker: dict[object, tuple | None] = {}  # by message, the keys of its taker; None if its id is listed
+        self._taken: dict[tuple, dict[tuple, list]] = {}  # by key and taker, the messages; some have a new one now
+        self._stuck: set[tuple] = set()  # the takers for whom no message can become free any more
+        self._errors: dict[tuple, Mapping] = {}  # an error of each taker
 
     def _keys(self, err: Mapping, message_id: str) -> tuple[tuple, ...]:
         """The keys to look ``err`` up by. Without a bucket, it can repeat a copy whose bucket another copy named."""
@@ -458,6 +427,7 @@ class _ErrorLog:
             repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
             change = -1 if repeated else 0
             ids[message_id] = None
+            self._said.setdefault(message_id, []).append(key)
         else:
             repeated = key in scope
             change = 0 if repeated else 1
@@ -466,33 +436,68 @@ class _ErrorLog:
         self.message[key] += 0  # stated, also if no message is open
         return repeated
 
-    def lists_again(self, err: Mapping, message_id: str) -> bool:
-        """Take the error of a message in the last frame. Returns whether a message streamed, or listed, stated it."""
+    def lists(self, err: Mapping | None, message_id: str, check: Callable[[], None]) -> Iterator[Mapping]:
+        """Take a message of the last frame, and its error if it failed. Yields the errors that no message stated.
+
+        A message is repeated once, whatever it stated. One without an id repeats any that is free, or that others
+        without an id can free by repeating another. It gives way if the id is listed later: nothing is read ahead.
+        """
+        ousted = self._taker.get(message_id)
+        if message_id:
+            self._taker[message_id] = None
+        if ousted is not None and not self._repeat(ousted, check):
+            yield self._errors[ousted]
+        if err is None:
+            return
         keys = self._keys(err, message_id)
         if message_id:
             if any(message_id in self._ids.get(key, ()) for key in keys) or (keys[-1], message_id) in self._listed:
-                return True
+                return
             self._listed.add((keys[-1], message_id))
-        for key in keys:
-            for spare in () if message_id else self._spare.setdefault(key, iter(self._ids.get(key, ()))):
-                if spare not in self.spent:  # one message is repeated once, whatever it stated
-                    self.spent.add(spare)
+            keys = tuple([("unnamed", key) for key in keys])  # it can only be one that was streamed without an id
+        self._errors.setdefault(keys, err)
+        if not self._repeat(keys, check):
+            yield err
+
+    def _free(self, key: tuple) -> Iterator:
+        """The messages that stated ``key`` and have no taker. One that is given must be taken: it comes only once."""
+        if key not in self._spare:
+            plain = key[1] if key[0] == "unnamed" else key
+            unnamed = ((plain, number) for number in range(self._unnamed[plain]))
+            self._spare[key] = chain(self._ids.get(key, ()), unnamed)
+        return (one for one in self._spare[key] if one not in self._taker)
+
+    def _repeat(self, taker: tuple, check: Callable[[], None]) -> bool:
+        """Give ``taker`` a message that stated one of its keys, if need be one whose taker can take another."""
+        ways: dict[tuple, tuple | None] = {taker: None}  # for whom each taker would give up which message
+        queue = [] if taker in self._stuck else [taker]
+        for count, each in enumerate(queue, 1):  # it grows on the way, the nearest first
+            if count % _CHECK_EVERY == 0:
+                check()
+            one = next(chain.from_iterable(map(self._free, each)), None)
+            while one is not None:
+                self._taker[one] = each
+                for key in self._said.get(one) or (one[0], ("unnamed", one[0])):
+                    self._taken.setdefault(key, {}).setdefault(each, []).append(one)
+                if ways[each] is None:
                     return True
-            if self._unnamed[key]:
-                self._unnamed[key] -= 1
-                return True
+                each, one = ways[each]
+            stuck = True
+            for taken in filter(None, map(self._taken.get, each)):
+                for other, ones in list(taken.items()):
+                    while ones and self._taker[ones[-1]] != other:
+                        ones.pop()
+                    if not ones or other in self._stuck:
+                        del taken[other]
+                    elif other != each:
+                        stuck = False
+                        if other not in ways:
+                            ways[other] = each, ones[-1]
+                            queue.append(other)
+            if stuck:
+                self._stuck.add(each)
+        self._stuck.update(ways)
         return False
-
-
-def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
-                 usage_seen: bool, limit: dict | None, last_error: Mapping | None) -> dict:
-    if not usage_seen:
-        events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
-    if limit is not None:
-        return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="typed limit")
-    if last_error is not None:
-        return _classify_error_frame(rid, last_error, limit, events, model)
-    return c.result(rid, None, text="".join(text_parts), events=events)
 
 
 def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, events: list[dict],
@@ -514,6 +519,37 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     limit: dict | None = None
     last_error: Mapping | None = None
     open_id: str | None = None  # the id of the open message, "" if it has none so far; None when none is open
+
+    check = partial(_check_deadline, deadline_at, clock)
+
+    def note_unread() -> None:
+        if not usage_seen:
+            events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
+
+    def finish(detail: str = "typed limit") -> dict:
+        note_unread()
+        if limit is not None:
+            return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail=detail)
+        if last_error is not None:
+            return _classify_error_frame(rid, last_error, limit, events, model)
+        return c.result(rid, None, text="".join(text_parts), events=events)
+
+    def note_usage(raw: object, span: str) -> dict | None:
+        nonlocal usage_seen
+        ev = usage_event_from_dict(engine, raw, conn_id, model, span=span)
+        if ev is not None:
+            usage_seen = True
+            events.append(ev)
+        return ev
+
+    def consume(message: object, *, collect_text: bool, record_usage: bool = True) -> None:
+        """Take the text and the usage of an assistant message."""
+        if _is_assistant(message):
+            if collect_text:
+                text_parts.extend(_extract_content_text(message.get("content")))
+            ev = note_usage(message.get("usage"), "turn") if record_usage else None
+            if ev is not None:
+                recorded.append(_report(ev["data"], message))
 
     def note_error(err: Mapping | None) -> None:
         nonlocal limit, last_error
@@ -543,22 +579,14 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
         for copy, alone, _joined in stated:
             errors.add_vague(copy, alone, message_id, scope)
 
-    def note_final(message: object) -> None:
-        failed = _pi_error(message)
-        if failed is not None and not errors.lists_again(failed, _message_id(message)):
-            note_error(failed)
-
     try:
         process.close_stdin()
         while True:
             msg = _read_json_object(process, deadline_at, clock)
             if msg is None:
-                if not usage_seen:
-                    events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
-                if limit is not None:
-                    return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="exit after limit")
-                if last_error is not None:
-                    return _classify_error_frame(rid, last_error, limit, events, model)
+                if limit is not None or last_error is not None:
+                    return finish("exit after limit")
+                note_unread()
                 return c.result(rid, c.ENGINE_EXITED, events=events, detail="stdout ended before result")
             kind = msg.get("type")
             if kind in ("text", "delta"):
@@ -600,22 +628,16 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     elif ev.get("type") == "error":
                         note_frame(ev, msg.get("message"))
             elif kind == "message_end":
-                got_u = _consume_pi_message(
-                    engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
-                    collect_text=not msg_delta_seen, record_usage=True)
+                consume(msg.get("message"), collect_text=not msg_delta_seen)
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = True
-                usage_seen = usage_seen or got_u
                 note_streamed(msg.get("message"), errors.message)
                 errors.message.clear()
                 open_id = None
             elif kind == "turn_end":
                 if not turn_msg_seen:
-                    got_u = _consume_pi_message(
-                        engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
-                        collect_text=not msg_delta_seen, record_usage=True)
-                    usage_seen = usage_seen or got_u
+                    consume(msg.get("message"), collect_text=not msg_delta_seen)
                 note_streamed(msg.get("message"), errors.turn)
                 for count in (errors.message, errors.unbound, errors.turn):
                     count.clear()
@@ -626,63 +648,45 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 continue
             elif kind == "agent_end":
                 messages = msg.get("messages")
-                check = partial(_check_deadline, deadline_at, clock)
                 try:
                     if isinstance(messages, list):
-                        errors.spent.update(_message_id(entry) for entry in messages if _is_assistant(entry))
                         for index, entry in enumerate(messages):  # first: the slower work below may not finish
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
-                            note_final(entry)
+                            if _is_assistant(entry):
+                                for err in errors.lists(_pi_error(entry), _message_id(entry), check):
+                                    note_error(err)
                         _reconcile_agent_end_text(messages, text_parts, bounds, check)
                         fresh = _unrecorded_usage(
                             messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
                         for index, entry in enumerate(messages):
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
-                            got_u = _consume_pi_message(engine, entry, conn_id, model, text_parts, events, recorded,
-                                                        collect_text=False, record_usage=index in fresh)
-                            usage_seen = usage_seen or got_u
+                            consume(entry, collect_text=False, record_usage=index in fresh)
                     check()
                 except Deadline:
                     if limit is None and last_error is None:
                         raise  # an answer can be too late; a limit or an error found is reported all the same
-                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
-                                    usage_seen, limit, last_error)
+                return finish()
             elif kind == "turn.completed":
-                raw_usage = msg.get("usage")
-                if isinstance(raw_usage, Mapping):
-                    ev = usage_event_from_dict(engine, raw_usage, conn_id, model, span="turn")
-                    if ev is not None:
-                        usage_seen = True
-                        events.append(ev)
-                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
-                                    usage_seen, limit, last_error)
+                note_usage(msg.get("usage"), "turn")
+                return finish()
             elif kind == "usage":
                 raw = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg
-                ev = usage_event_from_dict(engine, raw, conn_id, model, span="turn")
+                ev = note_usage(raw, "turn")
                 if ev is not None:
-                    usage_seen = True
-                    events.append(ev)
                     recorded.append(_report(ev["data"], {"usage": raw}, frame=True))
             elif kind in ("rate_limit", "limit"):
-                events.append(c.event("limit", f"{engine}.{kind}", {
-                    "status": scalar(msg.get("status")),
-                    "scope": scalar(msg.get("scope")),
-                }))
+                said = {name: scalar(msg.get(name)) for name in ("status", "scope")}
+                events.append(c.event("limit", f"{engine}.{kind}", said))
                 found = _typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock)
                 limit = _merge_limit(found, limit)
             elif kind == "error":
                 note_frame(msg)
             elif kind == "result":
-                raw_usage = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats")
-                if isinstance(raw_usage, Mapping):
-                    ev = usage_event_from_dict(engine, raw_usage, conn_id, model, span="session_total")
-                    if ev is not None:
-                        usage_seen = True
-                        events.append(ev)
-                if not usage_seen:
-                    events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
+                note_usage(msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats"),
+                           "session_total")
+                note_unread()
                 status = msg.get("status")
                 is_err = (msg.get("is_error") is True or status == "error"
                           or isinstance(msg.get("error"), (str, Mapping)) or _has_error_tag(msg))
@@ -694,8 +698,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 note_error(msg)
                 return _classify_error_frame(rid, last_error, limit, events, model)
     except BaseException:
-        if not usage_seen:
-            events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
+        note_unread()
         raise
 
 
@@ -731,12 +734,9 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
                 }))
     if not seen_valid and parser.anomalies:
         raise _Protocol("opencode stdout is not valid JSON events")
-    exit_code: int | None = None
-    probe = getattr(process, "exit_code", _MISSING)
-    if probe is not _MISSING:
-        raw_code = probe() if callable(probe) else probe
-        exit_code = raw_code if type(raw_code) is int else None
-    parser.end(exit_code)
+    probe = getattr(process, "exit_code", None)
+    raw_code = probe() if callable(probe) else probe
+    parser.end(raw_code if type(raw_code) is int else None)
     return parser.route_result(rid)
 
 

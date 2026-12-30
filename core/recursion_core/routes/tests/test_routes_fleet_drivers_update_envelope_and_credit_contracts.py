@@ -3,14 +3,19 @@
 * A copy that names no bucket or no wait is read with the copies beside it: it never fences more than they name.
 * A wait counts only for the bucket it was given for, and a message is repeated once, whatever it stated.
 * An error stated while no message was open waits for the message that repeats it, whichever frames come between.
+* Messages without an id repeat as many of the streamed ones as they can, in whatever order they are listed.
+* The last frame is read no further than the deadline allows, and a limit found before it is reported.
 * An update that names another message opens it.
 * A wait too short for the clock does not hide that the wait after it was corrected.
 """
 
 from __future__ import annotations
 
+import itertools
+import json
 import sys
 import unittest
+from unittest import mock
 
 from recursion_core.routes import _fleet_drivers as fd
 from recursion_core.routes import contract as c
@@ -246,6 +251,169 @@ class CreditTest(Turns):
         self.assertTrue(breaker.admit(KEY, "another", "t3")["admitted"])
 
 
+class PairingTest(Turns):
+    """Which streamed messages the ones without an id repeat, when some stated several errors."""
+
+    @staticmethod
+    def said(bucket: str | None, message_id: str = "") -> dict:
+        """A message that failed at the limit of a model, or of the connection."""
+        return message(message_id, **LIMIT, retry_after_s=90,
+                       **({"scope": "model", "model": bucket} if bucket else {"scope": "connection"}))
+
+    def stream(self, **messages: tuple[str | None, ...]) -> list[tuple[float, dict]]:
+        """Streamed messages by id, each with the buckets it stated. One whose name starts with "_" has no id."""
+        steps = []
+        for name, buckets in messages.items():
+            copies = [self.said(bucket, "" if name.startswith("_") else name) for bucket in buckets]
+            steps += [(0.0, update(copy, copy)) for copy in copies]
+            steps.append((0.0, {"type": "message_end", "message": copies[-1]}))
+        return steps
+
+    def new(self, steps: list[tuple[float, dict]], *listed: dict) -> list[str | None]:
+        """The buckets whose limit was read again from the last frame, at 80 s."""
+        _res, resets, _breaker, _clock = self.turn(*steps, (80.0, end(*listed)))
+        self.assertLessEqual(set(resets.values()), {90.0, 170.0})
+        return [bucket for bucket, reset in resets.items() if reset == 170.0]
+
+    def test_a_message_that_stated_two_errors_is_left_for_the_one_that_needs_it(self) -> None:
+        a, b, unnamed = map(CreditTest.limited, ("a", "b", ""))
+
+        def model(one: dict) -> dict:
+            return {**one, "scope": "model", "model": "m"}
+
+        def ends(one: dict) -> dict:
+            return {"type": "message_end", "message": one}
+
+        for first, second, resets in (
+            (ends(a), update(b, model(b)), {None: 90.0, "m": 91.0}),
+            (update(b, model(b)), ends(a), {None: 91.0, "m": 90.0}),
+        ):
+            for listed in itertools.permutations((unnamed, model(unnamed))):
+                with self.subTest(first=first["type"], listed=[one.get("model") for one in listed]):
+                    steps = (0.0, first), (1.0, second), (1.0, ends(model(b))), (80.0, end(*listed))
+                    _res, found, breaker, clock = self.turn(*steps)
+                    self.assertEqual(found, resets)
+                    clock.advance(12.0)
+                    self.assertTrue(breaker.admit(KEY, "m", "t2")["admitted"])
+
+    def test_messages_that_overlap_in_a_chain_are_paired_in_every_order(self) -> None:
+        chain = {"a": (None, "m"), "b": ("m", "n"), "c": ("n", "o")}
+        for ids in itertools.permutations(chain):
+            steps = self.stream(**{name: chain[name] for name in ids})
+            for listed in itertools.permutations((None, "m", "n")):
+                with self.subTest(ids=ids, listed=listed):
+                    self.assertEqual(self.new(steps, *map(self.said, listed)), [])
+            for listed in itertools.permutations((None, "m", "n", "o")):  # three messages, so only one is new
+                with self.subTest(ids=ids, listed=listed):
+                    self.assertEqual(self.new(steps, *map(self.said, listed)), [listed[-1]])
+
+    def test_a_message_that_three_errors_overlap_in_is_paired_in_every_order(self) -> None:
+        steps = self.stream(a=(None, "m", "n"), b=("m", None), c=(None,))
+        for listed in itertools.permutations((None, "m", "n")):
+            with self.subTest(listed=listed):
+                self.assertEqual(self.new(steps, *map(self.said, listed)), [])
+                self.assertEqual(len(self.new(steps, *map(self.said, (*listed, None)))), 1)
+
+    def test_a_message_that_is_listed_by_its_id_is_not_repeated_by_another(self) -> None:
+        steps = self.stream(a=(None,), b=(None, "m"))
+        answer = {"role": "assistant", "id": "b", "content": [], "stopReason": "stop"}
+        for b in (self.said("m", "b"), answer):  # it is listed as well if it is not listed as failed
+            for listed in itertools.permutations((self.said(None), self.said("m"), b)):
+                with self.subTest(listed=[(one.get("id"), one.get("model")) for one in listed]):
+                    self.assertEqual(self.new(steps, *listed), ["m"])
+        # Without "b", the message that was taken to repeat "a" finds "b" when "a" comes, unless another has it.
+        for listed, new in (((None,), []), ((None, None), [None]), ((None, "m"), [None])):
+            with self.subTest(listed=listed):
+                self.assertEqual(self.new(steps, *map(self.said, listed), self.said(None, "a")), new)
+
+    def test_a_message_streamed_without_an_id_is_a_credit_like_the_others(self) -> None:
+        for steps in (self.stream(a=(None, "m"), _=(None,)), self.stream(_=(None,), a=(None, "m"))):
+            for listed in itertools.permutations((None, "m")):
+                self.assertEqual(self.new(steps, *map(self.said, listed)), [])
+            # One that is listed with a new id can only be the one without an id, so that one is left for it.
+            for listed in itertools.permutations((self.said("m"), self.said(None, "z"))):
+                self.assertEqual(self.new(steps, *listed), [])
+            for listed in itertools.permutations((self.said(None), self.said(None, "z"))):
+                self.assertEqual(self.new(steps, *listed), [])
+            for listed in itertools.permutations((self.said(None), self.said("m"), self.said(None, "z"))):
+                self.assertEqual(len(self.new(steps, *listed)), 1)
+
+
+class LastFrameDeadlineTest(unittest.TestCase):
+    """The last frame can list any number of messages, but the turn ends about when its deadline does."""
+
+    class Timed(list):
+        """Messages of which each takes 1 ms to come by."""
+
+        clock: FakeClock
+
+        def __iter__(self):
+            for entry in super().__iter__():
+                self.clock.advance(0.001)
+                yield entry
+
+    @staticmethod
+    def messages(count: int, message_id: str) -> list[dict]:
+        listed = [{"role": "assistant", "id": str(i)} for i in range(count)]
+        listed[64] = message(message_id, **LIMIT, scope="connection", retry_after_s=90)
+        return listed
+
+    def drive(self, process: FakeProcess, deadline: float, clock: FakeClock) -> dict:
+        res = fd.drive_jsonl_turn("pi", process, request(engine="pi", model="m"), deadline, [],
+                                  clock=clock, wall_clock=clock)
+        self.assertEqual((res["code"], res["limit"]["model"]), (c.PLAN_LIMIT, None))
+        return res
+
+    def test_a_limit_is_reported_in_time_however_many_messages_follow_it(self) -> None:
+        for count in (4096, 8192):
+            for message_id in ("64", ""):
+                with self.subTest(count=count, message_id=message_id):
+                    clock = FakeClock(0.0)
+                    items = self.Timed(self.messages(count, message_id))
+                    items.clock = clock
+                    with mock.patch.object(fd, "_read_json_object", return_value=end() | {"messages": items}):
+                        res = self.drive(FakeProcess([], clock), 0.1, clock)
+                    self.assertAlmostEqual(clock(), 0.128)  # the second look at the deadline
+                    self.assertAlmostEqual(res["limit"]["reset_at"], 90.065)
+
+    def test_the_messages_of_a_line_of_json_are_read_in_time_too(self) -> None:
+        real = fd._is_assistant
+        for count in (4096, 8192):
+            for message_id in ("64", ""):
+                with self.subTest(count=count, message_id=message_id):
+                    clock = FakeClock(0.0)
+
+                    def slow(one: object, clock: FakeClock = clock) -> bool:
+                        clock.advance(0.001)
+                        return real(one)
+
+                    line = json.dumps(end(*self.messages(count, message_id)))
+                    with mock.patch.object(fd, "_is_assistant", slow):
+                        self.drive(FakeProcess([line], clock), 0.5, clock)
+                    self.assertLess(clock(), 1.0)
+
+    def test_a_long_search_for_a_message_to_repeat_looks_at_the_deadline(self) -> None:
+        size, reads = 200, []
+
+        def failed(number: int, message_id: str = "") -> dict:
+            return message(message_id, **LIMIT, retry_after_s=90 + number)
+
+        script = [{"type": "message_end", "message": failed(i + more, f"m{i}")} for i in range(size) for more in (0, 1)]
+        for order in (1, -1):  # backwards, the last one is free only when all the others move on
+            now = [20.0, 0]
+
+            def clock(now=now) -> float:
+                now[1] += 1
+                return now[0]
+
+            listed = [failed(i) for i in range(size)][::order]
+            res = fd.drive_jsonl_turn("pi", FakeProcess([*script, end(*listed)]), request(engine="pi", model="m"),
+                                      500.0, [], clock=clock, wall_clock=clock)
+            self.assertEqual(res["limit"]["reset_at"], 20.0 + 90 + size)
+            reads.append(now[1])
+        self.assertGreaterEqual(reads[1] - reads[0], size // 64)
+
+
 class HintTest(Turns):
     @staticmethod
     def tiny(wait: float, inner: float = 1e-12) -> dict:
@@ -311,6 +479,48 @@ class LinearTest(unittest.TestCase):
 
         small, large = lines(200), lines(800)
         self.assertLess(large, 4.2 * small)
+
+    def test_messages_that_overlap_are_paired_in_linear_work(self) -> None:
+        def lines(buckets: list[tuple], listed: list) -> int:
+            """How many lines the pairing of the last frame runs. Everything listed was stated before."""
+            def failed(bucket: object) -> dict:
+                return {"type": "error", **LIMIT, "retry_after_s": 90, "scope": "model", "model": f"b{bucket}"}
+
+            log, ran, before = fd._ErrorLog(500.0), [0], sys.gettrace()
+            for i, stated in enumerate(buckets):
+                for bucket in stated:
+                    log.repeats(failed(bucket), f"m{i}", log.message)
+
+            def trace(frame, event: str, _arg):
+                if frame.f_code.co_filename != fd.__file__:
+                    return None
+                ran[0] += event == "line"
+                return trace
+
+            sys.settrace(trace)
+            try:
+                new = [err for bucket in listed for err in log.lists(failed(bucket), "", lambda: None)]
+            finally:
+                sys.settrace(before)
+            self.assertEqual(new, [])
+            return ran[0]
+
+        def shapes(size: int) -> dict[str, tuple[list[tuple], list]]:
+            half, chain = size // 2, [(i, i + 1) for i in range(size)]
+            return {
+                "the shared bucket first": ([("all", i) for i in range(size)], ["all"] * half + [*range(half)]),
+                "the shared bucket last": ([("all", i) for i in range(size)], [*range(half)] + ["all"] * half),
+                "all must move on": ([("x", "y")] * half + [("y",)] * half, ["y"] * half + ["x"] * half),
+                "a chain": (chain, [*range(size)]),
+                "a chain backwards": (chain, [*range(size)][::-1]),
+                "many ways that lead nowhere": ([("all", i) for i in range(half)] + [("all", "z")] * half
+                                                + [("z",)] * half, [*range(half)] + ["z"] * half + ["all"] * half),
+            }
+
+        small, large = shapes(200), shapes(800)
+        for name, shape in small.items():
+            with self.subTest(name):
+                self.assertLess(lines(*large[name]), 4.2 * lines(*shape))
 
 
 if __name__ == "__main__":

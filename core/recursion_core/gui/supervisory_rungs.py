@@ -40,7 +40,13 @@ class SupervisoryRungError(SupervisoryError):
 
 
 def _number(value):
-    return type(value) in (int, float) and -math.inf < value < math.inf
+    """An exact int or float, finite as a float. Types compare by identity, which a metaclass cannot forge."""
+    if not (type(value) is int or type(value) is float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _has_affect_payload(value, depth=0):
@@ -50,7 +56,7 @@ def _has_affect_payload(value, depth=0):
         return any(type(k) is not str or _AFFECT_RE.search(k) or _has_affect_payload(v, depth + 1)
                    or k.lower() in ("event_kind", "payload_type") and type(v) is str and _AFFECT_RE.search(v)
                    for k, v in value.items())
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         return any(_has_affect_payload(item, depth + 1) for item in value)
     return False
 
@@ -94,7 +100,7 @@ def checked_snapshot(value, forbidden, depth=0):
             checked_snapshot(key, forbidden, depth + 1)
             result[key] = checked_snapshot(item, forbidden, depth + 1)
         return result
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         return [checked_snapshot(item, forbidden, depth + 1) for item in value]
     if type(value) is str:
         if match := forbidden.search(value):

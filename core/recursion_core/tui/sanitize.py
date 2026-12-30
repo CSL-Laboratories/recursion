@@ -160,12 +160,22 @@ class OutputSanitizer:
         self._lock = threading.Lock()
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
         self._cr = False
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._utf8 = None
 
-    def _feed_locked(self, chunk: str | bytes) -> str:
+    @property
+    def _decoder(self):
+        """The UTF-8 decoder, made for the first chunk of bytes: str chunks never need one."""
+
+        if self._utf8 is None:
+            self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        return self._utf8
+
+    def _feed_locked(self, chunk: str | bytes, plain: int = 0) -> str:
+        """``plain``: how many characters at the start of a str are already known to be copied as they are."""
+
         text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
-        out: list[str] = []
-        i, n = 0, len(text)
+        out: list[str] = [text[:plain]] if plain else []
+        i, n = plain, len(text)
         while i < n:
             if self._state == _GROUND and not self._cr:
                 end = _next_marked(text, i)
@@ -202,7 +212,7 @@ class OutputSanitizer:
 
         with self._lock:
             out: list[str] = []
-            tail = self._decoder.decode(b"", final=True)
+            tail = "" if self._utf8 is None else self._utf8.decode(b"", final=True)
             if tail:
                 out.append(self._feed_locked(tail))
             if self._cr:
@@ -313,11 +323,29 @@ class OutputSanitizer:
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
 
 
+# Printable ASCII and LF: ``OutputSanitizer`` copies a complete value of only these unchanged.
+# The match is the faster scan of a long value; the search needs no working memory, which matters more for a short one.
+_PLAIN_TEXT = re.compile(r"[\x20-\x7e\n]*+")
+_NOT_PLAIN = re.compile(r"[^\x20-\x7e\n]")
+_SHORT = 256
+
+
 def sanitize(text: str | bytes) -> str:
     """One-shot sanitize of a complete value (an API field, a fixture)."""
 
-    s = OutputSanitizer()
-    return s.feed(text) + s.flush()
+    plain = 0
+    if type(text) is str:
+        if len(text) > _SHORT:
+            plain = _PLAIN_TEXT.match(text).end()
+            if plain == len(text):
+                return text
+        else:
+            found = _NOT_PLAIN.search(text)
+            if found is None:
+                return text
+            plain = found.start()
+    s = OutputSanitizer()  # starts at the first other character: the plain start is copied, never scanned again
+    return s._feed_locked(text, plain) + s.flush()  # no other thread has ``s``, so the feed needs no lock
 
 
 def field(value: object) -> str:
@@ -327,7 +355,7 @@ def field(value: object) -> str:
 
 
 def cell_width(ch: str) -> int:
-    if unicodedata.combining(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 

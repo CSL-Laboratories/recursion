@@ -265,8 +265,8 @@ class AttemptLimiter:
 
     def __init__(self, *, per_source: int = 5, overall: int = 30, window_s: float = 60.0,
                  max_sources: int = 1024) -> None:
-        if per_source < 1 or overall < 1 or window_s <= 0 or max_sources < 1:
-            raise ValueError("limits must be positive")
+        if per_source < 1 or overall < 1 or not _finite_time(window_s) or window_s <= 0 or max_sources < 1:
+            raise ValueError("limits must be positive, and window_s finite")
         self.per_source, self.overall, self.window_s, self.max_sources = per_source, overall, window_s, max_sources
         self._by_source: OrderedDict[str, deque[float]] = OrderedDict()
         self._all: deque[float] = deque()

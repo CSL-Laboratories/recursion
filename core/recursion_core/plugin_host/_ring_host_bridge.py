@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
@@ -19,6 +20,7 @@ FENCED = "FENCED"
 E_RING_LEASE_REFUSED = "E_RING_LEASE_REFUSED"
 E_RING_FRAME_CRC = "E_RING_FRAME_CRC"
 E_RING_FRAME_OVERSIZE = "E_RING_FRAME_OVERSIZE"
+E_RING_PIN_LEAK = "E_RING_PIN_LEAK"
 E_NATIVE_FORK_POISONED = "E_NATIVE_FORK_POISONED"
 
 _FAULTS = {
@@ -321,20 +323,30 @@ class RingHostAttachment:
             return
         self._closing = True
         try:
-            first_err = None
+            first_err = leak = None
             for pin in list(self._pins):
                 try:
                     pin.release()
-                    self._pins.discard(pin)
                 except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
-            if self.ring is not None and not self._pins:
+                    if getattr(exc, "code", None) != E_RING_PIN_LEAK:
+                        first_err = first_err or exc
+                        continue
+                    leak = str(exc)  # not exc: its traceback would keep the ring and its views alive
+                self._pins.discard(pin)
+            if self.ring is not None and not self._pins and leak is None:
                 try:
                     self.ring.close()
                 except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
+                    if getattr(exc, "code", None) == E_RING_PIN_LEAK:
+                        leak = str(exc)  # not exc: its traceback would keep the ring and its views alive
+                    else:
+                        first_err = first_err or exc
+            if leak is not None:
+                # The peer can write the pin words, and a native release or close then fails on every
+                # retry. Drop the ring so that the lease is still released and the host can attach again.
+                self.ring = None
+                logging.getLogger(__name__).warning(
+                    "%s: ring dropped, plugin=%r epoch=%s", leak, self.plugin_id, self.epoch)
             if first_err is not None:
                 raise first_err
             self._release()
@@ -415,6 +427,9 @@ def attach(host, *, plugin_id=None, buf=None, data_len=4 * 1024 * 1024, epoch=No
             except Exception as exc:
                 raise RingHostBridgeError(E_RING_LEASE_REFUSED, "acquisition refused") from exc
             existing = buf is not None and any(memoryview(buf).cast("B")[:shm_ring.CTRL_LEN])
+            if existing and any(memoryview(buf).cast("B")[200:208]):
+                # Live and previous pin counts of an earlier consumer. Nobody here can release them.
+                raise RingHostBridgeError(E_RING_LEASE_REFUSED, "region holds foreign pins")
             if descriptor is None:
                 ring_id, desc_epoch = None, epoch
                 if existing:

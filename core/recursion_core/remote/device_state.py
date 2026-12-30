@@ -44,8 +44,8 @@ import time
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 
-from .pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, device_label, device_scopes,
-                      pairing_lapsed)
+from .pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, _finite_time, device_label,
+                      device_scopes, pairing_lapsed)
 
 
 # How long the book keeps the record of a revoked device's connection after the door's disconnect of it,
@@ -127,8 +127,9 @@ class DeviceBook:
 
     def __post_init__(self) -> None:
         keep = self.revoked_connection_keep_s
-        if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float))
-                                 or math.isnan(keep) or keep < 0):
+        # Infinity is a value here (never forget); an integer too large for a float is not.
+        if keep is not None and (not isinstance(keep, (int, float)) or keep < 0
+                                 or (keep != math.inf and not _finite_time(keep))):
             raise PairingRefused("setting_invalid", "revoked_connection_keep_s is None (never forget) or a "
                                  "number of seconds, 0 or more")
 
@@ -138,7 +139,7 @@ class DeviceBook:
             raise PairingRefused("grant_invalid", "a device is added from a PairingGrant")
         if type(grant.device_id) is not str or not grant.device_id:
             raise PairingRefused("grant_invalid", "a device id is a non-empty string")
-        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not math.isfinite(expires_at):
+        if not isinstance(expires_at, (int, float)) or not _finite_time(expires_at):
             raise PairingRefused("expiry_invalid", "a device's expiry is a finite number on the book's clock")
         scopes = device_scopes(grant.scopes)
         label = device_label(grant.label)

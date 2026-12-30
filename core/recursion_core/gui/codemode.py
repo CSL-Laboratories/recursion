@@ -2,8 +2,9 @@
 
 A cell is source text in a small Python subset. ``run_cell`` parses it and refuses it on any node,
 name or call target outside the allowlist, before one statement runs. It then charges one step at
-every statement (loop bodies included), guards the arithmetic that can grow without bound, and runs
-the cell in a fresh namespace holding a detached copy of the granted inputs. A cell reads ``inputs``,
+every statement (loop bodies included), guards the operations that can grow without bound and charges
+what they build to one cumulative allocation budget (``_codemode_guards``), and runs the cell in a
+fresh namespace holding a detached copy of the granted inputs. A cell reads ``inputs``,
 may call ``call``, ``call_many``, ``emit_widget``, the four local reducers and 20 builtins, and sets
 ``result``.
 
@@ -38,6 +39,8 @@ from dataclasses import dataclass
 
 from ..plugin_host import polyglot_abi
 from ..plugin_host.polyglot_abi import HostGrant
+from ._codemode_guards import (MAX_ALLOC_BYTES, MAX_INT_BITS, MAX_JSON_DEPTH, _aug_guard, _arith_guard,
+                               _CellGuards, _literal_cost, _Refusal)
 
 __all__ = [
     "BUILTINS", "CellBudget", "CellOutcome", "KIT_ARCHETYPES", "PAYLOAD_CAP", "RECEIPT_KEYS",
@@ -50,10 +53,7 @@ PAYLOAD_CAP = 511
 PAYLOAD_MIN = 192
 MAX_SOURCE_CHARS = 65536
 MAX_NODES = 4096
-MAX_JSON_DEPTH = 32
 MAX_STEPS = 100_000_000
-MAX_SHIFT = 65536
-MAX_INT_BITS = 1 << 20
 MAX_KEY_NODES = 4096
 RECEIPT_KEYS = ("schema", "day", "input_sha256", "calls", "tool_bytes", "context_bytes", "steps",
                 "refusal_codes", "context_sha256", "elision_spans")
@@ -84,12 +84,6 @@ _ALLOWED = (
 _KEY = re.compile(r"[a-z][a-z0-9_]{0,31}", re.ASCII)
 
 
-class _Refusal(Exception):
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
-
-
 @dataclass(frozen=True, slots=True)
 class CellBudget:
     """Per-cell limits. Every field is an exact int (``deadline_s`` a finite positive number)."""
@@ -99,11 +93,13 @@ class CellBudget:
     max_payload_bytes: int = PAYLOAD_CAP
     max_parallel: int = 32
     deadline_s: float = 5.0
+    max_alloc_bytes: int = MAX_ALLOC_BYTES
 
     def __post_init__(self):
         for name, low, high in (("max_steps", 1, MAX_STEPS), ("max_tool_bytes", 0, 1 << 30),
                                 ("max_result_bytes", 1, 1 << 30),
-                                ("max_payload_bytes", PAYLOAD_MIN, PAYLOAD_CAP), ("max_parallel", 1, 32)):
+                                ("max_payload_bytes", PAYLOAD_MIN, PAYLOAD_CAP), ("max_parallel", 1, 32),
+                                ("max_alloc_bytes", 1, 4 << 30)):
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an int from {low} to {high}")
@@ -300,46 +296,65 @@ _CHARGED_FIELDS = {
     ast.For: ("body", "orelse"), ast.While: ("body", "orelse"),
 }
 _GUARDED_OPS = {ast.Add: "add", ast.Mult: "mul", ast.Pow: "pow", ast.LShift: "lshift", ast.Mod: "mod"}
+_BINARY_OPS = {
+    **_GUARDED_OPS, ast.Sub: "sub", ast.MatMult: "matmul", ast.Div: "div", ast.FloorDiv: "floordiv",
+    ast.RShift: "rshift", ast.BitOr: "or", ast.BitXor: "xor", ast.BitAnd: "and",
+}
 _CMP_OPS = {
     ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge",
     ast.In: "in", ast.NotIn: "not_in", ast.Is: "is", ast.IsNot: "is_not",
 }
 
 
-def _charge():
-    return ast.Expr(ast.Call(ast.Name("_step", ast.Load()), [], []))
+def _charge(cost):
+    return ast.Expr(ast.Call(ast.Name("_step", ast.Load()), [ast.Constant(cost)] if cost else [], []))
 
 
 class _Instrument(ast.NodeTransformer):
     def __init__(self):
         self._tmp = 0
 
+    def _temp(self):
+        self._tmp += 1
+        return "_c%d" % self._tmp
+
     def generic_visit(self, node):
+        fields = _CHARGED_FIELDS.get(type(node), ())
+        costs = {field: [_literal_cost(stmt) for stmt in getattr(node, field)] for field in fields}
         super().generic_visit(node)
-        for field in _CHARGED_FIELDS.get(type(node), ()):
+        for field in fields:
             charged = []
-            for stmt in getattr(node, field):
-                charged += [_charge(), stmt]
+            for cost, stmt in zip(costs[field], getattr(node, field), strict=True):
+                charged += [_charge(cost), stmt]
             setattr(node, field, charged)
         return node
 
     def visit_BinOp(self, node):
         self.generic_visit(node)
-        op = _GUARDED_OPS.get(type(node.op))
-        if op is None:
+        return ast.Call(ast.Name("_arith", ast.Load()),
+                        [ast.Constant(_BINARY_OPS[type(node.op)]), node.left, node.right], [])
+
+    def visit_UnaryOp(self, node):
+        self.generic_visit(node)
+        if isinstance(node.op, (ast.Not, ast.UAdd)) or isinstance(node.operand, ast.Constant):
             return node
-        return ast.Call(ast.Name("_arith", ast.Load()), [ast.Constant(op), node.left, node.right], [])
+        return ast.Call(ast.Name("_held", ast.Load()), [node], [])
 
     def visit_AugAssign(self, node):
         self.generic_visit(node)
-        op = _GUARDED_OPS.get(type(node.op))
-        if op is None:
-            return node
-        load = ast.Name(node.target.id, ast.Load()) if isinstance(node.target, ast.Name) else None
-        if load is None:
+        target = node.target
+        if isinstance(target, ast.Name):
+            load = ast.Name(target.id, ast.Load())
+        elif isinstance(target, ast.Subscript) and type(node.op) not in _GUARDED_OPS:
+            # The object and the key are evaluated once, before the operand, as Python does.
+            obj, key = self._temp(), self._temp()
+            load = ast.Subscript(ast.NamedExpr(ast.Name(obj, ast.Store()), target.value),
+                                 ast.NamedExpr(ast.Name(key, ast.Store()), target.slice), ast.Load())
+            target = ast.Subscript(ast.Name(obj, ast.Load()), ast.Name(key, ast.Load()), ast.Store())
+        else:
             raise _Refusal("LINT_NODE")
-        return ast.Assign([node.target], ast.Call(ast.Name("_aug", ast.Load()),
-                                                  [ast.Constant(op), load, node.value], []))
+        return ast.Assign([target], ast.Call(ast.Name("_aug", ast.Load()),
+                                             [ast.Constant(_BINARY_OPS[type(node.op)]), load, node.value], []))
 
     def visit_Compare(self, node):
         self.generic_visit(node)
@@ -352,8 +367,7 @@ class _Instrument(ast.NodeTransformer):
         for idx, (op_node, right) in enumerate(zip(node.ops, node.comparators)):
             op = _CMP_OPS[type(op_node)]
             if idx < len(node.ops) - 1:
-                self._tmp += 1
-                tmp_name = "_c%d" % self._tmp
+                tmp_name = self._temp()
                 bound = ast.NamedExpr(ast.Name(tmp_name, ast.Store()), right)
                 parts.append(ast.Call(ast.Name("_cmp", ast.Load()), [ast.Constant(op), left, bound], []))
                 left = ast.Name(tmp_name, ast.Load())
@@ -374,7 +388,8 @@ class _Instrument(ast.NodeTransformer):
     def visit_Subscript(self, node):
         self.generic_visit(node)
         if isinstance(node.slice, ast.Slice):
-            return node
+            parts = [part or ast.Constant(None) for part in (node.slice.lower, node.slice.upper, node.slice.step)]
+            return ast.Call(ast.Name("_slice", ast.Load()), [node.value, *parts], [])
         node.slice = ast.Call(ast.Name("_key", ast.Load()), [node.slice], [])
         return node
 
@@ -388,88 +403,6 @@ def _compile(source):
         raise _Refusal("LINT_SYNTAX") from None
     except (RecursionError, MemoryError):
         raise _Refusal("LINT_DEPTH") from None
-
-
-def _arith_guard(limit):
-    def sized(value):
-        return len(value) if type(value) in (str, bytes, bytearray, list, tuple) else None
-
-    def arith(op, a, b):
-        if op == "add":
-            la, lb = sized(a), sized(b)
-            if la is not None and lb is not None and la + lb > limit:
-                raise _Refusal("ARITH_LIMIT")
-            return a + b
-        if op == "mul":
-            for seq, n in ((a, b), (b, a)):
-                if sized(seq) is not None and type(n) is int and sized(seq) * n > limit:
-                    raise _Refusal("ARITH_LIMIT")
-            if type(a) is int and type(b) is int and a.bit_length() + b.bit_length() > MAX_INT_BITS:
-                raise _Refusal("ARITH_LIMIT")
-            return a * b
-        if op == "pow":
-            if type(a) in (int, float) and type(b) is int and abs(a) > 1 and \
-                    abs(b) * max(int(abs(a)).bit_length(), 1) > MAX_INT_BITS:
-                raise _Refusal("ARITH_LIMIT")
-            return a ** b
-        if op == "lshift":
-            if type(b) is int and (b > MAX_SHIFT or (type(a) is int and a.bit_length() + b > MAX_INT_BITS)):
-                raise _Refusal("ARITH_LIMIT")
-            return a << b
-        if type(a) is str:
-            raise _Refusal("ARITH_LIMIT")  # printf formatting can widen without bound
-        return a % b
-    return arith
-
-
-def _aug_guard(limit, arith):
-    def aug(op, a, b):
-        if op == "add" and type(a) is list:
-            if not isinstance(b, (list, tuple, str, bytes, bytearray, dict, set, range)):
-                raise _Refusal("CELL_ERROR")
-            if len(a) + len(b) > limit:
-                raise _Refusal("ARITH_LIMIT")
-            a += b
-            return a
-        if op == "mul" and type(a) is list and type(b) is int:
-            if len(a) * b > limit:
-                raise _Refusal("ARITH_LIMIT")
-            a *= b
-            return a
-        return arith(op, a, b)
-    return aug
-
-
-# ---------------------------------------------------------------------------------------------
-# Reducers a cell may call. Plain data in, plain data out; none calls anything it is given.
-
-def filter_substr(rows, field, needle):
-    """Rows whose text ``field`` contains ``needle`` (case-sensitive), in order."""
-    return [r for r in rows if type(r) is dict and type(r.get(field)) is str and needle in r[field]]
-
-
-def project_fields(rows, fields):
-    """Each dict row cut to ``fields``, in that order; an absent field is left out."""
-    return [{f: r[f] for f in fields if f in r} for r in rows if type(r) is dict]
-
-
-def group_by(rows, field, *, _to_str=str):
-    """Rows grouped by the text form of ``field``, groups in first-seen order."""
-    groups = {}
-    for r in rows:
-        if type(r) is dict and field in r:
-            groups.setdefault(_to_str(r[field]), []).append(r)
-    return groups
-
-
-def top_k_numeric(rows, field, k):
-    """The ``k`` rows with the largest numeric ``field``; ties keep their input order."""
-    if type(k) is not int or k < 0:
-        raise _Refusal("REDUCER_ARGS")
-    scored = [(i, r) for i, r in enumerate(rows) if type(r) is dict and (type(r.get(field)) is int or (
-        type(r.get(field)) is float and math.isfinite(r[field])))]
-    scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
-    return [r for _, r in scored[:k]]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -559,11 +492,12 @@ def _capabilities(grant) -> frozenset:
     return frozenset(names)
 
 
-class _Cell:
+class _Cell(_CellGuards):
     """The per-call state of one cell. Nothing here is shared between calls."""
 
     def __init__(self, budget, caps, tools, clock, store):
         self.budget, self.caps, self.tools, self.clock, self.store = budget, caps, tools, clock, store
+        super().__init__(budget.max_result_bytes, budget.max_alloc_bytes)
         self.start = clock()
         self.steps = 0
         self.calls = []
@@ -575,11 +509,13 @@ class _Cell:
         if self.clock() - self.start > self.budget.deadline_s:
             raise _Refusal("DEADLINE_EXCEEDED")
 
-    def step(self):
+    def step(self, cost=0):
         if self.steps >= self.budget.max_steps:
             raise _Refusal("STEP_LIMIT")
         self.steps += 1
         self._check_deadline()
+        if cost:
+            self.charge(cost)
 
     def bounded_range(self, *args):
         r = range(*args)
@@ -609,7 +545,7 @@ class _Cell:
                 raise _Refusal("RESULT_BYTES") from None
             if len(out) > limit:
                 raise _Refusal("RESULT_BYTES")
-            return out
+            return self.held(out)
         if obj is None or t0 in (bool, float):
             return str(obj)
         est = 0
@@ -660,11 +596,12 @@ class _Cell:
             raise _Refusal("RESULT_BYTES") from None
         if len(out) > limit:
             raise _Refusal("RESULT_BYTES")
-        return out
+        return self.held(out)
 
     def bounded_isinstance(self, obj, classinfo):
         unwrap_map = (
             (self.bounded_str, str),
+            (self.bounded_int, int),
             (self.bounded_range, range),
             (self.bounded_set, set),
             (self.bounded_dict, dict),
@@ -723,7 +660,7 @@ class _Cell:
                 raise _Refusal("RESULT_BYTES")
             out.append(item)
         self._check_deadline()
-        return out
+        return self.held(out)
 
     def bounded_list(self, iterable=()):
         return self._consume_bounded(iterable)
@@ -750,7 +687,7 @@ class _Cell:
                 if len(acc) + len(item) > limit:
                     raise _Refusal("ARITH_LIMIT")
                 acc.extend(item)
-            return acc if ts is list else tuple(acc)
+            return self.held(acc if ts is list else tuple(acc))
         if ts is bool:
             total = int(start)
         elif ts in (int, float):
@@ -781,7 +718,7 @@ class _Cell:
                 out.append(r)
                 if len(out) > limit:
                     raise _Refusal("RESULT_BYTES")
-        return out
+        return self.held(out)
 
     def bounded_project_fields(self, rows, fields):
         limit = self.budget.max_result_bytes
@@ -811,10 +748,10 @@ class _Cell:
                     entries += 1
                     if entries > limit:
                         raise _Refusal("RESULT_BYTES")
-            out.append(row)
+            out.append(self.held(row))
             if len(out) > limit:
                 raise _Refusal("RESULT_BYTES")
-        return out
+        return self.held(out)
 
     def bounded_group_by(self, rows, field):
         limit = self.budget.max_result_bytes
@@ -830,7 +767,9 @@ class _Cell:
                 kept += 1
                 if kept > limit:
                     raise _Refusal("RESULT_BYTES")
-        return groups
+        for group in groups.values():
+            self.held(group)
+        return self.held(groups)
 
     def bounded_top_k_numeric(self, rows, field, k):
         if type(k) is not int or k < 0:
@@ -842,11 +781,12 @@ class _Cell:
                 self._check_deadline()
             if type(r) is dict and (type(r.get(field)) is int or (
                     type(r.get(field)) is float and math.isfinite(r[field]))):
-                scored.append((i, r))
+                scored.append(r)
                 if len(scored) > limit:
                     raise _Refusal("RESULT_BYTES")
-        scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
-        return [r for _, r in scored[:k]]
+        self._bound_order([r[field] for r in scored], passes=max(1, len(scored).bit_length()))
+        scored.sort(key=lambda r: r[field], reverse=True)  # a reversed sort is still stable
+        return self.held(scored[:k])
 
     def _bound_hashable(self, obj):
         t0 = type(obj)
@@ -888,7 +828,7 @@ class _Cell:
             out.add(elem)
             if len(out) > limit:
                 raise _Refusal("ARITH_LIMIT")
-        return out
+        return self.held(out)
 
     def bounded_set(self, iterable=()):
         return self.bounded_set_literal(iterable)
@@ -919,7 +859,7 @@ class _Cell:
                 out[k] = v
                 if len(out) > limit:
                     raise _Refusal("ARITH_LIMIT")
-        return out
+        return self.held(out)
 
     def bounded_dict(self, *args, **kwargs):
         if len(args) > 1:
@@ -954,90 +894,7 @@ class _Cell:
             out[k] = v
             if len(out) > limit:
                 raise _Refusal("ARITH_LIMIT")
-        return out
-
-    def _bound_container(self, obj, limit=None):
-        t0 = type(obj)
-        if obj is None or t0 in (bool, int, float, str):
-            return
-        cap = self.budget.max_result_bytes if limit is None else limit
-        nodes = 0
-        stack = [(obj, 0)]
-        while stack:
-            item, depth = stack.pop()
-            if depth > MAX_JSON_DEPTH:
-                raise _Refusal("ARITH_LIMIT")
-            nodes += 1
-            if nodes > cap:
-                raise _Refusal("ARITH_LIMIT")
-            if (nodes & 63) == 0:
-                self._check_deadline()
-            t = type(item)
-            if t is list or t is tuple or t is set:
-                if nodes + len(item) > cap:
-                    raise _Refusal("ARITH_LIMIT")
-                for elem in item:
-                    stack.append((elem, depth + 1))
-            elif t is dict:
-                if nodes + 2 * len(item) > cap:
-                    raise _Refusal("ARITH_LIMIT")
-                for k, v in item.items():
-                    stack.append((k, depth + 1))
-                    stack.append((v, depth + 1))
-
-    def bounded_compare(self, op, left, right):
-        if op == "is":
-            return left is right
-        if op == "is_not":
-            return left is not right
-        self._bound_container(left)
-        self._bound_container(right)
-        self._check_deadline()
-        if op == "eq":
-            return left == right
-        if op == "ne":
-            return left != right
-        if op == "lt":
-            return left < right
-        if op == "le":
-            return left <= right
-        if op == "gt":
-            return left > right
-        if op == "ge":
-            return left >= right
-        if op == "in":
-            return left in right
-        return left not in right
-
-    def bounded_sorted(self, iterable, *, reverse=False):
-        items = list(iterable)
-        self._bound_container(items)
-        self._check_deadline()
-        return sorted(items, reverse=reverse)
-
-    def bounded_min(self, *args, **kwargs):
-        if kwargs:
-            raise _Refusal("CELL_ERROR")
-        if len(args) == 1:
-            items = list(args[0])
-            self._bound_container(items)
-            self._check_deadline()
-            return min(items)
-        self._bound_container(args)
-        self._check_deadline()
-        return min(*args)
-
-    def bounded_max(self, *args, **kwargs):
-        if kwargs:
-            raise _Refusal("CELL_ERROR")
-        if len(args) == 1:
-            items = list(args[0])
-            self._bound_container(items)
-            self._check_deadline()
-            return max(items)
-        self._bound_container(args)
-        self._check_deadline()
-        return max(*args)
+        return self.held(out)
 
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""
@@ -1176,7 +1033,7 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
         if handlers is None or not all(type(k) is str and callable(v) for k, v in handlers.items()):
             raise _Refusal("BAD_TOOLS")
         state = _Cell(budget, caps, handlers, clock, store)
-        arith = _arith_guard(budget.max_result_bytes)
+        arith = _arith_guard(budget.max_result_bytes, state)
         g = {}
         g.update({
             "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
@@ -1184,8 +1041,10 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
                              "isinstance": state.bounded_isinstance, "sum": state.bounded_sum,
                              "sorted": state.bounded_sorted, "min": state.bounded_min, "max": state.bounded_max,
                              "set": state.bounded_set, "dict": state.bounded_dict,
-                             "list": state.bounded_list, "tuple": state.bounded_tuple},
-            "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
+                             "list": state.bounded_list, "tuple": state.bounded_tuple,
+                             "int": state.bounded_int, "abs": state.bounded_abs, "round": state.bounded_round},
+            "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith, state),
+            "_held": state.held, "_slice": state.bounded_slice,
             "_cmp": state.bounded_compare, "_set": state.bounded_set_literal, "_dict": state.bounded_dict_literal,
             "_key": state.bounded_key,
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,

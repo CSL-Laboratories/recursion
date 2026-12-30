@@ -25,7 +25,7 @@ __all__ = [
     "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
     "clone_json_value", "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
     "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
-    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths",
+    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths", "utf8_safe",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -48,6 +48,11 @@ _CANONICAL_ENCODE = json.JSONEncoder(
 
 def canonical_json(obj) -> str:
     return _CANONICAL_ENCODE(obj)
+
+
+def utf8_safe(text: str, max_bytes: int | None = None) -> str:
+    """Escape lone surrogates (they have no UTF-8 form) as visible text, then cap the UTF-8 size."""
+    return text.encode("utf-8", "backslashreplace")[:max_bytes].decode("utf-8", "ignore")
 
 
 def clone_json_value(obj, _depth: int = 0):
@@ -253,6 +258,14 @@ class EvidenceProvenance:
     known_absent: tuple[str, ...] = ()
     known_dirs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     known_blobs: tuple[tuple[str, bytes], ...] = ()
+
+    def checked(self) -> EvidenceProvenance:
+        """Return self, or raise ``NameRefused`` when stored ``known_dirs`` hold a path the VFS would refuse."""
+        for directory, entries in self.known_dirs:
+            vfs_names.canonical(directory)  # an empty listing has no child path to check it through
+            for name, _kind in entries:
+                vfs_names.join(directory, name)  # the whole child path: depth and length limits count both parts
+        return self
 
     def approx_bytes(self, exclude_shas=()) -> int:
         meta = canonical_json({

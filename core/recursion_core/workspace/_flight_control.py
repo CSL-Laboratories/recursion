@@ -37,7 +37,7 @@ from recursion_core.workspace._flight_schema import (
 )
 from recursion_core.workspace._flight_store import FlightBundleStore, _serialize_bundle_envelope
 from recursion_core.workspace._types import (
-    DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json,
+    DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json, utf8_safe,
 )
 
 log = lazy_logger(__name__)
@@ -610,6 +610,8 @@ class DaemonFlightController:
             safe_result, claim, cot = None, "", ""
         else:
             res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
+            claim, cot = utf8_safe(claim, MAX_PROSE_BYTES), utf8_safe(cot, MAX_PROSE_BYTES)
+            safe_result = safe_result and {k: utf8_safe(v) if type(v) is str else v for k, v in safe_result.items()}
             failed = failed or res_failed
         record["state"] = term_state or ("failed" if failed else "ended")
         record.update(result=safe_result, claim=claim, cot_trace=cot)

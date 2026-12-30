@@ -22,7 +22,6 @@ import contextlib
 import copy
 import hashlib
 import math
-import re
 import struct
 import threading
 import time
@@ -39,6 +38,7 @@ from recursion_core.hostos._computer_use_host import (
     HostDesktopBackend,
     _XDOTOOL_KEYSYMS,
 )
+from recursion_core.hostos._cua_escrow_guards import is_secret_marker, key_holds_secret
 
 __all__ = [
     "ALL_ACTIONS", "ALLOWED_BUTTONS", "ALLOWED_KEYS", "ALLOWED_MODIFIERS",
@@ -77,13 +77,6 @@ _SECRET_ID_KEYS = frozenset({
     "role", "subrole", "kind", "type", "id", "name", "label", "title",
     "axrole", "axsubrole", "axroledescription", "axdescription", "ariarole", "arialabel",
 })
-_SECRET_ROLES = frozenset({
-    "password", "passwordtext", "passwordfield", "securetext", "secureinput", "axsecuretextfield",
-    "pin", "passcode", "secret",
-})
-_SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
-_SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
-_SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _CHILD_CONTAINER_KEYS = frozenset({"children", "childnodes", "axchildren", "subnodes", "nodes", "elements", "items"})
 _SAFE_STRUCTURAL_KEYS = frozenset({
     "id", "role", "subrole", "kind", "type", "bounds", "x", "y", "width", "height",
@@ -293,8 +286,9 @@ def normalize_action_arguments(
     else:
         raise ComputerUseError("request_invalid", "invalid_argument", "arguments must be an object")
 
-    bound_w = _clamp_limit(max_width, "max_width", MAX_SCREEN_DIM)
-    bound_h = _clamp_limit(max_height, "max_height", MAX_SCREEN_DIM)
+    # Pixels are 0-based, so the last valid coordinate is one less than the size.
+    last_x = _clamp_limit(max_width, "max_width", MAX_SCREEN_DIM) - 1
+    last_y = _clamp_limit(max_height, "max_height", MAX_SCREEN_DIM) - 1
     if action == "screenshot":
         _check_unexpected(raw, frozenset({"format"}))
         if raw.get("format", "png") != "png":
@@ -308,18 +302,18 @@ def normalize_action_arguments(
         }
     if action == "move":
         _check_unexpected(raw, frozenset({"x", "y"}))
-        return {"x": _check_int(raw.get("x"), "x", 0, bound_w), "y": _check_int(raw.get("y"), "y", 0, bound_h)}
+        return {"x": _check_int(raw.get("x"), "x", 0, last_x), "y": _check_int(raw.get("y"), "y", 0, last_y)}
     if action == "click":
         _check_unexpected(raw, frozenset({"x", "y", "button", "clicks"}))
         return {
-            "x": _check_int(raw.get("x"), "x", 0, bound_w), "y": _check_int(raw.get("y"), "y", 0, bound_h),
+            "x": _check_int(raw.get("x"), "x", 0, last_x), "y": _check_int(raw.get("y"), "y", 0, last_y),
             "button": _check_button(raw.get("button", "left")), "clicks": _check_int(raw.get("clicks", 1), "clicks", 1, MAX_CLICKS),
         }
     if action == "drag":
         _check_unexpected(raw, frozenset({"x", "y", "to_x", "to_y", "button"}))
         return {
-            "x": _check_int(raw.get("x"), "x", 0, bound_w), "y": _check_int(raw.get("y"), "y", 0, bound_h),
-            "to_x": _check_int(raw.get("to_x"), "to_x", 0, bound_w), "to_y": _check_int(raw.get("to_y"), "to_y", 0, bound_h),
+            "x": _check_int(raw.get("x"), "x", 0, last_x), "y": _check_int(raw.get("y"), "y", 0, last_y),
+            "to_x": _check_int(raw.get("to_x"), "to_x", 0, last_x), "to_y": _check_int(raw.get("to_y"), "to_y", 0, last_y),
             "button": _check_button(raw.get("button", "left")),
         }
     if action == "type_text":
@@ -339,8 +333,8 @@ def normalize_action_arguments(
     if out["dx"] == 0 and out["dy"] == 0:
         raise ComputerUseError("request_invalid", "invalid_argument", "scroll requires non-zero dx or dy")
     if "x" in raw or "y" in raw:
-        out["x"] = _check_int(raw.get("x"), "x", 0, bound_w)
-        out["y"] = _check_int(raw.get("y"), "y", 0, bound_h)
+        out["x"] = _check_int(raw.get("x"), "x", 0, last_x)
+        out["y"] = _check_int(raw.get("y"), "y", 0, last_y)
     return out
 
 
@@ -349,7 +343,10 @@ def _norm_key(key: str) -> str:
 
 
 def _is_truthy_flag(val: Any) -> bool:
-    return val is True or (type(val) is str and val.strip().lower() in ("true", "1", "yes"))
+    kind = type(val)
+    if kind is int or kind is float:
+        return val != 0
+    return val is True or (kind is str and val.strip().lower() in ("true", "1", "yes"))
 
 
 def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
@@ -361,15 +358,6 @@ def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
     return True
 
 
-def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
-    low = val.strip().lower()
-    compact = re.sub(r"[^a-z0-9]+", "", low)
-    if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
-        return True
-    words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
-    return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
-
-
 _META_MAX_DEPTH = 8
 _META_MAX_ITEMS = 64
 
@@ -378,7 +366,7 @@ def _meta_list_is_secret(items: list[Any] | tuple[Any, ...], depth: int) -> bool
     if depth > _META_MAX_DEPTH or len(items) > _META_MAX_ITEMS:
         return True
     for item in items:
-        if type(item) is str and _str_is_secret_marker(item, include_states=True):
+        if type(item) is str and is_secret_marker(item, include_states=True):
             return True
         if isinstance(item, Mapping) and _meta_mapping_is_secret(item, depth + 1):
             return True
@@ -394,17 +382,17 @@ def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
     if pair_key is not None and ("value" in meta or "val" in meta):
         pair_val = meta["value"] if "value" in meta else meta["val"]
         norm_pk = _norm_key(pair_key)
-        if norm_pk in _SECRET_FLAG_KEYS and _is_truthy_flag(pair_val):
+        if (norm_pk in _SECRET_FLAG_KEYS and _is_truthy_flag(pair_val)) or key_holds_secret(pair_key, pair_val):
             return True
-        if norm_pk in _SECRET_ID_KEYS and type(pair_val) is str and _str_is_secret_marker(pair_val, include_states=True):
+        if norm_pk in _SECRET_ID_KEYS and type(pair_val) is str and is_secret_marker(pair_val, include_states=True):
             return True
     for key, val in meta.items():
         if type(key) is not str:
             continue
         norm_k = _norm_key(key)
-        if norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val):
+        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or key_holds_secret(key, val):
             return True
-        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val, include_states=True):
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and is_secret_marker(val, include_states=True):
             return True
         if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
             if _meta_mapping_is_secret(val, depth + 1):
@@ -420,9 +408,9 @@ def _is_secret_node(node: Mapping[str, Any]) -> bool:
         if type(key) is not str:
             continue
         norm_k = _norm_key(key)
-        if norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val):
+        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or key_holds_secret(key, val):
             return True
-        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val):
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and is_secret_marker(val):
             return True
         if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
             if _meta_mapping_is_secret(val, 1):
@@ -703,7 +691,10 @@ class ComputerUseDriver:
             b64, bytes_len = raw.get("data_base64"), raw.get("bytes_len")
             if type(b64) is not str:
                 raise ComputerUseError("engine_error", "screenshot_invalid", "screenshot missing base64 data")
-            decoded_len = len(base64.b64decode(b64.encode("ascii"), validate=True))
+            try:
+                decoded_len = len(base64.b64decode(b64.encode("ascii"), validate=True))
+            except ValueError:  # binascii.Error, or UnicodeEncodeError for non-ASCII text
+                raise ComputerUseError("engine_error", "screenshot_invalid", "screenshot is not valid base64") from None
             if decoded_len > MAX_SCREENSHOT_BYTES or (type(bytes_len) is int and bytes_len > MAX_SCREENSHOT_BYTES):
                 raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes")
             return dict(raw)

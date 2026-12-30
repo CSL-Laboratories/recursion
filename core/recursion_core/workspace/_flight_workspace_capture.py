@@ -17,7 +17,7 @@ Python standard library only; pure 7-bit ASCII, zero external network calls, 3.1
 from __future__ import annotations
 
 import base64, errno, hashlib, os, stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -758,8 +758,8 @@ def serialize_provenance_envelope(prov: EvidenceProvenance | None, existing_blob
     }
 
 
-def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]) -> EvidenceProvenance:
-    """Validate and reconstruct ``EvidenceProvenance`` from an HMAC-verified bundle envelope."""
+def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes], boundary_shas: Iterable[str] = ()) -> EvidenceProvenance:
+    """Validate and rebuild stored ``EvidenceProvenance``; ``boundary_shas`` may back ``known_contents`` too."""
     if not isinstance(raw, dict) or not isinstance(raw.get("extra_blobs_b64", {}), dict):
         raise ValueError("provenance_invalid")
     extra_blobs: dict[str, bytes] = {}
@@ -793,7 +793,7 @@ def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]
         if data is None:
             raise ValueError(f"provenance_blob_missing:{_safe_ascii_rel(sha)}")
         known_blobs.append((sha, data))
-    blob_sha_set = {sha for sha, _ in known_blobs}
+    blob_sha_set = {sha for sha, _ in known_blobs}.union(boundary_shas)
     if any(sha not in blob_sha_set for _, sha in known_contents):
         raise ValueError("provenance_content_blob_missing")
     return EvidenceProvenance(known_contents, known_absent, tuple(known_dirs), tuple(known_blobs))

@@ -125,8 +125,11 @@ recursiond up
 
 `up` refuses while any doctor check other than `daemon.socket` is `fail`. On success it
 prints `{"code": "ok", "gui": "http://127.0.0.1:8765"}` once the control socket answers.
-How a browser receives its device token for that page is not settled in this build, so
-this README does not use it.
+The runtime writes an owner-only `gui-device-token` file (reported as `gui_token_path` by
+`local-serve --with-gui`, or `$XDG_RUNTIME_DIR/recursion/gui-device-token` under the Linux
+daemon); see Step 4 of the
+[demo walkthrough](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-DEMO-WALKTHROUGH.md)
+for authenticated `/workspace` access with `Authorization: Bearer`.
 
 ## Verify
 
@@ -179,9 +182,10 @@ hand.
 | `tools/` | Provider-free CI gate (`tools/ci_gate.py`), mutation harnesses and repository checks |
 | `scripts/` | CI workflow helpers (`scripts/ci/`), v3 planning replay (`scripts/v3/`) and release tests (`scripts/tests/`) |
 | `docs/` | Operational and user docs, including extended agent governance (`docs/AGENT-GOVERNANCE.md`) |
-| `contract/PRODUCT.pin.json` | Pin to the product contract in csl-research (repository, full commit, path, SHA-256), checked by `tools/check_product_pin.py` |
+| `contract/PRODUCT.pin.json` | Pin to the internal (non-public) product contract (commit, path, SHA-256), validated offline by `tools/check_product_pin.py` |
 | `pyproject.toml` | The `csl-recursion` distribution and its three commands (`recursion`, `recursiond`, `recursion-control`) |
 | `package.json` | Repo-root `npm run test:ui` entrypoint via `tools/run_root_test_ui.mjs` (Node 22+) |
+| `AGENTS.md`, `CLAUDE.md`, `CONTROL_PLANE.md`, `ANCHOR.md`, `PUBLIC-RELEASE.md`, `state/`, `.claude/`, `.cursor/`, `.mcp.json`, `requirements-*.txt` | Maintainer, release-checklist, lockfile, and agent-tooling files kept in the repository root (not shipped in the `csl-recursion` package) |
 
 ## Governance and contributing
 

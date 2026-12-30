@@ -18,6 +18,8 @@ string prompt the process exits 2.
 "rate_limit"`` on an error ``result`` line, one of the typed fields the adapter reads), so the
 connection breaker can be tripped without any vendor: no real limit was hit.
 """
+import errno
+import io
 import json
 import os
 import re
@@ -27,19 +29,88 @@ import sys
 import time
 
 LABEL = 'stand-in engine: not Claude Code; no model, no network, no credential'
+_SIGINT_LINE = (json.dumps({
+    'stand_in_engine': True,
+    'type': 'system',
+    'subtype': 'stand_in_sigint',
+    'note': 'SIGINT received: the daemon told the engine to stop',
+}) + '\n').encode('utf-8')
+_sigint_fd = 1
+_in_partial_line = False
+_sigint_handling = False
+
+
+def _stdout_fd():
+    stream = sys.stdout
+    if stream is None:
+        return None
+    fileno = getattr(stream, 'fileno', None)
+    if not callable(fileno):
+        return None
+    try:
+        fd = fileno()
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return fd if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0 else None
+
+
+def _write_all_fd(fd, data, *, track_partial=False):
+    global _in_partial_line
+    view = memoryview(data)
+    if track_partial and view:
+        _in_partial_line = True
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError(errno.EIO, 'short write returned 0 bytes')
+        view = view[written:]
+        if track_partial:
+            _in_partial_line = bool(view)
 
 
 def emit(**fields):
-    sys.stdout.write(json.dumps({'stand_in_engine': True, **fields}) + '\n')
-    sys.stdout.flush()
+    line = json.dumps({'stand_in_engine': True, **fields}) + '\n'
+    fd = _stdout_fd()
+    if fd is None:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        return
+    payload = line.encode('utf-8')
+    mask = getattr(signal, 'pthread_sigmask', None)
+    sigint = getattr(signal, 'SIGINT', None)
+    if mask is not None and sigint is not None:
+        old = mask(signal.SIG_BLOCK, {sigint})
+        try:
+            _write_all_fd(fd, payload, track_partial=True)
+        finally:
+            mask(signal.SIG_SETMASK, old)
+        return
+    _write_all_fd(fd, payload, track_partial=True)
 
 
 def on_sigint(*_):
-    emit(type='system', subtype='stand_in_sigint', note='SIGINT received: the daemon told the engine to stop')
-    os._exit(130)
+    global _sigint_handling
+    if _sigint_handling:
+        return
+    _sigint_handling = True
+    try:
+        payload = b'\n' + _SIGINT_LINE if _in_partial_line else _SIGINT_LINE
+        _write_all_fd(_sigint_fd, payload)
+    except OSError:
+        pass
+    finally:
+        os._exit(130)
 
 
 def main():
+    global _sigint_fd, _in_partial_line, _sigint_handling
+    fd = _stdout_fd()
+    _sigint_fd = 1 if fd is None else fd
+    _in_partial_line = False
+    _sigint_handling = False
     signal.signal(signal.SIGINT, on_sigint)
     # Names only: shows which variables the child-environment policy let through, never a value.
     emit(type='system', subtype='init', note=LABEL, argv=sys.argv[1:], env_names=sorted(os.environ),

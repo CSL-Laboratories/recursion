@@ -36,9 +36,11 @@ class AnswerHistoryTests(unittest.TestCase):
     def history(self):
         return self.bridge.session_status(self.session)["session"]
 
-    def check_final_answer(self):
+    def check_final_answer(self, state="ended"):
         self.daemon.finish(self.run_id, COMPLETE)
+        self.run["state"] = state
         status = self.poll()
+        self.assertEqual(status["state"], state)
         self.assertEqual((status["live"], status["text"]), (False, COMPLETE))
         session = self.history()
         self.assertEqual(session["state"], "idle")
@@ -47,6 +49,72 @@ class AnswerHistoryTests(unittest.TestCase):
         prompt = self.daemon.prompts[turn["run_id"]]
         self.assertIn("Assistant: " + COMPLETE + "\n\nUser (this turn): Next question", prompt)
         self.assertNotIn(PARTIAL, prompt)
+
+    def test_unknown_with_result_immediately_keeps_full_context(self):
+        self.assertTrue(self.poll()["live"])
+        self.check_final_answer("unknown")
+
+    def test_publish_failure_keeps_stream_without_waiting(self):
+        self.run.update(state="ended", detail="result_publish_failed")
+        self.assertFalse(self.poll()["live"])
+        self.assertEqual(self.history()["state"], "idle")
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+
+    def test_observed_publish_failure_ends_an_existing_wait(self):
+        self.run.update(state="ended", observed={"state": "terminated"})
+        self.assertTrue(self.poll()["live"])
+        self.run.pop("output")
+        self.run["observed"] = {"state": "terminated", "detail": "result_publish_failed"}
+        self.bridge.runs()
+        self.assertEqual(self.history()["state"], "idle")
+        self.assertFalse(self.poll()["live"])
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+
+    def test_unknown_with_lost_reboot_observation_is_terminal(self):
+        self.run.update(state="unknown", observed={"state": "lost_reboot"})
+        self.assertFalse(self.poll()["live"])
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+
+    def check_missing_result(self, state):
+        self.run["state"] = state
+        for _ in range(3):
+            self.bridge.runs()
+            self.assertTrue(self.poll()["live"])
+            self.assertEqual(self.history()["state"], "live")
+            self.assertIsNone(self.history()["turns"][0]["answer"])
+        for _ in range(2):
+            self.assertFalse(self.poll()["live"])
+            self.bridge.runs()
+            self.assertEqual(self.history()["state"], "idle")
+            self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+
+    def test_ended_without_result_expires_and_late_result_replaces_stream(self):
+        self.check_missing_result("ended")
+        self.check_final_answer()
+
+    def test_unknown_without_result_expires(self):
+        self.check_missing_result("unknown")
+
+    def test_running_resets_wait_but_switching_between_exit_and_unknown_does_not(self):
+        for state in ("unknown", "unknown", "running", "ended", "unknown", "ended"):
+            self.run["state"] = state
+            self.assertTrue(self.poll()["live"])
+        self.assertFalse(self.poll()["live"])
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+
+    def test_listing_exit_before_status_keeps_session_live_until_result(self):
+        public_fields = set(self.bridge.lineage()[0])
+        self.run["state"] = "ended"
+        self.bridge.runs()
+        self.assertEqual(set(self.bridge.lineage()[0]), public_fields)
+        self.assertEqual(self.history()["turns"][0]["state"], "ended")
+        self.assertEqual(self.history()["state"], "live")
+        self.assertTrue(self.poll()["live"])
+        self.daemon.finish(self.run_id, COMPLETE)
+        self.assertFalse(self.poll()["live"])
+        self.bridge.runs()
+        self.assertEqual(self.history()["state"], "idle")
+        self.assertEqual(self.history()["turns"][0]["answer"], COMPLETE)
 
     def test_unknown_blip_and_exit_before_result_keep_polling(self):
         for state in ("running", "unknown", "running", "ended"):

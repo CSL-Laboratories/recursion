@@ -13,7 +13,7 @@ import copy
 import os
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -164,6 +164,12 @@ class DaemonSessionsBridge:
             if not self._attached:
                 return
             self._attached = False
+            # First: removing an observer calls into the daemon, which can attach a later bridge from there.
+            self.orchestrator.set_starter(None)
+            self.orchestrator.set_turn_starter(None)
+            self.orchestrator.set_stopper(None)
+            self.orchestrator.set_session_stopper(None)
+            self.orchestrator.set_refresh_hook(None)
             for owner, name, observer in (
                 (getattr(self._control, "starter", None), "remove_result_observer", self.on_run_result),
                 (self._control, "remove_run_observer", self.on_run_event),
@@ -176,11 +182,6 @@ class DaemonSessionsBridge:
                         log.exception("failed to detach daemon observer: %s", name)
             with self._lock:
                 self._early_results.clear()
-            self.orchestrator.set_starter(None)
-            self.orchestrator.set_turn_starter(None)
-            self.orchestrator.set_stopper(None)
-            self.orchestrator.set_session_stopper(None)
-            self.orchestrator.set_refresh_hook(None)
 
     def _is_internal_start(self) -> bool:
         return getattr(self._tls, "internal_start", 0) > 0
@@ -392,9 +393,10 @@ class DaemonSessionsBridge:
         return out
 
     def stop_subagent_run(self, sub: SubagentRecord) -> Mapping[str, Any]:
-        if not sub.child_run_id:
-            return {"code": "stopped"}
-        return self._call_run_stop(sub.child_run_id)
+        run_id, mine = sub.child_run_id, ("subagent", sub.subagent_id)
+        with self._lock:  # an id that is another's run by now says that sub's own run is over
+            owned = self._managed_runs.get(run_id, mine)[:2] == mine
+        return self._call_run_stop(run_id) if run_id and owned else {"code": "stopped"}
 
     def _observe_record(self, record: Mapping[str, Any], *, full: bool = True) -> dict[str, Any]:
         if self._control is not None:
@@ -445,22 +447,21 @@ class DaemonSessionsBridge:
                     self._run_states[run_id] = st
                 return st in _TERMINAL_DAEMON_STATES
         with self._lock:
-            st = self._run_states.get(run_id)
-        return st in _TERMINAL_DAEMON_STATES if st is not None else False
+            return self._run_states.get(run_id) in _TERMINAL_DAEMON_STATES
 
-    def stop_session_runs(self, session: SessionRecord) -> Mapping[str, Any]:
-        sid = session.session_id
+    def session_run_ids(self, sid: str) -> list[str]:
         with self._lock:
-            run_ids = list(self._session_runs.get(sid, ()))
-            for arid in self._pending_aborted_runs.get(sid, ()):
-                if arid not in run_ids:
-                    run_ids.append(arid)
-        if not run_ids:
-            return {"code": "ended", "stopped_runs": []}
-        pending, stopped = [], []
-        for run_id in reversed(run_ids):
+            return list(dict.fromkeys((*self._session_runs.get(sid, ()), *self._pending_aborted_runs.get(sid, ()))))
+
+    def stop_session_runs(
+        self, session: SessionRecord, *, owns: Callable[[str], bool] = lambda _run_id: True,
+    ) -> Mapping[str, Any]:
+        sid, pending, stopped = session.session_id, [], []
+        for run_id in reversed(self.session_run_ids(sid)):
             if self._run_is_terminal(run_id):
                 self._clear_pending_aborted(sid, run_id)
+                continue
+            if not owns(run_id):  # a later session's under the same id; asked last, right before its Stop
                 continue
             try:
                 ans = self._call_run_stop(run_id)
@@ -495,7 +496,7 @@ class DaemonSessionsBridge:
             log.debug("sessions bridge could not read initial control registry", exc_info=True)
             return
         # Oldest first: past the store's cap, the sessions kept are the latest ones.
-        records.sort(key=lambda rec: rec["started_at"] if type(rec.get("started_at")) in (int, float) else 0.0)
+        records.sort(key=lambda rec: rec["started_at"] if isinstance(rec.get("started_at"), (int, float)) else 0.0)
         for rec in records:
             self.sync_run_record(rec)
 

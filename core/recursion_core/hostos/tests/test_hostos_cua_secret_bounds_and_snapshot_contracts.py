@@ -3,7 +3,8 @@
 * A node that holds a secret under a telling key (``password``, ``attributes.api_token``) is redacted,
   and a numeric flag (``"secure": 1``) counts as set.
 * Pixels are 0-based: ``x == width`` and ``y == height`` are off screen.
-* An ordinary key that only resembles a secret one (``tokenCount``, ``pinToTaskbar``) hides nothing.
+* An ordinary key that only resembles a secret one (``tokenCount``, ``reasoning_tokens``, ``pinToTaskbar``)
+  hides nothing.
 * An escrow snapshot checks and copies the items of ``list`` and ``tuple`` subclasses too, and never
   mixes the items of two states of a list that another thread replaces.
 * A screenshot that is not base64 is refused with ``ComputerUseError``.
@@ -66,6 +67,11 @@ class SecretNodeContract(unittest.TestCase):
             "pincode", "pin-entry", "ssn", "userSSN", "cvv", "cvv2", "cardCvc", "PASSWORD", "PassWord", "secretArn",
             "tokenCountSecret", "password_token_count", "token_count_token", "Enter PIN to start",
             "tokenizerPassword", "tokenizerpassword",
+            "access_tokens", "authTokens", "id_tokens", "csrfTokens", "session_tokens", "bearer_tokens", "apiTokens",
+            "oauth_tokens", "OAuthTokens", "jwt_tokens", "reset_tokens", "device-tokens", "accesstokens",
+            "tokens_value", "reasoning_token", "reasoning_tokens_password", "reasoning_tokens_access_token", "pins",
+            "pinNumber", "pin_value", "pinInput", "account_pin", "cardPin", "sim_pin", "unlockPin", "confirm-pin",
+            "new_pin", "currentPin", "security_pin", "pin_digits", "pinTabPassword", "pin_sha256", "raw_pin",
         ):
             with self.subTest(key=key):
                 out = self.assert_hidden({"role": "text", key: LEAK, "value": LEAK})
@@ -117,6 +123,11 @@ class SecretNodeContract(unittest.TestCase):
             "max_tokens", "inputTokens", "tokenExpiresAt", "pinToTaskbar", "pin_to_taskbar", "PinToStart",
             "canPinToTop", "pinned", "isPinned", "unpin", "pinLength", "cookieConsent", "cookiesEnabled",
             "secretary", "insecure", "className", "hotpink", "opinion",
+            "reasoning_tokens", "cache_read_tokens", "cache_write_tokens", "tokenCounts", "pinToTaskBar",
+            "data-pin-to-taskbar", "token_counts", "input_tokens", "output_tokens", "prompt_tokens",
+            "completion_tokens", "total_tokens", "cache_read_input_tokens", "cacheWriteInputTokens",
+            "reasoningOutputTokens", "completion_tokens_details", "tokens_in", "tokensPerSecond", "reasoningtokens",
+            "session_input_tokens", "pin_state", "pin_tab", "pinPosition", "is-pinned", "map_pins",
         ):
             for val in (7, True, "plain", ["plain"]):
                 with self.subTest(key=key, val=val):
@@ -125,6 +136,13 @@ class SecretNodeContract(unittest.TestCase):
                     self.assert_shown({"id": key, "role": "text", "name": key, "value": val})
                     for name in ("name", "key", "attr"):
                         self.assert_shown({"role": "text", "attributes": [{name: key, "value": val}], "value": "plain"})
+
+    def test_a_usage_report_keeps_its_counters_and_its_subtree(self):
+        usage = {"input_tokens": 5, "output_tokens": 6, "reasoning_tokens": 7, "cache_read_tokens": 8,
+                 "cache_write_tokens": 9}
+        child = {"id": "b", "role": "text", "value": "plain"}
+        self.assert_shown({"id": "a", "role": "group", "attributes": usage, "usage": usage, "children": [child]})
+        self.assert_hidden({"id": "a", "role": "group", "attributes": {**usage, "access_tokens": [LEAK]}, "value": LEAK})
 
     def test_a_label_that_asks_for_a_secret_hides_its_node(self):
         for label in ("PIN, length 4", "Enter PIN to start", "PIN (4 digits)", "Token type: Bearer", "PIN", "userPIN"):

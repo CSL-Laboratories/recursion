@@ -1,4 +1,7 @@
-"""Private journal persistence, snapshot, and validation guards for ``cua_escrow``."""
+"""Private journal persistence, snapshot, and validation guards for ``cua_escrow``.
+
+Also names the secrets of an accessibility tree for ``computer_use`` (``key_holds_secret``, ``is_secret_marker``).
+"""
 from __future__ import annotations
 
 import contextlib
@@ -11,6 +14,86 @@ from collections.abc import Mapping
 from pathlib import Path
 
 _ORIG_PATH_READ_BYTES = Path.read_bytes
+
+_SECRET_ROLES = frozenset({
+    "password", "passwordtext", "passwordfield", "securetext", "secureinput", "axsecuretextfield",
+    "pin", "passcode", "secret",
+})
+_SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
+_SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
+_SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
+_SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
+_SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
+# Compounds that measure or describe a secret word, or only contain one. An unknown one ("tokenBlob") stays secret.
+_ORDINARY_KEY_RE = re.compile(
+    r"(?:tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|_insecure"
+    r"|(?:token|cookie|pin|otp|cvv)s?_?(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index"
+    r"|offset|rate|per|ttl|expiry|expires|expiration)s?|cookies?_?(?:consent|policy|banner|notice|settings|enabled)"
+    r"|_(?:max|min|num|total|input|output|prompt|completion|cached|used|remaining)_?tokens)(?=_)"
+)
+# "tokens" counts text ("reasoning_tokens") unless one of these words says that it grants access or holds the value.
+_TOKENS_SECRET_WORDS = frozenset({
+    "access", "refresh", "auth", "oauth", "authentication", "authorization", "id", "csrf", "xsrf", "session",
+    "bearer", "api", "jwt", "secret", "private", "reset", "verify", "verification", "recovery", "invite", "pat",
+    "client", "service", "device", "login", "sso", "saml", "mfa", "github", "gitlab", "slack", "npm", "webhook",
+    "bot", "deploy", "my", "value", "values", "blob", "blobs", "hash", "hashes", "string", "strings", "list",
+    "store", "jar",
+})
+# "pin" is the verb of a window or tab ("pin_to_taskbar") unless it stands alone or beside one of these words.
+_PIN_SECRET_WORDS = frozenset({
+    "code", "number", "num", "value", "entry", "enter", "input", "field", "user", "account", "card", "atm", "sim",
+    "unlock", "verify", "auth", "pass", "secret", "login", "lock", "confirm", "current", "new", "old", "reset",
+    "pad", "digit", "digits", "security", "recovery", "access", "admin", "bank", "credit", "debit", "device",
+    "door", "encrypted", "hash", "master", "my", "parental", "payment", "phone", "temp", "voicemail", "wallet",
+    "your", "raw", "salt", "digest", "sha",
+})
+
+
+def _is_ordinary_word(word: str, others: frozenset[str]) -> bool:
+    """True for a "tokens" or "pin" that ``others``, the rest of its key, show to be a counter or a UI verb."""
+    if word == "pin" or word == "pins":
+        return bool(others) and not others & _PIN_SECRET_WORDS
+    if not word.endswith("tokens"):
+        return False
+    prefix = word[:-len("tokens")]  # "accesstokens" is judged like "access_tokens"
+    return bool(prefix or others) and not others & _TOKENS_SECRET_WORDS and not (
+        prefix and prefix.endswith(tuple(_TOKENS_SECRET_WORDS)))
+
+
+def _key_words(key: str) -> str:
+    """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), without the ordinary ones ("tokenCount")."""
+    snake = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
+    rest = _ORDINARY_KEY_RE.sub("_", "_" + re.sub(r"[^a-z]+", "_", snake.lower()).strip("_") + "_")
+    words = [w for w in rest.split("_") if w]
+    return "_" + "_".join(w for w in words if not _is_ordinary_word(w, frozenset(words) - {w})) + "_"
+
+
+def is_secret_marker(val: str, *, include_states: bool = False) -> bool:
+    """True when ``val``, a role, an identifier or a label, names a secret."""
+    low = val.strip().lower()
+    compact = re.sub(r"[^a-z0-9]+", "", low)
+    if re.fullmatch(r"[a-z0-9_.-]+", low):  # an identifier is judged like a key; a label ("PIN, length 4") is not
+        val = _key_words(val)
+        low = compact = val.replace("_", "")
+    if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
+        return True
+    words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
+    return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
+
+
+def key_holds_secret(key: str, val: object) -> bool:
+    """True when ``key`` names a secret and ``val`` is neither empty nor an explicit "false" flag."""
+    words = _key_words(key)
+    if not (_SECRET_KEY_RE.search(words) or any(tok in words.replace("_", "") for tok in _SECRET_KEY_SUBSTR)):
+        return False
+    kind = type(val)
+    if val is None or kind is bool or kind is int or kind is float:
+        return bool(val)
+    if kind is str:
+        return val != "" and val.strip().lower() not in ("false", "0", "no")
+    if isinstance(val, (Mapping, list, tuple)):
+        return len(val) > 0
+    return True
 
 
 def journal_bytes_match(path: Path, expected: bytes) -> bool | None:

@@ -22,7 +22,6 @@ import contextlib
 import copy
 import hashlib
 import math
-import re
 import struct
 import threading
 import time
@@ -39,6 +38,7 @@ from recursion_core.hostos._computer_use_host import (
     HostDesktopBackend,
     _XDOTOOL_KEYSYMS,
 )
+from recursion_core.hostos._cua_escrow_guards import is_secret_marker, key_holds_secret
 
 __all__ = [
     "ALL_ACTIONS", "ALLOWED_BUTTONS", "ALLOWED_KEYS", "ALLOWED_MODIFIERS",
@@ -77,25 +77,6 @@ _SECRET_ID_KEYS = frozenset({
     "role", "subrole", "kind", "type", "id", "name", "label", "title",
     "axrole", "axsubrole", "axroledescription", "axdescription", "ariarole", "arialabel",
 })
-_SECRET_ROLES = frozenset({
-    "password", "passwordtext", "passwordfield", "securetext", "secureinput", "axsecuretextfield",
-    "pin", "passcode", "secret",
-})
-_SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
-_SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
-# Keys are matched as "_"-joined lowercase words ("userPIN" -> "_user_pin_"). Ordinary compounds are cut out first,
-# from a fixed list, so an unknown compound of a secret word ("tokenBlob") stays secret.
-_ORDINARY_KEY_RE = re.compile(
-    r"(?:tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|_insecure"
-    r"|(?:token|cookie|pin|otp|cvv)s?_?(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index"
-    r"|offset|rate|per|ttl|expiry|expires|expiration)|cookies?_?(?:consent|policy|banner|notice|settings|enabled)"
-    r"|_(?:max|min|num|total|input|output|prompt|completion|cached|used|remaining)_?tokens"
-    r"|^_(?:(?:is|can|auto|allow|should)_)?pin_to_(?:taskbar|start|top|bottom|left|right|side|desktop|dock|toolbar"
-    r"|sidebar|screen|home|menu|window))(?=_)"
-)
-_SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
-_SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
-_SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _CHILD_CONTAINER_KEYS = frozenset({"children", "childnodes", "axchildren", "subnodes", "nodes", "elements", "items"})
 _SAFE_STRUCTURAL_KEYS = frozenset({
     "id", "role", "subrole", "kind", "type", "bounds", "x", "y", "width", "height",
@@ -377,39 +358,6 @@ def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
     return True
 
 
-def _key_words(key: str) -> str:
-    """The words of ``key`` as "_a_b_", without ordinary compounds such as "tokenCount"."""
-    words = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
-    return _ORDINARY_KEY_RE.sub("_", "_" + re.sub(r"[^a-z]+", "_", words.lower()).strip("_") + "_")
-
-
-def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
-    low = val.strip().lower()
-    compact = re.sub(r"[^a-z0-9]+", "", low)
-    if re.fullmatch(r"[a-z0-9_.-]+", low):  # an identifier is judged like a key; a label ("PIN, length 4") is not
-        val = _key_words(val)
-        low = compact = val.replace("_", "")
-    if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
-        return True
-    words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
-    return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
-
-
-def _key_holds_secret(key: str, val: Any) -> bool:
-    """True when ``key`` names a secret and ``val`` is neither empty nor an explicit "false" flag."""
-    words = _key_words(key)
-    if not (_SECRET_KEY_RE.search(words) or any(tok in words.replace("_", "") for tok in _SECRET_KEY_SUBSTR)):
-        return False
-    kind = type(val)
-    if val is None or kind is bool or kind is int or kind is float:
-        return bool(val)
-    if kind is str:
-        return val != "" and val.strip().lower() not in ("false", "0", "no")
-    if isinstance(val, (Mapping, list, tuple)):
-        return len(val) > 0
-    return True
-
-
 _META_MAX_DEPTH = 8
 _META_MAX_ITEMS = 64
 
@@ -418,7 +366,7 @@ def _meta_list_is_secret(items: list[Any] | tuple[Any, ...], depth: int) -> bool
     if depth > _META_MAX_DEPTH or len(items) > _META_MAX_ITEMS:
         return True
     for item in items:
-        if type(item) is str and _str_is_secret_marker(item, include_states=True):
+        if type(item) is str and is_secret_marker(item, include_states=True):
             return True
         if isinstance(item, Mapping) and _meta_mapping_is_secret(item, depth + 1):
             return True
@@ -434,17 +382,17 @@ def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
     if pair_key is not None and ("value" in meta or "val" in meta):
         pair_val = meta["value"] if "value" in meta else meta["val"]
         norm_pk = _norm_key(pair_key)
-        if (norm_pk in _SECRET_FLAG_KEYS and _is_truthy_flag(pair_val)) or _key_holds_secret(pair_key, pair_val):
+        if (norm_pk in _SECRET_FLAG_KEYS and _is_truthy_flag(pair_val)) or key_holds_secret(pair_key, pair_val):
             return True
-        if norm_pk in _SECRET_ID_KEYS and type(pair_val) is str and _str_is_secret_marker(pair_val, include_states=True):
+        if norm_pk in _SECRET_ID_KEYS and type(pair_val) is str and is_secret_marker(pair_val, include_states=True):
             return True
     for key, val in meta.items():
         if type(key) is not str:
             continue
         norm_k = _norm_key(key)
-        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or _key_holds_secret(key, val):
+        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or key_holds_secret(key, val):
             return True
-        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val, include_states=True):
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and is_secret_marker(val, include_states=True):
             return True
         if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
             if _meta_mapping_is_secret(val, depth + 1):
@@ -460,9 +408,9 @@ def _is_secret_node(node: Mapping[str, Any]) -> bool:
         if type(key) is not str:
             continue
         norm_k = _norm_key(key)
-        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or _key_holds_secret(key, val):
+        if (norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val)) or key_holds_secret(key, val):
             return True
-        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val):
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and is_secret_marker(val):
             return True
         if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
             if _meta_mapping_is_secret(val, 1):

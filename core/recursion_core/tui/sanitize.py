@@ -327,7 +327,7 @@ def field(value: object) -> str:
 
 
 def cell_width(ch: str) -> int:
-    if unicodedata.combining(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 

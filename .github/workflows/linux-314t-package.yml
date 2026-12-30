@@ -101,6 +101,10 @@ jobs:
         shell: bash
         run: '"$RUNNER_TEMP/release-tools/bin/python" -P -m twine check --strict "$RUNNER_TEMP"/dist/*'
 
+      - name: Check the Beta packaging contract on the built archives
+        shell: bash
+        run: python -X utf8 -B tools/check_beta_packaging.py --json --dist-dir "$RUNNER_TEMP/dist"
+
       - name: Built-wheel and archive tests, no skip allowed
         working-directory: core
         shell: bash

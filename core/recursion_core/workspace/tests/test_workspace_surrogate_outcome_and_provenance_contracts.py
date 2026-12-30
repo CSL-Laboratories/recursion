@@ -12,6 +12,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,9 +20,10 @@ from unittest import mock
 from recursion_core.events import turnlog
 from recursion_core.events.tests import sqlite_wal_stub
 from recursion_core.vfs.capture import snapshot_from_files
-from recursion_core.vfs.names import NameRefused
+from recursion_core.vfs.names import MAX_COMPONENT_CHARS, MAX_DEPTH, MAX_NAME_CHARS, NameRefused, join
 from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace import _flight_store as flight_store
+from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace import _types as wt
 from recursion_core.workspace import flight_recorder
 from recursion_core.workspace._flight_schema import MAX_PROSE_BYTES
@@ -178,24 +180,79 @@ class ProvenanceKnownDirsTests(unittest.TestCase):
             with self.subTest(kind=type(name).__name__), self.assertRaises(NameRefused):
                 self._provenance(name).checked()
 
-    def test_turn_log_with_a_traversal_name_is_refused(self) -> None:
+    def _reload_turn_log(self, prov: wt.EvidenceProvenance, **stored: object) -> wt.FlightBundle:
+        """Record a run that carries ``prov`` in a turn log and load it back.
+
+        ``stored`` replaces provenance fields as they are written, so the log's digests cover those values.
+        """
+        replaced: list[bool] = []
+
+        def encode(obj: object) -> str:
+            if type(obj) is dict and "known_dirs" in obj:
+                replaced.append(True)
+                obj = {**obj, **stored}
+            return wt.canonical_json(obj)
+
         if turnlog.fcntl is None and turnlog.msvcrt is None:  # no file lock here; this log has one user
             self.enterContext(mock.patch.object(turnlog, "fcntl", SimpleNamespace(
                 LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=lambda _fd, _op: None)))
-        for name, refused in (("y", False), ("../x", True)):
-            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="ws-prov-") as tmp:
-                prov = self._provenance(name)
-                with flight_recorder.CausalFlightRecorder(turnlog_dir=tmp) as rec:
-                    mount = Mount(snapshot_from_files({"/d/x": b"x"}))
-                    session = rec.start_session(
-                        "tl", mount, mount.main, partial_workspace=True, evidence_provenance=prov)
-                    self.assertTrue(session.finish(failed=True)[1].promoted)
-                    path = rec.turnlog.path
-                if refused:
-                    with self.assertRaises(NameRefused):
-                        flight_recorder.load_bundle_from_turnlog(path, "tl")
-                else:
-                    self.assertEqual(flight_recorder.load_bundle_from_turnlog(path, "tl").evidence_provenance, prov)
+        with tempfile.TemporaryDirectory(prefix="ws-prov-") as tmp:
+            with (mock.patch.object(persist, "canonical_json", encode),
+                  flight_recorder.CausalFlightRecorder(turnlog_dir=tmp) as rec):
+                mount = Mount(snapshot_from_files({"/d/x": b"x"}))
+                session = rec.start_session(
+                    "tl", mount, mount.main, partial_workspace=True, evidence_provenance=prov)
+                self.assertTrue(session.finish(failed=True)[1].promoted)
+                path = rec.turnlog.path
+            self.assertTrue(replaced)
+            return flight_recorder.load_bundle_from_turnlog(path, "tl")
+
+    def test_turn_log_with_a_traversal_name_is_refused(self) -> None:
+        prov = self._provenance("y")
+        self.assertEqual(self._reload_turn_log(prov).evidence_provenance, prov)
+        with self.assertRaises(NameRefused):
+            self._reload_turn_log(self._provenance("../x"))
+
+    def test_turn_log_never_turns_a_stored_value_into_a_name(self) -> None:
+        for name in (1, None, True, 1.5, ["x"], {"x": 1}):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^provenance_dirs_invalid$"):
+                self._reload_turn_log(self._provenance("y"), known_dirs={"/d": [["x", "file"], [name, "file"]]})
+
+    def test_turn_log_with_a_malformed_provenance_shape_is_refused(self) -> None:
+        prov = self._provenance("y")
+        good = {"/d": [["x", "file"], ["y", "file"]]}
+        self.assertEqual(self._reload_turn_log(prov, known_dirs=good).evidence_provenance, prov)
+        for entries in (None, "ab", 1, {"ab": 1}, ["ab"], [None], [["y"]], [["y", "file", "z"]], [{"y": 1, "z": 2}],
+                        [["y", None]], [["y", 1]], [["y", ["file"]]], [["y", "link"]]):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "^provenance_dirs_invalid$"):
+                self._reload_turn_log(prov, known_dirs={"/d": entries})
+        for field in ("known_contents", "known_absent", "known_dirs", "blob_shas"):
+            for value in (None, "ab", 1):
+                with (self.subTest(field=field, value=value),
+                      self.assertRaisesRegex(ValueError, "^provenance_fields_invalid$")):
+                    self._reload_turn_log(prov, **{field: value})
+        with self.assertRaisesRegex(ValueError, "^provenance_contents_invalid$"):
+            self._reload_turn_log(prov, known_contents=["ab"])
+        with self.assertRaises(NameRefused):
+            self._reload_turn_log(prov, known_absent=[None])
+
+    def test_child_path_over_the_combined_limits_is_refused_by_both_loaders(self) -> None:
+        part = "/" + "p" * MAX_COMPONENT_CHARS
+        full = part * (MAX_NAME_CHARS // len(part))
+        self.assertEqual(len(full), MAX_NAME_CHARS)
+        cases = (("depth", "/d" * MAX_DEPTH, "/d" * (MAX_DEPTH - 1)), ("length", full, full[:-2]))
+        for loader in (self._reload, self._reload_turn_log):
+            for code, at_limit, one_child_left in cases:
+                with self.subTest(code=code, loader=loader.__name__):
+                    empty = replace(self._provenance("y"), known_dirs=((at_limit, ()),))
+                    self.assertEqual(loader(empty).evidence_provenance, empty)  # the directory itself is valid
+                    fits = self._provenance("y", one_child_left)
+                    self.assertEqual(loader(fits).evidence_provenance, fits)
+                    with self.assertRaises(NameRefused) as joined:
+                        join(at_limit, "y")
+                    with self.assertRaises(NameRefused) as caught:
+                        loader(self._provenance("y", at_limit))
+                    self.assertEqual((caught.exception.code, joined.exception.code), (code, code))
 
 
 if __name__ == "__main__":

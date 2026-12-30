@@ -260,11 +260,11 @@ class EvidenceProvenance:
     known_blobs: tuple[tuple[str, bytes], ...] = ()
 
     def checked(self) -> EvidenceProvenance:
-        """Return self, or raise ``NameRefused`` when stored ``known_dirs`` hold a name the VFS would refuse."""
+        """Return self, or raise ``NameRefused`` when stored ``known_dirs`` hold a path the VFS would refuse."""
         for directory, entries in self.known_dirs:
-            vfs_names.canonical(directory)
+            vfs_names.canonical(directory)  # an empty listing has no child path to check it through
             for name, _kind in entries:
-                vfs_names.check_component(name)
+                vfs_names.join(directory, name)  # the whole child path: depth and length limits count both parts
         return self
 
     def approx_bytes(self, exclude_shas=()) -> int:

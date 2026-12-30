@@ -48,6 +48,7 @@ from recursion_core.workspace._dwpd import (
     wal_committed_page_bytes,
     wal_write_bytes,
 )
+from recursion_core.workspace._flight_workspace_capture import deserialize_provenance_envelope
 from recursion_core.workspace._types import (
     AmbientBoundary,
     BoundarySnapshot,
@@ -496,20 +497,8 @@ def reconstruct_bundle_from_turns(
     prov_obj: EvidenceProvenance | None = None
     prov_json_raw = boundary_payload.get("provenance_json", "")
     if prov_json_raw:
-        pd = json.loads(prov_json_raw)
-        prov_blob_shas = pd.get("blob_shas", [])
-        for sha in prov_blob_shas:
-            if sha not in blobs:
-                raise ValueError(f"missing_persisted_blob:{sha}")
-        prov_obj = EvidenceProvenance(
-            known_contents=tuple((str(p), str(s)) for p, s in pd.get("known_contents", ())),
-            known_absent=tuple(str(p) for p in pd.get("known_absent", ())),
-            known_dirs=tuple(
-                (str(d), tuple((str(n), str(k)) for n, k in ents))
-                for d, ents in sorted(pd.get("known_dirs", {}).items())
-            ),
-            known_blobs=tuple((str(sha), blobs[str(sha)]) for sha in sorted(prov_blob_shas)),
-        ).checked()
+        # The envelope loader's validator: shapes, names and kinds are checked as stored, never through str().
+        prov_obj = deserialize_provenance_envelope(json.loads(prov_json_raw), blobs).checked()
     amb_data = json.loads(boundary_payload["ambient_json"])
     ambient = AmbientBoundary.create(
         permissions=amb_data.get("permissions", ()),

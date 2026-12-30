@@ -110,7 +110,7 @@ def _deserialize_bundle_envelope(
             _need(type(d) is str and isinstance(ents, list) and not any(not isinstance(p, list) or len(p) != 2 for p in ents), "dir_listings_invalid")
             dl_items.append((d, tuple((str(p[0]), str(p[1])) for p in ents)))
         dir_listings = tuple(dl_items)
-        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if (raw_prov := doc.get("evidence_provenance")) is not None else None
+        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs).checked() if (raw_prov := doc.get("evidence_provenance")) is not None else None
         all_blobs = {**dict(prov_obj.known_blobs), **content_blobs} if prov_obj is not None else content_blobs
         pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
         pre_prov = persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings, provenance=prov_obj) if prov_obj is not None else None

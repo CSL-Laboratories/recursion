@@ -98,10 +98,10 @@ def _bounded_json(text: str) -> Any:
 
 def _result_copy(value: Any, depth: int = 0) -> Any:
     """Copy supported result values, preserving tuples and isolating every mutable container."""
-    if depth > 100:
-        raise PortError('result nesting exceeds 100 containers')
     if type(value) in (type(None), bool, int, float, str):
         return value
+    if depth >= 100 and type(value) in (dict, list, tuple):
+        raise PortError('result nesting exceeds 100 containers')
     if type(value) is dict:
         if any(type(key) is not str for key in value):
             raise PortError('result keys must be strings')

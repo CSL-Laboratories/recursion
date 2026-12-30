@@ -38,14 +38,16 @@ def _python_hash(data: bytes) -> bytes:
 
 
 _HASH_CACHE: tuple[object, ...] = ()
+_ND = None  # Set only from a completed import: sys.modules exposes a module while its body still runs.
 _ENV_FAST = (os.environ, os.environ._data, os.environ.encodekey("RECURSION_NATIVE"), os.environ.encodekey("RECURSION_NATIVE_SHADOW")) if hasattr(os.environ, "_data") and callable(getattr(os.environ, "encodekey", None)) else None
 
 
 def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
-    global _HASH_CACHE
+    global _HASH_CACHE, _ND
     mods, env, ef = sys.modules, os.environ, _ENV_FAST
-    if (nd := mods.get("recursion_core.plugin_security._native_dispatch")) is None:
-        from recursion_core.plugin_security import _native_dispatch as nd
+    if (nd := _ND) is None or mods.get("recursion_core.plugin_security._native_dispatch") is not nd:
+        from recursion_core.plugin_security import _native_dispatch as nd  # Waits on the per-module import lock.
+        _ND = nd
     nat, miss = nd._native, nd._MISSING; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
     raw, shadow = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
     p, tag = (nat.probe, None) if probe is None else (probe, bool(enabled))

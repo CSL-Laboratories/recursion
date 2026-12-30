@@ -22,7 +22,7 @@ from recursion_core.control.mcp.framing import FrameWriter, encode
 from recursion_core.control.mcp.replies import ReplyQueue
 from recursion_core.control.mcp.stdio import FdWriter
 
-from .support import HANG_GUARD_S, Capture, Events, GateAPI, Stalling
+from recursion_core.control.mcp.tests.support import HANG_GUARD_S, Capture, Events, GateAPI, Stalling
 
 FD = 123456  # never opened: every write to it is answered by the test
 SPIN_LIMIT = 50

@@ -396,25 +396,28 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 continue
             elif kind == "agent_end":
                 messages = msg.get("messages")
-                if isinstance(messages, list):
-                    check = partial(_check_deadline, deadline_at, clock)
-                    _reconcile_agent_end_text(messages, text_parts, bounds, check)
-                    fresh = _unrecorded_usage(
-                        messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
-                    for index, entry in enumerate(messages):
-                        if index % _CHECK_EVERY == _CHECK_EVERY - 1:
-                            check()
-                        got_u, err_f = _consume_pi_message(
-                            engine, entry, conn_id, model, text_parts, events, recorded,
-                            collect_text=False, record_usage=index in fresh,
-                        )
-                        usage_seen = usage_seen or got_u
-                        if err_f is not None:
-                            last_error = err_f
-                            found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
-                            limit = _merge_limit(found, limit)
+                check = partial(_check_deadline, deadline_at, clock)
+                try:
+                    if isinstance(messages, list):
+                        _reconcile_agent_end_text(messages, text_parts, bounds, check)
+                        fresh = _unrecorded_usage(
+                            messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
+                        for index, entry in enumerate(messages):
+                            if index % _CHECK_EVERY == _CHECK_EVERY - 1:
+                                check()
+                            got_u, err_f = _consume_pi_message(
+                                engine, entry, conn_id, model, text_parts, events, recorded,
+                                collect_text=False, record_usage=index in fresh,
+                            )
+                            usage_seen = usage_seen or got_u
+                            if err_f is not None:
+                                last_error = err_f
+                                found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
+                                limit = _merge_limit(found, limit)
+                    check()
+                except Deadline:
                     if limit is None and last_error is None:
-                        check()  # an answer can be too late; a limit or an error found is reported all the same
+                        raise  # an answer can be too late; a limit or an error found is reported all the same
                 return _finish_turn(engine, rid, conn_id, model, text_parts, events,
                                     usage_seen, limit, last_error, clock, wall_clock)
             elif kind == "turn.completed":

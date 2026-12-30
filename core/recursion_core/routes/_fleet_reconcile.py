@@ -16,7 +16,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cache
 from heapq import heappop, heappush
-from itertools import islice
+from itertools import count, islice
 from typing import NamedTuple
 
 from recursion_core.routes import usage as u
@@ -24,6 +24,7 @@ from recursion_core.routes import usage as u
 _TOOL_CALLS = frozenset({"toolCall", "tool_call", "toolUse", "tool_use", "functionCall", "function_call"})
 _CHECK_EVERY = 256  # steps between two looks at the deadline
 _FEW = 8  # offsets that are cheaper to compare one by one than all at once
+_LOOSE_TURNS = 8  # searches that may take any cheapest way before only the shortest ones will do
 _MEMO_BYTES = 4 << 20  # what the remembered comparisons of one piece may hold
 
 _Keys = Callable[["_Report", bool], list[tuple]]
@@ -252,8 +253,12 @@ def _known_keys(seen: list[_Report], pairs: dict[int, int], keys: _Keys) -> Iter
 
 def _pair_by_figures(seen: list[_Report], finals: list[_Report], pairs: dict[int, int], keys: _Keys,
                      check: Callable[[], None]) -> None:
-    """Pair on the keys, preferring equal figures, then supplemented ones, then corrected ones."""
-    _pair_reports(seen, finals, pairs, lambda r, is_seen: [(*key, r.usage) for key in keys(r, is_seen)],
+    """Pair on the keys, preferring equal figures, then supplemented ones, then corrected ones.
+
+    Figures are only equal when both sides gave the same ones. The usage is no sign of that: an output count
+    that was never given reads like one of zero there. Together the figures decide the usage.
+    """
+    _pair_reports(seen, finals, pairs, lambda r, is_seen: [(*key, r.figures) for key in keys(r, is_seen)],
                   in_order=False, check=check)
     for known in _known_keys(seen, pairs, keys):
         _pair_reports(seen, finals, pairs, known, in_order=False, check=check)
@@ -269,8 +274,8 @@ def _links(seen: Iterable[_Report], finals: Iterable[_Report], step: int,
     out, so all the messages that can take the same partners at the same costs have the same links. A link is
     given as a number, which is its place in the list of costs.
     """
-    asked: dict[tuple, dict[tuple, set[tuple]]] = {}  # key -> shape -> the figures some report gives
-    number: dict[tuple, int] = {}
+    # key -> its own link, the links it has with all figures, and shape -> those it has with the figures given
+    asked: dict[tuple, tuple[int, dict[tuple, int], dict[tuple, dict[tuple, int]]]] = {}
     price: list[int] = []
     ours: dict[_Report, list[int]] = {}
     theirs: dict[_Report, tuple] = {}
@@ -280,54 +285,146 @@ def _links(seen: Iterable[_Report], finals: Iterable[_Report], step: int,
         if len(ours) % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
         shape, sure = _shape(report), _call_keys(report, True)
-        given = tuple(report.figures[k] for k in shape)
+        given = tuple([report.figures[k] for k in shape])
         links = ours[report] = []
         for key in _id_keys(_message_keys(report, True), report, True):
             base = 0 if key[0] in sure else step * step
-            asked.setdefault(key, {}).setdefault(shape, set()).add(given)
-            for link, cost in (((key, report.usage), base), ((key, shape, given), base + 1), ((key,), base + step)):
-                at = number.setdefault(link, len(price))
-                if at == len(price):
+            if key not in asked:
+                asked[key] = len(price), {}, {}
+                price.append(base + step)
+            alone, equal, added = asked[key]
+            links.append(alone)
+            for known, figures, cost in ((equal, report.figures, base), (added.setdefault(shape, {}), given, base + 1)):
+                if figures not in known:
+                    known[figures] = len(price)
                     price.append(cost)
-                links.append(at)
+                links.append(known[figures])
     shared: set[int] = set()
+    wanted: dict[tuple, list[tuple]] = {}  # id, text and tool calls -> what is asked of a message with them
     for final in finals:
         if final in theirs:
             continue
         if len(theirs) % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
-        links = []
-        for key in _id_keys(_message_keys(final, False), final, False):
-            if key in asked:
-                links.append(number[(key,)])
-                if (at := number.get((key, final.usage))) is not None:
+        if (found := wanted.get(final[1:4])) is None:
+            found = wanted[final[1:4]] = [
+                asked[key] for key in _id_keys(_message_keys(final, False), final, False) if key in asked]
+        links, figures = [], final.figures
+        for alone, equal, added in found:
+            links.append(alone)
+            if figures in equal:
+                links.append(equal[figures])
+            for shape, known in added.items():
+                if (at := known.get(tuple([figures[k] for k in shape]))) is not None:
                     links.append(at)
-                for shape, wanted in asked[key].items():
-                    if (given := tuple([final.figures[k] for k in shape])) in wanted:
-                        links.append(number[key, shape, given])
         shared.update(links)
         theirs[final] = tuple(links)
     return {report: tuple(sorted([link for link in links if link in shared], key=price.__getitem__))
             for report, links in ours.items()}, theirs, price
 
 
-def _cheapest_flow(size: int, edges: list[tuple[int, int, int, int]], check: Callable[[], None]) -> list[int]:
-    """How much each edge (from, to, room, cost) carries in the largest flow from node 0 to node 1, and among
-    the largest ones the cheapest. Every round fills all the shortest of the cheapest ways that are left."""
-    to: list[int] = []
-    room: list[int] = []
-    cost: list[int] = []
-    leaving: list[list[int]] = [[] for _ in range(size)]
-    for a, b, most, price in edges:
-        for start, end, free, paid in ((a, b, most, price), (b, a, 0, -price)):  # each edge, then its undoing
-            leaving[start].append(len(to))
-            to.append(end)
-            room.append(free)
-            cost.append(paid)
-    paid_to = [0] * size  # the cost of the cheapest way to each node, as of the last round
-    while True:
-        check()
-        best = {0: (0, 0)}  # node -> added cost and number of edges of the best way to it so far
+class _Flow:
+    """The largest flow from node 0 to node 1, and among the largest ones the cheapest.
+
+    Node ``k + 2`` is link ``k``; every other node is a group. Edge ``2 * n`` is the ``n``-th one given, and
+    ``2 * n + 1`` undoes it. ``paid_to`` is a price for each node, such that no edge with room left is cheaper
+    than the difference between its ends. That is why a search may stop at the first way it finds, and why
+    only the nodes it came by need a new price.
+    """
+
+    def __init__(self, size: int, price: list[int], starts: list[int], ends: list[int], most: list[int],
+                 check: Callable[[], None]) -> None:
+        self.price, self.check = price, check
+        self.to, self.room, self.cost = [0] * 2 * len(ends), [0] * 2 * len(ends), [0] * 2 * len(ends)
+        self.to[::2], self.to[1::2], self.room[::2] = ends, starts, most
+        self.paid_to = [0] * size
+        self.leaving: list[list[int]] = [[] for _ in range(size)]
+        self.entry: dict[int, int] = {}  # group of reports -> the edge from node 0 to it
+        self.through: list[list[int]] = [[] for _ in price]
+        for n, (start, end) in enumerate(zip(starts, ends)):
+            if start == 0:
+                self.entry[end] = 2 * n
+            elif end == 1:
+                self.leaving[start].append(2 * n)
+            else:
+                self.through[min(start, end) - 2].append(2 * n)
+
+    def parts(self, links: Iterable[int]) -> list[list[int]]:
+        """Open the links. Returns the nodes that hang together now, for each part that has reports."""
+        for link in links:
+            for e in self.through[link]:
+                self.leaving[self.to[e ^ 1]].append(e)
+                self.leaving[self.to[e]].append(e ^ 1)
+        parts, met = [], {1}
+        for group in self.entry:
+            if group not in met:
+                met.add(group)
+                part = [group]
+                for node in part:  # it grows on the way
+                    for e in self.leaving[node]:
+                        if self.to[e] not in met:
+                            met.add(self.to[e])
+                            part.append(self.to[e])
+                parts.append(part)
+        return parts
+
+    def run(self, step: int) -> list[int]:
+        """How much each edge carries.
+
+        Parts that share no link are filled one by one, so a long way in one of them costs the others nothing.
+        A link that all messages share must not make one part of many: each part opens its links in up to
+        three rounds, the cheapest first. ``step`` is so large that no cheaper links make up for a dearer one,
+        so what the cheaper ones carry stays the best there is until the next round.
+        """
+        closed, every = self.leaving, range(len(self.price))
+        parts: Iterable[Iterable[int]] = [range(2, len(self.price) + 2)]
+        if min(self.price) < step * step <= max(self.price):  # some parts have a sure tool call, others may not
+            self.leaving = [edges[:] for edges in closed]
+            parts = self.parts(every)
+            self.leaving = closed
+        rounds: tuple[list[int], ...] = ([], [], [])
+        added = [0] * len(self.paid_to)
+        for part in parts:
+            links = [node - 2 for node in part if node - 2 in every]
+            least = min([self.price[link] for link in links], default=0)  # every pair of the part pays this
+            for link in links:
+                more = added[link + 2] = self.price[link] - least
+                rounds[(more > 1) + (more > step)].append(link)
+        self.cost[::2] = [added[node] for node in self.to[::2]]
+        self.cost[1::2] = [-paid for paid in self.cost[::2]]
+        start = 0  # the price of node 0, which all the parts share
+        exits = [edges[0] for edges in closed if edges]
+        for links in filter(None, rounds):
+            if not all(any(self.room[e] for e in side) for side in (self.entry.values(), exits)):
+                break  # a side has no one left, and no dearer link does better for the others
+            ended = []
+            for part in self.parts(links):
+                self.paid_to[0] = start
+                self.leaving[0] = [self.entry[node] for node in part if node in self.entry]
+                final = self.fill()
+                ended.append((self.paid_to[0], final))
+            start = min(paid - max(final.values())[0] for paid, final in ended)
+            for paid, final in ended:  # what no way leads on from is made cheaper, until node 0 costs the same
+                for node, (more, _steps) in final.items():
+                    if node:
+                        self.paid_to[node] += more + start - paid
+        return self.room[1::2]
+
+    def fill(self) -> dict[int, tuple[int, int]]:
+        """Fill the ways from node 0 until there is none. Returns the nodes that can still be reached."""
+        for turn in count():
+            self.check()
+            final = self.nearest()
+            if 1 not in final:
+                return final
+            for node, (added, _steps) in final.items():
+                self.paid_to[node] += added - final[1][0]
+            self.augment(final, turn < _LOOSE_TURNS)
+
+    def nearest(self) -> dict[int, tuple[int, int]]:
+        """The added cost and the number of edges of the best way to each node that is no farther than node 1."""
+        to, room, cost, paid_to = self.to, self.room, self.cost, self.paid_to
+        best = {0: (0, 0)}
         final: dict[int, tuple[int, int]] = {}
         waiting = [(0, 0, 0)]
         while waiting and 1 not in final:
@@ -336,18 +433,21 @@ def _cheapest_flow(size: int, edges: list[tuple[int, int, int, int]], check: Cal
                 continue
             final[at] = (added, steps)
             if len(final) % _CHECK_EVERY == _CHECK_EVERY - 1:
-                check()
-            for e in leaving[at]:
-                if room[e] and to[e] not in final:
-                    way = (added + cost[e] + paid_to[at] - paid_to[to[e]], steps + 1)
-                    if to[e] not in best or way < best[to[e]]:
-                        best[to[e]] = way
-                        heappush(waiting, (*way, to[e]))
-        if 1 not in final:
-            return room[1::2]
-        for node in range(size):
-            paid_to[node] += final.get(node, final[1])[0]
-        tried = [0] * size  # how many of the edges that leave each node are used up in this round
+                self.check()
+            for e in self.leaving[at]:
+                if room[e] and (end := to[e]) not in final:
+                    way = (added + cost[e] + paid_to[at] - paid_to[end], steps + 1)
+                    if end not in best or way < best[end]:
+                        best[end] = way
+                        heappush(waiting, (*way, end))
+        return final
+
+    def augment(self, final: dict[int, tuple[int, int]], loose: bool) -> None:
+        """Fill the cheapest ways, each edge tried once. ``loose`` ones may have any number of edges, which
+        mostly fills them all at once. The others have the fewest: that bounds how many turns there can be."""
+        to, room, cost, paid_to = self.to, self.room, self.cost, self.paid_to
+        tried: dict[int, int] = {}  # how many of the edges that leave each node are used up
+        shut = {0}  # the nodes on the way, and those that lead nowhere
         path: list[int] = []
         at = 0
         while True:
@@ -358,21 +458,25 @@ def _cheapest_flow(size: int, edges: list[tuple[int, int, int, int]], check: Cal
                     room[e ^ 1] += carried
                 full = next(k for k, e in enumerate(path) if not room[e])
                 at = to[path[full] ^ 1]
+                shut.difference_update([to[e] for e in path[full:]])
                 del path[full:]
-            out = leaving[at]
-            while tried[at] < len(out):
-                e = out[tried[at]]
-                if room[e] and to[e] in final and final[to[e]][1] == final[at][1] + 1 \
-                        and paid_to[at] + cost[e] == paid_to[to[e]]:
-                    path.append(e)
-                    at = to[e]
+            edges, k = self.leaving[at], tried.get(at, 0)
+            while k < len(edges):
+                e, end = edges[k], to[edges[k]]
+                if room[e] and paid_to[at] + cost[e] == paid_to[end] and (
+                        end not in shut if loose else end in final and final[end][1] == final[at][1] + 1):
                     break
-                tried[at] += 1
-            else:
-                if not path:
-                    break
+                k += 1
+            tried[at] = k
+            if k < len(edges):
+                path.append(e)
+                shut.add(end)
+                at = end
+            elif path:
                 at = to[path.pop() ^ 1]
                 tried[at] += 1
+            else:
+                return
 
 
 def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int], fixed: set[int],
@@ -386,7 +490,7 @@ def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int]
     Messages with the same links are one group, so the work grows with the number of different messages, and
     a payload that repeats itself takes linear time.
     """
-    step = min(len(seen), len(finals)) + 1
+    step = 16 * (min(len(seen), len(finals)) + 1)
     ours = {i: report for i, report in enumerate(seen) if pairs.get(i) not in fixed}
     theirs = {j: final for j, final in enumerate(finals) if j not in fixed}
     our_links, their_links, price = _links(ours.values(), theirs.values(), step, check)
@@ -394,45 +498,56 @@ def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int]
     theirs = {j: their_links[final] for j, final in theirs.items()}
     through = {i: next(link for link in links if link in theirs[pairs[i]]) for i, links in ours.items() if i in pairs}
     paid = sum(price[link] for link in through.values())
-    for side in (ours, theirs):  # as good as if no two messages wanted the same partner
-        able = [min(price[link] for link in links) for links in side.values() if links]
-        if (len(through), paid) == (len(able), sum(able)):
-            return
-    groups: tuple[dict, dict] = ({}, {})  # links -> the reports, and the messages, that have them
-    for side, grouped in zip((ours, theirs), groups):
-        for k, links in side.items():
+    able = [price[links[0]] for links in ours.values() if links], [
+        min([price[link] for link in links]) for links in theirs.values() if links]
+    if any((len(through), paid) == (len(side), sum(side)) for side in able):
+        return  # as good as if no two messages wanted the same partner
+    groups: list[tuple[int, tuple, list[int]]] = []  # side, links, and the reports or messages that have them
+    place: tuple[dict[int, int], dict[int, int]] = ({}, {})  # report, or message -> its group
+    for side, linked in enumerate((ours, theirs)):
+        known: dict[tuple, int] = {}
+        for k, links in linked.items():
             if links:
-                grouped.setdefault(links, []).append(k)
-    node: dict[tuple, int] = {}  # side and links -> the node of that group; link ``k`` is node ``k + 2``
-    edges: list[tuple[int, int, int, int]] = []
-    for side, grouped in enumerate(groups):
-        for links, members in grouped.items():
-            group = node[side, links] = len(price) + len(node) + 2
-            most = len(members)
-            edges.append((group, 1, most, 0) if side else (0, group, most, 0))
-            edges.extend([(k + 2, group, most, 0) if side else (group, k + 2, most, price[k]) for k in links])
-    carried = _cheapest_flow(len(price) + len(node) + 2, edges, check)
-    size = sum(amount for edge, amount in zip(edges, carried) if edge[0] == 0)
-    if (size, sum(edge[3] * amount for edge, amount in zip(edges, carried))) == (len(through), paid):
+                group = place[side][k] = known.setdefault(links, len(groups))
+                if group == len(groups):
+                    groups.append((side, links, []))
+                groups[group][2].append(k)
+    edges: tuple[list[int], list[int], list[int]] = ([], [], [])
+    starts, ends, most = edges  # from which node, to which, and for how many pairs
+    for group, (side, links, members) in enumerate(groups, len(price) + 2):
+        near, far = (ends, starts) if side else (starts, ends)
+        near += [group] * len(links)
+        far += [link + 2 for link in links]
+        starts.append(group if side else 0)
+        ends.append(1 if side else group)
+        most += [len(members)] * (len(links) + 1)
+    carried = iter(_Flow(len(price) + len(groups) + 2, price, *edges, check).run(step))
+    left: list[dict[int, int]] = []  # how many of each group are paired through each link
+    size = spent = 0
+    for side, links, _members in groups:
+        left.append(dict(zip(links, islice(carried, len(links)))))
+        total = next(carried)
+        if not side:
+            size += total
+            spent += sum([price[link] * amount for link, amount in left[-1].items() if amount])
+    if (size, spent) == (len(through), paid):
         return
-    left = {edge[:2]: amount for edge, amount in zip(edges, carried)}
     kept: set[int] = set()
     for i, link in through.items():  # a pair stays where the best pairing has one like it
-        ends = (node[0, ours[i]], link + 2), (link + 2, node[1, theirs[pairs[i]]])
-        if left[ends[0]] and left[ends[1]]:
+        ways = left[place[0][i]], left[place[1][pairs[i]]]
+        if ways[0][link] and ways[1][link]:
             kept.add(i)
-            left[ends[0]] -= 1
-            left[ends[1]] -= 1
+            ways[0][link] -= 1
+            ways[1][link] -= 1
         else:
             del pairs[i]
+    done = kept, {pairs[i] for i in kept}
     placed: tuple[dict, dict] = ({}, {})  # link -> the reports, and the messages, that are paired through it
-    for side, (grouped, done) in enumerate(zip(groups, (kept, {pairs[i] for i in kept}))):
-        for links, members in grouped.items():
-            free, group = iter([k for k in members if k not in done]), node[side, links]
-            for link in links:
-                amount = left[(link + 2, group) if side else (group, link + 2)]
-                if amount:
-                    placed[side].setdefault(link, []).extend(islice(free, amount))
+    for (side, _links_of, members), amounts in zip(groups, left):
+        free = iter([k for k in members if k not in done[side]])
+        for link, amount in amounts.items():
+            if amount:
+                placed[side].setdefault(link, []).extend(islice(free, amount))
     for link, reports in placed[0].items():
         pairs.update(zip(sorted(reports), sorted(placed[1][link])))
 

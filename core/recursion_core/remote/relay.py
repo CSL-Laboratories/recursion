@@ -103,7 +103,8 @@ from .codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSA
                     frame_refusal, read_message, relay_error, relay_error_of, write_message)
 from .codec import HELLO_MAX_FRAME_BYTES
 from .pairing import DEVICE_SCOPES, PairingRefused, device_scopes
-from .relay_store import KeyWindow, RefusalRecord, RelayStateRefused, relay_folder
+from recursion_core.remote.relay_store import (KeyWindow, RefusalRecord, RelayStateRefused, relay_folder,
+                                               window_time)
 from .rights import NEEDS_ALL, key_rights, needs
 
 # What the client asks sshd to run; under a forced command it arrives as SSH_ORIGINAL_COMMAND.
@@ -380,7 +381,7 @@ class Relay:
 
         A Stop (``stop``) is counted in the Stop's own window only, every other frame in the frame window
         only: neither can use up the other's. ``OSError`` when the key's window on the daemon's machine
-        cannot be read or written."""
+        cannot be read or written, ``RelayStateRefused`` when the clock gives no finite time."""
         cap = self.max_stop_frames if stop else self.max_frames
         if cap is None:
             return None
@@ -390,7 +391,7 @@ class Relay:
             if key_window is not None:
                 return key_window.take(self._clock, cap, self.window_s)
             forwarded = self._forwarded_stops if stop else self._forwarded
-            now = self._clock()
+            now = window_time(self._clock)
             while forwarded and forwarded[0] <= now - self.window_s:
                 forwarded.popleft()
             if len(forwarded) >= cap:
@@ -463,8 +464,8 @@ class Relay:
         cap_name, cap = ("max_stop_frames", self.max_stop_frames) if stop else ("max_frames", self.max_frames)
         try:
             seen = self._take_slot(stop)
-        except OSError as exc:
-            # The key's window cannot be read: the cap cannot be shown to hold, so the frame is not sent.
+        except (OSError, RelayStateRefused) as exc:
+            # The window or its clock cannot be read: the cap cannot be shown to hold, so the frame is not sent.
             self._note({"refused": "rate_limited", "cap": cap_name, "window": f"unreadable:{type(exc).__name__}"})
             return relay_error("rate_limited", delivered=False, detail=f"window_unreadable:{type(exc).__name__}",
                                request=request), False

@@ -29,6 +29,8 @@ The rules, each with a test that fails without it:
 * Five wrong codes lock the offer for good; a locked or cancelled offer redeems nothing.
 * At most eight offers are open at once.
 * Failed tries are limited per source in a sliding window, and all sources together too.
+* A clock that gives no finite time (NaN, an infinity, an int no float holds, not a number) decides nothing:
+  issuing, redeeming and accepting are refused ``bad_clock``. Cancelling an open offer still works.
 
 Nothing here asks for a second factor, at pairing or per approval: there is no passkey in this package,
 so a device is never given a scope that would need one.
@@ -146,11 +148,32 @@ def split_grant(scopes: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]
             tuple(word for word in checked if word in METHOD_RIGHTS))
 
 
-def _finite_time(value: float) -> bool:
-    try:
-        return not isinstance(value, bool) and math.isfinite(value)
-    except (TypeError, OverflowError):
+def finite_number(value: object) -> bool:
+    """True for an int or a float (never a bool) that is finite as a float; never raises.
+
+    An int too large for a float (``10**400``) makes ``math.isfinite`` raise ``OverflowError``: it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _checked_time(now: float) -> float:
+    """``now``, or ``bad_clock``: every comparison with NaN is false, so a deadline set from it never comes."""
+    if not finite_number(now):
+        raise PairingRefused("bad_clock", "the clock gave no finite time")
+    return now
+
+
+def read_clock(clock: Callable[[], float]) -> float:
+    """One reading of ``clock``, refused ``bad_clock`` unless it is a finite number."""
+    return _checked_time(clock())
+
+
+def _count(value: object, least: int) -> bool:
+    return type(value) is int and value >= least
 
 
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
@@ -160,7 +183,7 @@ def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float)
     unused bound is measured from ``paired_at``. At the bound the pairing has lapsed.
     """
     idle_from = paired_at if last_accepted_at is None else last_accepted_at
-    if not all(_finite_time(value) for value in (paired_at, idle_from, now)):
+    if not all(finite_number(value) for value in (paired_at, idle_from, now)):
         return True
     return now >= paired_at + PAIRING_MAX_AGE_S or now >= idle_from + PAIRING_UNUSED_AGE_S
 
@@ -265,8 +288,10 @@ class AttemptLimiter:
 
     def __init__(self, *, per_source: int = 5, overall: int = 30, window_s: float = 60.0,
                  max_sources: int = 1024) -> None:
-        if per_source < 1 or overall < 1 or window_s <= 0 or max_sources < 1:
-            raise ValueError("limits must be positive")
+        if not all(_count(value, 1) for value in (per_source, overall, max_sources)):
+            raise ValueError("limits must be positive whole numbers")
+        if not finite_number(window_s) or window_s <= 0:
+            raise ValueError("limits must be positive: window_s is a finite number of seconds")
         self.per_source, self.overall, self.window_s, self.max_sources = per_source, overall, window_s, max_sources
         self._by_source: OrderedDict[str, deque[float]] = OrderedDict()
         self._all: deque[float] = deque()
@@ -276,6 +301,7 @@ class AttemptLimiter:
             times.popleft()
 
     def allow(self, source: str, now: float) -> bool:
+        _checked_time(now)
         self._prune(self._all, now)
         if len(self._all) >= self.overall:
             return False
@@ -286,6 +312,7 @@ class AttemptLimiter:
         return len(times) < self.per_source
 
     def record_failure(self, source: str, now: float) -> None:
+        _checked_time(now)  # a NaN kept here would never leave the window, nor would any try after it
         self._all.append(now)
         times = self._by_source.pop(source, None)
         if times is None:
@@ -312,8 +339,10 @@ class OfferBook:
     limiter: AttemptLimiter = field(default_factory=AttemptLimiter)
 
     def __post_init__(self) -> None:
-        if not _finite_time(self.ttl_s) or self.ttl_s <= 0:
+        if not finite_number(self.ttl_s) or self.ttl_s <= 0:
             raise ValueError("ttl_s must be finite and positive")
+        if not _count(self.max_wrong, 1) or not _count(self.max_open, 0):
+            raise ValueError("max_wrong and max_open must be whole numbers, max_wrong at least 1")
         self._lock = threading.Lock()
         self._offers: dict[str, _Offer] = {}
 
@@ -322,7 +351,7 @@ class OfferBook:
         checked = device_scopes(scopes)
         name = device_label(label)
         with self._lock:
-            now = self.clock()
+            now = read_clock(self.clock)
             if sum(1 for offer in self._offers.values() if self._state(offer, now) == OPEN) >= self.max_open:
                 raise PairingRefused("pairing_busy", f"at most {self.max_open} offers are open at once")
             offer_id = _urlsafe(self.random_bytes(9))
@@ -346,7 +375,7 @@ class OfferBook:
         if not isinstance(source, str):
             raise PairingRefused("source_invalid", "a source is a string")
         with self._lock:
-            now = self.clock()
+            now = read_clock(self.clock)
             if not self.limiter.allow(source, now):
                 raise PairingRefused("pairing_rate_limited")
             offer = self._offers.get(offer_id) if isinstance(offer_id, str) else None
@@ -368,10 +397,13 @@ class OfferBook:
             return PairingGrant(offer.offer_id, device_id, offer.label, offer.scopes, now)
 
     def cancel(self, offer_id: str) -> bool:
-        """End an open offer; ``False`` when it was not open."""
+        """End an open offer; ``False`` when it was not open. A clock with no finite time does not stop it."""
         with self._lock:
             offer = self._offers.get(offer_id)
-            if offer is None or self._state(offer, self.clock()) != OPEN:
+            if offer is None or offer.state != OPEN:
+                return False
+            now = self.clock()
+            if finite_number(now) and self._state(offer, now) != OPEN:
                 return False
             offer.state = CANCELLED
             return True
@@ -379,7 +411,7 @@ class OfferBook:
     def state(self, offer_id: str) -> str | None:
         with self._lock:
             offer = self._offers.get(offer_id)
-            return None if offer is None else self._state(offer, self.clock())
+            return None if offer is None else self._state(offer, read_clock(self.clock))
 
     def _state(self, offer: _Offer, now: float) -> str:
         if offer.state == OPEN and now >= offer.deadline:
@@ -431,7 +463,7 @@ class AssertionBook:
         if not isinstance(action, str) or action not in DANGEROUS_ACTIONS:
             raise PairingRefused("action_not_dangerous", "only a dangerous action takes an assertion")
         with self._lock:
-            now = self.clock()
+            now = read_clock(self.clock)
             assertion_id = _urlsafe(self.random_bytes(9))
             if assertion_id in self._by_id:
                 raise PairingRefused("assertion_busy", "assertion id collision")
@@ -453,7 +485,7 @@ class AssertionBook:
         if not isinstance(action, str):
             raise PairingRefused("action_invalid", "an action is a string")
         with self._lock:
-            now = self.clock()
+            now = read_clock(self.clock)
             record = self._by_id.get(assertion_id) if type(assertion_id) is str else None
             if record is None:
                 raise PairingRefused("assertion_invalid")

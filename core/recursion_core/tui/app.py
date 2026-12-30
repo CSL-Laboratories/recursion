@@ -31,7 +31,7 @@ from recursion_core.tui.protocol import call_api
 from recursion_core.tui.events import LOG_CAP, Event, EventLog
 from recursion_core.tui.keymap import BY_ID, PLUGIN_PREFIX, Keymap, Pending, Unbound, show_sequence
 from recursion_core.tui.keys import Key, Paste
-from recursion_core.tui.sanitize import OutputSanitizer, cell_width, field, printable_only, wrap
+from recursion_core.tui.sanitize import OutputSanitizer, cell_width, field, fit_indent, fit_row, printable_only, wrap
 from recursion_core.tui.view import Row, clip_prompt_row, color_enabled
 
 Dispatch = Callable[[str, dict, Callable[[str, dict, dict], None]], None]
@@ -116,7 +116,7 @@ class _Output:
         self.lines: collections.deque[str] = collections.deque(maxlen=cap)
         self.partial = ""
         self.partial_cut = False
-        self.sanitizer = OutputSanitizer()
+        self.sanitizer = OutputSanitizer(keep_lines=True)
         self.events = 0
         self.dropped = 0
         self.left = 0  # finished lines the deque no longer keeps (a transcript pane says so; Devin's thread on #405)
@@ -782,7 +782,7 @@ class TuiApp:
                     from recursion_core.tui.swar import SwarSanitizer
 
                     out.index = RowIndex(self._pane_width())
-                    out.sanitizer = SwarSanitizer()
+                    out.sanitizer = SwarSanitizer(keep_lines=True)
             before = out.partial
             chunk, done = out.feed(text)
             if self.scroll and self.pane is None and run_id == self.attached:
@@ -1244,7 +1244,7 @@ class TuiApp:
         def flow(text: str, style: str | None) -> list[tuple[str, str | None]]:
             # all of ``text`` on as many rows as it needs, broken at a space when one fits (later rows
             # indented): a run id is never cut off at the width
-            return _flow_rows(text, w, style)
+            return [(fit_indent(row, w), kind) for row, kind in _flow_rows(text, w, style)]
 
         def names(label: str, found: list[tuple[str, str]]) -> list[tuple[str, str | None, int]]:
             # each subject (a run id, or "api"/"answer"/"view") whole, packed on indented rows;
@@ -1363,8 +1363,8 @@ class TuiApp:
         while len(rows) > h:  # a terminal shorter than the layout: drop the least needed row
             rows.remove(max(reversed(rows), key=lambda r: (r[0], r[2] != "prompt")))
         hints = self.mode == "keys" and not self.closing and not self.keymap.pending
-        return [(clip_prompt_row(t, w, command=self.mode == "command", hints=hints, clip_fn=_clip_row)
-                 if s == "prompt" else _clip_row(t, w), s) for _, t, s in rows]
+        return [(fit_row(clip_prompt_row(t, w, command=self.mode == "command", hints=hints, clip_fn=_clip_row)
+                         if s == "prompt" else _clip_row(t, w), w), s) for _, t, s in rows]
 
     @staticmethod
     def _squeeze(by_label: dict, heads: dict, listed: dict, budget: int, width: int) -> list[Row]:
@@ -1444,7 +1444,7 @@ class TuiApp:
 
         def clip(text: str) -> str:
             # strictly fewer cells than the terminal, even at widths 1 and 2 (bot review 4511540618)
-            return _clip_inline_row(text, w)
+            return fit_row(_clip_inline_row(text, w), w)
 
         labels = ",".join(dict.fromkeys(label for label, _ in self.shown.values())) or "none"
         mode = "watch_only" if self.watch_only else "live"

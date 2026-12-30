@@ -516,8 +516,8 @@ class Relay:
                 return EXIT_OK
             reply, delivered = self._handle(request)
             limit = self._max_frame_bytes
-            if reply.get("ok") is True and reply.get("op") == HELLO_OP:
-                limit = max(limit, self._hello_bytes)  # the handshake is never refused for the relay's own words
+            if delivered is False and reply.get("ok") is True and reply.get("op") == HELLO_OP:
+                limit = max(limit, self._hello_bytes)  # the relay's own hello only: a daemon's reply was delivered
             try:
                 write_message(stdout, reply, max_bytes=limit)
             except (FrameError, ValueError) as exc:

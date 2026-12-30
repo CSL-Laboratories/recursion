@@ -23,8 +23,8 @@ the phone door of this lane's later slices keep, so that they are tested before 
 * A record the book hands out is a frozen snapshot: changing it is refused, and the book's own state
   changes only under its lock (a revocation replaces the record).
 * A wrong argument (no grant, a device id that is not a non-empty ``str``, a subclass of ``str`` included,
-  an expiry that is not a finite number, a connection id that cannot be a key) is a typed refusal, never a
-  ``TypeError`` or an ``OverflowError`` (an int no float holds is not a finite number).
+  an expiry that is not a finite number, a connection id that is not exactly a ``str`` or an ``int``) is a
+  typed refusal, never a ``TypeError`` or an ``OverflowError`` (an int no float holds is not a finite number).
 * A clock that gives no finite time never loosens anything: no device is added and no release is timed
   (``bad_clock``), a device is taken as expired, a revoked device's connection stays held, and a revocation
   still takes effect.
@@ -44,7 +44,7 @@ import heapq
 import math
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from recursion_core.remote.pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, device_label,
@@ -57,6 +57,7 @@ from recursion_core.remote.pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGra
 # named: it becomes the row remote.device.revoked_connection_keep_s of the person's settings file when that
 # file is in this tree, an argument of DeviceBook still winning.
 REVOKED_CONNECTION_KEEP_S: float | None = None
+ConnectionId = str | int  # what the door names a live connection by; the exact types only (_key)
 
 
 @dataclass(frozen=True)
@@ -105,11 +106,8 @@ class _RevokedConnection:
 
 
 def _key(conn_id: object) -> bool:
-    try:
-        hash(conn_id)
-    except (TypeError, ValueError):
-        return False
-    return True
+    """An exact ``str`` or ``int``: ``True`` and ``1.0`` equal ``1`` as dict keys, so neither names a connection."""
+    return type(conn_id) is str or type(conn_id) is int
 
 
 @dataclass
@@ -124,9 +122,9 @@ class DeviceBook:
     revoked_connection_keep_s: float | None = REVOKED_CONNECTION_KEEP_S
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _devices: dict[str, DeviceRecord] = field(default_factory=dict, init=False, repr=False)
-    _connections: dict[Hashable, str] = field(default_factory=dict, init=False, repr=False)
-    _revoked: dict[Hashable, _RevokedConnection] = field(default_factory=dict, init=False, repr=False)
-    _revoked_heap: list[tuple[float, int, Hashable]] = field(default_factory=list, init=False, repr=False)
+    _connections: dict[ConnectionId, str] = field(default_factory=dict, init=False, repr=False)
+    _revoked: dict[ConnectionId, _RevokedConnection] = field(default_factory=dict, init=False, repr=False)
+    _revoked_heap: list[tuple[float, int, ConnectionId]] = field(default_factory=list, init=False, repr=False)
     _revoked_seq: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -171,7 +169,7 @@ class DeviceBook:
             decision, _, _ = self._admit(device_id, scope)
             return decision
 
-    def connection_owner(self, conn_id: Hashable) -> str | None:
+    def connection_owner(self, conn_id: ConnectionId) -> str | None:
         """Return the active device id owning ``conn_id``, or ``None`` if unknown or revoked."""
         if not _key(conn_id):
             return None
@@ -192,7 +190,7 @@ class DeviceBook:
         with self._lock:
             return bool(self._connections)
 
-    def connect(self, device_id: object, conn_id: Hashable, *, scope: str = "read") -> Admission:
+    def connect(self, device_id: object, conn_id: ConnectionId, *, scope: str = "read") -> Admission:
         """Admit a new live connection for ``scope`` and remember it, so that a revocation can name it."""
         if not _key(conn_id):
             return Admission(False, "connection_invalid")
@@ -209,7 +207,7 @@ class DeviceBook:
                 self._note(record, now)
             return decision
 
-    def check_connection(self, conn_id: Hashable, scope: str, *,
+    def check_connection(self, conn_id: ConnectionId, scope: str, *,
                          expected_device_id: object | None = None) -> Admission:
         """A request on a live connection, decided against the device as it is now."""
         if not _key(conn_id):
@@ -224,7 +222,7 @@ class DeviceBook:
                 return Admission(False, "connection_mismatch")
             return self._accepted(device_id, scope)
 
-    def disconnect(self, conn_id: Hashable, *, expected_device_id: object | None = None) -> None:
+    def disconnect(self, conn_id: ConnectionId, *, expected_device_id: object | None = None) -> None:
         """The door closed ``conn_id``. A connection a revocation named is then kept as the setting says."""
         if not _key(conn_id):
             return
@@ -245,7 +243,7 @@ class DeviceBook:
                         heapq.heappush(self._revoked_heap, (now + keep, self._revoked_seq, conn_id))
                         self._sweep_revoked(now)
 
-    def revoke(self, device_id: str) -> tuple[Hashable, ...]:
+    def revoke(self, device_id: str) -> tuple[ConnectionId, ...]:
         """Revoke a device for good and return its live connections, which the caller must close."""
         with self._lock:
             record = self._devices.get(device_id) if type(device_id) is str else None
@@ -282,7 +280,7 @@ class DeviceBook:
             now = self.clock()
             return [record.public(now) for record in self._devices.values()]
 
-    def _held(self, conn_id: Hashable) -> bool:
+    def _held(self, conn_id: ConnectionId) -> bool:
         """Called with the lock held: whether ``conn_id`` is a revoked device's connection the book still keeps.
         The clock is read only for a record whose disconnect came and whose keeping ends."""
         revoked = self._revoked.get(conn_id)

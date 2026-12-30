@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
+from recursion_core.sessions._session_budgets import StopTarget
 from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
 
 __all__ = [
@@ -59,6 +60,7 @@ class SessionsService:
         self._lock = threading.RLock()
         # One start or stop at a time, so a stop cannot detach a bridge that its start attaches afterwards.
         self._lifecycle_lock = threading.RLock()
+        self._generation = 0  # starts and stops seen: one made from inside another, on its thread, overtakes it
         self._ready = False
         self.store = None
         self.control = None
@@ -76,7 +78,11 @@ class SessionsService:
             self._start(context)
 
     def _start(self, context) -> None:
+        self._generation += 1
+        generation = self._generation
         self._release()  # first, so a start that fails below leaves no earlier bridge wired
+        if self._generation != generation:  # stopped, or started again, from inside that detach
+            return
         store = getattr(context, "store", None)
         control = getattr(context, "control", None)
         registry = getattr(context, "control_registry", None)
@@ -109,10 +115,18 @@ class SessionsService:
         """Take back what bridge registered after the detach that ran inside its own attach.
 
         attach goes on after such a detach, and a second detach does nothing for a bridge that says it is
-        detached. Detaching also unwires the orchestrator, so a bridge attached in between is wired again.
+        detached.
         """
 
         bridge._attached = True
+        self._detach(bridge)
+
+    def _detach(self, bridge: DaemonSessionsBridge) -> None:
+        """Detach bridge, which unwires the orchestrator, and wire the bridge attached since, if any, again.
+
+        Removing an observer calls into the daemon, which can start this service again from there.
+        """
+
         bridge.detach()
         if self._bridge is not None:
             orch = self.orchestrator
@@ -127,23 +141,29 @@ class SessionsService:
             self.store = self.control = self.control_registry = None
             self._wired = ()
         if bridge is not None:
-            bridge.detach()
+            self._detach(bridge)
 
     def stop(self, context=None) -> None:
         with self._lifecycle_lock:
+            self._generation += 1
             self._release()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)
 
 
+def _session_id(params: object) -> str:
+    sid = params.get("session_id") if isinstance(params, Mapping) else None
+    if type(sid) is not str or not sid:
+        raise NotAccepted({"code": "request_invalid", "detail": "session_id"})
+    return sid
+
+
 def _session_tenant(orchestrator: CrossFamilyOrchestrator):
     """Derive receipt tenant from the target session, raising NotAccepted when absent."""
 
     def tenant_of(_principal, params: Mapping[str, Any]) -> str:
-        sid = params.get("session_id") if isinstance(params, Mapping) else None
-        if type(sid) is not str or not sid:
-            raise NotAccepted({"code": "request_invalid", "detail": "session_id"})
+        sid = _session_id(params)
         orchestrator.refresh(sid)
         rec = orchestrator.store.get_session(sid)
         if rec is None:
@@ -163,6 +183,34 @@ def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
         return answer
 
     return wrapped
+
+
+def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
+    """Return (the tenant function, the handler) of session.stop, which share one StopTarget per command.
+
+    Resolving the tenant refreshes, and so can wait, before the handler runs. A detach during it would leave the
+    handler no stopper to ask, and its answer "stopped" with every run going on would be kept as the receipt.
+    MethodTable calls both on one thread with the same params object. A replay runs no handler: its target
+    stays with the thread until the next Stop there.
+    """
+
+    read = threading.local()
+
+    def tenant_of(_principal, params: Mapping[str, Any]) -> str:
+        target = StopTarget(orchestrator, session_id=_session_id(params))
+        orchestrator.refresh(target.session_id)
+        with orchestrator.store._lock:
+            rec = orchestrator.store.get_session(target.session_id) if target.known() else None
+        if rec is None:
+            raise NotAccepted(target.unknown())
+        read.last = params, target
+        return rec.tenant or INSTALL_TENANT
+
+    def stop(params: Mapping[str, Any]) -> dict[str, Any]:
+        of, target = read.__dict__.pop("last", (None, None))
+        return orchestrator.session_stop(params, target if of is params else None)
+
+    return tenant_of, _command_adapter(stop)
 
 
 def _read_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
@@ -204,7 +252,8 @@ def install(
     hooks.methods.register("session.turn", table["session.turn"], tenant=tenant_of)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
-        hooks.methods.register("session.stop", table["session.stop"], tenant=tenant_of)
+        stop_tenant_of, stop = _stop_command(orch)
+        hooks.methods.register("session.stop", stop, tenant=stop_tenant_of)
     _ORCHESTRATORS[hooks] = orch
     _SERVICES[hooks] = service
     return service

@@ -451,6 +451,8 @@ class CompletionAndReplyTests(unittest.TestCase):
                 orch.store.complete_subagent(good, result={1: "one", "2": "two"})
                 awaited = _carried(orch.await_subagent({"subagent_id": bad, "timeout_ms": 0}))
                 self.assertEqual((awaited["result"], awaited["truncated_fields"]), (None, ["result"]))
+                whole = orch.await_subagent({"subagent_id": good, "timeout_ms": 0})
+                self.assertEqual(whole["result"], {"1": "one", "2": "two"})
                 shown = {sub["subagent_id"]: sub for sub in _carried(orch.session_status({"session_id": ROOT}))["subagents"]}
                 self.assertIsNone(shown[bad]["result"])
                 self.assertEqual(shown[good]["result"], {"1": "one", "2": "two"})

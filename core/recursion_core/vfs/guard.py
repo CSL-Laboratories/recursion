@@ -100,6 +100,14 @@ class PathGuard(AbstractContextManager):
             api.CloseHandle(handle)
             raise
 
+    def unpin(self, path):
+        """Let go of one held directory, so that a rollback can remove it. Its ancestors stay held."""
+        with self._lock:
+            handle = self.handles.pop(path, None)
+            if handle is not None:
+                self._by_final.pop(self.paths.pop(path), None)
+                _api().CloseHandle(handle)
+
     def verify(self):
         if not self.enabled:
             return

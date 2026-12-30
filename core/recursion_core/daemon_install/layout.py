@@ -82,6 +82,9 @@ def owned_paths(roots: Roots) -> Owned:
         raise InstallRefused("roots")
     if roots.state_home is not None and type(roots.state_home) is not str:
         raise InstallRefused("roots")
+    for field, value in vars(roots).items():  # the os calls below raise a bare ValueError on a NUL
+        if type(value) is str and "\0" in value:
+            raise InstallRefused("roots", f"{field} has a NUL byte in it, which no path can hold")
     home = _directory_root(roots.home)
     unit_dir = os.path.join(home, ".config", "systemd", "user")
     chosen = chosen_state_home(home, roots.state_home)

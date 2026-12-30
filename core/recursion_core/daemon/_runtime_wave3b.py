@@ -11,6 +11,8 @@ STAGE_ORDER = ("S0_dispatch", "S1_split_plane", "S2_preexec", "S3_lpac",
 MODE_PY = "MODE_PY"
 _DEFERRED = ("standby", "E_STAGE_DEFERRED")
 REQUIRED_GRANTED_MASK = 0x2
+_ND_NAME = "recursion_core.plugin_security._native_dispatch"
+_ND = None  # Set only from a completed import: sys.modules exposes a module while its body still runs.
 
 
 class StageResult:
@@ -53,6 +55,14 @@ class Wave3BRuntimeError(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
+def _load_dispatch():
+    global _ND
+    if (nd := _ND) is None or sys.modules.get(_ND_NAME) is not nd:
+        from recursion_core.plugin_security import _native_dispatch as nd  # Waits on the per-module import lock.
+        _ND = nd
+    return nd
+
+
 def _lazy_import_table():
     # One import per lookup. An unavailable tier cannot disable the other stages.
     def load(name):
@@ -70,7 +80,7 @@ def _lazy_import_table():
             if name == "_durable_io": from recursion_core.workspace import _durable_io; return _durable_io
             if name == "_ring_host_bridge": from recursion_core.plugin_host import _ring_host_bridge; return _ring_host_bridge
             if name == "_fleet_compose": from recursion_core.daemon import _fleet_compose; return _fleet_compose
-            if name == "_native_dispatch": from recursion_core.plugin_security import _native_dispatch; return _native_dispatch
+            if name == "_native_dispatch": return _load_dispatch()
         except ImportError: return None
 
     return load
@@ -424,7 +434,8 @@ class Wave3BRuntime:
         if lazy and (mode := os.environ.get("RECURSION_NATIVE", "").strip()) != "1":
             if mode != "0" and (loaded := sys.modules.get("csl_recursion_native")) is not None:
                 from recursion_core import _native
-                if (dispatch := sys.modules.get("recursion_core.plugin_security._native_dispatch")) is not None:
+                # Presence only: a cold boot must not load the dispatcher, and one still loading is not usable yet.
+                if sys.modules.get(_ND_NAME) is not None and (dispatch := self._load("_native_dispatch")) is not None:
                     skew = (dispatch._version_skew(loaded) if dispatch._is_lockstep_module(loaded)
                             else dispatch._has_static(loaded, "BUILD_TAG") and loaded.BUILD_TAG != _native.build_tag())
                 else:

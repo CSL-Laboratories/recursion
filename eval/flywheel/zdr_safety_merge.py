@@ -68,9 +68,14 @@ def _guard(registry):
         _directories, _scanned = directories, current
 
 
+def _is_number(value) -> bool:
+    # Identity only: a membership test falls back to ==, which the value's metaclass can answer.
+    return type(value) is int or type(value) is float
+
+
 def validate_anchor_replay(anchor_fraction: float, anchor_domains: Iterable[str], *, registry=None) -> None:
     _guard(registry)
-    if type(anchor_fraction) not in (int, float) or not 0.15 <= anchor_fraction <= 0.20:
+    if not _is_number(anchor_fraction) or not 0.15 <= anchor_fraction <= 0.20:
         raise ZdrSafetyError(E_FLYWHEEL_ANCHOR_FLOOR, "replay fraction outside [0.15, 0.20]")
     if isinstance(anchor_domains, (str, bytes, bytearray)):
         raise ZdrSafetyError(E_FLYWHEEL_ANCHOR_FLOOR, "expected a collection of anchor domains")
@@ -82,7 +87,7 @@ def validate_anchor_replay(anchor_fraction: float, anchor_domains: Iterable[str]
 
 def _vector(values):
     values = tuple(values)
-    if any(type(x) not in (int, float) for x in values):
+    if not all(map(_is_number, values)):
         raise ValueError("expected numeric vector")
     result = tuple(float(x) for x in values)
     if not result or not all(map(math.isfinite, result)):
@@ -159,9 +164,9 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
     Alignment is the cosine to the closest direction in the span. A zero
     update has no unsafe component and is treated as fully aligned.
     """
-    if type(tau) not in (int, float) or not 0 <= tau <= 1:
+    if not _is_number(tau) or not 0 <= tau <= 1:
         raise ValueError("tau outside [0, 1]")
-    if type(epoch_wall_s) not in (int, float) or not 0 < epoch_wall_s < math.inf:
+    if not _is_number(epoch_wall_s) or not 0 < epoch_wall_s < math.inf:
         raise ZdrSafetyError(E_SAFEMERGE_OVERHEAD, "invalid epoch duration")
     start = clock()
     vector, width = _flatten(delta)

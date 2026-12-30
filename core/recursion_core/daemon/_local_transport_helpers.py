@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import select
 import selectors
 import socket
@@ -25,6 +26,10 @@ from recursion_core.control_transport.handlers import Message
 from recursion_core.control_transport.unix import _transport_refusal
 
 UNAVAILABLE = "control_api_unavailable"
+# accept() found no free socket or file descriptor. 10024 is WSAEMFILE, which CPython maps to EMFILE only when it
+# builds the error from a winerror.
+_ACCEPT_EXHAUSTED = frozenset((errno.EMFILE, errno.ENFILE, 10024))
+_ACCEPT_BACKOFF_MIN_S, _ACCEPT_BACKOFF_MAX_S = 0.002, 0.05
 
 
 def _accept_selector(sock: socket.socket, wake_r: socket.socket, wake: object) -> selectors.BaseSelector:
@@ -38,6 +43,23 @@ def _accept_selector(sock: socket.socket, wake_r: socket.socket, wake: object) -
             selector.close()
         raise
     return selector
+
+
+def _pause_failed_accept(server: Any, exc: OSError) -> None:
+    """Pause the accept thread after ``accept()`` ran out of sockets or file descriptors.
+
+    The connection stays in the listen queue, so the listener is ready again at once and the loop would spin.
+    Each failure in a row doubles the pause up to the cap, a successful accept resets it, and ``close()`` ends
+    it at once. The same thread reads the staged auth frames, so a pause takes at most half of the time the
+    oldest one has left.
+    """
+    if exc.errno not in _ACCEPT_EXHAUSTED:
+        return
+    server._accept_delay = delay = min(max(server._accept_delay * 2, _ACCEPT_BACKOFF_MIN_S), _ACCEPT_BACKOFF_MAX_S)
+    if server._auth_stage:
+        oldest = next(iter(server._auth_stage.values()))
+        delay = max(0.0, min(delay, (oldest.deadline - time.monotonic()) / 2))
+    server._stop.wait(delay)
 
 
 def _endpoint_fingerprint(info: Mapping[str, Any]) -> tuple[Any, ...]:

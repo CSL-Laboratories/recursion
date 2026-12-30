@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import math
 import threading
 
-from .zdr_safety_merge import _guard
+from .zdr_safety_merge import _guard, _is_number
 
 E_VERIFIER_QUARANTINED = "E_VERIFIER_QUARANTINED"
 
@@ -41,7 +41,7 @@ class QuarantineRecord:
 
 def _finite(value):
     try:
-        return type(value) in (float, int) and math.isfinite(value)
+        return _is_number(value) and math.isfinite(value)
     except OverflowError:
         return False
 

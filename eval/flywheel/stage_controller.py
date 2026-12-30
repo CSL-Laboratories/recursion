@@ -24,7 +24,7 @@ except ModuleNotFoundError as _exc:
         sys.path.insert(0, str(_core))
     from recursion_core.plugin_security import _native_dispatch
     from recursion_core.plugin_security.canonical import canonical
-from .zdr_safety_merge import ZdrSafetyError, _guard, validate_anchor_replay
+from .zdr_safety_merge import ZdrSafetyError, _guard, _is_number, validate_anchor_replay
 
 E_FLYWHEEL_HARNESS_MISMATCH = "E_FLYWHEEL_HARNESS_MISMATCH"
 E_FLYWHEEL_TOKENIZER_MISMATCH = "E_FLYWHEEL_TOKENIZER_MISMATCH"
@@ -186,9 +186,10 @@ def _fingerprint_parts(value):
     """Preserve structure for malformed JSON without calling arbitrary repr methods."""
     if type(value) is dict:
         return ["object", sorted((_fingerprint_parts(k), _fingerprint_parts(v)) for k, v in value.items())]
-    if type(value) in (tuple, list):
+    if type(value) is tuple or type(value) is list:
         return ["array", [_fingerprint_parts(v) for v in value]]
-    if type(value) in (str, int, float, bool) or value is None:
+    if (value is None or type(value) is str or type(value) is int or type(value) is float
+            or type(value) is bool):
         return [type(value).__name__, str(value)]
     return ["unsupported"]
 
@@ -218,9 +219,9 @@ def _snapshot(value, *, public=False):
                 or row.get("zdr_enabled", False) is not False):
             raise ValueError
         return {k: _snapshot(v, public=public) for k, v in row.items()}
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         return type(value)(_snapshot(v, public=public) for v in tuple(value))
-    if (value is None or type(value) in (str, int, bool)
+    if (value is None or type(value) is str or type(value) is int or type(value) is bool
             or (type(value) is float and math.isfinite(value))):
         return value
     raise ValueError
@@ -306,7 +307,7 @@ def _combine_replay(batch, anchors, anchor_fraction, refusal_sink, registry):
     replay = tuple(_admit(row, refusal_sink, replay=True) for row in anchors)
     total = len(batch) + len(replay)
     fraction = len(replay) / total if total else 0.0
-    if anchor_fraction is not None and (type(anchor_fraction) not in (int, float) or anchor_fraction != fraction):
+    if anchor_fraction is not None and (not _is_number(anchor_fraction) or anchor_fraction != fraction):
         raise FlywheelError(E_FLYWHEEL_ANCHOR_FLOOR, "declared fraction differs from replay count")
     try:
         validate_anchor_replay(fraction, (row.get("domain") for row in replay), registry=registry)

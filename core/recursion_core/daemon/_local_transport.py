@@ -41,8 +41,8 @@ from recursion_core.control_transport.unix import (
 
 _mod = sys.modules[__name__]
 _HELPERS = frozenset(("_ConnWorkerPool", "_accept_selector", "_apply_worker_qos", "_check_reply", "_close_clients", "_close_idle_bucket",
-                      "_endpoint_fingerprint", "_is_socket_idle_healthy", "_map_call_err", "_read_and_check_reply",
-                      "_read_frame_fast", "_unavail"))
+                      "_endpoint_fingerprint", "_is_socket_idle_healthy", "_map_call_err", "_pause_failed_accept",
+                      "_read_and_check_reply", "_read_frame_fast", "_unavail"))
 
 def __getattr__(name):
     if name not in _HELPERS:
@@ -74,6 +74,7 @@ class _LoopbackAuthServer:
     """Owner-only mutually authenticated ``127.0.0.1:0`` ``TCP_NODELAY`` server using canonical framing."""
 
     SUPPORTS_DEFERRED_LOCK_RELEASE = True
+    _accept_delay = 0.0  # the last pause after an accept that found no free socket
 
     def __init__(
         self, directory: str, handler: Handler, *, name: str = ENDPOINT_FILE,
@@ -248,17 +249,13 @@ class _LoopbackAuthServer:
         try:
             _mod._apply_worker_qos()
             assert sock is not None and wake_r is not None
-            if selector is None:
-                selector = _mod._accept_selector(sock, wake_r, _WAKE)
+            if selector is None: selector = _mod._accept_selector(sock, wake_r, _WAKE)
             while not self._stop.is_set():
                 wait = _ACCEPT_POLL_S
                 if self._auth_stage:
                     wait = max(0.0, min(wait, next(iter(self._auth_stage.values())).deadline - time.monotonic()))
-                try:
-                    ready = selector.select(wait)
-                except (OSError, ValueError):
-                    if self._stop.is_set(): return
-                    continue
+                try: ready = selector.select(wait)
+                except (OSError, ValueError): continue
                 for key, _ in ready:
                     if key.data is _WAKE: return
                     if key.data is None:
@@ -276,7 +273,8 @@ class _LoopbackAuthServer:
 
     def _accept_one(self, sock: socket.socket, selector: selectors.BaseSelector) -> None:
         try: conn, addr = sock.accept()
-        except OSError: return
+        except OSError as exc: _mod._pause_failed_accept(self, exc); return
+        self._accept_delay = 0.0
         if not isinstance(addr, tuple) or not addr or addr[0] != "127.0.0.1":
             self._refuse_conn(conn, "non_loopback_peer")
             return

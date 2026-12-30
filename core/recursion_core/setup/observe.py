@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 import shutil
 import stat
@@ -65,6 +66,8 @@ _LOGIN = {
     "codex": ["codex", "login", "status"],
 }
 _RECORD_NAME = "record.json"
+# One logical line of git config. A backslash joins the next line to a value, never to a comment.
+_GIT_LINE = re.compile(r'(?:[^\\"#;\n]|\\[\s\S]|"(?:[^\\"\n]|\\[\s\S])*+"?)*+[^\n]*\n?')
 
 
 class ObserveRefused(Exception):
@@ -410,21 +413,18 @@ def _allow_git(data: bytes):
         return None
     section = ""
     name_present = email_present = False
-    for line in text.splitlines():
+    for line in _GIT_LINE.findall(text.replace("\r\n", "\n")):  # git ends a line at LF or CRLF only
         stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+        if stripped[:1] in ("", "#", ";"):
             continue
-        header = _git_section(stripped)
-        if header is not None:
+        if (header := _git_section(stripped)) is not None:
             section = header
             continue
         if section != "user" or "=" not in stripped:
             continue
         key = stripped.split("=", 1)[0].strip().lower()
-        if key == "name":
-            name_present = True
-        elif key == "email":
-            email_present = True
+        name_present |= key == "name"
+        email_present |= key == "email"
     return {"user_email_present": email_present, "user_name_present": name_present}
 
 

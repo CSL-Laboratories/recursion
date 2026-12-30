@@ -258,36 +258,11 @@ def _escape(point: int) -> str:
 _HIDDEN = re.compile("[" + "".join(re.escape(chr(a)) + "-" + re.escape(chr(b)) for a, b in NOT_SHOWN_RAW) + "]")
 
 
-def _string_text(text: str, display: bool) -> str:
-    # The standard library writes the escapes RFC 8785 names, and no others, in one pass in C.
-    written = json.encoder.encode_basestring(text)
-    return _HIDDEN.sub(lambda found: _escape(ord(found.group())), written) if display else written
+_QUOTE = json.encoder.encode_basestring      # writes the escapes RFC 8785 names, and no others, in one pass in C
 
 
-_ENCODE = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
-
-
-def _plain_copy(value, depth: int, v0: bool = False):
-    """A private copy of a dict or list whose text the standard library's encoder writes as RFC 8785 does, or
-    None. Taken: exact dict, list, str, int, bool and None (compared with ``is``, which no metaclass can answer),
-    exact ASCII str keys (code point order is then UTF-16 order), at most ``depth`` levels that hold anything;
-    with ``v0``, the values of ``csl-cj/v0``, tuples among them. The copy is what is encoded, so another thread's
-    change never reaches the encoder: on a free-threaded build it can stop the interpreter there."""
-    out = list(value) if type(value) is tuple else value.copy()
-    if depth <= 0 and out or type(out) is dict and not all(type(key) is str and key.isascii() for key in out):
-        return None
-    for at, item in out.items() if type(out) is dict else enumerate(out):
-        kind = type(item)
-        if kind is str or kind is int:
-            if v0 and not (item.isascii() if kind is str else -MAX_INT <= item <= MAX_INT):
-                return None
-        elif kind is dict or kind is list or v0 and kind is tuple:
-            out[at] = item = _plain_copy(item, depth - 1, v0)
-            if item is None:
-                return None
-        elif item is not None and kind is not bool:
-            return None
-    return out
+def _shown(text: str) -> str:
+    return _HIDDEN.sub(lambda found: _escape(ord(found.group())), _QUOTE(text))
 
 
 def text_of(value, display: bool = False) -> str:
@@ -302,23 +277,33 @@ def text_of(value, display: bool = False) -> str:
     never give the same text, because an escape the engine itself wrote is shown with its backslash
     doubled.
     """
-    plain = _plain_copy(value, MAX_DEPTH) if not display and (type(value) is dict or type(value) is list) else None
-    return _walked_text(value, display) if plain is None else _ENCODE(plain)
-
-
-def _walked_text(value, display: bool) -> str:
-    """``text_of`` for any value, one member at a time."""
     if value is None or value is True or value is False:
         return "null" if value is None else "true" if value else "false"
-    if type(value) in (int, float):
+    kind = type(value)
+    if kind in (int, float):
         return number_text(value)
+    quote = _shown if display else _QUOTE
     if isinstance(value, str):
-        return _string_text(value, display)
+        return quote(value)
+    # One pass, over a copy of a list or dict other threads may hold: common members in place, the rest by a call.
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_walked_text(item, display) for item in value) + "]"
+        texts = [quote(item) if (kind := type(item)) is str else "null" if item is None else repr(item) if kind is int
+                 else "true" if item is True else "false" if item is False else number_text(item) if kind is float
+                 else text_of(item, display) for item in (value.copy() if kind is list else value)]
+        return f"[{','.join(texts)}]"
     if isinstance(value, dict):
-        keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-        return "{" + ",".join(_string_text(key, display) + ":" + _walked_text(value[key], display) for key in keys) + "}"
+        held = value.copy() if kind is dict else value
+        keys = list(held)
+        order = None                                # code point order, which for ASCII is UTF-16 order
+        for key in keys:
+            if type(key) is not str or not key.isascii():
+                order = lambda key: key.encode("utf-16-be", "surrogatepass")
+        keys.sort(key=order)
+        texts = [f"""{quote(key)}:{
+                 quote(item) if (kind := type(item := held[key])) is str else "null" if item is None else repr(item)
+                 if kind is int else "true" if item is True else "false" if item is False else number_text(item)
+                 if kind is float else text_of(item, display)}""" for key in keys]
+        return f"{{{','.join(texts)}}}"
     raise Refused("not_a_json_value")
 
 
@@ -376,6 +361,27 @@ def call_in(effect: dict) -> dict:
 
 # --------------------------------------------------------------------------- csl-cj/v0 and the digest
 
+def _owned_v0(value, depth: int):
+    """A private copy of a container that ``csl-cj/v0`` takes, tuples as lists; ``depth`` more levels may hold
+    anything. Kinds are compared with ``is``, which no metaclass can answer. The copy, a tree, is what is encoded:
+    another thread's change never reaches the encoder, where it can stop the interpreter on a free-threaded build."""
+    out = value.copy() if type(value) is dict else list(value)
+    if type(out) is dict:
+        for key in out:
+            if type(key) is not str or not key.isascii():
+                raise Refused("noncanonical_value")
+    for at, item in out.items() if type(out) is dict else enumerate(out):
+        kind = type(item)
+        if item is None or kind is bool or kind is int and -MAX_INT <= item <= MAX_INT or kind is str and item.isascii():
+            continue
+        # Whether it holds anything is asked once: another thread may fill it meanwhile.
+        if (kind is dict or kind is list or kind is tuple) and (not (full := bool(item)) or depth):
+            out[at] = _owned_v0(item, depth - 1) if full else {} if kind is dict else []
+        else:
+            raise Refused("noncanonical_value")
+    return out
+
+
 def canonical_v0(value) -> bytes:
     """The bytes of ``csl-cj/v0``, the restricted canonical JSON the product signs and digests today.
 
@@ -383,10 +389,10 @@ def canonical_v0(value) -> bytes:
     numbers within the exact range. No fractions. Anything else is refused. A string is written as
     ``text_of`` writes it, U+007F (DEL) as itself, so these bytes are the ``rfc8785/v1`` bytes of the value.
     """
-    owned = _plain_copy([value], CJ_MAX_DEPTH + 1, v0=True)     # one level more, for the list around it
-    if owned is None:
-        raise Refused("noncanonical_value")
-    return json.dumps(owned[0], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
+    # Any value but a dict goes in a tuple around it, one level more, to be judged as a member is.
+    owned = _owned_v0(value, CJ_MAX_DEPTH - 1) if type(value) is dict else _owned_v0((value,), CJ_MAX_DEPTH)[0]
+    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                      check_circular=False).encode("ascii")
 
 
 def effect_bytes(digest_form: str, effect) -> bytes:

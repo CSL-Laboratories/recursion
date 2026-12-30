@@ -1,17 +1,20 @@
 """The fast paths of the desktop's sanitize() and of conformance.rules.text_of, and what an effect card refuses.
 
 Each fast path is held to the slow path it stands in for: OutputSanitizer.feed(), which sanitize() calls, to a
-step for each character, and text_of to the walk of each member, over fixed edge cases and seeded random values.
-So is canonical_v0, which takes its private copy from the same helper. An effect card is held to approving in
-the states it knows and in no other, and to drawing its target on one row.
+step for each character, and text_of and canonical_v0 to the plain walk of each member they replaced, over fixed
+edge cases and seeded random values. That walk is written out below (plain_text_of, plain_canonical_v0) and takes
+nothing from conformance.rules but its refusal, so a change there cannot move what it is held to. An effect card
+is held to approving in the states it knows and in no other, and to drawing its target on one row.
 
-RECURSION_RUN_BENCH=1 also measures both fast paths and prints the figures; no speed is asserted.
+RECURSION_RUN_BENCH=1 also measures each fast path against that slow path and prints the figures; no speed is
+asserted.
 """
 from __future__ import annotations
 
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -292,51 +295,163 @@ class EffectCardContract(unittest.TestCase):
         self.assertEqual(shown["plain.txt"], "plain.txt")
 
 
-class TextOfContract(unittest.TestCase):
-    def same(self, value) -> None:
-        got, walked = outcome(rules.text_of, value), outcome(rules._walked_text, value, False)
-        if got != walked:
-            self.fail("%s: %s, walked %s" % (ascii(outcome(ascii, value))[:300], ascii(got)[:300], ascii(walked)[:300]))
+# The walk that text_of and canonical_v0 replaced, whole: the oracle of both, and what the bench calls "before".
+V0_MAX = 2**53 - 1
+SHORT = {0x08: "\\b", 0x09: "\\t", 0x0A: "\\n", 0x0C: "\\f", 0x0D: "\\r", 0x22: '\\"', 0x5C: "\\\\"}
+ESCAPED = re.compile(r'[\x00-\x1f"\\]')
 
-    def takes_fast_path(self, value) -> bool:
-        with mock.patch.object(rules, "_ENCODE", wraps=rules._ENCODE) as encode:
-            outcome(rules.text_of, value)
-        return encode.called
+
+def plain_number_text(number) -> str:
+    if type(number) is int:
+        return str(number)
+    if number == 0:
+        return "0"                                  # and so is minus zero
+    sign = "-" if number < 0 else ""
+    mantissa, _, exponent = repr(abs(number)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits, point = whole + fraction, len(whole) + int(exponent or 0)
+    stripped = digits.lstrip("0")
+    point -= len(digits) - len(stripped)
+    digits = stripped.rstrip("0") or "0"
+    count = len(digits)
+    if count <= point <= 21:
+        return sign + digits + "0" * (point - count)
+    if 0 < point <= 21:
+        return sign + digits[:point] + "." + digits[point:]
+    if -6 < point <= 0:
+        return sign + "0." + "0" * (-point) + digits
+    power = point - 1
+    tail = ("." + digits[1:]) if count > 1 else ""
+    return f"{sign}{digits[0]}{tail}e{'+' if power >= 0 else '-'}{abs(power)}"
+
+
+def escape_found(found) -> str:
+    point = ord(found.group())
+    return SHORT.get(point) or "\\u%04x" % point
+
+
+def plain_string_text(text: str) -> str:
+    return '"' + ESCAPED.sub(escape_found, text) + '"'
+
+
+def plain_text_of(value) -> str:
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if type(value) in (int, float):
+        return plain_number_text(value)
+    if isinstance(value, str):
+        return plain_string_text(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(plain_text_of(item) for item in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
+        return "{" + ",".join(plain_string_text(key) + ":" + plain_text_of(value[key]) for key in keys) + "}"
+    raise rules.Refused("not_a_json_value")
+
+
+def plain_canonical_v0(value) -> bytes:
+    def check(item, depth):
+        if depth > 32:
+            raise rules.Refused("noncanonical_value")
+        if item is None or type(item) is bool:
+            return item
+        if type(item) is int:
+            if not -V0_MAX <= item <= V0_MAX:
+                raise rules.Refused("noncanonical_value")
+        elif type(item) is str:
+            if not item.isascii():
+                raise rules.Refused("noncanonical_value")
+        elif type(item) in (list, tuple):
+            items = item.copy() if type(item) is list else item
+            return [check(inner, depth + 1) for inner in items]
+        elif type(item) is dict:
+            out = item.copy()
+            for key, inner in out.items():
+                if type(key) is not str or not key.isascii():
+                    raise rules.Refused("noncanonical_value")
+                out[key] = check(inner, depth + 1)
+            return out
+        else:
+            raise rules.Refused("noncanonical_value")
+        return item
+
+    owned = check(value, 0)
+    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
+
+
+def steps(call, *args) -> int:
+    """How many lines and calls of Python a call runs: a count that does not depend on the machine's speed."""
+    count = 0
+
+    def trace(frame, event, arg):
+        nonlocal count
+        count += 1
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        call(*args)
+    finally:
+        sys.settrace(before)
+    return count
+
+
+class TextOfContract(unittest.TestCase):
+    def same(self, value) -> bool:
+        got, wanted = outcome(rules.text_of, value), outcome(plain_text_of, value)
+        if got != wanted:
+            self.fail("%s: %s, wanted %s" % (ascii(outcome(ascii, value))[:300], ascii(got)[:300], ascii(wanted)[:300]))
+        return got[0] == "value"
 
     def test_random_values_give_the_walked_text(self) -> None:
         rng = random.Random(SEED)
-        fast = 0
-        for index in range(FUZZ_VALUES):
-            value = random_value(rng, plain=index % 2 == 0)
-            self.same(value)
-            if type(value) is dict or type(value) is list:
-                fast += rules._plain_copy(value, rules.MAX_DEPTH) is not None
-        self.assertGreater(fast, 5000, "the fuzz must reach the fast path")
+        written = sum(self.same(random_value(rng, plain=index % 2 == 0)) for index in range(FUZZ_VALUES))
+        self.assertTrue(FUZZ_VALUES // 2 <= written < FUZZ_VALUES - 1000, written)
 
     def test_each_leaf_and_key_alone_and_nested(self) -> None:
         for leaf in LEAVES + (Spoof(), Spoof, object()):
-            for value in (leaf, [leaf], {"k": leaf}, [{"k": [leaf, 1]}], {"z": 1, "a": [leaf]}):
+            for value in (leaf, [leaf], {"k": leaf}, [{"k": [leaf, 1]}], {"z": 1, "a": [leaf]}, [None] * 50 + [leaf]):
                 self.same(value)
         for key in KEYS:
             for value in ({key: 1}, {"b": 1, key: [2], "a": 3}, [{"x": {key: None}}]):
                 self.same(value)
+        self.assertTrue(self.same(dict.fromkeys(key for key in KEYS if isinstance(key, str))))
         for point in range(0x110000 >> 4):
             text = chr(point << 4) + chr((point << 4) + 7) if point > 0x20 else "".join(map(chr, range(point * 8, point * 8 + 8)))
-            self.assertEqual(rules.text_of([text]), "[" + rules.text_of(text) + "]")
+            self.assertEqual(rules.text_of([text]), "[" + plain_string_text(text) + "]")
 
-    def test_only_plain_values_reach_the_encoder(self) -> None:
-        for value in ({}, [], {"a": [1, None, True, "\u00e9\ud800"]}, [[[]]]):
-            with self.subTest(value=ascii(value)):
-                self.assertTrue(self.takes_fast_path(value))
-        for value in ([1.0], [-0.0], [float("nan")], {"a": {"b": 0.5}}, [Spoof()], [Text("a")], [Whole(1)], [(1,)], [Listed()],
-                      {"a": Mapped()}, {"\u00e9": 1}, {Text("a"): 1}, {1: 1}, Listed([1]), Mapped(a=1), (1,), "a", 1, None):
-            with self.subTest(value=ascii(value)):
-                self.assertFalse(self.takes_fast_path(value))
+    def test_floats_of_every_size_are_written_in_place(self) -> None:
+        rng = random.Random(SEED)
+        floats = [sign * digits * 10.0**power for power in range(-30, 30) for digits in (1, 1.5, 9.999999999999998)
+                  for sign in (1, -1)]
+        for number in floats:
+            self.assertTrue(self.same([None, "a", 1, number]))
+        floats += [rng.uniform(-1, 1) * 10.0**rng.randrange(-300, 300) for _ in range(5000)]
+        self.assertTrue(self.same(floats))
+        self.assertTrue(self.same({"k%d" % at: number for at, number in enumerate(floats)}))
 
-    def test_display_text_never_takes_the_fast_path(self) -> None:
-        value = {"a": ["\x7f\u202e"]}
-        with mock.patch.object(rules, "_ENCODE", side_effect=AssertionError("raw text on a surface")):
-            self.assertEqual(rules.text_of(value, display=True), '{"a":["\\u007f\\u202e"]}')
+    def test_a_late_member_never_starts_the_walk_again(self) -> None:
+        for early in (None, "a", 1, {"x": 1}):
+            plain = steps(rules.text_of, {"a": [early] * 2000 + [None], "z": None})
+            for last in (1.5, 1e-5, 1e17, (1,), Text("a"), {"\u00e9": 1}, {Text("a"): 1}, True):
+                with self.subTest(early=early, last=ascii(last)):
+                    for value in ({"a": [early] * 2000 + [last], "z": None}, {"a": [early] * 2000 + [None], "z": last}):
+                        self.assertLess(steps(rules.text_of, value), plain + 200)
+        with mock.patch.object(rules, "number_text", wraps=rules.number_text) as number_text:
+            self.assertEqual(rules.text_of({"a": [0.5, {"b": 1.5}], "c": 2.5}), '{"a":[0.5,{"b":1.5}],"c":2.5}')
+        self.assertEqual(number_text.call_count, 3)
+
+    def test_display_text_writes_what_no_surface_is_handed_raw(self) -> None:
+        value = {"a\u202e": ["\x7f\u202e", "\n\"", 1.5, {"b": "\U000e0001"}]}
+        self.assertEqual(rules.text_of(value, display=True),
+                         r'{"a\u202e":["\u007f\u202e","\n\"",1.5,{"b":"\udb40\udc01"}]}')
+        self.assertEqual(rules.text_of("\u202e", display=True), r'"\u202e"')
+        self.assertTrue(self.same(value))
 
     def test_depth_cycles_and_oversized_integers_keep_their_outcome(self) -> None:
         for depth in (rules.MAX_DEPTH - 1, rules.MAX_DEPTH, rules.MAX_DEPTH + 1, 150):
@@ -344,7 +459,6 @@ class TextOfContract(unittest.TestCase):
             for _ in range(depth):
                 value = [value]
             with self.subTest(depth=depth):
-                self.assertEqual(self.takes_fast_path(value), depth <= rules.MAX_DEPTH)
                 self.assertEqual(rules.text_of(value), "[" * depth + "1" + "]" * depth)
         cycle: list = []
         cycle.append({"again": cycle})
@@ -352,29 +466,20 @@ class TextOfContract(unittest.TestCase):
         self.same([10**5000])
         self.same({"a": [1, -(10**5000)], "b": "x"})
 
-    def test_the_encoder_never_holds_a_container_of_the_callers(self) -> None:
-        value = {"a": [1, {"b": []}], "c": {}}
-        held = {id(value), id(value["a"]), id(value["a"][1]), id(value["a"][1]["b"]), id(value["c"])}
-        seen = []
+    def test_a_change_made_while_a_container_is_written_does_not_reach_its_text(self) -> None:
+        def changing(number):
+            held.clear()
+            return repr(number)
 
-        def encode(copy):
-            pending = [copy]
-            while pending:
-                item = pending.pop()
-                if type(item) in (dict, list):
-                    seen.append(id(item))
-                    pending.extend(item.values() if type(item) is dict else item)
-            value["a"].append(1.0)                  # a late change does not reach the text
-            return json.dumps(copy, sort_keys=True, separators=(",", ":"))
+        for value, wanted in (([1.5, "a"], '[1.5,"a"]'), ({"a": 1.5, "z": 1}, '{"a":1.5,"z":1}')):
+            held = value
+            with self.subTest(wanted=wanted), mock.patch.object(rules, "number_text", changing):
+                self.assertEqual(rules.text_of(value), wanted)
+                self.assertFalse(value)             # the change did happen, to the caller's value only
 
-        with mock.patch.object(rules, "_ENCODE", encode):
-            self.assertEqual(rules.text_of(value), '{"a":[1,{"b":[]}],"c":{}}')
-        self.assertEqual(len(seen), 5)
-        self.assertFalse(held & set(seen))
-
-    def test_threads_share_the_encoder(self) -> None:
-        values = [{"k%d" % n: [n, "\n" * n, {"z": None, "a": True}]} for n in range(8)]
-        wanted = [rules._walked_text(value, False) for value in values]
+    def test_threads_write_their_own_text(self) -> None:
+        values = [{"k%d" % n: [n, "\n" * n, {"z": None, "a": True}, n + 0.5]} for n in range(8)]
+        wanted = [plain_text_of(value) for value in values]
         wrong: list = []
 
         def work(at: int) -> None:
@@ -392,7 +497,8 @@ class TextOfContract(unittest.TestCase):
 
 
 def v0_walk(item, depth: int = 0):
-    """What csl-cj/v0 takes, one member at a time: the oracle of canonical_v0, which shares text_of's copy."""
+    """What csl-cj/v0 takes, one member at a time, with each kind compared by "is": plain_canonical_v0 asks "in",
+    which a metaclass can answer, and then walks a value that is to be refused."""
     kind = type(item)
     if depth > rules.CJ_MAX_DEPTH:
         raise rules.Refused("noncanonical_value")
@@ -408,7 +514,9 @@ def v0_walk(item, depth: int = 0):
 class CanonicalV0Contract(unittest.TestCase):
     def same(self, value) -> bool:
         got = outcome(rules.canonical_v0, value)
-        wanted = outcome(lambda: rules._walked_text(v0_walk(value), False).encode("ascii"))
+        wanted = outcome(lambda: plain_text_of(v0_walk(value)).encode("ascii"))
+        if wanted[0] == "value":
+            self.assertEqual(outcome(plain_canonical_v0, value), wanted)
         if got != wanted:
             self.fail("%s: %s, wanted %s" % (ascii(outcome(ascii, value))[:300], ascii(got)[:300], ascii(wanted)[:300]))
         return got[0] == "value"
@@ -427,7 +535,7 @@ class CanonicalV0Contract(unittest.TestCase):
     def test_the_depth_limit_counts_an_empty_container_and_a_member_alike(self) -> None:
         for depth in range(rules.CJ_MAX_DEPTH - 1, rules.CJ_MAX_DEPTH + 3):
             for inner in (1, [], (), {}):
-                for wrap in (lambda v: [v], lambda v: (v,), lambda v: {"k": v}):
+                for wrap in (lambda v: [v], lambda v: (v,), lambda v: {"k": v}, lambda v: {"a": 1, "k": v, "z": None}):
                     value = inner
                     for _ in range(depth):
                         value = wrap(value)
@@ -435,23 +543,25 @@ class CanonicalV0Contract(unittest.TestCase):
                         self.assertEqual(self.same(value), depth <= rules.CJ_MAX_DEPTH)
 
 
-def best_ns(call, *args) -> float:
+def best_ns(before, after, value) -> tuple:
+    """The best time of each call on one value, taken in turn so that a busy machine slows both alike."""
     start = time.perf_counter_ns()
-    call(*args)
-    calls = max(1, 5_000_000 // max(1, time.perf_counter_ns() - start))
-    took = []
-    for _ in range(15):
-        start = time.perf_counter_ns()
-        for _ in range(calls):
-            call(*args)
-        took.append((time.perf_counter_ns() - start) / calls)
-    return min(took)
+    before(value)
+    calls = max(1, 2_000_000 // max(1, time.perf_counter_ns() - start))
+    took: tuple = ([], [])
+    for _ in range(25):
+        for call, times in zip((before, after), took):
+            start = time.perf_counter_ns()
+            for _ in range(calls):
+                call(value)
+            times.append((time.perf_counter_ns() - start) / calls)
+    return min(took[0]), min(took[1])
 
 
 @unittest.skipUnless(BENCH, "set RECURSION_RUN_BENCH=1 to measure")
 class Bench(unittest.TestCase):
     def report(self, name: str, before: float, after: float) -> None:
-        print("BENCH %-26s before %12.1f us  after %10.1f us  x%.2f" % (name, before / 1e3, after / 1e3, before / after))
+        print("BENCH %-31s before %12.1f us  after %10.1f us  x%.2f" % (name, before / 1e3, after / 1e3, before / after))
 
     @unittest.skipUnless(NODE, "node is not installed")
     def test_sanitize(self) -> None:
@@ -462,11 +572,31 @@ class Bench(unittest.TestCase):
         edits = [{"old_string": "def f(x):\n    return x + %d\n" % n, "new_string": "def f(x):\n    return x - %d\n" % n,
                   "line": n, "replace_all": False, "note": None} for n in range(1000)]
         call = {"cwd": "/work", "tool": "Edit", "input": {"path": "a/b.py", "edits": edits}}
+        objects = [{"x": n} for n in range(8000)]
+        late = {"cwd": "/work", "tool": "compute", "input": {"data": [None] * 20000 + [1.5]}}
         for name, value in (("call of 20 edits", dict(call, input={"edits": edits[:20]})), ("call of 1000 edits", call),
                             ("call of source text", dict(call, input={"content": "\tprint(\"line\")\n" * 4000})),
                             ("escape-heavy strings", {"a": ["\n\"\\\t" * 40] * 200}), ("integers", {"a": list(range(5000))}),
-                            ("fallback: one float", dict(call, last=1.5))):
-            self.report("text_of " + name, best_ns(rules._walked_text, value, False), best_ns(rules.text_of, value))
+                            ("late float", late), ("late small float", [None] * 20000 + [1e-5]),
+                            ("late float, objects", objects + [1.5]), ("late non-ASCII key", [None] * 20000 + [{"\u00e9": 1}]),
+                            ("edits and a float", dict(call, last=1.5)), ("floats", [n + 0.5 for n in range(5000)]),
+                            ("objects", objects), ("empty objects", [{} for _ in range(10000)])):
+            self.report("text_of " + name, *best_ns(plain_text_of, rules.text_of, value))
+
+        def check_before(value) -> None:
+            with mock.patch.object(rules, "text_of", plain_text_of):
+                rules.check_call(value)
+
+        self.report("check_call late float", *best_ns(check_before, rules.check_call, late))
+
+    def test_canonical_v0(self) -> None:
+        for name, value in (("objects", [{"x": n} for n in range(8000)]), ("empty objects", [{} for _ in range(10000)]),
+                            ("empty lists", [[] for _ in range(10000)]), ("pairs", [(n, "a") for n in range(8000)]),
+                            ("nested", [{"a": {"b": [n, {"c": None}]}} for n in range(3000)]),
+                            ("integers", list(range(5000))), ("strings", ["ab"] * 20000), ("nulls", [None] * 20000),
+                            ("one wide object", {"k%d" % n: n for n in range(8000)}),
+                            ("small object", {"a": 1, "b": "x"}), ("bare string", "abc")):
+            self.report("canonical_v0 " + name, *best_ns(plain_canonical_v0, rules.canonical_v0, value))
 
 
 if __name__ == "__main__":

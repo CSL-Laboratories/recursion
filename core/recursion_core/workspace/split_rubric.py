@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from recursion_core.vfs import names as vfs_names
@@ -283,8 +284,97 @@ def strip_cot_and_prose(
     return evidence, stats
 
 
-def _path_evidence_state(path: str, ev: StateOnlyEvidence) -> str:
+_INVALID_JSON = object()
+
+
+class _GradeContext:
+    """Lazy memo over one grading call's evidence.
+
+    ``SplitRubric.grade`` creates one per call and drops it on return, so nothing is shared between
+    calls or threads. A parsed document is kept only while a later check still needs it, and is dropped
+    before caller code can see it (see ``json_equals``), so no check can change what the next one reads.
+    """
+
+    __slots__ = ("evidence", "_dir_listings", "_dir_entries", "_json_docs", "_json_uses")
+
+    def __init__(self, evidence: StateOnlyEvidence, checks: tuple[RubricCheck, ...]) -> None:
+        self.evidence = evidence
+        self._dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None
+        self._dir_entries: dict[str, dict[str, str]] = {}
+        self._json_docs: dict[str, object] = {}
+        self._json_uses = Counter(check.path or "" for check in checks if check.kind == "file_json_equals")
+
+    def dir_entries(self, directory: str) -> dict[str, str] | None:
+        """Return the captured ``name -> kind`` map of ``directory``, or None when it was not listed."""
+        entries = self._dir_entries.get(directory)
+        if entries is None:
+            if self._dir_listings is None:
+                self._dir_listings = dict(self.evidence.captured_dir_listings)
+            if directory not in self._dir_listings:
+                return None
+            entries = self._dir_entries[directory] = dict(self._dir_listings[directory])
+        return entries
+
+    def json_document(self, path: str, raw: bytes) -> object:
+        """Return the document at ``path``, parsed from ``raw`` unless it was kept, or ``_INVALID_JSON``."""
+        self._json_uses[path] -= 1
+        needed_later = self._json_uses[path] > 0
+        if path in self._json_docs:
+            return self._json_docs[path] if needed_later else self._json_docs.pop(path)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            doc = _INVALID_JSON
+        if needed_later:
+            self._json_docs[path] = doc
+        return doc
+
+    def json_equals(self, path: str, raw: bytes, actual: object, expected: object) -> bool:
+        """Return whether ``actual``, read from the document at ``path``, has the type of ``expected`` and equals it.
+
+        The comparison is always the native ``==``. A document kept for later checks stays kept only when
+        ``expected`` is plain JSON, whose ``==`` runs no caller code. Otherwise it is dropped first: an
+        ``__eq__`` can then only change a document nothing else reads, and the next check parses ``raw``
+        again. The limit follows the size of ``raw``, the cost of that parse, so a large value is not walked.
+        """
+        if type(actual) is not type(expected):
+            return False
+        if path in self._json_docs and not _is_plain_json(expected, limit=64 + len(raw) // 256):
+            del self._json_docs[path]
+        return actual == expected
+
+
+def _is_plain_json(value: object, *, limit: int) -> bool:
+    """Return whether ``value`` holds only exact built-in JSON types, in at most ``limit`` nested items.
+
+    Types are compared with ``is`` only: ``==`` and ``in`` would run a metaclass ``__eq__``. One iterator
+    is held per open level, so memory grows with depth, not width.
+    """
+    stack = [iter((value,))]
+    while stack:
+        for item in stack[-1]:
+            kind = type(item)
+            if kind is str or kind is int or kind is float or kind is bool or item is None:
+                continue
+            if kind is not dict and kind is not list:
+                return False
+            limit -= len(item)
+            if limit < 0:
+                return False
+            if kind is dict:
+                for key in item:
+                    if type(key) is not str:
+                        return False
+            stack.append(iter(item.values() if kind is dict else item))
+            break
+        else:
+            stack.pop()
+    return True
+
+
+def _path_evidence_state(path: str, ctx: _GradeContext) -> str:
     """Classify ``path`` as ``content``, ``present_no_content``, ``absent``, or ``uncaptured``."""
+    ev = ctx.evidence
     canon = vfs_names.canonical(path)
     if ev.full_workspace:
         return "content" if canon in ev.post_digests else "absent"
@@ -292,13 +382,12 @@ def _path_evidence_state(path: str, ev: StateOnlyEvidence) -> str:
         return "content"
     if canon in ev.captured_absent_paths:
         return "absent"
-    dir_map = dict(ev.captured_dir_listings)
     parts = canon.lstrip("/").split("/")
     for depth in range(len(parts)):
         ancestor = "/" if depth == 0 else "/" + "/".join(parts[:depth])
-        if ancestor not in dir_map:
+        entries = ctx.dir_entries(ancestor)
+        if entries is None:
             continue
-        entries = dict(dir_map[ancestor])
         kind = entries.get(parts[depth])
         if kind is None:
             return "absent"
@@ -319,25 +408,26 @@ def _extract_json_key(payload: object, key_path: str):
     return True, cur
 
 
-def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
+def _evaluate_check(check: RubricCheck, ctx: _GradeContext) -> CheckOutcome:
+    ev = ctx.evidence
     kind = check.kind
     target = check.path or check.key_path or kind
     if kind == "file_exists":
-        state = _path_evidence_state(check.path or "", ev)
+        state = _path_evidence_state(check.path or "", ctx)
         if state == "uncaptured":
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         ok = state in ("content", "present_no_content")
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "present" if ok else "missing")
     if kind == "file_absent":
-        state = _path_evidence_state(check.path or "", ev)
+        state = _path_evidence_state(check.path or "", ctx)
         if state == "uncaptured":
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         ok = state == "absent"
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "absent" if ok else "still_present")
     if kind == "file_contains":
-        state = _path_evidence_state(check.path or "", ev)
+        state = _path_evidence_state(check.path or "", ctx)
         if state in ("uncaptured", "present_no_content"):
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         raw = ev.post_files.get(check.path or "")
@@ -348,22 +438,21 @@ def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "matched" if ok else "substring_missing")
     if kind == "file_json_equals":
-        state = _path_evidence_state(check.path or "", ev)
+        state = _path_evidence_state(check.path or "", ctx)
         if state in ("uncaptured", "present_no_content"):
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         raw = ev.post_files.get(check.path or "")
         if raw is None:
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "file_missing")
-        try:
-            doc = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        doc = ctx.json_document(check.path or "", raw)
+        if doc is _INVALID_JSON:
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "invalid_json")
         found, actual = _extract_json_key(doc, check.key_path or "")
-        ok = found and actual == check.expected and type(actual) is type(check.expected)
+        ok = found and ctx.json_equals(check.path or "", raw, actual, check.expected)
         detail = "matched" if ok else f"actual={actual!r} expected={check.expected!r}"
         return CheckOutcome(check.check_id, kind, f"{check.path}:{check.key_path}", ok, float(check.weight), detail)
     if kind == "file_digest_equals":
-        state = _path_evidence_state(check.path or "", ev)
+        state = _path_evidence_state(check.path or "", ctx)
         if state in ("uncaptured", "present_no_content"):
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         actual = ev.post_digests.get(check.path or "")
@@ -439,7 +528,8 @@ class SplitRubric:
 
     def grade(self, bundle: FlightBundle, *, post_view: View | None = None) -> GradeVerdict:
         evidence, prose_stats = strip_cot_and_prose(bundle, post_view=post_view)
-        outcomes = tuple(_evaluate_check(check, evidence) for check in self.checks)
+        ctx = _GradeContext(evidence, self.checks)
+        outcomes = tuple(_evaluate_check(check, ctx) for check in self.checks)
         total_weight = sum(item.weight for item in outcomes)
         earned_weight = sum(item.weight for item in outcomes if item.passed)
         rubric_score = round(earned_weight / total_weight, 6) if total_weight > 0 else 0.0

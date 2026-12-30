@@ -162,8 +162,8 @@ def _status_result(result):
                                fit_chars=_fit_chars, fit_items=_fit_items, drop=_drop_if_that_fits)
 
 def _live_summary(result, full):
-    framed = _frame_scalar(result)
-    return _copy_summary(_status_result(framed) if full else _list_result(framed))
+    framed = _frame_scalar(result if full else _list_result(result))  # a list row frames only the members it shows
+    return _copy_summary(_status_result(framed) if full else framed)
 
 def _read_result(path, sig):
     """Check the opened file before reading and never cache an unstable or anonymous identity."""
@@ -180,7 +180,6 @@ def _read_result(path, sig):
             raise OSError(errno.EINVAL, 'result changed during read')
     return json.loads(raw.decode('utf-8')), opened if sig is not None else None
 
-
 def _read_summaries(path, sig):
     data, opened = _read_result(path, sig)
     if not isinstance(data, dict):
@@ -188,7 +187,6 @@ def _read_summaries(path, sig):
     framed = _frame_scalar(data)
     brief, status = _list_result(framed), _status_result(framed)
     return opened, (brief, _wire_size(brief)), (status, _wire_size(status))
-
 
 def _open_regular(path):
     """``path`` open for reading, or ``OSError`` when it is not a regular file.
@@ -288,7 +286,6 @@ def pid_alive(manager):
 class RoutesUnreadable(Exception):
     pass
 
-
 def _json_object(pairs):
     """One JSON object. A key that appears twice is refused, at whatever depth it sits."""
     obj = {}
@@ -297,7 +294,6 @@ def _json_object(pairs):
             raise RoutesUnreadable('routes file has a repeated member')
         obj[key] = value
     return obj
-
 
 def load_routes(path, *, wired_engines=None):
     """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
@@ -323,7 +319,6 @@ def load_routes(path, *, wired_engines=None):
     return _lazy('parse_routes_data')(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES,
                                       error_cls=RoutesUnreadable)
 
-
 def route_connection(entry):
     """The connection key of a loaded route entry, or None when the entry names none."""
     try:
@@ -331,11 +326,9 @@ def route_connection(entry):
     except (KeyError, TypeError):
         return None
 
-
 def no_custody(connection_id, env_name):
     """No credential custody layer exists yet (A3). An API-key route therefore refuses to launch."""
     raise KeyError(connection_id)
-
 
 def route_unsupported(entry):
     """Why the daemon will not launch a loaded route entry, or None when it may.
@@ -370,7 +363,6 @@ def route_unsupported(entry):
                 return f'no credential custody: fallback {place}: {reason}'
     return None
 
-
 def _no_custody(route):
     """What kind of custody-less route ``route`` is, or None."""
     connection = route.get('connection') if isinstance(route, dict) else None
@@ -381,7 +373,6 @@ def _no_custody(route):
     if connection.get('key_source') == 'api_key_helper':
         return 'a key_source api_key_helper route is not launched'
     return None
-
 
 def route_unbindable(entry, breaker):
     """Why no run on a loaded route entry could be bound in the breaker store: ``(code, detail)``, or None.
@@ -421,12 +412,20 @@ def route_unbindable(entry, breaker):
             return 'breaker_model_unrepresentable', f'fallback {place}: model'
     return None
 
-
 class StartRefused(Exception):
     def __init__(self, code, detail=''):
         super().__init__(f'{code}: {detail}' if detail else code)
         self.code, self.detail = code, detail
 
+FAILURES_MAX = 1024  # the refused starts a RouteStarter remembers
+
+class _RecentFailures(dict):
+    """The newest ``FAILURES_MAX`` refused starts by run id, oldest first. Written under the starter's lock."""
+    def __setitem__(self, run_id, failure):
+        self.pop(run_id, None)  # a run refused again counts as the newest
+        super().__setitem__(run_id, failure)
+        if len(self) > FAILURES_MAX:
+            self.pop(next(iter(self)))
 
 class RouteStarter:
     """``starter(params) -> {"cgroup"}`` for the control API.
@@ -452,7 +451,7 @@ class RouteStarter:
         self._lineage_provider, self._lineage, self._environ = None, lineage, (dict(environ) if environ is not None else None)
         self._lock, self._active = threading.Lock(), {}
         self._result_observers = ResultObserverRegistry()
-        self.failures = {}   # run_id -> {"code", "detail"} of a start that did not launch
+        self.failures = _RecentFailures()  # run_id -> {"code", "detail"} of a start that did not launch
         self.results = {}    # run_id -> route result, when it could not be written to the run directory
 
     def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None, lineage_provider=None, grants=None):

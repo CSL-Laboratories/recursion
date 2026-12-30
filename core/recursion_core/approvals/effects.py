@@ -329,6 +329,17 @@ def _utf16_order(key: str) -> bytes:
     return key.encode("utf-16-be", "surrogatepass")
 
 
+def _sorted_keys(fields: dict) -> list[str]:
+    keys = list(fields)
+    for key in keys:
+        if type(key) is not str or not key.isascii():
+            keys.sort(key=_utf16_order)
+            return keys
+    # Every ASCII code point is its own UTF-16 code unit. Exact str also rules out custom comparisons.
+    keys.sort()
+    return keys
+
+
 def text_of(value, display: bool = False) -> str:
     """A value as RFC 8785 writes it; with ``display``, the characters not shown raw written as escapes."""
     if value is None:
@@ -345,7 +356,7 @@ def text_of(value, display: bool = False) -> str:
         return "[" + ",".join(text_of(item, display) for item in value) + "]"
     if type(value) is dict:
         return "{" + ",".join(_string_text(key, display) + ":" + text_of(value[key], display)
-                              for key in sorted(value, key=_utf16_order)) + "}"
+                              for key in _sorted_keys(value)) + "}"
     raise EffectRefused("not_a_json_value")
 
 
@@ -372,7 +383,7 @@ def _wrap(text: str, trust: str) -> list:
 
 def _field_lines(fields: dict) -> list:
     lines = []
-    for key in sorted(fields, key=_utf16_order):
+    for key in _sorted_keys(fields):
         lines += _wrap(text_of(key, display=True) + ": " + text_of(fields[key], display=True), "untrusted")
     return lines
 

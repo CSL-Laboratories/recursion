@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import unittest
 
@@ -170,6 +171,38 @@ class AgentEndMessagesTest(DriverCase):
         self.assert_text("AlphaBetaCharlie", *whole("Alpha"), {"type": "message_start"}, delta("Ch"), greek)
         self.assert_text("AlphaBetaCharlie", {"type": "message_start"}, delta("Al"), *ended("Alpha"), greek)
 
+    def test_repeated_text_is_put_in_order_in_linear_time(self) -> None:
+        def compared(size: int) -> int:
+            """How many places of the piece are compared: a step count, so a busy machine cannot fail it."""
+            calls = 0
+
+            class Counted(str):
+                __slots__ = ()
+
+                def startswith(self, *args) -> bool:
+                    nonlocal calls
+                    calls += 1
+                    return str.startswith(self, *args)
+
+            finals = ["ab"[i % 2] for i in range(size)]
+            self.assertTrue(fd._in_message_order([(Counted("a" * (size // 2)), False)], finals))
+            self.assertFalse(fd._in_message_order([(Counted("a" * (size // 2 + 1)), False)], finals))
+            return calls
+
+        self.assertLessEqual(compared(8000), 200_000)  # following every offset takes 32 million
+        self.assertLessEqual(compared(16000), 2.2 * compared(8000))
+        finals = ["ab"[i % 2] for i in range(8000)]
+        started = time.perf_counter()
+        self.assert_text("ab" * 4000, delta("a" * 4000), {"type": "agent_end", "messages": [*map(assistant, finals)]})
+        self.assertLess(time.perf_counter() - started, 20.0)  # a generous bound: the step count is the test
+
+    def test_a_short_payload_is_searched_in_full(self) -> None:
+        # Taking "a" or "ab" whenever it fits runs past the place where the last message begins.
+        for texts, piece in ((("a", "ab", "Z", "abcX"), "abcX"), (("a", "ab", "Z", "a", "ab", "ab!"), "aab!")):
+            with self.subTest(piece=piece):
+                self.assert_text("".join(texts), {"type": "message_start"}, delta(piece),
+                                 {"type": "agent_end", "messages": [assistant(text) for text in texts]})
+
 
 class RepeatedReportTest(DriverCase):
     """``agent_end`` repeats messages the stream already reported; each one is counted once."""
@@ -216,6 +249,39 @@ class RepeatedReportTest(DriverCase):
             with self.subTest(differs=name):
                 self.assertEqual(self.inputs([first], [first, other]), [10, 10])
                 self.assertEqual(self.inputs([first], [other]), [10, 10])
+
+    def test_messages_with_different_ids_are_never_one_message(self) -> None:
+        for text in ("ok", ""):
+            def said(message_id: str | None, count: int, text: str = text) -> dict:
+                return assistant(text, usage={"input": count}, **({} if message_id is None else {"id": message_id}))
+
+            cases = {
+                "other figures": ([said("msg_1", 10)], [said("msg_2", 30)], [10, 30]),
+                "equal figures": ([said("msg_1", 10)], [said("msg_2", 10)], [10, 10]),
+                "both repeated": ([said("msg_1", 10)], [said("msg_2", 30), said("msg_1", 12)], [10, 30]),
+                "a final without an id": ([said("msg_1", 10)], [said("msg_2", 10), said(None, 10)], [10, 10]),
+                "a report without an id": ([said(None, 10)], [said("msg_2", 10), said("msg_3", 30)], [10, 30]),
+            }
+            for name, (streamed, messages, expected) in cases.items():
+                with self.subTest(text=text, case=name):
+                    self.assertEqual(self.inputs(streamed, messages), expected)
+        first, other = (self.call(usage={"input": 10}, id=name) for name in ("msg_1", "msg_2"))
+        self.assertEqual(self.inputs([first], [other]), [10, 10])
+
+    def test_a_supplemented_message_is_found_among_repeated_ones(self) -> None:
+        ten, more = {"input": 10}, {"input": 10, "output": 2}
+        b = assistant("ok", usage={"input": 30})
+        for name, first, final in (
+            ("call id", self.call(usage=ten), self.call(usage=more)),
+            ("call id, text added", self.call(usage=ten), self.call(text="T", usage=more)),
+            ("no call id", self.call(None, usage=ten), self.call(None, usage=more)),
+            ("text", assistant("T", usage=ten), assistant("T", usage=more)),
+            ("message id", assistant("ok", id="m-1", usage=ten), assistant("ok", id="m-1", usage=more)),
+        ):
+            with self.subTest(identity=name):
+                self.assertEqual(self.inputs([first, b], [b, final, b]), [10, 30, 30])
+                self.assertEqual(self.inputs([first, b], [b, final]), [10, 30])
+                self.assertEqual(self.inputs([b, first], [b, final, b]), [30, 10, 30])
 
     def test_each_count_is_taken_once_when_reports_and_messages_disagree(self) -> None:
         def used(text: str, count: int) -> dict:
@@ -420,6 +486,20 @@ class MixedScopeLimitTest(unittest.TestCase):
         self.assertEqual(res["limit"]["scope"], "connection")
         self.assertLessEqual(len(breaker._keys), 32)
         self.assertEqual(breaker.state("api_key:k", "m199"), "open")
+
+    def test_the_other_limits_of_a_turn_are_a_flat_list(self) -> None:
+        many = [{**self.MODEL, "model": f"m{i}", "retry_after_s": 900 + i} for i in range(32)]
+        for name, script in (("models", many), ("connection first", [self.WIDE, *many]),
+                             ("connection last", [*many, self.WIDE]), ("repeated", [*many, *many])):
+            with self.subTest(order=name):
+                res, breaker, clock = self.fenced(*script, self.ENDS[0])
+                others = res["limit"]["other_limits"]
+                self.assertEqual(len(others), 31)
+                self.assertFalse([other for other in others if "other_limits" in other])
+                self.assertLess(len(json.dumps(res["limit"])), 16 * 1024)
+                resets = {signal["model"]: signal["reset_at"] for signal in (res["limit"], *others)}
+                self.assertEqual(resets["m31"], clock() + 931.0)
+                self.assertEqual(breaker.state("api_key:k", "m31"), "open")
 
     def run_turn(self, *script: dict) -> tuple[dict, dict, float]:
         """The turn's limit, the next admission of another model, and the time of the turn."""

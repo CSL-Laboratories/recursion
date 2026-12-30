@@ -13,7 +13,7 @@ import math
 import re
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
@@ -29,6 +29,8 @@ _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _MISSING = object()
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
+_EXACT_STEPS = 4096  # text offsets compared before a repetitive payload keeps only the likeliest _MAX_OFFSETS
+_MAX_OFFSETS = 4
 _TOOL_CALLS = frozenset({"toolCall", "tool_call", "toolUse", "tool_use", "functionCall", "function_call"})
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
@@ -205,21 +207,22 @@ def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
 
     A bare signal adds nothing to another one. One bucket stays refused until its last known window
     resets. The signal reported is the connection-wide one, else the newest model's; every other bucket
-    is kept under ``other_limits``, which ``limits.record_outcome`` books beside it.
+    is kept under ``other_limits``, which ``limits.record_outcome`` books beside it. That list is flat: no
+    signal in it has a list of its own.
     """
     if new is None or old is None:
         return old if new is None else new
     if isinstance(new, _BareLimit) or isinstance(old, _BareLimit):
         return old if isinstance(new, _BareLimit) else new
     buckets: dict[str | None, dict] = {}  # by model, newest last; None is the connection
-    for signal in (*old.get("other_limits", ()), old, new):
+    for stated in (*old.get("other_limits", ()), old, *new.get("other_limits", ()), new):
+        signal = {name: value for name, value in stated.items() if name != "other_limits"}
         known = buckets.pop(signal["model"], None)
         if known is not None and known["reset_at"] is not None:
             if signal["reset_at"] is None or signal["reset_at"] < known["reset_at"]:
                 signal = known
         buckets[signal["model"]] = signal
     lead = buckets.pop(None) if None in buckets else buckets.popitem()[1]
-    lead = {name: value for name, value in lead.items() if name != "other_limits"}
     others = list(buckets.values())[-(_MAX_TURN_LIMITS - 1):]
     return {**lead, "other_limits": others} if others else lead
 
@@ -356,6 +359,35 @@ def _message_keys(report: _Report, seen: bool) -> list[tuple]:
     return keys
 
 
+def _call_keys(report: _Report, seen: bool) -> list[tuple]:
+    """The message keys that hold a tool call, when the vendor gave every call an id: a sure identity."""
+    if not all(call.startswith('["') and not call.startswith('["",') for call in report.tools):
+        return []
+    return [key for key in _message_keys(report, seen) if key[0] != "text" and report.tools]
+
+
+def _id_keys(keys: list[tuple], report: _Report, seen: bool) -> list[tuple]:
+    """The keys, each with a message id: two messages with different ids never share one."""
+    ids = (None, report.message_id) if not seen else (report.message_id, "") if report.message_id else (None,)
+    return [(key, message_id) for key in keys for message_id in ids]
+
+
+def _lone_keys(seen: list[_Report], finals: list[_Report],
+               pairs: dict[int, int]) -> Callable[[_Report, bool], list[tuple]]:
+    """Message keys for the reports and messages that have exactly one possible partner left."""
+    taken = set(pairs.values())
+    asked = Counter(key for i, r in enumerate(seen) if i not in pairs
+                    for key in _id_keys(_message_keys(r, True), r, True))
+    filed = Counter(key for j, r in enumerate(finals) if j not in taken
+                    for key in _id_keys(_message_keys(r, False), r, False))
+
+    def keys(report: _Report, is_seen: bool) -> list[tuple]:
+        found, others = _message_keys(report, is_seen), filed if is_seen else asked
+        return found if sum(others[key] for key in _id_keys(found, report, is_seen)) == 1 else []
+
+    return keys
+
+
 def _usage_keys(report: _Report, seen: bool) -> list[tuple]:
     """Equal figures alone make a match only when one side has no text and no tool call to compare."""
     blank = not (report.text or report.tools)
@@ -368,22 +400,23 @@ def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, i
                   keys: Callable[[_Report, bool], list[tuple]], *, in_order: bool) -> None:
     """Pair each seen report with the first free final message that shares a key, in ``O(N + M)``.
 
-    The message is looked for after those of the reports before it. ``in_order`` also keeps it before
-    those of the reports after it; otherwise an earlier free message is taken when there is no later one.
+    Messages with different ids are never paired. The message is looked for after those of the reports
+    before it. ``in_order`` also keeps it before those of the reports after it; otherwise an earlier free
+    message is taken when there is no later one.
     """
     taken = set(pairs.values())
     ahead: dict[tuple, deque[int]] = {}
     passed: dict[tuple, deque[int]] = {}
     for j, final in enumerate(finals):
         if j not in taken:
-            for key in keys(final, False):
+            for key in _id_keys(keys(final, False), final, False):
                 ahead.setdefault(key, deque()).append(j)
     before = [len(finals)] * len(seen)  # the first message already paired with a later report
     for i in range(len(seen) - 1, 0, -1):
         before[i - 1] = min(before[i], pairs.get(i, len(finals)))
     last = -1
     for i, report in enumerate(seen):
-        for key in () if i in pairs else keys(report, True):
+        for key in () if i in pairs else _id_keys(keys(report, True), report, True):
             later, earlier = ahead.get(key, deque()), passed.setdefault(key, deque())
             while later and (later[0] <= last or later[0] in taken):
                 earlier.append(later.popleft())
@@ -403,9 +436,10 @@ def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, i
 def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str, recorded: list[_Report]) -> set[int]:
     """The indexes of the ``agent_end`` messages whose usage no earlier frame reported.
 
-    The surest matches are made first: one id, then one content with equal figures, then one content
-    with corrected figures, then equal figures alone. A ``usage`` frame that matches no message may be a
-    total of several, so then nothing is added: a count is never taken twice.
+    The surest matches are made first, as they bound where the others may be: one message id, then the same
+    identified tool calls, then content that only one message on each side has, then repeated content with
+    equal figures, then with corrected figures, then equal figures alone. A ``usage`` frame that matches no
+    message may be a total of several, so then nothing is added: a count is never taken twice.
     """
     indexes: list[int] = []
     finals: list[_Report] = []
@@ -417,6 +451,10 @@ def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str, rec
                 finals.append(_report(ev["data"], entry))
     pairs: dict[int, int] = {}  # seen report -> final message
     _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [], in_order=False)
+    _pair_reports(recorded, finals, pairs, lambda r, seen: [(*key, r.usage) for key in _call_keys(r, seen)],
+                  in_order=False)
+    _pair_reports(recorded, finals, pairs, _call_keys, in_order=False)
+    _pair_reports(recorded, finals, pairs, _lone_keys(recorded, finals, pairs), in_order=False)
     _pair_reports(recorded, finals, pairs, lambda r, seen: [(*key, r.usage) for key in _message_keys(r, seen)],
                   in_order=False)
     _pair_reports(recorded, finals, pairs, _message_keys, in_order=True)
@@ -430,8 +468,13 @@ def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str, rec
 def _in_message_order(streamed: list[tuple[str, bool]], finals: list[str]) -> bool:
     """Whether every streamed piece is made of whole final messages, in order, whatever messages between
     them the stream lacked. A piece known to be one complete message must equal a final message; the last
-    message of any other piece may be cut short."""
+    message of any other piece may be cut short.
+
+    The work is linear in the messages: once ``_EXACT_STEPS`` and a few steps a message are spent, only the
+    start and the furthest offsets are followed. A match missed that way leaves the streamed text as it is.
+    """
     at = 0
+    steps = _EXACT_STEPS + _MAX_OFFSETS * len(finals)
     for piece, complete in streamed:
         offsets = {0}  # how much of the piece the messages so far can account for
         while True:
@@ -443,9 +486,13 @@ def _in_message_order(streamed: list[tuple[str, bool]], finals: list[str]) -> bo
                 if piece == whole:
                     break
                 continue
-            if any(len(piece) - o <= len(whole) and whole.startswith(piece[o:]) for o in offsets):
+            rest = len(piece) - len(whole)
+            if max(offsets) >= rest and any(o >= rest and whole.startswith(piece[o:]) for o in offsets):
                 break
+            steps -= len(offsets)
             offsets |= {o + len(whole) for o in offsets if piece.startswith(whole, o)}
+            if steps < 0 and len(offsets) > _MAX_OFFSETS:
+                offsets = {0, *sorted(offsets)[1 - _MAX_OFFSETS:]}
     return True
 
 

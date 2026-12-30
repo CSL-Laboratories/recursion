@@ -437,11 +437,12 @@ def _read(path):
 def _run(args):
     if args.gate == "strace":
         return evaluate_t1_strace([_read(p) for p in args.base], [_read(p) for p in args.head])
-    if args.gate == "gungraun":
-        parse = parse_gungraun if args.json_lines else _loads_unique
-        return evaluate_t1_gungraun(parse(_read(args.base)), parse(_read(args.head)))
-    if args.gate == "codspeed":
-        return evaluate_t1_codspeed(_loads_unique(_read(args.base)), _loads_unique(_read(args.head)))
+    if args.gate in ("gungraun", "codspeed"):
+        parse = parse_gungraun if getattr(args, "json_lines", False) else _loads_unique
+        base, head = parse(_read(args.base)), parse(_read(args.head))
+        if isinstance(base, Mapping) and not base:
+            raise ValueError("empty baseline: every head benchmark would pass as exempt_new")
+        return (evaluate_t1_gungraun if args.gate == "gungraun" else evaluate_t1_codspeed)(base, head)
     report = _loads_unique(_read(args.report))
     if not isinstance(report, dict):
         raise ValueError("expected a JSON object")

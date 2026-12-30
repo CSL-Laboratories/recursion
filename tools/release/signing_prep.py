@@ -224,8 +224,13 @@ _PRE_FLAG = re.compile(
 )
 _PIP_CMD = re.compile(r"(?:pip(?:\d+(?:\.\d+)*)?|uv)(?:\.exe)?", re.ASCII | re.IGNORECASE)
 _PY_CMD = re.compile(r"(?:pyw?|python(?:\d+(?:\.\d+)*)?(?:t?w?|wt)?(?:-(?:32|64|arm64))?(?:_d)?)(?:\.exe)?", re.ASCII | re.IGNORECASE)
+_PY_MODULE = re.compile(r"-[bBdEhiIOPqRsSuvVx]*m(.*)", re.DOTALL)  # -m, or a cluster such as -Im
 _ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
 _SHELL_PREFIX = frozenset({"if", "then", "elif", "else", "do", "while", "until", "coproc", "!", "{"})
+# pip accepts any unambiguous prefix of a long option, and an ambiguous one is refused with it.
+_BANNED_LONG = ("--prerelease", "--extra-index-url", "--index-url", "--pypi-url", "--default-index",
+                "--find-links", "--requirements", "--config-file")
+_ESCAPED_OPT = re.compile(r"[\\^$]*-")
 _WRAP_OPTS = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
     "sudo": frozenset({"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
@@ -297,6 +302,14 @@ def _uv_opt_step(cmd: Sequence[str], pos: int) -> int:
     return pos + 2 if pos + 1 < len(cmd) and not cmd[pos + 1].startswith("-") else pos + 1
 
 
+def _banned_opt(tok: str) -> bool:
+    """Match a prefix of a banned long option, or a short cluster that holds -i, -f or -r."""
+    if tok.startswith("--"):
+        name = tok.split("=", 1)[0].lower()
+        return len(name) > 2 and any(opt.startswith(name) for opt in _BANNED_LONG)
+    return tok.startswith("-") and any(ch in tok for ch in "ifr")
+
+
 def _env_split_has_short_flag(val: str, tail: Sequence[str], depth: int) -> bool:
     if depth >= 4: return True
     subs = list(_shell_commands(val))
@@ -338,6 +351,7 @@ def _skip_wrapper(cmd: Sequence[str], idx: int, depth: int) -> tuple[int, bool]:
 
 
 def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
+    cmd = [re.sub(r"[\\^$]", "", tok) if _ESCAPED_OPT.match(tok) else tok for tok in cmd]
     idx = 0
     while idx < len(cmd):
         idx, flagged = _skip_wrapper(cmd, idx, depth)
@@ -352,7 +366,7 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
             j = idx + 1
             while j < len(cmd) and cmd[j].startswith("-"):
                 if cmd[j] == "--": return False
-                if cmd[j].startswith(("-f", "-i")): return True
+                if _banned_opt(cmd[j]): return True
                 j = _uv_opt_step(cmd, j)
             if j >= len(cmd): return False
             sub, k = cmd[j].lower(), j + 1
@@ -361,7 +375,7 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
                 while k < len(cmd):
                     tok = cmd[k]
                     if tok == "--": idx = k + 1; break
-                    if tok.startswith(("-f", "-i")): return True
+                    if _banned_opt(tok): return True
                     if tok.startswith("-"): k = _uv_opt_step(cmd, k); continue
                     idx = k; break
                 else:
@@ -374,11 +388,9 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
             j = idx + 1
             while j < len(cmd):
                 tok = cmd[j]
-                if tok == "-m" and j + 1 < len(cmd):
-                    if _PIP_CMD.fullmatch(cmd[j + 1]): args_start = j + 2
-                    break
-                if tok.startswith("-m") and len(tok) > 2:
-                    if _PIP_CMD.fullmatch(tok[2:]): args_start = j + 1
+                if module := _PY_MODULE.fullmatch(tok):
+                    at = j if module[1] else j + 1
+                    if _PIP_CMD.fullmatch(module[1] or "".join(cmd[at:at + 1])): args_start = at + 1
                     break
                 if tok.startswith("-"):
                     j += 2 if tok in ("-X", "-W", "-c") and j + 1 < len(cmd) else 1
@@ -388,20 +400,25 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
             return False
         for tok in cmd[args_start:]:
             if tok == "--": break
-            if tok.startswith(("-f", "-i")): return True
+            if _banned_opt(tok): return True
         return False
     return False
 
 
-def _has_installer_short_flag(text: str) -> bool:
-    return any(_cmd_has_installer_short_flag(cmd) for cmd in _shell_commands(text))
+def _has_banned_install_flag(text: str, depth: int = 0) -> bool:
+    """Check commands as the shell joins them, including commands nested in one quoted argument."""
+    if depth >= 4: return True
+    return any(
+        _PRE_FLAG.search(" ".join(cmd)) or _cmd_has_installer_short_flag(cmd)
+        or any(_has_banned_install_flag(tok, depth + 1) for tok in cmd if " " in tok or "\t" in tok)
+        for cmd in _shell_commands(text))
 
 
 def _check_pre_flag(value: object, _seen: set[int] | None = None) -> None:
     """Inspect nested handoff fields before formatting can obscure token boundaries."""
     if isinstance(value, (str, UserString)):
         text = value if type(value) is str else str(value)
-        if _PRE_FLAG.search(text) or _has_installer_short_flag(text):
+        if _PRE_FLAG.search(text) or _has_banned_install_flag(text):
             raise SigningPrepError(E_RELEASE_PRE_FLAG_BANNED, "Use an exact version pin")
         return
     is_map = isinstance(value, Mapping)

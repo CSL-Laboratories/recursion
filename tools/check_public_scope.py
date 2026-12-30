@@ -8,8 +8,10 @@ lane. Deterministic and provider-free. Run from the repository root:
     python -X utf8 -B tools/check_public_scope.py --rev public/recursion-v3
 
 With no option it walks the working tree. With --rev it reads exactly the files of that commit
-(git ls-tree and git cat-file), with the same skip rules, and nothing of the working tree: an
-untracked or uncommitted file is not read, a committed one is.
+(git ls-tree and git cat-file), and nothing of the working tree: an untracked or uncommitted file is
+not read, a committed one is, also in a folder the working-tree walk leaves out (SKIP_DIRS).
+
+SKIP_SUFFIX leaves out a file's content only. Its path is always scanned.
 
 A pass certifies only that no known foreign identifier remains in the files it read.
 It does not certify git history, which is a separate publication decision.
@@ -43,16 +45,31 @@ FORBIDDEN = [
 ]
 
 
+def _core(entry: str) -> str:
+    return entry.replace("[- ]", "-").removeprefix(r"\b").removesuffix(r"\b")
+
+
 def _spellings(entry: str) -> str:
     """ENTRY widened to the spellings code uses: words joined by '-', '_', ' ' or nothing (snake_case,
     CamelCase, joined), and a word edge that only a letter or digit breaks, so '_' is an edge too."""
-    core = entry.replace("[- ]", "-")
-    lead, trail = core.startswith(r"\b"), core.endswith(r"\b")
-    core = core.removeprefix(r"\b").removesuffix(r"\b").replace("-", "[-_ ]?")
+    lead, trail = entry.startswith(r"\b"), entry.endswith(r"\b")
+    core = _core(entry).replace("-", "[-_ ]?")
     return (r"(?<![a-z0-9])" if lead else "") + core + (r"(?![a-z0-9])" if trail else "")
 
 
 PATTERN = re.compile("|".join(_spellings(entry) for entry in FORBIDDEN), re.IGNORECASE)
+
+
+def _literals(entry: str) -> tuple[str, ...]:
+    """The words every match of ENTRY holds, longest first; none if ENTRY is more than plain words, so
+    that the prefilter of scan_text never rules it out."""
+    words = _core(entry).lower().split("-")
+    if not all(re.fullmatch("[a-z0-9]+", word) for word in words):
+        return ()
+    return tuple(sorted(words, key=len, reverse=True))
+
+
+LITERALS = tuple(dict.fromkeys(_literals(entry) for entry in FORBIDDEN))
 _BOMS = ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
@@ -77,8 +94,6 @@ def iter_files(unread: list[str] | None = None):
         for name in files:
             path = Path(dirpath) / name
             if path.resolve() == SELF:
-                continue
-            if path.suffix.lower() in SKIP_SUFFIX:
                 continue
             yield path
 
@@ -108,28 +123,27 @@ def commit_id_of(rev: str) -> str:
 
 
 def iter_commit_files(commit: str):
-    """(path, bytes) for every file of COMMIT that the working-tree walk would read."""
+    """(path, bytes) for every path COMMIT tracks. The bytes are None where only the path is scanned: a
+    submodule, this file, a SKIP_SUFFIX file, and a file in __pycache__ (interpreter output; the
+    contract in scripts/tests/release/scope_gate_rev.test.py). No other folder is left out."""
     self_rel = SELF.relative_to(ROOT).as_posix()
-    entries: list[tuple[str, str]] = []
+    entries: list[tuple[str, str | None]] = []
     for record in git_output(["ls-tree", "-r", "-z", "--full-tree", commit]).split(b"\0"):
         if not record:
             continue
         meta, _, raw_path = record.partition(b"\t")
         _mode, kind, oid = meta.split(b" ")
-        if kind != b"blob":
-            continue
         rel = raw_path.decode("utf-8", "surrogateescape")
-        parts = rel.split("/")
-        if any(part in SKIP_DIRS for part in parts[:-1]):
-            continue
-        if rel == self_rel or Path(rel).suffix.lower() in SKIP_SUFFIX:
-            continue
-        entries.append((rel, oid.decode()))
-    if not entries:
-        return
-    batch = git_output(["cat-file", "--batch"], "".join(f"{oid}\n" for _, oid in entries).encode())
+        path_only = (kind != b"blob" or rel == self_rel or Path(rel).suffix.lower() in SKIP_SUFFIX
+                     or "__pycache__" in rel.split("/")[:-1])
+        entries.append((rel, None if path_only else oid.decode()))
+    wanted = "".join(f"{oid}\n" for _, oid in entries if oid is not None)
+    batch = git_output(["cat-file", "--batch"], wanted.encode()) if wanted else b""
     pos = 0
-    for rel, _oid in entries:
+    for rel, oid in entries:
+        if oid is None:
+            yield rel, None
+            continue
         header_end = batch.index(b"\n", pos)
         size = int(batch[pos:header_end].split(b" ")[2])
         start = header_end + 1
@@ -158,6 +172,11 @@ def scan_path(rel: str, violations: list[str]) -> None:
 
 
 def scan_text(rel: str, text: str, violations: list[str]) -> None:
+    # Only ASCII text may skip the regex: IGNORECASE also folds U+017F to 's' and U+212A to 'k'.
+    if text.isascii():
+        lowered = text.lower()
+        if not any(all(word in lowered for word in words) for words in LITERALS):
+            return
     for number, line in enumerate(text.splitlines(), 1):
         match = PATTERN.search(line)
         if match:
@@ -170,6 +189,8 @@ def main_working_tree() -> int:
     for path in iter_files(unread):
         rel = path.relative_to(ROOT).as_posix()
         scan_path(rel, violations)
+        if path.suffix.lower() in SKIP_SUFFIX:
+            continue
         try:
             data = path.read_bytes()
         except OSError as error:
@@ -207,7 +228,8 @@ def main_commit(rev: str) -> int:
     violations: list[str] = []
     for rel, data in files:
         scan_path(rel, violations)
-        scan_text(rel, decode(data), violations)
+        if data is not None:
+            scan_text(rel, decode(data), violations)
 
     if violations:
         print(f"FAIL: other-project identifiers present in commit {commit}")
@@ -216,7 +238,8 @@ def main_commit(rev: str) -> int:
         print(f"\n{len(violations)} violation(s)")
         return 1
 
-    print(f"PASS: no other-project identifiers found in the {len(files)} files read from commit {commit}")
+    read = sum(data is not None for _, data in files)
+    print(f"PASS: no other-project identifiers found in the {read} files read from commit {commit}")
     return 0
 
 

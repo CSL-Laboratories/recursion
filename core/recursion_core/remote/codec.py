@@ -25,6 +25,7 @@ delivered, and invite a duplicate.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, BinaryIO
 
@@ -107,18 +108,36 @@ def _hides_a_lone_surrogate(body: bytes) -> bool:
     return False
 
 
+def _any_int(text: str) -> int | float:
+    """An int of any length: one past the interpreter's digit limit is JSON all the same, and is read as
+    infinity, which no frame can carry back (``copyable_id``)."""
+    try:
+        return int(text)
+    except ValueError:
+        return math.inf
+
+
 def _refused(body: bytes, exc: Exception) -> RefusedFrame:
     """The refused frame's id, read with a plain parse only to find it, or ``exc`` when the body is not one
-    JSON object at all (no sound boundary: the caller ends the session)."""
+    JSON object at all (no sound boundary: the caller ends the session).
+
+    An ``id`` or ``op`` written twice is not kept: the answer would name a request, or take a relay op, that
+    only one of two readers of the frame sees."""
+    names: list[str] = []
+
+    def pairs_of(pairs: list[tuple[str, Any]]) -> dict:
+        names[:] = [name for name, _ in pairs]  # the outermost object is read last, so its names stay
+        return dict(pairs)
+
     try:
-        message = json.loads(body.decode("utf-8"))
+        message = json.loads(body.decode("utf-8"), object_pairs_hook=pairs_of, parse_int=_any_int)
     except (RecursionError, UnicodeDecodeError, ValueError):
         raise exc from None
     if not isinstance(message, dict):
         raise exc from None
-    kept = {"id": message["id"]} if "id" in message else {}
+    kept = {"id": message["id"]} if names.count("id") == 1 else {}
     op = message.get("op")
-    if type(op) is str and op.startswith(RELAY_OP_PREFIX):
+    if names.count("op") == 1 and type(op) is str and op.startswith(RELAY_OP_PREFIX):
         kept["op"] = op  # answered by the relay as before: a relay op never reaches the daemon
     return RefusedFrame("frame_not_json", kept)
 
@@ -150,7 +169,8 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
     not JSON or not one object (``frame_not_json``, ``frame_not_object``), and a truncated one.
 
     A whole body that is one JSON object but holds a value the control socket refuses on read (NaN,
-    Infinity, a number too large for a float, a lone surrogate written as an escape) leaves the boundary
+    Infinity, a number too large for a float, an int past the interpreter's digit limit, a repeated key, a
+    lone surrogate written as an escape) leaves the boundary
     sound. It is returned as a ``RefusedFrame`` that keeps only the frame's id (and an op of the relay's
     own, which the relay answers itself and never forwards), so that the relay refuses
     that one frame (``bad_frame``, not delivered, its id kept when it can be framed again), sends nothing,
@@ -304,7 +324,7 @@ def relay_error_of(reply: Message) -> dict[str, Any] | None:
 
 def _is_delivered_value(value: object) -> bool:
     # bool is a subclass of int: compare by identity, so that 0 and 1 are not read as False and True.
-    return value is False or value is True or value == "unknown"
+    return value is False or value is True or (type(value) is str and value == "unknown")
 
 
 def daemon_reply(reply: Message) -> Message:

@@ -18,7 +18,7 @@ E_FLEET_IDLE_SPEND = "E_FLEET_IDLE_SPEND"
 E_QUOTA_BACKPRESSURE = "E_QUOTA_BACKPRESSURE"
 E_QUOTA_NO_CREDENTIAL = "E_QUOTA_NO_CREDENTIAL"
 T_STREAM_S = GRACE_S = 120
-K_MAX, CACHE_TTL_S, _MAX_STICKY = 1, 300, 4096
+K_MAX, CACHE_TTL_S, _MAX_STICKY, MAX_SECRET_BYTES = 1, 300, 4096, 65536
 assert T_STREAM_S + GRACE_S <= CACHE_TTL_S - 60
 
 
@@ -51,8 +51,7 @@ class QuotaBrokerError(RuntimeError):
 
 def _finite_nonnegative(value: object) -> bool:
     # Identity, not membership: a metaclass __eq__ can equal any type. NaN, inf and huge ints fail the range.
-    t = type(value)
-    return (t is int or t is float) and 0 <= value <= sys.float_info.max
+    return (type(value) is int or type(value) is float) and 0 <= value <= sys.float_info.max
 
 
 def forbid_oauth_store_access(path: str | Path):
@@ -134,7 +133,8 @@ class PrefixLeaderGate:
 
     def begin_prefix_write(self, prefix_key: str, *, allow_wait: bool = False, timeout_s: float = T_STREAM_S,
                            requested_k: int = 1) -> PrefixLeaderTicket | Literal[False]:
-        if type(requested_k) is not int or requested_k != K_MAX:
+        # A str subclass can hash apart from its equal and elect a second writer.
+        if type(prefix_key) is not str or type(requested_k) is not int or requested_k != K_MAX:
             raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
         with self._condition:
             now = self._clock()
@@ -205,10 +205,11 @@ class IdleSpendMeter:
     def set_idle(self, idle=True):
         with self._lock:
             now = self._clock()
+            elapsed = max(0.0, now - self._since)  # A clock rollback cannot refund time.
             if self.idle:
-                self.idle_seconds += now - self._since
+                self.idle_seconds += elapsed
             else:
-                self.active_seconds += now - self._since
+                self.active_seconds += elapsed
             self._since, self.idle = now, idle
 
     def set_active(self, active=True):
@@ -284,7 +285,7 @@ class QuotaBroker(PrefixLeaderGate):
     def register_credential(self, cred_id: str, kind: CredKind):
         kind = CredKind(kind)
         with self._lock:
-            if not cred_id:
+            if type(cred_id) is not str or not cred_id:
                 raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL)
             if cred_id in self._kinds:
                 if self._kinds[cred_id] != kind:
@@ -309,7 +310,7 @@ class QuotaBroker(PrefixLeaderGate):
     failover_credential = rotate_account
 
     def _state(self, cred_id):
-        if cred_id not in self._states:
+        if type(cred_id) is not str or cred_id not in self._states:
             raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL)
         return self._states[cred_id]
 
@@ -362,20 +363,27 @@ def _contains_secret(result, secret):
     b64, ub64 = base64.b64encode(secret), base64.urlsafe_b64encode(secret)
     forms = (secret, b64, ub64, b64.rstrip(b"="), ub64.rstrip(b"="))
     hex_bytes = secret.hex().encode("ascii")
+    texts = secret.decode("latin-1"), secret.decode("utf-8", "surrogateescape")
     pending, visited = [result], set()
     while pending:
         item = pending.pop()
-        if isinstance(item, str):
+        if type(item) is str:
+            if any(text in item for text in texts):
+                return True
             item = item.encode("utf-8", "surrogatepass")
-        if isinstance(item, (bytes, bytearray, memoryview)):
+        shape = type(item)
+        if shape is bytes or shape is bytearray or shape is memoryview:
             raw = bytes(item)
             if hex_bytes in raw.lower() or any(form in raw for form in forms):
                 return True
-        elif isinstance(item, (dict, list, tuple, set, frozenset)) and id(item) not in visited:
-            visited.add(id(item))
-            pending.extend(item)
-            if isinstance(item, dict):
-                pending.extend(item.values())
+        elif shape is dict or shape is list or shape is tuple or shape is set or shape is frozenset:
+            if id(item) not in visited:
+                visited.add(id(item))
+                pending.extend(item)
+                if shape is dict:
+                    pending.extend(item.values())
+        elif item is not None and shape is not bool and shape is not int and shape is not float:
+            return True  # An iterator, a view or an object can carry the secret unseen.
     return False
 
 
@@ -403,9 +411,11 @@ class SecretBroker:
         return namespace, name
 
     def store_secret(self, name: str, secret: bytes, *, namespace="agent"):
+        # bytes(5) is five zero bytes, and an empty secret is in every result.
+        if type(secret) is not bytes and type(secret) is not bytearray or not 0 < len(secret) <= MAX_SECRET_BYTES:
+            raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL, "secret bytes required")
         with self._lock:
-            key = self._key(name, namespace)
-            self._backend[key] = bytes(secret)
+            self._backend[self._key(name, namespace)] = bytes(secret)
 
     def with_secret(self, name: str, fn: Callable[[bytes], T], *, namespace: str = "agent") -> T:
         with self._lock:
@@ -414,7 +424,8 @@ class SecretBroker:
                 secret = self._backend[key]
             except KeyError:
                 raise QuotaBrokerError(E_QUOTA_NO_CREDENTIAL) from None
-            result = fn(secret)
-            if _contains_secret(result, secret):
-                raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "secret material returned")
-            return result
+        # A callback can wait for another user of this broker, so it runs without the lock.
+        result = fn(secret)
+        if _contains_secret(result, secret):
+            raise QuotaBrokerError(E_QUOTA_POLICY_LOCKED, "secret material returned")
+        return result

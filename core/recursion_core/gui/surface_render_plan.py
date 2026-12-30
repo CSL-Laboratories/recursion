@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 
 from ..shown_address import shown_address
@@ -142,7 +142,8 @@ def _op_cost(cmd: dict) -> int:
 
 @dataclass(frozen=True, slots=True)
 class RenderPlan:
-    """One compiled plan. ``wire`` is its canonical ASCII JSON; every reading decodes a fresh copy."""
+    """One compiled plan. ``wire`` is its canonical ASCII JSON; every reading decodes a fresh copy.
+    ``_seal`` is the very ``wire`` object the compiler made; a plan built any other way has none."""
     wire: bytes
     plan_digest: str
     target: str
@@ -153,6 +154,7 @@ class RenderPlan:
     text_run_count: int
     estimated_ops: int
     fits_120hz_budget: bool
+    _seal: bytes | None = field(default=None, init=False, repr=False, compare=False)
 
     def as_dict(self) -> dict:
         return json.loads(self.wire)
@@ -342,8 +344,7 @@ def _layout(w, width, m, theme):
             # An inert label: the approval affordance is the host's S0 chrome, never this plan's.
             card.line("action: " + b["label"])
     height = card.y + m.pad
-    items = [("stroke_rect", [0, 0, width, height], "ui", {"line": m.stroke})] + card.items
-    return height, items
+    return height, [("stroke_rect", [0, 0, width, height], "ui", {"line": m.stroke})] + card.items
 
 
 def _layout_table(card, w):
@@ -532,8 +533,10 @@ def compile_surface_plan(doc, viewport, *, target="webgpu", stop_epoch=0, author
     if len(wire) > MAX_PLAN_BYTES:
         raise RenderPlanRefused("PLAN_TOO_LARGE")
     _check_authority(authority, stop_epoch)
-    return RenderPlan(wire, digest, target, viewport, stop_epoch, scroll, len(commands), out.text_runs,
+    plan = RenderPlan(wire, digest, target, viewport, stop_epoch, scroll, len(commands), out.text_runs,
                       ops, ops <= OPS_BUDGET_120HZ)
+    object.__setattr__(plan, "_seal", wire)
+    return plan
 
 
 # ---------------------------------------------------------------------------------------------
@@ -735,10 +738,6 @@ def _coalesce(rects, max_regions, height) -> list:
     return sorted(rects)
 
 
-def _painted(cmd) -> tuple:
-    return tuple(cmd["rect"])
-
-
 def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamagePatch:
     """Damage from ``prev`` to ``curr``: at most ``max_regions`` disjoint scissor rects, or full."""
     if type(curr) is not RenderPlan or (prev is not None and type(prev) is not RenderPlan):
@@ -755,35 +754,37 @@ def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamageP
     reason = _full_reason(prev, curr)
     if reason is not None:
         return patch(True, reason, [(0, 0, width, height)])
+    # Equal bytes prove equal commands only for wires the compiler sealed; any other plan is decoded.
+    a, b = prev.wire, curr.wire
+    if type(a) is type(b) is bytes and prev._seal is a and curr._seal is b and a == b:
+        return patch(False, "none", [])
     old = [(_canonical(c), c) for c in prev.commands]
     new = [(_canonical(c), c) for c in curr.commands]
     budget = {}
     for key, _ in new:
         budget[key] = budget.get(key, 0) + 1
-    common_old, dirty = [], []
+    common_old, common_new, dirty = [], [], []
     for key, cmd in old:
         if budget.get(key, 0):
             budget[key] -= 1
             common_old.append(key)
         else:
-            dirty.append(_painted(cmd))
+            dirty.append(tuple(cmd["rect"]))
     budget = {}
     for key, _ in old:
         budget[key] = budget.get(key, 0) + 1
-    common_new = []
     for key, cmd in new:
         if budget.get(key, 0):
             budget[key] -= 1
             common_new.append(key)
         else:
-            dirty.append(_painted(cmd))
+            dirty.append(tuple(cmd["rect"]))
     if common_old != common_new:
         # The unchanged commands paint in another order; only a full repaint is exact.
         return patch(True, "order", [(0, 0, width, height)])
     if not dirty:
         return patch(False, "none", [])
-    bounds = [0, 0, width, height]
-    clamped = [_clamp(r, bounds) for r in dirty]
+    clamped = [_clamp(r, [0, 0, width, height]) for r in dirty]
     return patch(False, "damage", _coalesce(clamped, max_regions, height))
 
 
@@ -832,9 +833,8 @@ def rasterize_commands(plan) -> bytearray:
         raise RenderPlanRefused("INVALID_PLAN")
     width, height = plan.viewport.width, plan.viewport.height
     grid = bytearray(width * height)
-    full = [0, 0, width, height]
     for cmd in plan.commands:
-        _paint(grid, width, cmd, full)
+        _paint(grid, width, cmd, [0, 0, width, height])
     return grid
 
 

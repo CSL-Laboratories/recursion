@@ -449,15 +449,15 @@ class ConcurrencyContracts(Contract):
     def assert_second_waits(self, host, name: str, first, second, owner, waiter=None) -> None:
         """``host.name`` runs inside the critical section of ``first``; ``second`` must block until it is left."""
         seen, entered, ready, real, lock = [], threading.Event(), threading.Event(), getattr(host, name), owner._lock
-        def note(what: str) -> None:
-            seen.append(what)
+        def note(what: str) -> None:  # the first meeting decides: once let go, ``first`` may miss the lock itself
+            if what == "finished" or not ready.is_set():
+                seen.append(what)
             ready.set()
         def held(*args):
-            if not entered.is_set():
-                entered.set()
-                ready.wait(WAIT_S)
-            elif not ready.is_set():
+            if entered.is_set():
                 note("overlapped")
+            entered.set()
+            ready.wait(WAIT_S)
             return real(*args)
         def enter(_self) -> None:
             if not lock.acquire(blocking=False):

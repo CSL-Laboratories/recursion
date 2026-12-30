@@ -25,6 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history: the release guard needs origin/master to check the commit's ancestry.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -64,6 +66,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A commit off master or without green required CI stops here, before any build or attestation.
+          # That includes a dry-run: its attestations reach the public transparency log as well.
+          python -X utf8 -B tools/check_release_commit.py
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             python -X utf8 -B tools/release/check_tag.py "$TAG"
             if [[ -n "$EXPECTED_VERSION" && "$TAG" != "v$EXPECTED_VERSION" ]]; then
@@ -234,19 +239,46 @@ jobs:
           "$RUNNER_TEMP/release-tools/bin/cyclonedx-py" environment --spec-version 1.7 --output-reproducible --output-format JSON --output-file "$SBOM/csl-recursion.cdx.json" "$RUNNER_TEMP/sbom-wheel-env/bin/python"
           "$RUNNER_TEMP/release-tools/bin/cyclonedx-py" environment --spec-version 1.7 --output-reproducible --output-format JSON --output-file "$SBOM/csl-recursion-plugins-cp312-linux.cdx.json" "$RUNNER_TEMP/sbom-plugins-env/bin/python"
           python -X utf8 -B - <<'PY'
+          import hashlib
           import json
           import os
           import re
+          import uuid
           from pathlib import Path
+
+          # attest-sbom needs a serialNumber, which --output-reproducible leaves out. A name-based UUID
+          # of the document's own SHA-256 keeps both files byte-reproducible. Both files are stamped and
+          # checked here, before either attestation step runs.
+          SERIAL = re.compile(r"urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
           def canonical(value):
               return re.sub(r"[-_.]+", "-", value).lower()
 
-          def read_sbom(filename):
+          def serial_number(doc, kind):
+              body = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+              digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+              name = f"https://csl-laboratories.com/recursion/sbom/{digest}/{kind}"
+              return f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, name)}"
+
+          def stamp(path, doc, kind):
+              if "serialNumber" in doc:
+                  raise SystemExit(f"{path.name} already has a serialNumber; expected --output-reproducible output")
+              doc["serialNumber"] = serial_number(doc, kind)
+              path.write_bytes((json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+              stamped = json.loads(path.read_bytes().decode("utf-8"))
+              serial = stamped.get("serialNumber")
+              unstamped = {key: value for key, value in stamped.items() if key != "serialNumber"}
+              if stamped != doc or not isinstance(serial, str) or not SERIAL.fullmatch(serial) \
+                      or serial != serial_number(unstamped, kind):
+                  raise SystemExit(f"{path.name} needs its urn:uuid serialNumber for attest-sbom")
+              return stamped
+
+          def read_sbom(filename, kind):
               path = Path(os.environ["SBOM"]) / filename
               doc = json.loads(path.read_text(encoding="utf-8"))
               if not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX" or doc.get("specVersion") != "1.7":
                   raise SystemExit(f"{filename} must be CycloneDX 1.7")
+              doc = stamp(path, doc, kind)
               components = doc.get("components")
               if not isinstance(components, list) or not components:
                   raise SystemExit(f"{filename} must have a non-empty component list")
@@ -257,7 +289,7 @@ jobs:
                   names.append(canonical(item["name"]))
               return doc, names
 
-          wheel, wheel_names = read_sbom("csl-recursion.cdx.json")
+          wheel, wheel_names = read_sbom("csl-recursion.cdx.json", "wheel")
           if wheel_names != ["csl-recursion"]:
               raise SystemExit(f"Expected only csl-recursion in the wheel SBOM, got {wheel_names}")
           dependencies = wheel.get("dependencies", [])
@@ -266,7 +298,7 @@ jobs:
           ):
               raise SystemExit("The wheel SBOM must have no dependency edges")
 
-          _, plugin_names = read_sbom("csl-recursion-plugins-cp312-linux.cdx.json")
+          _, plugin_names = read_sbom("csl-recursion-plugins-cp312-linux.cdx.json", "plugins")
           requirements = Path(os.environ["REQUIREMENTS_RUNTIME"]).read_text(encoding="utf-8")
           runtime_pins = {canonical(name) for name in re.findall(r"^([A-Za-z0-9_.-]+)==", requirements, re.M)}
           if not runtime_pins:

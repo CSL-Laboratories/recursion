@@ -211,8 +211,8 @@ def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
     return not entry.stop_verified_group or _posix_pgroup_alive(pgid) is True
 
 def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
-    if entry.terminate_fn is not None:
-        entry.terminate_fn()
+    if (terminate_fn := entry.terminate_fn) is not None:  # A concurrent finalize clears the field.
+        terminate_fn()
         return
     with entry.io_lock:
         if entry.confirmed_empty:
@@ -259,8 +259,8 @@ def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
 
 
 def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
-    if entry.is_alive_fn is not None:
-        return bool(entry.is_alive_fn())
+    if (is_alive_fn := entry.is_alive_fn) is not None:  # A concurrent finalize clears the field.
+        return bool(is_alive_fn())
     with entry.io_lock:
         if entry.adopted_win32_handles:
             any_active = False
@@ -760,11 +760,11 @@ class CrossOSKillTree:
                     if entry.crash_unverified_tree:
                         # Unclean Windows crash without complete Job-close snapshot: known handles exited,
                         # but cannot attest zero orphaned pre-crash descendants remain (fail closed UNKNOWN).
-                        return UNKNOWN
+                        return EMPTY if entry.confirmed_empty else UNKNOWN
                     self._finalize_empty(entry)
                     return EMPTY
-                if alive is None:
-                    return UNKNOWN
+                if alive is None:  # Another caller's finalize sets confirmed_empty before it clears the handles.
+                    return EMPTY if entry.confirmed_empty else UNKNOWN
                 now = time.monotonic()
                 if now >= deadline:
                     return POPULATED
@@ -777,7 +777,7 @@ class CrossOSKillTree:
                     try:
                         _terminate_tree(entry, force=True)
                     except LookupError:
-                        return UNKNOWN
+                        return EMPTY if entry.confirmed_empty else UNKNOWN
                     except OSError:
                         pass
                 step = min(0.02, max(0.0, deadline - now))

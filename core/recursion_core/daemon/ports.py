@@ -46,9 +46,10 @@ GENESIS = '0' * 64
 NAME_MAX = 256
 _MASK64 = (1 << 64) - 1
 _ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
-# One JSON string, an unterminated one to the end; and the same, but an unterminated one is group 1.
+# One JSON string, an unterminated one to the end; the same, but an unterminated one is group 1; one with no escape.
 _JSON_STRING = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?', re.DOTALL)
 _JSON_CLOSED = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"|(".*)', re.DOTALL)
+_JSON_PLAIN = re.compile(r'"[^"]*+"')
 
 
 class PortError(RuntimeError):
@@ -96,23 +97,22 @@ def _scan_text(text: str) -> None:
     """The same check of an exact ``str``, by bounded windows: cut the strings out, then count the brackets."""
     depth = end = 0
     while end < len(text):
-        window = text[end:end + 4096]
-        end += len(window)
-        if '\\' in window:
-            window = _JSON_CLOSED.sub(r'\1', window)
-            cut = window.find('"')
-        else:
-            cut = window.rfind('"') if window.count('"') % 2 else -1
-        if cut >= 0:  # the window ends inside a string: the next one starts after that string
-            end, window = _JSON_STRING.match(text, end - len(window) + cut).end(), window[:cut]
-        window = _JSON_STRING.sub('', window)
-        for start in range(0, len(window), 128):
-            part = window[start:start + 128]
-            opens = part.count('[') + part.count('{')
-            if depth + opens > 100:  # only then can the bound be crossed inside this part
-                depth = _scan_items(part, depth)
-            else:
-                depth += opens - part.count(']') - part.count('}')
+        head, quote, window = text[end:end + 4096].partition('"')
+        depth, end = _scan_plain(head, depth), min(end + 4096, len(text))
+        window = _JSON_CLOSED.sub(r'\1', quote + window) if '\\' in window else _JSON_PLAIN.sub('', quote + window)
+        window, quote, rest = window.partition('"')
+        depth = _scan_plain(window, depth)
+        if quote:  # the window ends inside a string: only now, with all before it in bounds, read to its end
+            end = _JSON_STRING.match(text, end - len(rest) - 1).end()
+
+
+def _scan_plain(text: str, depth: int) -> int:
+    """``_scan_items`` of text with no string in it, counted by parts."""
+    for start in range(0, len(text), 128):
+        part = text[start:start + 128]
+        peak = depth + part.count('[') + part.count('{')  # past 100, the bound may be crossed inside this part
+        depth = _scan_items(part, depth) if peak > 100 else peak - part.count(']') - part.count('}')
+    return depth
 
 
 def _bounded_json(text: str) -> Any:

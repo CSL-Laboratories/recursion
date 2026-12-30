@@ -26,6 +26,7 @@ _ALPHA = 0.01
 _NUMERIC = frozenset((int, float))
 # Between these magnitudes no product of two coordinates leaves the normal float range, and no norm overflows.
 _LOW, _HIGH = 2.0 ** -480, 2.0 ** 1000
+_DEPENDENT = 1e-12  # a row whose part outside the span of the earlier rows is at most this, relative, is dropped
 _FULL_ALIGNMENT = 1 - 1e-12  # a full projection can measure this much under 1.0, so tau is not held above it
 
 
@@ -148,7 +149,7 @@ def _orthonormal(rows):
                 component = _dot(unit, direction)
                 unit = tuple(x - component * y for x, y in zip(unit, direction))
         length = math.hypot(*unit)
-        if length > 1e-12:
+        if length > _DEPENDENT:
             basis.append(tuple(x / length for x in unit))
     return basis
 
@@ -161,12 +162,39 @@ def _project(vector, basis):
     return _combine(basis, tuple(_dot(vector, direction) for direction in basis))
 
 
-def _project_exactly(vector, basis):
-    """``_project`` in rational arithmetic: nothing overflows, vanishes or is rounded."""
-    vector = tuple(map(Fraction, vector))
-    basis = [tuple(map(Fraction, direction)) for direction in basis]
-    coefficients = [sum(map(mul, vector, direction)) for direction in basis]
-    return tuple(sum(map(mul, column, coefficients)) for column in zip(*basis, strict=True))
+def _integers(vector):
+    """Return the exact integer multiple of a float vector by a power of two, and that power."""
+    ratios = tuple(x.as_integer_ratio() for x in vector)
+    scale = max(denominator for _, denominator in ratios)
+    return tuple(numerator * (scale // denominator) for numerator, denominator in ratios), scale
+
+
+def _project_exactly(vector, rows):
+    """Project onto the span of the input rows in rational arithmetic: nothing overflows, vanishes or is rounded.
+
+    An already normalized basis would not do: its rounding, times a huge vector,
+    can exceed the projection. Gram-Schmidt runs on the weights of the rows, so
+    only inner products read the coordinates. Dependent rows are dropped as in
+    ``_orthonormal``.
+    """
+    vector, scale = _integers(vector)
+    rows = [_integers(row)[0] for row in rows]  # the scale of a row does not change the span
+    targets = [sum(map(mul, row, vector)) for row in rows]
+    basis, total = [], (Fraction(0),) * len(rows)
+    for index, row in enumerate(rows):
+        products = [sum(map(mul, row, other)) for other in rows]
+        weights = tuple(Fraction(i == index) for i in range(len(rows)))
+        for direction, square in basis:
+            component = sum(map(mul, direction, products)) / square
+            weights = tuple(x - component * y for x, y in zip(weights, direction))
+        square = sum(map(mul, weights, products))
+        if square > Fraction(_DEPENDENT) ** 2 * products[index]:
+            basis.append((weights, square))
+            component = sum(map(mul, weights, targets)) / square
+            total = tuple(x + component * y for x, y in zip(total, weights))
+    shared = math.lcm(*(x.denominator for x in total))
+    total = tuple(int(x * shared) for x in total)
+    return tuple(Fraction(sum(map(mul, column, total)), shared * scale) for column in zip(*rows, strict=True))
 
 
 def _alignment(vector, projection):
@@ -179,15 +207,18 @@ def _alignment(vector, projection):
     return min(1.0, ratio)
 
 
-def _measure(vector, basis):
-    """Return the alignment of a vector and its projection, exact where floats would lose a coordinate."""
+def _measure(vector, basis, rows):
+    """Return the alignment of a vector and its projection, exact where floats would lose a coordinate.
+
+    ``basis`` is ``_orthonormal(rows)``. The exact projection reads the rows themselves.
+    """
     length = math.hypot(*vector)
     if not length:
         return 1.0, vector
     if length <= _HIGH and min(map(abs, filter(None, chain(vector, *basis)))) >= _LOW:
         projection = _project(vector, basis)
         return _alignment(vector, projection), projection
-    projection = _project_exactly(vector, basis)
+    projection = _project_exactly(vector, rows)
     unit, scale = _rescale(vector)
     scale = Fraction(scale)
     return _alignment(unit, tuple(float(x / scale) for x in projection)), projection
@@ -227,7 +258,7 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
     basis = _orthonormal(rows)
     if not basis:
         raise ValueError("empty safety subspace")
-    before, projection = _measure(vector, basis)
+    before, projection = _measure(vector, basis, rows)
     projected = before < tau
     merged, after = vector, before
     if projected:
@@ -235,7 +266,7 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
             merged = tuple(map(float, projection))
         except OverflowError:
             raise ValueError("safety projection exceeds the float range") from None
-        after, _ = _measure(merged, basis)
+        after, _ = _measure(merged, basis, rows)
         if after < min(tau, _FULL_ALIGNMENT):
             raise ValueError("rounding defeats the safety projection")
     result = _reshape(merged, width)

@@ -223,6 +223,19 @@ class BoundedJsonParityTests(unittest.TestCase):
             self.assertLess(min(samples), 0.002)  # about 15 us; a scan of the whole frame takes 10 ms or more
             self.assertLess(self.peak(outcome, P._bounded_json, text), 64 * 1024)
 
+    def test_brackets_before_a_huge_string_are_refused_without_reading_it(self):
+        huge = '"' + '\\"' * 524_186 + '"' + ']' * 101
+        self.assertEqual(len('[' * 101 + huge), 1_048_576)
+        for text in ('[' * 101 + huge, '{"k":' + '[' * 100 + huge, ' ' * 4000 + '[' * 101 + huge,
+                     '[' * 101 + '"' + 'x' * 1_048_373 + '"' + ']' * 101):
+            self.assertEqual(self.check(text)[1], 'JSON nesting exceeds 100 containers')
+            samples = []
+            for _ in range(30):
+                start = time.perf_counter()
+                outcome(P._bounded_json, text)
+                samples.append(time.perf_counter() - start)
+            self.assertLess(min(samples), 0.0005)  # about 10 us; reading the string first takes 3 ms or more
+
     def test_the_scan_never_holds_every_bracket(self):
         for text in ('[' + '[],' * 65_000 + '[]]', '[' + '{"a":[]},' * 40_000 + '1]', '[' * 99 + '[],' * 65_000):
             self.assertLess(self.peak(P._scan_text, text), 64 * 1024)

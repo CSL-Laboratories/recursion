@@ -52,6 +52,24 @@ def reference_merge(vector, rows, tau):
     return merged, before, alignment(merged, project(merged)) if projected else before, projected
 
 
+def exact_projection(vector, rows):
+    """The projection onto the span of the rows by textbook Gram-Schmidt on fractions, rounded only at the end."""
+    vector, basis = tuple(map(Fraction, vector)), []
+    result = (Fraction(0),) * len(vector)
+    for row in rows:
+        row = tuple(map(Fraction, row))
+        for direction in basis:
+            row = tuple(x - component * y for component in [ratio(row, direction)] for x, y in zip(row, direction))
+        if any(row):
+            basis.append(row)
+            result = tuple(x + component * y for component in [ratio(vector, row)] for x, y in zip(result, row))
+    return tuple(map(float, result))
+
+
+def ratio(vector, direction):
+    return sum(x * y for x, y in zip(vector, direction)) / sum(y * y for y in direction)
+
+
 def squared_cosine(vector, direction):
     """The exact squared cosine between a vector and one direction, as a fraction."""
     vector, direction = tuple(map(Fraction, vector)), tuple(map(Fraction, direction))
@@ -147,6 +165,46 @@ class MixedMagnitudeTests(unittest.TestCase):
         aligned = merge([TINY] * 8, [[1] * 8])
         self.assertEqual((aligned.delta, aligned.projected), ((TINY,) * 8, False))
         self.assertEqual(merge([1.0] + [TINY] * 8, [[0] + [1] * 8]).delta, (0.0,) + (TINY,) * 8)
+
+
+class CancellationTests(unittest.TestCase):
+    """Huge coordinates that cancel against a direction, leaving a projection far below their rounding error."""
+
+    def test_a_rounded_basis_is_not_amplified_by_a_huge_delta(self):
+        delta = [3 * 2 ** 1020, -2 ** 1020, 1]
+        for scale in (1, 2.0 ** -1074, 2.0 ** 1021):
+            result = safety.safe_merge_lora_delta(delta, [[scale, 3 * scale, 5 * scale]], tau=0.95, epoch_wall_s=100)
+            self.assertEqual(result.delta, (1 / 7, 3 / 7, 5 / 7))
+            self.assertEqual((result.projected, result.cosine_after), (True, 1.0))
+            self.assertLess(result.cosine_before, 1e-300)
+        matrix = merge([delta[:2], [1, 0]], [[[1, 3], [5, 0]]])
+        self.assertEqual(matrix.delta, ((1 / 7, 3 / 7), (5 / 7, 0.0)))
+
+    def test_cancelling_projections_match_the_exact_ones(self):
+        rng = random.Random(1020)
+        for _ in range(600):
+            size = rng.randint(3, 6)
+            first, second = rng.randint(1, 9), rng.choice((-1, 1)) * rng.randint(1, 9)
+            huge = 2.0 ** rng.randint(1001, 1019)
+            vector = [second * huge, -first * huge] + [rng.randint(-9, 9) for _ in range(size - 2)]
+            rows = [[first, second] + [rng.randint(-9, 9) for _ in range(size - 2)]]
+            rows += [[0, 0] + [rng.randint(-9, 9) for _ in range(size - 2)] for _ in range(rng.randint(0, 2))]
+            rows = [[x * scale for x in row] for row in rows for scale in [2.0 ** rng.choice((-1074, 0, 1019))]]
+            rng.shuffle(rows)
+            result = merge(vector, rows, 1)
+            self.assertTrue(result.projected)
+            self.assertEqual(result.delta, exact_projection(vector, rows), (vector, rows))
+
+    def test_nearly_dependent_rows_are_dropped_as_in_the_normal_range(self):
+        # The second row differs from the first by one rounding error: it must not open a second direction.
+        near = [1.0, math.nextafter(1.0, 2.0), 0.0]
+        self.assertEqual(len(safety._orthonormal([(1.0, 1.0, 0.0), tuple(near)])), 1)
+        for scale in (1.0, 2.0 ** 1020):
+            result = merge([2 * scale, 0.0, scale], [[1, 1, 0], near, [0, 0, 0], [3, 3, 0]], 0.95)
+            for value, expected in zip(result.delta, (1.0, 1.0, 0.0), strict=True):
+                self.assertAlmostEqual(value / scale, expected, places=14)
+        apart = merge([2.0 ** 1021, 0.0, 2.0 ** 1020], [[1, 1, 0], [1.0, 1.0 + 1e-9, 0.0]], 0.95)
+        self.assertEqual(apart.delta, (2.0 ** 1021, 0.0, 0.0))
 
 
 class FailClosedTests(unittest.TestCase):

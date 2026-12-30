@@ -194,7 +194,10 @@ class EscrowLedger:
     def _publish_snapshot(self, counts: dict[str, int], states: dict[str, EscrowState], committed: list[bool]) -> None:
         self._check_snapshot(counts, states)
         if self._path:
-            raw = json.dumps({"counts": counts, "states": states}, separators=(",", ":")).encode()
+            try:
+                raw = json.dumps({"counts": counts, "states": states}, separators=(",", ":")).encode()
+            except ValueError as exc:  # an int past the interpreter's digit limit; nothing was written
+                raise EscrowError("E_CUA_INVALID_TRANSITION", "counts do not fit the journal") from exc
             if len(raw) > _MAX_JOURNAL_BYTES:
                 raise EscrowError("E_CUA_JOURNAL_TAINTED", "journal exceeds size cap")
             _atomic_replace_journal(self._path, raw, self._latch, committed=committed)
@@ -446,7 +449,9 @@ def _identity(target, live):
     trusted = live.get("os_trust_verified") is True
     if system in _WIN_OS:
         padding = live.get("cert_padding_check_enabled", live.get("enable_cert_padding_check"))
-        trusted = live.get("win_verify_trust_ok", trusted) is True and type(padding) in (int, bool) and padding == 1
+        kind = type(padding)  # compared by identity: a forged metaclass answers == as it likes
+        trusted = (live.get("win_verify_trust_ok", trusted) is True
+                   and (kind is int or kind is bool) and padding == 1)
     elif system in _MAC_OS:
         trusted = live.get("seccode_valid", trusted) is True
     elif system in _LINUX_OS:

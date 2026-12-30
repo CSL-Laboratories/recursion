@@ -1,4 +1,4 @@
-# Evaluation protocol (lane EVAL), version 5
+# Evaluation protocol (lane EVAL), version 6
 
 Written before any measured run. This file, the analysis script `eval/analyze.py` and the calculator
 `eval/passk.py` are hashed in `eval/FROZEN.sha256`; every record carries those hashes, and a test fails
@@ -162,9 +162,21 @@ be done and whose hidden tests did not pass.
   beside it.
 - **Tokens**, split as uncached input, cache write, cache read and output, and **cost** with its unit and
   basis (`billed`, `reported_not_billed`, `unknown`): sums over the trials that report them, with the
-  count that do not. Cached input is never folded into uncached input. Cost per resolved trial counts
-  every attempt and is given only when no trial's cost is unknown.
+  count that do not. Cached input is never folded into uncached input. Cost is totalled per `cost_unit`
+  in `cost.by_unit`; incompatible units are never added together, so the scalar `cost.sum_of_known` and
+  cost per resolved trial are given only when all known costs share one unit (and cost per resolved
+  trial counts every attempt and requires no ran trial's cost to be unknown). Cost sums are exact: a
+  sum of integers is that integer; a sum with a float term is the binary64 nearest the exact total,
+  except that a whole total that is not a finite binary64 is given as the exact integer and a fractional
+  total whose exact magnitude exceeds the largest finite binary64 (`sys.float_info.max`) is given as
+  null, even where rounding to nearest would give that maximum. Cost per resolved trial is the exact
+  total divided by the count and rounded once, null under the same exact test; no report carries an
+  infinity.
 - **Wall time**: p50 and p95 (nearest rank) over all trials that ran and over the resolved ones.
+- **Output**: `python -m eval.analyze` writes every value exactly as the analysis computes it; nothing
+  is rounded for display (scores, rates, intervals, leave-one-out means and costs alike). A float is
+  written as its shortest decimal that reads back to the same binary64, an integer in full, and a value
+  not given as null, so the JSON reads back to the values the analysis returns.
 
 ## 6. Intervals and comparisons
 
@@ -173,7 +185,9 @@ be done and whose hidden tests did not pass.
   clipped to [0, 1] for display). Resampling trials inside a task counts within-task variance about twice
   and, for k above 1, centres on the wrong value.
 - When the tasks come from two or more source repositories, a clustered bootstrap (repositories, then
-  tasks inside each drawn repository) and the leave-one-repository-out means are reported too.
+  tasks inside each drawn repository) and the leave-one-repository-out means are reported too. The
+  leave-one-out means take O(N + C log C) time for N tasks and C repositories (one pass, then the
+  repositories sorted), and are exact on the binary64 values of the per-task scores, rounded once.
 - **Paired difference**: two records of one pinned suite (same manifest SHA-256, same k, same planned
   attempts) are aligned by task id; d = B - A per task (B the recursion arm); the same task indexes are
   drawn for both; the difference lies in [-1, 1] and is never clipped.
@@ -238,3 +252,12 @@ be done and whose hidden tests did not pass.
 - 5 (Nov 14, 2026, answering the two fourth-round reads of #381; still before any measured run): the
   engine's configuration folder (`CLAUDE_CONFIG_DIR` when passed, the route home) must be an absolute
   path, before the run and at each attempt. Neither the analysis nor the calculator changed.
+- 6 (Dec 29, 2026; still before any measured run): usage cost totals are bucketed by `cost_unit` in
+  `cost.by_unit`, emitting scalar `cost.sum_of_known` and `cost_per_resolved` only when all known costs
+  share one compatible unit (never summing incompatible units together), and cost sums are exact
+  integer-scaled binary64 sums with no overflow to infinity (a fractional total or cost per resolved
+  trial whose exact magnitude exceeds `sys.float_info.max` is null); the JSON output is no longer rounded
+  to four decimal places; leave-one-cluster-out means accumulate
+  per-cluster and global sums in one pass and sort the clusters, O(N + C log C) time, exact on the
+  binary64 values of the inputs with one rounding per mean.
+  Both the analysis (`analyze.py`) and the calculator (`passk.py`) changed.

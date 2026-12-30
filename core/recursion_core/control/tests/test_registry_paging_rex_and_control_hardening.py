@@ -10,6 +10,7 @@ import copy
 import errno
 import io
 import json
+import ntpath
 import os
 import random
 import shutil
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -33,7 +35,8 @@ from recursion_core.setup import _observe_paths as paths
 from recursion_core.setup import observe
 
 JOIN_S = 60.0
-NATIVE_WIN = sys.platform == "win32"
+WIN = sys.platform == "win32"                    # also under test_simulated_windows.py, on a POSIX host
+NATIVE_WIN = WIN and os.path is ntpath
 
 
 def record(run_id: str, **fields) -> dict:
@@ -61,6 +64,11 @@ def replaced_list_page(registry: InMemoryRunRegistry, after: str | None, limit: 
         keys = sorted(registry._runs)
         start = 0 if after is None else keys.index(after) + 1
         return True, [copy.deepcopy(registry._runs[k]) for k in keys[start:start + limit + 1]]
+
+
+class RunId(str):                               # orders by its number: run-10 comes after run-2
+    def __lt__(self, other) -> bool:
+        return int(self[4:]) < int(other[4:])
 
 
 def run_all(case: unittest.TestCase, targets) -> None:
@@ -128,6 +136,28 @@ class ListPageTests(unittest.TestCase):
             self.assertEqual(registry.list_page("run-000010", 0)[1][0]["run_id"], "run-000010x")
             registry.list()
             self.assertEqual(calls.call_count, 2)
+
+    def test_ids_or_a_cursor_with_their_own_order_page_as_the_replaced_pager_did(self) -> None:
+        registry = InMemoryRunRegistry([record(RunId(f"run-{n}")) for n in (10, 1, 2)])
+        for _ in range(2):
+            for after in ("run-2", RunId("run-2")):
+                self.assertEqual([run["run_id"] for run in registry.list_page(after, 2)[1]], ["run-10"])
+            self.assert_pages_match(registry)
+        plain = InMemoryRunRegistry([record(f"run-{n}") for n in (10, 1, 2)])
+        self.assertEqual([run["run_id"] for run in plain.list_page(RunId("run-10"), 2)[1]], ["run-2"])
+        plain.put(record(RunId("run-3")))           # one such id among plain ones, after the order was cached
+        self.assert_pages_match(plain)
+
+    def test_a_replaced_order_is_freed_by_a_listing_after_it_releases_the_lock(self) -> None:
+        for read in (InMemoryRunRegistry.list, lambda registry: registry.list_page("a", 5)):
+            registry, freed = InMemoryRunRegistry([record("a")]), []
+            registry.list()
+            registry._order = type("Watched", (list,), {})(registry._order)     # a list a weakref can name
+            weakref.finalize(registry._order, lambda: freed.append(registry._lock.locked()))
+            registry.put(record("b"))
+            self.assertEqual(freed, [])             # the write does not free it
+            read(registry)
+            self.assertEqual(freed, [False])
 
     def test_changing_an_answer_changes_nothing_stored(self) -> None:
         shared = [1]
@@ -397,7 +427,7 @@ class FailedTokenLimitTests(unittest.TestCase):
             run_all(self, [attempt])
         self.assertEqual(store.verify(token, peer="q").id, "phone-1")
 
-    @unittest.skipIf(NATIVE_WIN, "the credential store on a file needs POSIX")
+    @unittest.skipIf(WIN, "the credential store on a file needs POSIX")
     def test_the_store_on_a_file_gives_the_last_attempt_out_once(self) -> None:
         base = tempfile.mkdtemp(prefix="w4l-creds-")
         self.addCleanup(shutil.rmtree, base, True)

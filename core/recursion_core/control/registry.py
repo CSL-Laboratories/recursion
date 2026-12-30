@@ -282,7 +282,9 @@ class InMemoryRunRegistry:
         self._member_refusal: str | None = None
         self.commit_gate: Callable[[dict], None] | None = None
         self._runs: dict[str, dict] = {}
-        self._order: list[str] | None = None  # the run ids sorted; None after a new id, until the next listing
+        self._order: list[str] = []  # the run ids, as the last listing sorted them
+        self._order_stale = False  # an id was stored since then
+        self._order_exact_str = True  # every id ever stored is exactly a ``str``, so ``_order`` can be bisected
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
         for raw in records or []:
             rec = copy.deepcopy(raw)
@@ -359,7 +361,10 @@ class InMemoryRunRegistry:
             self._unlink_start(old_key, rec["run_id"])
         self._runs[rec["run_id"]] = rec
         if old is None:
-            self._order = None
+            # Only the flag: freeing a list of 40,000 ids here would cost this write more than the write itself.
+            self._order_stale = True
+            if type(rec["run_id"]) is not str:
+                self._order_exact_str = False
         if new_key is None:
             return
         ids = self._starts.setdefault(new_key, [])
@@ -394,15 +399,25 @@ class InMemoryRunRegistry:
             return _copy_record(rec) if rec is not None else None
 
     def _sorted_ids(self) -> list[str]:
-        """Every run id in order, sorted once per change of the id set. Caller holds ``_lock`` and does not keep it."""
-        order = self._order
-        if order is None or len(order) != len(self._runs):  # the length: ids dropped other than by ``_store``
-            order = self._order = sorted(self._runs)
-        return order
+        """Every run id in order. The caller holds ``_lock``, does not keep the answer, and holds the old ``_order``
+        until it has released the lock, so a list replaced here is not freed under it.
+
+        Exact strings are sorted once per change of the id set. A subclass may order itself by anything, so a set
+        that ever held any other id is sorted on every call.
+        """
+        # The length: ids dropped other than by ``_store``.
+        if self._order_stale or not self._order_exact_str or len(self._order) != len(self._runs):
+            self._order = sorted(self._runs)
+            self._order_stale = False
+        return self._order
 
     def list(self) -> list[dict]:
         with self._lock:
+            if not self._runs:
+                return []
+            replaced = self._order
             runs = [self._runs[k] for k in self._sorted_ids()]
+        del replaced
         return [_copy_record(rec) for rec in runs]
 
     def list_page(self, after: str | None, limit: int):
@@ -419,9 +434,16 @@ class InMemoryRunRegistry:
         with self._lock:
             if after is not None and after not in self._runs:
                 return False, []
+            replaced = self._order
             keys = self._sorted_ids()
-            start = 0 if after is None else bisect_right(keys, after)
+            if after is None:
+                start = 0
+            elif self._order_exact_str and type(after) is str:
+                start = bisect_right(keys, after)
+            else:  # an id or a cursor that may order itself its own way: only equality finds its place
+                start = keys.index(after) + 1
             runs = [self._runs[k] for k in keys[start:start + limit + 1]]
+        del replaced
         return True, [copy.deepcopy(_PageRow(rec)) for rec in runs]
 
     def put(self, record: dict) -> dict:

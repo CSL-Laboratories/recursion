@@ -85,7 +85,7 @@ def _decode(data):
             and type(spec.argv) is list and spec.argv and all(map(_string, spec.argv))
             and isinstance(spec.env, dict)
             and all(k and "=" not in k and _string(k) and _string(v) for k, v in spec.env.items())
-            and type(spec.keep_fds) in (tuple, list)
+            and (type(spec.keep_fds) is list or type(spec.keep_fds) is tuple)
             and all(type(fd) is int and 0 <= fd < 2**31 for fd in spec.keep_fds)
             and ((spec.seccomp_bpf_b64 is None and spec.seccomp_bpf_sha256 is None)
                  or (_string(spec.seccomp_bpf_b64) and _string(spec.seccomp_bpf_sha256)))):

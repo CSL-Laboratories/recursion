@@ -34,6 +34,7 @@ THEME = {"background": "#ffffff", "text": "#1a1a1a", "large_text": "#595959", "u
          "large_pt": 18, "large_bold": False}
 TARGET = {"width": 44, "height": 44}
 MAX_PROSE_CHARS = 512
+MAX_COUNT_DIGITS = 18
 
 # Kit kind to S1 archetype, or to a route that emits no S1 document.
 _ROUTE = {
@@ -50,6 +51,11 @@ if not {route for route in _ROUTE.values() if route not in (S0_APPROVAL, PROSE)}
 def _text(value, limit=MAX_PROSE_CHARS) -> str:
     """Terminal-bound text: sanitized, then cut."""
     return sanitize(value if type(value) is str else str(value))[:limit]
+
+
+def _count(value: int) -> str:
+    """A progress count in full, or its bound: ``str`` of a huge int is long, slow or refused."""
+    return str(value) if value < 10 ** MAX_COUNT_DIGITS else f"10^{MAX_COUNT_DIGITS}+"
 
 
 def _base(kit, archetype):
@@ -169,5 +175,5 @@ class WidgetBridge:
         if type(done) is not int or type(total) is not int or not 0 <= done <= total:
             return _reply("INVALID", "WIDGET_SHAPE")
         unit = kit.get("unit", "steps")
-        prose = f"{_text(kit.get('title', 'Progress'), 128)}: {done} of {total} {_text(unit, 32)}"
+        prose = f"{_text(kit.get('title', 'Progress'), 128)}: {_count(done)} of {_count(total)} {_text(unit, 32)}"
         return _reply("DEGRADED_TO_PROSE", "PROGRESS_KIND", prose=prose)

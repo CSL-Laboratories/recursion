@@ -130,7 +130,7 @@ function splitBlocks(text) {
   let buf = [], i = 0;
   const flush = () => { if (buf.length) out.push({ kind: "text", body: buf.join("\n") }); buf = []; };
   while (i < lines.length) {
-    const fence = /^\s*```\s*([\w.+-]*)\s*$/.exec(lines[i]);
+    const fence = /^\s*```\s*([\w.+-]*)$/.exec(lines[i].trimEnd());
     if (fence) {
       flush();
       const body = [];

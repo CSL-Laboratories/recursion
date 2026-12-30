@@ -303,6 +303,7 @@ class Branch:
             if head.generation != expected_generation:
                 raise StaleGeneration(expected_generation, head.generation)
             root, case_root = head.root, head.case_root
+            absent = set()
             for name, data in items:
                 view = View(base, Head(root, case_root, head.generation))
                 if data is None:
@@ -310,7 +311,7 @@ class Branch:
                         raise VfsError("not_found", "%s is not a file in this branch" % name)
                     root = avl_insert(root, name, WHITEOUT)
                     continue
-                _check_place(view, name)
+                _check_place(view, name, absent)
                 # Placement checks only need presence. Keep bytes private until the whole batch passes.
                 root = avl_insert(root, name, data)
                 for spelled in names.ancestors(name) + (name,):
@@ -328,8 +329,12 @@ class Branch:
         return "Branch(id=%d, generation=%d)" % (self.id, self.generation)
 
 
-def _check_place(view: View, name: str) -> None:
-    """Refuse a write at ``name`` that would clash with a visible file, directory or spelling."""
+def _check_place(view: View, name: str, absent: set) -> None:
+    """Refuse a write at ``name`` that would clash with a visible file, directory or spelling.
+
+    ``absent`` holds the spellings this batch has proven absent. They stay absent: removals come first,
+    and the write that proved one absent lands the other spelling, which refuses any later write to it.
+    """
     for spelled in names.ancestors(name):
         if view.lookup(spelled) is not None:
             raise VfsError("not_a_directory", "%s is a file, so %s cannot be made" % (spelled, name))
@@ -338,8 +343,10 @@ def _check_place(view: View, name: str) -> None:
     for spelled in names.ancestors(name) + (name,):
         key = spelled.lower()
         for other in (view.base.case_index.get(key), avl_get(view.head.case_root, key)):
-            if other is not None and other != spelled and view.kind(other) is not None:
-                raise names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
+            if other is not None and other != spelled and other not in absent:
+                if view.kind(other) is not None:
+                    raise names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
+                absent.add(other)
 
 
 class Mount:

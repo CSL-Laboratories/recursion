@@ -61,6 +61,8 @@ class SessionsService:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
         self._lock = threading.RLock()
+        # One start or stop at a time, so a stop cannot detach a bridge that its start attaches afterwards.
+        self._lifecycle_lock = threading.RLock()
         self._ready = False
         self.store = None
         self.control = None
@@ -73,6 +75,10 @@ class SessionsService:
             return self._ready
 
     def start(self, context) -> None:
+        with self._lifecycle_lock:
+            self._start(context)
+
+    def _start(self, context) -> None:
         prev_bridge = None
         new_bridge = None
         with self._lock:
@@ -94,14 +100,15 @@ class SessionsService:
             new_bridge.attach()
 
     def stop(self, context=None) -> None:
-        with self._lock:
-            bridge, self._bridge = self._bridge, None
-            self._ready = False
-            self.store = None
-            self.control = None
-            self.control_registry = None
-        if bridge is not None:
-            bridge.detach()
+        with self._lifecycle_lock:
+            with self._lock:
+                bridge, self._bridge = self._bridge, None
+                self._ready = False
+                self.store = None
+                self.control = None
+                self.control_registry = None
+            if bridge is not None:
+                bridge.detach()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)

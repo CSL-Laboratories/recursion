@@ -53,8 +53,35 @@ def create_server(directory: object, handler: Any, *, platform: str | None = Non
     return UnixControlServer(directory, handler, **kwargs)
 
 
+# The longest wait, in whole seconds, a socket takes on every platform: Windows refuses more milliseconds than a C int.
+MAX_CLIENT_TIMEOUT_S = (2**31 - 1) // 1000
+# The length header of a frame is four bytes.
+MAX_CLIENT_FRAME_BYTES = 2**32 - 1
+
+
+def _check_client_limits(limits: dict[str, Any]) -> None:
+    """``ValueError`` for a ``timeout_s`` or ``max_frame_bytes`` that is given and is not a usable bound.
+
+    Types are compared by identity: a bool, a subclass or an object posing as a number is refused before
+    any of its own code runs. NaN fails the range test, as every comparison with it is false.
+    """
+    if "timeout_s" in limits:
+        value = limits["timeout_s"]
+        if not ((type(value) is int or type(value) is float) and 0 < value <= MAX_CLIENT_TIMEOUT_S):
+            raise ValueError("timeout_s must be a finite, positive number of seconds (an int or a float, not a "
+                             f"bool), at most {MAX_CLIENT_TIMEOUT_S}")
+    if "max_frame_bytes" in limits:
+        value = limits["max_frame_bytes"]
+        if not (type(value) is int and 0 < value <= MAX_CLIENT_FRAME_BYTES):
+            raise ValueError(f"max_frame_bytes must be a whole number from 1 to {MAX_CLIENT_FRAME_BYTES}")
+
+
 def create_client(path: object, *, platform: str | None = None, **kwargs: Any) -> TransportClient:
-    """The platform's client; Windows raises ``PlatformNotSupported`` (F40)."""
+    """The platform's client; Windows raises ``PlatformNotSupported`` (F40).
+
+    A bad ``timeout_s`` or ``max_frame_bytes`` is a ``ValueError`` on every platform, before anything connects.
+    """
+    _check_client_limits(kwargs)
     if _is_windows(platform or sys.platform):
         return _transport.WindowsControlClient(path, **kwargs)
     return UnixControlClient(path, **kwargs)

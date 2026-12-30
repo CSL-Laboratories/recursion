@@ -37,6 +37,10 @@ What this module keeps, each with its own test in ``tests/test_handover.py``:
   hand-over takes it before the host is checked, so a ``cut_host`` waits for a
   hand-over in progress, and for a ``cut`` still shutting a connection down. The
   host's lock is always taken before the table's lock, never the other way round.
+- A host's lock is kept only while a call holds it or waits for it; the last one out
+  drops it, so host ids never used again leave no lock behind. A call is counted under
+  the table's lock before it waits, so a lock somebody waits for is never replaced by a
+  second one for the same host.
 - A send is capped in time, whatever timeout the channel object carries. A full
   channel answers ``HOST_SLOW``: the socket is not handed, not kept, and stays the
   caller's. A host whose process has ended is refused at once and the connection is
@@ -69,6 +73,8 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .errors import Refused
@@ -226,18 +232,41 @@ def _cut_fd(fd: int) -> None:
         sock.close()
 
 
+class _HostLock:
+    """One host's lock and how many calls hold it or wait for it (``users``, guarded by the table's lock)."""
+
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users = 0
+
+
 class HandoverTable:
     """The core's own copies of the sockets it handed to plugin hosts, one table per host."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hosts: dict[str, dict[int, int]] = {}
-        self._host_locks: dict[str, threading.Lock] = {}
+        self._host_locks: dict[str, _HostLock] = {}
         self._next = 1
 
-    def _host_lock(self, host_id: str) -> threading.Lock:
+    @contextmanager
+    def _host_lock(self, host_id: str) -> Iterator[None]:
+        """Hold ``host_id``'s lock; the last call to leave drops it from the table."""
         with self._lock:
-            return self._host_locks.setdefault(host_id, threading.Lock())
+            entry = self._host_locks.get(host_id)
+            if entry is None:
+                entry = self._host_locks[host_id] = _HostLock()
+            entry.users += 1  # counted before the wait: from here on nobody else can drop this lock
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._lock:
+                entry.users -= 1
+                if not entry.users:
+                    del self._host_locks[host_id]
 
     def handed(self, host_id: str) -> tuple[int, ...]:
         """The handles of the sockets this table keeps for ``host_id``."""

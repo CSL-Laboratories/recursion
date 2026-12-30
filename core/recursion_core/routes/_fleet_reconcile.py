@@ -76,11 +76,10 @@ def _tool_calls(message: Mapping) -> tuple[str, ...]:
 class _Report(NamedTuple):
     """One usage report and the message it is for. A ``usage`` frame names no message: ``frame`` is true.
 
-    ``figures`` are the numbers of ``usage`` as the vendor gave them, ``None`` where it gave none. The usage, the
-    id and the text are only compared, so ``_compact`` may put short stand-ins in their place.
+    ``figures`` are the numbers of its usage as the vendor gave them, ``None`` where it gave none. The id, the
+    text and the tool calls are only compared, so ``_compact`` may put short stand-ins in their place.
     """
 
-    usage: object
     message_id: object = ""
     text: object = ""
     tools: tuple[str, ...] = ()
@@ -88,31 +87,22 @@ class _Report(NamedTuple):
     figures: tuple = ()
 
 
-def _figures(data: Mapping, raw: object = None) -> tuple:
+def _figures(data: Mapping, raw: Mapping) -> tuple:
     """The figures the vendor gave. The output count of a usage event holds the reasoning count, and stands in
-    for an output count that was never given, so the one in the vendor's ``raw`` usage is taken instead.
-    Without ``raw`` the two are taken apart again, and an output count that is only a lower bound is not one."""
+    for an output count that was never given, so the one in the vendor's ``raw`` usage is taken instead."""
     out: list[object] = []
     for payload in data["spans"].values():
         given = {name: payload[name]["value"] for name in (*u.COUNTS, "cost_usd")}
-        total, reasoning = given["output_tokens"], given["reasoning_tokens"]
-        if isinstance(raw, Mapping):
-            given["output_tokens"] = u.whole(_first_present(raw, "output_tokens", "output"))
-        elif total is not None and reasoning is not None:
-            bound = payload["output_tokens"]["quality"] == "lower_bound"
-            given["output_tokens"] = None if bound else total - reasoning
+        given["output_tokens"] = u.whole(_first_present(raw, "output_tokens", "output"))
         out.extend(given.values())
     return tuple(out)
 
 
-def _report(data: Mapping, message: Mapping | None = None) -> _Report:
-    usage = tuple([(span, name, tuple(value.items()) if isinstance(value, dict) else value)
-                   for span, payload in data["spans"].items() for name, value in payload.items()])
-    if message is None:
-        return _Report(usage, frame=True, figures=_figures(data))
-    message_id = message.get("id")
-    return _Report(usage, message_id if isinstance(message_id, str) else "", _message_text(message),
-                   _tool_calls(message), figures=_figures(data, message.get("usage")))
+def _report(data: Mapping, message: Mapping, *, frame: bool = False) -> _Report:
+    """The report of a message, from the usage event ``data`` that its raw ``usage`` was turned into."""
+    message_id, raw = message.get("id"), message.get("usage")
+    return _Report(message_id if isinstance(message_id, str) else "", _message_text(message),
+                   _tool_calls(message), frame, _figures(data, raw if isinstance(raw, Mapping) else {}))
 
 
 def _message_keys(report: _Report, seen: bool) -> list[tuple]:
@@ -166,8 +156,8 @@ def _usage_keys(report: _Report, seen: bool) -> list[tuple]:
     """Equal figures alone make a match only when one side has no text and no tool call to compare."""
     blank = not (report.text or report.tools)
     if seen:
-        return [("any" if blank else "blank", report.usage)]
-    return [("any", report.usage), *([("blank", report.usage)] if blank else [])]
+        return [("any" if blank else "blank", report.figures)]
+    return [("any", report.figures), *([("blank", report.figures)] if blank else [])]
 
 
 def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, int], keys: _Keys, *,
@@ -255,8 +245,7 @@ def _pair_by_figures(seen: list[_Report], finals: list[_Report], pairs: dict[int
                      check: Callable[[], None]) -> None:
     """Pair on the keys, preferring equal figures, then supplemented ones, then corrected ones.
 
-    Figures are only equal when both sides gave the same ones. The usage is no sign of that: an output count
-    that was never given reads like one of zero there. Together the figures decide the usage.
+    Figures are only equal when both sides gave the same ones: one that was never given is not a zero.
     """
     _pair_reports(seen, finals, pairs, lambda r, is_seen: [(*key, r.figures) for key in keys(r, is_seen)],
                   in_order=False, check=check)
@@ -306,8 +295,8 @@ def _links(seen: Iterable[_Report], finals: Iterable[_Report], step: int,
             continue
         if len(theirs) % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
-        if (found := wanted.get(final[1:4])) is None:
-            found = wanted[final[1:4]] = [
+        if (found := wanted.get(final[:3])) is None:
+            found = wanted[final[:3]] = [
                 asked[key] for key in _id_keys(_message_keys(final, False), final, False) if key in asked]
         links, figures = [], final.figures
         for alone, equal, added in found:
@@ -552,17 +541,17 @@ def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int]
         pairs.update(zip(sorted(reports), sorted(placed[1][link])))
 
 
-def _compact(side: list[_Report], other: list[_Report], alone: int, numbers: dict[object, int]) -> list[_Report]:
-    """The reports of one side with a number for each usage, and with ``alone`` (which must differ between the
-    sides) for every id, text and list of tool calls that the other side does not have. That changes no match,
-    and makes most of the messages that can match nothing of their own alike."""
-    ids, texts, tools = ({"", ()}.union(report[k] for report in other) for k in (1, 2, 3))
+def _compact(side: list[_Report], other: list[_Report], alone: int) -> list[_Report]:
+    """The reports of one side with ``alone`` (which must differ between the sides) for every id, text and list
+    of tool calls that the other side does not have. That changes no match, and makes most of the messages that
+    can match nothing of their own alike."""
+    ids, texts, tools = ({"", ()}.union(report[k] for report in other) for k in (0, 1, 2))
     stranger = (str(alone),)  # no fingerprint of a tool call: those are JSON lists
     same: dict[_Report, _Report] = {}  # one object for all that are alike, which makes them fast to look up
     out = []
-    for usage, message_id, text, calls, frame, figures in side:
-        report = _Report(numbers.setdefault(usage, len(numbers)), message_id if message_id in ids else alone,
-                         text if text in texts else alone, calls if calls in tools else stranger, frame, figures)
+    for message_id, text, calls, frame, figures in side:
+        report = _Report(message_id if message_id in ids else alone, text if text in texts else alone,
+                         calls if calls in tools else stranger, frame, figures)
         out.append(same.setdefault(report, report))
     return out
 
@@ -589,8 +578,7 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
             if ev is not None:
                 indexes.append(index)
                 finals.append(_report(ev["data"], entry))
-    numbers: dict[object, int] = {}
-    recorded, finals = _compact(recorded, finals, -1, numbers), _compact(finals, recorded, -2, numbers)
+    recorded, finals = _compact(recorded, finals, -1), _compact(finals, recorded, -2)
     pairs: dict[int, int] = {}  # seen report -> final message
     _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [],
                   in_order=False, check=check)
@@ -600,8 +588,8 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
     _pair_by_figures(recorded, finals, pairs, _message_keys, check)
     _pair_best(recorded, finals, pairs, fixed, check)
     _pair_reports(recorded, finals, pairs, _usage_keys, in_order=True, check=check)
-    figures = {final.usage for final in finals}
-    if any(report.frame and i not in pairs and report.usage not in figures for i, report in enumerate(recorded)):
+    figures = {final.figures for final in finals}
+    if any(report.frame and i not in pairs and report.figures not in figures for i, report in enumerate(recorded)):
         return set()
     return set(indexes) - {indexes[j] for j in pairs.values()}
 

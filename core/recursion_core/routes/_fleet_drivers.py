@@ -245,14 +245,24 @@ def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
     return signal if bucket_stated or reset_at is not None else _BareLimit(signal)
 
 
+def _is_auth_error(msg: Mapping) -> bool:
+    err_tag, status, _text, _src = _error_fields(msg)
+    return err_tag in _AUTH_ERROR_TAGS or status == 401
+
+
+def _surer_error(new: Mapping, old: Mapping | None) -> Mapping:
+    """The error of a turn: the newest one, but an untyped one never hides a refused login."""
+    return old if old is not None and _is_auth_error(old) and not _is_auth_error(new) else new
+
+
 def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | None,
                           events: list[dict], model: str,
                           clock: Callable[[], float], wall: Callable[[], float]) -> dict:
-    err_tag, status, message, _src = _error_fields(msg)
+    err_tag, _status, message, _src = _error_fields(msg)
     chosen_limit = _merge_limit(_typed_limit_from_msg(engine, msg, f"{engine}.error", clock, wall), limit)
     if chosen_limit is not None:
         return c.result(rid, c.PLAN_LIMIT, limit=chosen_limit, events=events, detail="typed limit")
-    if err_tag in _AUTH_ERROR_TAGS or status == 401:
+    if _is_auth_error(msg):
         detail = err_tag if isinstance(err_tag, str) and err_tag in _AUTH_ERROR_TAGS else "401"
         return c.result(rid, c.AUTH_FAILED, events=events, detail=detail)
     if c.sounds_like_quota(message):
@@ -263,36 +273,42 @@ def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | Non
 
 def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
                         events: list[dict], recorded: list[_Report], *,
-                        collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
+                        collect_text: bool, record_usage: bool) -> bool:
+    """Take the text and the usage of an assistant message. Returns whether it reported any usage."""
     if not isinstance(message, Mapping) or message.get("role") != "assistant":
-        return False, None
+        return False
     if collect_text:
         text_parts.extend(_extract_content_text(message.get("content")))
-    got_usage = False
     if record_usage and isinstance(message.get("usage"), Mapping):
         ev = usage_event_from_dict(engine, message["usage"], conn_id, model, span="turn")
         if ev is not None:
             events.append(ev)
             recorded.append(_report(ev["data"], message))
-            got_usage = True
-    err_frame: dict | None = None
-    if message.get("stopReason") in ("error", "aborted"):
-        err_frame = {
-            "type": "error",
-            "error": message.get("error") if message.get("error") is not None else message.get("stopReason"),
-            "status": message.get("status"),
-            "message": message.get("errorMessage"),
-            "retry_after_s": message.get("retry_after_s"),
-            "resets_at": message.get("resets_at"),
-            "resetsAt": message.get("resetsAt"),
-            "scope": message.get("scope"),
-            "model": message.get("model"),
-        }
-    return got_usage, err_frame
+            return True
+    return False
+
+
+def _pi_error(message: object) -> dict | None:
+    """The error that an assistant message ended with, as an error frame."""
+    if not isinstance(message, Mapping) or message.get("role") != "assistant":
+        return None
+    if message.get("stopReason") not in ("error", "aborted"):
+        return None
+    return {
+        "type": "error",
+        "error": message.get("error") if message.get("error") is not None else message.get("stopReason"),
+        "status": message.get("status"),
+        "message": message.get("errorMessage"),
+        "retry_after_s": message.get("retry_after_s"),
+        "resets_at": message.get("resets_at"),
+        "resetsAt": message.get("resetsAt"),
+        "scope": message.get("scope"),
+        "model": message.get("model"),
+    }
 
 
 def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
-                 usage_seen: bool, limit: dict | None, last_error: dict | None,
+                 usage_seen: bool, limit: dict | None, last_error: Mapping | None,
                  clock: Callable[[], float], wall_clock: Callable[[], float]) -> dict:
     if not usage_seen:
         events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
@@ -319,7 +335,14 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
     recorded: list[_Report] = []
     limit: dict | None = None
-    last_error: dict | None = None
+    last_error: Mapping | None = None
+
+    def note_error(err: Mapping | None) -> None:
+        nonlocal limit, last_error
+        if err is not None:
+            last_error = _surer_error(err, last_error)
+            limit = _merge_limit(_typed_limit_from_msg(engine, err, f"{engine}.error", clock, wall_clock), limit)
+
     try:
         process.close_stdin()
         while True:
@@ -363,11 +386,9 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         text_parts.append(ev["delta"])
                         msg_delta_seen = True
                     elif ev.get("type") == "error":
-                        last_error = dict(ev)
-                        found = _typed_limit_from_msg(engine, ev, f"{engine}.error", clock, wall_clock)
-                        limit = _merge_limit(found, limit)
+                        note_error(ev)
             elif kind == "message_end":
-                got_u, err_f = _consume_pi_message(
+                got_u = _consume_pi_message(
                     engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
                     collect_text=not msg_delta_seen, record_usage=True,
                 )
@@ -375,21 +396,15 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
-                if err_f is not None:
-                    last_error = err_f
-                    found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
-                    limit = _merge_limit(found, limit)
+                note_error(_pi_error(msg.get("message")))
             elif kind == "turn_end":
                 if not turn_msg_seen:
-                    got_u, err_f = _consume_pi_message(
+                    got_u = _consume_pi_message(
                         engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
                         collect_text=not msg_delta_seen, record_usage=True,
                     )
                     usage_seen = usage_seen or got_u
-                    if err_f is not None:
-                        last_error = err_f
-                        found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
-                        limit = _merge_limit(found, limit)
+                    note_error(_pi_error(msg.get("message")))
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = False
@@ -399,21 +414,21 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 check = partial(_check_deadline, deadline_at, clock)
                 try:
                     if isinstance(messages, list):
+                        for index, entry in enumerate(messages):  # first: the slower work below may not finish
+                            if index % _CHECK_EVERY == _CHECK_EVERY - 1:
+                                check()
+                            note_error(_pi_error(entry))
                         _reconcile_agent_end_text(messages, text_parts, bounds, check)
                         fresh = _unrecorded_usage(
                             messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
                         for index, entry in enumerate(messages):
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
-                            got_u, err_f = _consume_pi_message(
+                            got_u = _consume_pi_message(
                                 engine, entry, conn_id, model, text_parts, events, recorded,
                                 collect_text=False, record_usage=index in fresh,
                             )
                             usage_seen = usage_seen or got_u
-                            if err_f is not None:
-                                last_error = err_f
-                                found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
-                                limit = _merge_limit(found, limit)
                     check()
                 except Deadline:
                     if limit is None and last_error is None:
@@ -435,7 +450,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 if ev is not None:
                     usage_seen = True
                     events.append(ev)
-                    recorded.append(_report(ev["data"]))
+                    recorded.append(_report(ev["data"], {"usage": raw}, frame=True))
             elif kind in ("rate_limit", "limit"):
                 events.append(c.event("limit", f"{engine}.{kind}", {
                     "status": scalar(msg.get("status")),
@@ -444,9 +459,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 found = _typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock)
                 limit = _merge_limit(found, limit)
             elif kind == "error":
-                last_error = msg
-                found = _typed_limit_from_msg(engine, msg, f"{engine}.error", clock, wall_clock)
-                limit = _merge_limit(found, limit)
+                note_error(msg)
             elif kind == "result":
                 raw_usage = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats")
                 if isinstance(raw_usage, Mapping):
@@ -463,7 +476,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     if isinstance(final_text, str) and not text_parts:
                         text_parts.append(final_text)
                     return c.result(rid, None, text="".join(text_parts), events=events)
-                return _classify_error_frame(engine, rid, msg, limit, events, model, clock, wall_clock)
+                note_error(msg)
+                return _classify_error_frame(engine, rid, last_error, limit, events, model, clock, wall_clock)
     except BaseException:
         if not usage_seen:
             events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))

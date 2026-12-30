@@ -46,7 +46,9 @@ class PairingTest(unittest.TestCase):
     CASES = 4000
 
     def turns(self, streamed: list[dict], messages: list[dict]) -> list[dict]:
-        script = [*({"type": "message_end", "message": message} for message in streamed),
+        """The usage a turn reports. What is streamed without a role is the usage of a ``usage`` frame."""
+        script = [*({"type": "message_end", "message": one} if "role" in one else {"type": "usage", "usage": one}
+                    for one in streamed),
                   {"type": "agent_end", "messages": messages}]
         clock = FakeClock()
         res = fd.drive_jsonl_turn("pi", FakeProcess(script, clock), request(engine="pi", model="m"), clock() + 60.0,
@@ -97,6 +99,17 @@ class PairingTest(unittest.TestCase):
             *_, fresh = events = self.turns(seen, messages)
             self.assertEqual([len(events), *(fresh[name]["value"] for name in ("output_tokens", "cache_read_tokens"))],
                              [3, 0, 5])  # the second message: the first equals a report, the third adds to one
+
+    def test_equal_figures_alone_are_figures_that_both_sides_gave(self) -> None:
+        zero, absent = {"input": 30, "reasoning": 0, "output": 0}, {"input": 30, "reasoning": 0}
+        for ours, theirs in ((zero, absent), (absent, zero), (zero, zero), (absent, absent)):
+            same = ours is theirs
+            messages = [{**said(30, text="A"), "usage": theirs}, said(12, text="B")]
+            with self.subTest(streamed=ours, final=theirs):
+                blank = {**said(30, text=""), "usage": ours}
+                self.assertEqual(self.inputs([blank], messages), [30, 12] if same else [30, 30, 12])
+                # A frame that matches no message may be a total of several: then nothing is added to it.
+                self.assertEqual(self.inputs([ours], messages), [30, 12] if same else [30])
 
     def test_no_pairing_is_better(self) -> None:
         """Against every possible pairing: most pairs, then most same tool calls, then the surest figures."""
@@ -170,7 +183,7 @@ class BoundsTest(unittest.TestCase):
                 self.assertEqual(left, set())
             self.assertLess(min(took), 0.25, name)  # reading every message is most of it
             finals = [report(message) for message in messages]
-            seen, finals = fr._compact(seen, finals, -1, {}), fr._compact(finals, seen, -2, {})
+            seen, finals = fr._compact(seen, finals, -1), fr._compact(finals, seen, -2)
             alone = []
             for _ in range(5):
                 pairs = {i: i for i in range(size)}  # every plain report has a message that a named one needs
@@ -191,8 +204,8 @@ class BoundsTest(unittest.TestCase):
                 chain = [{**said(0, text=text), "usage": one} for one in figures[:length]]
                 streamed += chain[turn:] + chain[:turn]
                 messages += [{**said(0, text=text), "usage": {**a, **b}} for a, b in zip(figures, figures[1:])]
-            seen, finals, numbers = [report(one) for one in streamed], [report(one) for one in messages], {}
-            return fr._compact(seen, finals, -1, numbers), fr._compact(finals, seen, -2, numbers)
+            seen, finals = [report(one) for one in streamed], [report(one) for one in messages]
+            return fr._compact(seen, finals, -1), fr._compact(finals, seen, -2)
 
         def lines(seen: list[fr._Report], finals: list[fr._Report]) -> int:
             """How many lines the pairing runs: what it costs, on any computer."""
@@ -262,7 +275,7 @@ class LateTest(unittest.TestCase):
     """What a turn that passes its deadline inside ``agent_end`` comes to, for the caller and for the breaker."""
 
     LIMIT = {"role": "assistant", "content": [], "stopReason": "error", "error": "rate_limit", "status": 429,
-             "retry_after_s": 90}
+             "retry_after_s": 900}
     LOGIN = {"role": "assistant", "content": [], "stopReason": "error", "error": "unauthorized", "status": 401}
 
     def handle(self, script: list[dict], deadline_s: float, *, read_s: float = 0.0,
@@ -302,6 +315,57 @@ class LateTest(unittest.TestCase):
                     if first is self.LIMIT:
                         self.assertGreater(res["limit"]["reset_at"], clock())
                         self.assertEqual(breaker.admit("api_key:k", "m", "t2")["code"], c.BREAKER_OPEN)
+
+    def test_a_limit_or_an_error_is_found_before_the_messages_are_reconciled(self) -> None:
+        for count in (255, 256, 257):  # reconciling looks at the deadline before the 256th message
+            for first, code, state in ((self.LIMIT, c.PLAN_LIMIT, "open"), (self.LOGIN, c.AUTH_FAILED, None),
+                                       (said(1), c.DEADLINE_EXCEEDED, "closed")):
+                for deadline_s in (100.0, count + 30.0):  # too late while reconciling, and while reporting
+                    with self.subTest(messages=count, code=code, deadline_s=deadline_s):
+                        messages = [first, *(said(i + 2) for i in range(count - 1))]
+                        res, breaker, clock = self.handle([{"type": "agent_end", "messages": messages}],
+                                                          deadline_s, read_s=1.0)
+                        self.assertEqual(res["code"], code, res)
+                        if state is not None:
+                            self.assertEqual(breaker.state("api_key:k"), state)
+                        if first is self.LIMIT:
+                            self.assertGreater(res["limit"]["reset_at"], clock())
+                            self.assertEqual(breaker.admit("api_key:k", "m", "t2")["code"], c.BREAKER_OPEN)
+
+    def test_an_untyped_error_does_not_hide_a_refused_login(self) -> None:
+        aborted = {"role": "assistant", "content": [], "stopReason": "aborted"}
+        for count in (63, 64, 65):
+            for deadline_s in (1000.0, count + 30.0):  # in time, and too late while reporting
+                for early, late, code in (
+                    (self.LOGIN, aborted, c.AUTH_FAILED), (aborted, self.LOGIN, c.AUTH_FAILED),
+                    (self.LOGIN, self.LIMIT, c.PLAN_LIMIT), (self.LIMIT, self.LOGIN, c.PLAN_LIMIT),
+                    (self.LIMIT, aborted, c.PLAN_LIMIT), (aborted, aborted, c.ENGINE_ERROR),
+                ):
+                    with self.subTest(messages=count, deadline_s=deadline_s, early=early, late=late):
+                        messages = [said(i + 1) for i in range(count)]
+                        messages[0], messages[50] = early, late
+                        res, breaker, _clock = self.handle([{"type": "agent_end", "messages": messages}],
+                                                           deadline_s, read_s=1.0)
+                        self.assertEqual(res["code"], code, res)
+                        if code == c.PLAN_LIMIT:
+                            self.assertEqual(breaker.state("api_key:k"), "open")
+
+    def test_no_later_frame_hides_a_refused_login(self) -> None:
+        aborted = {"role": "assistant", "content": [], "stopReason": "aborted"}
+        failed = {"type": "error", "error": "engine_error"}
+        login, limit = ({"type": "message_end", "message": message} for message in (self.LOGIN, self.LIMIT))
+        for name, last in {
+            "message": [{"type": "message_end", "message": aborted}, {"type": "agent_end"}],
+            "turn": [{"type": "turn_end"}, {"type": "turn_end", "message": aborted}, {"type": "agent_end"}],
+            "update": [{"type": "message_update", "assistantMessageEvent": failed}, {"type": "agent_end"}],
+            "error": [failed, {"type": "agent_end"}],
+            "result": [{**failed, "type": "result"}],
+        }.items():
+            with self.subTest(last=name):
+                self.assertEqual(self.handle([login, *last], 10.0)[0]["code"], c.AUTH_FAILED)
+                self.assertEqual(self.handle([limit, login, *last], 10.0)[0]["code"], c.PLAN_LIMIT)
+        refused = {"type": "result", "error": {"type": "rate_limit", "status": 429}}
+        self.assertEqual(self.handle([login, refused], 10.0)[0]["code"], c.PLAN_LIMIT)
 
     def test_a_limit_streamed_before_a_slow_last_frame_is_reported(self) -> None:
         script = [{"type": "message_end", "message": self.LIMIT},

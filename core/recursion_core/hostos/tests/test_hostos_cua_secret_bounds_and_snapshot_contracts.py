@@ -147,6 +147,30 @@ class SecretNodeContract(unittest.TestCase):
                     for name in ("name", "key", "attr"):
                         self.assert_shown({"role": "text", "attributes": [{name: key, "value": val}], "value": "plain"})
 
+    def test_only_a_whole_key_that_names_a_counter_is_shown(self):
+        for key in (
+            "session_tokens_in_cache", "sessionTokensInCache", "tokens_in_cache", "session_tokens_used",
+            "session_token_count", "request_tokens_total", "input_tokens_in_cache", "cache_session_tokens",
+            "user_tokens_used_for_sign_in", "userTokensUsedForSignIn", "tokens_used_for_sign_in", "user_tokens_used",
+            "token_count_for_sign_in", "input_tokens_for_sign_in", "session_input_tokens_for_sign_in",
+            "cookies_used_for_sign_in", "otp_used_for_sign_in", "user_cookie_type_value", "tokenizer_tokens",
+            "max_tokens_\u5bc6\u7801",
+        ):
+            with self.subTest(hidden=key):
+                self.assert_hidden({"role": "text", key: LEAK, "value": LEAK})
+                self.assert_hidden({"role": "text", "attributes": {key: LEAK}, "value": LEAK})
+                self.assert_hidden({"role": "text", "attributes": [{"name": key, "value": LEAK}], "value": LEAK})
+        for key in (
+            "session_input_tokens", "sessionInputTokens", "session_cache_read_tokens", "turn_output_tokens",
+            "run_total_tokens", "request_max_tokens", "model_max_tokens", "response_reasoning_tokens",
+            "cache_creation_input_tokens", "accepted_prediction_tokens", "max_new_tokens", "max_tokens_to_sample",
+            "input_tokens_used", "prompt_token_count", "candidates_token_count", "cached_content_token_count",
+            "tool_use_prompt_token_count", "daily_token_limit", "tokens_per_minute", "otp_length", "cookie_count",
+            "show_cookie_banner", "tokenizer_name",
+        ):
+            with self.subTest(shown=key):
+                self.assert_shown({"role": "text", key: 7, "attributes": {key: 7}, "value": "plain"})
+
     def test_the_time_to_judge_a_key_grows_linearly_with_its_words(self):
         def cost(word, count):
             node = {"role": "text", "_".join([word] * count): 1}
@@ -158,7 +182,8 @@ class SecretNodeContract(unittest.TestCase):
             return best
 
         # 16 times the words: about 16 times the time when linear, about 256 times when quadratic.
-        for word in ("tokens", "pin", "reasoning_tokens", "pin_tab", "plain"):
+        for word in ("tokens", "pin", "reasoning_tokens", "pin_tab", "plain", "input", "cache_read", "token_count",
+                     "cookie_consent", "tokenizer"):
             with self.subTest(word=word):
                 self.assertLess(cost(word, 4000), 64 * max(cost(word, 250), 1e-5))
 

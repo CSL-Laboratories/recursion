@@ -24,35 +24,36 @@ _SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "c
 _SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
 _SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
-# Words that only contain a secret one, and what describes a cookie or a one-time code.
+# Words that only contain a secret one. They are left out of a key; its other words are still judged.
+_ORDINARY_WORD_RE = re.compile(r"(?:de|pre)?tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|insecure")
+# Each form below describes a WHOLE key, word by word and in order. A key with any other word, or with these words in
+# another order ("session_tokens_in_cache", "user_tokens_used_for_sign_in"), has no form and stays secret.
 _MEASURE = (
-    r"(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index|offset|rate|per|ttl"
-    r"|expiry|expires|expiration)s?"
+    r"(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index|offset|rate|ttl"
+    r"|expiry|expires|expiration)s?_"
 )
-_ORDINARY_KEY_RE = re.compile(
-    r"(?:tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|_insecure"
-    r"|(?:cookie|otp|cvv)s?_?" + _MEASURE + r"|cookies?_?(?:consent|policy|banner|notice|settings|enabled))(?=_)"
+_MEASURES = r"_?" + _MEASURE + r"(?:" + _MEASURE + r")*(?:at_)?"
+_PER = r"per_(?:second|minute|min|hour|day|month|request|turn|session|run)_"
+_USAGE = (
+    r"(?:reasoning|thinking|cached?|input|output|prompt|completion|prediction|total|max|min|num|counts?|used|remaining"
+    r"|budget|billable|billed|audio|image|video|text|context)_"
 )
-# "token", "tokens" and "pin" name a secret unless their key has a form listed below; an unknown compound stays secret.
-# "token_count" measures a token, unless a word of its key says that the token grants access or holds a value.
-_TOKEN_MEASURE_RE = re.compile(r"_tokens?_?" + _MEASURE + r"(?=_)")
-_TOKEN_SECRET_WORDS = frozenset({
-    "access", "refresh", "auth", "oauth", "authentication", "authorization", "id", "csrf", "xsrf", "bearer", "api",
-    "jwt", "secret", "private", "reset", "verify", "verification", "recovery", "invite", "pat", "client", "service",
-    "device", "login", "sso", "saml", "mfa", "github", "gitlab", "slack", "npm", "webhook", "bot", "deploy", "my",
-    "value", "values", "blob", "blobs", "hash", "hashes", "string", "strings", "list", "store", "jar", "security",
-    "transaction", "payment", "signing", "admin", "one", "pin", "pins",
-})
-# "reasoning_tokens" counts text: one other word of its key is a usage word, and all are usage words or neutral ones.
-_USAGE_WORDS = frozenset({
-    "reasoning", "thinking", "cache", "cached", "input", "output", "prompt", "completion", "prediction", "total",
-    "max", "min", "num", "count", "counts", "used", "remaining", "budget", "billable", "billed", "audio", "image",
-    "video", "text", "context", "in", "out", "per",
-})
-_TOKENS_KEY_WORDS = _USAGE_WORDS | frozenset({
-    "tokens", "read", "write", "creation", "accepted", "rejected", "new", "to", "sample", "model", "estimated",
-    "average", "avg", "daily", "monthly", "second", "minute", "hour", "day", "detail", "details",
-})
+_USAGE_DETAIL = r"(?:read|write|creation|accepted|rejected|new|estimated|average|avg|daily|monthly)_"
+_COUNTED = r"(?:candidates|thoughts|content|tool_use)_"  # only before "token_count"
+# A session, a request and so on may own a counter, but only if a usage word follows ("session_input_tokens").
+_OWNER = r"(?:(?:session|turn|run|request|model|response)_(?=" + _USAGE + r"))?"
+_ORDINARY_TOKEN_RE = re.compile(
+    r"_" + _OWNER + r"(?:" + _USAGE_DETAIL + r")*" + _USAGE + r"(?:" + _USAGE_DETAIL + r"|" + _USAGE + r")*"
+    r"tokens_(?:details?_|to_sample_|remaining_|in_|out_|" + _PER + r")?"
+    r"|_" + _OWNER + r"(?:" + _USAGE_DETAIL + r"|" + _USAGE + r"|" + _COUNTED + r")*"
+    r"tokens?" + _MEASURES + r"(?:" + _PER + r")?"
+    r"|_tokens_(?:in|out|input|output|prompt|completion|reasoning|remaining|billed|cache_read|cache_write)_"
+    r"|_tokens?_" + _PER + r"|_(?:in|out)_tokens_"
+)
+_ORDINARY_COOKIE_RE = re.compile(
+    r"_(?:cookie|otp|cvv)s?" + _MEASURES
+    + r"|_(?:(?:is|has|show|hide|data|aria)_)?cookies?_?(?:(?:consent|policy|banner|notice|settings|enabled)_)+"
+)
 # "pin_to_taskbar" and "pin_tab" are the verb of a window or tab, "pin_length" measures, and "map_pins" are markers.
 _PIN_TARGET = (
     r"(?:task|taskbar|bar|top|bottom|left|right|tabs?|windows?|panels?|side|sidebar|toolbar|dock|menu|shelf|items?"
@@ -66,29 +67,18 @@ _ORDINARY_PIN_RE = re.compile(
 )
 
 
-def _counts_tokens(words: list[str]) -> bool:
-    """True when ``words``, a whole key, name an amount of text ("cache_read_tokens")."""
-    found: set[str] = set()
-    for word in words[1:] if words[0] == "session" else words:
-        if word.endswith("tokens"):  # "reasoningtokens" is judged like "reasoning_tokens"
-            found.add("tokens")
-            word = word[:-len("tokens")]
-        if word:
-            found.add(word)
-    return "tokens" in found and not found.isdisjoint(_USAGE_WORDS) and found <= _TOKENS_KEY_WORDS
-
-
 def _key_words(key: str) -> str:
-    """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), without the ordinary ones ("tokenCount")."""
+    """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), or "_" when the whole key is an ordinary one."""
     snake = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
-    rest = _ORDINARY_KEY_RE.sub("_", "_" + re.sub(r"[^a-z]+", "_", snake.lower()).strip("_") + "_")
-    if _TOKEN_SECRET_WORDS.isdisjoint(rest.split("_")):
-        rest = _TOKEN_MEASURE_RE.sub("", rest)
-    words = [w for w in rest.split("_") if w]
-    if not words or _counts_tokens(words):
+    words = [w for w in re.split(r"[^a-z]+", snake.lower()) if w]
+    whole = "_" + "_".join(words) + "_"
+    split = re.sub(r"(?<=[a-z])tokens_", "_tokens_", whole)  # "reasoningtokens" is judged like "reasoning_tokens"
+    if key.isascii() and (
+        _ORDINARY_TOKEN_RE.fullmatch(split) or _ORDINARY_COOKIE_RE.fullmatch(whole) or _ORDINARY_PIN_RE.fullmatch(whole)
+    ):
         return "_"
-    rest = "_" + "_".join(words) + "_"
-    return "_" if _ORDINARY_PIN_RE.fullmatch(rest) else rest
+    words = [w for w in words if not _ORDINARY_WORD_RE.fullmatch(w)]
+    return "_" + "_".join(words) + "_" if words else "_"
 
 
 def is_secret_marker(val: str, *, include_states: bool = False) -> bool:

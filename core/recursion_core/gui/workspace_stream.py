@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import unicodedata
+from typing import NamedTuple
 
 __all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_of"]
 
@@ -424,15 +425,62 @@ def _new_lines(lines, advance, complete, width):
     return 0
 
 
-def _fresh_lines(base_lines, lines, size, complete, ends):
-    """New records in a full tail: the first possible end of ``base_lines`` whose byte count and overlap agree."""
-    for width, end in ends:
-        fresh = _new_lines(lines, size - end, complete, width) if size > end else 0
+class _End(NamedTuple):
+    """One reading of the file: ``width`` bytes per terminator put the last record consumed at offset ``end``.
+
+    ``end`` never includes an unfinished record.
+    """
+
+    width: int
+    end: int
+    hits: int = 0        # Polls whose growth this reading explained as whole records; 2 for a whole file.
+    exact: bool = False  # One of them ended right after a record, so nothing about ``end`` is assumed.
+
+
+def _agrees(base_lines, lines, fresh) -> bool:
+    kept = len(lines) - fresh
+    return kept == 0 or (kept <= len(base_lines) and base_lines[-kept:] == lines[:kept])
+
+
+def _possible_ends(base_lines, lines, ref_bytes, ends):
+    """``ends`` less each reading whose unfinished record was already as long as that record turned out to be.
+
+    Only while ``base_lines`` held the whole file: every complete record was consumed then, so the next one is new.
+    """
+    if not ends or ref_bytes > _TAIL_BYTES or not len(base_lines) < min(len(lines), _TAIL_LINES):
+        return ends
+    # A full tail may have moved: the record is one of its lines, but not which one.
+    shown = lines if len(lines) >= _TAIL_LINES else lines[len(base_lines):][:1]
+    longest = max(len(raw.encode("utf-8", "replace")) for raw in shown)
+    return tuple(item for item in ends if ref_bytes - item.end < longest + item.width) or ends
+
+
+def _fresh_lines(base_lines, lines, size, complete, ref_bytes, ends):
+    """``(new records in a full tail, ends with this poll's evidence)``; 0 when the bytes do not tell.
+
+    LF and CRLF can both explain the same bytes: a CRLF file read as LF only seems to have a longer unfinished
+    record. The readings that explained the most polls decide. On a tie each of them must confirm new records, and
+    the fewest are taken. Whatever is not taken stays beyond ``end``, so a later poll still counts it.
+    """
+    def claim(item, start):
+        fresh = _new_lines(lines, size - start, complete, item.width) if size > start else 0
         # A partial write can have exactly the size of an old record. The overlap must agree.
-        kept = len(lines) - fresh
-        if fresh and (kept == 0 or (kept <= len(base_lines) and base_lines[-kept:] == lines[:kept])):
-            return fresh
-    return 0
+        return fresh if fresh and _agrees(base_lines, lines, fresh) else 0
+
+    lead = max(item.hits for item in ends)
+    claims, weighed = [], []
+    for item in ends:
+        fresh = claim(item, item.end)
+        exact = item.exact or fresh > 0
+        if not exact and item.hits == lead:  # nothing better is known: the unfinished record may be as long as before
+            fresh = claim(item, ref_bytes)
+        claims.append(fresh)
+        weighed.append(item._replace(hits=item.hits + (fresh > 0), exact=exact))
+    lead = max(item.hits for item in weighed)
+    leaders = [fresh for fresh, item in zip(claims, weighed) if item.hits == lead]
+    if complete:  # no unfinished record is left to explain a reading that does not add up
+        leaders = [fresh for fresh in leaders if fresh]
+    return min(leaders, default=0), tuple(weighed)
 
 
 class StreamAccumulator:
@@ -444,7 +492,7 @@ class StreamAccumulator:
         self._complete = False
         self._bytes = None       # Largest file size observed, including any unfinished record.
         self._line_bytes = None  # File size when lines were last consumed, including any unfinished record.
-        self._ends = ()          # Possible (bytes per terminator, byte offset) through the last whole line consumed.
+        self._ends = ()          # The ``_End`` readings no poll has ruled out.
         self._pending = None     # (lines, consumed, line_bytes, ends) when a poll fails mid-batch.
 
     def stale(self, output) -> bool:
@@ -462,29 +510,36 @@ class StreamAccumulator:
     def _advance_progress(lines, base_overlap, size, ref_bytes, ref_ends):
         """``(file size, possible ends of the last whole line)`` once ``lines`` are consumed.
 
-        The file size may include an unfinished record, so the end is counted from the lines themselves. Until
-        the bytes tell LF from CRLF, an end is kept for each; one past the end of the file is dropped.
+        The file size may include an unfinished record, so each end is counted from the lines themselves. A
+        reading is dropped only when its end is past the end of the file.
         """
         if ref_bytes is not None and base_overlap == len(lines):
             return ref_bytes, ref_ends
         if size is None:
             return None, ()
         whole = len(lines) < _TAIL_LINES and size <= _TAIL_BYTES  # no earlier record is cut off
-        if whole or ref_bytes is None:
-            new, ends = lines, ((1, 0), (2, 0))  # counted from the start of the file
-        elif base_overlap:
-            new, ends = lines[base_overlap:], ref_ends
-        else:  # the tail moved past every known line
-            return size, tuple(dict.fromkeys((width, size) for width, _ in ref_ends))
+        from_start = whole or ref_bytes is None
+        if not from_start and not base_overlap:  # the tail moved past every known line
+            return size, tuple(item._replace(end=size) for item in ref_ends)
+        new = lines if from_start else lines[base_overlap:]
         text = sum(len(raw.encode("utf-8", "replace")) for raw in new)
-        ends = [(width, end + text + len(new) * width) for width, end in ends]
-        ends = [(width, end) for width, end in ends if end <= size]
-        known = {width for width, _ in ref_ends}
-        ends = [item for item in ends if item[0] in known] or ends
-        exact = [item for item in ends if item[1] == size]
-        if exact or not (whole or ref_ends):
-            ends = exact  # every byte is accounted for; a tail with its start cut off has no other evidence
-        return size, tuple(ends) or ((1, size), (2, size))
+
+        def moved(items):
+            grown = [(item, (0 if from_start else item.end) + text + len(new) * item.width) for item in items]
+            return [(item, item._replace(end=end)) for item, end in grown if end <= size]
+
+        either = (_End(1, 0), _End(2, 0))
+        pairs = moved(ref_ends or either) or (moved(either) if whole else [])
+        if from_start and any(item.end == size for _, item in pairs):
+            # The file ends right after a record in one reading. In the other an unfinished record of the same length
+            # as before explains the growth just as well, and gets the same credit.
+            pairs = [(old, item._replace(hits=item.hits + 2, exact=item.exact or item.end == size))
+                     if item.end == size or (ref_bytes is not None and size - item.end == ref_bytes - old.end)
+                     else (old, item) for old, item in pairs]
+        elif from_start and not whole:
+            pairs = []  # the start of the file is cut off
+        ends = tuple(item for _, item in pairs)
+        return size, ends or (_End(1, size), _End(2, size))
 
     def ingest(self, output) -> dict:
         if self.stale(output):
@@ -502,13 +557,12 @@ class StreamAccumulator:
         base_overlap = 0
         if base_lines and lines:
             max_k = min(len(base_lines), len(lines))
+            ref_ends = _possible_ends(base_lines, lines, ref_bytes, ref_ends)
             if len(lines) >= _TAIL_LINES and ref_bytes is not None and size is not None:
-                ends = ref_ends
-                if all(end != ref_bytes for _, end in ends):  # last resort, for mixed or miscounted records
-                    ends = (*ends, (1, ref_bytes), (2, ref_bytes))
-                fresh = _fresh_lines(base_lines, lines, size, complete, ends)
-                if fresh:
-                    max_k = len(lines) - fresh
+                if size > self._bytes or (complete and not self._complete):  # the same bytes are no new evidence
+                    fresh, ref_ends = _fresh_lines(base_lines, lines, size, complete, ref_bytes, ref_ends)
+                    if fresh:
+                        max_k = len(lines) - fresh
             for k in range(max_k, 0, -1):
                 if base_lines[-k:] == lines[:k]:
                     base_overlap = k

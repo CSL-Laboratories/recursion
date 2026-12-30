@@ -1,10 +1,11 @@
 """Contracts for the plain-text sanitizer path, ASCII damage prefixes and GUI stream byte progress (CSL-238).
 
 * G2: ``sanitize`` returns an exact ``str`` of printable ASCII and LF as it is; everything else still goes
-  through ``OutputSanitizer``.
+  through ``OutputSanitizer``, which starts at the first other character.
 * G3: ``damage`` finds an ASCII prefix by string equality and counts ASCII columns by length; region merging
   keeps the first-minimum removal order.
-* N2: a poll that lands inside a record does not become the baseline for later byte progress.
+* N2: a poll that lands inside a record does not become the baseline for later byte progress, and LF and CRLF
+  both stay possible until the bytes rule one out.
 * N3: a completed Codex item leaves the live deltas, so its id can be used again.
 
 The reference implementations below always run. The tests named ``baseline`` also load the modules as they were
@@ -212,6 +213,27 @@ class SanitizeContracts(unittest.TestCase):
                 sanitize.sanitize(text)
                 self.assertEqual(len(used), i, ascii(text))
 
+    def test_the_plain_start_is_scanned_once(self) -> None:
+        real, starts = sanitize._next_marked, []
+
+        def recorded(text, start):
+            starts.append(start)
+            return real(text, start)
+
+        for size in (1, 80, 255, 256, 257, 4096, 65536):
+            for tail in ("\x00", "\x1b[0m", "\x1b[0mred", "\u00e9", "\r"):
+                text, starts[:] = "a" * size + tail, []
+                with mock.patch.object(sanitize, "_next_marked", recorded):
+                    got = sanitize.sanitize(text)
+                self.assertEqual(got, reference_sanitize(text))
+                self.assertEqual(min(starts), size)
+
+    def test_a_decoder_is_made_only_for_bytes(self) -> None:
+        s = sanitize.OutputSanitizer()
+        self.assertEqual((s.feed("a\x00") + s.flush(), s._utf8), ("a\u27e6^@\u27e7", None))
+        self.assertEqual((s.feed(b"\xc3"), s.feed("b"), s.flush()), ("", "b", "\ufffd"))
+        self.assertEqual(s.feed(b"\xc3") + s.feed(b"\xa9") + s.flush(), "\u00e9")
+
     def check(self, reference) -> None:
         cases = sanitize_cases()
         self.assertGreaterEqual(len(cases), 1000)
@@ -247,6 +269,15 @@ class DamageContracts(unittest.TestCase):
         self.assertEqual(damage._same_prefix("", ""), 0)
         # Every ASCII character is one cell, controls included, so a length is a column count.
         self.assertEqual({sanitize.cell_width(chr(o)) for o in range(0x80)}, {1})
+
+    def test_ascii_prefix_around_every_span(self) -> None:
+        for size in (15, 16, 17, 31, 32, 33, 47, 64, 65, 120, 1024):
+            line = "a" * size
+            for at in {*range(min(size, 70)), size // 2, size - 2, size - 1}:
+                for new in (line[:at] + "b" + line[at + 1:], line[:at] + "b" + line[at:], line[:at]):
+                    self.assertEqual(damage._same_prefix(line, new), at, (size, at, len(new)))
+                    self.assertEqual(damage._same_prefix(new, line), at, (size, at, len(new)))
+            self.assertEqual(damage._same_prefix(line, line + "b"), size)
 
     def test_a_combining_or_wide_character_keeps_its_cells(self) -> None:
         for old, new, want in (("abc", "abc\u0301", 2), ("ae\u0301x", "ae\u0300x", 1), ("abc", "ab\u4e2d", 2),
@@ -372,6 +403,93 @@ class StreamProgressContracts(unittest.TestCase):
         polls = ((45, 0), (58, 0), (69, 0), (69, len(record) - 1), (77, 0))
         self.assertEqual(polled(workspace_stream, record, polls), [45, 58, 69, 69, 77])
 
+    CRLF_AS_LF = ((49, 1), (78, 1), (79, 0), (80, 0), (81, 0), (82, 0))
+
+    def test_a_crlf_file_that_also_adds_up_as_lf_loses_nothing(self) -> None:
+        # 78 CRLF records and 1 byte are exactly as long as 79 LF records; 79 CRLF records as 80 LF ones.
+        record = (delta("x") + "\r\n").encode()
+        self.assertEqual(78 * len(record) + 1, 79 * (len(record) - 1))
+        self.assertEqual(polled(workspace_stream, record, self.CRLF_AS_LF), [49, 78, 79, 80, 81, 82])
+        self.assertEqual(polled(load_at(BASELINE, STREAM), record, self.CRLF_AS_LF), [49, 78, 79, 80, 81, 82])
+
+    def test_the_same_bytes_again_are_no_new_evidence(self) -> None:
+        record = (delta("x") + "\r\n").encode()
+        for times in (2, 5):
+            polls = [poll for poll in self.CRLF_AS_LF for _ in range(times)]
+            self.assertEqual(polled(workspace_stream, record, polls), [count for count, _ in polls])
+
+    def test_a_reading_with_too_long_an_unfinished_record_is_dropped(self) -> None:
+        # Read as LF, 49 CRLF records and 32 bytes leave 81 bytes of a record that turns out to have 79.
+        x, y = (delta("x") + "\r\n").encode(), (delta("Y" * 300) + "\r\n").encode()
+        acc = workspace_stream.StreamAccumulator()
+        got = [acc.ingest(tail_of(data, True))["lines"]
+               for data in (x * 49 + x[:32], x * 50 + y[:1], x * 50 + y[:108], x * 50 + y)]
+        self.assertEqual(got, [49, 50, 50, 51])
+
+    def test_lf_with_a_steady_unfinished_record_is_not_reread_as_crlf(self) -> None:
+        # 17 LF records and 17 bytes are exactly as long as 17 CRLF records.
+        record = (delta("x") + "\n").encode()
+        for polls in (((11, 17), (17, 17), (54, 17), (98, 17)), ((11, 17), (12, 17), (17, 17), (54, 17), (90, 0))):
+            self.assertEqual(polled(workspace_stream, record, polls), [count for count, _ in polls])
+
+    def test_completion_settles_an_open_terminator(self) -> None:
+        for record in self.records():
+            for polls in (self.CRLF_AS_LF[:1], self.CRLF_AS_LF[:2], ((49, 49), (78, 0))):
+                acc = workspace_stream.StreamAccumulator()
+                for count, part in polls:
+                    acc.ingest(tail_of(record * count + record[:part], True))
+                got = acc.ingest(tail_of(record * 90, False))
+                self.assertEqual((got["lines"], got["text"]), (90, "x" * 90), (record[-2:], polls))
+
+    def test_lf_that_first_adds_up_as_crlf_is_recovered(self) -> None:
+        # 49 LF records and 49 bytes of the next one are exactly as long as 49 CRLF records.
+        record = (delta("x") + "\n").encode()
+        self.assertEqual(polled(workspace_stream, record, ((49, 49), (55, 0), (60, 0), (65, 0), (110, 0)))[3:], [65, 110])
+
+    def test_an_unfinished_record_is_not_counted_as_an_old_one(self) -> None:
+        x, y = (delta("x") + "\n").encode(), (delta("Y" * 100) + "\n").encode()
+        polls = (x * 49, x * 50 + y[:1], x * 50 + y[:81], x * 50 + y)
+        for module in (workspace_stream, load_at(BASELINE, STREAM)):
+            acc = module.StreamAccumulator()
+            got = [acc.ingest(tail_of(data, True)) for data in polls]
+            self.assertEqual([snapshot["lines"] for snapshot in got], [49, 50, 50, 51])
+            self.assertEqual(got[-1]["text"], "x" * 50 + "Y" * 100)
+
+    def test_no_growth_of_an_unfinished_record_replays_after_a_proven_end(self) -> None:
+        for x in self.records():
+            y = (delta("Y" * 300)).encode() + x[len(x.rstrip(b"\r\n")):]
+            for first in range(1, len(x), 7):
+                for second in range(first, len(y)):
+                    if second % len(x) == 0:
+                        continue  # as long as whole x records: no poll can tell the two apart yet
+                    acc = workspace_stream.StreamAccumulator()
+                    got = [acc.ingest(tail_of(data, True))["lines"]
+                           for data in (x * 49, x * 50 + y[:first], x * 50 + y[:second])]
+                    self.assertEqual(got, [49, 50, 50], (x[-2:], first, second))
+
+    def test_never_worse_than_baseline_on_random_polls(self) -> None:
+        base, rng, better = load_at(BASELINE, STREAM), random.Random(507), 0
+        for case in range(400):
+            ending, size, chunks = rng.choice(("\n", "\r\n")), rng.randrange(1, 40), []
+            while len(chunks) < 150:
+                chunks += ["x" * size] * rng.randrange(1, 160) + ["Y" * rng.randrange(1, 200)]
+            records = [(delta(chunk) + ending).encode() for chunk in chunks]
+            fixed, polls, count = rng.choice((None, 0, 1, 7)), [], 0
+            while count < len(records):
+                count = min(len(records), count + rng.randrange(1, 46))
+                limit = len(records[count]) if count < len(records) else 1
+                part = min(limit - 1, rng.choice((0, 0, 1, rng.randrange(limit))) if fixed is None else fixed)
+                polls.append((count, b"".join(records[:count]) + (records[count][:part] if part else b"")))
+            right = []
+            for module in (base, workspace_stream):
+                acc = module.StreamAccumulator()
+                seen = [acc.ingest(tail_of(data, True)) for _, data in polls]
+                right.append(all(got["lines"] == count and got["text"] == "".join(chunks[:count])
+                                 for got, (count, _) in zip(seen, polls)))
+            self.assertGreaterEqual(right[1], right[0], case)
+            better += right[1] > right[0]
+        self.assertGreater(better, 40)
+
     def test_new_records_and_an_unterminated_last_one_at_completion(self) -> None:
         for record in self.records():
             acc = workspace_stream.StreamAccumulator()
@@ -468,6 +586,24 @@ class Benchmarks(unittest.TestCase):
             print(f"BENCH sanitize {name}: traced peak {old_peak} B -> {new_peak} B", file=sys.stderr)
             self.assertGreater(gain, 1.0)
             self.assertLess(new_peak, old_peak)
+
+    def test_sanitize_with_a_marked_character(self) -> None:
+        base = load_at(BASELINE, SANITIZE).sanitize
+        for name, text, loops in (("trailing_nul_64k", "a" * 65536 + "\x00", 40), ("csi_reset", "\x1b[0m", 3000),
+                                  ("trailing_csi_4k", "a" * 4096 + "\x1b[0m", 400), ("nul", "\x00", 3000),
+                                  ("trailing_csi_80", "a" * 80 + "\x1b[0m", 3000)):
+            gain = self.report("sanitize " + name, lambda: base(text), lambda: sanitize.sanitize(text), loops)
+            self.assertGreaterEqual(gain, 1.0, name)
+
+    def test_long_ascii_rows(self) -> None:
+        base, width = load_at(BASELINE, DAMAGE), 1024
+        before = [("A" * width, None)] * 40
+        for at in (*range(18), 31, 33, width // 2, width - 1):
+            after = [("A" * at + "B" + "A" * (width - at - 1), None)] * 40
+            gain = self.report(f"plan col_{at}_of_{width}", lambda: base.plan(before, after, width, 40),
+                               lambda: damage.plan(before, after, width, 40), 20 if at < 40 else 3)
+            if at:  # at column 0 neither version compares more than one character
+                self.assertGreaterEqual(gain, 7.0 if at >= width // 2 else 1.0, at)
 
     def test_incremental_plan(self) -> None:
         base = load_at(BASELINE, DAMAGE)

@@ -26,6 +26,7 @@ from recursion_core.tui.sanitize import cell_width
 from recursion_core.tui.view import Row, _row, has_uncertain_width
 
 MAX_REGIONS = 8
+_SPAN = 16  # characters of a row compared one by one; a longer shared start is compared as whole strings
 CHROME, TRANSCRIPT, PINS, OVERLAYS = "chrome", "transcript", "pins", "overlays"
 PAINTERS = (CHROME, TRANSCRIPT, PINS, OVERLAYS)  # the order commands are painted in
 _PIN_STYLES = frozenset({"REFUSED", "UNAVAILABLE", "UNCERTAIN", "STALE", "UNRECONCILED", "error"})
@@ -101,17 +102,23 @@ def _same_prefix(old: str, new: str) -> int:
 
     k, n = 0, min(len(old), len(new))
     if type(old) is str and type(new) is str and old.isascii() and new.isascii():
-        # No ASCII character is combining, so the first mismatch is the answer; string equality finds it.
-        if n and old[0] != new[0]:
-            return 0
-        if old[:n] == new[:n]:
-            return n
-        while n - k > 1:  # the first mismatch is in [k, n)
-            mid = (k + n) // 2
-            if old[k:mid] == new[k:mid]:
-                k = mid
-            else:
-                n = mid
+        # No ASCII character is combining, so the first mismatch is the answer. String equality skips a long shared
+        # start in spans that double, so a mismatch near the start never copies more than a few characters.
+        if n > _SPAN and old[:_SPAN] == new[:_SPAN]:
+            k, end = _SPAN, 2 * _SPAN
+            while old[k:end] == new[k:end]:
+                if end >= n:
+                    return n
+                k, end = end, 2 * end
+            n = min(n, end)
+            while n - k > 4:  # the first mismatch is in [k, n]; it is n only where the shorter string ends
+                mid = (k + n) // 2
+                if old[k:mid] == new[k:mid]:
+                    k = mid
+                else:
+                    n = mid
+        while k < n and old[k] == new[k]:
+            k += 1
         return k
     while k < n and old[k] == new[k]:
         k += 1

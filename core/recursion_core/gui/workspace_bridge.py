@@ -16,13 +16,13 @@ import threading
 import time
 from collections import OrderedDict, deque
 
-from ..approvals import effect_card, principal_registry
-from ..fleet.blackboard import BlackboardError
-from ..routes.engines import MATURITY, ROUTED
-from . import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
-from .client import ControlError
-from .workspace_stream import StreamAccumulator, usage_of
-from .workspace_widgets import WorkspaceWidgets, extract_documents
+from recursion_core.approvals import effect_card, principal_registry
+from recursion_core.fleet.blackboard import BlackboardError
+from recursion_core.gui import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
+from recursion_core.gui.client import ControlError
+from recursion_core.gui.workspace_stream import StreamAccumulator, usage_of
+from recursion_core.gui.workspace_widgets import WorkspaceWidgets, extract_documents
+from recursion_core.routes.engines import MATURITY, ROUTED
 
 __all__ = ["ENGINE_META", "SCHEMA", "BadInput", "WorkspaceBridge"]
 
@@ -474,7 +474,7 @@ class WorkspaceBridge:
         awaiting_result = (state in ("ended", "unknown") and type(run.get("result")) is not dict
                            and "result_publish_failed" not in (run.get("detail"), observed.get("detail"))
                            and observed.get("state") not in ("lost_reboot", "failed", "start_failed"))
-        if state in LIVE_STATES or state == "started":
+        if state in LIVE_STATES or state in ("started", "start_unconfirmed"):
             entry.pop("result_polls_left", None)
         elif awaiting_result:
             # A list refresh neither spends retries nor reopens a completed wait.
@@ -504,7 +504,7 @@ class WorkspaceBridge:
         return rows
 
     def _bridged_view(self, session) -> dict:
-        turns = [dict(t) for t in session["turns"]]
+        turns = [{k: v for k, v in t.items() if k != "_from_result"} for t in session["turns"]]
         live = False
         with self._lock:
             for turn in turns:
@@ -619,9 +619,7 @@ class WorkspaceBridge:
                     kept["turns"].remove(turn)
             raise
         with self._lock:
-            turn["run_id"] = started["run_id"]
-            turn["context_turns"] = context
-            turn["state"] = started["code"]
+            turn.update(run_id=started["run_id"], context_turns=context, state=started["code"])
             if session_id in self._sessions:
                 self._sessions.move_to_end(session_id)
             turn_copy = dict(turn)
@@ -692,7 +690,8 @@ class WorkspaceBridge:
         streamed = self._ingest_stream(run_id, run.get("output"))
         result = run.get("result") if type(run.get("result")) is dict else None
         text, widgets = self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
-        if not text:
+        from_result = bool(text)
+        if not from_result:
             if widgets:
                 text, _ = extract_documents(streamed["text"])
             else:
@@ -702,7 +701,7 @@ class WorkspaceBridge:
         state, live = self._note_run(run_id, run, poll=True,
                                      engine=run.get("engine") if type(run.get("engine")) is str else None)
         if not live and text:
-            self._keep_answer(run_id, text)
+            self._keep_answer(run_id, text, from_result=from_result)
         trace = {k: v for k, v in run.items() if k != "output"}
         if result is not None:
             trace["result"] = {k: v for k, v in result.items() if k != "text"}
@@ -713,12 +712,13 @@ class WorkspaceBridge:
                 "observed": observed.get("state"), "stream_lines": streamed["lines"],
                 "trace": _bounded(trace), "lineage": self._lineage_of(run_id)}
 
-    def _keep_answer(self, run_id, text) -> None:
+    def _keep_answer(self, run_id, text, *, from_result) -> None:
         with self._lock:
             for session in self._sessions.values():
                 for turn in session["turns"]:
                     if turn.get("run_id") == run_id:
-                        turn["answer"] = text[:MAX_ANSWER_KEPT]
+                        if from_result or not turn.get("_from_result"):
+                            turn.update(answer=text[:MAX_ANSWER_KEPT], _from_result=from_result)
                         return
 
     def _lineage_of(self, run_id) -> dict:

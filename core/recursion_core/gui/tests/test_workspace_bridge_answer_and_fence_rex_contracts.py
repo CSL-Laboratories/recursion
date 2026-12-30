@@ -5,8 +5,10 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from recursion_core.gui.surface_ir import MAX_WIRE_BYTES
@@ -23,7 +25,8 @@ COMPLETE = "COMPLETE ANSWER"
 class AnswerHistoryTests(unittest.TestCase):
     def setUp(self):
         self.daemon = FakeDaemon()
-        self.bridge = WorkspaceBridge(SimpleNamespace(control=self.daemon.call))
+        self.client = SimpleNamespace(control=self.daemon.call)
+        self.bridge = WorkspaceBridge(self.client)
         started = self.bridge.session_start({"engine": "codex", "prompt": "First question"})
         self.session = {"session_id": started["session"]["session_id"]}
         self.run_id = started["run_id"]
@@ -92,6 +95,20 @@ class AnswerHistoryTests(unittest.TestCase):
         self.check_missing_result("ended")
         self.check_final_answer()
 
+    def test_unconfirmed_start_without_run_gets_three_exit_retries(self):
+        def control(method, params):
+            reply = self.daemon.call(method, params)
+            if method == "run.start":
+                return {"code": "start_unconfirmed", "run_id": reply["run_id"]}
+            return reply
+
+        self.client.control = control
+        started = self.bridge.run_start({"engine": "codex", "prompt": "Try"})
+        run_id = started["run_id"]
+        self.daemon.runs[run_id]["state"] = "ended"
+        polls = [self.bridge.run_status({"run_id": run_id})["live"] for _ in range(4)]
+        self.assertEqual(polls, [True, True, True, False])
+
     def test_unknown_without_result_expires(self):
         self.check_missing_result("unknown")
 
@@ -134,6 +151,48 @@ class AnswerHistoryTests(unittest.TestCase):
         self.assertFalse(self.poll()["live"])
         self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
         self.check_final_answer()
+
+    def test_unreadable_result_preserves_complete_answer(self):
+        public_fields = set(self.history()["turns"][0])
+        self.daemon.finish(self.run_id, COMPLETE)
+        self.poll()
+        self.daemon.results.pop(self.run_id)
+        self.assertEqual(self.poll()["text"], PARTIAL)
+        turn = self.history()["turns"][0]
+        self.assertEqual(set(turn), public_fields)
+        self.assertEqual(turn["answer"], COMPLETE)
+
+    def test_stale_poll_finishes_after_complete_answer(self):
+        captured, release = threading.Event(), threading.Event()
+        self.run["state"] = "ended"
+
+        def control(method, params):
+            reply = self.daemon.call(method, params)
+            if method == "run.status" and "result" not in reply["run"]:
+                captured.set()
+                self.assertTrue(release.wait(5))
+            return reply
+
+        self.client.control = control
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stale = pool.submit(self.poll)
+            try:
+                self.assertTrue(captured.wait(5))
+                self.daemon.finish(self.run_id, COMPLETE)
+                self.poll()
+                self.assertEqual(self.history()["turns"][0]["answer"], COMPLETE)
+            finally:
+                release.set()
+            self.assertEqual(stale.result(timeout=5)["text"], PARTIAL)
+        self.assertEqual(self.history()["turns"][0]["answer"], COMPLETE)
+
+    def test_stream_fallback_for_empty_result_can_still_refresh(self):
+        self.run.update(state="ended", result={"text": ""})
+        self.poll()
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL)
+        self.run["output"]["lines"].append(json.dumps({"type": "text", "text": "more"}))
+        self.poll()
+        self.assertEqual(self.history()["turns"][0]["answer"], PARTIAL + "\n\nmore")
 
     def test_stopped_stream_and_bounded_result_refresh(self):
         self.run["state"] = "stopped"

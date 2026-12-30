@@ -1,28 +1,10 @@
-"""The workspace's live bridge over the GUI's ``ControlClient``: engines, sessions, runs, widgets, Stop.
+"""Workspace bridge over the GUI's ControlClient. Supervisory views stay local.
 
-Engine, session and run operations go through the client, as the operator page's do: the route inventory
-(``client.routes``), the page methods (``client.control``, seam S11: ``session.*`` and ``run.*``)
-and the run Stop (``client.stop_run``). Answers come back as the control API gave them, with the
-workspace's own reading beside them, never in their place. Supervisory views stay local to the bridge.
-
-Engines. The nine routed engines of the catalogue (``routes.engines.ROUTED``) are always listed. An
-engine with a route in the daemon's inventory carries that route; one without is listed from the
-catalogue and labelled so (``source: "catalogue"``, not configured). Nothing is invented: a start
-on an unconfigured engine is sent and the daemon's own refusal is shown.
-
-Sessions. When the daemon answers ``session.*`` (a sessions lane is composed), the workspace shows
-its sessions as they are. When it answers ``method_unknown`` or ``unsupported``, or the page path is
-not attached, the workspace BRIDGES: it keeps a bounded session record of its own (``mode:
-"bridged"``) and runs each turn as one ``run.start``, with the earlier turns of that session given
-to the engine as context in the prompt. The record lists every turn with its run id, so the state
-stays visible and every turn can be read (``run.status``) and stopped like any run.
-
-Subagents. A subagent is a run started for a parent run, usually on another engine family. The
-lineage (parent -> children, with each run's last seen state) is kept beside the runs.
-
-Stop goes only through ``client.stop_run`` and shows the state the control API reported: a Stop
-that is ``pending`` reads pending. Threads: one lock guards the bridge's records; no call to the
-client is made while it is held.
+List all routed engines, labelling missing routes as catalogue entries. Show the daemon's
+own start refusals and Stop states. Stop goes only through client.stop_run.
+When session.* is unsupported, keep bounded local sessions and start one run per turn
+with earlier turns in the prompt. Track subagents by parent run and last seen state.
+One lock guards the bridge's records. Never call the client while holding it.
 """
 
 from __future__ import annotations
@@ -34,13 +16,13 @@ import threading
 import time
 from collections import OrderedDict, deque
 
-from ..approvals import effect_card, principal_registry
-from ..fleet.blackboard import BlackboardError
-from ..routes.engines import MATURITY, ROUTED
-from . import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
-from .client import ControlError
-from .workspace_stream import StreamAccumulator, usage_of
-from .workspace_widgets import WorkspaceWidgets, extract_documents
+from recursion_core.approvals import effect_card, principal_registry
+from recursion_core.fleet.blackboard import BlackboardError
+from recursion_core.gui import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
+from recursion_core.gui.client import ControlError
+from recursion_core.gui.workspace_stream import StreamAccumulator, usage_of
+from recursion_core.gui.workspace_widgets import WorkspaceWidgets, extract_documents
+from recursion_core.routes.engines import MATURITY, ROUTED
 
 __all__ = ["ENGINE_META", "SCHEMA", "BadInput", "WorkspaceBridge"]
 
@@ -54,6 +36,7 @@ ENGINE_META = {
     "hermes": ("Hermes", "nous", "Nous"),
 }
 LIVE_STATES = frozenset({"starting", "running", "stop_pending", "pending"})
+RESULT_GRACE_POLLS = 3
 UNSUPPORTED = frozenset({"method_unknown", "unsupported"})
 MAX_PROMPT = 32768
 MAX_CONTEXT = 98304
@@ -483,7 +466,25 @@ class WorkspaceBridge:
         return {"live": live, "detail": detail, "engines": rows}
 
     # -- records -----------------------------------------------------------------------------
-    def _note_run(self, run_id, **fields) -> None:
+    @staticmethod
+    def _record_state(entry, run, *, poll=False) -> tuple[str, bool]:
+        state = entry["state"] = run.get("state") if type(run.get("state")) is str else "unknown"
+        observed = run.get("observed") if type(run.get("observed")) is dict else {}
+        # Exit can precede result.json. Allow the first status read plus three retries.
+        awaiting_result = (state in ("ended", "unknown") and type(run.get("result")) is not dict
+                           and "result_publish_failed" not in (run.get("detail"), observed.get("detail"))
+                           and observed.get("state") not in ("lost_reboot", "failed", "start_failed"))
+        if state in LIVE_STATES or state in ("started", "start_unconfirmed"):
+            entry.pop("result_polls_left", None)
+        elif awaiting_result:
+            # A list refresh neither spends retries nor reopens a completed wait.
+            remaining = entry.get("result_polls_left", RESULT_GRACE_POLLS + 1)
+            entry["result_polls_left"] = remaining - 1 if poll and remaining else remaining
+        else:
+            entry["result_polls_left"] = 0
+        return state, state in LIVE_STATES or bool(entry.get("result_polls_left"))
+
+    def _note_run(self, run_id, run, *, poll=False, **fields) -> tuple[str, bool]:
         with self._lock:
             entry = self._runs.setdefault(run_id, {"run_id": run_id, "parent_run_id": None, "role": "run",
                                                    "session_id": None, "engine": None, "state": None,
@@ -492,21 +493,25 @@ class WorkspaceBridge:
             self._runs.move_to_end(run_id)
             while len(self._runs) > MAX_RUNS:
                 self._runs.popitem(last=False)
+            return self._record_state(entry, run, poll=poll)
 
     def lineage(self) -> list:
         with self._lock:
             rows = [dict(r) for r in self._runs.values()]
         for row in rows:
+            row.pop("result_polls_left", None)
             row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
         return rows
 
     def _bridged_view(self, session) -> dict:
-        turns = [dict(t) for t in session["turns"]]
+        turns = [{k: v for k, v in t.items() if k != "_from_result"} for t in session["turns"]]
+        live = False
         with self._lock:
             for turn in turns:
-                seen = self._runs.get(turn.get("run_id") or "")
-                turn["state"] = seen.get("state") if seen else turn.get("state")
-        live = any(t.get("state") in LIVE_STATES for t in turns)
+                seen = self._runs.get(turn.get("run_id") or "", turn)
+                turn["state"] = seen.get("state")
+                if turn["state"] in LIVE_STATES or seen.get("result_polls_left"):
+                    live = True
         return {**{k: v for k, v in session.items() if k not in ("turns", "_turn_seq")}, "turns": turns,
                 "state": "live" if live else "idle"}
 
@@ -534,7 +539,7 @@ class WorkspaceBridge:
             if type(run) is dict and type(run.get("run_id")) is str:
                 with self._lock:
                     if run["run_id"] in self._runs:
-                        self._runs[run["run_id"]]["state"] = run.get("state")
+                        self._record_state(self._runs[run["run_id"]], run)
         return {"code": answer.get("code"), "detail": answer.get("detail"),
                 "runs": [_bounded(r, 4096) for r in runs if type(r) is dict]}
 
@@ -552,9 +557,9 @@ class WorkspaceBridge:
                                              "client_key": key})
         run_id = _run_id_of(answer)
         if run_id is not None:
-            state = answer.get("run", {}).get("state") if type(answer.get("run")) is dict else None
-            self._note_run(run_id, engine=engine, session_id=session_id, parent_run_id=parent, role=role,
-                           title=_first_line(title), state=state or answer.get("code"))
+            run = answer.get("run") if type(answer.get("run")) is dict else {}
+            self._note_run(run_id, run if run.get("state") else {"state": answer.get("code")}, engine=engine,
+                           session_id=session_id, parent_run_id=parent, role=role, title=_first_line(title))
         return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id,
                 "answer": _bounded(answer, 8192)}
 
@@ -614,9 +619,7 @@ class WorkspaceBridge:
                     kept["turns"].remove(turn)
             raise
         with self._lock:
-            turn["run_id"] = started["run_id"]
-            turn["context_turns"] = context
-            turn["state"] = started["code"]
+            turn.update(run_id=started["run_id"], context_turns=context, state=started["code"])
             if session_id in self._sessions:
                 self._sessions.move_to_end(session_id)
             turn_copy = dict(turn)
@@ -686,38 +689,36 @@ class WorkspaceBridge:
             return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
         streamed = self._ingest_stream(run_id, run.get("output"))
         result = run.get("result") if type(run.get("result")) is dict else None
-        text, widgets = (
-            self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
-            if result else ("", [])
-        )
-        if not text:
+        text, widgets = self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
+        from_result = bool(text)
+        if not from_result:
             if widgets:
                 text, _ = extract_documents(streamed["text"])
             else:
                 text, widgets = self._widgets.widgets_for(
                     {"text": streamed["text"]}, params.get("viewport"), session_id=run_id,
                 )
-        state = run.get("state") if type(run.get("state")) is str else "unknown"
-        done = state not in LIVE_STATES
-        self._note_run(run_id, state=state, engine=run.get("engine") if type(run.get("engine")) is str else None)
-        if done and text:
-            self._keep_answer(run_id, text)
+        state, live = self._note_run(run_id, run, poll=True,
+                                     engine=run.get("engine") if type(run.get("engine")) is str else None)
+        if not live and text:
+            self._keep_answer(run_id, text, from_result=from_result)
         trace = {k: v for k, v in run.items() if k != "output"}
         if result is not None:
             trace["result"] = {k: v for k, v in result.items() if k != "text"}
         observed = run.get("observed") if type(run.get("observed")) is dict else {}
-        return {"code": "ok", "run_id": run_id, "state": state, "live": not done, "text": text,
+        return {"code": "ok", "run_id": run_id, "state": state, "live": live, "text": text,
                 "tools": streamed["tools"], "widgets": widgets, "usage": usage_of(result, streamed),
                 "result": None if result is None else {k: result.get(k) for k in ("status", "code", "detail")},
                 "observed": observed.get("state"), "stream_lines": streamed["lines"],
                 "trace": _bounded(trace), "lineage": self._lineage_of(run_id)}
 
-    def _keep_answer(self, run_id, text) -> None:
+    def _keep_answer(self, run_id, text, *, from_result) -> None:
         with self._lock:
             for session in self._sessions.values():
                 for turn in session["turns"]:
-                    if turn.get("run_id") == run_id and turn.get("answer") is None:
-                        turn["answer"] = text[:MAX_ANSWER_KEPT]
+                    if turn.get("run_id") == run_id:
+                        if from_result or not turn.get("_from_result"):
+                            turn.update(answer=text[:MAX_ANSWER_KEPT], _from_result=from_result)
                         return
 
     def _lineage_of(self, run_id) -> dict:
@@ -740,7 +741,7 @@ class WorkspaceBridge:
                     "note": "The control API did not answer; check the run before assuming it stopped."}
         state = data.get("state") if type(data.get("state")) is str else None
         if state is not None:
-            self._note_run(run_id, state=state)
+            self._note_run(run_id, data)
         self._stop_surface_for_run(run_id)
         return {"code": data.get("code") if type(data.get("code")) is str else "not reported", "sent": True,
                 "state": state or "not reported", "run_id": run_id, "answer": _bounded(data, 8192)}

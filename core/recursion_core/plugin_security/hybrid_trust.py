@@ -36,6 +36,7 @@ from hashlib import sha256, sha512, shake_128, shake_256
 from hmac import compare_digest
 
 from . import signing
+from ._merkle_batch import _check_index, _check_leaves, _leaf_hash, _node_hash, inclusion_proofs_batch
 from .canonical import MAX_INT
 from .canonical import canonical as _canonical
 from .canonical import parse as _parse
@@ -45,8 +46,8 @@ __all__ = [
     "ALGORITHM", "CRYPTOGRAPHY", "MLDSA65_PUBLIC_BYTES", "MLDSA65_SIGNATURE_BYTES", "PROFILE", "PURPOSES",
     "REFERENCE", "Admission", "CryptographyBackend", "HybridKey", "ReferenceBackend", "TrustDomain",
     "TrustPolicy", "consistency_proof", "decode", "ed25519_verify", "encode", "hybrid_envelope",
-    "inclusion_proof", "log_leaf", "merkle_root", "mldsa65_verify", "parse_timestamp", "signing_input",
-    "verify_consistency", "verify_hybrid", "verify_inclusion",
+    "inclusion_proof", "inclusion_proofs_batch", "log_leaf", "merkle_root", "mldsa65_verify",
+    "parse_timestamp", "signing_input", "verify_consistency", "verify_hybrid", "verify_inclusion",
 ]
 
 PROFILE = "csl-cj/v0"
@@ -530,11 +531,11 @@ class CryptographyBackend:
 
 REFERENCE = ReferenceBackend()
 CRYPTOGRAPHY = CryptographyBackend()
-_BACKEND_TYPES = (ReferenceBackend, CryptographyBackend)
 
 
 def _check_backend(backend: object) -> None:
-    if type(backend) not in _BACKEND_TYPES:
+    kind = type(backend)  # compared by identity: a containment test would ask the metaclass ``__eq__``
+    if kind is not ReferenceBackend and kind is not CryptographyBackend:
         raise Refused("hybrid_backend_refused")
 
 
@@ -564,22 +565,8 @@ def verify_hybrid(key: HybridKey, purpose: str, payload: bytes, envelope: bytes,
 _MAX_SIZE = MAX_INT
 
 
-def _leaf_hash(data: bytes) -> bytes:
-    return sha256(b"\x00" + data).digest()
-
-
-def _node_hash(left: bytes, right: bytes) -> bytes:
-    return sha256(b"\x01" + left + right).digest()
-
-
 def _is_digest(value: object) -> bool:
     return type(value) is bytes and len(value) == 32
-
-
-def _check_leaves(leaves: object) -> tuple:
-    if type(leaves) is not tuple or any(type(item) is not bytes for item in leaves):
-        raise Refused("merkle_input_invalid")
-    return leaves
 
 
 def _split(start: int, stop: int) -> int:
@@ -603,8 +590,7 @@ def merkle_root(leaves: tuple) -> bytes:
 def inclusion_proof(leaves: tuple, index: int) -> tuple[bytes, ...]:
     """PATH(m, D[n]) in leaf-to-root order."""
     _check_leaves(leaves)
-    if type(index) is not int or not 0 <= index < len(leaves):
-        raise Refused("merkle_input_invalid", "index")
+    _check_index(index, len(leaves))
     start, stop = 0, len(leaves)
     path = []
     while stop - start > 1:

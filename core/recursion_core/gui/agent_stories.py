@@ -609,6 +609,13 @@ class QuietWindowScheduler(PlaneBSource):
             return self._show(item, now_s, available)
         if banner.get("blocking") or banner.get("needs_you") or banner.get("ring_state") == "needs_you":
             item["state"] = "HEADER_COUNT"
+            # A repeat updates its own entry in place, so it never evicts another pending decision.
+            ident = banner_identity(item)
+            for index, held in enumerate(self.header_needs_you):
+                if banner_identity(held) == ident:
+                    item["count"] = held["count"] + 1
+                    self.header_needs_you[index] = item
+                    return deepcopy(item)
             self.header_needs_you.append(item)
             del self.header_needs_you[:-256]
             return deepcopy(item)

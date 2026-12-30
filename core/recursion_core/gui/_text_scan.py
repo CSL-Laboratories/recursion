@@ -8,7 +8,7 @@ _LITERAL = r"\x20-\x5b\x5d-\x7e"  # Backslash introduces a reversible escape.
 PRINTABLE_ASCII = re.compile(f"[{_PRINTABLE}]*")
 CLEAN_ASCII = re.compile(f"[{_LITERAL}]*")
 _NON_PRINTABLE_ASCII = re.compile(f"[^{_PRINTABLE}]")
-_ESCAPE = re.compile(f"[^{_LITERAL}]")
+_ESCAPE_RUN = re.compile(f"[^{_LITERAL}]+")
 
 
 def all_displayable(text: str, displayable) -> bool:
@@ -21,19 +21,40 @@ def all_displayable(text: str, displayable) -> bool:
     return True
 
 
+def _unicode_escape(ch):
+    cp = ord(ch)
+    return ("\\u%04x" if cp <= 0xFFFF else "\\U%08x") % cp
+
+
 def escape_char(ch, ascii_only, displayable):
     if ch == "\\":
         return "\\\\"
     if not displayable(ch) or (ascii_only and ord(ch) > 0x7E):
-        return ("\\u%04x" if ord(ch) <= 0xFFFF else "\\U%08x") % ord(ch)
+        return _unicode_escape(ch)
     return ch
 
 
 def escape_sparse(text: str, ascii_only: bool, displayable) -> str:
     # A single replace also handles long runs of backslashes in printable ASCII.
-    if text.isascii() and PRINTABLE_ASCII.fullmatch(text):
+    if text.isascii() and text.isprintable():
         return text.replace("\\", "\\\\")
-    return _ESCAPE.sub(lambda m: escape_char(m[0], ascii_only, displayable), text)
+
+    # One callback per run, with replacements shared only within this scan.
+    replacements = {"\\": "\\\\"}
+
+    def replace_run(match):
+        out = []
+        for ch in match[0]:
+            replacement = replacements.get(ch)
+            if replacement is None:
+                # Apart from backslash, every match needs escaping in ASCII mode.
+                replacement = _unicode_escape(ch) if ascii_only else escape_char(ch, False, displayable)
+                if len(replacements) < 1024:  # Bound storage even for unadmitted text.
+                    replacements[ch] = replacement
+            out.append(replacement)
+        return "".join(out)
+
+    return _ESCAPE_RUN.sub(replace_run, text)
 
 
 def escape_iterable(text, ascii_only, displayable) -> str:

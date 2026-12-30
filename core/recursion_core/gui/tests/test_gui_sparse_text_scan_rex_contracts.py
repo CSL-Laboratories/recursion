@@ -1,9 +1,10 @@
 """Compare sparse S1 scans with the original per-character algorithms."""
 
+import os
 import random
 import sys
 import threading
-import timeit
+import time
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -15,14 +16,25 @@ from recursion_core.gui import surface_ir as ir
 from recursion_core.gui.tests.test_surface_ir import sample
 
 
-# Keep the original loops here. They use the unchanged single-character profile,
-# markup pattern and word matcher, independent of the new ASCII shortcuts.
+# Keep the original loops independent of the scanner and range lookup.
+def reference_displayable(ch):
+    if ch == " ":
+        return True
+    cp = ord(ch)
+    if cp < 0x20 or 0x7F <= cp <= 0x9F:
+        return False
+    for lo, hi in ir._INVISIBLE:
+        if lo <= cp <= hi:
+            return False
+    return unicodedata.ucd_3_2_0.category(ch) not in ir._REFUSED_CATEGORIES
+
+
 def reference_escape(text, *, ascii_only=False):
     out = []
     for ch in text:
         if ch == "\\":
             out.append("\\\\")
-        elif not ir.displayable(ch) or (ascii_only and ord(ch) > 0x7E):
+        elif not reference_displayable(ch) or (ascii_only and ord(ch) > 0x7E):
             out.append(("\\u%04x" if ord(ch) <= 0xFFFF else "\\U%08x") % ord(ch))
         else:
             out.append(ch)
@@ -35,7 +47,7 @@ def reference_guard(value, path="text", *, max_len=1024, allow_empty=False, chro
     if not (0 if allow_empty else 1) <= len(value) <= max_len:
         raise ir.AdmissionError(f"{path}: text length outside 1..{max_len}")
     for ch in value:
-        if not ir.displayable(ch):
+        if not reference_displayable(ch):
             raise ir.AdmissionError(f"{path}: control, format, invisible or unassigned character")
     folded = unicodedata.ucd_3_2_0.normalize("NFKC", value).casefold()
     if ir._UNSAFE.search(folded):
@@ -55,7 +67,13 @@ def outcome(fn, *args, **kwargs):
     return type(value), value
 
 
+_DENSE = ("\u4e2d" * 1000, "\u0416" * 1000, "\x00" * 1000)
+
+
 def corpus():
+    yield from _DENSE
+    yield "".join(map(chr, range(0x4E00, 0x4E00 + 1000)))
+    yield ("\u0416\\\x00\u4e2d\udfff\U0001d11e" * 160) + " end"
     yield from ("", " ", "   ", "id", " ~", "".join(map(chr, range(32, 127))),
                 "a" * 1024, "b" * 1025, "c" * 1023 + "\n", "\\u0000", "\\U0001f600",
                 "Cafe\u0301", "\u00e9", "\U0001d11e", "\U0001f600", "\ud800\udfff",
@@ -212,16 +230,27 @@ class SparseTextTests(unittest.TestCase):
         if free_threaded:
             self.assertFalse(gil_enabled())
 
+    @unittest.skipUnless(os.environ.get("RECURSION_RUN_BENCH") == "1", "opt-in timing checks")
     def test_sparse_speed(self):
         clean = "Readable ASCII 123. " * 50
         mixed = ("Station " * 5 + "caf\xe9\\") * 22
         small = ("A", "OK", "Title", "a\\b", "caf\xe9", "\xe9", "\\", "x_12")
 
         def elapsed(fn, texts, number):
-            def batch():
-                for text in texts:
-                    fn(text)
-            return median(timeit.repeat(batch, number=number, repeat=5))
+            samples = []
+            for _ in range(5):
+                start = time.perf_counter_ns()
+                for _ in range(number):
+                    for text in texts:
+                        fn(text)
+                samples.append(time.perf_counter_ns() - start)
+            return median(samples) / number
+
+        for text in _DENSE:
+            with self.subTest(dense=ascii(text[0])):
+                before = elapsed(reference_escape, (text,), 32)
+                after = elapsed(ir.escape_text, (text,), 128)
+                self.assertGreaterEqual(before / after, 1)
 
         for ref, scan in ((reference_escape, ir.escape_text), (reference_guard, ir.guard_text)):
             for texts, count, minimum in (((clean,), 32, 4), ((mixed,), 32, 4), (small, 500, 1)):

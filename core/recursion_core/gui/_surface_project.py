@@ -15,10 +15,10 @@ import json
 import math
 import re
 
-from ..shown_address import shown_address
-from . import surface_ir as _ir
-from . import surface_render_plan as _srp
-from . import _text_scan
+from recursion_core.gui import _text_scan
+from recursion_core.gui import surface_ir as _ir
+from recursion_core.gui import surface_render_plan as _srp
+from recursion_core.shown_address import shown_address
 
 __all__ = [
     "admit_document_with_digest",

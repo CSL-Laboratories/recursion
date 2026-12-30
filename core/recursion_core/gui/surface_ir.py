@@ -52,14 +52,15 @@ import stat
 import threading
 import time
 import unicodedata
+from bisect import bisect_right
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 
-from ..shown_address import shown_address
-from . import _text_scan
+from recursion_core.gui import _text_scan
+from recursion_core.shown_address import shown_address
 
 __all__ = [
     "AdmissionError", "ActionBinding", "SurfaceAuthority", "VetoLedger",
@@ -116,6 +117,8 @@ _INVISIBLE = (
     (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# Sorted half-open boundaries: an odd insertion index falls inside a range.
+_INVISIBLE_BOUNDS = tuple(n for lo, hi in _INVISIBLE for n in (lo, hi + 1))
 _UNSAFE = re.compile(r"<|javascript\s*:|vbscript\s*:|(?:^|[^a-z0-9_])on[a-z0-9_-]+\s*=", re.ASCII)
 _WORD = re.compile(r"[a-z0-9]+", re.ASCII)
 # Words only the host's S0 chrome may show. Refused in S1 titles, labels and badges.
@@ -145,9 +148,8 @@ def displayable(ch: str) -> bool:
     cp = ord(ch)
     if cp < 0x20 or 0x7F <= cp <= 0x9F:
         return False
-    for lo, hi in _INVISIBLE:
-        if lo <= cp <= hi:
-            return False
+    if bisect_right(_INVISIBLE_BOUNDS, cp) % 2:
+        return False
     return _UCD.category(ch) not in _REFUSED_CATEGORIES
 
 

@@ -115,9 +115,11 @@ def _first_line(text, limit=80):
 
 def _bounded(value, limit=MAX_TRACE):
     try:
-        size = len(json.dumps(value, sort_keys=True))
-    except (TypeError, ValueError):
+        size = len(json.dumps(value, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
         return {"withheld": "not JSON data"}
+    if size <= limit and agent_stories.nested_beyond(value, agent_stories.MAX_NESTING):
+        return {"withheld": "nested deeper than %d levels" % agent_stories.MAX_NESTING}
     return value if size <= limit else {"withheld": "record larger than %d bytes" % limit}
 
 
@@ -783,8 +785,6 @@ class WorkspaceBridge:
             if params.get("confirm") != "explicit":
                 raise BadInput("confirm")
             return self.stop(_ident(params, "run_id", _RUN))
-        if op == "surface.compile":
-            return self.surface_compile(params)
         table = {
             "bootstrap": lambda p: self.bootstrap(), "engines": lambda p: self.engines(),
             "session.list": lambda p: self.sessions(), "session.start": self.session_start,

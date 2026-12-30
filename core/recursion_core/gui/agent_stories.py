@@ -27,6 +27,9 @@ ARCHETYPES = ("digest_list", "live_progress", "evidence_converge_eureka", "sourc
 HELPERS_CAPTION = "Helpers post here. I read between steps, so nobody interrupts me."
 MAX_HELPERS = 8
 MAX_STORY_BYTES = 16_384
+MAX_BANNER_BYTES = 16_384
+MAX_REPLY_CHARS = 16_384
+MAX_NESTING = 64
 MAX_TIME_S = 4_102_444_800.0
 _PRINCIPAL = re.compile(r"(?:agent|human):[a-z0-9][a-z0-9._-]{0,63}")
 _DCOPY = dict.copy
@@ -54,9 +57,28 @@ def _text(value):
     return type(value) is str and bool(value.strip())
 
 
+def _exact(value, *types):
+    """Compare types by identity: a metaclass __eq__ can make a tuple membership test lie."""
+    kind = type(value)
+    return any(kind is t for t in types)
+
+
+def _seconds(value, ceiling):
+    return _exact(value, int, float) and 0 <= value <= ceiling
+
+
+def nested_beyond(value, levels) -> bool:
+    """True when containers nest past ``levels``. Call it on data already known to serialize small."""
+    row = [value]
+    for _ in range(levels):
+        row = [child for item in row if isinstance(item, (dict, list, tuple))
+               for child in (item.values() if isinstance(item, dict) else item)]
+    return any(isinstance(item, (dict, list, tuple)) for item in row)
+
+
 def _clone_value(value):
     kind = type(value)
-    if kind in (str, int, bool, float) or value is None: return value
+    if value is None or kind is str or kind is int or kind is bool or kind is float: return value
     if kind is dict: return {k: _clone_value(v) for k, v in value.items()}
     if kind is list: return [_clone_value(item) for item in value]
     return tuple(_clone_value(item) for item in value) if kind is tuple else deepcopy(value)
@@ -138,7 +160,7 @@ def _check_helpers(helpers):
 
 
 def _contains(records, ref, field):
-    return type(records) in (dict, set, frozenset, list, tuple) and (
+    return _exact(records, dict, set, frozenset, list, tuple) and (
         ref in records or any(type(item) is dict and item.get(field) == ref for item in records))
 
 
@@ -235,7 +257,7 @@ def _check_body(story, source_reader):
         _check_options(story, body)
     else:
         _require(_shape(body, "check_id predicate_ref", "result") and _text(body["check_id"])
-                 and _text(body["predicate_ref"]) and type(body.get("result")) in (str, type(None)), "invalid verification")
+                 and _text(body["predicate_ref"]) and _exact(body.get("result"), str, type(None)), "invalid verification")
 
 
 def _check_binding(story, convergence_records):
@@ -253,11 +275,13 @@ def _check_binding(story, convergence_records):
 
 
 def _check_payload(payload):
-    _require(not has_affect_label(payload), "affect field", E_JHM3_AFFECT_LABEL_REFUSED)
     try:
+        _require(not has_affect_label(payload), "affect field", E_JHM3_AFFECT_LABEL_REFUSED)
         check_card_payload_affordances(payload)
     except SupervisoryRungError as exc:
         raise AgentStoryError(E_CARD_BANNED_AFFORDANCE, exc.detail) from exc
+    except TypeError as exc:
+        raise AgentStoryError(E_STORY_STATE_UNBOUND, "invalid value") from exc
 
 
 def story_from_storm_overlap(overlap: dict, *, story_id: str, project_id: str, author_principal: str,
@@ -284,7 +308,7 @@ def story_from_storm_overlap(overlap: dict, *, story_id: str, project_id: str, a
             story.update(archetype="digest_list", ring_state="unseen", body={"items": items})
         else:
             _require(_text(effect_card_ref) and type(options) is list
-                     and type(blocking_decision_ref) in (str, type(None)), "incomplete overlap decision")
+                     and _exact(blocking_decision_ref, str, type(None)), "incomplete overlap decision")
             story.update(archetype="conflict_overlap_decision", ring_state="needs_you",
                          blocking_decision_ref=blocking_decision_ref or effect_card_ref,
                          body={"effect_card_ref": effect_card_ref, "options": options})
@@ -299,19 +323,22 @@ def validate_story(story: dict, *, convergence_records=None, project_events=None
                    require_source=False, on_plane_b=None) -> dict:
     try:
         _require(type(story) is dict, "invalid story")
+        stamp = story.get("created_at_ms")
+        _require(type(stamp) is int and 0 <= stamp <= 9007199254740991, "invalid creation time")
         _check_payload(story)
         story = _clone_value(story)
-        _require(len(json.dumps(story, sort_keys=True, separators=(",", ":")).encode("utf-8")) <= MAX_STORY_BYTES,
-                 "story exceeds size limit")
+        try:
+            size = len(json.dumps(story, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise AgentStoryError(E_STORY_STATE_UNBOUND, "story is not JSON data") from exc
+        _require(size <= MAX_STORY_BYTES, "story exceeds size limit")
         for field, pattern in (("id", r"st_[0-9a-f]{16}"), ("project_id", r"[a-z0-9_.-]{1,64}"),
                                ("author_principal", r"agent:[a-z0-9][a-z0-9._-]{0,63}")):
             _require(_text(story.get(field)) and re.fullmatch(pattern, story[field]), field)
-        stamp = story.get("created_at_ms")
-        _require(type(stamp) is int and 0 <= stamp <= 9007199254740991, "invalid creation time")
         _require(story.get("archetype") in ARCHETYPES and type(story.get("body")) is dict
                  and _text(story.get("ring_state")) and story["ring_state"] in RING_SPECS, "invalid story type")
         _check_binding(story, convergence_records)
-        _require(type(story.get("blocking_decision_ref")) in (str, type(None))
+        _require(_exact(story.get("blocking_decision_ref"), str, type(None))
                  and type(story.get("pinned", False)) is bool and type(story.get("read", False)) is bool,
                  "invalid story state")
         if require_source and story["archetype"] == "source_quote_in_place":
@@ -503,6 +530,10 @@ class AgentStoryFeed(PlaneBSource):
         if (not all(_text(value) for value in (story_id, text, author_principal))
                 or not _PRINCIPAL.fullmatch(author_principal)):
             self._refuse(E_STORY_STATE_UNBOUND, "invalid reply")
+        if len(text) > MAX_REPLY_CHARS:
+            self._refuse(E_STORY_STATE_UNBOUND, "reply exceeds size limit")
+        if story_id not in self._published:
+            self._refuse(E_STORY_STATE_UNBOUND, "unknown story")
         message = {"kind": "user_message", "is_approval": False, "story_id": story_id,
                    "text": text, "author": author_principal}
         self.user_replies.append(message)
@@ -566,13 +597,12 @@ class QuietWindowScheduler(PlaneBSource):
         ceiling = MAX_TIME_S
         if self._clock is not None:
             current = self._clock()
-            if type(current) not in (int, float) or not 0 <= current <= MAX_TIME_S:
+            if not _seconds(current, MAX_TIME_S):
                 self._refuse(E_BANNER_QUIET_WINDOW, "invalid scheduling sample")
             if now_s is None:
                 now_s = current
             ceiling = current
-        if (type(ui_state) is not dict or type(now_s) not in (int, float)
-                or not 0 <= now_s <= ceiling
+        if (type(ui_state) is not dict or not _seconds(now_s, ceiling)
                 or self._last_s is not None and now_s < self._last_s):
             self._refuse(E_BANNER_QUIET_WINDOW, "invalid scheduling sample")
         elapsed = 0 if self._last_s is None else now_s - self._last_s
@@ -590,9 +620,15 @@ class QuietWindowScheduler(PlaneBSource):
         if type(banner) is not dict or "project_id" in banner and not _text(banner["project_id"]):
             self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner")
         try:
-            json.dumps(banner, allow_nan=False)
+            size = len(json.dumps(banner, allow_nan=False))
         except (TypeError, ValueError, RecursionError):
             self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner")
+        if size > MAX_BANNER_BYTES:
+            self._refuse(E_BANNER_QUIET_WINDOW, "banner exceeds size limit")
+        if nested_beyond(banner, MAX_NESTING):
+            self._refuse(E_BANNER_QUIET_WINDOW, "banner nested too deeply")
+        if any(name in banner and type(banner[name]) is not str for name in ("title", "text")):
+            self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner text")
         for opt in ("story_id", "banner_id"):
             if opt in banner and banner[opt] is not None and not _text(banner[opt]):
                 self._refuse(E_BANNER_QUIET_WINDOW, "invalid banner id")

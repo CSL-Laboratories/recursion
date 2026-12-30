@@ -104,7 +104,11 @@ class CellBudget:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an int from {low} to {high}")
         d = self.deadline_s
-        if type(d) not in (int, float) or not math.isfinite(d) or not 0 < d <= 3600:
+        try:
+            valid = (type(d) is int or type(d) is float) and math.isfinite(float(d)) and 0 < d <= 3600
+        except OverflowError:
+            valid = False
+        if not valid:
             raise ValueError("deadline_s must be a finite number of seconds in (0, 3600]")
 
 
@@ -345,7 +349,7 @@ class _Instrument(ast.NodeTransformer):
         target = node.target
         if isinstance(target, ast.Name):
             load = ast.Name(target.id, ast.Load())
-        elif isinstance(target, ast.Subscript) and type(node.op) not in _GUARDED_OPS:
+        elif isinstance(target, ast.Subscript) and _GUARDED_OPS.get(type(node.op)) is None:
             # The object and the key are evaluated once, before the operand, as Python does.
             obj, key = self._temp(), self._temp()
             load = ast.Subscript(ast.NamedExpr(ast.Name(obj, ast.Store()), target.value),
@@ -699,7 +703,7 @@ class _Cell(_CellGuards):
             count += 1
             if (count & 63) == 0:
                 self._check_deadline()
-            if type(item) not in (int, float, bool):
+            if not (type(item) is int or type(item) is float or type(item) is bool):
                 raise _Refusal("CELL_ERROR")
             total = total + item
             if type(total) is int and total.bit_length() > MAX_INT_BITS:
@@ -916,7 +920,9 @@ class _Cell(_CellGuards):
     def invoke(self, name, encoded_args):
         try:
             output = self.tools[name](json.loads(encoded_args))
-        except Exception:
+        except KeyboardInterrupt:
+            raise
+        except BaseException:  # a handler's SystemExit is a failed tool, not the host's exit
             raise _Refusal("TOOL_ERROR") from None
         return _encode_bounded(output, "TOOL_OUTPUT_NOT_JSON", max_bytes=self.budget.max_tool_bytes,
                                limit_code="TOOL_BYTES", deadline_check=self._check_deadline)
@@ -928,8 +934,7 @@ class _Cell(_CellGuards):
                 raise _Refusal("TOOL_BYTES")
             self.calls.append({"tool": name, "args_sha256": _sha(encoded_args),
                                "output_sha256": _sha(encoded_output), "output_bytes": len(encoded_output)})
-        if self.clock() - self.start > self.budget.deadline_s:
-            raise _Refusal("DEADLINE_EXCEEDED")
+        self._check_deadline()
         return json.loads(encoded_output)
 
     def call(self, name, args):
@@ -937,8 +942,8 @@ class _Cell(_CellGuards):
         return self.settle(name, encoded, self.invoke(name, encoded))
 
     def call_many(self, requests):
-        if type(requests) not in (list, tuple) or not all(
-                type(r) in (list, tuple) and len(r) == 2 for r in requests):
+        if not (type(requests) is list or type(requests) is tuple) or not all(
+                (type(r) is list or type(r) is tuple) and len(r) == 2 for r in requests):
             raise _Refusal("FANOUT_ARGS")
         if len(requests) > self.budget.max_parallel:
             raise _Refusal("FANOUT_LIMIT")
@@ -1058,22 +1063,15 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
             raise
         except Exception:
             raise _Refusal("CELL_ERROR") from None
-        if clock() - state.start > budget.deadline_s:
-            raise _Refusal("DEADLINE_EXCEEDED")
-
-        def _check_deadline():
-            if clock() - state.start > budget.deadline_s:
-                raise _Refusal("DEADLINE_EXCEEDED")
-
+        state._check_deadline()
         raw = _encode_bounded(g.get("result"), "RESULT_NOT_JSON", max_bytes=budget.max_result_bytes,
-                              deadline_check=_check_deadline)
+                              deadline_check=state._check_deadline)
         if len(raw) > budget.max_payload_bytes:
             payload, span = _elide(raw, budget.max_payload_bytes, store)
             receipt["elision_spans"].append(span)
         else:
             payload = raw
-        if clock() - state.start > budget.deadline_s:
-            raise _Refusal("DEADLINE_EXCEEDED")
+        state._check_deadline()
         widget, refused = state.widget, None
     except _Refusal as refusal:
         payload, widget, refused = b"", None, refusal.code

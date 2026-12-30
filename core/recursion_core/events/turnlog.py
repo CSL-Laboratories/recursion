@@ -990,10 +990,10 @@ class TurnLog:
 
     def read_turn(self, seq: int) -> dict:
         """One turn's record with its side-blob texts put back into its payload."""
+        if type(seq) is not int or not 0 <= seq <= (1 << 63) - 1: raise TurnLogRefusal('seq_invalid')
         def work(conn, counter):
             rows = self._rows(conn, counter, 'SELECT seq, turn_id, frame, digest FROM turns WHERE seq = ?', (seq,))
-            if not rows:
-                raise TurnLogRefusal('turn_not_found')
+            if not rows: raise TurnLogRefusal('turn_not_found')
             record = self._checked(*rows[0], self._prev_digest(conn, seq), seq)
             payload = dict(record['payload'])
             for name, ref in record['refs'].items():

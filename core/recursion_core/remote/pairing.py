@@ -178,6 +178,13 @@ def _count(value: object, least: int) -> bool:
     return type(value) is int and value >= least
 
 
+def _checked_offer_id(offer_id: object) -> str:
+    """``offer_id``, or the refusal ``OfferBook.redeem`` gives it, before a lookup could hash or compare it."""
+    if type(offer_id) is not str:
+        raise PairingRefused("pairing_code_invalid", "an offer id is a string")
+    return offer_id
+
+
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
     """True at the 30-day cap, or at 7 days with no accepted call since pairing or since the last one.
 
@@ -380,7 +387,7 @@ class OfferBook:
             now = read_clock(self.clock)
             if not self.limiter.allow(source, now):
                 raise PairingRefused("pairing_rate_limited")
-            offer = self._offers.get(offer_id) if isinstance(offer_id, str) else None
+            offer = self._offers.get(offer_id) if type(offer_id) is str else None
             if offer is None:
                 self._fail(source, now, "pairing_code_invalid")
             state = self._state(offer, now)
@@ -400,8 +407,9 @@ class OfferBook:
 
     def cancel(self, offer_id: str) -> bool:
         """End an open offer; ``False`` when it was not open. A clock with no finite time does not stop it."""
+        key = _checked_offer_id(offer_id)
         with self._lock:
-            offer = self._offers.get(offer_id)
+            offer = self._offers.get(key)
             if offer is None or offer.state != OPEN:
                 return False
             now = self.clock()
@@ -411,8 +419,10 @@ class OfferBook:
             return True
 
     def state(self, offer_id: str) -> str | None:
+        """The offer's state now; ``None`` when the book holds no offer of that id."""
+        key = _checked_offer_id(offer_id)
         with self._lock:
-            offer = self._offers.get(offer_id)
+            offer = self._offers.get(key)
             return None if offer is None else self._state(offer, read_clock(self.clock))
 
     def _state(self, offer: _Offer, now: float) -> str:

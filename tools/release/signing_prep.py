@@ -230,7 +230,8 @@ _SHELL_PREFIX = frozenset({"if", "then", "elif", "else", "do", "while", "until",
 # pip accepts any unambiguous prefix of a long option, and an ambiguous one is refused with it.
 _BANNED_LONG = ("--prerelease", "--extra-index-url", "--index-url", "--pypi-url", "--default-index",
                 "--find-links", "--requirements", "--config-file", "--constraints")
-_SHORT_C = re.compile(r"-[^-CPbptw]*c")  # -c, or a cluster that reaches it before an option that takes a value
+_SHORT_VALUE = "CPbdptw"  # short options that take a value in every pip and uv command that installs
+_SHORT_VALUE_IN = {"pip": "eo", "add": "m", "build": "o", "export": "o"}  # -e, -m and -o are plain flags elsewhere
 _VALUE_CLUSTER = re.compile(r"-[Umnqsv]+[CPbpw]")  # such as -qp, whose value is the next token
 _ESCAPED_OPT = re.compile(r"[\\^$]*-")
 _WRAP_OPTS = {
@@ -306,12 +307,19 @@ def _uv_opt_step(cmd: Sequence[str], pos: int) -> int:
     return pos + 2 if pos + 1 < len(cmd) and not cmd[pos + 1].startswith("-") else pos + 1
 
 
-def _banned_opt(tok: str, short_c: bool = True) -> bool:
-    """Match a prefix of a banned long option, or a short cluster that holds -i, -f, -r or -c."""
+def _banned_opt(tok: str, takes_value: str = _SHORT_VALUE) -> bool:
+    """Match a prefix of a banned long option, or a short cluster that reaches -i, -f, -r or -c before a value."""
     if tok.startswith("--"):
         name = tok.split("=", 1)[0].lower()
         return len(name) > 2 and any(opt.startswith(name) for opt in _BANNED_LONG)
-    return tok.startswith("-") and (any(ch in tok for ch in "ifr") or short_c and _SHORT_C.match(tok) is not None)
+    return tok.startswith("-") and next((ch in "ifrc" for ch in tok[1:] if ch in "ifrc" or ch in takes_value), False)
+
+
+def _banned_args(args: Sequence[str], sub: str = "pip") -> bool:
+    """Check the arguments of one pip or uv subcommand up to a bare --."""
+    args = args[:[*args, "--"].index("--")]
+    takes_value = _SHORT_VALUE + ("" if sub == "pip" and "list" in args else _SHORT_VALUE_IN.get(sub, ""))
+    return any(_banned_opt(tok, takes_value) for tok in args)
 
 
 def _env_split_has_short_flag(val: str, tail: Sequence[str], depth: int) -> bool:
@@ -356,8 +364,7 @@ def _skip_wrapper(cmd: Sequence[str], idx: int, depth: int) -> tuple[int, bool]:
 
 def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
     cmd = [re.sub(r"[\\^$]", "", tok) if _ESCAPED_OPT.match(tok) else tok for tok in cmd]
-    idx, swept = 0, False
-    until_dashes = lambda at: cmd[at:[*cmd, "--"].index("--", at)]
+    idx = 0
     while idx < len(cmd):
         idx, flagged = _skip_wrapper(cmd, idx, depth)
         if flagged: return True
@@ -375,13 +382,13 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
                 if k >= len(cmd): return False
                 sub, k = cmd[k].lower(), k + 1
                 if sub == "tool" and k < len(cmd) and cmd[k].lower() == "run": sub, k = "run", k + 1
-            if sub != "run": return any(map(_banned_opt, until_dashes(k)))
+            if sub != "run": return _banned_args(cmd[k:], sub)
             while k < len(cmd) and cmd[k].startswith("-") and cmd[k] != "--":
                 if _banned_opt(cmd[k]): return True
                 k = _uv_opt_step(cmd, k)
             idx = k + (cmd[k:k + 1] == ["--"])
         elif _PIP_CMD.fullmatch(leaf):
-            return any(map(_banned_opt, until_dashes(idx + 1)))
+            return _banned_args(cmd[idx + 1:])
         elif _PY_CMD.fullmatch(leaf):
             j, module = idx + 1, None
             while j < len(cmd) and not (module := _PY_MODULE.fullmatch(cmd[j])) and cmd[j].startswith("-"):
@@ -389,10 +396,8 @@ def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
             if not module: return False
             if module[1]: cmd[j] = module[1]
             idx = j if module[1] else j + 1
+            # Read the module as its own command next, so that options of a uv run child pass as they do without python -m.
             if not _PIP_CMD.fullmatch("".join(cmd[idx:idx + 1])): return False
-            # Read the module as its own command next, so that a -c of a child such as python passes here.
-            if not swept and any(_banned_opt(tok, False) for tok in until_dashes(idx + 1)): return True
-            swept = True
         else:
             return False
     return False

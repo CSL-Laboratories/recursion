@@ -298,6 +298,33 @@ class InstallFlagTests(unittest.TestCase):
             f"pip install -C a=b --config-settings a=b --compile --cache-dir ./c {PIN}", f"uv pip install -pcpython3.12 {PIN}",
             f"pip install --prefix ./my--constraint-dir {PIN}", f"bash -c 'pip install {PIN}' ; pip install {PIN}")
 
+    def test_the_value_attached_to_a_short_option_is_not_read_as_a_cluster(self):
+        for pip in ("pip", "python -m pip", "uv pip", "uvx pip", "python -m uv run pip"):
+            self.assert_accepted(*(f"{pip} install {flag} {PIN}" for flag in (
+                "-t./dist", "-Cbuilddir=dist", "-qt./dist", "-UCbuilddir=dist", "-e./src/circuit", "-t ./dist")))
+            self.assert_refused(*(f"{pip} install {flag} {PIN}" for flag in (
+                "-t./dist -i x", "-Cbuilddir=dist -rfile", "-qi x", "-qc file", "-ix", "-fx", "-rfile", "-cfile",
+                "-vr file", "-it./dist", "-qft./dist", "-UcCa=b", "-ki x")))
+        self.assert_accepted(f"uvx -wrich -p3.14 {PIN}", f"uv run -wrich python -c 1 && pip install {PIN}",
+                             f"uv tool run -bfile {PIN}", f"uv build -o./dist && pip install {PIN}",
+                             f"pip wheel -w./wheels/first {PIN}", f"pip download -d./first {PIN}",
+                             f"uv add -mplatform_machine=='arm' {PIN}")
+
+    def test_a_letter_that_is_a_plain_flag_in_this_subcommand_does_not_hide_the_next_one(self):
+        self.assert_refused(f"uv tool install -ei x {PIN}", f"uv tool install -ec file {PIN}", f"pip list -ei x; pip install {PIN}",
+                            f"uv pip list -ef x; pip install {PIN}", f"uv run -mi x pip install {PIN}",
+                            f"uv sync -oi x; pip install {PIN}")
+
+    def test_options_of_a_child_program_pass_when_uv_runs_as_a_module(self):
+        for uv in ("uv", "python -m uv", "python -Im uv", "py -muv"):
+            for run in ("run", "run --", "run --no-dev -p 3.14", "tool run", "tool run --"):
+                self.assert_accepted(*(f"pip install {PIN} && {uv} {run} {child}" for child in (
+                    "ruff check --config pyproject.toml", "pytest -rf -i -c setup.cfg", "tool --ind x --find y")))
+                self.assert_refused(*(f"{uv} {run} {pip} install {flag} {PIN}" for pip in ("pip", "python -m pip", "uv pip")
+                                      for flag in ("-i x", "-f x", "-r file", "-c file", "--config x")))
+            self.assert_refused(*(f"{uv} {run} {flag} ruff check; pip install {PIN}" for run in ("run", "tool run")
+                                  for flag in ("-i x", "-fx", "-qi x", "--config x", "--index x", "-p 3.14 -f x")))
+
     def test_other_manifest_fields_are_checked_as_well(self):
         for fields in ({"publisher": 'Example --p""re'}, {"actuator_entitlements": {"k": ["pip install --ind x"]}}):
             with self.assertRaises(prep.SigningPrepError) as caught:

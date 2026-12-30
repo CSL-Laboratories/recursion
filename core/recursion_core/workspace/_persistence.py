@@ -498,7 +498,8 @@ def reconstruct_bundle_from_turns(
     prov_json_raw = boundary_payload.get("provenance_json", "")
     if prov_json_raw:
         # The envelope loader's validator: shapes, names and kinds are checked as stored, never through str().
-        prov_obj = deserialize_provenance_envelope(json.loads(prov_json_raw), blobs).checked()
+        # A run that read a known file may hold its content only in the boundary blobs.
+        prov_obj = deserialize_provenance_envelope(json.loads(prov_json_raw), blobs, boundary_blobs).checked()
     amb_data = json.loads(boundary_payload["ambient_json"])
     ambient = AmbientBoundary.create(
         permissions=amb_data.get("permissions", ()),

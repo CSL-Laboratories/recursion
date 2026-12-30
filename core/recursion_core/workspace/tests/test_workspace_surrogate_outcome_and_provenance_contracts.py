@@ -25,7 +25,7 @@ from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace import _flight_store as flight_store
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace import _types as wt
-from recursion_core.workspace import flight_recorder
+from recursion_core.workspace import flight_recorder, replay
 from recursion_core.workspace._flight_schema import MAX_PROSE_BYTES
 from recursion_core.workspace.tests.test_flight_workspace_capture import _make_live_control, _teardown
 
@@ -180,10 +180,10 @@ class ProvenanceKnownDirsTests(unittest.TestCase):
             with self.subTest(kind=type(name).__name__), self.assertRaises(NameRefused):
                 self._provenance(name).checked()
 
-    def _reload_turn_log(self, prov: wt.EvidenceProvenance, **stored: object) -> wt.FlightBundle:
+    def _reload_turn_log(self, prov: wt.EvidenceProvenance, *, read: bool = False, **stored: object) -> wt.FlightBundle:
         """Record a run that carries ``prov`` in a turn log and load it back.
 
-        ``stored`` replaces provenance fields as they are written, so the log's digests cover those values.
+        ``read`` makes the run read ``/d/x``, which puts its content in the boundary blobs. ``stored`` replaces provenance fields as they are written, so the log's digests cover those values.
         """
         replaced: list[bool] = []
 
@@ -202,10 +202,37 @@ class ProvenanceKnownDirsTests(unittest.TestCase):
                 mount = Mount(snapshot_from_files({"/d/x": b"x"}))
                 session = rec.start_session(
                     "tl", mount, mount.main, partial_workspace=True, evidence_provenance=prov)
+                if read:
+                    session.read_file("/d/x")
                 self.assertTrue(session.finish(failed=True)[1].promoted)
                 path = rec.turnlog.path
             self.assertTrue(replaced)
             return flight_recorder.load_bundle_from_turnlog(path, "tl")
+
+    def test_turn_log_known_contents_backed_only_by_the_boundary_round_trip(self) -> None:
+        prov = replace(self._provenance("y"), known_blobs=())
+        digest = prov.known_contents[0][1]
+        loaded = self._reload_turn_log(prov, read=True)
+        self.assertEqual(loaded.evidence_provenance, prov)
+        self.assertEqual(dict(loaded.boundary.content_blobs), {digest: b"x"})
+        _mount, branch, t0_hash = replay.reset_to_t0(loaded)
+        self.assertEqual(t0_hash, loaded.boundary.boundary_pre_hash)
+        self.assertEqual({name: blob.data for name, blob in branch.view().items()}, {"/d/x": b"x"})
+        with self.assertRaisesRegex(ValueError, "^provenance_dirs_invalid$"):  # the other checks still apply
+            self._reload_turn_log(prov, read=True, known_dirs={"/d": [["y", "link"]]})
+        with self.assertRaises(NameRefused):
+            self._reload_turn_log(replace(prov, known_dirs=(("/d", (("../x", "file"),)),)), read=True)
+
+    def test_turn_log_known_contents_missing_from_provenance_and_boundary_is_refused(self) -> None:
+        backed = self._provenance("y")
+        absent = [["/d/x", hashlib.sha256(b"never stored").hexdigest()]]
+        for label, prov, read, stored in (
+            ("in no blob", backed, True, {"known_contents": absent}),
+            ("in no blob, boundary only", replace(backed, known_blobs=()), True, {"known_contents": absent}),
+            ("logged but listed by neither", backed, False, {"blob_shas": []}),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "^provenance_content_blob_missing$"):
+                self._reload_turn_log(prov, read=read, **stored)
 
     def test_turn_log_with_a_traversal_name_is_refused(self) -> None:
         prov = self._provenance("y")

@@ -13,13 +13,14 @@ import math
 import re
 import sys
 import time
-from collections import Counter, deque
 from collections.abc import Callable, Mapping
-from typing import NamedTuple
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
+from recursion_core.routes._fleet_reconcile import (
+    _extract_content_text, _message_bound, _reconcile_agent_end_text, _Report, _report, _unrecorded_usage,
+)
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol, scalar
 from recursion_core.routes.engines import opencode as oc
 from recursion_core.routes.launch import ReadTimeout, child_env
@@ -29,9 +30,6 @@ _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _MISSING = object()
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
-_EXACT_STEPS = 4096  # text offsets compared before a repetitive payload keeps only the likeliest _MAX_OFFSETS
-_MAX_OFFSETS = 4
-_TOOL_CALLS = frozenset({"toolCall", "tool_call", "toolUse", "tool_use", "functionCall", "function_call"})
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
 _AUTH_ERROR_TAGS = frozenset({"auth_failed", "authentication_failed", "unauthorized", "oauth_token_expired"})
@@ -262,58 +260,6 @@ def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | Non
     return c.result(rid, c.ENGINE_ERROR, events=events, detail=detail)
 
 
-def _extract_content_text(content: object) -> list[str]:
-    if isinstance(content, str):
-        return [content] if content else []
-    if isinstance(content, list):
-        out: list[str] = []
-        for block in content:
-            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                out.append(block["text"])
-        return out
-    return []
-
-
-def _message_text(message: Mapping) -> str:
-    return "".join(_extract_content_text(message.get("content")))
-
-
-def _tool_calls(message: Mapping) -> tuple[str, ...]:
-    """A fingerprint (id, name and arguments) of every tool call in a message."""
-    content, listed = message.get("content"), message.get("tool_calls")
-    calls = [block for block in content if isinstance(block, Mapping) and isinstance(block.get("type"), str)
-             and block["type"] in _TOOL_CALLS] if isinstance(content, list) else []
-    calls += [call for call in listed if isinstance(call, Mapping)] if isinstance(listed, list) else []
-    out = []
-    for call in calls:
-        fields = [call.get(name) for name in ("id", "name", "arguments", "input", "args", "function")]
-        try:
-            out.append(json.dumps(fields, sort_keys=True))
-        except (ValueError, RecursionError):  # arguments nested too deep to write: the id and name must do
-            out.append(json.dumps([value if isinstance(value, str) else None for value in fields[:2]]))
-    return tuple(out)
-
-
-class _Report(NamedTuple):
-    """One usage report and the message it is for. A ``usage`` frame names no message: ``frame`` is true."""
-
-    usage: tuple
-    message_id: str = ""
-    text: str = ""
-    tools: tuple[str, ...] = ()
-    frame: bool = False
-
-
-def _report(data: Mapping, message: Mapping | None = None) -> _Report:
-    usage = tuple((span, name, tuple(value.items()) if isinstance(value, dict) else value)
-                  for span, payload in data["spans"].items() for name, value in payload.items())
-    if message is None:
-        return _Report(usage, frame=True)
-    message_id = message.get("id")
-    return _Report(usage, message_id if isinstance(message_id, str) else "", _message_text(message),
-                   _tool_calls(message))
-
-
 def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
                         events: list[dict], recorded: list[_Report], *,
                         collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
@@ -342,188 +288,6 @@ def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, 
             "model": message.get("model"),
         }
     return got_usage, err_frame
-
-
-def _message_keys(report: _Report, seen: bool) -> list[tuple]:
-    """What a report and a final message share when they are one message, surest first.
-
-    Text and tool calls must both agree. A side that lacks one of them is matched on the other: a final
-    message files itself under what it has, and a seen report asks for what it lacks.
-    """
-    text, tools = report.text, report.tools
-    keys: list[tuple] = [("whole", text, tools)] if text or tools else []
-    if text:
-        keys.append(("text", text, bool(tools) is not seen))
-    if tools:
-        keys.append(("tools", tools, bool(text) is not seen))
-    return keys
-
-
-def _call_keys(report: _Report, seen: bool) -> list[tuple]:
-    """The message keys that hold a tool call, when the vendor gave every call an id: a sure identity."""
-    if not all(call.startswith('["') and not call.startswith('["",') for call in report.tools):
-        return []
-    return [key for key in _message_keys(report, seen) if key[0] != "text" and report.tools]
-
-
-def _id_keys(keys: list[tuple], report: _Report, seen: bool) -> list[tuple]:
-    """The keys, each with a message id: two messages with different ids never share one."""
-    ids = (None, report.message_id) if not seen else (report.message_id, "") if report.message_id else (None,)
-    return [(key, message_id) for key in keys for message_id in ids]
-
-
-def _lone_keys(seen: list[_Report], finals: list[_Report],
-               pairs: dict[int, int]) -> Callable[[_Report, bool], list[tuple]]:
-    """Message keys for the reports and messages that have exactly one possible partner left."""
-    taken = set(pairs.values())
-    asked = Counter(key for i, r in enumerate(seen) if i not in pairs
-                    for key in _id_keys(_message_keys(r, True), r, True))
-    filed = Counter(key for j, r in enumerate(finals) if j not in taken
-                    for key in _id_keys(_message_keys(r, False), r, False))
-
-    def keys(report: _Report, is_seen: bool) -> list[tuple]:
-        found, others = _message_keys(report, is_seen), filed if is_seen else asked
-        return found if sum(others[key] for key in _id_keys(found, report, is_seen)) == 1 else []
-
-    return keys
-
-
-def _usage_keys(report: _Report, seen: bool) -> list[tuple]:
-    """Equal figures alone make a match only when one side has no text and no tool call to compare."""
-    blank = not (report.text or report.tools)
-    if seen:
-        return [("any" if blank else "blank", report.usage)]
-    return [("any", report.usage), *([("blank", report.usage)] if blank else [])]
-
-
-def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, int],
-                  keys: Callable[[_Report, bool], list[tuple]], *, in_order: bool) -> None:
-    """Pair each seen report with the first free final message that shares a key, in ``O(N + M)``.
-
-    Messages with different ids are never paired. The message is looked for after those of the reports
-    before it. ``in_order`` also keeps it before those of the reports after it; otherwise an earlier free
-    message is taken when there is no later one.
-    """
-    taken = set(pairs.values())
-    ahead: dict[tuple, deque[int]] = {}
-    passed: dict[tuple, deque[int]] = {}
-    for j, final in enumerate(finals):
-        if j not in taken:
-            for key in _id_keys(keys(final, False), final, False):
-                ahead.setdefault(key, deque()).append(j)
-    before = [len(finals)] * len(seen)  # the first message already paired with a later report
-    for i in range(len(seen) - 1, 0, -1):
-        before[i - 1] = min(before[i], pairs.get(i, len(finals)))
-    last = -1
-    for i, report in enumerate(seen):
-        for key in () if i in pairs else _id_keys(keys(report, True), report, True):
-            later, earlier = ahead.get(key, deque()), passed.setdefault(key, deque())
-            while later and (later[0] <= last or later[0] in taken):
-                earlier.append(later.popleft())
-            while earlier and earlier[0] in taken:
-                earlier.popleft()
-            if later and (not in_order or later[0] < before[i]):
-                pairs[i] = later.popleft()
-            elif earlier and not in_order:
-                pairs[i] = earlier.popleft()
-            else:
-                continue
-            taken.add(pairs[i])
-            break
-        last = max(last, pairs.get(i, -1))
-
-
-def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str, recorded: list[_Report]) -> set[int]:
-    """The indexes of the ``agent_end`` messages whose usage no earlier frame reported.
-
-    The surest matches are made first, as they bound where the others may be: one message id, then the same
-    identified tool calls, then content that only one message on each side has, then repeated content with
-    equal figures, then with corrected figures, then equal figures alone. A ``usage`` frame that matches no
-    message may be a total of several, so then nothing is added: a count is never taken twice.
-    """
-    indexes: list[int] = []
-    finals: list[_Report] = []
-    for index, entry in enumerate(messages):
-        if isinstance(entry, Mapping) and entry.get("role") == "assistant":
-            ev = usage_event_from_dict(engine, entry.get("usage"), conn_id, model, span="turn")
-            if ev is not None:
-                indexes.append(index)
-                finals.append(_report(ev["data"], entry))
-    pairs: dict[int, int] = {}  # seen report -> final message
-    _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [], in_order=False)
-    _pair_reports(recorded, finals, pairs, lambda r, seen: [(*key, r.usage) for key in _call_keys(r, seen)],
-                  in_order=False)
-    _pair_reports(recorded, finals, pairs, _call_keys, in_order=False)
-    _pair_reports(recorded, finals, pairs, _lone_keys(recorded, finals, pairs), in_order=False)
-    _pair_reports(recorded, finals, pairs, lambda r, seen: [(*key, r.usage) for key in _message_keys(r, seen)],
-                  in_order=False)
-    _pair_reports(recorded, finals, pairs, _message_keys, in_order=True)
-    _pair_reports(recorded, finals, pairs, _usage_keys, in_order=True)
-    figures = {final.usage for final in finals}
-    if any(report.frame and i not in pairs and report.usage not in figures for i, report in enumerate(recorded)):
-        return set()
-    return set(indexes) - {indexes[j] for j in pairs.values()}
-
-
-def _in_message_order(streamed: list[tuple[str, bool]], finals: list[str]) -> bool:
-    """Whether every streamed piece is made of whole final messages, in order, whatever messages between
-    them the stream lacked. A piece known to be one complete message must equal a final message; the last
-    message of any other piece may be cut short.
-
-    The work is linear in the messages: once ``_EXACT_STEPS`` and a few steps a message are spent, only the
-    start and the furthest offsets are followed. A match missed that way leaves the streamed text as it is.
-    """
-    at = 0
-    steps = _EXACT_STEPS + _MAX_OFFSETS * len(finals)
-    for piece, complete in streamed:
-        offsets = {0}  # how much of the piece the messages so far can account for
-        while True:
-            if at == len(finals):
-                return False
-            whole = finals[at]
-            at += 1
-            if complete:
-                if piece == whole:
-                    break
-                continue
-            rest = len(piece) - len(whole)
-            if max(offsets) >= rest and any(o >= rest and whole.startswith(piece[o:]) for o in offsets):
-                break
-            steps -= len(offsets)
-            offsets |= {o + len(whole) for o in offsets if piece.startswith(whole, o)}
-            if steps < 0 and len(offsets) > _MAX_OFFSETS:
-                offsets = {0, *sorted(offsets)[1 - _MAX_OFFSETS:]}
-    return True
-
-
-def _message_bound(message: object, text_parts: list[str], bounds: list[tuple[int, bool]]) -> tuple[int, bool]:
-    """Where the piece a finished message ends, and whether that piece is the complete message: it is not
-    when the message is another role's, or its own text differs from what was streamed."""
-    if not isinstance(message, Mapping) or message.get("role") != "assistant":
-        return len(text_parts), False
-    piece = "".join(text_parts[bounds[-1][0] if bounds else 0:])
-    text = _message_text(message)
-    return len(text_parts), not text or text == piece
-
-
-def _reconcile_agent_end_text(messages: list, text_parts: list[str], bounds: list[tuple[int, bool]]) -> None:
-    """Take the text of every assistant message in ``agent_end`` when it accounts for all streamed text.
-
-    Streamed text is not repeated; text the stream lacked (all of it, or some messages) is added in its
-    place. A payload that does not account for the streamed text leaves that text as it is. ``bounds``
-    holds the positions in ``text_parts`` where a streamed piece ends, and whether it is a complete message.
-    """
-    finals = [text for entry in messages if isinstance(entry, Mapping) and entry.get("role") == "assistant"
-              if (text := _message_text(entry))]
-    streamed: list[tuple[str, bool]] = []
-    start = 0
-    for end, complete in (*bounds, (len(text_parts), False)):
-        if piece := "".join(text_parts[start:end]):
-            streamed.append((piece, complete))
-        start = end
-    loose = not any(complete for _piece, complete in streamed)
-    if (loose and "".join(text_parts) in "".join(finals)) or _in_message_order(streamed, finals):
-        text_parts[:] = ["".join(finals)]
 
 
 def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
@@ -633,7 +397,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 messages = msg.get("messages")
                 if isinstance(messages, list):
                     _reconcile_agent_end_text(messages, text_parts, bounds)
-                    fresh = _unrecorded_usage(engine, messages, conn_id, model, recorded)
+                    fresh = _unrecorded_usage(
+                        messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model))
                     for index, entry in enumerate(messages):
                         got_u, err_f = _consume_pi_message(
                             engine, entry, conn_id, model, text_parts, events, recorded,

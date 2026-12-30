@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 import unittest
 
 from recursion_core.routes import _fleet_drivers as fd
+from recursion_core.routes import _fleet_reconcile as fr
 from recursion_core.routes import contract as c
 from recursion_core.routes.breaker import ConnectionBreaker
 from recursion_core.routes.service import RouteService
@@ -179,22 +181,61 @@ class AgentEndMessagesTest(DriverCase):
             class Counted(str):
                 __slots__ = ()
 
-                def startswith(self, *args) -> bool:
+                def __getitem__(self, place) -> str:
                     nonlocal calls
                     calls += 1
-                    return str.startswith(self, *args)
+                    return str.__getitem__(self, place)
 
-            finals = ["ab"[i % 2] for i in range(size)]
-            self.assertTrue(fd._in_message_order([(Counted("a" * (size // 2)), False)], finals))
-            self.assertFalse(fd._in_message_order([(Counted("a" * (size // 2 + 1)), False)], finals))
+            for pair in ("ab", ("ab", "cd")):  # the reached offsets have no gaps, or have gaps
+                finals = [pair[i % 2] for i in range(size)]
+                piece = pair[0] * (size // 2)
+                self.assertTrue(fr._in_message_order([(Counted(piece), False)], finals))
+                self.assertFalse(fr._in_message_order([(Counted(piece + pair[0]), False)], finals))
             return calls
 
-        self.assertLessEqual(compared(8000), 200_000)  # following every offset takes 32 million
-        self.assertLessEqual(compared(16000), 2.2 * compared(8000))
+        small = compared(8000)
+        self.assertGreater(small, 8000)  # the count does see the work
+        self.assertLessEqual(small, 200_000)  # following every offset for every message takes 32 million
+        self.assertLessEqual(compared(16000), 2.2 * small)
         finals = ["ab"[i % 2] for i in range(8000)]
         started = time.perf_counter()
         self.assert_text("ab" * 4000, delta("a" * 4000), {"type": "agent_end", "messages": [*map(assistant, finals)]})
         self.assertLess(time.perf_counter() - started, 20.0)  # a generous bound: the step count is the test
+
+    def test_a_long_repetitive_payload_is_searched_in_full(self) -> None:
+        # Only 97 whole "a" messages leave room for "aaaaZ": neither the first nor the furthest place will do.
+        for size, last in ((205, []), (217, ["FINAL ANSWER"])):
+            texts = [*"ab" * 100, "aaaaZ", *last]
+            self.assertEqual(len("".join(texts)), size)
+            for name, before in (("deltas", []), ("message start", [{"type": "message_start"}])):
+                with self.subTest(last=last, stream=name):
+                    self.assert_text("".join(texts), *before, delta("a" * 101 + "Z"),
+                                     {"type": "agent_end", "messages": [assistant(text) for text in texts]})
+
+    def test_text_is_placed_exactly_as_trying_every_way_does(self) -> None:
+        def every_way(streamed: list, finals: list[str]) -> bool:
+            if not streamed:
+                return True
+            (piece, complete), later = streamed[0], streamed[1:]
+            for j, whole in enumerate(finals):
+                rest = finals[j + 1:]
+                if (piece == whole if complete else whole.startswith(piece)) and every_way(later, rest):
+                    return True
+                if not complete and len(whole) < len(piece) and piece.startswith(whole):
+                    if every_way([(piece[len(whole):], False), *later], rest):
+                        return True
+            return False
+
+        rng = random.Random(1222)
+        found = 0
+        for _ in range(3000):
+            finals = ["".join(rng.choices("ab", k=rng.randint(1, 3))) for _ in range(rng.randint(1, 7))]
+            streamed = [("".join(rng.choices("ab", k=rng.randint(1, 5))), rng.random() < 0.3)
+                        for _ in range(rng.randint(1, 3))]
+            expected = every_way(streamed, finals)
+            found += expected
+            self.assertEqual(fr._in_message_order(streamed, finals), expected, (streamed, finals))
+        self.assertTrue(300 < found < 2700, found)
 
     def test_a_short_payload_is_searched_in_full(self) -> None:
         # Taking "a" or "ab" whenever it fits runs past the place where the last message begins.
@@ -283,6 +324,38 @@ class RepeatedReportTest(DriverCase):
                 self.assertEqual(self.inputs([first, b], [b, final]), [10, 30])
                 self.assertEqual(self.inputs([b, first], [b, final, b]), [30, 10, 30])
 
+    def test_a_repeated_message_is_counted_once_whichever_copy_was_supplemented(self) -> None:
+        ten, more = {"input": 10}, {"input": 10, "output": 2}
+        b, b_more = (assistant("ok", usage={"input": 30, **extra}) for extra in ({}, {"output": 2}))
+        for name, t, t_more in (("no call id", self.call(None, usage=ten), self.call(None, usage=more)),
+                                ("call id", self.call(usage=ten), self.call(usage=more)),
+                                ("text", assistant("T", usage=ten), assistant("T", usage=more))):
+            cases = {
+                "B B, first": ([b, b], [b_more, b], [30, 30]),
+                "B B, last": ([b, b], [b, b_more], [30, 30]),
+                "B B, both": ([b, b], [b_more, b_more], [30, 30]),
+                "B B, only streamed": ([b_more, b], [b, b], [30, 30]),
+                "B T B": ([b, t, b], [b_more, t_more, b], [30, 10, 30]),
+                "T B T": ([t, b, t], [t_more, b, t], [10, 30, 10]),
+                "one more B": ([b, t, b], [b_more, t_more, b, b], [30, 10, 30, 30]),
+                "corrected or supplemented": ([b], [assistant("ok", usage={"input": 12}), b_more], [30, 12]),
+            }
+            for case, (streamed, messages, expected) in cases.items():
+                with self.subTest(repeated=name, case=case):
+                    self.assertEqual(self.inputs(streamed, messages), expected)
+
+    def test_as_many_repeated_messages_are_matched_as_there_are(self) -> None:
+        def said(rng: random.Random) -> dict:
+            return assistant(rng.choice("AB"), usage={"input": rng.choice((10, 30)), **rng.choice(({}, {"output": 2}))})
+
+        rng = random.Random(1222)
+        for _ in range(1000):
+            streamed, messages = ([said(rng) for _ in range(rng.randint(1, 5))] for _side in range(2))
+            before, after = ([entry["content"][0]["text"] for entry in side] for side in (streamed, messages))
+            # A count equal to that of a report with other text is still a message of its own.
+            missing = sum(max(0, after.count(text) - before.count(text)) for text in "AB")
+            self.assertEqual(len(self.inputs(streamed, messages)), len(streamed) + missing, (streamed, messages))
+
     def test_each_count_is_taken_once_when_reports_and_messages_disagree(self) -> None:
         def used(text: str, count: int) -> dict:
             return assistant(text, usage={"input": count})
@@ -311,7 +384,7 @@ class RepeatedReportTest(DriverCase):
         for _ in range(200_000):
             deep = [deep]
         message = {"content": [{"type": "toolCall", "id": "call-1", "name": "read", "arguments": deep}]}
-        self.assertEqual(fd._tool_calls(message), ('["call-1", "read"]',))
+        self.assertEqual(fr._tool_calls(message), ('["call-1", "read"]',))
         while deep:  # taken apart one level at a time: freeing it at once is the interpreter's own deep recursion
             deep = deep.pop()
 
@@ -335,12 +408,12 @@ class RepeatedReportTest(DriverCase):
                 out = []
                 for entry in entries:
                     ev = fd.usage_event_from_dict("pi", entry["usage"], CONN, "m", span="turn")
-                    out.append(fd._report(ev["data"], entry)._replace(text=Counted(entry["content"][0]["text"])))
+                    out.append(fr._report(ev["data"], entry)._replace(text=Counted(entry["content"][0]["text"])))
                 return out
 
             seen, finals = reports(messages[1:count]), reports(messages[:count])
             pairs: dict[int, int] = {}
-            fd._pair_reports(seen, finals, pairs, fd._message_keys, in_order=True)
+            fr._pair_reports(seen, finals, pairs, fr._message_keys, in_order=True)
             self.assertEqual(len(pairs), count - 1)
             return calls
 

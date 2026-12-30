@@ -472,6 +472,8 @@ def _fresh_lines(base_lines, lines, size, complete, ref_bytes, ends):
 
     When no reading fits, growth since the last poll that is as long as whole records in either width is a weaker
     clue. It must leave room for the records after ``end``, and says nothing when the width was never in question.
+    Nor is it asked when ``base_lines`` held the whole file and the records that differ from it already leave an
+    unfinished record no longer than one that is shown.
     """
     def claim(item, start):
         fresh = _new_lines(lines, size - start, complete, item.width) if size > start else 0
@@ -499,32 +501,86 @@ def _fresh_lines(base_lines, lines, size, complete, ref_bytes, ends):
     roomy = [fresh for fresh in grown if fresh and any(
         sum(len(raw.encode("utf-8", "replace")) + item.width for raw in lines[-fresh:]) <= size - item.end
         for item in weighed)]
+    if len(base_lines) < _TAIL_LINES:
+        fewest = next(fresh for fresh in range(len(lines) + 1) if _agrees(base_lines, lines, fresh))
+        sizes = [len(raw.encode("utf-8", "replace")) for raw in lines]
+        shown = sum(sizes[len(lines) - fewest:])
+        if fewest and all(0 <= size - item.end - shown - fewest * item.width < max(sizes) + item.width
+                          for item in weighed):
+            return 0, tuple(weighed), False
     return min(roomy, default=0), tuple(weighed), False
 
 
+class _Past:
+    """Records already read that every reading sharing this object agrees on."""
+
+    def __init__(self, reader, base, count=0) -> None:
+        self.reader = reader
+        self.base = base[-_TAIL_LINES:]  # The last of them.
+        self.count = count
+
+    def copy(self) -> _Past:
+        return _Past(self.reader.copy(), self.base, self.count)
+
+    def feed(self, lines) -> None:
+        for raw in lines:
+            self.reader.feed(raw)
+        self.base = (self.base + list(lines[-_TAIL_LINES:]))[-_TAIL_LINES:]
+        self.count += len(lines)
+
+
 class _Reading(NamedTuple):
-    """One possible account of the polls since a checkpoint."""
+    """One possible account of the polls since the doubt began."""
 
     end: _End
     part: int     # Bytes of the unfinished record after ``end``.
-    lines: tuple  # Records since the checkpoint.
+    past: _Past
+    lines: tuple  # Records after ``past``.
 
 
 class _Doubt(NamedTuple):
     """What it takes to correct the answer once later bytes rule out the records that were shown."""
 
-    reader: _Reader  # As it was at the checkpoint.
-    base: list       # The last lines before the checkpoint.
     readings: list
-    shown: tuple     # Records fed to the live reader since the checkpoint.
+    past: _Past   # The live reader was fed this and then ``shown``.
+    shown: tuple
 
 
-def _readings(base, readings, lines, size, complete):
+def _condense(readings) -> list:
+    """``readings`` in the same order, holding at most ``_TAIL_LINES`` records each.
+
+    What the readings of one ``past`` agree on is read into it. Readings that stay apart for longer get a ``past``
+    each: a reader is bounded, the records after the point where they part are not.
+    """
+    readings, groups = list(readings), {}
+    for at, item in enumerate(readings):
+        groups.setdefault(id(item.past), []).append(at)
+    todo = list(groups.values())
+    while todo:
+        group = todo.pop()
+        past, rows = readings[group[0]].past, [readings[at].lines for at in group]
+        low, high = min(rows), max(rows)
+        sure = next((at for at, (one, other) in enumerate(zip(low, high)) if one != other), len(low))
+        past.feed(low[:sure])
+        branches = {}
+        for at, row in zip(group, rows):
+            readings[at] = readings[at]._replace(lines=row[sure:])
+            branches.setdefault(row[sure:sure + 1], []).append(at)
+        if max(map(len, rows)) - sure > _TAIL_LINES:
+            for branch in list(branches.values())[1:]:
+                own = past.copy()
+                for at in branch:
+                    readings[at] = readings[at]._replace(past=own)
+            todo += branches.values()
+    return readings
+
+
+def _readings(readings, lines, size, complete):
     """Every way to extend ``readings`` by a poll. The right one is never dropped while no poll misses a record."""
     sizes = [len(raw.encode("utf-8", "replace")) for raw in lines]
     found = {}
-    for end, part, since in readings:
-        known, taken = (base + list(since[-_TAIL_LINES:]))[-_TAIL_LINES:], 0
+    for end, part, past, since in readings:
+        known, taken = (past.base + list(since))[-_TAIL_LINES:], 0
         for fresh in range(len(lines) + 1):
             record = sizes[-fresh] + end.width if fresh else 0
             taken += record
@@ -536,7 +592,7 @@ def _readings(base, readings, lines, size, complete):
                 continue
             moved = end._replace(end=end.end + taken)
             new = since + tuple(lines[len(lines) - fresh:])
-            found[moved.width, moved.end, new] = _Reading(moved, max(rest, 0), new)
+            found[moved.width, moved.end, id(past), new] = _Reading(moved, max(rest, 0), past, new)
     return list(found.values())
 
 
@@ -600,31 +656,32 @@ class StreamAccumulator:
         ends = tuple(item for _, item in pairs)
         return size, ends or (_End(1, size), _End(2, size))
 
-    def _settle(self, doubt, size, known) -> None:
+    def _settle(self, doubt, size) -> None:
         """Keep, close or act on ``doubt`` after its poll was shown. Only what the bytes rule out is replaced."""
         self._doubt = None  # an error below leaves the answer as it was shown
-        reader, base, readings, shown = doubt
+        readings = doubt.readings
         if not 0 < len(readings) <= _MAX_READINGS:
             return
-        right = any(item.lines == shown for item in readings)
-        if right and (known or all(item.lines == shown for item in readings)):
+        same = [item.past is doubt.past and item.lines == doubt.shown for item in readings]
+        if all(same):
             return
-        if not right:  # a file that ends right after a record is the best guess, then the fewest records
-            shown = min(readings, key=lambda item: (item.part > 0, len(item.lines))).lines
-        # What every reading agrees on is no longer in doubt.
-        low, high = min(item.lines for item in readings), max(item.lines for item in readings)
-        sure = next((at for at, (one, other) in enumerate(zip(low, high)) if one != other), len(low))
-        for raw in shown[:sure]:
-            reader.feed(raw)
+        right = any(same)
+        if right:
+            at = same.index(True)
+        else:  # a file that ends right after a record is the best guess, then the fewest records
+            at = min(range(len(readings)), key=lambda at: (
+                readings[at].part > 0, readings[at].past.count + len(readings[at].lines)))
+        readings = _condense(readings)
+        _, _, past, shown = readings[at]
+        same = [item for item in readings if item.past is past and item.lines == shown]
         if not right:
-            live = reader.copy()
-            for raw in shown[sure:]:
+            live = past.reader.copy()
+            for raw in shown:
                 live.feed(raw)
             self._reader, self._line_bytes = live, size
-            self._ends = tuple(item.end for item in readings if item.lines == shown)
-        if any(item.lines != shown for item in readings):
-            readings = [item._replace(lines=item.lines[sure:]) for item in readings]
-            self._doubt = _Doubt(reader, (base + list(shown[:sure]))[-_TAIL_LINES:], readings, shown[sure:])
+            self._ends = tuple(item.end for item in same)
+        if len(same) < len(readings):
+            self._doubt = _Doubt(readings, past, shown)
 
     def ingest(self, output) -> dict:
         if self.stale(output):
@@ -645,14 +702,13 @@ class StreamAccumulator:
         doubt = None if size is None else self._doubt
         known, start = False, ()
         if doubt is not None and grew:
-            doubt = doubt._replace(readings=_readings(doubt.base, doubt.readings, lines, size, complete))
+            doubt = doubt._replace(readings=_readings(doubt.readings, lines, size, complete))
         if base_lines and lines:
             max_k = min(len(base_lines), len(lines))
             ref_ends = _possible_ends(base_lines, lines, ref_bytes, ref_ends)
             if len(lines) >= _TAIL_LINES and ref_bytes is not None and size is not None:
                 if grew:  # the same bytes are no new evidence
-                    start = [_Reading(item, ref_bytes - item.end, ())
-                             for item in ref_ends if item.counted or item.exact]
+                    start = [item for item in ref_ends if item.counted or item.exact]
                     fresh, ref_ends, known = _fresh_lines(base_lines, lines, size, complete, ref_bytes, ref_ends)
                     if fresh:
                         max_k = len(lines) - fresh
@@ -664,9 +720,12 @@ class StreamAccumulator:
         overlap = max(0, base_consumed - slid) if lines else 0
         consumed = overlap
         if doubt is None and start and not known and not retry:
-            readings = _readings(base_lines, start, lines, size, complete)
+            past = _Past(self._reader, base_lines)
+            readings = _readings([_Reading(item, ref_bytes - item.end, past, ()) for item in start],
+                                 lines, size, complete)
             if any(item.lines != tuple(lines[overlap:]) for item in readings):
-                doubt = _Doubt(self._reader.copy(), base_lines, readings, ())
+                past.reader = self._reader.copy()
+                doubt = _Doubt(readings, past, ())
         try:
             for raw in lines[overlap:]:
                 self._reader.feed(raw)
@@ -686,7 +745,7 @@ class StreamAccumulator:
                 else:
                     self._pending = (list(lines), consumed, end_bytes, ends)
         if doubt is not None and (grew or retry):
-            self._settle(doubt, size, known)
+            self._settle(doubt, size)
         elif overlap < len(lines):
             self._doubt = None  # new records in a file of the same size
         if complete and self._pending is None:

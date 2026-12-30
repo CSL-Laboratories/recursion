@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import random
 import subprocess
 import sys
@@ -613,6 +614,35 @@ class StreamProgressContracts(unittest.TestCase):
     def replay(self, module, records, polls) -> list[dict]:
         acc = module.StreamAccumulator()
         return [acc.ingest(poll_at(records, *poll, poll[0] < len(records))) for poll in polls]
+
+    def test_a_poll_that_fits_does_not_end_a_doubt(self) -> None:
+        # 51 records and 79 bytes are exactly as long as 52 records with one more x.
+        x, y = (delta("x") + "\n").encode(), (delta("y" * 100) + "\n").encode()
+        polls = ((49, 1), (50, 82), (51, 79), (52, 0))
+        self.assertEqual(len(x), 79)
+        for live in (True, False):
+            acc = workspace_stream.StreamAccumulator()
+            got = [acc.ingest(poll_at([x] * 49 + [y] * 3, *poll, live or poll[1] > 0)) for poll in polls]
+            self.assertEqual([snapshot["lines"] for snapshot in got], [49, 50, 51, 52])
+            self.assertEqual((got[-1]["text"], acc._doubt), ("x" * 49 + "y" * 300, None))
+
+    def test_a_doubt_that_stays_open_is_bounded(self) -> None:
+        # One more x, or an unfinished record 79 bytes longer: distinct records after it never tell.
+        chunks = ["x"] * 50 + [f"{i:04d}" + "z" * 896 for i in range(4097)]
+        records = [(delta(chunk) + "\n").encode() for chunk in chunks]
+        acc, sizes = workspace_stream.StreamAccumulator(), {}
+        acc.ingest(poll_at(records, 49, 0))
+        for count in range(51, len(records)):
+            acc.ingest(poll_at(records, count, 1))
+            self.assertIsNotNone(acc._doubt, count)
+            if count - 50 in (128, 256, 1024, 4096):
+                sizes[count - 50] = len(pickle.dumps(vars(acc)))  # everything retained, shared strings once
+        self.assertLess(max(sizes.values()), 512 * 1024, sizes)
+        self.assertLess(max(sizes.values()) - min(sizes.values()), 1024, sizes)
+        got, whole = acc.ingest(poll_at(records, len(records), 0, False)), workspace_stream._Reader()
+        for raw in records:
+            whole.feed(raw)
+        self.assertEqual((got, acc._doubt), (whole.snapshot(True), None))
 
     def test_random_repeated_polls_end_with_the_whole_text(self) -> None:
         rng, right, cases = random.Random(1199), 0, 1000

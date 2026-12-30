@@ -83,7 +83,18 @@ _SECRET_ROLES = frozenset({
 })
 _SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
 _SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
-_SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey")
+# Keys are matched as "_"-joined lowercase words ("userPIN" -> "_user_pin_"). Ordinary compounds are cut out first,
+# from a fixed list, so an unknown compound of a secret word ("tokenBlob") stays secret.
+_ORDINARY_KEY_RE = re.compile(
+    r"(?:tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|_insecure"
+    r"|(?:token|cookie|pin|otp|cvv)s?_?(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index"
+    r"|offset|rate|per|ttl|expiry|expires|expiration)|cookies?_?(?:consent|policy|banner|notice|settings|enabled)"
+    r"|_(?:max|min|num|total|input|output|prompt|completion|cached|used|remaining)_?tokens"
+    r"|^_(?:(?:is|can|auto|allow|should)_)?pin_to_(?:taskbar|start|top|bottom|left|right|side|desktop|dock|toolbar"
+    r"|sidebar|screen|home|menu|window))(?=_)"
+)
+_SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
+_SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
 _SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _CHILD_CONTAINER_KEYS = frozenset({"children", "childnodes", "axchildren", "subnodes", "nodes", "elements", "items"})
 _SAFE_STRUCTURAL_KEYS = frozenset({
@@ -366,9 +377,18 @@ def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
     return True
 
 
+def _key_words(key: str) -> str:
+    """The words of ``key`` as "_a_b_", without ordinary compounds such as "tokenCount"."""
+    words = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
+    return _ORDINARY_KEY_RE.sub("_", "_" + re.sub(r"[^a-z]+", "_", words.lower()).strip("_") + "_")
+
+
 def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
     low = val.strip().lower()
     compact = re.sub(r"[^a-z0-9]+", "", low)
+    if re.fullmatch(r"[a-z0-9_.-]+", low):  # an identifier is judged like a key; a label ("PIN, length 4") is not
+        val = _key_words(val)
+        low = compact = val.replace("_", "")
     if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
         return True
     words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
@@ -377,8 +397,8 @@ def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
 
 def _key_holds_secret(key: str, val: Any) -> bool:
     """True when ``key`` names a secret and ``val`` is neither empty nor an explicit "false" flag."""
-    norm = re.sub(r"[^a-z0-9]+", "", key.lower())
-    if not (_str_is_secret_marker(key) or any(tok in norm for tok in _SECRET_KEY_SUBSTR)):
+    words = _key_words(key)
+    if not (_SECRET_KEY_RE.search(words) or any(tok in words.replace("_", "") for tok in _SECRET_KEY_SUBSTR)):
         return False
     kind = type(val)
     if val is None or kind is bool or kind is int or kind is float:

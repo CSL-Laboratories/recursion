@@ -3,7 +3,9 @@
 * A node that holds a secret under a telling key (``password``, ``attributes.api_token``) is redacted,
   and a numeric flag (``"secure": 1``) counts as set.
 * Pixels are 0-based: ``x == width`` and ``y == height`` are off screen.
-* An escrow snapshot checks and copies the items of ``list`` and ``tuple`` subclasses too.
+* An ordinary key that only resembles a secret one (``tokenCount``, ``pinToTaskbar``) hides nothing.
+* An escrow snapshot checks and copies the items of ``list`` and ``tuple`` subclasses too, and never
+  mixes the items of two states of a list that another thread replaces.
 * A screenshot that is not base64 is refused with ``ComputerUseError``.
 
 Every value is fake, and every test runs the same on each system.
@@ -14,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import threading
 import unittest
 
 from recursion_core.hostos import computer_use as desktop
@@ -56,6 +59,13 @@ class SecretNodeContract(unittest.TestCase):
             "password", "Password", "user_password", "userPassword", "pass-word", "passwd", "pwd",
             "passphrase", "passcode", "pin", "userPin", "secret", "client_secret", "token", "api_token",
             "accessToken", "credentials", "api_key", "apiKey", "private-key", "API Key", "api.key",
+            "apikey", "APIKey", "private_key", "auth_token", "authToken", "authtoken", "access_token",
+            "csrf_token", "csrf-token", "XSRFToken", "refreshTokens", "tokens", "token2", "tokenValue", "token_id",
+            "tokenBlob", "bearer", "bearerToken", "cookie", "Set-Cookie", "session_cookie", "sessioncookie",
+            "credential", "userCredential", "otp", "otpCode", "totp", "totp_seed", "PIN", "userPIN", "pin_code",
+            "pincode", "pin-entry", "ssn", "userSSN", "cvv", "cvv2", "cardCvc", "PASSWORD", "PassWord", "secretArn",
+            "tokenCountSecret", "password_token_count", "token_count_token", "Enter PIN to start",
+            "tokenizerPassword", "tokenizerpassword",
         ):
             with self.subTest(key=key):
                 out = self.assert_hidden({"role": "text", key: LEAK, "value": LEAK})
@@ -98,6 +108,42 @@ class SecretNodeContract(unittest.TestCase):
         for key in ("spinning", "shipping", "keyboard", "description", "count"):
             with self.subTest(key=key):
                 self.assert_shown({"role": "text", key: 1, "attributes": {key: "plain"}, "value": "plain"})
+
+    def test_an_ordinary_key_that_resembles_a_secret_one_is_shown(self):
+        child = {"id": "b", "role": "text", "value": "plain"}
+        for key in (
+            "tokenCount", "token_count", "token-count", "TokenCount", "tokencount", "tokenizer", "Tokenizer",
+            "tokenizerName", "tokenized", "tokenization", "tokenLimit", "tokenType", "tokensUsed", "maxTokens",
+            "max_tokens", "inputTokens", "tokenExpiresAt", "pinToTaskbar", "pin_to_taskbar", "PinToStart",
+            "canPinToTop", "pinned", "isPinned", "unpin", "pinLength", "cookieConsent", "cookiesEnabled",
+            "secretary", "insecure", "className", "hotpink", "opinion",
+        ):
+            for val in (7, True, "plain", ["plain"]):
+                with self.subTest(key=key, val=val):
+                    self.assert_shown({"id": "a", "role": "group", key: val, "value": "plain", "children": [child]})
+                    self.assert_shown({"role": "text", "attributes": {key: val}, "value": "plain"})
+                    self.assert_shown({"id": key, "role": "text", "name": key, "value": val})
+                    for name in ("name", "key", "attr"):
+                        self.assert_shown({"role": "text", "attributes": [{name: key, "value": val}], "value": "plain"})
+
+    def test_a_label_that_asks_for_a_secret_hides_its_node(self):
+        for label in ("PIN, length 4", "Enter PIN to start", "PIN (4 digits)", "Token type: Bearer", "PIN", "userPIN"):
+            with self.subTest(label=label):
+                self.assert_hidden({"role": "text", "name": label, "value": LEAK})
+                self.assert_hidden({"role": "text", "attributes": [{"name": label, "value": LEAK}]})
+
+    def test_an_ordinary_key_does_not_shield_a_secret(self):
+        for node in (
+            {"role": "text", "tokenCount": 7, "password": LEAK},
+            {"role": "text", "tokenizer": {"api_token": LEAK}},
+            {"role": "text", "attributes": [{"name": "tokenCount", "value": 7}, {"name": "pin", "value": LEAK}]},
+            {"role": "text", "attributes": {"name": "tokenCount", "value": 7, "authToken": LEAK}},
+            {"role": "text", "attributes": {"name": "tokenCount", "value": 7, "type": "password"}, "value": LEAK},
+            {"role": "text", "attributes": {"name": "Password", "value": ""}, "value": LEAK},
+            {"role": "text", "attributes": {"name": "sensitive field", "value": LEAK}, "value": LEAK},
+        ):
+            with self.subTest(node=node):
+                self.assertIs(True, desktop.redact_accessibility_tree(node).get("redacted"))
 
     def test_only_the_secret_child_is_hidden(self):
         plain = {"id": "a", "role": "text", "value": "plain"}
@@ -164,6 +210,32 @@ class SnapshotContract(unittest.TestCase):
         got = escrow._snapshot(live)
         live.append(2)
         self.assertEqual([1], got)
+
+    def test_a_list_replaced_by_another_thread_is_never_torn(self):
+        # Only a build without a GIL can tear the copy; elsewhere the same contract holds trivially.
+        size, rounds = 16384, 25
+        states = ([1] * size, [2] * size)
+        for kind in (list, _Items):
+            with self.subTest(kind=kind.__name__):
+                live, started, stop = kind(states[0]), threading.Event(), threading.Event()
+
+                def replace(live=live, started=started, stop=stop):
+                    while not stop.is_set():
+                        for state in states:
+                            live[:] = state
+                        started.set()
+
+                writer = threading.Thread(target=replace, daemon=True)
+                writer.start()
+                try:
+                    self.assertTrue(started.wait(30))
+                    got = [escrow._snapshot(live) for _ in range(rounds)]
+                finally:
+                    stop.set()
+                    writer.join(30)
+                self.assertFalse(writer.is_alive())
+                torn = sum(1 for seq in got if len(seq) != size or len(set(seq)) != 1)
+                self.assertEqual(0, torn)
 
     def test_items_and_attributes_of_a_subclass_are_checked(self):
         marked = _Items([1])

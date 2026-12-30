@@ -235,7 +235,9 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
     if isinstance(value, (list, tuple)):
         base = tuple if isinstance(value, tuple) else list
         try:
-            seq = list(base.__iter__(value))  # the stored items: a subclass's own __iter__ could hide some
+            # The stored items: a subclass's own __iter__ or copy could hide some. ``list.copy`` holds the
+            # list's lock, so without a GIL a concurrent ``value[:] = ...`` cannot tear the snapshot.
+            seq = list.copy(value) if base is list else list(tuple.__iter__(value))
         except (RuntimeError, TypeError) as exc:
             raise error_cls("E_CUA_SCHEMA_INVALID") from exc
         copied = [snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,

@@ -30,7 +30,7 @@ import hashlib
 import hmac
 import json
 import re
-from types import MappingProxyType
+from types import MappingProxyType, NoneType
 from typing import NamedTuple
 
 from recursion_core.routes import usage as u
@@ -220,25 +220,28 @@ def canonical(value: object) -> bytes:
     return canonical_text(value).encode("utf-8")
 
 
-_SCALAR_TYPES = (str, int, float, bool, type(None))
+def is_leaf_type(t: type) -> bool:
+    """Exact scalar types only, by identity: a metaclass ``__eq__`` can make a class equal ``str``."""
+
+    return t is str or t is int or t is float or t is bool or t is NoneType
 
 
 def _volatile_key(value: object, depth: int = 0) -> str | None:
     t = type(value)
-    if t in _SCALAR_TYPES or depth > 64:
+    if is_leaf_type(t) or depth > 64:
         return None   # canonical_text refuses the depth itself
     nd = depth + 1
     if t is dict or isinstance(value, Mapping):
         for key, item in value.items():
             if key in VOLATILE:
                 return key
-            if type(item) not in _SCALAR_TYPES:
+            if not is_leaf_type(type(item)):
                 found = _volatile_key(item, nd)
                 if found is not None:
                     return found
     elif t is list or t is tuple or isinstance(value, (list, tuple)):
         for item in value:
-            if type(item) not in _SCALAR_TYPES:
+            if not is_leaf_type(type(item)):
                 found = _volatile_key(item, nd)
                 if found is not None:
                     return found

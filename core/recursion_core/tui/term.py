@@ -40,10 +40,12 @@ import contextlib
 import errno
 import io
 import os
+import queue
 import select
 import shutil
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import TextIO
@@ -59,6 +61,10 @@ PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"  # bracketed paste mode (xter
 READ_BYTES = 4096
 MAX_CONTINUATION_READS = 64
 MAX_KEYMAP_BYTES = 1 << 20
+MAX_TRIES, MAX_TRY_S = 1000, 1.0  # a closing step cut short this often, for this long, interrupts itself
+CLOSE_LAYERS = 256  # nested tries at closing: one is lost to each interrupt that comes just as it begins
+HANDOFF_S = 1.0  # the longest wait for one of the loop's own threads to begin closing: many of its ticks
+MAX_COLUMNS, MAX_LINES = 4096, 4096  # a frame holds every cell, so a size past any real display is cut to this
 FLAGS = {"--plain": "plain", "--screen-reader": "plain", "--no-alt-screen": "no_alt_screen", "--no-color": "no_color",
          "--print-keys": "print_keys"}
 USAGE = ("usage: recursion-tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] "
@@ -145,18 +151,22 @@ def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
             for line in stdin:
                 yield line
 
-    app.open()
-    flush()
-    for raw in commands():
-        line = raw.strip()
-        if line.removeprefix("/") in ("q", "quit", "exit"):
-            break
-        if line:
-            app.sync_conditions()  # a condition that appeared with time alone is said before the answer
-            app.command(line)
-            flush()
-    if not app.closed:
-        app.close()
+    try:
+        app.open()
+        flush()
+        for raw in commands():
+            line = raw.strip()
+            if line.removeprefix("/") in ("q", "quit", "exit"):
+                break
+            if line:
+                app.sync_conditions()  # a condition that appeared with time alone is said before the answer
+                app.command(line)
+                flush()
+    except KeyboardInterrupt:
+        pass  # Ctrl-C while a command runs closes, as it does while a line is read
+    finally:  # input that is not text, or a failed command, still closes the app
+        if not app.closed:
+            app.close()
     flush()
     return 0
 
@@ -178,6 +188,7 @@ class Tty:
     esc_wait_s = ESC_WAIT_S
     _decoder: KeyDecoder | None = None
     _ready: collections.deque | None = None
+    _saved: list | None = None  # the mode to put back; None once it is
 
     def __init__(self, stdin: TextIO) -> None:
         try:
@@ -195,8 +206,12 @@ class Tty:
             pass
         else:
             if size.columns > 0 and size.lines > 0:
-                return size
-        return shutil.get_terminal_size()
+                return self._bounded(size)
+        return self._bounded(shutil.get_terminal_size())  # COLUMNS and LINES may hold any number
+
+    @staticmethod
+    def _bounded(size: os.terminal_size) -> os.terminal_size:
+        return os.terminal_size((min(size.columns, MAX_COLUMNS), min(size.lines, MAX_LINES)))
 
     @contextlib.contextmanager
     def cbreak(self):
@@ -206,8 +221,8 @@ class Tty:
 
         import termios
 
-        saved = termios.tcgetattr(self.fd)
-        mode = list(saved)
+        self._saved = termios.tcgetattr(self.fd)
+        mode = list(self._saved)
         # iflag: every input translation off, as tty.cfmakeraw does: an inherited IGNCR or INLCR would drop
         # or rewrite a pasted CR or LF (review of a1f16a20, C2).
         mode[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.IGNPAR | termios.PARMRK | termios.INPCK
@@ -221,13 +236,24 @@ class Tty:
             termios.tcsetattr(self.fd, termios.TCSAFLUSH, mode)
             yield
         finally:
+            self.restore_mode()
+
+    def restore_mode(self) -> None:
+        """Put the saved mode back, unless it is back: a call that was cut short can be made again."""
+
+        while self._saved is not None:
+            import termios
+
             try:
-                termios.tcsetattr(self.fd, termios.TCSADRAIN, saved)
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self._saved)
             except termios.error as err:  # a hung-up terminal has no mode to restore: that is its EIO
-                eio = bool(err.args and err.args[0] == errno.EIO)
+                code = err.args[0] if err.args else None
+                if code == errno.EINTR:  # a signal while the output drained; Python retries only its own calls
+                    continue
                 # The hangup may come after the last read (q was already read): ask the terminal itself.
-                if not (eio and (self.eof or self._hung_up())):
+                if not (code == errno.EIO and (self.eof or self._hung_up())):
                     raise
+            self._saved = None
 
     def _hung_up(self) -> bool:
         """The terminal reports a hangup now (POLLHUP), whether or not a read has seen it yet."""
@@ -292,6 +318,154 @@ class Tty:
         units = len(keys) + decoder.discarded - discarded_before
         burst = units > 1 or bool(keys) and (held_before or decoder.holding or decoder.in_paste)
         self._ready.extend((key, burst) for key in keys)
+
+
+def _run_all(steps: list[Callable[[], object]], raised: list[Exception]) -> None:
+    """Run every step in order, whatever the ones before it raised (``raised`` gets that). A step leaves ``steps``
+    only when it has ended: after an interrupt, which ends this call instead, another call goes on from the step
+    that was cut short. So every step must allow being made again."""
+
+    try:
+        steps[0]()
+    except Exception as exc:  # noqa: BLE001 - raised again after the last step
+        raised.append(exc)
+    del steps[0]
+    if steps:
+        _run_all(steps, raised)
+
+
+class _Due(Exception):
+    """Ends the loop on its own thread, which then closes the TUI."""
+
+
+class _uninterrupted:  # noqa: N801 - used like a function
+    """A call that runs every step in order, to its end, however often SIGINT comes, and then raises the first
+    failure (``raised``, to which the caller may add its own), or else an interrupt that came meanwhile.
+
+    Python runs signal handlers on the main thread only, so the steps get a thread of their own, which no Ctrl-C
+    can cut short, and the caller waits for it, again after each interrupt. ``reserve`` starts that thread ahead of
+    time; it is asked for once, and is only a help. When the host gives none, for whatever reason, other threads
+    may ``stand_in`` for it: any that call ``serve`` when ``due`` says so, and the first to come runs the steps. They
+    may all be held up, even by what only the steps let go of, so they have ``patience`` seconds to come. After
+    that, or with no such thread, the steps run in the caller's, and one that an interrupt cuts short there is made
+    again, until each has ended.
+
+    The caller hands over and waits with single calls in C. ``Event.set`` and ``Event.wait`` are Python code: an
+    interrupt inside them can leave their lock held or let go twice, and the other thread stuck on it."""
+
+    def __init__(self, *steps: Callable[[], object]) -> None:
+        self._steps, self.raised, self._cut = list(steps), [], None
+        self._go, self._gate = queue.SimpleQueue(), threading.Lock()
+        self._gate.acquire()  # let go when the thread has run the steps
+        self._asked, self._worker = False, None
+        self._runner: dict[str, int] = {}  # the one thread that runs the steps
+        self._patience, self._wake = 0.0, None  # of the threads that stand in, when there are any
+
+    def reserve(self) -> bool:
+        """Ask the host for the thread, the first time; whether there is one."""
+
+        if not self._asked:
+            self._asked = True
+            worker = threading.Thread(target=self.serve, name="recursion-tui-teardown", daemon=True)
+            try:
+                worker.start()
+            except Exception:  # noqa: BLE001 - RuntimeError: none left; PermissionError, say: an audit hook's refusal
+                return False
+            self._worker = worker  # not when start() was cut short: it may come late to the steps, or never
+        return self._worker is not None
+
+    def stand_in(self, patience: float, wake: Callable[[object], object]) -> None:
+        """The threads that stand in have ``patience`` seconds to come; ``wake(None)``, a call in C, gets one going."""
+
+        self._patience, self._wake = patience, wake
+
+    def stands_in(self) -> bool:
+        return self._wake is not None
+
+    def due(self) -> bool:
+        return self.stands_in() and not self._go.empty()
+
+    def serve(self) -> None:
+        """Wait until the steps are due, and run them, unless another thread does."""
+
+        self._go.put(self._go.get())  # there for the next one too
+        if self._runs_here():
+            self._worker = threading.current_thread()
+            try:
+                self._run()
+            finally:
+                self._gate.release()
+
+    def _runs_here(self) -> bool:
+        me = threading.get_ident()
+        return self._runner.setdefault("ident", me) == me  # one call in C, with the same answer when asked again
+
+    def _left_to_caller(self) -> bool:
+        if self._worker is not None:  # it is there for this alone, or has begun
+            return False
+        until = time.monotonic() + self._patience
+        if self.stands_in():
+            self._wake(None)
+        while not self._runner and time.monotonic() < until:
+            time.sleep(0.001)
+        return self._runs_here()  # from here on it is too late for the others: they run no step
+
+    def _run(self) -> None:
+        step, tries, since = None, 0, 0.0
+        while self._steps:
+            try:
+                _run_all(self._steps, self.raised)
+            except BaseException as exc:  # noqa: BLE001 - raised again after the last step
+                self._cut = self._cut or exc
+                if step is not self._steps[0]:
+                    step, tries, since = self._steps[0], 0, time.monotonic()
+                tries += 1
+                if tries >= MAX_TRIES and time.monotonic() - since >= MAX_TRY_S:
+                    del self._steps[0]  # on to the ones after it, rather than round and round for ever
+
+    def around(self, body: Callable[[], object], layers: int = CLOSE_LAYERS) -> None:
+        """Run ``body``, then the steps. The tries at closing are laid down before ``body`` begins, one around the
+        other, because an interrupt that comes just as a ``finally`` calls out skips that call. Each one begins with
+        a call in C, which is made all the same: from there on the thread closes the TUI, whatever happens here."""
+
+        try:
+            if layers > 1:
+                self.around(body, layers - 1)
+            else:
+                body()
+        finally:
+            self._go.put(True)  # one too many does no harm
+            self()
+
+    def __call__(self) -> None:
+        try:
+            while self._steps:
+                try:
+                    self.reserve()
+                    self._go.put(True)
+                    if self._left_to_caller():
+                        self._run()
+                    else:
+                        self._gate.acquire()
+                except BaseException as exc:  # noqa: BLE001 - an interrupt, or what the host's handler raises
+                    self._cut = self._cut or exc
+        finally:
+            if self._steps:  # another one, while the last was being noted
+                self()
+        while self._worker is not None:
+            try:
+                self._worker.join()  # its work is done: this only waits for it to be gone
+                self._worker = None
+            except BaseException as exc:  # noqa: BLE001 - as above
+                self._cut = self._cut or exc
+        first = [*self.raised, self._cut][0]
+        self.raised.clear()
+        self._cut = None
+        if first is not None:
+            try:
+                raise first
+            finally:
+                del first  # its traceback holds this frame
 
 
 def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, alt_screen: bool = True,
@@ -373,33 +547,103 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         painter, reader = InlinePainter(app.color), LogReader(app)
         loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
                     render=lambda: [], size=size, **tick)
-    try:
-        if alt_screen:
-            write("\x1b[?1049h\x1b[?25l")
-        with terminal.cbreak():
+    mode = contextlib.ExitStack()
+
+    def mode_back() -> None:
+        mode.close()
+        getattr(terminal, "restore_mode", lambda: None)()  # does nothing unless the line above was cut short
+
+    ending: list[str] = []
+
+    def leave_inline() -> None:
+        if not ending:  # the painter and the reader each give their last text once
+            ending.append(painter.end(reader.new_lines()))
+        write(ending[0])
+
+    threads: list[threading.Thread] | None = getattr(loop, "_threads", None)  # None: a loop that keeps no list
+    halted = threading.Event()
+    halted.set()
+
+    def lockless() -> bool:
+        """The step runs on the main thread, where an interrupt could leave a lock held, for the next try to wait on."""
+
+        return threads is not None and threading.current_thread() is threading.main_thread()
+
+    def fence() -> None:
+        if not lockless():  # else halt() does for both: every paint holds the loop's lock
+            sched.stop()
+
+    def halt() -> None:
+        if lockless():  # what shutdown() does, but it takes no lock
+            loop._halt = halted
+            while loop._paint_lock.locked():  # a paint under way ends first; a later one finds the loop halted
+                time.sleep(0.001)
+            for lane in loop._lanes.values():  # also ends a worker whose start was cut short before it was listed
+                lane.put(None)
+            for t in threads:
+                t.join(0 if t is loop._lane_threads.get("stop") and app.pending_stops else loop.join_timeout_s)
+            return
+        if threads:
+            me = threading.current_thread()  # one of the loop's own, when it stands in: it ends after this
+            threads[:] = [t for t in threads if t is not me]
+        loop.shutdown()
+
+    # The terminal gets its own mode back first, so a second Ctrl-C is a real SIGINT and can come in any of these
+    # steps. It is raised after the last one: painting ends, then the workers, then the app closes and the screen
+    # is put back. The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
+    # takes no event after close, so close is the last event whatever that thread does next.
+    steps: list[Callable[[], object]] = [mode_back] if sched is None else [mode_back, fence]
+    steps += [halt, lambda: app.closed or app.close(), lambda: write(PASTE_OFF)]
+    if alt_screen:
+        steps.append(lambda: write("\x1b[?25h\x1b[?1049l"))
+    else:
+        steps.append(leave_inline)
+    closing = _uninterrupted(*steps)
+
+    # The loop's own threads may have to close the TUI: its worker for requests, once woken, or the one that paints, at
+    # its next tick; or either when it ends. Whether they have to is known only once they run, so all get the means. The
+    # worker for Stops is not woken: a Stop asked for just now is still sent.
+    def size_until_due() -> tuple[int, int]:
+        if closing.due():
+            raise _Due
+        return size()
+
+    def lent(work: Callable[..., None]) -> Callable[..., None]:
+        def run_and_close(_loop: Loop, *args) -> None:
+            try:
+                with contextlib.suppress(_Due):
+                    work(*args)
+            finally:
+                if closing.stands_in():
+                    closing.serve()
+
+        return run_and_close.__get__(loop)
+
+    if threads is not None:
+        loop.run, loop._lane, loop._size = lent(loop.run), lent(loop._lane), size_until_due
+
+    def session() -> None:
+        try:
+            if alt_screen:
+                write("\x1b[?1049h\x1b[?25l")
+            mode.enter_context(terminal.cbreak())
             write(PASTE_ON)
             loop.start()
+            # Only now: where the host gives three threads they are the loop's, and closing does without a fourth.
+            if not closing.reserve() and threads:
+                closing.stand_in(min(loop.join_timeout_s, HANDOFF_S), loop._lanes["other"].put)
             while not app.closed:
                 key = terminal.read_key(min(0.01, idle_s) if app.closing else idle_s)
                 if key:
                     loop.press(key, burst=bool(getattr(terminal, "burst", False)))
                 elif getattr(terminal, "eof", False) or gone[0]:
                     break  # the terminal ended (R2 finding 10): close below; never read or paint it again
-    except KeyboardInterrupt:
-        pass  # a SIGINT from outside closes, below, like q: nothing is sent
-    finally:
-        # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
-        # takes no event after close, so close is the last event whatever that thread does next.
-        if sched is not None:
-            sched.stop()
-        loop.shutdown()
-        if not app.closed:
-            app.close()
-        write(PASTE_OFF)
-        if alt_screen:
-            write("\x1b[?25h\x1b[?1049l")
-        else:
-            write(painter.end(reader.new_lines()))
+        except KeyboardInterrupt:
+            pass  # a SIGINT from outside closes, below, like q: nothing is sent
+        except BaseException as exc:  # noqa: BLE001 - raised again after the last step
+            closing.raised.append(exc)
+
+    closing.around(session)
     if alt_screen:  # also after the screen hung up: stderr may be another stream that still works (a log file)
         err = stderr or sys.stderr
         try:

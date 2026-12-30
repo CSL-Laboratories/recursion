@@ -1,17 +1,7 @@
 """Capability probing, wire boundaries and process-local turn reservations."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
-import json
-import math
-import os
-import stat
-import sys
-import threading
-import time
-import weakref
+import base64, hashlib, hmac, json, math, os, stat, sys, threading, time, weakref
 from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
@@ -34,9 +24,7 @@ E_WIRE_NO_TERMINAL_FRAME = "E_WIRE_NO_TERMINAL_FRAME"
 E_WIRE_EXIT_AFTER_TERMINAL = "E_WIRE_EXIT_AFTER_TERMINAL"
 E_WIRE_REMOVED_SURFACE = "E_WIRE_REMOVED_SURFACE"
 E_WIRE_FENCE_PATH = "E_WIRE_FENCE_PATH"
-MAX_FRAME_BYTES = 1_048_576
-Q_MAX = 64
-T_MAX = 8
+MAX_FRAME_BYTES, Q_MAX, T_MAX = 1_048_576, 64, 8
 EFFECT_CARD_SCHEMA = "csl.effect-card/v1"
 CAUSAL_RING_SCHEMA = "csl.causal-ring/v2"
 SAVI_DECISION_SCHEMA = "csl.savi-decision/v1"
@@ -143,8 +131,7 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
     public = base64.urlsafe_b64encode(key.public_key().public_bytes_raw()).decode().rstrip("=")
     proposer = dict(principal_id="agent:wire", principal_kind="agent", key_alg="ed25519", pubkey_b64u=public)
     cid = str(int.from_bytes(os.urandom(8), "big"))
-    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None,
-                tool=action, cwd=None, input=params)
+    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None, tool=action, cwd=None, input=params)
     digest = effect_card.bound_call_digest("engine_tool", call)
     card = dict(schema=EFFECT_CARD_SCHEMA, canon=effect_card.CANON_PROFILE, proposer=proposer, card_id=cid,
                 issued_at_ms=time.time_ns() // 1_000_000 if issued_at_ms is None else issued_at_ms,
@@ -163,16 +150,18 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
 
 def record_wire_telemetry(plane, table="pa_event", **fields):
     from recursion_core.events import split_plane
-    if isinstance(plane, split_plane.PlaneAWriteHandle):
-        return plane.record(table, **fields)
-    return plane.record_telemetry(table, **fields)
+    record = plane.record if isinstance(plane, split_plane.PlaneAWriteHandle) else plane.record_telemetry
+    return record(table, **fields)
 
 
 def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
     from recursion_core.hostos import preexec_seam
     from recursion_core.win32 import lpac_pool
-    if not slot.slot_id or not argv or (lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
-        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot")
+    # A str is a sequence of its characters, so "cmd" would run "c".
+    if (not slot.slot_id or type(argv) is not list and type(argv) is not tuple or not argv
+            or any(type(arg) is not str or "\0" in arg for arg in argv)
+            or lpac_slot is not None and lpac_slot.state != lpac_pool.SlotState.IDLE):
+        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid spawn slot or argv")
     return preexec_seam.TrampolineSpec(argv[0], tuple(argv), preexec_seam.scrub_env(slot.env or {}),
                                         keep_fds=(0, 1, 2, *pass_fds))
 
@@ -252,12 +241,10 @@ class AnchoredBinary:
     def verify_unchanged(self):
         try:
             current = os.fstat(self._file.fileno())
-            if (not os.path.samestat(self._identity, current)
-                    or not os.path.samestat(os.lstat(self.path), current)):
-                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
             # A read-only sharing mode excludes other writers for the lifetime
             # of the Windows handle. Unlocked descriptors also need a content check.
-            if self.fd is None or self.digest == self._hash():
+            if (os.path.samestat(self._identity, current) and os.path.samestat(os.lstat(self.path), current)
+                    and (self.fd is None or self.digest == self._hash())):
                 return
         except (OSError, ValueError) as exc:
             raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
@@ -284,29 +271,29 @@ def build_override_card(action, params, *, signer, gate_kind="security", target_
                                         target_ref=target_ref, issued_at_ms=issued_at_ms)
 
 
+def _card_bytes(value):
+    from recursion_core.approvals import effect_card as cards
+    if isinstance(value, (cards.EffectCard, cards.EffectApproval)):
+        return value.canonical
+    return cards.jcs_bytes(value) if isinstance(value, dict) else value
+
+
 def verify_override_approval(override_card, approval, *, expected_action: str, expected_params: Mapping,
                              trusted_proposers: Mapping, trusted_approvers: Mapping, replay_ledger,
                              gate_kind: str = "security", now_ms: int | None = None,
                              card_ttl_ms: int = 300_000) -> EffectApproval:
     from recursion_core.approvals import effect_card as cards
-
-    def raw(value):
-        if isinstance(value, (cards.EffectCard, cards.EffectApproval)):
-            return value.canonical
-        return cards.jcs_bytes(value) if isinstance(value, dict) else value
-
-    if (not trusted_proposers or not trusted_approvers
-            or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
+    if not trusted_proposers or not trusted_approvers or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate)):
         raise ValueError("pinned authorities and replay ledger required")
     now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
-    card = cards.verify(raw(override_card), trusted_proposers=trusted_proposers)
+    card = cards.verify(_card_bytes(override_card), trusted_proposers=trusted_proposers)
     proposed = cards.parse_strict_jcs(card.canonical)
     effect, issued = proposed["effect"], proposed["issued_at_ms"]
     if (proposed["gate"]["kind"] != gate_kind or effect["action"] != expected_action
             or cards.jcs_bytes(effect["params"]) != cards.jcs_bytes(dict(expected_params))
             or type(card_ttl_ms) is not int or not issued <= now <= issued + card_ttl_ms):
         raise ValueError("override scope or lifetime mismatch")
-    decision = cards.verify_approval(raw(approval), card, trusted_approvers=trusted_approvers,
+    decision = cards.verify_approval(_card_bytes(approval), card, trusted_approvers=trusted_approvers,
                                      replay_ledger=replay_ledger, now_ms=now)
     if decision.decision != "approve" or decision.issued_at_ms < issued:
         raise ValueError("override not approved")
@@ -326,12 +313,10 @@ def _require_override(code, action, params, override_card=None, override_approva
 def probe_cli_binary(binary_path, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
                      runner=None, handshake_fn=None, timeout_s=10, override_card=None, override_approval=None,
                      trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> ProbeReport:
-    with open_binary_anchored(binary_path) as anchored:
-        return _probe_anchored(anchored, adapter_name=adapter_name, pinned_fingerprints=pinned_fingerprints,
-                               pinned_schema_epoch=pinned_schema_epoch, runner=runner, handshake_fn=handshake_fn,
-                               timeout_s=timeout_s, override_card=override_card, override_approval=override_approval,
-                               trusted_proposers=trusted_proposers, trusted_approvers=trusted_approvers,
-                               replay_ledger=replay_ledger)
+    # Every option is named above, so a misspelled one is a TypeError before the binary is opened.
+    options = dict(locals())
+    with open_binary_anchored(options.pop("binary_path")) as anchored:
+        return _probe_anchored(anchored, **options)
 
 
 def _probe_anchored(anchored, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
@@ -345,7 +330,7 @@ def _probe_anchored(anchored, *, adapter_name="acp", pinned_fingerprints, pinned
 
 def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> TerminalResult:
     if terminal_frame is not None and frame_valid:
-        if exit_code != 0:
+        if type(exit_code) is not int or exit_code != 0:
             err = WireAdmissionError(E_WIRE_EXIT_AFTER_TERMINAL)
             err.terminal_frame = terminal_frame
             raise err
@@ -355,55 +340,63 @@ def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> Termi
     return TerminalResult(False, exit_code, None, "", E_WIRE_NO_TERMINAL_FRAME)
 
 
-def cli_frames(frames):
+def _decode_frame(raw, max_bytes=MAX_FRAME_BYTES):
     from recursion_core.approvals.effects import EffectRefused, read_json_strict
+    try:
+        # Text is never shorter in UTF-8. Do not encode what is already over the limit.
+        if type(raw) is str and len(raw) <= max_bytes:
+            raw = raw.encode()
+        # A subclass can report any length.
+        if type(raw) is not bytes and type(raw) is not bytearray or not 0 < len(raw) <= max_bytes:
+            raise WireAdmissionError(E_WIRE_ADMISSION, "invalid frame size")
+        return read_json_strict(raw.decode("utf-8"))
+    except (EffectRefused, UnicodeError) as exc:
+        raise WireAdmissionError(E_WIRE_ADMISSION) from exc
+
+
+def cli_frames(frames):
     for msg in frames:
-        if isinstance(msg, (bytes, str)):
-            try:
-                raw = msg.encode() if isinstance(msg, str) else msg
-                if len(raw) > MAX_FRAME_BYTES:
-                    raise WireAdmissionError(E_WIRE_ADMISSION)
-                msg = read_json_strict(raw.decode())
-            except (EffectRefused, UnicodeError) as exc:
-                raise WireAdmissionError(E_WIRE_ADMISSION) from exc
+        msg = msg if isinstance(msg, dict) else _decode_frame(msg)
         if not isinstance(msg, dict):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         yield msg
 
 
 def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> dict:
-    from recursion_core.approvals.effects import EffectRefused, read_json_strict
-    if not isinstance(raw_frame, (bytes, bytearray)) or not 0 < len(raw_frame) <= max_bytes:
-        raise WireAdmissionError(E_WIRE_ADMISSION, "invalid frame size")
-    try:
-        frame = read_json_strict(raw_frame.decode("utf-8"))
-        if isinstance(frame, dict) and frame.get("schema") in ADMITTED_WIRE_SCHEMAS:
-            return frame
-    except (TypeError, UnicodeError, EffectRefused) as exc:
-        raise WireAdmissionError(E_WIRE_ADMISSION) from exc
+    frame = None if type(raw_frame) is str else _decode_frame(raw_frame, max_bytes)
+    if type(frame) is dict and type(frame.get("schema")) is str and frame["schema"] in ADMITTED_WIRE_SCHEMAS:
+        return frame
     raise WireAdmissionError(E_WIRE_ADMISSION, "unknown schema")
 
 
+def _is_number(value: object) -> bool:
+    # Identity, not membership: a metaclass __eq__ can equal any type.
+    return type(value) is int or type(value) is float
+
+
 def _savi_pass(record, alpha):
-    fields = {"schema", "gate", "verdict", "e_value_str", "candidate_id", "e_value", "e_plus"}
-    if (not isinstance(record, Mapping) or not set(record) <= fields or record.get("schema") != SAVI_DECISION_SCHEMA
-            or record.get("verdict") != "PASS" or not isinstance(record.get("gate"), str) or not record["gate"].strip()
-            or "candidate_id" in record and not (isinstance(record["candidate_id"], str) and record["candidate_id"].strip())
-            or type(record.get("e_value_str")) is not str):
+    if not isinstance(record, Mapping) or not len(record) <= 7:
+        return False
+    # Judge one snapshot of exact types: a live mapping can answer each lookup differently.
+    record, required = dict(record), {"schema", "gate", "verdict", "e_value_str"}
+    if (not required <= set(record) <= required | {"candidate_id", "e_value", "e_plus"}
+            or any(type(record.get(k, "-")) is not str or not record.get(k, "-").strip() for k in (*required, "candidate_id"))
+            or record["schema"] != SAVI_DECISION_SCHEMA or record["verdict"] != "PASS"):
         return False
     try:
         value = float(record["e_value_str"])
     except (ValueError, OverflowError):
         return False
     return (math.isfinite(value) and repr(value) == record["e_value_str"] and value >= 1.0 / alpha
-            and all(type(record[k]) in (int, float) and record[k] == value for k in ("e_value", "e_plus") if k in record))
+            and all(_is_number(record[k]) and record[k] == value for k in ("e_value", "e_plus") if k in record))
 
 
 def _validate_crossover_inputs(agent_count, alpha):
     if type(agent_count) is not int or agent_count <= 0:
         raise WireAdmissionError(E_WIRE_ADMISSION)
-    if type(alpha) not in (int, float) or not 0 < alpha < 1 or not math.isfinite(alpha):
-        raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha")
+    # A count with no JSON number cannot be signed into a decision.
+    if not _is_number(alpha) or not 0 < alpha < 1 or agent_count >= 2**53:
+        raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha or agent count")
 
 
 def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alpha=0.05, override_card=None,
@@ -417,6 +410,9 @@ def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alp
 
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
+    # A finite negative timeout polls once. The float bounds refuse NaN, -inf and an int no float can hold.
+    if timeout is not None and not (_is_number(timeout) and -sys.float_info.max <= timeout <= threading.TIMEOUT_MAX):
+        raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid timeout")
     return wake_event.wait(timeout), 0
 
 
@@ -426,7 +422,8 @@ _issuers = weakref.WeakKeyDictionary()
 
 def _authenticate(decision, adapter_name):
     with _lock:
-        if isinstance(decision, AdmissionDecision) and decision.admitted and decision.adapter_name == adapter_name:
+        if (type(decision) is AdmissionDecision and type(adapter_name) is str and decision.admitted
+                and decision.adapter_name == adapter_name):
             try:
                 issuer, agent_id = _issuers.get(decision, (None, None))
                 if issuer and hmac.compare_digest(decision.token_hex, issuer._tag(decision)):
@@ -460,7 +457,7 @@ class FleetAdmissionController:
 
     def _cwnd(self, val):
         val = self._quota_broker.cwnd_sum() if self._quota_broker is not None else val
-        if type(val) not in (int, float) or val < 0 or val > sys.float_info.max or not math.isfinite(val):
+        if not _is_number(val) or not 0 <= val <= sys.float_info.max:
             raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
         return int(val)
 
@@ -470,6 +467,9 @@ class FleetAdmissionController:
             return len(self._queue)
 
     def enqueue_turn(self, request_id):
+        # dequeue_turn answers None for an empty queue, so None is not a request.
+        if type(request_id) is not str or not 0 < len(request_id) <= 4096:
+            raise WireAdmissionError(E_WIRE_ADMISSION, "invalid request id")
         with self._state_lock:
             if len(self._queue) >= self._q_max:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
@@ -494,22 +494,23 @@ class FleetAdmissionController:
                    cwnd_sum=1, t_max=None, alpha=0.05, agent_id=None, override_card=None, override_approval=None,
                    trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> AdmissionDecision:
         _validate_crossover_inputs(agent_count, alpha)
-        if not isinstance(adapter_name, str) or not adapter_name or self._airlock is not None and not agent_id:
+        if (type(adapter_name) is not str or not adapter_name
+                or self._airlock is not None and (type(agent_id) is not str or not agent_id)):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         if self._airlock is not None:
             self._airlock.check_turn(agent_id)
-        if probe_report is not None and (not isinstance(probe_report, ProbeReport) or not probe_report.handshake_ok
-                                         or probe_report.adapter_name != adapter_name or probe_report.tokens_spent):
+        if probe_report is not None and (
+                type(probe_report) is not ProbeReport or probe_report.handshake_ok is not True
+                or type(probe_report.schema_epoch) is not str or type(probe_report.adapter_name) is not str
+                or probe_report.adapter_name != adapter_name or probe_report.tokens_spent):
             raise WireAdmissionError(E_WIRE_ADMISSION)
         with self._admit_lock, self._rlock(self._quota_broker):
             cap = self._t_max if t_max is None else t_max
-            with self._state_lock:
-                cur_queued, cur_inflight = len(self._queue), len(self._active)
-            if (type(cap) is not int or not 1 <= cap <= self._t_max
-                    or cur_queued >= self._q_max or cur_inflight >= cap):
+            inflight = self.inflight
+            if type(cap) is not int or not 1 <= cap <= self._t_max or self.queued >= self._q_max or inflight >= cap:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             limit = min(cap, self._cwnd(cwnd_sum))
-            if self.queued >= self._q_max or cur_inflight >= limit:
+            if self.queued >= self._q_max or inflight >= limit:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             # Crossover consumes the nonce. Later enqueues cannot revoke this admission.
             check_crossover(agent_count, savi_record=savi_record, alpha=alpha, override_card=override_card,

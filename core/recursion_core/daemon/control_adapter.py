@@ -1117,7 +1117,7 @@ class DaemonControl:
         if method == 'POST' and path in ('/v1/runs/stop', '/v1/operator'):
             try:
                 payload = json.loads(body or b'')
-            except ValueError:
+            except (ValueError, RecursionError):  # a body nested past the parser's limit is malformed too
                 payload = None
             if not isinstance(payload, dict):
                 return 400, b'{"error": "request_invalid"}'

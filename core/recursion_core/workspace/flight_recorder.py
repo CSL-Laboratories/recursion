@@ -448,6 +448,7 @@ class RecordedSession:
         with self._lock:
             if self._finished:
                 raise RuntimeError("session already finalized")
+            assistant_claim, cot_trace = _wt.utf8_safe(assistant_claim), _wt.utf8_safe(cot_trace)
             extra_prose = len(assistant_claim.encode("utf-8")) + len(cot_trace.encode("utf-8"))
             if extra_prose:
                 self._reserve_projected_locked(extra_prose_bytes=extra_prose)

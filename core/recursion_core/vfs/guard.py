@@ -6,6 +6,7 @@ tree. When it left any held directory unchecked, a clean exit runs one full ``ve
 close and raises if a directory moved, so nothing read under the guard is accepted without that check.
 """
 
+import errno
 import functools
 import os
 import stat
@@ -33,6 +34,15 @@ def identity(path):
     except FileNotFoundError:
         return None
     return info.st_dev, info.st_ino
+
+
+def same_file(path, expected) -> None:
+    """Raise ``OSError`` unless ``path`` still names the file whose ``identity`` was ``expected``."""
+    found = identity(path)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "the file is gone", path)
+    if found != expected:
+        raise OSError(errno.ESTALE, "another file took its place", path)
 
 
 def discard(path) -> None:

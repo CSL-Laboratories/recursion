@@ -1,11 +1,13 @@
 """Contracts for the Windows one-file publish: rollback of new directories, read-only files, parent spelling.
 
 Every test publishes with ``platform="nt"`` on every host. On a real Windows host NTFS itself refuses to
-unlink a read-only file and to remove a directory that is held open. Elsewhere ``ntfs_rules`` adds those two
-refusals around the publish, so the same assertions hold, and mean the same, on every host.
+unlink a read-only file, to remove a directory that is held open and to rename over an existing file.
+Elsewhere ``ntfs_rules`` adds those refusals around the publish, so the same assertions hold, and mean the
+same, on every host.
 """
 
 import contextlib
+import errno
 import os
 import stat
 import unittest
@@ -19,12 +21,12 @@ HELD = OSError(32, "injected sharing violation")
 
 @contextlib.contextmanager
 def ntfs_rules():
-    """The two NTFS refusals this module is about, where the host does not make them itself."""
+    """The NTFS refusals this module is about, where the host does not make them itself."""
     if guard._win_handle_supported():
         yield
         return
     held = set()
-    real_remove, real_rmdir = os.remove, os.rmdir
+    real_remove, real_rmdir, real_rename = os.remove, os.rmdir, os.rename
     real_pin, real_unpin = guard.PathGuard.pin, getattr(guard.PathGuard, "unpin", None)
 
     def remove(path, *args, **kwargs):
@@ -37,6 +39,11 @@ def ntfs_rules():
             raise PermissionError(13, "directory is held open")
         real_rmdir(path, *args, **kwargs)
 
+    def rename(src, dst, *args, **kwargs):
+        if os.path.lexists(dst):
+            raise FileExistsError(17, "the destination exists")
+        real_rename(src, dst, *args, **kwargs)
+
     def pin(self, path):
         real_pin(self, path)
         held.add(path)
@@ -48,6 +55,7 @@ def ntfs_rules():
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(publish.os, "remove", remove))
         stack.enter_context(mock.patch.object(publish.os, "rmdir", rmdir))
+        stack.enter_context(mock.patch.object(publish.os, "rename", rename))
         stack.enter_context(mock.patch.object(guard.PathGuard, "pin", pin))
         if real_unpin is not None:
             stack.enter_context(mock.patch.object(guard.PathGuard, "unpin", unpin))
@@ -444,6 +452,138 @@ class RollbackRaceTests(PublishCase):
             self.assertEqual(outcome(publish._publish_by_path, plan, "case"), ("PublishRefused", "case_conflict"))
         self.assertTrue(made)
         self.assertEqual(tree_bytes(self.root), before)
+
+
+class ForeignStagingFileTests(PublishCase):
+    """Another writer swaps a staging file by rename: its file is never deleted, and never called ours."""
+
+    FOREIGN = b"foreign\n"
+
+    def swap(self, kind):
+        """Return a hook that puts another file at the staging name ending in ``kind``, once."""
+        done = []
+
+        def call(_path=None):
+            name = next((name for name in os.listdir(self.root)
+                         if name.startswith(publish.STAGE_PREFIX) and name.endswith(kind)), None)
+            if name is not None and not done:
+                done.append(name)
+                os.replace(write(self.root, "other", self.FOREIGN), self.path(name))
+        return call
+
+    def after_close(self, action):
+        """Run ``action`` after each ``os.close``: Windows replaces no file that is still open."""
+        real = os.close
+
+        def close(fd):
+            real(fd)
+            action()
+        return mock.patch.object(publish.os, "close", close)
+
+    def then(self, action, error=HELD):
+        def call(path):
+            action(path)
+            raise error
+        return call
+
+    def check(self, hooks, content, left, replaced):
+        """Publish ``content`` over a.txt under ``hooks``; ``left`` maps a.txt, bak and tmp to what they hold."""
+        write(self.root, "a.txt", b"old\n")
+        with contextlib.ExitStack() as stack:
+            for hook in hooks:
+                stack.enter_context(hook)
+            refusal = self.refused({"/a.txt": content})
+        found = tree_bytes(self.root)
+        kinds = {name[-3:] if name.startswith(publish.STAGE_PREFIX) else name: name for name in found}
+        self.assertEqual({kind: found[name] for kind, name in kinds.items()}, left)
+        self.assertEqual(refusal.code, "rollback_incomplete")
+        for kind, name in kinds.items():
+            if kind != "a.txt":
+                self.assertIn(self.path(name), refusal.detail)
+        notes = [note for note in refusal.detail.split("; ") if note.startswith("replaced=")]
+        self.assertEqual(notes, ["replaced=" + self.path(kinds[replaced])] if replaced else [])
+        for name in found:
+            os.remove(self.path(name))
+
+    def test_same_file_accepts_only_the_expected_file(self):
+        self.make({"a.txt": b"a\n", "b.txt": b"a\n"})
+        first, second = self.path("a.txt"), self.path("b.txt")
+        expected = guard.identity(first)
+        self.assertIsNone(guard.same_file(first, expected))
+        for path, wanted in ((second, expected), (first, None)):
+            with self.assertRaises(OSError) as ctx:
+                guard.same_file(path, wanted)
+            self.assertEqual((ctx.exception.errno, ctx.exception.filename), (errno.ESTALE, path))
+        os.remove(first)
+        with self.assertRaises(FileNotFoundError):
+            guard.same_file(first, expected)
+
+    def test_a_backup_swapped_before_it_is_deleted_is_kept(self):
+        for content, left in ((b"new\n", {"a.txt": b"new\n", "bak": self.FOREIGN}), (None, {"bak": self.FOREIGN})):
+            with self.subTest(content=content):
+                self.check([self.after_close(self.swap(".bak"))], content, left, "bak")
+        with self.subTest("after landing"):
+            self.check([hooked(("rename", "link"), ".tmp", after=self.swap(".bak"))], b"new\n",
+                       {"a.txt": b"new\n", "bak": self.FOREIGN}, "bak")
+
+    def test_a_backup_swapped_before_rollback_stops_it_before_any_change(self):
+        for content, left in ((b"new\n", {"a.txt": b"new\n", "bak": self.FOREIGN}), (None, {"bak": self.FOREIGN})):
+            with self.subTest(content=content):
+                self.check([hooked(("remove",), ".bak", before=self.then(self.swap(".bak")))], content, left, "bak")
+        with self.subTest("landing failed"):
+            self.check([hooked(("rename", "link"), ".tmp", before=self.then(self.swap(".bak")))], b"new\n",
+                       {"bak": self.FOREIGN, "tmp": b"new\n"}, "bak")
+
+    def test_a_backup_swapped_during_rollback_is_not_restored(self):
+        swap = self.swap(".bak")
+
+        def landed(path):
+            if read(self.root, os.path.basename(path)) == b"new\n":
+                swap()
+        self.check([failing("remove", ".bak"), hooked(("rename", "link"), "a.txt", before=landed)], b"new\n",
+                   {"bak": self.FOREIGN, "tmp": b"new\n"}, "bak")
+
+    def test_a_backup_swapped_at_the_restoring_move_is_kept_and_reported(self):
+        for content, left in ((b"new\n", {"a.txt": self.FOREIGN, "tmp": b"new\n"}), (None, {"a.txt": self.FOREIGN})):
+            with self.subTest(content=content):
+                self.check([failing("remove", ".bak"), hooked(("rename", "link"), ".bak", before=self.swap(".bak"))],
+                           content, left, "a.txt")
+
+    def test_a_staged_file_swapped_before_landing_never_lands(self):
+        self.check([self.after_close(self.swap(".tmp"))], b"new\n", {"a.txt": b"old\n", "tmp": self.FOREIGN}, "tmp")
+
+    def test_a_staged_file_swapped_before_cleanup_is_kept(self):
+        for label, hooks in (
+                ("landing failed", [hooked(("rename", "link"), ".tmp", before=self.then(self.swap(".tmp")))]),
+                ("original restored", [failing("remove", ".bak"),
+                                       hooked(("rename", "link"), ".bak", before=self.swap(".tmp"))])):
+            with self.subTest(label):
+                self.check(hooks, b"new\n", {"a.txt": b"old\n", "tmp": self.FOREIGN}, "tmp")
+
+    def test_a_file_that_takes_the_free_staging_name_is_kept(self):
+        def occupy(path):
+            write(self.root, os.path.basename(path)[:-4] + ".tmp", self.FOREIGN)
+        self.check([hooked(("remove",), ".bak", before=self.then(occupy))], b"new\n",
+                   {"a.txt": b"new\n", "bak": b"old\n", "tmp": self.FOREIGN}, None)
+
+    def test_a_failed_add_keeps_a_swapped_staged_file_and_its_directory(self):
+        def swap(path):
+            os.replace(write(self.root, "other", self.FOREIGN), path)
+
+        for error in (HELD, KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                with hooked(("rename", "link"), ".tmp", before=self.then(swap, error)), \
+                        self.assertRaises((publish.PublishRefused, KeyboardInterrupt)) as ctx:
+                    self.publish({"/made/b.txt": b"new\n"})
+                staged, = os.listdir(self.path("made"))
+                path = os.path.join(self.path("made"), staged)
+                self.assertEqual(read(self.root, "made/" + staged), self.FOREIGN)
+                report = ctx.exception.detail if error is HELD else error.__notes__[-1]
+                self.assertIn("recovery=%s, %s; replaced=%s" % (path, self.path("made"), path), report)
+                if error is HELD:
+                    self.assertEqual(ctx.exception.code, "rollback_incomplete")
+                os.remove(path)
+                os.rmdir(self.path("made"))
 
 
 if __name__ == "__main__":

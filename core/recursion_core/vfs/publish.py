@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from recursion_core.vfs import names
-from recursion_core.vfs.guard import PathGuard, discard, identity, plain_path
+from recursion_core.vfs.guard import PathGuard, discard, identity, plain_path, same_file
 from recursion_core.vfs.capture import CaptureRefused, capture_tree, MAX_DIRS
 from recursion_core.vfs.overlay import Branch, Mount
 
@@ -718,40 +718,44 @@ def _publish_path_guarded(plan, nonce, guard):
         expected_id = check()
         if change.action == "delete":
             displace()
+            same_file(backup, expected_id)
             discard(backup)
             return "remove"
         staging = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
         try:
             temp = staging
+            info = os.fstat(fd)
+            staged = info.st_dev, info.st_ino
             guard.verify_fd(fd)
             data = memoryview(plan.blobs[change.new_sha256].data)
             while data:
                 data = data[os.write(fd, data):]
             os.fsync(fd)
-            info = os.fstat(fd)
-            staged = info.st_dev, info.st_ino
         finally:
             os.close(fd)
         expected_id = check()
         if change.action == "modify":
             displace()
+        same_file(temp, staged)
+        if displaced is not None:
             os.chmod(temp, mode)
         move_without_overwrite(temp, target)
         if displaced is not None:
+            same_file(backup, expected_id)
             discard(backup)
         return "replace"
     except BaseException as exc:
         left, notes, bare, original = [], [], False, False
         try:  # the state is read from the disk: an interrupt can fall between a step and its record
             original = displaced is not None and identity(displaced) is not None
+            if displaced is not None and (original or identity(target) != expected_id):
+                same_file(displaced, expected_id)  # else nothing to put back: the new content stays where it is
             if original and mode is not None and stat.S_IMODE(os.lstat(displaced).st_mode) != mode:
                 try:
                     os.chmod(displaced, mode)
                 except OSError:
                     bare = True
-            if displaced is not None and not original and identity(target) != expected_id:
-                raise FileNotFoundError(displaced)  # nothing to put back, so the new content stays where it is
             if staged is not None and identity(target) == staged:
                 check_file(target, staged, change.new_sha256)
                 move_without_overwrite(target, temp)
@@ -761,19 +765,21 @@ def _publish_path_guarded(plan, nonce, guard):
                     move_without_overwrite(temp, target)
                     raise
             if original:
+                same_file(displaced, expected_id)
                 move_without_overwrite(displaced, target)
-        except (OSError, PublishRefused):  # the staged file is kept too while the original is not back
+                same_file(target, expected_id)
+            displaced = None  # the original is back, or never left
+            if temp is not None and os.path.lexists(temp):
+                same_file(temp, staged)
+                discard(temp)
+        except (OSError, PublishRefused) as why:  # the staged file is kept too while the original is not back
             left += [path for path in (displaced, temp) if path is not None and os.path.lexists(path)] or [target]
             if displaced is not None and not os.path.lexists(displaced):
                 notes.append("original=discarded")
-        else:
-            try:
-                if temp is not None:
-                    discard(temp)
-            except OSError:
-                left.append(temp)
+            if getattr(why, "errno", None) == errno.ESTALE:
+                notes.append("replaced=" + str(why.filename))
         if bare:
-            notes.append("attributes=" + (displaced if os.path.lexists(displaced) else target))
+            notes.append("attributes=" + (displaced if displaced and os.path.lexists(displaced) else target))
         for path in reversed(made):
             try:
                 guard.unpin(path)  # Windows removes no directory that is held open

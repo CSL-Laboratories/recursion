@@ -1,18 +1,14 @@
 """Lease-checked provenance DAG and compare-and-swap file claims."""
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import sqlite3
-import threading
-import time
+import hashlib, json, os, sqlite3, threading, time
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from itertools import islice
 
 from recursion_core.fleet.taint_airlock import (
-    _deferred_keep, _joint_gate, _note_deferred, _ordered_airlocks, _propagate_deferred,
+    TaintLabel, _deferred_keep, _joint_gate, _note_deferred, _ordered_airlocks, _propagate_deferred,
     _restore_frame, _snapshot_frame, _track_airlock,
 )
 
@@ -24,6 +20,7 @@ E_BB_READONLY_AGENT = "E_BB_READONLY_AGENT"
 E_BB_SCHEMA = "E_BB_SCHEMA"
 E_BB_FENCED = "E_BB_FENCED"
 SCALEMAS_TOP_K = 4
+MAX_BODY_BYTES = 262_144
 
 SCHEMA = """
 PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
@@ -40,20 +37,15 @@ CREATE TABLE IF NOT EXISTS bb_edge(            -- provenance DAG, append-only
   CHECK (parent_id < child_id), PRIMARY KEY (child_id, parent_id)) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bb_taint(taint_id INTEGER PRIMARY KEY,  -- append-only taint events
   entry_id  INTEGER NOT NULL REFERENCES bb_entry(entry_id),
-  labels    INTEGER NOT NULL CHECK (labels > 0),  -- bit0 UNTRUSTED_WEB bit1 UNTRUSTED_REPO
-                                                  -- bit2 TOOL_OUTPUT bit3 SECRET_ADJACENT
+  labels    INTEGER NOT NULL CHECK (labels > 0),  -- taint_airlock.TaintLabel bits
   at_ms     INTEGER NOT NULL) STRICT;
 CREATE INDEX IF NOT EXISTS bb_taint_by_entry ON bb_taint(entry_id, labels);
 CREATE TABLE IF NOT EXISTS bb_claim(           -- the ONLY mutable table; CAS updates only
   path_sha256 BLOB PRIMARY KEY CHECK (length(path_sha256) = 32), holder TEXT,
   lease_until_ms INTEGER NOT NULL DEFAULT 0, claim_epoch INTEGER NOT NULL DEFAULT 0) STRICT, WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS bb_entry_ro_u BEFORE UPDATE ON bb_entry BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-CREATE TRIGGER IF NOT EXISTS bb_entry_ro_d BEFORE DELETE ON bb_entry BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-CREATE TRIGGER IF NOT EXISTS bb_edge_ro_u  BEFORE UPDATE ON bb_edge  BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-CREATE TRIGGER IF NOT EXISTS bb_edge_ro_d  BEFORE DELETE ON bb_edge  BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-CREATE TRIGGER IF NOT EXISTS bb_taint_ro_u BEFORE UPDATE ON bb_taint BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-CREATE TRIGGER IF NOT EXISTS bb_taint_ro_d BEFORE DELETE ON bb_taint BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;
-"""
+""" + "".join(f"CREATE TRIGGER IF NOT EXISTS {table}_ro_{op[0].lower()} BEFORE {op} ON {table} "
+              "BEGIN SELECT RAISE(ABORT,'E_BB_APPEND_ONLY'); END;\n"
+              for table in ("bb_entry", "bb_edge", "bb_taint") for op in ("UPDATE", "DELETE"))
 
 
 class BlackboardError(RuntimeError):
@@ -70,10 +62,41 @@ class BBLease:
     lease_id: str
 
 
+def _whole(value, low=1, high=2**53 - 1):
+    # SQLite stores True and "1" as row 1, and overflows past 64 bits.
+    if type(value) is not int or not low <= value <= high:
+        raise BlackboardError(E_BB_SCHEMA, "whole number out of range")
+    return value
+
+
+def _labels(value, low=1):
+    return _whole(value.value if type(value) is TaintLabel else value, low, 2**63 - 1)
+
+
+def _names(values):
+    # A lone str would iterate as its characters and name nobody.
+    names = (None,) if isinstance(values, (str, bytes)) else tuple(values)
+    if any(type(name) is not str or not name for name in names):
+        raise BlackboardError(E_BB_SCHEMA, "exact names required")
+    return names
+
+
+def _check_body(body):
+    # Charge every visit before encoding. Shared containers can expand exponentially.
+    pending, room = [body], MAX_BODY_BYTES
+    while pending:
+        kind = type(item := pending.pop())
+        sized = kind is str or kind is dict or kind is list or kind is tuple
+        room -= len(item) + 1 if sized else 1
+        if room < 0 or not sized and isinstance(item, (str, dict, list, tuple)):
+            raise BlackboardError(E_BB_SCHEMA, "body is not plain JSON within 256 KiB")
+        if kind is not str and sized:
+            pending.extend((*item, *item.values()) if kind is dict else item)
+
+
 def _path_digest(path_key):
-    if not isinstance(path_key, str) or not path_key:
-        raise BlackboardError(E_BB_SCHEMA)
-    return hashlib.sha256(path_key.encode()).digest()
+    # An undecodable file name holds surrogates and is still one claimable path.
+    return hashlib.sha256(_names((path_key,))[0].encode("utf-8", "surrogatepass")).digest()
 
 
 class Blackboard:
@@ -122,9 +145,6 @@ class Blackboard:
         if not self._undo and self._deferred_undo and added != 0:
             _note_deferred((self._deferred_undo[-1][3],), store, agent, None if isinstance(store, set) else added)
 
-    def _restore(self, frame, air, keep=None):
-        _restore_frame(self, frame, air, keep)
-
     @contextmanager
     def _joint_lock(self, extra=None):
         # Serialize joint entry ahead of airlock and board locks.
@@ -143,7 +163,7 @@ class Blackboard:
             if air is not None:
                 # Two stuck boards can have equal (even empty) dictionaries.
                 air._deferred[:] = [pending for pending in air._deferred if pending is not post]
-            self._restore(frame, air, _deferred_keep(air, snap, post))
+            _restore_frame(self, frame, air, _deferred_keep(air, snap, post))
 
     @contextmanager
     def transaction(self):
@@ -192,7 +212,7 @@ class Blackboard:
                         with suppress(sqlite3.Error):
                             self.conn.rollback()
                     if not self.conn.in_transaction or (nested and not self._aborted):
-                        self._restore(frame, air)
+                        _restore_frame(self, frame, air)
                     elif nested:
                         # Keep tracking the rows until a full rollback succeeds.
                         self._undo[-2].extend(frame)
@@ -225,14 +245,13 @@ class Blackboard:
 
     def record_agent_taint(self, agent_id, labels):
         with self._lock:
-            if not isinstance(labels, int) or not 0 <= labels < 2**63:
-                raise BlackboardError(E_BB_SCHEMA, "invalid taint")
-            self._note(self._agent_taint, agent_id, int(labels), self._agent_taint.get(agent_id))
-            self._agent_taint[agent_id] = self._agent_taint.get(agent_id, 0) | int(labels)
+            agent_id, labels = _names((agent_id,))[0], _labels(labels, 0)
+            self._note(self._agent_taint, agent_id, labels, self._agent_taint.get(agent_id))
+            self._agent_taint[agent_id] = self._agent_taint.get(agent_id, 0) | labels
 
     def fence_agents(self, agents):
         with self._lock:
-            for agent in agents:
+            for agent in _names(agents):
                 self._note(self._fenced, agent, True, agent in self._fenced)
                 self._fenced.add(agent)
 
@@ -250,10 +269,14 @@ class Blackboard:
 
     def issue_lease(self, author, ttl_ms=60_000) -> BBLease:
         with self._lock:
-            if (not isinstance(author, str) or not author.startswith(("agent:", "host:", "human:"))
-                    or type(ttl_ms) is not int or ttl_ms <= 0):
+            if (type(author) is not str or not author.startswith(("agent:", "host:", "human:"))
+                    or not author.isprintable() or type(ttl_ms) is not int or not 0 < ttl_ms < 2**53):
                 raise BlackboardError(E_BB_LEASE)
-            lease = BBLease(author, self.epoch, self._clock() + ttl_ms, os.urandom(16).hex())
+            now = self._clock()
+            # Two checks per insertion keep expired leases from accumulating.
+            for key in tuple(islice(self._leases, 2)):
+                self._live(key, now)
+            lease = BBLease(author, self.epoch, now + ttl_ms, os.urandom(16).hex())
             self._leases[lease.lease_id] = lease
             if author.startswith("agent:"):
                 self._agent_order.setdefault(author, len(self._agent_order))
@@ -271,17 +294,27 @@ class Blackboard:
         with self._lock:
             self._leases.pop(lease.lease_id, None)
 
+    def _live(self, lease_id, now):
+        # Expiry is final: a clock rollback cannot revive a dropped lease. A live one goes behind the unchecked.
+        held = self._leases.pop(lease_id, None)
+        if held is None or now > held.expires_at_ms:
+            return None
+        self._leases[lease_id] = held
+        return held
+
     def _require_lease(self, author, lease):
-        if (not isinstance(lease, BBLease) or lease.author != author or lease.epoch != self.epoch
-                or self._leases.get(lease.lease_id) != lease or self._clock() > lease.expires_at_ms):
+        # A subclass is asked first by ==, so it could claim to equal any lease, even None.
+        exact = type(lease) is BBLease and type(lease.lease_id) is str
+        held = self._live(lease.lease_id, self._clock()) if exact else None
+        if held is None or held != lease or type(author) is not str or held.author != author or held.epoch != self.epoch:
             raise BlackboardError(E_BB_LEASE)
 
     def _insert(self, entry_type, author, body):
         from recursion_core.control.methods import canonical_text
         try:
+            _check_body(body)
+            # Escapes can still lengthen the text. The table's CHECK holds the exact limit.
             raw = canonical_text(body).encode("utf-8")
-            if len(raw) > 262144:
-                raise BlackboardError(E_BB_SCHEMA, "body exceeds 256 KiB")
         except (TypeError, ValueError, RecursionError, OverflowError) as exc:
             raise BlackboardError(E_BB_SCHEMA, "invalid canonical body") from exc
         item = self.conn.execute(
@@ -294,23 +327,20 @@ class Blackboard:
         with self.transaction():
             self._require_lease(author, lease)
             self._require_not_fenced(author)
-            if not isinstance(taint_labels, int) or not 0 <= taint_labels < 2**63:
-                raise BlackboardError(E_BB_SCHEMA, "invalid taint")
-            child = self._insert(entry_type, author, body)
+            taint_labels = _labels(taint_labels, 0)
+            child = self._insert(_names((entry_type,))[0], author, body)
             self.conn.executemany("INSERT INTO bb_edge(child_id,parent_id) VALUES (?,?)",
-                                  ((child, parent) for parent in parent_ids))
+                                  ((child, _whole(parent)) for parent in parent_ids))
             # Include retroactive taints on ancestors, even when a parent predates discovery.
-            if combined := int(taint_labels) | self.effective_taint(child) | self.agent_taint(author):
+            if combined := taint_labels | self.effective_taint(child) | self.agent_taint(author):
                 self.record_taint(child, combined, lease=lease)
             return child
 
     def record_taint(self, entry_id, labels, *, lease=None):
         with self.transaction():
             self._require_lease(getattr(lease, "author", None), lease)
-            if not isinstance(labels, int) or not 0 < labels < 2**63:
-                raise BlackboardError(E_BB_SCHEMA, "invalid taint")
             self.conn.execute("INSERT INTO bb_taint(entry_id,labels,at_ms) VALUES (?,?,?)",
-                              (entry_id, int(labels), self._clock()))
+                              (_whole(entry_id), _labels(labels), self._clock()))
             self._undo[-1].append(("db_taint", entry_id))
 
     def readers_of(self, entry_id):
@@ -318,11 +348,13 @@ class Blackboard:
             return tuple(self._readers.get(entry_id, ()))
 
     def read_since(self, since_id=0, limit=100, *, reader=None):
+        window = _whole(since_id, 0), min(_whole(limit, 0), 1000)
+        reader = reader if reader is None else _names((reader,))[0]
         # An attached airlock joins this transaction for the entire batch.
         with self.transaction() if reader is not None else self._lock:
             # Skip lineage queries only when the same SQLite snapshot has no taint events.
             rows = self.conn.execute("""SELECT entry_id,type,author,body_jcs,created_ms,EXISTS(SELECT 1 FROM bb_taint)
-                FROM bb_entry WHERE entry_id > ? ORDER BY entry_id LIMIT ?""", (since_id, max(0, min(limit, 1000))))
+                FROM bb_entry WHERE entry_id > ? ORDER BY entry_id LIMIT ?""", window)
             entries = [dict(entry_id=i, type=t, author=a, body=json.loads(b), created_ms=ms,
                             taint_labels=self.effective_taint(i) if taints else 0) for i, t, a, b, ms, taints in rows]
             if reader is not None:
@@ -338,19 +370,17 @@ class Blackboard:
                         self.record_agent_taint(reader, entry["taint_labels"])
             return entries
 
-    def descendants(self, entry_id: int) -> list[int]:
+    def _closure(self, entry_id, near, far):
         with self._lock:
-            return [row[0] for row in self.conn.execute("""WITH RECURSIVE d(id) AS (
-                SELECT child_id FROM bb_edge WHERE parent_id=?
-                UNION SELECT child_id FROM bb_edge JOIN d ON parent_id=d.id)
-                SELECT id FROM d ORDER BY id""", (entry_id,))]
+            return [row[0] for row in self.conn.execute(f"""WITH RECURSIVE c(id) AS (
+                SELECT {far} FROM bb_edge WHERE {near}=? UNION SELECT {far} FROM bb_edge JOIN c ON {near}=c.id)
+                SELECT id FROM c ORDER BY id""", (_whole(entry_id),))]
+
+    def descendants(self, entry_id: int) -> list[int]:
+        return self._closure(entry_id, "parent_id", "child_id")
 
     def ancestors(self, entry_id: int) -> list[int]:
-        with self._lock:
-            return [row[0] for row in self.conn.execute("""WITH RECURSIVE a(id) AS (
-                SELECT parent_id FROM bb_edge WHERE child_id=?
-                UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id)
-                SELECT id FROM a ORDER BY id""", (entry_id,))]
+        return self._closure(entry_id, "child_id", "parent_id")
 
     def effective_taint(self, entry_id: int) -> int:
         with self._lock:
@@ -358,7 +388,7 @@ class Blackboard:
             for (mask,) in self.conn.execute("""WITH RECURSIVE a(id) AS (
                 SELECT entry_id FROM bb_entry WHERE entry_id=?
                 UNION SELECT parent_id FROM bb_edge JOIN a ON child_id=a.id)
-                SELECT COALESCE(labels,0) FROM a LEFT JOIN bb_taint ON entry_id=a.id""", (entry_id,)):
+                SELECT COALESCE(labels,0) FROM a LEFT JOIN bb_taint ON entry_id=a.id""", (_whole(entry_id),)):
                 labels = (labels or 0) | mask
             if labels is None:
                 raise BlackboardError(E_BB_SCHEMA, "unknown entry")
@@ -375,11 +405,8 @@ class Blackboard:
             if not author.startswith(("host:", "human:")):
                 raise BlackboardError(E_BB_LEASE)
             self._require_not_fenced(author)
-            if not isinstance(ranked_agents, Sequence) or isinstance(ranked_agents, (str, bytes)):
-                raise BlackboardError(E_BB_SCHEMA)
-            ranked = tuple(ranked_agents)
-            if (any(not isinstance(a, str) or not a.startswith("agent:") for a in ranked)
-                    or len(set(ranked)) != len(ranked)):
+            ranked = _names(ranked_agents if isinstance(ranked_agents, Sequence) else "")
+            if len(set(ranked)) != len(ranked) or not all(a.startswith("agent:") for a in ranked):
                 raise BlackboardError(E_BB_SCHEMA)
             self._ranking = ranked
 
@@ -395,8 +422,8 @@ class Blackboard:
                 raise BlackboardError(E_BB_READONLY_AGENT)
 
     def claim(self, path_key: str, holder: str, lease_ms: int, *, lease: BBLease | None = None):
-        if not isinstance(holder, str) or not holder or type(lease_ms) is not int or lease_ms <= 0:
-            raise BlackboardError(E_BB_SCHEMA)
+        _names((holder,))
+        _whole(lease_ms)
         digest = _path_digest(path_key)
         with self.transaction():
             self._require_lease(holder, lease)
@@ -425,8 +452,8 @@ class Blackboard:
         return row[0]
 
     def release_claim(self, path_key: str, holder: str, claim_epoch: int, *, lease: BBLease | None = None):
-        if not isinstance(holder, str) or not holder or type(claim_epoch) is not int or claim_epoch <= 0:
-            raise BlackboardError(E_BB_SCHEMA)
+        _names((holder,))
+        _whole(claim_epoch)
         with self.transaction():
             self._require_lease(holder, lease)
             self._require_not_fenced(holder)
@@ -434,7 +461,7 @@ class Blackboard:
 
     def revoke_claims_for_holders(self, holders):
         with self.transaction():
-            affected = set(holders)
+            affected = set(_names(holders))
             rows = self.conn.execute(
                 "SELECT path_sha256, holder, claim_epoch FROM bb_claim WHERE holder IS NOT NULL").fetchall()
             count = 0
@@ -452,20 +479,17 @@ class Blackboard:
         if body["method"] != "tools/call" or not isinstance(args, dict):
             raise BlackboardError(E_BB_SCHEMA)
         try:
+            # An argument that repeats lease or reader, or that a tool does not declare, is a TypeError.
             if name == "bb.append":
                 return self.append(lease=lease, **args)
             if name == "bb.read_since":
                 with self._joint_lock():
                     self._require_lease(getattr(lease, "author", None), lease)
                     self._require_not_fenced(lease.author)
-                    if "reader" in args:
-                        raise BlackboardError(E_BB_SCHEMA)
                     return self.read_since(reader=lease.author, **args)
             if name == "bb.taint_query":
                 return self.effective_taint(**args)
             if name == "bb.claim":
-                if "active_agents" in args or "selected_agents" in args:
-                    raise BlackboardError(E_BB_SCHEMA)
                 return self.claim(lease=lease, **args)
             if name == "bb.release":
                 return self.release_claim(lease=lease, **args)

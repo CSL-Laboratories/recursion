@@ -410,14 +410,13 @@ def _allow_git(data: bytes):
         return None
     section = ""
     name_present = email_present = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-            continue
-        header = _git_section(stripped)
-        if header is not None:
-            section = header
-            continue
+    for line in text.split("\n"):  # git ends a line at LF; a lone CR parts headers and keys, but is data in a value
+        for stripped in map(str.strip, line.split("\r")):
+            header = _git_section(stripped)
+            if header is not None:
+                section = header
+            if stripped and (header is None or "#" in stripped or ";" in stripped):
+                break  # a key or a comment owns the rest of the line
         if section != "user" or "=" not in stripped:
             continue
         key = stripped.split("=", 1)[0].strip().lower()

@@ -134,7 +134,10 @@ def needs(rights: Iterable[str], frame: Mapping[str, Any]) -> tuple[str, str] | 
 
     A whole right covers every method of its row; a single method covers that method only. A key holding
     all four rights is covered for everything, a name the table does not have included. Only an exact
-    ``str`` is a right: a subclass could equal a right it does not spell."""
+    ``str`` is a right: a subclass could equal a right it does not spell. A mapping is refused as in
+    ``key_rights`` (``RightsRefused``): read by its keys, ``{"run": False}`` would hold run."""
+    if isinstance(rights, Mapping):
+        raise RightsRefused(rights, "rights are a list of words, not a mapping")
     held = frozenset(word for word in rights if type(word) is str)
     if held >= ALL_RIGHTS:
         return None

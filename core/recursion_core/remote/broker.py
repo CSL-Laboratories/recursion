@@ -432,14 +432,15 @@ class CapabilityBroker:
         _hex(prev_hash, _HEX64, "prev_hash")
         if isinstance(revoked, (str, bytes, Mapping)):
             raise BrokerRefused("bad_revocation_head", "revoked is a list of hands")
+        hands: set[str] = set()
         try:
-            named = tuple(revoked)
+            for hand in revoked:  # one at a time: nothing is read past the first item that is refused
+                hands.add(_ident(hand, "hand"))
+                if len(hands) > MAX_REVOKED:  # never sign a head that apply_revocation_head refuses
+                    raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
         except TypeError:
             raise BrokerRefused("bad_revocation_head", "revoked is a list of hands") from None
-        hands = sorted({_ident(hand, "hand") for hand in named})
-        if len(hands) > MAX_REVOKED:  # never sign a head that apply_revocation_head refuses
-            raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
-        body = {"v": REVOCATION_VERSION, "version": version, "prev_hash": prev_hash, "revoked": hands}
+        body = {"v": REVOCATION_VERSION, "version": version, "prev_hash": prev_hash, "revoked": sorted(hands)}
         return {**body, "mac": self._mac(REVOCATION_DOMAIN, body)}
 
     def apply_revocation_head(self, head) -> int:

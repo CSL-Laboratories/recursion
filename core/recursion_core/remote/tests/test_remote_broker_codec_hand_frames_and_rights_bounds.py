@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import struct
+import sys
 import unittest
 
 from recursion_core.remote import codec, hand_frames, rights
@@ -20,7 +21,8 @@ from recursion_core.remote.hand_frames import FrameRefused, encode_snapshot
 from recursion_core.remote.rights import NEEDS_ALL, RightsRefused, key_rights, needs
 
 KEY = bytes(range(32))
-LONG_INT = 10 ** 5000  # past the interpreter's 4300-digit limit: str() and repr() raise ValueError
+DIGIT_LIMIT = 4300  # the interpreter's default; a test that needs it sets it (``pin_digit_limit``)
+LONG_INT = 10 ** 5000  # past that limit: str() and repr() raise ValueError
 CALL = {"hand": "hand-1", "sid": "sid-1", "job": "job-1", "capability": "run", "chunk": 0}
 
 
@@ -55,6 +57,30 @@ class Posing(str):
 def renamed(body: dict, field: str, spelled: str) -> dict:
     """``body`` with ``field`` held under a key that is spelled otherwise and equals it."""
     return {(Posing.of(spelled, field) if name == field else name): value for name, value in body.items()}
+
+
+def pin_digit_limit(test: unittest.TestCase) -> None:
+    """Run ``test`` under ``DIGIT_LIMIT``, whatever ``-X int_max_str_digits`` says, and put the old limit back."""
+    test.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+    sys.set_int_max_str_digits(DIGIT_LIMIT)
+
+
+class Counted:
+    """An iterator over ``items`` that counts what is taken from it, and may claim any length."""
+
+    def __init__(self, items, hint: int = 0) -> None:
+        self.items, self.hint, self.taken = iter(items), hint, 0
+
+    def __iter__(self) -> Counted:
+        return self
+
+    def __next__(self):
+        item = next(self.items)
+        self.taken += 1
+        return item
+
+    def __length_hint__(self) -> int:
+        return self.hint
 
 
 def framed(body: bytes) -> bytes:
@@ -124,6 +150,27 @@ class BrokerBoundsTests(Refusals):
         signed = self.broker.sign_revocation_head(1, GENESIS_HASH, (hand for hand in ("hand-b", "hand-a")))
         self.assertEqual(signed["revoked"], ["hand-a", "hand-b"])
 
+    def test_no_hand_is_read_past_the_first_that_is_refused(self) -> None:
+        hands = [f"hand-{n}" for n in range(MAX_REVOKED + 50)]
+        for bad in ("not a hand", 7, None, [], Posing.of("hand-1", "hand-2")):
+            with self.subTest(bad=type(bad).__name__):
+                source = Counted([bad, *hands])
+                self.refused("bad_id", self.broker.sign_revocation_head, 1, GENESIS_HASH, source)
+                self.assertEqual(source.taken, 1)
+        source = Counted(hands)
+        self.refused("bad_revocation_head", self.broker.sign_revocation_head, 1, GENESIS_HASH, source)
+        self.assertEqual(source.taken, MAX_REVOKED + 1)  # the first hand over the cap, and none after it
+
+    def test_the_length_an_iterator_claims_is_not_believed(self) -> None:
+        for hint in (sys.maxsize + 1, 2 ** 100, -1):
+            with self.subTest(hint=hint):
+                source = Counted(["hand-b", "hand-a", "hand-b"], hint)
+                signed = self.broker.sign_revocation_head(1, GENESIS_HASH, source)
+                self.assertEqual(signed["revoked"], ["hand-a", "hand-b"])
+                source = Counted(["not a hand", "hand-a"], hint)
+                self.refused("bad_id", self.broker.sign_revocation_head, 1, GENESIS_HASH, source)
+                self.assertEqual(source.taken, 1)
+
     def test_only_a_well_formed_head_has_a_hash(self) -> None:
         head = self.broker.sign_revocation_head(1, GENESIS_HASH, ["hand-a", "hand-b"])
         for bad in (None, 7, {}, [], {**head, "revoked": nested()}, {**head, "revoked": None},
@@ -141,6 +188,7 @@ class BrokerBoundsTests(Refusals):
 
 class RightsBoundsTests(unittest.TestCase):
     def test_a_refused_word_is_always_a_typed_and_short_refusal(self) -> None:
+        pin_digit_limit(self)
         for word in (LONG_INT, nested(), "x" * 100_000, "\ud800", Posing.of("nothing", "run")):
             with self.subTest(word=type(word).__name__), self.assertRaises(RightsRefused) as caught:
                 key_rights([word])
@@ -156,6 +204,16 @@ class RightsBoundsTests(unittest.TestCase):
             with self.subTest(words=type(words).__name__), self.assertRaises(RightsRefused):
                 key_rights(words)
         self.assertEqual(key_rights({"run", "read"}), ("read", "run"))
+
+    def test_a_mapping_covers_no_frame(self) -> None:
+        start = {"op": "control", "method": "run.start"}
+        for held in ({"run": False}, {"run": True}, {"run.start": False}, dict.fromkeys(rights.RIGHTS, False),
+                     rights.METHOD_RIGHTS, {}):
+            with self.subTest(held=held), self.assertRaises(RightsRefused) as caught:
+                needs(held, start)
+            self.assertIs(caught.exception.word, held)
+        for held in (["run"], ("run",), {"run"}, frozenset({"run.start"}), iter(("run",))):
+            self.assertIsNone(needs(held, start))
 
     def test_the_word_all_is_not_a_right(self) -> None:
         for frame in ({"op": "x"}, {"op": "control", "method": "config.set"}, {"op": "control", "method": 7}):
@@ -208,7 +266,8 @@ class CodecBoundsTests(unittest.TestCase):
         return first
 
     def test_an_int_past_the_digit_limit_refuses_one_frame_and_not_the_session(self) -> None:
-        digits = b"9" * 5000
+        pin_digit_limit(self)
+        digits = b"9" * (DIGIT_LIMIT + 1)
         for value in (digits, b"-" + digits, b"[{\"id\":" + digits + b"}]"):
             first = self.read_two(b'{"id":7,"op":"control","x":' + value + b"}")
             self.assertIsInstance(first, codec.RefusedFrame)
@@ -220,6 +279,33 @@ class CodecBoundsTests(unittest.TestCase):
         answer = codec.relay_error("bad_frame", delivered=False, detail=first.detail, request=first)
         self.assertNotIn("id", answer)
         self.assertIsNone(codec.frame_refusal(answer))
+
+    def test_the_digit_limit_test_holds_under_any_limit_of_the_interpreter(self) -> None:
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        for limit in (0, 640, 4300, 6000):
+            with self.subTest(limit=limit):
+                sys.set_int_max_str_digits(limit)
+                result = unittest.TestResult()
+                type(self)("test_an_int_past_the_digit_limit_refuses_one_frame_and_not_the_session").run(result)
+                self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
+                self.assertEqual(sys.get_int_max_str_digits(), limit)
+
+    def test_an_id_with_a_key_written_twice_inside_is_not_kept(self) -> None:
+        cases = ((b'{"id":{"a":1,"a":2}}', {}),
+                 (b'{"id":{"a":1,"\\u0061":1}}', {}),  # one key, spelled two ways
+                 (b'{"id":[0,{"b":[{"a":1,"a":2}]}],"op":"relay_hello"}', {"op": "relay_hello"}),
+                 (b'{"id":{"a":{"b":1,"b":2},"a":3}}', {}),  # the inner object is overwritten
+                 (b'{"id":{"a":1,"a":2},"x":{"b":1}}', {}),
+                 (b'{"id":"req-1","extra":{"a":1,"a":2}}', {"id": "req-1"}),
+                 (b'{"extra":[{"a":1,"a":2}],"id":{"a":[{"b":1},{"b":2}]}}', {"id": {"a": [{"b": 1}, {"b": 2}]}}))
+        for body, kept in cases:
+            with self.subTest(body=body):
+                first = self.read_two(body)
+                self.assertIsInstance(first, codec.RefusedFrame)
+                self.assertEqual(dict(first), kept)
+                answer = codec.relay_error("bad_frame", delivered=False, detail=first.detail, request=first)
+                self.assertEqual("id" in answer, "id" in kept)
+                self.assertEqual(answer.get("id"), kept.get("id"))
 
     def test_an_id_or_op_written_twice_is_not_kept(self) -> None:
         cases = ((b'{"id":7,"id":8}', {}),

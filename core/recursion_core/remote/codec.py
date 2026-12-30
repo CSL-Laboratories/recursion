@@ -117,17 +117,43 @@ def _any_int(text: str) -> int | float:
         return math.inf
 
 
+class _Repeated(dict):
+    """An object of a refused body that names one of its keys more than once."""
+
+
+def _marked_pairs(pairs: list[tuple[str, Any]]) -> dict:
+    """The object ``pairs`` make, as a ``_Repeated`` when a key stands in it twice."""
+    made = dict(pairs)
+    return made if len(made) == len(pairs) else _Repeated(made)
+
+
+def _holds_a_repeated_key(value: Any) -> bool:
+    """True when an object anywhere in ``value`` names a key twice. An object a later duplicate overwrote is
+    not looked at: the object that held it is itself a ``_Repeated``."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _Repeated):
+            return True
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def _refused(body: bytes, exc: Exception) -> RefusedFrame:
     """The refused frame's id, read with a plain parse only to find it, or ``exc`` when the body is not one
     JSON object at all (no sound boundary: the caller ends the session).
 
-    An ``id`` or ``op`` written twice is not kept: the answer would name a request, or take a relay op, that
-    only one of two readers of the frame sees."""
+    An ``id`` or ``op`` written twice is not kept, nor an ``id`` with a key written twice anywhere inside it:
+    the answer would name a request, or take a relay op, that only one of two readers of the frame sees. A key
+    written twice elsewhere in the frame leaves the ``id`` as it is."""
     names: list[str] = []
 
     def pairs_of(pairs: list[tuple[str, Any]]) -> dict:
         names[:] = [name for name, _ in pairs]  # the outermost object is read last, so its names stay
-        return dict(pairs)
+        return _marked_pairs(pairs)
 
     try:
         message = json.loads(body.decode("utf-8"), object_pairs_hook=pairs_of, parse_int=_any_int)
@@ -135,7 +161,9 @@ def _refused(body: bytes, exc: Exception) -> RefusedFrame:
         raise exc from None
     if not isinstance(message, dict):
         raise exc from None
-    kept = {"id": message["id"]} if names.count("id") == 1 else {}
+    kept = {}
+    if names.count("id") == 1 and not _holds_a_repeated_key(message["id"]):
+        kept["id"] = message["id"]
     op = message.get("op")
     if names.count("op") == 1 and type(op) is str and op.startswith(RELAY_OP_PREFIX):
         kept["op"] = op  # answered by the relay as before: a relay op never reaches the daemon

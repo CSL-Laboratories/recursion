@@ -52,13 +52,15 @@ import stat
 import threading
 import time
 import unicodedata
+from bisect import bisect_right
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 
-from ..shown_address import shown_address
+from recursion_core.gui import _text_scan
+from recursion_core.shown_address import shown_address
 
 __all__ = [
     "AdmissionError", "ActionBinding", "SurfaceAuthority", "VetoLedger",
@@ -115,6 +117,8 @@ _INVISIBLE = (
     (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# Sorted half-open boundaries: an odd insertion index falls inside a range.
+_INVISIBLE_BOUNDS = tuple(n for lo, hi in _INVISIBLE for n in (lo, hi + 1))
 _UNSAFE = re.compile(r"<|javascript\s*:|vbscript\s*:|(?:^|[^a-z0-9_])on[a-z0-9_-]+\s*=", re.ASCII)
 _WORD = re.compile(r"[a-z0-9]+", re.ASCII)
 # Words only the host's S0 chrome may show. Refused in S1 titles, labels and badges.
@@ -144,9 +148,8 @@ def displayable(ch: str) -> bool:
     cp = ord(ch)
     if cp < 0x20 or 0x7F <= cp <= 0x9F:
         return False
-    for lo, hi in _INVISIBLE:
-        if lo <= cp <= hi:
-            return False
+    if bisect_right(_INVISIBLE_BOUNDS, cp) % 2:
+        return False
     return _UCD.category(ch) not in _REFUSED_CATEGORIES
 
 
@@ -161,9 +164,8 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
         raise AdmissionError(f"{path}: expected text")
     if not (0 if allow_empty else 1) <= len(value) <= max_len:
         raise AdmissionError(f"{path}: text length outside 1..{max_len}")
-    for ch in value:
-        if not displayable(ch):
-            raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
+    if not _text_scan.all_displayable(value, displayable):
+        raise AdmissionError(f"{path}: control, format, invisible or unassigned character")
     folded = _UCD.normalize("NFKC", value).casefold()
     if _UNSAFE.search(folded):
         raise AdmissionError(f"{path}: markup or script text")
@@ -176,15 +178,13 @@ def guard_text(value, path="text", *, max_len=1024, allow_empty=False, chrome=Fa
 
 def escape_text(text: str, *, ascii_only: bool = False) -> str:
     """Visible, reversible escapes for anything not displayable (defense in depth on output)."""
-    out = []
-    for ch in text:
-        if ch == "\\":
-            out.append("\\\\")
-        elif not displayable(ch) or (ascii_only and ord(ch) > 0x7E):
-            out.append(("\\u%04x" if ord(ch) <= 0xFFFF else "\\U%08x") % ord(ch))
-        else:
-            out.append(ch)
-    return "".join(out)
+    if type(text) is not str or type(ascii_only) is not bool:
+        return _text_scan.escape_iterable(text, ascii_only, displayable)
+    if len(text) <= 1:
+        if not text or " " <= text <= "~":
+            return "\\\\" if text == "\\" else text
+        return _text_scan.escape_char(text, ascii_only, displayable)
+    return _text_scan.escape_sparse(text, ascii_only, displayable)
 
 
 def _ident(value, path):

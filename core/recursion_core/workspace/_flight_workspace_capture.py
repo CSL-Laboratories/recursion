@@ -558,9 +558,7 @@ def compute_workspace_diff(t0: WorkspaceTreeSnapshot, t1: WorkspaceTreeSnapshot)
     changes: list[WorkspaceFileChange] = []
     omitted: list[str] = []
     added = modified = deleted = unchanged = 0
-    t1_ancestors: set[str] = set()
-    for tp in t1.files:
-        t1_ancestors.update(vfs_names.ancestors(tp))
+    t1_ancestors: set[str] | None = None  # built on the first removal only
     deleted_set: set[str] = set()
     pending_added: list[tuple[str, WorkspaceFileEntry]] = []
     for vpath in sorted(set(t0.files) | set(t1.files)):
@@ -574,6 +572,8 @@ def compute_workspace_diff(t0: WorkspaceTreeSnapshot, t1: WorkspaceTreeSnapshot)
         elif old is None and new is not None:
             pending_added.append((vpath, new))
         elif old is not None and new is None:
+            if t1_ancestors is None:
+                t1_ancestors = {a for tp in t1.files for a in vfs_names.ancestors(tp)}
             replaced_type = vpath in t1_ancestors or any(a in t1.files for a in vfs_names.ancestors(vpath))
             if not replaced_type and (
                 vpath in t1.skipped_paths or any(a in t1.skipped_paths for a in vfs_names.ancestors(vpath)) or t1.scan_stopped_early
@@ -583,7 +583,7 @@ def compute_workspace_diff(t0: WorkspaceTreeSnapshot, t1: WorkspaceTreeSnapshot)
             deleted += 1
             deleted_set.add(vpath)
             changes.append(WorkspaceFileChange(vpath, old.rel_path, "deleted", old.sha256, None, old.size, 0, None, None))
-    surviving_lower = {vp.lower() for vp in t0.files if vp not in deleted_set}
+    surviving_lower = {vp.lower() for vp in t0.files if vp not in deleted_set} if pending_added else set()
     for vpath, new in pending_added:
         if vpath.lower() in surviving_lower:
             omitted.append(vpath)

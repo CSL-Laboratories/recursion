@@ -54,7 +54,6 @@ def together(*calls) -> list:
 class _Meeting(threading.Barrier):
     """Counts the times two threads were inside one critical section together (each waits for the other to come)."""
     overlaps = 0
-
     def enter(self) -> None:
         try:
             self.wait(0.15)
@@ -66,7 +65,6 @@ class _Meeting(threading.Barrier):
 class _Sock:
     """A scripted peer: recv plays ``script`` (bytes, or b"" for a close), then has nothing to read."""
     closed = property(lambda self: self.log.count(("close",)))
-
     def __init__(self, *script, pid=7, uid=OURS, clock=None, fail=None) -> None:
         self.script, self.cred, self.fail = list(script), ct.PeerCred(pid=pid, uid=uid, gid=OURS), fail
         self.asked, self.modes, self.log, self.out = [], [], [], bytearray()
@@ -85,7 +83,6 @@ class _Sock:
         if self.fail is not None:
             raise self.fail
         self.out += data
-
     sendall = send
     def settimeout(self, value) -> None: self.modes.append(value)
     setblocking = settimeout
@@ -114,7 +111,6 @@ class _Posix:
     name, path, PathLike = "posix", posixpath, os.PathLike
     fspath, fsencode, geteuid = staticmethod(os.fspath), staticmethod(os.fsencode), staticmethod(lambda: OURS)
     O_RDONLY, O_RDWR, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC = 0, 2, 64, 65536, 131072, 524288
-
     def __init__(self) -> None:
         self.nodes, self.fds, self.log, self.serial = {}, {}, [], 100
         self.supports_dir_fd = self.supports_follow_symlinks = (self.stat, self.unlink)
@@ -129,14 +125,12 @@ class _Posix:
         if self.at(path, dir_fd) not in self.nodes:
             raise FileNotFoundError(errno.ENOENT, path)
         return self.nodes[self.at(path, dir_fd)]
-
     stat = lstat
     def at(self, path, dir_fd) -> str: return path if dir_fd is None else posixpath.join(self.fds[dir_fd], path)
     def flock(self, _fd, how) -> None: self.log.append(("flock", how))
     def fstat(self, fd): return self.lstat(self.fds[fd])
     def close(self, fd) -> None: self.log.append(("release", self.fds.pop(fd, "a descriptor that was not open")))
     def chmod(self, path, mode, *, dir_fd=None) -> None: self.log.append(("chmod", self.at(path, dir_fd), mode))
-
     def mkdir(self, path, mode) -> None:
         if path in self.nodes:
             raise FileExistsError(errno.EEXIST, path)
@@ -159,11 +153,13 @@ class _Case(unittest.TestCase):
         self.posix, self.selector, self.next_sock = _Posix(), _Selector(), _Sock()
         self.clock = SimpleNamespace(now=100.0, monotonic=lambda: self.clock.now)
         self.gate, self.entered, self.seen = threading.Event(), threading.Semaphore(0), []
+        self.guard, self.started = threading.Lock(), []  # each thread a server made, and the socket it serves
+        threads = SimpleNamespace(**{**vars(threading), "Thread": self.thread})
         net = SimpleNamespace(AF_UNIX=1, SOCK_STREAM=1, SHUT_RDWR=2, timeout=TimeoutError, socket=lambda *_: self.next_sock)
         locks, chooser = mock.Mock(LOCK_EX=2, LOCK_NB=4, flock=self.posix.flock), mock.Mock(DefaultSelector=lambda: self.selector)
         for module, names in (
             (unix, {"os": self.posix, "fcntl": locks, "socket": net, "time": self.clock, "selectors": chooser}),
-            (lifecycle, {"os": self.posix, "socket": net}), (framing, {"time": self.clock}),
+            (unix, {"threading": threads}), (lifecycle, {"os": self.posix, "socket": net}), (framing, {"time": self.clock}),
         ):
             self.enterContext(mock.patch.multiple(module, **names))
 
@@ -179,12 +175,17 @@ class _Case(unittest.TestCase):
         self.addCleanup(lambda: (self.gate.set(), self.settle(srv)))
         return srv
 
+    def thread(self, *, args, **options) -> threading.Thread:
+        """Keep a server's thread: it leaves the server's own registry before the cleanup it does last."""
+        with self.guard:
+            self.started.append((threading.Thread(args=args, **options), args[0]))
+            return self.started[-1][0]
+
     def settle(self, srv, only=None) -> None:
-        with srv._lock:
-            workers = [worker for worker, sock in srv._worker_conns.items() if only in (None, sock)]
-        for worker in workers:
-            worker.join(WAIT)
-            self.assertFalse(worker.is_alive(), "a worker outlived its connection")
+        with srv._lock, self.guard:
+            known = dict([(srv._thread, None), *srv._worker_conns.items(), *self.started])
+        threads = [thread for thread, sock in known.items() if thread is not None and only in (None, sock)]
+        self.assertEqual([], [thread for thread in threads if thread.join(WAIT) or thread.is_alive()], "a thread is still running")
 
     def take(self, srv, *socks) -> _Sock:
         for sock in socks:
@@ -202,7 +203,6 @@ class _Case(unittest.TestCase):
 
 class FramingContracts(_Case):
     READERS = (framing.read_frame, lambda sock, **kw: framing.read_frame_buffered(sock, bytearray(), **kw))
-
     def test_the_wire_is_a_big_endian_byte_count_then_one_strict_json_object(self) -> None:
         self.assertEqual(b'\x00\x00\x00\x0a{"k":"\xc3\xa9"}', outcome(framing.encode_frame, {"k": "\u00e9"}))
         self.refuses("^FrameError: frame_not_object$", framing.encode_frame, [1])

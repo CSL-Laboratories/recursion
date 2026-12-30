@@ -684,7 +684,7 @@ def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
     CPython fills ``os.environ`` through ``str.upper``, which turns U+017F, U+00DF and U+FB06 into ASCII letters.
     3.14 can read the process's names and values again: they are taken from there for the names ``os.environ`` has.
     Before 3.14 only the start is known (``nt.environ``). ``os.environ`` holds the value objects of the start, so any
-    other object was set since, under the uppercase name; a start value's own object set again counts as unchanged.
+    other object was set since, under the uppercase name; the object it started with set again counts as unchanged.
     A plain mapping in the place of ``os.environ``, or a host without ``nt`` (a simulated one), is copied as it is.
     """
 
@@ -692,17 +692,16 @@ def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
     if nt is None or not isinstance(environ, os._Environ):
         return held
     read = getattr(nt, "_create_environ", None)
+    block = nt.environ if read is None else read()
+    last = {name.upper(): value for name, value in block.items()}  # os.environ starts with the last spelling's value
     out: dict[str, str] = {}
-    unchanged: set[str] = set()
-    for name, value in (nt.environ if read is None else read()).items():
+    for name, value in block.items():
         seen, fold = name.upper(), name.translate(_NT_UPPER)
-        same = seen in held and (held[seen] is value if read is None else held[seen] == value)
+        same = seen in held and (held[seen] is last[seen] if read is None else held[seen] == value)
         if same or (seen in held and fold not in out):  # two ASCII spellings: the one os.environ kept
             out[fold] = value
-        if same:
-            unchanged.add(seen)
     if read is None:
-        out.update(item for item in held.items() if item[0] not in unchanged)
+        out.update(item for item in held.items() if item[1] is not last.get(item[0]))
     return out
 
 

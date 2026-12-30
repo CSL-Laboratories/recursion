@@ -158,7 +158,7 @@ class NtLiveEnvironTests(unittest.TestCase):
 
     def test_started_names_replace_the_uppercased_ones(self) -> None:
         started = {f"Com{LONG_S}pec": "planted", "SystemRoot": "real", f"Sy{ST_LIGATURE}emRoot": "planted",
-                   "PATH": "old", "Path": "new", "path": "older", "Temp": "t", "Removed": "x", f"{LONG_S}hell": "planted"}
+                   "PATH": "old", "path": "older", "Path": "new", "Temp": "t", "Removed": "x", f"{LONG_S}hell": "planted"}
         # As CPython holds them: the last spelling won. Since then TMP and SHELL were set and REMOVED was removed.
         held = {"COMSPEC": "planted", "SYSTEMROOT": "planted", "PATH": "new", "TEMP": "t", "TMP": "set", "SHELL": "set"}
         environ = os._Environ(held, str.upper, str, str, str)
@@ -212,11 +212,28 @@ class NtLiveEnvironTests(unittest.TestCase):
         planted, again = ("".join(("al", tail)) for tail in ("t", "t"))
         self.assertIsNot(planted, again)
         for started in ({alias: planted, "SystemRoot": "first"}, {"SystemRoot": "first", alias: planted}, {alias: planted}):
-            for value, want in ((again, "alt"), (planted, started.get("SystemRoot"))):
+            # Only the last value is what os.environ started with: an earlier one's object was set since.
+            kept = started.get("SystemRoot") if list(started)[-1] == alias else "alt"
+            for value, want in ((again, "alt"), (planted, kept)):
                 with self.subTest(names=ascii(list(started)), new=value is again), \
                         mock.patch.dict(sys.modules, {"nt": types.SimpleNamespace(environ=started)}):
                     live = policy._nt_live_environ(os._Environ({"SYSTEMROOT": value}, str.upper, str, str, str))
                     self.assertEqual((want, "alt"), (live.get("SYSTEMROOT"), live[shown]))
+
+    def test_a_look_alikes_value_set_on_the_ascii_name_is_a_new_setting(self) -> None:
+        alias, name = f"NUMBER_OF_PROCE{SHARP_S}ORS", "NUMBER_OF_PROCESSORS"
+        started = {alias: "8", name: "4"}  # CPython keeps one object for each one-character string
+        for label, forget in (("overwrite", False), ("delete and set", True)):
+            with self.subTest(label), \
+                    mock.patch.dict(sys.modules, {"nt": types.SimpleNamespace(environ=started)}):
+                environ = os._Environ({name: started[name]}, str.upper, str, str, str)
+                self.assertEqual({alias: "8", name: "4"}, policy._nt_live_environ(environ))
+                with mock.patch.object(os, "putenv"), mock.patch.object(os, "unsetenv"):
+                    if forget:
+                        del environ[name]
+                        self.assertEqual({}, policy._nt_live_environ(environ))
+                    environ[name] = started[alias]
+                self.assertEqual({alias: "8", name: "8"}, policy._nt_live_environ(environ))
 
     def test_changes_made_through_os_environ_are_seen(self) -> None:
         with mock.patch.dict(os.environ, {"TEMP": "patched", "UNLISTED": "a=b"}, clear=True):

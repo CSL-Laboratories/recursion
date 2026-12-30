@@ -157,6 +157,9 @@ class _Protocol(Exception):
 
 
 def scalar(value: object) -> object:
-    """Copy only scalar typed fields into events; never nested model payload."""
+    """Copy only scalar typed fields into events; never nested model payload.
 
-    return value if isinstance(value, (str, int, float, bool)) or value is None else None
+    A number no float can hold (NaN, an infinity, ``10**400``) becomes None, so an event stays strict JSON.
+    """
+
+    return value if type(value) is str or type(value) is bool or c.finite_number(value) else None

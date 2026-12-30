@@ -69,6 +69,7 @@ _DATA_KEYS = frozenset({"default", "const", "enum", "examples", "example"})
 # Keys whose values map names of the caller's choosing to schemas: such a name is never read as a keyword.
 _SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
 _MAX_DEPTH = 64
+_BAD_TYPE = "block holds an unsupported value type; use exact str, int, float, bool or None, in lists or mappings"
 
 
 class HeaderRefused(ValueError):
@@ -103,8 +104,7 @@ class PlanSettings(NamedTuple):
 
 DEFAULT_SETTINGS = PlanSettings()
 _DEFAULT_UA_RE = re.compile(re.escape(DEFAULT_SETTINGS.client_name) + r"(?:/[A-Za-z0-9._-]+)?", re.ASCII)
-_LEAF_SCALAR_TYPES = (str, int, float, bool, type(None))
-_NON_STR_SCALAR_TYPES = (int, float, bool, type(None))
+_is_leaf = sp.is_leaf_type   # exact str, int, float, bool or None, by identity
 _RANGES = (("min_anchor_tokens", 0, 1_000_000), ("bytes_per_token", 1, 64), ("max_blocks", 1, 1_000_000),
            ("max_request_bytes", 1, 1 << 31), ("max_headers", 0, 1024), ("max_header_value_bytes", 1, 1 << 20),
            ("max_ledger_records", 1, 1_000_000), ("lookback_blocks", 0, 4096))
@@ -230,7 +230,7 @@ def _schema(value: object, depth: int = 0) -> object:
     if depth > _MAX_DEPTH:
         raise ValueError("a tool definition nests too deep")
     t = type(value)
-    if t in _LEAF_SCALAR_TYPES:
+    if _is_leaf(t):
         return value
     if t is dict or isinstance(value, Mapping):
         out = {}
@@ -244,7 +244,7 @@ def _schema(value: object, depth: int = 0) -> object:
                 out[key] = {name: _schema(schema, nd2) for name, schema in item.items()}
             elif key in _DATA_KEYS:
                 out[key] = item
-            elif it in _LEAF_SCALAR_TYPES:
+            elif _is_leaf(it):
                 if nd > _MAX_DEPTH:
                     raise ValueError("a tool definition nests too deep")
                 out[key] = item
@@ -261,7 +261,7 @@ def _clock_in(value: object, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return False   # canonical_text refuses the depth itself
     t = type(value)
-    if t in _NON_STR_SCALAR_TYPES:
+    if t is not str and _is_leaf(t):
         return False
     nd = depth + 1
     if isinstance(value, str):
@@ -278,9 +278,9 @@ def _clock_in(value: object, depth: int = 0) -> bool:
 
 
 def _plain(value: object, depth: int = 0) -> bool:
-    """Text must be an exact str. A subclass may read one way and be written another."""
+    """Text and numbers must have an exact type. A subclass may read one way and be written another."""
     t = type(value)
-    if t in _LEAF_SCALAR_TYPES or depth > _MAX_DEPTH:
+    if _is_leaf(t) or depth > _MAX_DEPTH:
         return True   # canonical_text refuses excessive depth
     if isinstance(value, str):
         return False
@@ -289,13 +289,13 @@ def _plain(value: object, depth: int = 0) -> bool:
         for key, item in value.items():
             if type(key) is not str and not _plain(key, nd):
                 return False
-            if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
+            if not _is_leaf(type(item)) and not _plain(item, nd):
                 return False
     elif isinstance(value, (list, tuple)):
         for item in value:
-            if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
+            if not _is_leaf(type(item)) and not _plain(item, nd):
                 return False
-    return True
+    return t is dict or t is list or isinstance(value, (Mapping, list, tuple))   # anything else has no JSON text
 
 
 def _pair(body: object, kind: str) -> tuple:
@@ -376,7 +376,7 @@ def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
         if not _plain(body):
-            raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+            raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
             continue
         if kind == "history":
@@ -428,7 +428,7 @@ def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
         if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if not _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
             raise ValueError(f"unsupported head block kind {kind!r}")
     if not system: raise ValueError("a request needs its system block")
@@ -450,15 +450,16 @@ def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
 
 def _snapshot(value, depth=0):
     """Detach plain records before encoding. Leave unusual inputs to the full validator."""
-    if type(value) in _LEAF_SCALAR_TYPES:
+    t = type(value)
+    if _is_leaf(t):
         return value
     if depth < _MAX_DEPTH:
-        if type(value) is dict:
+        if t is dict:
             items = value.copy()
             if all(type(k) is str for k in items):
                 return {k: _snapshot(v, depth + 1) for k, v in items.items()}
-        elif type(value) in (list, tuple):
-            return type(value)(_snapshot(v, depth + 1) for v in tuple(value))
+        elif t is list or t is tuple:
+            return t(_snapshot(v, depth + 1) for v in tuple(value))
     raise TypeError
 
 
@@ -466,9 +467,10 @@ def _unchanged(value, saved):
     # Only immutable leaves can alias the snapshot. Equality alone conflates True and 1.
     if value is saved:
         return True
-    if type(value) is not type(saved):
+    t = type(value)
+    if t is not type(saved):
         return False
-    if type(value) is dict:
+    if t is dict:
         # Iterate a stable set of items even if a free-threaded caller edits the same dict.
         items = value.copy()
         if len(items) != len(saved):
@@ -477,7 +479,7 @@ def _unchanged(value, saved):
             if type(key) is not str or key not in saved or not _unchanged(item, saved[key]):
                 return False
         return True
-    if type(value) in (list, tuple):
+    if t is list or t is tuple:
         items = tuple(value)
         return len(items) == len(saved) and all(map(_unchanged, items, saved))
     return False
@@ -558,13 +560,13 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
             history_cache, previous, added = None, None, hist_list
     for record in added:
         if not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
-        if not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
+        if not _plain(record): raise ValueError(f"a 'history' {_BAD_TYPE}")
     tail, counters = {}, {}
     for block in tail_list:
         if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if not _add_tail_block(kind, body, tail, counters): raise ValueError(f"unknown tail block kind {kind!r}")
     if counters: tail["counters"] = counters
     prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=added, tail=tail, epoch=eff_epoch)

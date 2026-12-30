@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import errno
 import json
-import math
 import os
 import stat
 import tempfile
 from collections.abc import Callable
+
+from recursion_core.remote.pairing import finite_number
 
 try:  # the one place this module takes POSIX file locks from
     import fcntl
@@ -47,11 +48,15 @@ _OPEN_FLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os
 
 # The code of the refusal on a host without POSIX file locks (a word a program reads; the words are for people).
 FILE_LOCKS_ABSENT = "relay_state_no_file_locks"
+# The codes of a window that cannot be counted: a clock with no finite time, a cap or a length that is no number.
+CLOCK_INVALID = "relay_clock_invalid"
+WINDOW_INVALID = "relay_window_invalid"
 
 
 class RelayStateRefused(ValueError):
     """The relay's state on the daemon's machine cannot be kept safely: its folder is not a real owner-only
-    directory of this uid, or this host has no POSIX file locks (``code`` ``FILE_LOCKS_ABSENT``)."""
+    directory of this uid, this host has no POSIX file locks (``code`` ``FILE_LOCKS_ABSENT``), or a window
+    cannot be counted (``CLOCK_INVALID``, ``WINDOW_INVALID``)."""
 
     def __init__(self, message: str, *, code: str | None = None) -> None:
         super().__init__(message)
@@ -66,6 +71,14 @@ def require_file_locks() -> None:
         raise RelayStateRefused(
             "this host has no POSIX file locks (fcntl), which the relay's state needs to stay whole between "
             "sessions: run the relay on a Linux or macOS host", code=FILE_LOCKS_ABSENT)
+
+
+def window_time(clock: Callable[[], float]) -> float:
+    """One reading of a window's clock. NaN is in no window, so a frame timed by it would never be counted."""
+    now = clock()
+    if not finite_number(now):
+        raise RelayStateRefused("the relay's clock gave no finite time", code=CLOCK_INVALID)
+    return now
 
 
 def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
@@ -164,17 +177,21 @@ class KeyWindow:
         ``clock`` is read once the lock is held. A session that read it before waiting for the lock would
         find the time a session that went first wrote meanwhile later than its own now, drop it as a
         clock that started again, and let its frame through: the cap would not hold for sessions at
-        the same time. ``OSError`` when the file cannot be read or written; the caller refuses the
-        frame then."""
+        the same time. ``OSError`` when the file cannot be read or written, ``RelayStateRefused`` when
+        the clock, the cap or the length is no finite number; the caller refuses the frame then."""
+        if type(max_frames) is not int or max_frames < 0 or not finite_number(window_s) or window_s <= 0:
+            raise RelayStateRefused("a window is a whole number of frames in a positive finite number of seconds",
+                                    code=WINDOW_INVALID)
         with _Locked(self.path) as fd:
-            now = clock()
+            now = window_time(clock)
             try:
                 stamps = json.loads(_read_all(fd) or b"[]")
             except ValueError:
                 stamps = []  # a file cut short by a crash between truncate and write: an empty window
             if not isinstance(stamps, list):
                 stamps = []
-            kept = [t for t in stamps if type(t) in (int, float) and math.isfinite(t) and now - window_s < t <= now]
+            # Between two finite numbers a time is finite: NaN, an infinity or an int no float holds is dropped.
+            kept = [t for t in stamps if type(t) in (int, float) and now - window_s < t <= now]
             if len(kept) >= max_frames:
                 if len(kept) != len(stamps):
                     _replace(self.path, json.dumps(kept).encode("ascii"))

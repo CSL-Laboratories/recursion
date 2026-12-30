@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from recursion_core.tui.sanitize import cell_width
+
 Row = tuple[str, str | None]
 
 _SGR = {"header": "1", "REFUSED": "1;31", "UNAVAILABLE": "1;31", "UNCERTAIN": "1;33", "STALE": "1;35",
@@ -24,15 +26,158 @@ def to_text(frame: list[Row]) -> str:
     return "\n".join(text.rstrip() for text, _ in frame)
 
 
-def _row(text: str, style: str | None, color: bool) -> str:
+def _row_width(text: str) -> int:
+    return sum(cell_width(ch) for ch in text)
+
+
+def has_uncertain_width(text: str) -> bool:
+    """True when ``text`` contains clusters whose physical column width varies across terminals."""
+    if text.isascii():
+        return False
+    for ch in text:
+        o = ord(ch)
+        if (
+            0x1F3FB <= o <= 0x1F3FF
+            or 0x1F1E6 <= o <= 0x1F1FF
+            or 0x1160 <= o <= 0x11FF
+            or 0xD7B0 <= o <= 0xD7FF
+        ):
+            return True
+    return False
+
+
+def _cell_clusters(text: str) -> list[tuple[str, int]]:
+    clusters: list[tuple[str, int]] = []
+    for ch in text:
+        w = 1 if ch < "\x80" else cell_width(ch)
+        if w == 0 and clusters:
+            prev, pw = clusters[-1]
+            clusters[-1] = (prev + ch, pw)
+        else:
+            clusters.append((ch, w))
+    return clusters
+
+
+def _window_command_prompt(text: str, width: int, cursor_mark: str) -> str:
+    clusters = _cell_clusters(text)
+    if not clusters or width <= 0:
+        return ""
+    anchor = len(clusters) - 1
+    if cursor_mark and cursor_mark in text:
+        for idx, (chunk, _w) in enumerate(clusters):
+            if cursor_mark in chunk:
+                anchor = idx
+                break
+    if width == 1:
+        chunk, cw = clusters[anchor]
+        return chunk if cw <= 1 else "\u2026"
+    # Cursor near the start: keep the prefix and anchor visible with a trailing ellipsis.
+    prefix_w = sum(w for _, w in clusters[:anchor + 1])
+    if anchor < len(clusters) - 1 and prefix_w <= width - 1:
+        hi = anchor + 1
+        used = prefix_w
+        while hi < len(clusters) and used + clusters[hi][1] <= width - 1:
+            used += clusters[hi][1]
+            hi += 1
+        return "".join(c for c, _ in clusters[:hi]) + "\u2026"
+    # Cursor at or near the end: keep the trailing end visible with a leading ellipsis.
+    suffix_w = sum(w for _, w in clusters[anchor:])
+    if suffix_w <= width - 1:
+        lo = anchor
+        used = suffix_w
+        while lo > 0 and used + clusters[lo - 1][1] <= width - 1:
+            lo -= 1
+            used += clusters[lo][1]
+        return "\u2026" + "".join(c for c, _ in clusters[lo:])
+    # Cursor in the middle of a long input: keep cursor plus surrounding context visible.
+    right_ell = width >= 3
+    budget = width - (2 if right_ell else 1)
+    lo, hi = anchor, anchor + 1
+    used = clusters[anchor][1]
+    if used > budget:
+        if used <= width:
+            return clusters[anchor][0]
+        return "\u2026"
+    right_goal = max(1, budget // 4)
+    right_used = 0
+    while hi < len(clusters) and right_used + clusters[hi][1] <= right_goal and used + clusters[hi][1] <= budget:
+        used += clusters[hi][1]
+        right_used += clusters[hi][1]
+        hi += 1
+    while lo > 0 and used + clusters[lo - 1][1] <= budget:
+        lo -= 1
+        used += clusters[lo][1]
+    while hi < len(clusters) and used + clusters[hi][1] <= budget:
+        used += clusters[hi][1]
+        hi += 1
+    tail = "\u2026" if right_ell and hi < len(clusters) else ""
+    return "\u2026" + "".join(c for c, _ in clusters[lo:hi]) + tail
+
+
+def clip_prompt_row(
+    text: str,
+    width: int,
+    *,
+    command: bool,
+    hints: bool = False,
+    clip_fn,
+    cursor_mark: str = "\u258f",
+) -> str:
+    """Clip a bottom prompt row at full width, preserving active input or clean whole key hints."""
+    if width <= 0:
+        return ""
+    if _row_width(text) <= width:
+        return text
+    if command:
+        return _window_command_prompt(text, width, cursor_mark)
+    if hints and text.startswith("recursion: ") and "  " in text and width > len("recursion: "):
+        parts = text[len("recursion: "):].split("  ")
+        budget = width - 1
+        shown: list[str] = []
+        used = len("recursion: ")
+        for item in parts:
+            add = _row_width(item) + (2 if shown else 0)
+            if used + add > budget:
+                break
+            shown.append(item)
+            used += add
+        return "recursion: " + "  ".join(shown)
+    return clip_fn(text, width)
+
+
+def _row(text: str, style: str | None, color: bool, *, erase_end: bool = True, clear_before: bool = False) -> str:
     code = _SGR.get(style or "") if color else None
-    return f"\x1b[{code}m{text}\x1b[0m\x1b[K" if code else f"{text}\x1b[K"
+    body = f"\x1b[{code}m{text}\x1b[0m" if code else text
+    prefix = "\x1b[K" if clear_before else ""
+    return f"{prefix}{body}\x1b[K" if erase_end else f"{prefix}{body}"
 
 
-def to_ansi(frame: list[Row], color: bool) -> str:
+def to_ansi(
+    frame: list[Row],
+    color: bool,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+) -> str:
     """Alternate screen: home the cursor and repaint every row. Rows are already sanitized and clipped."""
-
-    return "\x1b[H" + "\r\n".join(_row(text, style, color) for text, style in frame) + "\x1b[J"
+    if not frame:
+        return "\x1b[H\x1b[J"
+    last_width = _row_width(frame[-1][0])
+    last_uncertain = has_uncertain_width(frame[-1][0])
+    if width is None or width <= 0 or (height is None and (last_width >= width or last_uncertain)):
+        return "\x1b[H\x1b[J" + "\r\n".join(_row(text, style, color, erase_end=False) for text, style in frame)
+    rows_out = []
+    for text, style in frame:
+        rw = _row_width(text)
+        uncertain = has_uncertain_width(text)
+        pre_clear = uncertain or (rw >= width and not text.isascii())
+        rows_out.append(_row(text, style, color, erase_end=rw < width and not uncertain, clear_before=pre_clear))
+    body = "\x1b[H" + "\r\n".join(rows_out)
+    if last_width < width and not last_uncertain:
+        return body + "\x1b[J"
+    if len(frame) < height:
+        return body + "\r\n\x1b[J"
+    return body
 
 
 class InlinePainter:

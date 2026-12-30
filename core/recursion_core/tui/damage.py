@@ -19,10 +19,11 @@ every row.
 
 from __future__ import annotations
 
+import heapq
 from typing import NamedTuple
 
 from recursion_core.tui.sanitize import cell_width
-from recursion_core.tui.view import Row, _row
+from recursion_core.tui.view import Row, _row, has_uncertain_width
 
 MAX_REGIONS = 8
 CHROME, TRANSCRIPT, PINS, OVERLAYS = "chrome", "transcript", "pins", "overlays"
@@ -64,17 +65,26 @@ def merge_regions(changed: list[int], limit: int = MAX_REGIONS) -> list[tuple[in
     """Runs of changed rows as half-open ranges; while there are more than ``limit``, the two with the
     smallest gap between them (the first such pair on a tie) become one."""
 
-    runs: list[list[int]] = []
+    runs: list[tuple[int, int]] = []
     for r in sorted(set(changed)):
         if runs and runs[-1][1] == r:
-            runs[-1][1] = r + 1
+            runs[-1] = (runs[-1][0], r + 1)
         else:
-            runs.append([r, r + 1])
-    while len(runs) > max(1, limit):
-        gaps = [runs[i + 1][0] - runs[i][1] for i in range(len(runs) - 1)]
-        i = gaps.index(min(gaps))
-        runs[i:i + 2] = [[runs[i][0], runs[i + 1][1]]]
-    return [(a, b) for a, b in runs]
+            runs.append((r, r + 1))
+    cap = max(1, limit)
+    if len(runs) <= cap:
+        return runs
+    if cap == 1:
+        return [(runs[0][0], runs[-1][1])]
+    # Merging removes the smallest gap (lowest index first); equivalently, retain the largest gaps (highest index first).
+    cuts = sorted(heapq.nlargest(cap - 1, range(len(runs) - 1), key=lambda i: (runs[i + 1][0] - runs[i][1], i)))
+    out: list[tuple[int, int]] = []
+    start = runs[0][0]
+    for cut in cuts:
+        out.append((start, runs[cut][1]))
+        start = runs[cut + 1][0]
+    out.append((start, runs[-1][1]))
+    return out
 
 
 def _same_prefix(old: str, new: str) -> int:
@@ -117,7 +127,9 @@ def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, 
             elif not text:
                 commands.append(Command("clear", r, 0, "", None, layer))
             else:
-                k = _same_prefix(old_text, text) if style == old_style else 0
+                uncertain = has_uncertain_width(old_text) or has_uncertain_width(text)
+                full_non_ascii = not text.isascii() and sum(cell_width(ch) for ch in text) >= width
+                k = 0 if uncertain or full_non_ascii or style != old_style else _same_prefix(old_text, text)
                 col = sum(cell_width(ch) for ch in text[:k])
                 commands.append(Command("text", r, col, text[k:], style, layer))
     return Plan(width, height, tuple(regions), _by_painter(commands))
@@ -133,5 +145,17 @@ def apply_ansi(p: Plan, color: bool) -> str:
         elif c.op == "clear":
             out.append(f"\x1b[{c.row + 1};1H\x1b[K")
         else:
-            out.append(f"\x1b[{c.row + 1};{c.col + 1}H" + _row(c.text, c.style, color))
+            end_col = c.col + sum(cell_width(ch) for ch in c.text)
+            uncertain = c.col == 0 and has_uncertain_width(c.text)
+            pre_clear = (not p.full) and (uncertain or (end_col >= p.width and not c.text.isascii()))
+            out.append(
+                f"\x1b[{c.row + 1};{c.col + 1}H"
+                + _row(
+                    c.text,
+                    c.style,
+                    color,
+                    erase_end=end_col < p.width and not uncertain,
+                    clear_before=pre_clear,
+                )
+            )
     return "".join(out)

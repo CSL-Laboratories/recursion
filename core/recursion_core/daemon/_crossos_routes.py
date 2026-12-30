@@ -300,10 +300,10 @@ class _ScopedMcpAPI:
         return _BoundScopedMcpAPI(self, run_id)
 
     def call(self, method, params=None):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
-        if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
+        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
+        if method not in ENGINE_MCP_ALLOWED_METHODS or requires_caller_grant(method, params := dict(params or {})):
             return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
-        return self._control._answer(method, dict(params or {}), 0, control_hooks.OWNER)
+        return self._control._answer(method, params, 0, control_hooks.OWNER)
 
     def call_as(self, caller_run_id: str, method: str, params=None) -> dict[str, Any]:
         from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
@@ -320,7 +320,7 @@ class _ScopedMcpAPI:
         return {"code": "scope_refused", "detail": detail}
 
     def handle(self, message, _conn):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
+        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
         if not isinstance(message, Mapping) or message.get("op") != "control" or "relayed_for" in message:
             return {"ok": False, "error": {"code": "scope_refused"}}
         method, params = message.get("method"), message.get("params")
@@ -335,7 +335,7 @@ class _ScopedMcpAPI:
                 return {"ok": False, "error": {"code": "scope_refused", "detail": "method_not_admitted_on_engine_mcp_socket"}}
             reserved = _wire_size(message["id"]) + len(',"id":') if "id" in message else 0
             return self._engine_handler._handle_run_scoped(caller_run_id, method, params, reserved)
-        if method not in ENGINE_MCP_ALLOWED_METHODS or method in ("run.start", "run.stop", "subagent.spawn"):
+        if method not in ENGINE_MCP_ALLOWED_METHODS or requires_caller_grant(method, params):
             return {"ok": False, "error": {"code": "scope_refused", "detail": "caller_lineage_unavailable"}}
         return {"ok": True, "result": self.call(method, params)}
 

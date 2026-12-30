@@ -49,6 +49,12 @@ class QuotaBrokerError(RuntimeError):
         super().__init__(error_code, detail)
 
 
+def _finite_nonnegative(value: object) -> bool:
+    # Identity, not membership: a metaclass __eq__ can equal any type. NaN, inf and huge ints fail the range.
+    t = type(value)
+    return (t is int or t is float) and 0 <= value <= sys.float_info.max
+
+
 def forbid_oauth_store_access(path: str | Path):
     stores = (".claude", ".codex", "auth.json", ".credentials", "credentials.json", "oauth", "tokens.json")
     raw, real = str(path), os.path.realpath(str(path))
@@ -128,7 +134,7 @@ class PrefixLeaderGate:
 
     def begin_prefix_write(self, prefix_key: str, *, allow_wait: bool = False, timeout_s: float = T_STREAM_S,
                            requested_k: int = 1) -> PrefixLeaderTicket | Literal[False]:
-        if requested_k != K_MAX:
+        if type(requested_k) is not int or requested_k != K_MAX:
             raise QuotaBrokerError(E_QUOTA_PREFIX_FANOUT)
         with self._condition:
             now = self._clock()
@@ -220,7 +226,7 @@ class IdleSpendMeter:
     def assert_idle_zero(self, elapsed_s=3600.0):
         with self._lock:
             self.set_idle(self.idle)
-            if self.idle_tokens or elapsed_s < 0:
+            if self.idle_tokens or not _finite_nonnegative(elapsed_s):
                 raise QuotaBrokerError(E_FLEET_IDLE_SPEND)
             return self.idle_tokens
 
@@ -346,8 +352,7 @@ class QuotaBroker(PrefixLeaderGate):
             overloaded = status_code in (429, 529, "overload", "overloaded")
             if overloaded:
                 state.cwnd = max(state.floor, state.cwnd / 2.0)
-            if (type(retry_after_s) not in (int, float) or retry_after_s < 0
-                    or retry_after_s > sys.float_info.max or not math.isfinite(retry_after_s)):
+            if not _finite_nonnegative(retry_after_s):
                 raise QuotaBrokerError(E_QUOTA_BACKPRESSURE, "invalid retry_after_s")
             if overloaded:
                 state.retry_after_until = max(state.retry_after_until, self._clock() + retry_after_s)

@@ -29,7 +29,7 @@ from recursion_core.plugin_security import ConnectionBreaker, Refused, create_br
 | `fault_run(run_id)` | `None` | `invalid_run_id` |
 | `begin_probe(connection)` | lease id (`str`), one per tripped connection | `invalid_connection`, `connection_not_tripped`, `probe_lease_held` |
 | `reset_after_probe(connection, lease, probe_ok)` | `True` only for the live lease and `probe_ok is True`; the trip is then cleared | `invalid_connection` |
-| `tripped(connection)` | `bool` | none |
+| `tripped(connection)` | `bool` | `invalid_connection` when it is not a `str` (an addition) |
 | `close()` | `None` | none |
 | `ConnectionBreaker.model_recordable(model_version)` (static; an addition) | `bool`: whether `bind_run` would record this model version. Needs no store | none |
 

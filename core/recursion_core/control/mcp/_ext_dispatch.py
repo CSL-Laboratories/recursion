@@ -15,6 +15,7 @@ Provides thread-safe executors consumed by ``extension_tools.py`` and ``control/
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -64,6 +65,20 @@ _CHILD_ENV_ALLOW = frozenset({
     "PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP", "TMPDIR",
     "PATHEXT", "LANG", "LC_ALL", "TZ", "PYTHONPATH", "HOME", "USERPROFILE",
 })
+
+
+_MAX_CAPS_NESTING = 16
+_CAPS_TOO_DEEP = "capabilities JSON array is nested too deeply"
+
+
+def _capabilities_too_deep(raw: Any) -> bool:
+    """Whether a JSON capability array could nest past what the JSON reader takes without a RecursionError.
+
+    Counts openers, so the answer is the same on every interpreter. A capability name holds no bracket,
+    so a list that could be granted is never refused here.
+    """
+
+    return type(raw) is str and raw.lstrip()[:1] == "[" and raw.count("[") + raw.count("{") > _MAX_CAPS_NESTING
 
 
 def _clean_stream(stream: Any) -> None:
@@ -165,6 +180,8 @@ class CodeModeExecutor:
             return {"code": "scope_refused", "reason": "codemode_refused", "refused": "WORKER_DISABLED",
                     "mode": mode, "errors": ext_errors("codemode_refused")}
 
+        if _capabilities_too_deep(params.get("grants")):
+            return {"code": "request_invalid", "detail": _CAPS_TOO_DEEP}
         caps, cap_err = parse_capabilities(params.get("grants"))
         if cap_err is not None or caps is None:
             return {"code": "request_invalid", "detail": cap_err or "invalid grants"}
@@ -263,7 +280,11 @@ def validate_server_target(target: AllowlistedMcpServer) -> None:
         raise ValueError("server_id must be a safe ASCII identifier")
     if target.transport not in ("pipe", "stdio"):
         raise ValueError(f"unsafe_transport: unsupported transport {target.transport!r}")
-    if target.max_deadline_s <= 0 or target.max_deadline_s > CALL_DEADLINE_S:
+    deadline = target.max_deadline_s
+    # NaN compares false with everything, so ``min`` in ``call`` would drop the cap: the range is asked as a
+    # positive test, and before ``isfinite``, which overflows on an int past the float range.
+    if (not (type(deadline) is int or type(deadline) is float)
+            or not 0 < deadline <= CALL_DEADLINE_S or not math.isfinite(deadline)):
         raise ValueError(f"max_deadline_s must be in (0, {CALL_DEADLINE_S}]")
     if target.transport == "pipe":
         if not callable(target.stream_factory):
@@ -668,12 +689,19 @@ class ExtensionRuntime:
             if callable(ctrl_hp):
                 self.bind_host_persistence(ctrl_hp)
 
+    def call_plugin(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Call one admitted plugin tool, refusing a capability list nested too deep for the registry to parse."""
+
+        if isinstance(params, Mapping) and _capabilities_too_deep(params.get("requested_capabilities")):
+            return {"code": "request_invalid", "detail": _CAPS_TOO_DEEP}
+        return self.plugins.call(params)
+
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload: Mapping[str, Any] = {} if params is None else params
         if method == "ext.codemode.run":
             return self.codemode.run(payload)
         if method == "ext.plugin.call":
-            return self.plugins.call(payload)
+            return self.call_plugin(payload)
         if method == "ext.mcp.call":
             return self.mcp_client.call(payload)
         if method == "ext.computer_use":

@@ -550,7 +550,7 @@ class MCPOrchestrationService:
     def handle_plugin_call(self, _ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         """MethodTable command handler for ``plugin.call`` (receipted under INSTALL_TENANT)."""
 
-        answer = self.runtime.plugins.call(params)
+        answer = self.runtime.call_plugin(params)
         if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
             raise NotAccepted(answer)
         return answer

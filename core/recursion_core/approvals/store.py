@@ -32,12 +32,13 @@ a gate's shorter end is still taken, and the record is then refused by both cons
 from __future__ import annotations
 
 import json
+import re
 import threading
 import weakref
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
-from recursion_core.approvals.model import ApprovalRefused, restored
+from recursion_core.approvals.model import _DIGEST, ApprovalRefused, restored
 from recursion_core.approvals.record import milliseconds, shape_problem, summary_of
 
 log = lazy_logger(__name__)
@@ -107,18 +108,22 @@ def insert(tx, record: dict, binding: dict | None) -> None:
 
 def load(tx, approval_id: str):
     """The record as the core holds it (``restored``), or ``None`` when there is no such row. A row that is
-    there but is not a JSON object of approval.v1's shape is ``record_invalid``: it is not an unknown
-    approval, and nothing (the deadline worker included) reads its members."""
-    rows = tx.execute("SELECT record FROM approvals_records WHERE approval_id = ?", (approval_id,))
+    there but is not a JSON object of approval.v1's shape, or holds another approval's record, is
+    ``record_invalid``: it is not an unknown approval, and nothing (the deadline worker included) reads its members.
+    So is an id that is not plain text: the record is held to the row's own key, never to what the caller passed."""
+    if type(approval_id) is not str:
+        raise ApprovalRefused("record_invalid")
+    rows = tx.execute("SELECT approval_id, record FROM approvals_records WHERE approval_id = ?", (approval_id,))
     if not rows:
         return None
     try:
-        held = json.loads(rows[0][0])
-    except (ValueError, TypeError):
-        raise ApprovalRefused("record_invalid") from None
-    if type(held) is not dict or shape_problem(held) is not None:
-        raise ApprovalRefused("record_invalid")
-    return restored(held)
+        key, text = rows[0]
+        held = json.loads(text)
+        if shape_problem(held) is None and held["approval_id"] == key:
+            return restored(held)
+    except (ValueError, TypeError, RecursionError):  # nested too deep to read or to copy is damage too
+        pass
+    raise ApprovalRefused("record_invalid")
 
 
 def set_aside(tx, approval_id: str) -> None:
@@ -142,9 +147,10 @@ def binding_of(tx, approval_id: str):
     if not rows:
         return None
     try:
-        return json.loads(rows[0][0])
-    except ValueError:
+        binding = json.loads(rows[0][0])
+    except (ValueError, TypeError, RecursionError):
         return None
+    return binding if type(binding) is dict else None
 
 
 def save(tx, record: dict, *, answered: bool = False) -> None:
@@ -156,18 +162,40 @@ def save(tx, record: dict, *, answered: bool = False) -> None:
         tx.append(answered_event(record))
 
 
+_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+class _Members(list):
+    """A JSON object as its (name, value) pairs, so a name written twice is seen twice."""
+
+
+def _unescaped(text) -> str:
+    """A row's text with every JSON ``\\uXXXX`` in it read as its character, whether or not the text parses."""
+    if type(text) is not str:
+        text = bytes(text).decode("utf-8", "replace")
+    return _ESCAPE.sub(lambda found: chr(int(found[1], 16)), text)
+
+
 def vetoed(tx, digest: str) -> bool:
     """Whether the store holds a refused plugin approval for this digest: vetoed through a gate on the store, or
-    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction."""
-    found = tx.execute("SELECT record FROM approvals_records WHERE source = 'plugin_effect' "
-                       "AND state IN ('vetoed', 'denied') AND record LIKE ?", ('%"digest":"' + digest + '"%',))
-    for (text,) in found:
+    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction.
+
+    Every refused row whose text names the digest anywhere is read: as it stands (``instr``: whatever the spacing
+    around it, and past a NUL byte, where LIKE stops), or with some of it written as JSON escapes, which takes a
+    backslash. Only a row that names one digest of its own, whole and another one, is no veto of this."""
+    found = tx.execute("SELECT record, instr(record, ?) > 0 FROM approvals_records WHERE source = 'plugin_effect' "
+                       "AND state IN ('vetoed', 'denied') AND (instr(record, ?) > 0 OR instr(record, ?) > 0)",
+                       (digest, digest, "\\"))
+    for text, plain in found:
+        if not plain and (type(digest) is not str or digest not in _unescaped(text)):
+            continue  # read for its backslash alone: it does not name this digest, whole or damaged
         try:
-            held = json.loads(text)
-        except (ValueError, TypeError):
+            held = json.loads(text, object_pairs_hook=_Members)
+        except (ValueError, TypeError, RecursionError):
             return True  # the row's state says refused and its text names the digest: damage never lifts a veto
-        if type(held) is dict and held.get("digest") == digest:
-            return True
+        own = [value for name, value in held if name == "digest"] if type(held) is _Members else []
+        if len(own) != 1 or type(own[0]) is not str or not _DIGEST.fullmatch(own[0]) or own[0] == digest:
+            return True  # a record whose own digest is missing, written twice, empty or cut short is damage as well
     return False
 
 
@@ -181,7 +209,11 @@ _ENDS_LOCK = threading.Lock()
 def declare_end(store, reader, source: str, seconds: int) -> None:
     """``reader``, the declaring gate, ends every record of ``source`` on ``store`` at its request time plus
     ``seconds``, for as long as it lives. The shortest end declared on a store is the one every gate and every
-    consumer of it enforces (``end_of``); the queue's answer path reads the record's stored ``expires_at``."""
+    consumer of it enforces (``end_of``); the queue's answer path reads the record's stored ``expires_at``.
+    ``seconds`` is a whole number of at least one, else ``timeout``: a NaN would order before no other figure and
+    so lift the shorter end of every gate on the store."""
+    if type(seconds) is not int or seconds < 1:
+        raise ApprovalRefused("timeout")
     with _ENDS_LOCK:
         _ENDS[reader] = (store, source, seconds)
 
@@ -202,7 +234,10 @@ def end_of(store, record: dict) -> int:
 
 
 def past_deadline(store, record: dict, now_ms: int) -> bool:
-    """Whether an approved record's end has come (``end_of``): at that moment or after it nothing carries it out."""
+    """Whether an approved record's end has come (``end_of``): at that moment or after it nothing carries it out.
+    ``now_ms`` is a whole number, else ``timestamp``: no end ever comes for a clock that reads NaN or -inf."""
+    if type(now_ms) is not int:
+        raise ApprovalRefused("timestamp")
     return record["state"] == "approved" and now_ms >= end_of(store, record)
 
 
@@ -280,10 +315,10 @@ def list_summaries(tx, *, session_id=None, state=None, limit: int = 100, after: 
     for approval_id, text in rows[:limit]:
         try:
             record = json.loads(text)
-            if shape_problem(record) is not None:
+            if shape_problem(record) is not None or record["approval_id"] != approval_id:
                 raise ValueError("record_invalid")
             summaries.append(summary_of(record))
-        except (ValueError, TypeError, KeyError):  # an unreadable row cannot be shown or answered
+        except (ValueError, TypeError, KeyError, RecursionError):  # an unreadable row cannot be shown or answered
             log.error("approval %s cannot be read; left out of the list", approval_id)
     more = len(rows) > limit
     return summaries, (rows[limit - 1][0] if more and rows[:limit] else None)

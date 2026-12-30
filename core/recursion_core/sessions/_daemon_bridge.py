@@ -13,7 +13,7 @@ import copy
 import os
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -122,6 +122,7 @@ class DaemonSessionsBridge:
         self._control = control
         self._registry = control_registry if control_registry is not None else getattr(control, "registry", None)
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()  # attach and detach, each as a whole; taken before _lock
         self._tls = threading.local()
         self._nonce = os.urandom(12).hex()
         # run_id -> (kind, target_id, tenant) where kind in {"session", "session_turn", "subagent", "aborted_turn"}
@@ -136,52 +137,51 @@ class DaemonSessionsBridge:
         self._attached = False
 
     def attach(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             if self._attached:
                 return
             self._attached = True
-        self.hydrate_from_registry()
-        if self._control is not None:
-            self.orchestrator.set_starter(self.start_subagent_run)
-            self.orchestrator.set_turn_starter(self.start_turn_run)
-            self.orchestrator.set_stopper(self.stop_subagent_run)
-            self.orchestrator.set_session_stopper(self.stop_session_runs)
-            adder = getattr(self._control, "add_run_observer", None)
-            if callable(adder):
-                adder(self.on_run_event)
-            starter = getattr(self._control, "starter", None)
-            add_res = getattr(starter, "add_result_observer", None)
-            if callable(add_res):
-                add_res(self.on_run_result)
-        if self._registry is not None:
-            self.orchestrator.set_refresh_hook(self.refresh_from_registry)
+            self.hydrate_from_registry()
+            if not self._attached:  # detached from inside hydration, on this thread
+                return
+            if self._control is not None:
+                self.orchestrator.set_starter(self.start_subagent_run)
+                self.orchestrator.set_turn_starter(self.start_turn_run)
+                self.orchestrator.set_stopper(self.stop_subagent_run)
+                self.orchestrator.set_session_stopper(self.stop_session_runs)
+                adder = getattr(self._control, "add_run_observer", None)
+                if callable(adder):
+                    adder(self.on_run_event)
+                starter = getattr(self._control, "starter", None)
+                add_res = getattr(starter, "add_result_observer", None)
+                if callable(add_res):
+                    add_res(self.on_run_result)
+            if self._registry is not None:
+                self.orchestrator.set_refresh_hook(self.refresh_from_registry)
 
     def detach(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             if not self._attached:
                 return
             self._attached = False
-        if self._control is not None:
-            starter = getattr(self._control, "starter", None)
-            rem_res = getattr(starter, "remove_result_observer", None)
-            if callable(rem_res):
-                try:
-                    rem_res(self.on_run_result)
-                except Exception:  # noqa: BLE001 - teardown stays non-throwing
-                    log.exception("failed to detach daemon result observer")
-            remover = getattr(self._control, "remove_run_observer", None)
-            if callable(remover):
-                try:
-                    remover(self.on_run_event)
-                except Exception:  # noqa: BLE001 - teardown stays non-throwing
-                    log.exception("failed to detach daemon run observer")
-        with self._lock:
-            self._early_results.clear()
-        self.orchestrator.set_starter(None)
-        self.orchestrator.set_turn_starter(None)
-        self.orchestrator.set_stopper(None)
-        self.orchestrator.set_session_stopper(None)
-        self.orchestrator.set_refresh_hook(None)
+            # First: removing an observer calls into the daemon, which can attach a later bridge from there.
+            self.orchestrator.set_starter(None)
+            self.orchestrator.set_turn_starter(None)
+            self.orchestrator.set_stopper(None)
+            self.orchestrator.set_session_stopper(None)
+            self.orchestrator.set_refresh_hook(None)
+            for owner, name, observer in (
+                (getattr(self._control, "starter", None), "remove_result_observer", self.on_run_result),
+                (self._control, "remove_run_observer", self.on_run_event),
+            ):
+                remover = getattr(owner, name, None)
+                if callable(remover):
+                    try:
+                        remover(observer)
+                    except Exception:  # noqa: BLE001 - teardown stays non-throwing
+                        log.exception("failed to detach daemon observer: %s", name)
+            with self._lock:
+                self._early_results.clear()
 
     def _is_internal_start(self) -> bool:
         return getattr(self._tls, "internal_start", 0) > 0
@@ -393,9 +393,10 @@ class DaemonSessionsBridge:
         return out
 
     def stop_subagent_run(self, sub: SubagentRecord) -> Mapping[str, Any]:
-        if not sub.child_run_id:
-            return {"code": "stopped"}
-        return self._call_run_stop(sub.child_run_id)
+        run_id, mine = sub.child_run_id, ("subagent", sub.subagent_id)
+        with self._lock:  # an id that is another's run by now says that sub's own run is over
+            owned = self._managed_runs.get(run_id, mine)[:2] == mine
+        return self._call_run_stop(run_id) if run_id and owned else {"code": "stopped"}
 
     def _observe_record(self, record: Mapping[str, Any], *, full: bool = True) -> dict[str, Any]:
         if self._control is not None:
@@ -446,22 +447,21 @@ class DaemonSessionsBridge:
                     self._run_states[run_id] = st
                 return st in _TERMINAL_DAEMON_STATES
         with self._lock:
-            st = self._run_states.get(run_id)
-        return st in _TERMINAL_DAEMON_STATES if st is not None else False
+            return self._run_states.get(run_id) in _TERMINAL_DAEMON_STATES
 
-    def stop_session_runs(self, session: SessionRecord) -> Mapping[str, Any]:
-        sid = session.session_id
+    def session_run_ids(self, sid: str) -> list[str]:
         with self._lock:
-            run_ids = list(self._session_runs.get(sid, ()))
-            for arid in self._pending_aborted_runs.get(sid, ()):
-                if arid not in run_ids:
-                    run_ids.append(arid)
-        if not run_ids:
-            return {"code": "ended", "stopped_runs": []}
-        pending, stopped = [], []
-        for run_id in reversed(run_ids):
+            return list(dict.fromkeys((*self._session_runs.get(sid, ()), *self._pending_aborted_runs.get(sid, ()))))
+
+    def stop_session_runs(
+        self, session: SessionRecord, *, owns: Callable[[str], bool] = lambda _run_id: True,
+    ) -> Mapping[str, Any]:
+        sid, pending, stopped = session.session_id, [], []
+        for run_id in reversed(self.session_run_ids(sid)):
             if self._run_is_terminal(run_id):
                 self._clear_pending_aborted(sid, run_id)
+                continue
+            if not owns(run_id):  # a later session's under the same id; asked last, right before its Stop
                 continue
             try:
                 ans = self._call_run_stop(run_id)
@@ -495,6 +495,8 @@ class DaemonSessionsBridge:
         except Exception:  # noqa: BLE001 - unreadable registry never blocks startup
             log.debug("sessions bridge could not read initial control registry", exc_info=True)
             return
+        # Oldest first: past the store's cap, the sessions kept are the latest ones.
+        records.sort(key=lambda rec: rec["started_at"] if isinstance(rec.get("started_at"), (int, float)) else 0.0)
         for rec in records:
             self.sync_run_record(rec)
 
@@ -762,7 +764,8 @@ class DaemonSessionsBridge:
         else:
             desired = "ended"
         if ses.status != desired and not (ses.status == "stopped" and desired == "active"):
-            self.orchestrator.store.mark_session_status(session_id, desired)
+            with contextlib.suppress(SessionError):  # evicted since it was read
+                self.orchestrator.store.mark_session_status(session_id, desired)
 
     def _sync_subagent_run(self, subagent_id: str, run: Mapping[str, Any]) -> None:
         sub = self.orchestrator.store.get_subagent(subagent_id)

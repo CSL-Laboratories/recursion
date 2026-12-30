@@ -129,7 +129,7 @@ _DEFAULT_MODES = (
 
 
 def _timeout_ok(value: object) -> bool:
-    return type(value) in (int, float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
+    return (type(value) is int or type(value) is float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +160,8 @@ class SoundgatePolicy:
             by_principal[principal] = mode
         if set(by_principal) != set(PrincipalKind):
             raise SoundgateConfigError("modes: every principal must be named")
-        if type(self.auto_allow) not in (frozenset, set, tuple, list):
+        kind = type(self.auto_allow)  # compared by identity: a metaclass may define ``==``
+        if not (kind is frozenset or kind is set or kind is tuple or kind is list):
             raise SoundgateConfigError("auto_allow: a set of (principal, effect) pairs")
         items = tuple(self.auto_allow)  # every element is checked before any is hashed
         for pair in items:
@@ -188,6 +189,8 @@ class SoundgatePolicy:
 
     def with_mode(self, principal: PrincipalKind, mode: BarrierMode) -> SoundgatePolicy:
         """A copy of this policy with ``principal`` under ``mode``; validated like any other."""
+        if type(principal) is not PrincipalKind:  # checked before it is hashed: an equal key would keep ours
+            raise SoundgateConfigError("modes: a principal or a mode is not one of ours")
         modes = dict(self._by_principal)
         modes[principal] = mode
         return SoundgatePolicy(modes=modes, auto_allow=self.auto_allow, audit_timeout_s=self.audit_timeout_s,
@@ -492,7 +495,15 @@ class SoundgateBarrier:
         """Deny every later effect and let the audit thread finish what it holds. Never blocks past ``timeout``.
 
         Every effect or release still waiting on the sink is named in an override queued ahead of the end marker,
-        and its caller is woken and denied. A second call adds nothing."""
+        and its caller is woken and denied. A second call adds nothing. ``timeout`` is ``None`` or a plain int or
+        float (zero or less waits for nothing, and a wait past what the platform can time is the longest it can);
+        anything else is a ``TypeError``, and a NaN a ``ValueError``, before anything is changed."""
+        if timeout is not None:
+            if type(timeout) is not int and type(timeout) is not float:
+                raise TypeError("timeout: None or a number of seconds")
+            if timeout != timeout:
+                raise ValueError("timeout: a NaN is no number of seconds")
+            timeout = min(max(0.0, timeout), threading.TIMEOUT_MAX)
         waiting: tuple = ()
         with self._lock:
             if not self._retired:

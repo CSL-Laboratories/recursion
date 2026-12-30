@@ -69,7 +69,9 @@ revoked (round 6, DeepSeek 7).
 
 FAILED CHECKS are counted per peer (``FailedAuthLimit``): after ``max_failures`` failed checks within
 ``window_s`` seconds the peer is refused, valid token or not, until the window has passed. Every failed
-check is logged with the peer and the reason, never the token. A store whose file can no longer be read
+check is logged with the peer and the reason, never the token. The check that the peer is not refused,
+the token's own check and the count of a failure are one step under the locks, so concurrent checks never
+get more than ``max_failures`` answers about a token. A store whose file can no longer be read
 refuses every token (``store_unavailable``), which is not counted against the peer. All refusals are
 ``scope_refused`` with
 a detail (``CredentialRefused``), the method table's existing code.
@@ -170,9 +172,8 @@ def check_grant(kind: object, scopes: object) -> frozenset[str]:
     # for equality (round 8 of #377, Codex GPT-6 Astra 2).
     if not any(type(scopes) is allowed for allowed in (set, frozenset, list, tuple)) or not scopes:
         raise CredentialRefused("scopes_invalid")
-    if not all(isinstance(s, str) for s in scopes):   # before hashing: a list may hold an unhashable value
-        raise CredentialRefused("scopes_invalid")
-    wanted = frozenset(_text(s) for s in scopes)   # each read as its text (round 7, DeepSeek 1)
+    # Each read as its text (round 7, DeepSeek 1), None for anything else: no element's own hash or __class__ runs.
+    wanted = frozenset(_text(s) for s in scopes)
     if len(wanted) != len(scopes) or not wanted <= ALL_SCOPES:
         raise CredentialRefused("scopes_invalid")
     if "manage" in wanted and "manage" not in CEILING[kind]:
@@ -192,6 +193,14 @@ def _text(value: object) -> str | None:
     with that error, and an ``encode`` that raised left ``verify``."""
 
     return str.__str__(value) if issubclass(type(value), str) else None
+
+
+def _seconds(value: object) -> float | None:
+    """``value`` as a float if it is exactly an int or a float (by identity: ``in`` would ask the type's metaclass),
+    finite and above zero; else None."""
+    if type(value) is not int and type(value) is not float:
+        return None
+    return float(value) if 0 < value <= 1e300 else None
 
 
 def _identity_of(st: os.stat_result) -> tuple:
@@ -239,11 +248,11 @@ class FailedAuthLimit:
 
     def __init__(self, *, max_failures: int = 10, window_s: float = 60.0, max_peers: int = 1024,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if max_failures < 1 or not window_s > 0 or max_peers < 1:
+        window = _seconds(window_s)
+        if window is None or any(type(n) is not int or not 1 <= n <= 1 << 30 for n in (max_failures, max_peers)):
             raise ValueError("max_failures, window_s and max_peers must be positive")
-        self._max, self._window = int(max_failures), float(window_s)
-        self._max_peers, self._clock = int(max_peers), clock
-        self._lock = threading.Lock()
+        self._max, self._window, self._max_peers, self._clock = max_failures, window, max_peers, clock
+        self._lock = threading.RLock()   # reentrant: ``CredentialStore.verify`` holds it from its check to its count
         self._failures: collections.OrderedDict[Hashable, collections.deque] = collections.OrderedDict()
 
     def _recent(self, peer: Hashable, now: float) -> collections.deque | None:
@@ -274,7 +283,8 @@ class FailedAuthLimit:
             try:
                 times = self._recent(key, now)
                 if times is None:
-                    times = self._failures[key] = collections.deque()
+                    # The last ``max`` failures decide the answer; a refused peer that goes on costs no more.
+                    times = self._failures[key] = collections.deque(maxlen=self._max)
                 self._failures.move_to_end(key)
             except Exception:  # noqa: BLE001 - a peer whose comparison raises cannot be counted
                 raise CredentialRefused("peer_invalid") from None
@@ -291,23 +301,29 @@ class CredentialStore:
     # writes again instead of answering success for a revocation the file does not hold. Rebound, never
     # mutated, so the class value stays empty.
     _unpersisted: frozenset = frozenset()
+    _lapsed: frozenset = frozenset()   # grants this store has seen expired (``_live``); rebound like the above
 
     def __init__(self, path: str, *, emit: Callable[[str, dict], None] | None = None,
                  wall: Callable[[], float] = time.time, limit: FailedAuthLimit | None = None,
                  lock_timeout_s: float = 10.0) -> None:
         if os.name == "nt" or not hasattr(os, "getuid") or not hasattr(os, "O_NOFOLLOW") or fcntl is None:
             raise CredentialStoreError("platform_unsupported: the credential store needs uids and O_NOFOLLOW")
-        if not isinstance(path, str):
+        path, lock_timeout = _text(path), _seconds(lock_timeout_s)
+        if path is None:
             raise CredentialStoreError("the store path must be a str")
         if not os.path.isabs(path):
             raise CredentialStoreError("the store path must be absolute")
         if "\x00" in path:   # the OS would raise ValueError (the round-2 read of #385 by Sol, a later item)
             raise CredentialStoreError("the store path holds a NUL character")
-        if type(lock_timeout_s) not in (int, float) or not 0 < lock_timeout_s < float("inf"):
+        try:
+            os.fsencode(path)
+        except UnicodeError:   # a lone surrogate: every call on the path would raise it, untyped
+            raise CredentialStoreError("the store path holds a character no file name can") from None
+        if lock_timeout is None:
             raise CredentialStoreError("lock_timeout_s must be a positive number of seconds")
         self._path, self._emit, self._wall = path, emit, wall
         self._lock_path = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.lock")
-        self._lock_timeout_s = float(lock_timeout_s)
+        self._lock_timeout_s = lock_timeout
         self._limit = limit if limit is not None else FailedAuthLimit()
         self._uid = os.getuid()
         self._lock = threading.Lock()
@@ -366,14 +382,11 @@ class CredentialStore:
         if type(doc) is not dict or set(doc) != {"version", "credentials"} or type(doc["version"]) is not int \
                 or doc["version"] != STORE_VERSION or type(doc["credentials"]) is not list:
             raise CredentialStoreError("the store has an unknown shape")
-        records, seen_ids, seen_digests = [], set(), set()
-        for record in doc["credentials"]:
+        records = doc["credentials"]
+        for record in records:
             self._check_record(record)
-            if record["token_id"] in seen_ids or record["token_sha256"] in seen_digests:
-                raise CredentialStoreError("the store names one grant twice")
-            seen_ids.add(record["token_id"])
-            seen_digests.add(record["token_sha256"])
-            records.append(record)
+        if any(len({record[key] for record in records}) != len(records) for key in ("token_id", "token_sha256")):
+            raise CredentialStoreError("the store names one grant twice")
         return records, identity
 
     def _identity(self) -> tuple | None:
@@ -397,7 +410,10 @@ class CredentialStore:
         durable = {}
         for token_id in self._unpersisted:   # refused here from the first revoke on, whatever the file says
             mine, theirs = self._grants.get(token_id), grants.get(token_id)
-            if mine is None or theirs is None or mine["revoked_at"] is None:
+            if mine is None or mine["revoked_at"] is None:
+                continue
+            if theirs is None:   # the file lost the grant: kept, or a file put back would make its token live again
+                grants[token_id] = mine
                 continue
             if theirs["revoked_at"] is not None:
                 durable[token_id] = theirs["revoked_at"]
@@ -478,10 +494,8 @@ class CredentialStore:
             return
         for name in names:
             if orphan.fullmatch(name):
-                try:
+                with contextlib.suppress(OSError):
                     os.unlink(os.path.join(directory, name))
-                except OSError:
-                    pass
 
     @staticmethod
     def _check_record(record: object) -> None:
@@ -536,10 +550,8 @@ class CredentialStore:
                     os.fsync(handle.fileno())
                 os.replace(temp, self._path)
             except BaseException:
-                try:
+                with contextlib.suppress(OSError):
                     os.unlink(temp)
-                except OSError:
-                    pass
                 raise
         except OSError as exc:
             raise CredentialStoreError(f"the store cannot be written ({type(exc).__name__})") from None
@@ -577,7 +589,7 @@ class CredentialStore:
         The token is returned here once and kept nowhere. Refused (``CredentialRefused``): an unknown or
         unmintable kind, a scope not in ``SCOPES``, ``manage`` for a device, plugin, session or agent,
         ``approve`` for a plugin, session or agent, a principal id that is not a label, or an expiry that
-        is not a whole second in the future.
+        is not a whole second in the future and below 2**63 (an int of thousands of digits is not written as JSON).
         """
 
         kind, principal_id = _text(kind), _text(principal_id)   # their text (round 7 of #377, DeepSeek 1)
@@ -589,7 +601,7 @@ class CredentialStore:
         # Never below zero: a wall clock that answered below zero wrote an issue time the loader refuses, and the
         # whole file then failed to load for every later process (#385's round-6 F3; round 8 of #377, Astra 3, Sol 2).
         now = max(0, self._now())
-        if expires_at is not None and (type(expires_at) is not int or expires_at <= now):
+        if expires_at is not None and (type(expires_at) is not int or not now < expires_at < 1 << 63):
             raise CredentialRefused("expiry_invalid")
         session = kind == "session"
         secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")   # 43 characters
@@ -693,15 +705,19 @@ class CredentialStore:
     def verify(self, token: object, *, peer: Hashable) -> Credential:
         """The live grant ``token`` names, or ``CredentialRefused``. Failed checks count against ``peer``."""
 
-        _peer_key(peer)   # failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise)
-        if self._limit.blocked(peer):
-            log.warning("credential check refused for peer %r: too many failed checks", peer)
-            raise CredentialRefused("auth_rate_limited")
-        reason = None
-        if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
-            reason = "token_malformed"
-        else:
-            with self._lock:
+        # Failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise). Both as their text from
+        # here on: no __repr__ of a str subclass writes the log, and nothing only claims to be a str.
+        peer, token = _peer_key(peer), _text(token)
+        if self._limit.blocked(peer):   # refused without waiting for the store's lock
+            self._refuse_limited(peer)
+        # Asked again under the hold that also counts a failure: threads that all passed the check above would
+        # each have had an answer with one attempt left. The store's lock is always taken before the limit's.
+        with self._lock, self._limit._lock:
+            if self._limit.blocked(peer):
+                self._refuse_limited(peer)
+            if token is None or _TOKEN.fullmatch(token) is None:
+                reason = "token_malformed"
+            else:
                 try:
                     self._refresh()
                 except CredentialStoreError as exc:   # not the peer's failure: not counted against it
@@ -715,17 +731,29 @@ class CredentialStore:
                     reason = "token_revoked"
                 else:
                     try:
-                        expired = record["expires_at"] is not None and self._now() >= record["expires_at"]
+                        live = record["expires_at"] is None or self._live(token_id, record, self._now())
                     except CredentialStoreError as exc:   # the clock, not the peer: not counted against it
                         log.error("credential check refused for peer %r: %s", peer, exc)
                         raise CredentialRefused("store_unavailable") from None
-                    if not expired:
+                    if live:
                         return self._credential(record)
                     reason = "token_expired"
-        now_limited = self._limit.failed(peer)
+            now_limited = self._limit.failed(peer)
         log.warning("credential check failed for peer %r: %s%s", peer, reason,
                     "; the peer is now refused for a while" if now_limited else "")
         raise CredentialRefused(reason)
+
+    @staticmethod
+    def _refuse_limited(peer: Hashable) -> None:
+        log.warning("credential check refused for peer %r: too many failed checks", peer)
+        raise CredentialRefused("auth_rate_limited")
+
+    def _live(self, token_id: str, record: dict, now: int) -> bool:
+        """Not revoked and not expired. A grant this store has once seen expired stays expired: a wall clock that
+        steps back does not make its token live again. Lock held."""
+        if record["expires_at"] is not None and now >= record["expires_at"] and token_id not in self._lapsed:
+            self._lapsed = self._lapsed | {token_id}
+        return record["revoked_at"] is None and token_id not in self._lapsed
 
     def grant_scopes(self, token_id: object, kind: object, principal_id: object) -> frozenset[str]:
         """The scopes of the one grant ``token_id``, NOW: nothing unless it exists, is live (not revoked, not
@@ -738,8 +766,7 @@ class CredentialStore:
             now = self._now()
             record = self._grants.get(token_id) if isinstance(token_id, str) else None
             if (record is None or record["kind"] != kind or record["id"] != principal_id
-                    or record["revoked_at"] is not None
-                    or (record["expires_at"] is not None and now >= record["expires_at"])):
+                    or not self._live(token_id, record, now)):
                 return frozenset()
             return frozenset(record["scopes"])
 
@@ -750,15 +777,12 @@ class CredentialStore:
         read); the authorizer cuts to it again."""
 
         kind, principal_id = _text(kind), _text(principal_id)   # compared as their text (round 6, DeepSeek 2)
-        out: set[str] = set()
         with self._lock:
             self._refresh()
             now = self._now()
-            for record in self._grants.values():
-                if (record["kind"] == kind and record["id"] == principal_id and record["revoked_at"] is None
-                        and (record["expires_at"] is None or now < record["expires_at"])):
-                    out.update(record["scopes"])
-        return frozenset(out)
+            return frozenset(scope for token_id, record in self._grants.items() if record["kind"] == kind
+                             and record["id"] == principal_id and self._live(token_id, record, now)
+                             for scope in record["scopes"])
 
     def grants(self) -> list[Credential]:
         """Every grant, revoked ones included, without digests."""

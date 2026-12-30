@@ -28,12 +28,23 @@ from recursion_core.tui.sanitize import cell_width
 COMPACT_AFTER = 1024  # dropped entries kept before the lists are compacted
 
 
+def _whole(name: str, value: object) -> int:
+    """``value`` as a plain ``int`` when it is an integer. NaN, infinities, fractions and booleans are refused before anything
+    changes: ``keep_last(nan)`` would otherwise drop every entry."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return int.__index__(value)  # not int(value): a subclass may override that, as it may any operator
+
+
 def row_height(text: str, width: int) -> int:
     """``len(wrap(text, width))``, without making the rows for ASCII text."""
 
     if type(text) is str and text.isascii():
         step = width if width > 1 else 1
         return max(1, -(-len(text) // step))
+    if not isinstance(text, str):  # an empty list or bytes would count as one row, and fail when it is drawn
+        raise TypeError(f"an entry must be text, not {type(text).__name__}")
     rows, used, occupied = 1, 0, False
     for ch in text:
         size = cell_width(ch)
@@ -47,7 +58,7 @@ def row_height(text: str, width: int) -> int:
 
 class RowIndex:
     def __init__(self, width: int = 80) -> None:
-        self._width = max(1, int(width))
+        self._width = max(1, _whole("width", width))
         self._texts: list[str] = []  # by absolute entry; entries before ``_base`` were dropped
         self._heights: list[int] = []
         self._tree: list[int] = [0]  # 1-based Fenwick tree over ``_heights``
@@ -69,7 +80,7 @@ class RowIndex:
         return self._width
 
     def set_width(self, width: int) -> None:
-        width = max(1, int(width))
+        width = max(1, _whole("width", width))
         if width != self._width:
             self._width = width
             self._stale = True
@@ -112,7 +123,9 @@ class RowIndex:
     def append(self, text: str) -> int:
         """Add one entry; returns its 0-based live index. O(log N)."""
 
-        h = row_height(text, self._width)
+        return self._add(text, row_height(text, self._width))
+
+    def _add(self, text: str, h: int) -> int:
         self._texts.append(text)
         self._heights.append(h)
         i = len(self._tree)  # the new entry's 1-based tree index
@@ -125,16 +138,19 @@ class RowIndex:
         return i - 1 - self._base
 
     def extend(self, texts: Iterable[str]) -> None:
+        """Add every entry, or none when one of them is not text."""
+
         texts = list(texts)
+        heights = [row_height(text, self._width) for text in texts]  # a bad text raises before any is added
         if len(texts) > len(self) + 64:  # a large batch: one O(N) build beats N appends
             self._refresh()
             self._texts.extend(texts)
-            self._heights.extend(row_height(text, self._width) for text in texts)
+            self._heights.extend(heights)
             self._build()
             self._total = sum(self._heights[self._base:])
             return
-        for text in texts:
-            self.append(text)
+        for text, h in zip(texts, heights):
+            self._add(text, h)
 
     def rollback(self) -> None:
         """Take back the last entry (it was rejected): no trace of it stays in the tree."""
@@ -151,7 +167,7 @@ class RowIndex:
     def keep_last(self, count: int) -> None:
         """Drop entries from the front so that at most ``count`` stay (the pane's deque dropped them)."""
 
-        extra = len(self) - max(0, count)
+        extra = len(self) - max(0, _whole("count", count))
         if extra <= 0:
             return
         self._anchor = None
@@ -204,6 +220,7 @@ class RowIndex:
     def first_row(self, entry: int) -> int:
         """The exact 0-based display row live entry ``entry`` starts on."""
 
+        entry = _whole("entry", entry)
         self._refresh()
         if not 0 <= entry < len(self):
             raise IndexError("no such entry")
@@ -212,6 +229,7 @@ class RowIndex:
     def locate(self, row: int) -> tuple[int, int]:
         """``(entry, row within it)`` of 0-based display row ``row``."""
 
+        row = _whole("row", row)
         self._refresh()
         if not 0 <= row < self._total:
             raise IndexError("no such row")
@@ -253,11 +271,12 @@ class RowIndex:
     def project(self, offset: int, rows: int, width: int) -> tuple[list[tuple[int, int]], list[str]]:
         """``rows`` display rows from 0-based display row ``offset`` at ``width``: their ids and their texts."""
 
+        offset, rows = _whole("offset", offset), _whole("rows", rows)
         self.set_width(width)
         self._refresh()
         before = self.ops
-        offset = max(0, min(int(offset), self._total))
-        rows = max(0, min(int(rows), self._total - offset))
+        offset = max(0, min(offset, self._total))
+        rows = max(0, min(rows, self._total - offset))
         if not rows:
             self.last_ops = 0
             return [], []

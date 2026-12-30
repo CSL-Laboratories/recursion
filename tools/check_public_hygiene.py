@@ -165,9 +165,13 @@ def _read_commit_blobs(root: Path, oids: list[tuple[str, str]]) -> dict[str, byt
     if not oids: return {}
     batch = _run_git(root, ["cat-file", "--batch"], stdin="".join(f"{oid}\n" for _r, oid in oids).encode("ascii"))
     out, pos = {}, 0
-    for rel, _oid in oids:
-        end = batch.index(b"\n", pos)
-        size = int(batch[pos:end].split(b" ")[2])
+    for rel, oid in oids:
+        # An absent or corrupt object yields "<oid> missing" with exit code 0, not a blob header.
+        end = batch.find(b"\n", pos)
+        header = batch[pos:end].split(b" ") if end >= 0 else []
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            raise GitError(f"git object {oid} for {rel!a} is missing or unreadable")
+        size = int(header[2])
         out[rel] = batch[end + 1:end + 1 + size]
         pos = end + 2 + size
     return out

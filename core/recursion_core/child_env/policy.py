@@ -88,18 +88,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-__all__ = [
-    "BASE_NAMES",
-    "ENGINE_PROFILES",
-    "ROUTE_PROFILES",
-    "profile_for",
-    "EngineProfile",
-    "AUTH_MODES",
-    "ChildRoute",
-    "EnvRefused",
-    "ValidatedEnv",
-    "build_child_env",
-]
+__all__ = ["BASE_NAMES", "ENGINE_PROFILES", "ROUTE_PROFILES", "profile_for", "EngineProfile", "AUTH_MODES", "ChildRoute",
+           "EnvRefused", "ValidatedEnv", "build_child_env"]
 
 
 class EnvRefused(Exception):
@@ -126,54 +116,20 @@ class EnvRefused(Exception):
 # engine-neutral names PRODUCT.md 43c17cf0 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
 # XDG_RUNTIME_DIR. 32 names.
 BASE_NAMES = (
-    "PATH",
-    "HOME",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "REQUESTS_CA_BUNDLE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "SHELL",
-    "TZ",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "USERPROFILE",
-    "XDG_RUNTIME_DIR",
+    "PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+    "TMPDIR", "TMP", "TEMP", "SHELL", "TZ", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "SYSTEMROOT", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "XDG_RUNTIME_DIR",
 )
 # Windows parent names ``build_child_env`` copies when ``os.name == "nt"``. Spellings are the
 # canonical ones written into the child; a parent key matches case-insensitively.
-NT_INHERITED_NAMES = (
-    "SystemRoot",
-    "windir",
-    "PATHEXT",
-    "ComSpec",
-    "TEMP",
-    "TMP",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-)
+NT_INHERITED_NAMES = ("SystemRoot", "windir", "PATHEXT", "ComSpec", "TEMP", "TMP", "NUMBER_OF_PROCESSORS",
+                      "PROCESSOR_ARCHITECTURE")
 # Set from the route home, never copied from the parent. APPDATA and LOCALAPPDATA are the
 # Windows locations of those variables, under that home.
 NT_HOME_NAMES = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
+# ASCII-only case for Windows names: ``casefold`` reads U+017F as ``s`` and U+212A as ``k``, two other names.
+_NT_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 # Claude Code's mTLS and cert-store names (C1-46; network-config.md:64-105, env-vars.md:219-223).
 CLAUDE_TLS_NAMES = (
     "CLAUDE_CODE_CLIENT_CERT",
@@ -221,6 +177,7 @@ _BASE_URL = re.compile(
 _OFFICIAL_ORIGIN = ("https", "api.anthropic.com", 443)
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _MAX_LINKS = 40
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")  # a key goes into one HTTP header line, so a line break in it adds a header
 # The three routes Recursion owns (PRODUCT.md d84cdd26 section 3.3; CSLR-D-012). Nothing else is a mode.
 AUTH_MODES = ("subscription", "api_key", "cloud_provider")
 
@@ -334,7 +291,7 @@ ROUTE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
 
 def profile_for(engine: object) -> EngineProfile | None:
     """The child-env profile of an engine: ENGINE_PROFILES first, then ROUTE_PROFILES; None otherwise."""
-    if not isinstance(engine, str):
+    if type(engine) is not str:
         return None
     return ENGINE_PROFILES.get(engine) or ROUTE_PROFILES.get(engine)
 
@@ -368,6 +325,19 @@ class ValidatedEnv(Mapping[str, str]):
 
     def to_dict(self) -> dict[str, str]:
         return dict(self._env)
+
+
+def _plain_text(value: object, *, nul: bool = False) -> bool:
+    """An exact ``str`` a process can be given: no NUL (unless ``nul``), no lone surrogate this host cannot encode.
+    A subclass is refused: its own ``__eq__`` or ``split`` could answer a check with other text than the child gets.
+    """
+    if type(value) is not str or ("\0" in value and not nul):
+        return False
+    try:
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def build_child_env(
@@ -419,12 +389,14 @@ def build_child_env(
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
         raise EnvRefused(None, "auth_mode_missing")
-    if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+    if type(auth_mode) is not str or auth_mode not in AUTH_MODES:
         raise EnvRefused(None, "auth_mode_unknown")
     route_env = _route_env(profile, auth_mode, route)  # refuses before anything is read from the parent
     if not _private_dir(home):
         raise EnvRefused("HOME", "home_unsafe")
     source = dict(os.environ if parent is None else parent)
+    if any(type(name) is not str for name in source):
+        raise EnvRefused(None, "value_malformed")
     env = {name: source[name] for name in profile.allowed if name in source and name != "HOME"}
     passed = {name: source[name] for name in profile.passthrough if name in source}
     dropped = tuple(sorted(name for name in source if name not in env and name not in passed and name != "HOME"))
@@ -432,7 +404,7 @@ def build_child_env(
     # Overrides are merged first and then checked by exactly the rules below, like any inherited value.
     # They may only set a name this engine's allowlist already carries: never HOME, PATH or a credential.
     for name, value in (overrides or {}).items():
-        if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
+        if not _plain_text(name) or not _plain_text(value) or not name or "=" in name:
             raise EnvRefused(None, "override_malformed")
         if (_DENIED.search(name) or name in _OVERRIDE_DENIED_NAMES or name in profile.scrub
                 or name in profile.passthrough or name in ("HOME", "PATH")):
@@ -446,7 +418,7 @@ def build_child_env(
     # Serialization validity applies to passthrough and NO_PROXY too.
     # Temp values are replaced below, so they never reach the child unchanged.
     for name, value in (*env.items(), *passed.items()):
-        if name not in TEMP_NAMES and (not isinstance(value, str) or (name not in NO_PROXY_NAMES and "\0" in value)):
+        if name not in TEMP_NAMES and not _plain_text(value, nul=name in NO_PROXY_NAMES):
             raise EnvRefused(name, "value_malformed")
     for name in [name for name in env if name not in ("PATH", *TEMP_NAMES, *NO_PROXY_NAMES)]:
         cause = _unsafe_value(name, env[name]) if env[name] else None  # empty: no path or URL to check
@@ -501,8 +473,9 @@ def _route_env(profile: EngineProfile, auth_mode: str, route: ChildRoute | None)
         route = ChildRoute()
     if type(route) is not ChildRoute:
         raise EnvRefused(None, "route_malformed")
-    switches = route.provider_switches
-    if not isinstance(switches, (tuple, list, frozenset)) or not all(isinstance(name, str) for name in switches):
+    switches = route.provider_switches  # copied once below: a caller's list may change under the checks
+    switches = tuple(switches) if isinstance(switches, (tuple, list, frozenset)) else (None,)
+    if any(type(name) is not str for name in switches):
         raise EnvRefused(None, "route_malformed")
     # The two subscription base-URL inputs are shape-checked in every mode, so a malformed route never launches;
     # well-formed, they change nothing outside a subscription route that has a base URL.
@@ -518,7 +491,7 @@ def _route_env(profile: EngineProfile, auth_mode: str, route: ChildRoute | None)
     if route.api_key is not None:
         if auth_mode != "api_key":
             raise EnvRefused(profile.key_name, "route_key_not_allowed")
-        if not isinstance(route.api_key, str) or not route.api_key or "\0" in route.api_key:
+        if not _plain_text(route.api_key) or not route.api_key or _CONTROL.search(route.api_key):
             raise EnvRefused(profile.key_name, "route_key_malformed")
     if auth_mode == "api_key":
         if profile.key_name is None:
@@ -605,7 +578,7 @@ def _bad_bracket_host(host: str) -> bool:
 def _unsafe_base_url(value: object) -> str | None:
     """A route base URL is http(s)://host[:port][/path]: no user name or password, no query, no fragment."""
 
-    if not isinstance(value, str):
+    if type(value) is not str:
         return "base_url_malformed"
     match = _BASE_URL.match(value)
     if match is None or match["scheme"].lower() not in ("http", "https"):
@@ -674,7 +647,7 @@ def _nt_parts(path: str) -> list[str]:
 def _nt_home_ok(home: str) -> bool:
     """Structural route-home check for Windows. Owner bits are not available without ``os.geteuid``."""
 
-    if not isinstance(home, str) or not home or "\0" in home or not os.path.isabs(home):
+    if not _plain_text(home) or not home or not os.path.isabs(home):
         return False
     if ".." in _nt_parts(home):
         return False
@@ -696,12 +669,39 @@ def _nt_refuse_ambiguous(mapping: Mapping) -> None:
 
     groups: dict[str, list[str]] = {}
     for name in mapping:
-        if not isinstance(name, str) or not name or "\0" in name or "=" in name:
+        if type(name) is not str or not name or "\0" in name or "=" in name:
             raise EnvRefused(None, "value_malformed")
-        groups.setdefault(name.casefold(), []).append(name)
+        groups.setdefault(name.translate(_NT_UPPER), []).append(name)
     dupes = sorted(fold for fold, names in groups.items() if len(names) > 1)
     if dupes:
-        raise EnvRefused(dupes[0].upper(), "env_name_ambiguous")
+        raise EnvRefused(dupes[0], "env_name_ambiguous")
+
+
+def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``os.environ`` under the names Windows holds, ASCII letters uppercased.
+
+    CPython fills ``os.environ`` through ``str.upper``, which turns U+017F, U+00DF and U+FB06 into ASCII letters.
+    3.14 can read the process's names and values again: they are taken from there for the names ``os.environ`` has.
+    Before 3.14 only the start is known (``nt.environ``). ``os.environ`` holds the value objects of the start, so any
+    other object was set since, under the uppercase name; the object it started with set again counts as unchanged.
+    A plain mapping in the place of ``os.environ``, or a host without ``nt`` (a simulated one), is copied as it is.
+    """
+
+    held, nt = dict(environ), os.sys.modules.get("nt")
+    if nt is None or not isinstance(environ, os._Environ):
+        return held
+    read = getattr(nt, "_create_environ", None)
+    block = nt.environ if read is None else read()
+    last = {name.upper(): value for name, value in block.items()}  # os.environ starts with the last spelling's value
+    out: dict[str, str] = {}
+    for name, value in block.items():
+        seen, fold = name.upper(), name.translate(_NT_UPPER)
+        same = seen in held and (held[seen] is last[seen] if read is None else held[seen] == value)
+        if same or (seen in held and fold not in out):  # two ASCII spellings: the one os.environ kept
+            out[fold] = value
+    if read is None:
+        out.update(item for item in held.items() if item[1] is not last.get(item[0]))
+    return out
 
 
 def _build_nt_child_env(
@@ -726,41 +726,39 @@ def _build_nt_child_env(
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
         raise EnvRefused(None, "auth_mode_missing")
-    if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+    if type(auth_mode) is not str or auth_mode not in AUTH_MODES:
         raise EnvRefused(None, "auth_mode_unknown")
     route_env = _route_env(profile, auth_mode, route)  # refuses before anything is read from the parent
     if not _nt_home_ok(home):
         raise EnvRefused("HOME", "home_unsafe")
-    source = dict(os.environ if parent is None else parent)
+    source = _nt_live_environ(os.environ) if parent is None else dict(parent)
     _nt_refuse_ambiguous(source)
-    inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
-    home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    inherited = {name.translate(_NT_UPPER): name for name in NT_INHERITED_NAMES}
+    home_folds = {name.translate(_NT_UPPER) for name in NT_HOME_NAMES}
     # Windows names are one name in any case, so an override is held to the denied names in any case too.
-    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
-    found: dict[str, object] = {}
-    for name, value in source.items():
-        canonical = inherited.get(name.casefold())
-        if canonical is not None:
-            found[canonical] = value
+    denied = (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)
+    denied_folds = {name.translate(_NT_UPPER) for name in denied}
+    folds = {name.translate(_NT_UPPER): value for name, value in source.items()}  # one spelling each, checked above
+    found: dict[str, object] = {inherited[fold]: value for fold, value in folds.items() if fold in inherited}
     changes = dict(overrides) if overrides is not None else {}
     for name, value in changes.items():
-        if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
+        if not _plain_text(name) or not _plain_text(value) or not name or "=" in name:
             raise EnvRefused(None, "override_malformed")
     _nt_refuse_ambiguous(changes)
     for name, value in changes.items():
-        fold = name.casefold()
-        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
+        fold = name.translate(_NT_UPPER)
+        if _DENIED.search(name) or fold in denied_folds or fold in ("HOME", "PATH") or fold in home_folds:
             raise EnvRefused(name, "override_denied")
         canonical = inherited.get(fold)
         if canonical is None:
             raise EnvRefused(name, "override_not_allowed")
         found[canonical] = value
     for name, value in found.items():
-        if not isinstance(value, str) or "\0" in value:
+        if not _plain_text(value):
             raise EnvRefused(name, "value_malformed")
     env: dict[str, str] = {name: value for name, value in found.items()}  # checked str above
-    kept = {name.casefold() for name in env} | home_folds
-    dropped = tuple(sorted(name for name in source if isinstance(name, str) and name.casefold() not in kept))
+    kept = {name.translate(_NT_UPPER) for name in env} | home_folds
+    dropped = tuple(sorted(name for name in source if name.translate(_NT_UPPER) not in kept))
     env.update(_nt_profile_paths(home))
     leaked = sorted(name for name in env if name in profile.scrub
                     or (name not in NT_INHERITED_NAMES and name not in NT_HOME_NAMES and _DENIED.search(name)))
@@ -790,7 +788,7 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
     component ends the walk: the rest cannot be a link yet, and the caller decides whether that is safe.
     """
 
-    if "\0" in path:
+    if not _plain_text(path):
         return None, False, "value_malformed"
     if not os.path.isabs(path):
         return None, False, "value_relative"
@@ -1498,7 +1496,7 @@ def _lexical_dir(path: str) -> str:
 
 
 def _private_dir(path: str | None) -> bool:
-    if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+    if not _plain_text(path) or not os.path.isabs(path):
         return False
     entry = _lexical_dir(path)  # the home itself may not be a link, whatever the trailing spelling
     if os.path.basename(entry) == "..":  # link/sub/.. names the link's target without naming an entry: refused

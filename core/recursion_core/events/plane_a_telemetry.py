@@ -26,6 +26,8 @@ CHECKPOINT_INTERVAL_S: float = 60.0
 READER_HOLD_LIMIT_MS: float = 50.0
 DWPD_CEILING: float = 0.01
 DEFAULT_DRIVE_CAPACITY_BYTES: int = 512 * 1024 * 1024 * 1024
+MAX_DRIVE_CAPACITY_BYTES: int = (1 << 63) - 1
+MAX_RING_ENTRIES: int = 1 << 20
 PROHIBITED_FIELD_RE = re.compile(
     r"(?:text|prose|msg|message|comment|note|body|content|prompt|reply|summary|affect|emotion|"
     r"mood|sentiment|feeling|stress|frustrat|anger|valence|arousal|face|voice)", re.IGNORECASE)
@@ -206,27 +208,25 @@ class _Telemetry:
                  write_amplification: float = 1.0, dwpd_ceiling: float = DWPD_CEILING,
                  clock: Callable[[], float] = time.monotonic,
                  on_diagnostic: Callable[[str], None] | None = None):
-        if not all(0 < v < float("inf") for v in (drive_capacity_bytes, window_days,
-                                                 estimated_page_bytes, write_amplification)):
+        if type(drive_capacity_bytes) is not int or not 1 <= drive_capacity_bytes <= MAX_DRIVE_CAPACITY_BYTES:
+            raise ValueError("invalid drive capacity")
+        if not all(0 < v < _INF for v in (window_days, estimated_page_bytes, write_amplification)):
             raise ValueError("invalid write budget")
-        if not 0 <= dwpd_ceiling < float("inf"):
+        if not 0 <= dwpd_ceiling < _INF:
             raise ValueError("invalid ceiling")
         self._lock = threading.RLock()
-        self._closed = False
-        self._clock = clock
-        self._callback = on_diagnostic
+        self._closed, self._clock, self._callback = False, clock, on_diagnostic
         self.diagnostics: list[str] = []
         self.shed_count = self.reader_held_count = 0
-        self._days = window_days
-        self._capacity = drive_capacity_bytes
-        self._ceiling = dwpd_ceiling
+        self._days, self._capacity, self._ceiling = window_days, drive_capacity_bytes, dwpd_ceiling
         self._cost = estimated_page_bytes * write_amplification
-        if not 0 < self._cost < float("inf"):
+        if not 0 < self._cost < _INF:
             raise ValueError("invalid physical write estimate")
         # At most one timestamp per admitted write, bounded by the DWPD
         # budget. Retain no field values in the accounting queue.
         self._writes: list[tuple[float, int]] = []
         self._head = self._charged = 0
+        self._cap = _INF
 
     def _diagnose(self, code):
         self.diagnostics.append(code)
@@ -257,10 +257,22 @@ class _Telemetry:
                 raise PlaneAError(E_DWPD_CEILING)
             self._insert(table, fields, now)
             self._charged += 1
-            if self._writes and self._writes[-1][0] == now:
-                self._writes[-1] = now, self._writes[-1][1] + 1
+            # Charges expire from the front only, so one that follows a later timestamp expires with it.
+            if self._writes and self._writes[-1][0] >= now:
+                self._writes[-1] = self._writes[-1][0], self._writes[-1][1] + 1
             else:
+                if len(self._writes) >= self._cap:
+                    self._shrink()
                 self._writes.append((now, 1))
+
+    def _shrink(self):
+        self._writes, self._head = self._writes[self._head:], 0
+        if len(self._writes) >= self._cap:
+            # A cell keeps its latest timestamp, so a charge may expire up to one cell late but never early.
+            width, cells = self._days * 86400 / 2048, {}
+            for at, count in self._writes:
+                cells[at // width] = at, count + cells.get(at // width, (0, 0))[1]
+            self._writes = list(cells.values())
 
     def close(self) -> None:
         with self._lock:
@@ -278,11 +290,12 @@ class NullTelemetry(_Telemetry):
 
     def __init__(self, *, max_ring: int = 1024, **options):
         super().__init__(**options)
-        if max_ring < 1:
-            raise ValueError("empty ring")
-        self._limit = max_ring
-        self._ring = []
-        self._next = 0
+        # An empty ring has no slot to write to, so the smallest usable size is one.
+        if type(max_ring) is not int or not 1 <= max_ring <= MAX_RING_ENTRIES:
+            raise ValueError("invalid ring size")
+        self._limit, self._ring, self._next = max_ring, [], 0
+        # Accounting is exact up to this many distinct live timestamps. Beyond it, writes can be shed early.
+        self._cap = 4096
         self._diagnose(E_PLANE_A_NO_ENCRYPTION)
 
     def _insert(self, table, fields, now):
@@ -351,8 +364,7 @@ class PlaneATelemetry(_Telemetry):
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
             self._checkpoint = now
         verb = "INSERT" if table == "pa_event" else "INSERT OR REPLACE"
-        names = ",".join(fields)
-        marks = ",".join("?" for _ in fields)
+        names, marks = ",".join(fields), ",".join("?" for _ in fields)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             verify_schema(conn)

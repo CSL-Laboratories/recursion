@@ -391,7 +391,7 @@ def _exhausted(snapshot: object, source: str, events: list, translate) -> dict |
     for window in hit:
         epoch = window.get("resetsAt")
         try:
-            if type(epoch) in (int, float) and math.isfinite(epoch):
+            if (type(epoch) is int or type(epoch) is float) and math.isfinite(epoch):
                 resets.append(epoch)
         except OverflowError:
             continue

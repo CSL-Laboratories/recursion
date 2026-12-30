@@ -122,7 +122,7 @@ def rows(line: Mapping) -> list[str]:
 
     text = next((v for v in (line.get("text"), line.get("speech"), line.get("event_type")) if isinstance(v, str)),
                 "(a line with no text)")
-    sanitizer = OutputSanitizer()
+    sanitizer = OutputSanitizer(keep_lines=True)
     clean = sanitizer.feed(text) + sanitizer.flush()
     out = clean.split("\n")
     if len(out) > 1 and out[-1] == "":

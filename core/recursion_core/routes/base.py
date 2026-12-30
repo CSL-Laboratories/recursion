@@ -123,10 +123,19 @@ class RouteAdapter:
         return name, value
 
     def read_message(self, process: EngineProcess, deadline_at: float) -> dict | None:
-        """Next JSON object from stdout, ``None`` at EOF. Raises ``Deadline`` or ``_Protocol``."""
+        """Next JSON object from stdout, ``None`` at EOF. Raises ``Deadline`` or ``_Protocol``.
 
-        remaining = deadline_at - self._clock()
-        if remaining <= 0:
+        A deadline, a clock reading or a wait that is not a finite number bounds nothing (a wait of NaN
+        seconds never ends), so the deadline counts as passed.
+        """
+
+        if not c.finite_number(deadline_at):
+            raise Deadline()
+        now = self._clock()
+        if not c.finite_number(now):
+            raise Deadline()
+        remaining = deadline_at - now
+        if not c.finite_number(remaining) or remaining <= 0:  # two finite readings can differ by more than a float
             raise Deadline()
         try:
             line = process.read_line(remaining)
@@ -157,6 +166,9 @@ class _Protocol(Exception):
 
 
 def scalar(value: object) -> object:
-    """Copy only scalar typed fields into events; never nested model payload."""
+    """Copy only scalar typed fields into events; never nested model payload.
 
-    return value if isinstance(value, (str, int, float, bool)) or value is None else None
+    A number no float can hold (NaN, an infinity, ``10**400``) becomes None, so an event stays strict JSON.
+    """
+
+    return value if type(value) is str or type(value) is bool or c.finite_number(value) else None

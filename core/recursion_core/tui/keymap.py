@@ -41,6 +41,7 @@ in an otherwise good file is skipped. Either way the reason is returned for the 
 
 from __future__ import annotations
 
+import bisect
 import copy
 import re
 import threading
@@ -365,15 +366,17 @@ class Keymap:
         a binding another client adds meanwhile cannot break it (review 2 of #404, DeepSeek L5)."""
 
         merged: dict[tuple[str, ...], str] = {}
-        starts: set[tuple[str, ...]] = set()  # every prefix of a merged sequence: this runs on every key
+        # The merged sequences, sorted. None is a prefix of another, so whatever overlaps a new one sorts right
+        # beside it: two neighbours are compared, and no prefix is kept (this runs on every key).
+        ranked: list[tuple[str, ...]] = []
         with self._lock:
             for context in VIEWS.get(focus, (focus,)):
                 for seq, action in self.bindings.get(context, {}).copy().items():
-                    prefixes = [seq[:n] for n in range(len(seq) + 1)]
-                    if seq in starts or any(p in merged for p in prefixes):
+                    at = bisect.bisect_left(ranked, seq)
+                    if any(near[:len(seq)] == seq[:len(near)] for near in ranked[max(0, at - 1):at + 1]):
                         continue  # shadowed by the focused context
                     merged[seq] = action
-                    starts.update(prefixes)
+                    ranked.insert(at, seq)
         return merged
 
     def feed(self, key: str, focus: str) -> str | Pending | Unbound | None:

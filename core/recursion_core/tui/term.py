@@ -303,6 +303,21 @@ class Tty:
         self._ready.extend((key, burst) for key in keys)
 
 
+def _run_all(steps: list[Callable[[], object]], first: BaseException | None = None) -> None:
+    """Run every step in order, whatever the ones before it raised, then raise the first failure. Nested, not a
+    loop: an interrupt that lands between two steps still leaves the rest to run."""
+
+    try:
+        steps[0]()
+    except BaseException as exc:  # noqa: BLE001 - raised again after the last step
+        first = exc if first is None else first
+    finally:
+        if len(steps) > 1:
+            _run_all(steps[1:], first)
+        elif first is not None:
+            raise first
+
+
 def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, alt_screen: bool = True,
                 on_app: Callable[[TuiApp], None] | None = None, stderr: TextIO | None = None,
                 keymap: Keymap | None = None, close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS,
@@ -400,21 +415,23 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
         # takes no event after close, so close is the last event whatever that thread does next.
         # The terminal has its own mode back here, so a second Ctrl-C is a real SIGINT and can land in any of
-        # these waits: whatever is raised, the app closes and the screen is put back.
-        try:
-            if sched is not None:
-                sched.stop()
-            loop.shutdown()
-        finally:
+        # these waits: whatever is raised, painting ends first, then the app closes and the screen is put back.
+        def halt() -> None:
             try:
-                if not app.closed:
-                    app.close()
-            finally:
-                write(PASTE_OFF)
-                if alt_screen:
-                    write("\x1b[?25h\x1b[?1049l")
-                else:
-                    write(painter.end(reader.new_lines()))
+                loop.shutdown()
+            except KeyboardInterrupt:
+                if not loop._halt.is_set():  # cut short in its wait for the paint under way: wait again
+                    halt()
+                raise
+
+        steps: list[Callable[[], object]] = [halt, lambda: app.closed or app.close(), lambda: write(PASTE_OFF)]
+        if sched is not None:
+            steps.insert(0, sched.stop)
+        if alt_screen:
+            steps.append(lambda: write("\x1b[?25h\x1b[?1049l"))
+        else:
+            steps.append(lambda: write(painter.end(reader.new_lines())))
+        _run_all(steps)
     if alt_screen:  # also after the screen hung up: stderr may be another stream that still works (a log file)
         err = stderr or sys.stderr
         try:

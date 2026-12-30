@@ -17,7 +17,8 @@ CSI (``ESC [``) and SS3 (``ESC O``) sequences are parsed by their grammar; one t
 Linux console's ``ESC [ [ A`` to ``ESC [ [ E`` are ``f1`` to ``f5``. A terminal's string answers (OSC, DCS
 and APC: a colour, a title, a version) are dropped whole too, up to their BEL or ``ESC \\``: their text is
 not typed. They start like ``alt+]``, ``alt+P`` and ``alt+_``, so only the characters an answer starts with
-make one (``_STRING_START``); the same wait that ends a lone ESC ends one that never finishes.
+make one (``_STRING_START``); the same wait that ends a lone ESC ends one that never finishes. The one-byte
+ST (0x9C) ends an answer too, unless it is part of a UTF-8 character or of the start of one.
 
 A lone ESC cannot be told apart from the start of a sequence until a short wait passes with nothing
 after it. The decoder does not keep time: ``waiting`` says that it holds such a start, and the caller
@@ -53,7 +54,19 @@ _TILDE = {"1": "home", "2": "insert", "3": "delete", "4": "end", "5": "pageup", 
           "19": "f8", "20": "f9", "21": "f10", "23": "f11", "24": "f12"}
 _MODS = {1: "", 2: "shift+", 3: "alt+", 4: "alt+shift+", 5: "ctrl+", 6: "ctrl+shift+", 7: "ctrl+alt+",
          8: "ctrl+alt+shift+"}
+_RAW_ST = "\udc9c"  # a byte 0x9C outside any UTF-8 character; no UTF-8 text decodes to a surrogate
 _CTRL_PUNCT = {0x00: "ctrl+space", 0x1C: "ctrl+\\", 0x1D: "ctrl+]", 0x1E: "ctrl+^", 0x1F: "ctrl+_"}
+
+
+def _keep_raw_st(err: UnicodeError) -> tuple[str, int]:
+    """The ``replace`` error handler, except that a 0x9C byte on its own stays known as one (``_RAW_ST``)."""
+
+    if isinstance(err, UnicodeDecodeError) and err.object[err.start:err.end] == b"\x9c":
+        return _RAW_ST, err.end
+    return codecs.replace_errors(err)
+
+
+codecs.register_error("recursion_core.tui.keys", _keep_raw_st)
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +134,7 @@ class KeyDecoder:
     """Feed bytes (or text) as they are read; get back the keys they finish, in order."""
 
     def __init__(self) -> None:
-        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="recursion_core.tui.keys")
         self._state, self._seq = _GROUND, ""
         self._paste: list[str] = []
         self._paste_len = self._paste_dropped = 0
@@ -156,7 +169,10 @@ class KeyDecoder:
             if self._state == _PASTE:
                 i = self._paste_feed(text, i, out)
             else:
-                self._step(text[i], out)
+                ch = text[i]
+                if ch == _RAW_ST:  # ST in a string answer; anywhere else a byte that is no text
+                    ch = "\x9c" if self._state in (_STRING, _STRING_ESC) else "\ufffd"
+                self._step(ch, out)
                 i += 1
         return out
 
@@ -299,7 +315,7 @@ class KeyDecoder:
         room = max(0, PASTE_CAP - self._paste_len)
         kept = part[:room]
         if kept:
-            self._paste.append(kept)
+            self._paste.append(kept.replace(_RAW_ST, "\ufffd"))
             self._paste_len += len(kept)
         self._paste_dropped += len(part) - len(kept)
 

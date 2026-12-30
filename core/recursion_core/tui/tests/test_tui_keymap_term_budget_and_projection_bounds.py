@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import errno
 import io
 import os
+import random
+import sys
 import threading
+import tracemalloc
 import unittest
 from unittest import mock
 
-from recursion_core.tui import term
+from recursion_core.tui import damage, term
 from recursion_core.tui.frame_budget import SLOT_NS_120HZ, FrameScheduler, VirtualClock
 from recursion_core.tui.keymap import Keymap, load
 from recursion_core.tui.keys import KeyDecoder, Paste
@@ -104,6 +108,30 @@ class FrameBudgetBounds(unittest.TestCase):
         readers[0].join(10)
         self.assertEqual([(s["attempts"], len(s["frame_ops"])) for s in seen], [(1, 1)])
 
+    def test_stats_agree_at_every_moment_of_a_frame(self) -> None:
+        now, seen = [0], []
+
+        def clock() -> int:
+            seen.append(sched.stats())
+            return now[0]
+
+        sched = FrameScheduler(clock=clock, cost_ns_per_op=1)
+        for slot in (0, 6, 7, 2):
+            now[0] = slot * SLOT_NS_120HZ
+            sched.offer("viewport", "one", 1, lambda _at, _ops: seen.append(sched.stats()))
+            sched.run_frame()
+        seen.append(sched.stats())
+        for s in seen:
+            self.assertEqual((len(s["frame_ops"]), s["slots_elapsed"]), (s["attempts"], s["attempts"] + s["skipped"]))
+        self.assertEqual((seen[-1]["attempts"], seen[-1]["slots_elapsed"], seen[-1]["skipped"]), (4, 9, 5))
+
+    def test_jitter_back_over_a_boundary_keeps_the_deadline(self) -> None:
+        readings = iter([10, 10, 9, 10, 11])
+        sched = FrameScheduler(period_ns=10, cost_ns_per_op=1, clock=lambda: next(readings))
+        self.assertEqual(sched.run_frame(), 0)
+        sched.offer("viewport", "one", 1, nothing)
+        self.assertEqual((sched.run_frame(), sched.pending(), sched.late), (1, 0, 0))
+
 
 class KeyInputBounds(unittest.TestCase):
     def decode(self, data: bytes, step: int) -> tuple[list, KeyDecoder]:
@@ -138,6 +166,22 @@ class KeyInputBounds(unittest.TestCase):
         out, decoder = self.decode(b"\x1b]11;rgb", 1)
         self.assertEqual((out, decoder.waiting, decoder.timeout(), decoder.feed(b"q")), ([], True, [], ["q"]))
 
+    def test_the_one_byte_terminator_ends_an_answer(self) -> None:
+        for data in (b"\x1b]0;name\x9cq", b"\x1b]0;\xe2\x9c\x93\x9cq", b"\x1b]0;\xff\x9cq", b"\x1bP1$r0m\x9cq"):
+            for step in (1, 99):
+                with self.subTest(data=data, step=step):
+                    out, decoder = self.decode(data, step)
+                    self.assertEqual((out + decoder.timeout(), decoder.discarded), (["q"], 1))
+
+    def test_a_character_that_holds_the_terminator_byte_stays_whole(self) -> None:
+        for char in (b"\xe2\x9c\x93", b"\xc3\x9c", b"\xf0\x9f\x9c\x80"):  # check mark, U umlaut, alchemy
+            for step in (1, 99):
+                with self.subTest(char=char, step=step):
+                    self.assertEqual(self.decode(b"\x1b]0;" + char + b"name\x07q", step)[0], ["q"])
+                    self.assertEqual(self.decode(char, step)[0], [char.decode()])
+                    self.assertEqual(self.decode(b"\x1b[200~" + char + b"\x9c\x1b[201~", step)[0],
+                                     [Paste(char.decode() + "\ufffd")])
+
     def test_the_alt_keys_that_start_like_an_answer_stay_keys(self) -> None:
         for ch in "]P_":  # the answer beside each shows the two are told apart
             with self.subTest(ch=ch):
@@ -164,7 +208,37 @@ class KeymapBounds(unittest.TestCase):
         self.assertEqual(len(km.view("help")), count)
         self.assertLess(CountedKey.compared, 20 * count)
 
+    def test_the_view_of_a_long_binding_is_small(self) -> None:
+        km = load('version = 1\n[bindings.help]\n"' + " ".join("x" * 4096) + '" = "help.close"\n')
+        km.view("help")
+        traced = tracemalloc.is_tracing()
+        if not traced:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            table = km.view("help")
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not traced:
+                tracemalloc.stop()
+        self.assertEqual(table[("x",) * 4096], "help.close")
+        self.assertLess(peak, 2 * 1024 * 1024)
+
+    def test_the_view_drops_exactly_what_overlaps(self) -> None:
+        rng = random.Random(238)
+        for _ in range(500):
+            tables = {context: {tuple(rng.choices("abc", k=rng.randint(1, 4))): context for _ in range(6)}
+                      for context in ("runs", "global")}
+            want: dict = {}
+            for seq, action in [*tables["runs"].items(), *tables["global"].items()]:
+                if not any(s[:len(seq)] == seq or seq[:len(s)] == s for s in want):
+                    want[seq] = action
+            self.assertEqual(list(Keymap(bindings=tables).view("runs").items()), list(want.items()))
+
     def test_a_file_the_parser_cannot_hold_leaves_the_defaults(self) -> None:
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(4300)  # Python's default, whatever -X int_max_str_digits says
         for text, reason in (("version = " + "1" * 5000, "ValueError"),
                              ("version = 1\nx = " + "[" * 100_000, "RecursionError")):
             with self.subTest(reason=reason):
@@ -190,14 +264,32 @@ class ProjectionBounds(unittest.TestCase):
         self.assertEqual(index.project(-(10**400), 10**400, 10**400)[1], ["a", "b", "c"])
 
     def test_a_refused_batch_leaves_no_trace(self) -> None:
-        index = RowIndex(4)
-        index.append("first")
-        before = index.snapshot()
-        with self.assertRaises(TypeError):
-            index.extend(["x"] * 100 + [None])
-        self.assertEqual((index.snapshot(), len(index._texts)), (before, 1))
-        index.append("last")
-        self.assertEqual(index.project(0, 9, 4)[1], ["firs", "t", "last"])
+        for good in (1, 100):  # added one by one, and as one build
+            with self.subTest(good=good):
+                index = RowIndex(4)
+                index.append("first")
+                before = index.snapshot()
+                with self.assertRaises(TypeError):
+                    index.extend(["x"] * good + [None])
+                self.assertEqual((index.snapshot(), len(index._texts)), (before, 1))
+                index.extend(["last"])
+                self.assertEqual(index.project(0, 9, 4)[1], ["firs", "t", "last"])
+
+    def test_a_number_with_its_own_arithmetic_is_read_as_a_plain_one(self) -> None:
+        class Width(int):
+            def __rfloordiv__(self, other: object) -> int:
+                return 0
+
+            def __index__(self) -> int:
+                return 7
+
+            __int__ = __index__
+
+        index = RowIndex(Width(2))
+        index.append("abcd")
+        self.assertEqual(index.project(Width(0), Width(2), Width(2)), ([(0, 0), (0, 1)], ["ab", "cd"]))
+        index.set_width(Width(3))
+        self.assertEqual((index.total_rows(), index.width, type(index.width)), (2, 3, int))
 
 
 class FakeTty:
@@ -236,6 +328,54 @@ class TerminalBounds(unittest.TestCase):
                         term.interactive(FakeDriver().api, out, {}, tty, on_app=apps.append, frame_hz=hz)
                     self.assertTrue(out.getvalue().endswith(RESTORE), out.getvalue()[-60:])
                     self.assertTrue(apps[0].closed)
+
+    def test_nothing_is_painted_after_the_screen_is_restored(self) -> None:
+        # Ctrl-C lands in the wait for a paint that is under way: in the scheduler's, and in the loop's own.
+        for hz, painter, name, owner, wait in ((120, damage, "apply_ansi", FrameScheduler, "_wait_idle"),
+                                               (0, term, "to_ansi", term.Loop, "shutdown")):
+            with self.subTest(hz=hz):
+                under_way, release, threads, cut = threading.Event(), threading.Event(), [], []
+                real, out = getattr(owner, wait), io.StringIO()
+
+                def held(*_args, **_kwargs) -> str:
+                    threads.append(threading.current_thread())
+                    under_way.set()
+                    release.wait(10)
+                    return "PAINT"
+
+                def interrupted(this):
+                    if cut:
+                        return real(this)
+                    cut.append(under_way.is_set() and not release.is_set())
+                    threading.Timer(0.2, release.set).start()
+                    raise KeyboardInterrupt
+
+                class Ends(FakeTty):
+                    def read_key(self, _timeout: float):
+                        self.eof = under_way.wait(10)
+
+                with mock.patch.object(painter, name, held), mock.patch.object(owner, wait, interrupted), \
+                        self.assertRaises(KeyboardInterrupt):
+                    term.interactive(FakeDriver().api, out, {}, Ends(), frame_hz=hz)
+                threads[0].join(10)
+                self.assertEqual((cut, threads[0].is_alive()), ([True], False))
+                self.assertTrue(out.getvalue().endswith("PAINT" + RESTORE), out.getvalue()[-60:])
+
+    def test_one_failed_write_does_not_skip_the_rest_of_the_restore(self) -> None:
+        class Busy(io.StringIO):
+            def write(self, text: str) -> int:
+                if text == term.PASTE_OFF:
+                    raise BlockingIOError(errno.EAGAIN, "try again")
+                return super().write(text)
+
+        for hz in (0, 120):
+            with self.subTest(hz=hz):
+                out, tty, apps = Busy(), FakeTty(), []
+                tty.eof = True
+                with self.assertRaises(BlockingIOError):
+                    term.interactive(FakeDriver().api, out, {}, tty, on_app=apps.append, frame_hz=hz)
+                self.assertTrue(out.getvalue().endswith("\x1b[?25h\x1b[?1049l"), out.getvalue()[-60:])
+                self.assertTrue(apps[0].closed)
 
     def test_a_size_no_display_has_is_cut(self) -> None:
         tty = object.__new__(term.Tty)

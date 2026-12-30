@@ -291,20 +291,14 @@ class FrameScheduler:
         A clock that steps back by one slot (jitter at a boundary) stays in the slot it left, with what that
         slot has spent. One that steps back further opens a new slot, or nothing would run until it caught up."""
 
-        start = self._now()
-        slot = start // self.period_ns
-        if self._last_slot is None:
-            self.slots_elapsed += 1
+        slot, last = self._now() // self.period_ns, self._last_slot
+        if last is not None and slot == last - 1:
+            slot = last  # its deadline too, not that of the slot the clock slipped back to
+        elapsed = 0  # slots this frame adds to the count; published with the frame, below
+        if slot != last:
+            elapsed = slot - last if last is not None and slot > last else 1
             self._slot_spent = 0
-        elif slot > self._last_slot:
-            self.slots_elapsed += slot - self._last_slot
-            self.skipped += slot - self._last_slot - 1
-            self._slot_spent = 0
-        elif slot < self._last_slot - 1:
-            self.slots_elapsed += 1
-            self._slot_spent = 0
-            self._last_slot = slot
-        self._last_slot = slot if self._last_slot is None else max(slot, self._last_slot)
+        self._last_slot = slot
         deadline = (slot + 1) * self.period_ns
         spent = 0
         self._frame_patch_count = 0
@@ -353,6 +347,8 @@ class FrameScheduler:
             finally:  # the frame ran, so it is counted even when the clock fails at its end
                 with self._lock:  # one step for stats(), which any thread may call
                     self.attempts += 1
+                    self.slots_elapsed += elapsed
+                    self.skipped += max(0, elapsed - 1)
                     self.late += late
                     self.frame_ops.append(spent)
                     self.frame_patches.append(self._frame_patch_count)

@@ -29,12 +29,12 @@ COMPACT_AFTER = 1024  # dropped entries kept before the lists are compacted
 
 
 def _whole(name: str, value: object) -> int:
-    """``value`` when it is an integer. NaN, infinities, fractions and booleans are refused before anything
+    """``value`` as a plain ``int`` when it is an integer. NaN, infinities, fractions and booleans are refused before anything
     changes: ``keep_last(nan)`` would otherwise drop every entry."""
 
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
-    return value
+    return int.__index__(value)  # not int(value): a subclass may override that, as it may any operator
 
 
 def row_height(text: str, width: int) -> int:
@@ -121,7 +121,9 @@ class RowIndex:
     def append(self, text: str) -> int:
         """Add one entry; returns its 0-based live index. O(log N)."""
 
-        h = row_height(text, self._width)
+        return self._add(text, row_height(text, self._width))
+
+    def _add(self, text: str, h: int) -> int:
         self._texts.append(text)
         self._heights.append(h)
         i = len(self._tree)  # the new entry's 1-based tree index
@@ -134,17 +136,19 @@ class RowIndex:
         return i - 1 - self._base
 
     def extend(self, texts: Iterable[str]) -> None:
+        """Add every entry, or none when one of them is not text."""
+
         texts = list(texts)
+        heights = [row_height(text, self._width) for text in texts]  # a bad text raises before any is added
         if len(texts) > len(self) + 64:  # a large batch: one O(N) build beats N appends
             self._refresh()
-            heights = [row_height(text, self._width) for text in texts]  # a bad text raises before any is added
             self._texts.extend(texts)
             self._heights.extend(heights)
             self._build()
             self._total = sum(self._heights[self._base:])
             return
-        for text in texts:
-            self.append(text)
+        for text, h in zip(texts, heights):
+            self._add(text, h)
 
     def rollback(self) -> None:
         """Take back the last entry (it was rejected): no trace of it stays in the tree."""

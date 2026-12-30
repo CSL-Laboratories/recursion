@@ -134,8 +134,14 @@ def canonical_json(value) -> bytes:
     try:
         text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         return text.encode("utf-8")
-    except (TypeError, ValueError, UnicodeEncodeError) as error:
+    except (TypeError, ValueError, RecursionError) as error:  # a lone surrogate's error is a ValueError
         raise FrameRefused("bad_control", f"not canonical JSON ({type(error).__name__})") from None
+
+
+def holds_exactly(body: dict, fields) -> bool:
+    """Whether the keys of ``body`` are exactly ``fields``, each an exact ``str``: a subclass could equal a
+    field it does not spell."""
+    return all(type(key) is str for key in body) and set(body) == set(fields)
 
 
 def _pairs(pairs):
@@ -174,11 +180,13 @@ def _checked(message) -> dict:
     if type(message) is not dict:
         raise FrameRefused("bad_control", "a control message is one JSON object")
     message = dict(message)
+    if not all(type(key) is str for key in message):
+        raise FrameRefused("bad_fields", "a control message's field names are strings")
     kind = message.get("kind")
     if type(kind) is not str or kind not in CONTROL_SCHEMAS:
         raise FrameRefused("unknown_kind", "the control message's kind is not one this codec knows")
     schema = CONTROL_SCHEMAS[kind]
-    if set(message) != set(_COMMON) | set(schema):
+    if not holds_exactly(message, (*_COMMON, *schema)):
         raise FrameRefused("bad_fields", f"a {kind} message holds exactly v, kind and {', '.join(sorted(schema))}")
     if type(message["v"]) is not int or message["v"] != CONTROL_VERSION:
         raise FrameRefused("bad_version", f"a control message is version {CONTROL_VERSION}")

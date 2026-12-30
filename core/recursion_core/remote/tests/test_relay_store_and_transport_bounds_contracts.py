@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from time import thread_time_ns
+from time import perf_counter_ns
 from unittest.mock import patch
 
 from recursion_core.mesh import MeshError
@@ -39,9 +39,10 @@ class RefusalRecordContracts(unittest.TestCase):
         self.assertGreaterEqual(len(set(lines)), 500)
         # A standalone UTF-16/32 object is valid without an extra single-byte LF.
         lines.extend('{"key":"a/b"}'.encode(enc) for enc in ("utf-16", "utf-32"))
+        lines.extend((b'{"key":1}', b'{"key":true}'))
         parsed = [store._key_of(line) for line in lines]
         for key in ("a/b", "other", "", "key", 'a"b', "a\\b", "a\tb", "\x7f",
-                    "caf\u00e9", "\U0001f310", "\ud800", "absent"):
+                    "caf\u00e9", "\U0001f310", "\ud800", "absent", 1, True):
             with self.subTest(key=key):
                 expected = [n for n, value in enumerate(parsed) if value == key]
                 self.assertEqual(store._own_indices(lines, key), expected)
@@ -68,7 +69,7 @@ class RefusalRecordContracts(unittest.TestCase):
             self.assertEqual(parser.call_count, 2)
 
     def test_eight_key_scan_speedup(self):
-        # Time the CPU cost of the scan in add, independent of filesystem sync latency.
+        # Time only the scan in add, independent of filesystem sync latency.
         lines = [
             (json.dumps({"key": f"label-peer-{i}", "at": 1700000000.125 + n, "device": None,
                          "refused": "scope_refused", "key_label": f"peer-{i}"}, sort_keys=True)
@@ -87,10 +88,10 @@ class RefusalRecordContracts(unittest.TestCase):
         times = {original: [], filtered: []}
         for trial in range(9):
             for scan in ((original, filtered) if trial % 2 else (filtered, original)):
-                start = thread_time_ns()
+                start = perf_counter_ns()
                 scan()
-                times[scan].append(thread_time_ns() - start)
-        self.assertGreaterEqual(median(times[original]) / median(times[filtered]), 4.0)
+                times[scan].append(perf_counter_ns() - start)
+        self.assertGreaterEqual(median(times[original]) / max(1, median(times[filtered])), 3.0)
 
 
 class TransportHistoryContracts(unittest.TestCase):

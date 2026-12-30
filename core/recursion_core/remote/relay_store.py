@@ -219,6 +219,9 @@ class RefusalRecord:
 def _own_indices(lines: list[bytes], key: str | None) -> list[int] | range:
     if key is None:
         return range(len(lines))
+    if type(key) is not str:
+        # Equal values can have different JSON spellings, e.g. 1 and true.
+        return [n for n, line in enumerate(lines) if _key_of(line) == key]
     key_bytes = json.dumps(key, ensure_ascii=True).encode("ascii")
     # A hand-edited line can use raw UTF-8 instead of the writer's ASCII escapes.
     # Escaped spellings always reach the parser via the backslash check below.

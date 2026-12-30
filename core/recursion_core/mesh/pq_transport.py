@@ -142,9 +142,9 @@ class PqTransportSession:
 
     def _commit_frame_locked(self, payload: bytes) -> None:
         cap = self._max_retained_frames
-        if cap is not None and len(self.sent_frames) >= cap:
-            del self.sent_frames[0]
         self.sent_frames.append(payload)
+        if cap is not None and len(self.sent_frames) > cap:
+            del self.sent_frames[:-cap]
         self.sent_frame_count += 1
 
     # Publish one state so readers never see a partially updated tunnel or path.

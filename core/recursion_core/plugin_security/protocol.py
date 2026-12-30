@@ -75,11 +75,14 @@ from .errors import Refused
 from .loader import CoreHealth, PluginLoader
 from .manifest import RESERVED_PLUGIN_IDS
 
-__all__ = ["HOST", "PROTOCOL", "PROTOCOL_VERSION", "CommitFence", "CoreService"]
+__all__ = ["HOST", "MAX_REQUEST_BYTES", "PROTOCOL", "PROTOCOL_VERSION", "CommitFence", "CoreService"]
 
 PROTOCOL = json.loads((Path(__file__).with_name("protocol.json")).read_text(encoding="utf-8"))
 PROTOCOL_VERSION = PROTOCOL["protocol"]
 HOST = "host"
+# The largest request the core reads: one frame of the plugin host channel (control_transport.framing's
+# MAX_FRAME_BYTES), so a plugin in this process gets no further than one in a host process.
+MAX_REQUEST_BYTES = 1 << 20
 if HOST not in RESERVED_PLUGIN_IDS:  # no plugin manifest may name itself the host
     raise RuntimeError("host caller name must be a reserved plugin id")
 
@@ -194,22 +197,35 @@ class CoreService:
 
     def handle(self, caller: str, request: bytes) -> bytes:
         try:
+            if type(request) is bytes and len(request) > MAX_REQUEST_BYTES:
+                raise Refused("protocol_request_invalid", "too large")
             message = parse(request)
             if type(message) is not dict or set(message) != {"protocol", "op", "args"} \
                     or message["protocol"] != PROTOCOL_VERSION or type(message["args"]) is not dict:
                 raise Refused("protocol_request_invalid")
             op = message["op"]
-            if op not in PROTOCOL["ops"]:
+            if type(op) is not str or op not in PROTOCOL["ops"]:
                 raise Refused("protocol_unknown_op")
             if set(message["args"]) != set(PROTOCOL["ops"][op]["args"]):
                 raise Refused("protocol_args_invalid")
             result = getattr(self, "_op_" + op.replace(".", "_"))(caller, **message["args"])
-            body = {"protocol": PROTOCOL_VERSION, "ok": True, "result": result}
+            return self._answer(result)
         except Refused as exc:
-            body = {"protocol": PROTOCOL_VERSION, "ok": False, "refusal": {"code": exc.code}}
+            code = exc.code
         except Exception:  # noqa: BLE001 - the boundary fails closed with a typed code, never raises
-            body = {"protocol": PROTOCOL_VERSION, "ok": False, "refusal": {"code": "core_internal_error"}}
-        return canonical(body)
+            code = "core_internal_error"
+        # A code goes on the wire only as the plain text it is meant to be.
+        if type(code) is not str or not code.isascii():
+            code = "core_internal_error"
+        return canonical({"protocol": PROTOCOL_VERSION, "ok": False, "refusal": {"code": code}})
+
+    @staticmethod
+    def _answer(result: object) -> bytes:
+        """The answer's bytes. A result this core cannot write is its own fault, never the request's."""
+        try:
+            return canonical({"protocol": PROTOCOL_VERSION, "ok": True, "result": result})
+        except Refused:
+            raise Refused("core_internal_error") from None
 
     def _permission_for(self, kind: str) -> str:
         family = kind.split(".", 1)[0]
@@ -220,7 +236,7 @@ class CoreService:
     def _check_plugin_effect(self, caller: str, effect: dict) -> tuple[str, dict]:
         self._health.require_healthy()
         check_effect(effect)
-        if caller != effect["plugin_id"]:
+        if type(caller) is not str or caller != effect["plugin_id"]:  # a subclass answers != itself
             raise Refused("caller_not_effect_plugin")
         permission = self._permission_for(effect["kind"])
         if permission not in self._loader.permissions(caller):
@@ -288,7 +304,7 @@ class CoreService:
     def _require_host(self, caller: str) -> None:
         # The host name is reserved at manifest parse, so no loaded plugin carries it;
         # refuse anyway if one ever did.
-        if caller != HOST or self._loader.artifact(HOST) is not None:
+        if type(caller) is not str or caller != HOST or self._loader.artifact(HOST) is not None:
             raise Refused("host_only")
 
     def _op_run_bind(self, caller: str, run_id: str, connection: str, plugin_id: str,

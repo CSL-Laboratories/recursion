@@ -46,13 +46,49 @@ _CHILD_SLACK_S = 1.0
 _START_TIMEOUT_S = 30.0
 # Parent names the child may need; build_child_env applies its own policy on top.
 _WANTED = ("SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "TMPDIR", "WINDIR", "PATHEXT", "LANG", "LC_ALL", "TZ")
+# str.upper folds U+017F, U+FB06 and others into ASCII letters; environment names fold A-Z only.
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_MAX_COUNT = (1 << 63) - 1
+_MAX_QUEUED = 4  # one reply is ever due; a child that sends more is not read further
 _BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
          "from recursion_core.gui.codemode_worker import _serve; _serve()")
 _CORE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def _nt_getenv(name: str) -> str | None:
+    """The value Windows itself holds for ``name``, or None."""
+    import ctypes
+    get = ctypes.WinDLL("kernel32", use_last_error=True).GetEnvironmentVariableW
+    get.argtypes, get.restype = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32), ctypes.c_uint32
+    held = ctypes.create_unicode_buffer(32768)  # the longest value Windows allows, with its NUL
+    ctypes.set_last_error(0)
+    size = get(name, held, len(held))
+    if size >= len(held) or (size == 0 and ctypes.get_last_error() != 0):
+        return None
+    return held.value
+
+
+def _parent_env() -> dict:
+    """The parent's ``_WANTED`` names, matched in any ASCII case and never by a Unicode look-alike.
+
+    On Windows ``os.environ`` upper-cased its keys with ``str.upper`` when it was built, so a look-alike may
+    already sit under the ASCII name. Values are therefore read again from Windows, which keeps them apart.
+    """
+    found = {k: v for k, v in os.environ.items() if k.translate(_ASCII_UPPER) in _WANTED}
+    if hasattr(sys, "getwindowsversion"):  # a real Windows host, not only os.name
+        held = {name: _nt_getenv(name) for name in found}
+        found = {name: value for name, value in held.items() if value is not None}
+    return found
+
+
+def _frame_bytes(frame: dict) -> bytes:
+    # Each field gets the whole canonical_json depth: a widget at that limit still fits its frame.
+    return b"{" + b",".join(canonical_json(key) + b":" + canonical_json(frame[key])
+                            for key in sorted(frame)) + b"}"
+
+
 def _write(stream, value, limit=MAX_RESPONSE_BYTES) -> None:
-    data = canonical_json(value)
+    data = _frame_bytes(value)
     if len(data) > limit:
         raise ValueError("frame over its bound")
     stream.write(_LEN.pack(len(data)) + data)
@@ -82,7 +118,7 @@ def _write_outcome(stream, outcome, held, limit=MAX_RESPONSE_BYTES):
     # Raw result limits and JSON wire limits differ: escaping can double a span.
     # Keep the full result budget, but refuse deterministically if its frame cannot fit.
     frame = _outcome_frame(outcome, held)
-    if len(canonical_json(frame)) > limit:
+    if len(_frame_bytes(frame)) > limit:
         frame = _outcome_frame(refused_outcome("RESPONSE_BYTES"), [])
     _write(stream, frame, limit)
 
@@ -98,7 +134,7 @@ def _validated_outcome(reply):
                 all(c in "0123456789abcdef" for c in value))
 
     def natural(value):
-        return type(value) is int and value >= 0
+        return type(value) is int and 0 <= value <= _MAX_COUNT
 
     require(type(reply) is dict and set(reply) == {
         "op", "payload", "payload_sha256", "receipt", "widget", "refused", "spans"})
@@ -177,7 +213,8 @@ class CodeModeWorker:
         return None if proc is None else proc.pid
 
     def _ensure(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
+        # A frame nobody asked for (or the reader's end mark) means this child cannot answer in step.
+        if self._proc is not None and self._proc.poll() is None and self._frames.empty():
             return
         if self._proc is not None:
             self._reap(kill=True)
@@ -189,8 +226,8 @@ class CodeModeWorker:
 
     def _start(self) -> None:
         self._home = tempfile.mkdtemp(prefix="csl-codemode-")
-        parent = {k: v for k, v in os.environ.items() if k.upper() in _WANTED}
-        env = build_child_env("codex", home=self._home, auth_mode="subscription", parent=parent).to_dict()
+        env = build_child_env("codex", home=self._home, auth_mode="subscription",
+                              parent=_parent_env()).to_dict()
         self.env_names = tuple(sorted(env))
         argv = [self._python, "-I", "-B"]
         if getattr(sys.flags, "gil", None) == 0:
@@ -199,7 +236,7 @@ class CodeModeWorker:
         self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, env=env, cwd=self._home)
         self.starts += 1
-        self._frames = queue.Queue()
+        self._frames = queue.Queue(_MAX_QUEUED)
         self._reader = threading.Thread(target=self._pump, args=(self._proc.stdout, self._frames),
                                         name="codemode-worker-reader", daemon=True)
         self._reader.start()
@@ -209,20 +246,49 @@ class CodeModeWorker:
 
     @staticmethod
     def _pump(stream, frames) -> None:
-        try:
-            while True:
+        frame = True
+        while frame is not None:
+            try:
                 frame = _read(stream, MAX_RESPONSE_BYTES)
-                frames.put(frame)
-                if frame is None:
-                    return
-        except (OSError, ValueError):
-            frames.put(None)
+            except Exception:  # also RecursionError and MemoryError: the waiter always gets an end mark
+                frame = None
+            try:
+                frames.put_nowait(frame)
+            except queue.Full:
+                return
 
     def _next(self, timeout):
         try:
             return self._frames.get(timeout=max(timeout, 0.0))
         except queue.Empty:
             return TimeoutError
+
+    def _send(self, data: bytes, deadline_s: float) -> str | None:
+        """Write one request; a refusal code if the child is gone or did not read it by the deadline."""
+        proc, expired, lost = self._proc, threading.Event(), False
+
+        def expire():
+            expired.set()
+            with suppress(OSError):
+                proc.kill()  # closes the pipe's read end, which ends a blocked write
+
+        timer = threading.Timer(deadline_s, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            proc.stdin.write(_LEN.pack(len(data)) + data)
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            lost = True
+        finally:
+            timer.cancel()
+            timer.join()
+        if expired.is_set():
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+            self.kills += 1
+            return "DEADLINE_EXCEEDED"
+        return "WORKER_LOST" if lost else None
 
     def _reap(self, *, kill: bool) -> None:
         proc, self._proc = self._proc, None
@@ -273,6 +339,8 @@ class CodeModeWorker:
         budget = CellBudget() if budget is None else budget
         if type(budget) is not CellBudget or type(grant) is not HostGrant:
             raise TypeError("run takes a CellBudget and a HostGrant")
+        if day is not None and type(day) is not str:
+            raise TypeError("day must be a str or None")
         code = check_grant(grant)
         if code is not None:
             return refused_outcome(code, day=day)
@@ -291,12 +359,14 @@ class CodeModeWorker:
             self._ensure()
             started = time.monotonic()
             try:
-                self._proc.stdin.write(_LEN.pack(len(data)) + data)
-                self._proc.stdin.flush()
-            except OSError:
+                code = self._send(data, budget.deadline_s)
+                if code is not None:
+                    self._reap(kill=True)
+                    return refused_outcome(code, day=day)
+                reply = self._next(budget.deadline_s - (time.monotonic() - started))
+            except BaseException:  # an interrupted wait must not leave its reply for the next cell
                 self._reap(kill=True)
-                return refused_outcome("WORKER_LOST", day=day)
-            reply = self._next(budget.deadline_s - (time.monotonic() - started))
+                raise
             if reply is TimeoutError:
                 self._reap(kill=True)
                 return refused_outcome("DEADLINE_EXCEEDED", day=day)

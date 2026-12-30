@@ -1,6 +1,7 @@
 """What the copies of one error come to together, and which message an error without an id is taken to be of.
 
 * A copy that names no bucket or no wait is read with the copies beside it: it never fences more than they name.
+* A wait counts only for the bucket it was given for, and a message is repeated once, whatever it stated.
 * An error stated while no message was open waits for the message that repeats it, whichever frames come between.
 * An update that names another message opens it.
 * A wait too short for the clock does not hide that the wait after it was corrected.
@@ -134,6 +135,30 @@ class CopiesTest(Turns):
         own = message("a", error={"type": "rate_limit", "status": 429, "retry_after_s": 90})
         self.check(90.0, 90.0, (0.0, update(message("a", retry_after_s=600), own)), (0.0, end()))  # its own is surer
 
+    def test_a_wait_is_not_read_for_the_bucket_of_another_copy(self) -> None:
+        wide = message("a", **LIMIT, scope="connection")
+        other = message("a", **LIMIT, scope="model", model="n")
+        for wait in (900.0, 90.0):
+            scoped = message("a", **LIMIT, scope="model", model="m", retry_after_s=wait)
+            for name, frame in {"wide outside": update(wide, scoped), "wide inside": update(scoped, wide),
+                                "error frame": {"type": "error", "error": scoped, "message": wide}}.items():
+                for model, admitted in (("another", True), ("m", wait < 301.0)):  # one turn each: one probe at a time
+                    with self.subTest(name, wait=wait, model=model):
+                        res, resets, breaker, clock = self.turn((0.0, frame), (0.0, end()))
+                        self.assertEqual(resets, {None: None, "m": wait})
+                        self.assertEqual(res["limit_notice"]["reset_at"] - clock(), 300.0)
+                        clock.advance(100.0)
+                        self.assertFalse(breaker.admit(KEY, model, "t2")["admitted"])
+                        clock.advance(201.0)
+                        self.assertEqual(breaker.admit(KEY, model, "t3")["admitted"], admitted)
+            with self.subTest("two models", wait=wait):
+                self.assertEqual(self.turn((0.0, update(other, scoped)), (0.0, end()))[1], {"n": None, "m": wait})
+        # The wait of the connection is not one of the model either; a copy that names no bucket has one for both.
+        wide, scoped = {**wide, "retry_after_s": 90}, message("a", **LIMIT, scope="model", model="m")
+        self.assertEqual(self.turn((0.0, update(wide, scoped)), (0.0, end()))[1], {None: 90.0, "m": None})
+        frame = update(message("a", **LIMIT, scope="connection"), scoped, retry_after_s=90)
+        self.assertEqual(self.turn((0.0, frame), (0.0, end()))[1], {None: 90.0, "m": 90.0})
+
 
 class CreditTest(Turns):
     """An error frame without a message, and the message that repeats it."""
@@ -189,6 +214,36 @@ class CreditTest(Turns):
         # What the open message stated before it had an id is of that id, and not of the next one.
         named = {**delta, "message": {**delta["message"], "id": "a"}}
         self.check(185.0, 185.0, (0.0, start()), (0.0, self.FLAT), (1.0, named), (1.0, delta), *failed)
+
+    def test_a_message_is_repeated_once_whatever_it_stated(self) -> None:
+        def ends(message: dict) -> dict:
+            return {"type": "message_end", "message": message}
+
+        a, b, unnamed = self.limited("a"), self.limited("b"), self.limited()
+        scope = {"scope": "model", "model": "m"}
+        both = 0.0, update(a, {**a, **scope})
+        for name, steps, listed, resets in (
+            ("another message", [both, (0.0, ends(a)), (1.0, ends(b))], (a, b, unnamed), {None: 170.0, "m": 90.0}),
+            ("listed in another order", [both, (0.0, ends(a)), (1.0, ends(b))], (unnamed, b, a),
+             {None: 170.0, "m": 90.0}),
+            ("all repeated", [both, (0.0, ends(a)), (1.0, ends(b))], (unnamed, b), {None: 91.0, "m": 90.0}),
+            ("the connection first", [(0.0, update(a, a)), both], (a, unnamed), {None: 170.0, "m": 90.0}),
+            ("the connection later", [both, (0.0, ends({**a, "scope": "connection"}))], (a, unnamed),
+             {None: 170.0, "m": 90.0}),
+            ("the model again", [both, (0.0, ends(a))], (a, {**unnamed, **scope}), {"m": 170.0}),
+            ("the model by its id, after another message", [both, (0.0, ends(a))], (unnamed, {**a, **scope}),
+             {None: 170.0, "m": 90.0}),
+            ("both copies listed", [both, (0.0, ends(a))], (a, {**a, **scope}, a), {"m": 90.0}),
+            ("no id at first", [(0.0, update(unnamed, {**unnamed, **scope})), (0.0, ends(a)), (1.0, ends(b))],
+             (a, b, unnamed), {None: 170.0, "m": 90.0}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.turn(*steps, (80.0, end(*listed)))[1], resets)
+        _res, _resets, breaker, clock = self.turn(both, (0.0, ends(a)), (1.0, ends(b)), (80.0, end(a, b, unnamed)))
+        clock.advance(12.0)
+        self.assertFalse(breaker.admit(KEY, "another", "t2")["admitted"])
+        clock.advance(78.0)
+        self.assertTrue(breaker.admit(KEY, "another", "t3")["admitted"])
 
 
 class HintTest(Turns):

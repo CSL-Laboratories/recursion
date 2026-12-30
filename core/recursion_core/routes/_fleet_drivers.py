@@ -14,7 +14,7 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 
 from recursion_core.child_env import profile_for
@@ -58,15 +58,8 @@ def validate_binary(binary: object, default: str) -> str:
 
 def validate_model(model: object) -> str:
     """Validate a model identifier before placing it into argv."""
-    if (
-        not isinstance(model, str)
-        or not model
-        or len(model) > _MAX_MODEL_LEN
-        or model.startswith("-")
-        or _CONTROL.search(model)
-        or _SURROGATE.search(model)
-        or any(ch.isspace() for ch in model)
-    ):
+    if (not isinstance(model, str) or not model or len(model) > _MAX_MODEL_LEN or model.startswith("-")
+            or _CONTROL.search(model) or _SURROGATE.search(model) or any(ch.isspace() for ch in model)):
         raise c.RouteError(c.LAUNCH_REFUSED, "model")
     return model
 
@@ -378,7 +371,7 @@ def _stated_errors(frame: Mapping, message: object) -> list[tuple[Mapping, dict,
     """The errors that an error frame states: its own, and that of each copy of the message it carries.
 
     Of what a copy lacks, the others are read, the innermost first. Each is given as it is; with their bucket and text;
-    and with their hints too. One that only says that it failed counts if none says more. The error inside comes last.
+    and with their hints for that bucket too. One that only failed counts if none says more. The one inside is last.
     """
     def failed(*copies: object) -> list[Mapping]:
         return [_pi_error({**one, "stopReason": "error"}) for one in copies if _is_assistant(one)]
@@ -387,12 +380,13 @@ def _stated_errors(frame: Mapping, message: object) -> list[tuple[Mapping, dict,
     own = {name: value for name, value in frame.items() if name != "error"} if inside else frame
     copies = [*failed(frame.get("message"), message), own, *inside]
     fields = [_error_fields(one) for one in copies]
+    buckets = [_limit_bucket(said[3], one) for said, one in zip(fields, copies)]
     stated = []
     for i, copy in enumerate(copies):
         order = [i, *(j for j in reversed(range(len(copies))) if j != i)]
-        held = [holder for j in order for holder in _holders(fields[j][3], copies[j])]
-        buckets = (_limit_bucket(fields[j][3], copies[j]) for j in order)
-        model, known = next((bucket for bucket in buckets if bucket[1]), (None, False))
+        model, known = next((buckets[j] for j in order if buckets[j][1]), (None, False))
+        held = [holder for j in order if buckets[j] in ((model, known), (None, False))
+                for holder in _holders(fields[j][3], copies[j])]
         if not known and any(one.get("scope") == "model" for one in held):
             model = next((one["model"] for one in held if isinstance(one.get("model"), str) and one["model"]), None)
         whole = {"code": fields[i][0], "status": fields[i][1], "model": model,
@@ -411,19 +405,21 @@ class _ErrorLog:
 
     def __init__(self, latest: float) -> None:
         self._latest = latest  # about the last time that the turn can read on its clock
-        self._ids: dict[tuple, set[str]] = {}  # the messages that stated an error, by its key
+        self._ids: dict[tuple, dict[str, None]] = {}  # the messages that stated an error, by its key, in order
         self._unnamed: Counter[tuple] = Counter()  # how many more stated it without an id
         self.unbound: Counter[tuple] = Counter()  # those stated while no message was open, until a message repeats it
         self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
         self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
-        self._listed: dict[tuple, set[str]] = {}  # the messages that the last frame listed so far
-        self._unlisted: dict[tuple, int] = {}  # how many of ``_ids`` it did not list yet
+        self.spent: set[str] = set()  # the messages that the last frame names, or that one without an id repeated
+        self._listed: set[tuple] = set()  # the errors that only the last frame stated so far, by key and message
+        self._spare: dict[tuple, Iterator[str]] = {}  # by key, the messages of ``_ids`` that may be unspent
 
-    def _keys(self, err: Mapping) -> tuple[tuple, ...]:
+    def _keys(self, err: Mapping, message_id: str) -> tuple[tuple, ...]:
         """The keys to look ``err`` up by. Without a bucket, it can repeat a copy whose bucket another copy named."""
         key = _error_key(err, self._latest)
         vague = ("vague", key)
-        return (vague, key) if vague in self._ids and not _limit_bucket(_error_fields(err)[3], err)[1] else (key,)
+        plain = vague not in self._ids or message_id in self._ids.get(key, ())
+        return (key,) if plain or _limit_bucket(_error_fields(err)[3], err)[1] else (vague, key)
 
     def add(self, err: Mapping) -> None:
         """Take an error stated while no message was open. One message of its turn, or a listed one, can repeat it."""
@@ -433,17 +429,26 @@ class _ErrorLog:
     def add_vague(self, err: Mapping, read: Mapping, message_id: str, scope: Counter[tuple]) -> None:
         """Take a copy that was read as ``read``, so that it is not taken for another bucket when it comes alone."""
         if _is_limit_error(err) and _limit_bucket(_error_fields(err)[3], err)[0] != read["model"]:
-            self._take(("vague", _error_key(err, self._latest)), message_id, scope)
+            key = _error_key(err, self._latest)
+            if not self._stated(key, message_id, scope, False):  # else it is found as it is
+                self._take(("vague", key), message_id, scope)
 
     def repeats(self, err: Mapping, message_id: str, scope: Counter[tuple], bind: bool = True) -> bool:
         """Take the error of a streamed message. Returns whether an earlier frame of it, or in ``scope``, stated it.
 
         With ``bind``, one stated while no message was open can be of this message.
         """
-        return any(self._take(key, message_id, scope, bind) for key in self._keys(err))
+        keys = self._keys(err, message_id)
+        key = next((one for one in keys if self._stated(one, message_id, scope, bind)), keys[-1])
+        return self._take(key, message_id, scope, bind)  # only this one: a message is one credit
+
+    def _stated(self, key: tuple, message_id: str, scope: Counter[tuple], bind: bool) -> bool:
+        """Whether ``_take`` would find it repeated. Takes nothing."""
+        return bool(message_id in self._ids.get(key, ()) or (scope[key] if message_id else key in scope)
+                    or (bind and scope is self.message and self.unbound[key]))
 
     def _take(self, key: tuple, message_id: str, scope: Counter[tuple], bind: bool = True) -> bool:
-        ids = self._ids.setdefault(key, set())
+        ids = self._ids.setdefault(key, {})
         if bind and message_id not in ids and scope is self.message and not scope[key] and self.unbound[key]:
             self.unbound[key] -= 1  # the open message is the one that stated it
             scope[key] += 1
@@ -452,7 +457,7 @@ class _ErrorLog:
         elif message_id:
             repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
             change = -1 if repeated else 0
-            ids.add(message_id)
+            ids[message_id] = None
         else:
             repeated = key in scope
             change = 0 if repeated else 1
@@ -463,22 +468,19 @@ class _ErrorLog:
 
     def lists_again(self, err: Mapping, message_id: str) -> bool:
         """Take the error of a message in the last frame. Returns whether a message streamed, or listed, stated it."""
-        return any(self._lists(key, message_id) for key in self._keys(err))
-
-    def _lists(self, key: tuple, message_id: str) -> bool:
-        ids = self._ids.get(key, ())
+        keys = self._keys(err, message_id)
         if message_id:
-            listed = self._listed.setdefault(key, set())
-            if message_id in listed:
+            if any(message_id in self._ids.get(key, ()) for key in keys) or (keys[-1], message_id) in self._listed:
                 return True
-            listed.add(message_id)
-        left = self._unlisted.setdefault(key, len(ids))
-        if left and (not message_id or message_id in ids):
-            self._unlisted[key] = left - 1
-            return True
-        if self._unnamed[key]:
-            self._unnamed[key] -= 1
-            return True
+            self._listed.add((keys[-1], message_id))
+        for key in keys:
+            for spare in () if message_id else self._spare.setdefault(key, iter(self._ids.get(key, ()))):
+                if spare not in self.spent:  # one message is repeated once, whatever it stated
+                    self.spent.add(spare)
+                    return True
+            if self._unnamed[key]:
+                self._unnamed[key] -= 1
+                return True
         return False
 
 
@@ -600,8 +602,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "message_end":
                 got_u = _consume_pi_message(
                     engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
-                    collect_text=not msg_delta_seen, record_usage=True,
-                )
+                    collect_text=not msg_delta_seen, record_usage=True)
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = True
@@ -613,8 +614,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 if not turn_msg_seen:
                     got_u = _consume_pi_message(
                         engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
-                        collect_text=not msg_delta_seen, record_usage=True,
-                    )
+                        collect_text=not msg_delta_seen, record_usage=True)
                     usage_seen = usage_seen or got_u
                 note_streamed(msg.get("message"), errors.turn)
                 for count in (errors.message, errors.unbound, errors.turn):
@@ -629,6 +629,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 check = partial(_check_deadline, deadline_at, clock)
                 try:
                     if isinstance(messages, list):
+                        errors.spent.update(_message_id(entry) for entry in messages if _is_assistant(entry))
                         for index, entry in enumerate(messages):  # first: the slower work below may not finish
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
@@ -639,10 +640,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         for index, entry in enumerate(messages):
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
-                            got_u = _consume_pi_message(
-                                engine, entry, conn_id, model, text_parts, events, recorded,
-                                collect_text=False, record_usage=index in fresh,
-                            )
+                            got_u = _consume_pi_message(engine, entry, conn_id, model, text_parts, events, recorded,
+                                                        collect_text=False, record_usage=index in fresh)
                             usage_seen = usage_seen or got_u
                     check()
                 except Deadline:

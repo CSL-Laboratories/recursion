@@ -87,11 +87,32 @@ def merge_regions(changed: list[int], limit: int = MAX_REGIONS) -> list[tuple[in
     return out
 
 
+def _columns(text: str) -> int:
+    """Terminal cells ``text`` takes; every ASCII character is one cell (``cell_width``)."""
+
+    if type(text) is str and text.isascii():
+        return len(text)
+    return sum(cell_width(ch) for ch in text)
+
+
 def _same_prefix(old: str, new: str) -> int:
     """Characters ``old`` and ``new`` share at the start, backed off so no cell is split: the first character
     written is never a combining one, and the last one kept is never followed by one."""
 
     k, n = 0, min(len(old), len(new))
+    if type(old) is str and type(new) is str and old.isascii() and new.isascii():
+        # No ASCII character is combining, so the first mismatch is the answer; string equality finds it.
+        if n and old[0] != new[0]:
+            return 0
+        if old[:n] == new[:n]:
+            return n
+        while n - k > 1:  # the first mismatch is in [k, n)
+            mid = (k + n) // 2
+            if old[k:mid] == new[k:mid]:
+                k = mid
+            else:
+                n = mid
+        return k
     while k < n and old[k] == new[k]:
         k += 1
     while k > 0 and ((k < len(new) and cell_width(new[k]) == 0) or (k < len(old) and cell_width(old[k]) == 0)):
@@ -128,9 +149,9 @@ def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, 
                 commands.append(Command("clear", r, 0, "", None, layer))
             else:
                 uncertain = has_uncertain_width(old_text) or has_uncertain_width(text)
-                full_non_ascii = not text.isascii() and sum(cell_width(ch) for ch in text) >= width
+                full_non_ascii = not text.isascii() and _columns(text) >= width
                 k = 0 if uncertain or full_non_ascii or style != old_style else _same_prefix(old_text, text)
-                col = sum(cell_width(ch) for ch in text[:k])
+                col = _columns(text[:k])
                 commands.append(Command("text", r, col, text[k:], style, layer))
     return Plan(width, height, tuple(regions), _by_painter(commands))
 
@@ -145,7 +166,7 @@ def apply_ansi(p: Plan, color: bool) -> str:
         elif c.op == "clear":
             out.append(f"\x1b[{c.row + 1};1H\x1b[K")
         else:
-            end_col = c.col + sum(cell_width(ch) for ch in c.text)
+            end_col = c.col + _columns(c.text)
             uncertain = c.col == 0 and has_uncertain_width(c.text)
             pre_clear = (not p.full) and (uncertain or (end_col >= p.width and not c.text.isascii()))
             out.append(

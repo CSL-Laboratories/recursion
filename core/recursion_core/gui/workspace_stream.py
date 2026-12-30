@@ -23,6 +23,7 @@ MAX_TEXT = 65536
 MAX_TOOLS = 64
 MAX_TOOL_TEXT = 4096
 _TAIL_LINES = 50  # daemon.control_adapter.OUTPUT_TAIL_LINES
+_TAIL_BYTES = 64 * 1024  # daemon.control_adapter.OUTPUT_TAIL_BYTES
 MAX_TAIL_WINDOW = 256
 _COUNT_MAX = 2 ** 53 - 1
 _FLOAT_USAGE_FIELDS = frozenset(("cost_usd", "duration_ms"))
@@ -410,18 +411,27 @@ def _byte_count(output):
     return size if type(size) is int and size >= 0 else None
 
 
-def _new_lines(lines, advance, complete, ending):
-    """Match a suffix of whole LF or CRLF records, allowing a final record without its terminator."""
-    widths = (ending,) if ending else (1, 2)
+def _new_lines(lines, advance, complete, width):
+    """Match a suffix of whole records, allowing a final record without its ``width``-byte terminator."""
     size = 0
     for count, raw in enumerate(reversed(lines), 1):
         size += len(raw.encode("utf-8", "replace"))
-        for width in widths:
-            if advance == size + count * width or (complete and advance == size + (count - 1) * width):
-                return count
+        if advance == size + count * width or (complete and advance == size + (count - 1) * width):
+            return count
         if size + count > advance:
             break
     # The byte count may include part of the next record.
+    return 0
+
+
+def _fresh_lines(base_lines, lines, size, complete, ends):
+    """New records in a full tail: the first possible end of ``base_lines`` whose byte count and overlap agree."""
+    for width, end in ends:
+        fresh = _new_lines(lines, size - end, complete, width) if size > end else 0
+        # A partial write can have exactly the size of an old record. The overlap must agree.
+        kept = len(lines) - fresh
+        if fresh and (kept == 0 or (kept <= len(base_lines) and base_lines[-kept:] == lines[:kept])):
+            return fresh
     return 0
 
 
@@ -433,9 +443,9 @@ class StreamAccumulator:
         self._prev_lines: list[str] = []
         self._complete = False
         self._bytes = None       # Largest file size observed, including any unfinished record.
-        self._line_bytes = None  # Byte offset through the last lines consumed.
-        self._ending = None      # Bytes per terminator, when the initial lines account for the file.
-        self._pending = None     # (lines, consumed, end_bytes, ending) when a poll fails mid-batch.
+        self._line_bytes = None  # File size when lines were last consumed, including any unfinished record.
+        self._ends = ()          # Possible (bytes per terminator, byte offset) through the last whole line consumed.
+        self._pending = None     # (lines, consumed, line_bytes, ends) when a poll fails mid-batch.
 
     def stale(self, output) -> bool:
         size = _byte_count(output)
@@ -449,22 +459,32 @@ class StreamAccumulator:
         return self._reader.snapshot(self._complete)
 
     @staticmethod
-    def _advance_progress(lines, base_overlap, size, ref_bytes, ref_ending):
-        if ref_bytes is None and size is not None:
-            # Assume consistent endings when the whole file fits. A split CRLF can look like LF.
-            extra = size - sum(len(raw.encode("utf-8", "replace")) for raw in lines)
-            ending = extra // len(lines) if extra in (len(lines), 2 * len(lines)) else None
-            return size, ending
-        if base_overlap == len(lines) and ref_bytes is not None:
-            return ref_bytes, ref_ending
-        if base_overlap and ref_ending and ref_bytes is not None and size is not None:
-            # Even a visibly new line may be followed by an unfinished one in the same poll.
-            consumed = sum(len(raw.encode("utf-8", "replace")) + ref_ending for raw in lines[base_overlap:])
-            end = ref_bytes + consumed
-            if end <= size:
-                return end, ref_ending
-            return size, None
-        return size, ref_ending
+    def _advance_progress(lines, base_overlap, size, ref_bytes, ref_ends):
+        """``(file size, possible ends of the last whole line)`` once ``lines`` are consumed.
+
+        The file size may include an unfinished record, so the end is counted from the lines themselves. Until
+        the bytes tell LF from CRLF, an end is kept for each; one past the end of the file is dropped.
+        """
+        if ref_bytes is not None and base_overlap == len(lines):
+            return ref_bytes, ref_ends
+        if size is None:
+            return None, ()
+        whole = len(lines) < _TAIL_LINES and size <= _TAIL_BYTES  # no earlier record is cut off
+        if whole or ref_bytes is None:
+            new, ends = lines, ((1, 0), (2, 0))  # counted from the start of the file
+        elif base_overlap:
+            new, ends = lines[base_overlap:], ref_ends
+        else:  # the tail moved past every known line
+            return size, tuple(dict.fromkeys((width, size) for width, _ in ref_ends))
+        text = sum(len(raw.encode("utf-8", "replace")) for raw in new)
+        ends = [(width, end + text + len(new) * width) for width, end in ends]
+        ends = [(width, end) for width, end in ends if end <= size]
+        known = {width for width, _ in ref_ends}
+        ends = [item for item in ends if item[0] in known] or ends
+        exact = [item for item in ends if item[1] == size]
+        if exact or not (whole or ref_ends):
+            ends = exact  # every byte is accounted for; a tail with its start cut off has no other evidence
+        return size, tuple(ends) or ((1, size), (2, size))
 
     def ingest(self, output) -> dict:
         if self.stale(output):
@@ -474,21 +494,21 @@ class StreamAccumulator:
         raw_lines = output.get("lines") if type(output) is dict else None
         lines = [raw for raw in raw_lines if type(raw) is str] if type(raw_lines) is list else []
         if self._pending is not None:
-            base_lines, base_consumed, ref_bytes, ref_ending = self._pending
+            base_lines, base_consumed, ref_bytes, ref_ends = self._pending
         else:
             base_lines = self._prev_lines
             base_consumed = len(base_lines)
-            ref_bytes, ref_ending = self._line_bytes, self._ending
+            ref_bytes, ref_ends = self._line_bytes, self._ends
         base_overlap = 0
         if base_lines and lines:
             max_k = min(len(base_lines), len(lines))
-            if (len(lines) >= _TAIL_LINES and ref_bytes is not None
-                    and size is not None and size > ref_bytes):
-                fresh = _new_lines(lines, size - ref_bytes, complete, ref_ending)
-                # A partial write can have exactly the size of an old record. The overlap must agree.
-                kept = len(lines) - fresh
-                if fresh and (kept == 0 or (kept <= len(base_lines) and base_lines[-kept:] == lines[:kept])):
-                    max_k = kept
+            if len(lines) >= _TAIL_LINES and ref_bytes is not None and size is not None:
+                ends = ref_ends
+                if all(end != ref_bytes for _, end in ends):  # last resort, for mixed or miscounted records
+                    ends = (*ends, (1, ref_bytes), (2, ref_bytes))
+                fresh = _fresh_lines(base_lines, lines, size, complete, ends)
+                if fresh:
+                    max_k = len(lines) - fresh
             for k in range(max_k, 0, -1):
                 if base_lines[-k:] == lines[:k]:
                     base_overlap = k
@@ -504,13 +524,13 @@ class StreamAccumulator:
             if size is not None:
                 self._bytes = size
             if lines:
-                end_bytes, end_ending = self._advance_progress(lines, base_overlap, size, ref_bytes, ref_ending)
+                end_bytes, ends = self._advance_progress(lines, base_overlap, size, ref_bytes, ref_ends)
                 if consumed == len(lines):
                     self._pending = None
-                    self._line_bytes, self._ending = end_bytes, end_ending
+                    self._line_bytes, self._ends = end_bytes, ends
                     self._prev_lines = lines[-MAX_TAIL_WINDOW:]
                 else:
-                    self._pending = (list(lines), consumed, end_bytes, end_ending)
+                    self._pending = (list(lines), consumed, end_bytes, ends)
         if complete and self._pending is None:
             self._complete = True
         return self.snapshot()

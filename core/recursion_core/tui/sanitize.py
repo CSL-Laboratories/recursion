@@ -313,9 +313,15 @@ class OutputSanitizer:
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
 
 
+# Printable ASCII and LF: ``OutputSanitizer`` copies a complete value of only these unchanged.
+_PLAIN_TEXT = re.compile(r"[\x20-\x7e\n]*+")
+
+
 def sanitize(text: str | bytes) -> str:
     """One-shot sanitize of a complete value (an API field, a fixture)."""
 
+    if type(text) is str and text.isascii() and (text.isprintable() or _PLAIN_TEXT.fullmatch(text)):
+        return text  # ASCII is printable from U+0020 to U+007E; the pattern adds LF
     s = OutputSanitizer()
     return s.feed(text) + s.flush()
 

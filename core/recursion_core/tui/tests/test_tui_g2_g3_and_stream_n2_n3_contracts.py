@@ -5,7 +5,8 @@
 * G3: ``damage`` finds an ASCII prefix by string equality and counts ASCII columns by length; region merging
   keeps the first-minimum removal order.
 * N2: a poll that lands inside a record does not become the baseline for later byte progress, and LF and CRLF
-  both stay possible until the bytes rule one out.
+  both stay possible until the bytes rule one out. Where a poll does not tell how many repeated records are new,
+  the answer is corrected once later bytes rule out what was shown.
 * N3: a completed Codex item leaves the live deltas, so its id can be used again.
 
 The reference implementations below always run. The tests named ``baseline`` also load the modules as they were
@@ -365,6 +366,61 @@ EARLY_PARTIAL_POLLS = (
 )
 
 
+def poll_at(records: list, count: int, part: int, live: bool = True) -> dict:
+    """``tail_of`` for ``count`` whole records and ``part`` bytes of the next one, without joining the whole file."""
+
+    first = max(0, count - control_adapter.OUTPUT_TAIL_LINES)
+    data = b"".join(records[first:count]) + (records[count][:part] if part else b"")
+    return {**tail_of(data, live), "bytes": sum(map(len, records[:first])) + len(data)}
+
+
+def repeated_schedule(rng: random.Random):
+    """``(deltas, records, polls)`` with runs of equal records and polls that mostly land inside a record.
+
+    Many partial lengths grow by as much as the number of new records, or not at all: then the file grows by a
+    length that the wrong terminator or the wrong count explains as well.
+    """
+
+    ending, chunks = rng.choice(("\n", "\r\n")), []
+    shape = rng.randrange(3)
+    while len(chunks) < 110:
+        if shape == 0:
+            chunks += ["xyz"[len(chunks) % 3] * rng.randrange(1, 70)] * rng.randrange(20, 80)
+        elif shape == 1:
+            chunks += [rng.choice("abc") * rng.randrange(1, 60)] * rng.randrange(1, 60)
+        else:
+            chunks += ["x" * 20] * rng.randrange(1, 100) + ["Y" * rng.randrange(1, 300)]
+    records = [(delta(chunk) + ending).encode() for chunk in chunks]
+    steady, polls, count, part = rng.random() < 0.6, [], 0, None
+    while count < len(records):
+        step = rng.randrange(1, 46)
+        count = min(len(records), count + step)
+        limit = len(records[count]) if count < len(records) else 1
+        fresh = rng.randrange(limit)
+        if steady and part is not None:
+            fresh = rng.choice((part, part + step, part + step, part + step * len(ending), fresh))
+        part = min(limit - 1, fresh)
+        polls.append((count, part))
+    return chunks, records, polls
+
+
+def has_twin(records: list, polls) -> bool:
+    """Whether another file gives one of these polls too: more of the older records, and no unfinished one."""
+
+    ending, before = 2 if records[0].endswith(b"\r\n") else 1, 0
+    for count, part in polls:
+        for width in (1, 2):
+            rest = part + count * (ending - width)
+            for record in reversed(records[max(0, before - control_adapter.OUTPUT_TAIL_LINES):before]):
+                if rest <= 0:
+                    break
+                rest -= len(record) - ending + width
+                if rest == 0:
+                    return True
+        before = count
+    return False
+
+
 class StreamProgressContracts(unittest.TestCase):
     def records(self):
         return [(delta("x") + ending).encode() for ending in ("\n", "\r\n")]
@@ -489,6 +545,110 @@ class StreamProgressContracts(unittest.TestCase):
             self.assertGreaterEqual(right[1], right[0], case)
             better += right[1] > right[0]
         self.assertGreater(better, 40)
+
+    XY = [(delta("x" * 32) + "\n").encode()] * 52 + [(delta("y" * 57) + "\n").encode()] * 38
+    XY_TEXT = "x" * 32 * 52 + "y" * 57 * 38
+
+    def test_partial_growth_that_defeats_byte_matching_drops_no_text(self) -> None:
+        polls = ((17, 16), (42, 97), (73, 128), (90, 0))
+        for module in (workspace_stream, load_at(BASELINE, STREAM)):
+            for live in (False, True):
+                acc = module.StreamAccumulator()
+                got = [acc.ingest(poll_at(self.XY, *poll, live or poll[1] > 0)) for poll in polls]
+                self.assertEqual([snapshot["lines"] for snapshot in got], [17, 42, 73, 90])
+                self.assertEqual(got[-1]["text"], self.XY_TEXT)
+
+    def test_every_partial_length_before_a_larger_record_is_recovered(self) -> None:
+        wrong = []
+        for part in range(1, len(self.XY[-1])):
+            acc = workspace_stream.StreamAccumulator()
+            for poll in ((17, 16), (42, 97), (73, part), (90, 0)):
+                got = acc.ingest(poll_at(self.XY, *poll, poll[1] > 0))
+            if (got["lines"], got["text"]) != (90, self.XY_TEXT):
+                wrong.append(part)
+        # 73 records and 110 bytes are exactly as long as 74 records with one more x.
+        self.assertEqual((wrong, len(self.XY[0])), ([110], 110))
+
+    def test_a_correction_keeps_the_reader_whole(self) -> None:
+        records = self.XY + [(completed(self.XY_TEXT) + "\n").encode()]
+        for ident in ("m", "other"):
+            tail = records[:-1] + [(completed(self.XY_TEXT, ident) + "\n").encode()]
+            acc = workspace_stream.StreamAccumulator()
+            shown = [acc.ingest(poll_at(tail, *poll))["lines"] for poll in ((17, 16), (42, 97), (73, 50), (90, 0))]
+            self.assertEqual(shown, [17, 42, 63, 90])
+            got = acc.ingest(poll_at(tail, 91, 0, False))
+            self.assertEqual(got["text"], self.XY_TEXT if ident == "m" else f"{self.XY_TEXT}\n\n{self.XY_TEXT}")
+            self.assertEqual((got["lines"], got["complete"], acc._doubt), (91, True, None))
+
+    def test_a_failed_poll_does_not_lose_the_records_in_doubt(self) -> None:
+        for failed in range(17):
+            acc = workspace_stream.StreamAccumulator()
+            for poll in ((17, 16), (42, 97), (73, 50)):
+                acc.ingest(poll_at(self.XY, *poll))
+            feed, calls = acc._reader.feed, []
+
+            def flaky(raw):
+                calls.append(raw)
+                if len(calls) > failed:
+                    raise MemoryError("injected")
+                feed(raw)
+
+            last = poll_at(self.XY, 90, 0, False)
+            with mock.patch.object(acc._reader, "feed", side_effect=flaky), self.assertRaises(MemoryError):
+                acc.ingest(last)
+            got = acc.ingest(last)
+            self.assertEqual((got["lines"], got["text"], got["complete"]), (90, self.XY_TEXT, True), failed)
+
+    def test_distinct_records_are_never_in_doubt(self) -> None:
+        # The checkpoint costs a copy of the reader, so an ordinary stream must not make one.
+        rng, count, acc = random.Random(91), 0, workspace_stream.StreamAccumulator()
+        records = [(delta(f"{i} {'z' * rng.randrange(40)}") + "\n").encode() for i in range(600)]
+        with mock.patch.object(workspace_stream._Reader, "copy", side_effect=AssertionError("copied")):
+            while count < len(records):
+                count = min(len(records), count + rng.randrange(1, 45))
+                part = rng.randrange(len(records[count])) if count < len(records) else 0
+                self.assertEqual(acc.ingest(poll_at(records, count, part, count < len(records)))["lines"], count)
+                self.assertIsNone(acc._doubt)
+
+    def replay(self, module, records, polls) -> list[dict]:
+        acc = module.StreamAccumulator()
+        return [acc.ingest(poll_at(records, *poll, poll[0] < len(records))) for poll in polls]
+
+    def test_random_repeated_polls_end_with_the_whole_text(self) -> None:
+        rng, right, cases = random.Random(1199), 0, 1000
+        for _ in range(cases):
+            chunks, records, polls = repeated_schedule(rng)
+            got = self.replay(workspace_stream, records, polls)[-1]
+            right += (got["lines"], got["text"]) == (len(chunks), "".join(chunks))
+        self.assertGreater(right, cases * 0.96)  # the rest has a twin; 0.3 before the correction
+
+    def test_random_repeated_polls_keep_what_the_baseline_got_right(self) -> None:
+        base, rng = load_at(BASELINE, STREAM), random.Random(565)
+        kept = finals = better = twins = 0
+        for case in range(5000):
+            chunks, records, polls = repeated_schedule(rng)
+            old, new = (self.replay(module, records, polls) for module in (base, workspace_stream))
+            for at, (count, _) in enumerate(polls):
+                if old[at] == new[at]:
+                    if old[at]["lines"] == count:
+                        kept += 1
+                        continue
+                    break
+                if (old[at]["lines"], old[at]["text"]) != (count, "".join(chunks[:count])):
+                    break  # wrong from here on
+                # The bytes cannot tell the two files apart, and more whole records is the likelier one.
+                self.assertTrue(has_twin(records, polls[:at + 1]), (case, polls[:at + 1]))
+                twins += 1
+                break
+            text = "".join(chunks)
+            was, now = (got[-1]["lines"] == len(chunks) and got[-1]["text"] == text for got in (old, new))
+            self.assertTrue(now or not was or has_twin(records, polls), (case, polls))
+            finals += was
+            better += now and not was
+        self.assertGreater(kept, 10000)
+        self.assertGreater(finals, 300)
+        self.assertGreater(better, 3500)
+        self.assertLess(twins, 25)
 
     def test_new_records_and_an_unterminated_last_one_at_completion(self) -> None:
         for record in self.records():

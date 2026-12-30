@@ -126,38 +126,10 @@ class EnvRefused(Exception):
 # engine-neutral names PRODUCT.md 43c17cf0 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
 # XDG_RUNTIME_DIR. 32 names.
 BASE_NAMES = (
-    "PATH",
-    "HOME",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "REQUESTS_CA_BUNDLE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "SHELL",
-    "TZ",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "USERPROFILE",
-    "XDG_RUNTIME_DIR",
+    "PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+    "TMPDIR", "TMP", "TEMP", "SHELL", "TZ", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "SYSTEMROOT", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "XDG_RUNTIME_DIR",
 )
 # Windows parent names ``build_child_env`` copies when ``os.name == "nt"``. Spellings are the
 # canonical ones written into the child; a parent key matches case-insensitively.
@@ -706,6 +678,28 @@ def _nt_refuse_ambiguous(mapping: Mapping) -> None:
         raise EnvRefused(dupes[0], "env_name_ambiguous")
 
 
+def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``os.environ`` under the names this process was started with, ASCII letters uppercased.
+
+    CPython makes ``os.environ`` from ``nt.environ`` with ``str.upper``, which turns U+017F, U+00DF and U+FB06 into
+    ASCII letters; ``nt.environ`` keeps the names. ``os.environ`` still decides what was changed or removed since.
+    A plain mapping in the place of ``os.environ``, or a host without ``nt`` (a simulated one), is copied as it is.
+    """
+
+    held, nt = dict(environ), os.sys.modules.get("nt")
+    if nt is None or not isinstance(environ, os._Environ):
+        return held
+    out: dict[str, str] = {}
+    started: set[tuple[str, str]] = set()
+    for name, value in nt.environ.items():
+        seen, fold = name.upper(), name.translate(_NT_UPPER)
+        started.add((seen, value))
+        if seen in held and (fold not in out or held[seen] == value):  # two ASCII spellings: the one os.environ kept
+            out[fold] = value
+    out.update(item for item in held.items() if item not in started)  # set through os.environ since the start
+    return out
+
+
 def _build_nt_child_env(
     engine: str,
     *,
@@ -733,7 +727,7 @@ def _build_nt_child_env(
     route_env = _route_env(profile, auth_mode, route)  # refuses before anything is read from the parent
     if not _nt_home_ok(home):
         raise EnvRefused("HOME", "home_unsafe")
-    source = dict(os.environ if parent is None else parent)
+    source = _nt_live_environ(os.environ) if parent is None else dict(parent)
     _nt_refuse_ambiguous(source)
     inherited = {name.translate(_NT_UPPER): name for name in NT_INHERITED_NAMES}
     home_folds = {name.translate(_NT_UPPER) for name in NT_HOME_NAMES}

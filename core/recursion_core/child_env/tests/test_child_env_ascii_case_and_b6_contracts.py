@@ -3,17 +3,21 @@
 ``str.casefold`` maps U+017F to ``s``, U+212A to ``k`` and U+00DF to ``ss``, so a parent variable that Windows
 holds under another name was read as an allow-listed one. The Windows builder is called directly, so these run on
 every host. Every value is made up, and the guard in ``_NoLiveIo`` fails a test that opens a socket, looks up a
-name, spawns a process or starts a thread.
+name, spawns a process or starts a thread. ``NtLiveEnvironTests`` alone starts processes: a planted name has to be
+in the environment a process is started with, because CPython reads ``os.environ`` from it once.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
+import sys
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from recursion_core.cgroup_leaf import b6_evidence as b6
@@ -29,7 +33,7 @@ PUBLIC_IP = "93.184.216.34"
 CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
 
-def nt_env(parent: dict, overrides: dict | None = None, engine: str = "claude_code") -> policy.ValidatedEnv:
+def nt_env(parent: dict | None, overrides: dict | None = None, engine: str = "claude_code") -> policy.ValidatedEnv:
     return policy._build_nt_child_env(engine, home=HOME, auth_mode="subscription", route=None, parent=parent,
                                       overrides=overrides)
 
@@ -117,6 +121,58 @@ class NtAsciiCaseTests(_NoLiveIo):
         self.assertEqual("TEMP", self.refused("env_name_ambiguous", nt_env, {}, {"temp": "1", "Temp": "2"}).name)
         exc = self.refused("env_name_ambiguous", nt_env, {f"w{SHARP_S}x": "1", f"W{SHARP_S}X": "2"})
         self.assertEqual(f"W{SHARP_S}X", exc.name)
+
+
+class NtLiveEnvironTests(unittest.TestCase):
+    """``parent=None``: the builder reads the environment the process was started with."""
+
+    CORE = Path(policy.__file__).resolve().parents[2]
+    CHILD = ("import json, sys; sys.path.insert(0, sys.argv[1]); from recursion_core.child_env import policy; "
+             "env = policy._build_nt_child_env('claude_code', home=sys.argv[2], auth_mode='subscription', route=None, "
+             "parent=None, overrides=None); print(json.dumps([env.to_dict(), env.dropped]))")
+
+    def live(self, planted: dict) -> tuple[dict, list]:
+        """The (environment, dropped names) a process started with only ``planted`` builds from ``parent=None``."""
+        if "nt" not in sys.modules:  # bytes: a C locale could not encode the names
+            planted = {name.encode(): value.encode() for name, value in planted.items()}
+        proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", "-c", self.CHILD, str(self.CORE), HOME],
+                              env=planted, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+        self.assertEqual(0, proc.returncode, ascii(proc.stderr[-2000:]))
+        env, dropped = json.loads(proc.stdout)
+        return env, [name.translate(policy._NT_UPPER) for name in dropped]
+
+    def test_look_alikes_in_the_process_environment_are_never_inherited(self) -> None:
+        aliases = (f"Com{LONG_S}pec", f"PROCE{SHARP_S}OR_ARCHITECTURE", f"NUMBER_OF_PROCE{SHARP_S}ORS",
+                   f"Sy{ST_LIGATURE}emRoot")
+        for real in ({}, {"SYSTEMROOT": os.environ.get("SYSTEMROOT", "real"), "ComSpec": "real \U0001f600"}):
+            with self.subTest(real=sorted(real)):
+                env, dropped = self.live({**dict.fromkeys(aliases, "planted"), **real, "Temp": "t"})
+                self.assertNotIn("planted", env.values())
+                kept = {"SystemRoot", "ComSpec"} if real else set()
+                self.assertEqual({"TEMP", *policy.NT_HOME_NAMES, *kept}, set(env))
+                self.assertEqual((real.get("SYSTEMROOT"), real.get("ComSpec"), "t"),
+                                 (env.get("SystemRoot"), env.get("ComSpec"), env["TEMP"]))
+                for alias in aliases:
+                    self.assertIn(alias.translate(policy._NT_UPPER), dropped)
+
+    def test_started_names_replace_the_uppercased_ones(self) -> None:
+        started = {f"Com{LONG_S}pec": "planted", "SystemRoot": "real", f"Sy{ST_LIGATURE}emRoot": "planted",
+                   "PATH": "old", "Path": "new", "path": "older", "Temp": "t", "Removed": "x", f"{LONG_S}hell": "planted"}
+        # As CPython holds them: the last spelling won. Since then TMP and SHELL were set and REMOVED was removed.
+        held = {"COMSPEC": "planted", "SYSTEMROOT": "planted", "PATH": "new", "TEMP": "t", "TMP": "set", "SHELL": "set"}
+        environ = os._Environ(held, str.upper, str, str, str)
+        with mock.patch.dict(sys.modules, {"nt": types.SimpleNamespace(environ=started)}):
+            live = policy._nt_live_environ(environ)
+        self.assertEqual({f"COM{LONG_S}PEC": "planted", "SYSTEMROOT": "real", f"SY{ST_LIGATURE}EMROOT": "planted",
+                          "PATH": "new", "TEMP": "t", "TMP": "set", f"{LONG_S}HELL": "planted", "SHELL": "set"}, live)
+
+    def test_changes_made_through_os_environ_are_seen(self) -> None:
+        with mock.patch.dict(os.environ, {"TEMP": "patched", "UNLISTED": "a=b"}, clear=True):
+            env = nt_env(None)
+            self.assertEqual(("patched", ("UNLISTED",)), (env["TEMP"], env.dropped))
+        with mock.patch.object(os, "environ", {f"Com{LONG_S}pec": "planted", "temp": "t"}):
+            env = nt_env(None)
+            self.assertEqual(("t", (f"Com{LONG_S}pec",)), (env["TEMP"], env.dropped))
 
 
 class B6EvidenceTests(_NoLiveIo):

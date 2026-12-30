@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import unittest
 
 from recursion_core.approvals import model, principal_registry, record, soundgate, store
 from recursion_core.approvals.effect_card import _encode
+from recursion_core.approvals.queue import ApprovalQueue
 
 OWNER = {"kind": "owner", "id": "local"}
 ASKED, ENDS = "2026-01-01T00:00:00.000Z", "2026-01-01T00:05:00.000Z"
@@ -32,6 +34,10 @@ class EqualText(str):
 
     def __ne__(self, other):
         return False
+
+
+class Word(str):
+    """Text in every way but its type."""
 
 
 class EqualDict(dict):
@@ -142,7 +148,94 @@ class ModelBounds(Refusals):
                          {"code": "request_invalid", "detail": "state"})
 
 
+    def test_a_prompt_opens_only_with_plain_text(self) -> None:
+        held, whole = pending(), {"approval_id": "apr-1", "surface": "cli"}
+        for detail, params in (("surface", {**whole, "surface": Word("cli")}),
+                               ("approval_id", {**whole, "approval_id": Word("apr-1")}),
+                               ("params", {"approval_id": "apr-1", Word("surface"): "cli"}),
+                               ("surface", {"approval_id": "apr-1"}), ("command_id", None)):
+            with self.subTest(detail=detail, params=params):
+                after, said = model.open_prompt(held, OWNER, params, ASKED)
+                self.assertEqual(said, {"code": "request_invalid", "detail": detail})
+                self.assertEqual(after, held)
+        after, said = model.open_prompt(held, OWNER, whole, ASKED)
+        self.assertEqual(said["code"], "ok")
+        self.assertIsNone(record.shape_problem(after))
+
+    def test_a_transition_takes_only_an_approver_in_plain_text(self) -> None:
+        held = opened()
+        for principal in ({"kind": Word("owner"), "id": "local"}, {"kind": "owner", "id": Word("local")},
+                          {Word("kind"): "owner", "id": "local"}):
+            with self.subTest(principal=principal, names=[type(name).__name__ for name in principal]):
+                refusal = {"code": "scope_refused", "detail": "approve"}
+                self.assertEqual(model.principal_refusal(principal), refusal)
+                opening = {"approval_id": "apr-1", "surface": "page"}
+                self.assertEqual(model.open_prompt(held, principal, opening, ASKED), (held, refusal))
+                answering = {**opening, "surface": "cli", "expected_revision": 1, "digest": held["digest"],
+                             "answer": "approve"}
+                self.assertEqual(model.answer_prompt(held, principal, answering, ASKED), (held, refusal))
+
+
+class QueueBounds(Refusals):
+    """The queue's own path, which no dispatcher checked first, refuses what params_refusal refuses."""
+
+    def setUp(self) -> None:
+        self.tx = Ledger(self)
+        self.queue = ApprovalQueue(clock=lambda: ASKED_MS / 1000)
+        self.after: list = []
+
+    def text(self) -> str:
+        return self.tx.execute("SELECT record FROM approvals_records")[0][0]
+
+    def spoofs(self, whole: dict):
+        """Each field in turn as a subclass of str: its name, and its value where that is text."""
+        for name, value in whole.items():
+            rest = {key: held for key, held in whole.items() if key != name}
+            yield {**rest, Word(name): value}
+            if type(value) is str:
+                yield {**rest, name: Word(value)}
+
+    def agrees(self, method: str, whole: dict, call) -> None:
+        before = self.text()
+        for params in self.spoofs(whole):
+            refusal = model.params_refusal(method, {"command_id": "command-1", **params})
+            with self.subTest(refusal=refusal):
+                self.assertEqual(refusal["code"], "request_invalid")
+                self.assertEqual(call(params), refusal)
+                self.assertEqual((self.text(), len(self.tx.events), self.after), (before, 1, []))
+
+    def test_open_in_refuses_what_the_method_refuses(self) -> None:
+        store.insert(self.tx, pending(), binding())
+        whole = {"approval_id": "apr-1", "surface": "cli"}
+        self.agrees("approval.open", whole, lambda params: self.queue.open_in(self.tx, OWNER, params))
+        self.assertEqual(self.queue.open_in(self.tx, OWNER, whole)["code"], "ok")
+        self.assertEqual(len(store.load(self.tx, "apr-1")["opened_by"]), 1)
+
+    def test_answer_in_refuses_what_the_method_refuses(self) -> None:
+        held = opened()
+        store.insert(self.tx, held, binding())
+        whole = {"approval_id": "apr-1", "surface": "cli", "expected_revision": 1, "digest": held["digest"],
+                 "answer": "approve"}
+
+        def call(params):
+            return self.queue.answer_in(self.tx, OWNER, params, self.after.append)
+
+        self.agrees("approval.answer", whole, call)
+        self.assertEqual(call(whole)["code"], "ok")
+        self.assertEqual((store.load(self.tx, "apr-1")["state"], len(self.after)), ("approved", 1))
+
+
 class RecordBounds(Refusals):
+    def test_a_member_name_that_is_not_plain_text_leaves_the_shape(self) -> None:
+        def renamed(value: dict, name: str) -> dict:
+            return {Word(key) if key == name else key: item for key, item in value.items()}
+
+        held = approved()
+        self.assertEqual(record.shape_problem(renamed(held, "state")), "fields")
+        self.assertEqual(record.shape_problem({**held, "answered_by": renamed(OWNER, "kind")}), "answered_by")
+        self.assertEqual(record.effect_problem("engine_tool", renamed(EFFECT, "tool")), "effect")
+        self.assertEqual(record.binding_problem(renamed(binding(), "engine")), "fields")
+
     def test_a_word_that_only_compares_equal_leaves_the_shape(self) -> None:
         held = approved()
         self.assertIsNone(record.shape_problem(held))
@@ -220,6 +313,15 @@ class StoreBounds(Refusals):
         self.assertEqual([item["approval_id"] for item in summaries], ["apr-1"])
         self.assertEqual(store.load(self.tx, "apr-1"), self.held)
 
+    def test_a_record_is_held_to_its_rows_key_and_not_to_what_the_caller_passed(self) -> None:
+        store.insert(self.tx, pending("apr-2"), None)
+        self.rewrite(json.dumps(self.held), "apr-2")
+        for approval_id in ("apr-2", EqualText("apr-2"), EqualText("apr-1"), Word("apr-1"), b"apr-1"):
+            with self.subTest(kind=type(approval_id).__name__, text=str(approval_id)):
+                self.refused("record_invalid", store.load, self.tx, approval_id)
+        self.assertEqual(store.load(self.tx, "apr-1"), self.held)
+        self.assertIsNone(store.load(self.tx, "apr-3"))
+
     def test_a_damaged_binding_is_no_binding(self) -> None:
         for name, text in (("deep", "[" * DEEP), ("list", "[]"), ("text", '"x"')):
             with self.subTest(name):
@@ -237,6 +339,32 @@ class StoreBounds(Refusals):
                 self.assertIs(store.vetoed(self.tx, digest), True)
         self.rewrite('{"digest":"' + "0" * 64 + '","nested":' + named + "}}")
         self.assertIs(store.vetoed(self.tx, digest), False)  # an intact refusal of another effect
+
+    def test_a_digest_that_is_not_whole_never_clears_the_one_nested_under_it(self) -> None:
+        digest = self.held["digest"]
+        for name, own in (("empty", ""), ("cut short", digest[:-1]), ("cut to one", digest[:1]),
+                          ("too long", digest + "0"), ("line end", "0" * 64 + "\n"), ("not hex", "g" * 64),
+                          ("upper case", "A" * 64)):
+            with self.subTest(name):
+                self.rewrite(json.dumps({"digest": own, "record": {"digest": digest}}, separators=(",", ":")),
+                             source="plugin_effect", state="vetoed")
+                self.assertIs(store.vetoed(self.tx, digest), True)
+        self.rewrite(json.dumps({"digest": "0" * 64, "record": {"digest": digest}}, separators=(",", ":")))
+        self.assertIs(store.vetoed(self.tx, digest), False)  # an intact refusal of another effect
+
+    def test_a_veto_is_found_whatever_the_spacing_of_its_text(self) -> None:
+        digest = self.held["digest"]
+        for name, text in (("after the colon", '{"digest": "%s"}'), ("around the colon", '{"digest" : "%s"}'),
+                           ("line and tab", '{"digest":\n\t"%s"}'),
+                           ("nested", '{"digest": "", "record": {"digest": "%s"}}'),
+                           ("damaged", '{"digest": "%s", "x":'), ("past a NUL", '\x00{"digest":"%s"}')):
+            for state in ("vetoed", "denied"):
+                with self.subTest(name, state=state):
+                    self.rewrite(text % digest, source="plugin_effect", state=state)
+                    self.assertIs(store.vetoed(self.tx, digest), True)
+                    self.assertIs(store.vetoed(self.tx, "0" * 64), False)
+        self.rewrite('{"digest": "%s", "record": {"digest": "%s"}}' % ("0" * 64, digest))
+        self.assertIs(store.vetoed(self.tx, digest), False)
 
 
 class RegistryBounds(unittest.TestCase):
@@ -274,7 +402,7 @@ class SoundgateBounds(unittest.TestCase):
                 policy.with_mode(principal, soundgate.BarrierMode.PER_CALL)
 
     def test_retire_takes_any_number_as_its_longest_wait(self) -> None:
-        for timeout in (INF, NAN, HUGE):
+        for timeout in (INF, HUGE, -INF, -1, 0.0):
             with self.subTest(timeout=str(timeout)[:8]):
                 taken: list = []
                 barrier = soundgate.SoundgateBarrier(soundgate.PrincipalKind.LOCAL_INTERACTIVE, taken.append)
@@ -283,6 +411,45 @@ class SoundgateBounds(unittest.TestCase):
                 self.assertIs(barrier.snapshot().retired, True)
                 barrier.retire(10)  # the audit thread ends whichever wait came first
                 self.assertEqual(len(taken), 1)
+
+    def test_a_wait_that_is_no_number_is_refused_before_anything_is_changed(self) -> None:
+        class Seconds(float):
+            """A number in every way but its type."""
+
+        entered, go, taken, said = threading.Event(), threading.Event(), [], []
+
+        def sink(item) -> None:
+            entered.set()
+            go.wait(60)
+            taken.append(item)
+
+        barrier = soundgate.SoundgateBarrier(soundgate.PrincipalKind.LOCAL_INTERACTIVE, sink,
+                                             soundgate.SoundgatePolicy(audit_timeout_s=soundgate.MAX_AUDIT_TIMEOUT_S))
+        self.addCleanup(barrier.retire, 10)
+        self.addCleanup(go.set)  # runs first: the audit thread is let go before the barrier is retired
+        caller = threading.Thread(target=lambda: said.append(
+            barrier.evaluate(soundgate.EffectClass.WORKSPACE_WRITE, approved=True)), daemon=True)
+        caller.start()
+        self.assertTrue(entered.wait(30))  # the sink holds the caller's record, so the caller is waiting on it
+        (waiting,) = barrier._waiting
+        before = barrier.snapshot()
+        for timeout, refusal in (("1", TypeError), (True, TypeError), (object(), TypeError), (Seconds(1), TypeError),
+                                 (NAN, ValueError)):
+            with self.subTest(kind=type(timeout).__name__):
+                with self.assertRaises(refusal):
+                    barrier.retire(timeout)
+                self.assertEqual(barrier.snapshot(), before)
+                self.assertIs(waiting.done.is_set(), False)
+                self.assertIsNone(waiting.override)
+                self.assertTrue(barrier._queue.empty())
+        go.set()
+        caller.join(30)
+        self.assertEqual([(item.verdict, item.reason) for item in said],
+                         [(soundgate.Verdict.ALLOW, soundgate.Reason.APPROVED)])
+        barrier.retire(10)
+        self.assertEqual([item.kind for item in taken], ["decision"])
+        with self.assertRaises(TypeError):
+            barrier.retire("1")  # a barrier that has retired refuses it too
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ import weakref
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
-from recursion_core.approvals.model import ApprovalRefused, restored
+from recursion_core.approvals.model import _DIGEST, ApprovalRefused, restored
 from recursion_core.approvals.record import milliseconds, shape_problem, summary_of
 
 log = lazy_logger(__name__)
@@ -108,13 +108,17 @@ def insert(tx, record: dict, binding: dict | None) -> None:
 def load(tx, approval_id: str):
     """The record as the core holds it (``restored``), or ``None`` when there is no such row. A row that is
     there but is not a JSON object of approval.v1's shape, or holds another approval's record, is
-    ``record_invalid``: it is not an unknown approval, and nothing (the deadline worker included) reads its members."""
-    rows = tx.execute("SELECT record FROM approvals_records WHERE approval_id = ?", (approval_id,))
+    ``record_invalid``: it is not an unknown approval, and nothing (the deadline worker included) reads its members.
+    So is an id that is not plain text: the record is held to the row's own key, never to what the caller passed."""
+    if type(approval_id) is not str:
+        raise ApprovalRefused("record_invalid")
+    rows = tx.execute("SELECT approval_id, record FROM approvals_records WHERE approval_id = ?", (approval_id,))
     if not rows:
         return None
     try:
-        held = json.loads(rows[0][0])
-        if shape_problem(held) is None and held["approval_id"] == approval_id:
+        key, text = rows[0]
+        held = json.loads(text)
+        if shape_problem(held) is None and held["approval_id"] == key:
             return restored(held)
     except (ValueError, TypeError, RecursionError):  # nested too deep to read or to copy is damage too
         pass
@@ -159,17 +163,20 @@ def save(tx, record: dict, *, answered: bool = False) -> None:
 
 def vetoed(tx, digest: str) -> bool:
     """Whether the store holds a refused plugin approval for this digest: vetoed through a gate on the store, or
-    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction."""
+    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction.
+
+    Every refused row whose text holds the digest anywhere is read (``instr``: whatever the spacing around it, and
+    past a NUL byte, where LIKE stops). Only a row whose own digest is whole and another one is no veto of this."""
     found = tx.execute("SELECT record FROM approvals_records WHERE source = 'plugin_effect' "
-                       "AND state IN ('vetoed', 'denied') AND record LIKE ?", ('%"digest":"' + digest + '"%',))
+                       "AND state IN ('vetoed', 'denied') AND instr(record, ?) > 0", (digest,))
     for (text,) in found:
         try:
             held = json.loads(text)
         except (ValueError, TypeError, RecursionError):
             return True  # the row's state says refused and its text names the digest: damage never lifts a veto
         named = held.get("digest") if type(held) is dict else None
-        if type(named) is not str or named == digest:  # a record with no digest of its own is damage as well
-            return True
+        if type(named) is not str or not _DIGEST.fullmatch(named) or named == digest:
+            return True  # a record whose own digest is missing, empty or cut short is damage as well
     return False
 
 

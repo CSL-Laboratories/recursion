@@ -73,6 +73,12 @@ def _one_of(value, words: tuple) -> bool:
     return type(value) is str and value in words
 
 
+def _members(value, names) -> bool:
+    """An object with exactly these members, each name plain text: one that only compares equal is not one of them."""
+    return (type(value) is dict and len(value) == len(names)
+            and all(type(name) is str and name in names for name in value))
+
+
 def _no_line_break(value) -> bool:
     return type(value) is str and "\r" not in value and "\n" not in value
 
@@ -95,7 +101,7 @@ def _revision(value) -> bool:
 
 
 def _approver_problem(value, where: str):
-    if type(value) is not dict or set(value) != {"kind", "id"}:
+    if not _members(value, {"kind", "id"}):
         return where
     if not _one_of(value["kind"], APPROVER_KINDS):
         return where + ".kind"
@@ -111,7 +117,7 @@ def approver_problem(value: object):
 
 
 def _engine_effect_problem(effect):
-    if type(effect) is not dict or set(effect) != {"kind", "engine", "session_id", "run_id", "tool", "cwd", "input"}:
+    if not _members(effect, {"kind", "engine", "session_id", "run_id", "tool", "cwd", "input"}):
         return "effect"
     if not _one_of(effect["kind"], ("engine_tool",)):
         return "effect.kind"
@@ -132,7 +138,7 @@ def _engine_effect_problem(effect):
 
 def _plugin_effect_problem(effect):
     fields = {"schema", "kind", "plugin_id", "run_id", "connection", "scope", "currency", "amount_minor", "payload"}
-    if type(effect) is not dict or set(effect) != fields:
+    if not _members(effect, fields):
         return "effect"
     if not _one_of(effect["schema"], ("csl-effect/vNext",)):
         return "effect.schema"
@@ -144,7 +150,7 @@ def _plugin_effect_problem(effect):
         if type(effect[name]) is not str or not effect[name]:
             return "effect." + name
     scope = effect["scope"]
-    if type(scope) is not dict or set(scope) != {"account", "venue", "contract_family", "adapter", "environment"}:
+    if not _members(scope, {"account", "venue", "contract_family", "adapter", "environment"}):
         return "effect.scope"
     for name, value in scope.items():
         if type(value) is not str or not value:
@@ -174,7 +180,7 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
         return where
     for number, item in enumerate(items):
         at = "%s[%d]" % (where, number)
-        if type(item) is not dict or set(item) != set(fields):
+        if not _members(item, fields):
             return at
         if not _one_of(item["trust"], _TRUST):
             return at + ".trust"
@@ -190,7 +196,7 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
 
 def shape_problem(record: object):
     """The first place ``record`` leaves ``approval.v1``'s shape, or ``None`` when it fits."""
-    if type(record) is not dict or set(record) != _RECORD_FIELD_SET:
+    if not _members(record, _RECORD_FIELD_SET):
         return "fields"
     if not _id(record["approval_id"], _APPROVAL_ID):
         return "approval_id"
@@ -223,7 +229,7 @@ def shape_problem(record: object):
         return "opened_by"
     for number, item in enumerate(opened):
         at = "opened_by[%d]" % number
-        if type(item) is not dict or set(item) != {"principal", "surface", "revision", "at"}:
+        if not _members(item, {"principal", "surface", "revision", "at"}):
             return at
         problem = _approver_problem(item["principal"], at + ".principal")
         if problem:
@@ -278,7 +284,7 @@ def summary_of(record: dict) -> dict:
 
 
 def summary_problem(summary: object):
-    if type(summary) is not dict or set(summary) != set(SUMMARY_FIELDS):
+    if not _members(summary, SUMMARY_FIELDS):
         return "fields"
     probe = dict.fromkeys(RECORD_FIELDS)
     probe.update(summary)
@@ -296,7 +302,7 @@ def summary_problem(summary: object):
 
 def binding_problem(binding: object):
     """The first place a private binding leaves ``approval.v1#/$defs/binding``, or ``None``."""
-    if type(binding) is not dict or set(binding) != {"approval_id", "run_id", "engine", "engine_request_id", "bound_at"}:
+    if not _members(binding, {"approval_id", "run_id", "engine", "engine_request_id", "bound_at"}):
         return "fields"
     if not _id(binding["approval_id"], _APPROVAL_ID):
         return "approval_id"

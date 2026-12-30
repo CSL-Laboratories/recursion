@@ -104,7 +104,20 @@ def command_id_refusal(params: object):
 def params_refusal(method: str, params: object):
     """``request_invalid`` naming the first field that is not whole, or the first member the method does not
     take; ``None`` when the request is whole. Ids and digests are held to their published grammars."""
-    for field in _NEEDS[method]:
+    return _fields_refusal(_NEEDS[method], params)
+
+
+def _direct_refusal(method: str, principal: object, params: object):
+    """What the dispatcher refuses before a transition, for a caller that comes to the transition directly: the same
+    principal and the same fields. Only the command id, which is the dispatcher's receipt, may be left out."""
+    needs = _NEEDS[method]
+    if type(params) is dict and "command_id" not in params:
+        needs = tuple(field for field in needs if field != "command_id")
+    return principal_refusal(principal) or _fields_refusal(needs, params)
+
+
+def _fields_refusal(needs: tuple, params: object):
+    for field in needs:
         value = params.get(field) if type(params) is dict else None
         whole = (type(value) is int and value >= 1) if field == "expected_revision" else (type(value) is str and bool(value))
         if not whole or (field == "answer" and value not in ("approve", "deny")) \
@@ -116,7 +129,7 @@ def params_refusal(method: str, params: object):
     if any(type(field) is not str for field in params):
         return {"code": "request_invalid", "detail": "params"}
     for field in sorted(params):
-        if field not in _NEEDS[method]:
+        if field not in needs:
             return {"code": "request_invalid", "detail": field}
     return None
 
@@ -150,8 +163,12 @@ def _opened(record: dict, principal: dict, surface: str) -> bool:
 
 
 def open_prompt(record: dict, principal: dict, params: dict, at: str) -> tuple:
-    """approval.open: record that this principal saw the current revision on this surface."""
+    """approval.open: record that this principal saw the current revision on this surface. A principal or a field
+    that is not whole is refused before anything is recorded, so an ``ok`` record always keeps its shape."""
     _at(at)
+    refused = _direct_refusal("approval.open", principal, params)
+    if refused is not None:
+        return restored(record), refused
     _require_shape(record)
     record = restored(record)
     if params.get("approval_id") != record["approval_id"]:
@@ -178,10 +195,9 @@ def answer_prompt(record: dict, principal: dict, params: dict, at: str) -> tuple
     _at(at)
     # A field that only compares equal to the right one (``True`` for revision 1, a ``str`` subclass for the digest)
     # is not whole, and a word that is neither answer is not a denial. The queue's own path comes here directly.
-    for field, kind in (("surface", str), ("expected_revision", int), ("digest", str), ("answer", str)):
-        value = params.get(field)
-        if type(value) is not kind or (field == "answer" and value not in ("approve", "deny")):
-            return restored(record), {"code": "request_invalid", "detail": field}
+    refused = _direct_refusal("approval.answer", principal, params)
+    if refused is not None:
+        return restored(record), refused
     _require_shape(record)
     record = restored(record)
     if params.get("approval_id") != record["approval_id"]:

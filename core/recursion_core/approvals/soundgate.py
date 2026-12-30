@@ -495,7 +495,15 @@ class SoundgateBarrier:
         """Deny every later effect and let the audit thread finish what it holds. Never blocks past ``timeout``.
 
         Every effect or release still waiting on the sink is named in an override queued ahead of the end marker,
-        and its caller is woken and denied. A second call adds nothing."""
+        and its caller is woken and denied. A second call adds nothing. ``timeout`` is ``None`` or a plain int or
+        float (zero or less waits for nothing, and a wait past what the platform can time is the longest it can);
+        anything else is a ``TypeError``, and a NaN a ``ValueError``, before anything is changed."""
+        if timeout is not None:
+            if type(timeout) is not int and type(timeout) is not float:
+                raise TypeError("timeout: None or a number of seconds")
+            if timeout != timeout:
+                raise ValueError("timeout: a NaN is no number of seconds")
+            timeout = min(max(0.0, timeout), threading.TIMEOUT_MAX)
         waiting: tuple = ()
         with self._lock:
             if not self._retired:
@@ -507,5 +515,4 @@ class SoundgateBarrier:
         for ticket in waiting:
             ticket.done.set()
         if timeout is not None and threading.get_ident() != self._worker.ident:
-            # A NaN waits for nothing, and a wait past what the platform can time is the longest it can.
-            self._worker.join(min(max(0.0, timeout), threading.TIMEOUT_MAX))
+            self._worker.join(timeout)

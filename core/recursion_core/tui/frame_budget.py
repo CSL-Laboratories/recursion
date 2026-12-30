@@ -99,7 +99,9 @@ class FrameScheduler:
     """Fixed-priority FIFO lanes with a per-frame op budget, a stop epoch fence and frame counters.
 
     ``offer`` and ``note_token`` may be called from any thread; ``run_frame`` runs on the presenting thread.
-    The work callables run outside the scheduler's lock, so one may offer more work."""
+    The work callables run outside the scheduler's lock, so one may offer more work; ``run_frame`` called while
+    a frame is under way (from a callable, say) does nothing. What the scheduler lets go of, it lets go outside
+    its lock too: the last reference to a key or a callable may run a finalizer that calls back in here."""
 
     def __init__(self, period_ns: int = SLOT_NS_120HZ, cost_ns_per_op: int | None = None,
                  clock: Callable[[], int] | None = None, *, budget_ops: int | None = None,
@@ -128,6 +130,7 @@ class FrameScheduler:
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._running: tuple[int, int] | None = None  # epoch and presenting thread
+        self._in_frame = False  # one frame at a time: its budget and its counts are the scheduler's own
         self._lanes: dict[str, collections.deque[Work]] = {name: collections.deque() for name in LANES}
         self._epochs = 1  # the last epoch opened
         self.active: int | None = 1  # the epoch offers join; None while stopped
@@ -216,22 +219,21 @@ class FrameScheduler:
     def stop(self) -> int | None:
         """Retire the active epoch for good; its queued work is dropped. Returns the epoch retired."""
 
+        discarded: list[collections.deque[Work]] = []  # let go of below, outside the lock
         with self._idle:
             stopped = self.active
-            if stopped is None:
-                self._wait_idle()
-                return None
-            self._retired_up_to = stopped
-            for lane in self._lanes.values():
-                kept = [w for w in lane if w.epoch != stopped]
-                self.dropped += len(lane) - len(kept)
-                lane.clear()
-                lane.extend(kept)
-            self.active = None
-            self._patch_pending = False
-            self._force_full = True
+            if stopped is not None:
+                self._retired_up_to = stopped
+                for name, lane in self._lanes.items():
+                    discarded.append(lane)
+                    self._lanes[name] = collections.deque(w for w in lane if w.epoch != stopped)
+                    self.dropped += len(lane) - len(self._lanes[name])
+                self.active = None
+                self._patch_pending = False
+                self._force_full = True
             self._wait_idle()
-            return stopped
+        discarded.clear()
+        return stopped
 
     def _wait_idle(self) -> None:
         # A callback may stop itself; it is already executing and cannot wait for itself.
@@ -272,8 +274,9 @@ class FrameScheduler:
         with self._lock:
             return sum(len(lane) for lane in self._lanes.values())
 
-    def _next(self) -> Work | None:
-        """The head of the first lane that has work, in ``LANES`` order. Called under the lock."""
+    def _next(self, stale: list[Work]) -> Work | None:
+        """The head of the first lane that has work, in ``LANES`` order. Called under the lock; what it drops goes
+        to ``stale``, for the caller to let go of outside the lock."""
 
         for name in LANES:
             lane = self._lanes[name]
@@ -283,6 +286,7 @@ class FrameScheduler:
                 work = lane.popleft()
                 if work.epoch <= self._retired_up_to:  # stopped while queued
                     self.dropped += 1
+                    stale.append(work)
                     continue
                 return work
         return None
@@ -291,8 +295,23 @@ class FrameScheduler:
         """Run one frame's work in the current slot; returns the ops spent.
 
         A clock that steps back by one slot (jitter at a boundary) stays in the slot it left, with what that
-        slot has spent. One that steps back further opens a new slot, or nothing would run until it caught up."""
+        slot has spent. One that steps back further opens a new slot, or nothing would run until it caught up.
 
+        A call made while a frame is under way runs nothing, counts nothing and returns 0: the work it would have
+        run is served by the frame under way, from that frame's budget, or by the next one."""
+
+        mine = False
+        try:
+            with self._lock:
+                if self._in_frame:
+                    return 0
+                mine = self._in_frame = True
+            return self._frame()
+        finally:
+            if mine:
+                self._in_frame = False
+
+    def _frame(self) -> int:
         slot, last = self._now() // self.period_ns, self._last_slot
         if last is not None and slot == last - 1:
             slot = last  # its deadline too, not that of the slot the clock slipped back to
@@ -304,10 +323,13 @@ class FrameScheduler:
         deadline = (slot + 1) * self.period_ns
         spent = 0
         self._frame_patch_count = 0
+        stale: list[Work] = []
         try:
             while True:
+                work = None  # the piece served before this one goes here, not under the lock
                 with self._lock:
-                    work = self._next()
+                    work = self._next(stale)
+                stale.clear()
                 if work is None:
                     break
                 remaining = work.total - work.offset

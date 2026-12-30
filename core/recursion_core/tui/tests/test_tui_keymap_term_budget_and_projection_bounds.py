@@ -670,7 +670,7 @@ class RepeatedInterrupts(unittest.TestCase):
 
     def test_teardown_runs_even_when_no_thread_can_start(self) -> None:
         ran = []
-        with mock.patch.object(term._thread, "start_new_thread", side_effect=RuntimeError("no thread")):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
             term._uninterrupted(lambda: ran.append(True))()
         self.assertEqual(ran, [True])
 

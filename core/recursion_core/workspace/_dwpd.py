@@ -23,6 +23,7 @@ import json
 import math
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -47,6 +48,7 @@ DWPD_SIDECAR_SUFFIX = ".dwpd.json"
 _WAL_MAGIC_LE = 0x377F0682
 _WAL_MAGIC_BE = 0x377F0683
 _WAL_FORMAT_VERSION = 3007000
+_WAL_RESUME_MAX_BYTES = 16 * 1024 * 1024
 
 
 class WalState(NamedTuple):
@@ -182,8 +184,7 @@ def physical_write_delta(before: dict[str, int], after: dict[str, int]) -> int:
 def wal_checksum(data: bytes | memoryview, s0: int, s1: int, *, big_endian: bool) -> tuple[int, int]:
     """Official SQLite WAL running checksum over 8-byte aligned data."""
     fmt = ">2I" if big_endian else "<2I"
-    for offset in range(0, len(data), 8):
-        x0, x1 = struct.unpack_from(fmt, data, offset)
+    for x0, x1 in struct.iter_unpack(fmt, data):
         s0 = (s0 + x0 + s1) & 0xFFFFFFFF
         s1 = (s1 + x1 + s0) & 0xFFFFFFFF
     return s0, s1
@@ -203,14 +204,46 @@ def _read_shm_backfill(turnlog_path: str | Path, wal_salt_bytes: bytes, max_fram
     return min(max(0, int(struct.unpack_from("=I", shm, 96)[0])), max_frames)
 
 
+class _WalResume(NamedTuple):
+    """WAL bytes verified through a commit frame, and all that was parsed from them."""
+
+    prefix: bytes
+    committed: tuple[int, ...]
+    cksums: tuple[tuple[int, int], ...]
+    frame_hashes: tuple[tuple[int, str], ...]
+    mx_page: int
+
+
+_wal_resume: dict[str, _WalResume] = {}
+_wal_resume_lock = threading.Lock()
+
+
+def _remember_wal(wal_path: str, resume: _WalResume | None) -> None:
+    """Replace the resume point of ``wal_path``, dropping the oldest ones beyond the total byte cap."""
+    with _wal_resume_lock:
+        _wal_resume.pop(wal_path, None)
+        if resume is None or len(resume.prefix) > _WAL_RESUME_MAX_BYTES:
+            return
+        _wal_resume[wal_path] = resume
+        total = sum(len(kept.prefix) for kept in _wal_resume.values())
+        while total > _WAL_RESUME_MAX_BYTES:
+            total -= len(_wal_resume.pop(next(iter(_wal_resume))).prefix)
+
+
 def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[int, int], ...] = ()) -> WalState:
-    """Parse ``-wal`` (with full header + cumulative frame checksums) and ``-shm`` ``nBackfill``."""
+    """Parse ``-wal`` (with full header + cumulative frame checksums) and ``-shm`` ``nBackfill``.
+
+    Parsing resumes after the last commit frame seen before, but only when the file still starts with exactly
+    the bytes verified then. That one comparison covers replacement, truncation, a new generation and any
+    in-place rewrite (file identity, size and mtime do not), so the result always equals a full parse.
+    """
     wal_path = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
     try:
         raw = Path(wal_path).read_bytes()
     except OSError:
-        return WalState()
+        raw = b""
     if len(raw) < 32:
+        _remember_wal(wal_path, None)
         return WalState()
     magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_c0, hdr_c1 = struct.unpack_from(">8I", raw, 0)
     if (magic not in (_WAL_MAGIC_LE, _WAL_MAGIC_BE) or fmt_ver != _WAL_FORMAT_VERSION
@@ -226,7 +259,16 @@ def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[in
     committed: list[int] = []
     pending: list[int] = []
     valid_cksums: list[tuple[int, int]] = []
+    frame_hashes: list[tuple[int, str]] = []
     mx_page = 0
+    resume = _wal_resume.get(wal_path)
+    if resume is not None and raw.startswith(resume.prefix):
+        offset, mx_page = len(resume.prefix), resume.mx_page
+        committed.extend(resume.committed)
+        valid_cksums.extend(resume.cksums)
+        frame_hashes.extend(resume.frame_hashes)
+        s0, s1 = valid_cksums[-1]
+    resumed_frames = len(committed)
     while offset + stride <= len(raw):
         pgno, db_size, f_salt1, f_salt2, fc0, fc1 = struct.unpack_from(">6I", raw, offset)
         if pgno < 1 or f_salt1 != salt1 or f_salt2 != salt2:
@@ -245,14 +287,18 @@ def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[in
     backfilled = _read_shm_backfill(turnlog_path, raw[16:24], len(committed))
     last_ck = valid_cksums[-1] if valid_cksums else (hdr_c0, hdr_c1)
     total_slots = (len(raw) - 32) // stride
-    frame_hashes: list[tuple[int, str]] = []
-    for idx in range(1, total_slots + 1):
+    for idx in range(resumed_frames + 1, total_slots + 1):
         off = 32 + (idx - 1) * stride
         _pg, _dbsz, f_s1, f_s2 = struct.unpack_from(">4I", raw, off)
         if f_s1 == salt1 and f_s2 == salt2:
             frame_hashes.append((idx, hashlib.sha256(mv[off:off + stride]).hexdigest()[:16]))
     cf_count = len(committed)
-    tail_hashes = tuple((idx, h) for idx, h in frame_hashes if idx > cf_count)
+    if cf_count == 0 or cf_count > resumed_frames:
+        _remember_wal(wal_path, _WalResume(
+            raw[:32 + cf_count * stride], tuple(committed), tuple(valid_cksums[:cf_count]),
+            tuple(frame_hashes[:cf_count]), mx_page,
+        ) if cf_count else None)
+    tail_hashes = tuple(frame_hashes[cf_count:])
     return WalState(
         salt1, salt2, page_size, tuple(committed), backfilled, tuple(sorted(mid_ckpt_charged)),
         len(valid_cksums), last_ck, mx_page, tuple(valid_cksums), tail_hashes, tuple(frame_hashes),

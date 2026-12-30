@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import threading
 from contextlib import ExitStack
@@ -41,6 +42,14 @@ class LpacRefused(RuntimeError):
     def __init__(self, code: str, detail: str = ""):
         self.code, self.detail = code, detail
         super().__init__(code, detail)
+
+
+def _finite_float(token: str) -> float:
+    """One number of a worker reply. ``json`` hands ``NaN`` to ``parse_constant``, but ``1e999`` to ``parse_float``."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise LpacRefused("E_LPAC_SLOT_QUARANTINED", "non-finite number in worker reply")
+    return value
 
 
 def _window_station_name(slot) -> str:
@@ -317,7 +326,7 @@ class Win32LpacBackendBase:
             reply = stream.readline(65537)
         if len(reply) > 65536 or not reply.endswith(b"\n"):
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
-        return json.loads(reply)
+        return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float)
 
     def terminate_process(self, slot):
         self._ok(self.k.TerminateProcess(self.c.c_void_p(slot.worker_handle), 1))

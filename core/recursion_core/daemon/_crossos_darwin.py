@@ -13,6 +13,8 @@ import sys
 import threading
 from typing import Any
 
+from ._crossos_linux import is_pid, parse_ascii_uint
+
 _WAITID_UNAVAILABLE = "unavailable"
 _WAITID_ECHILD = "echild"
 
@@ -128,7 +130,7 @@ def _darwin_lib() -> Any:
 
 def darwin_proc_bsdinfo(pid: int) -> _DarwinProcBsdInfo | None:
     """Query XNU ``proc_pidinfo(PROC_PIDTBSDINFO, arg=1)`` for live or zombie ``pid``."""
-    if type(pid) is not int or pid <= 0:
+    if not is_pid(pid):
         return None
     lib = _darwin_lib()
     if lib is None:
@@ -143,7 +145,7 @@ def darwin_proc_bsdinfo(pid: int) -> _DarwinProcBsdInfo | None:
 
 def darwin_waitid_exited_nowait(pid: int) -> bool | str:
     """Zero-reap zombie check on macOS via ``libSystem`` ``waitid(WNOWAIT)`` (rejecting ``CLD_STOPPED``)."""
-    if type(pid) is not int or pid <= 0:
+    if not is_pid(pid):
         return _WAITID_UNAVAILABLE
     lib = _darwin_lib()
     if lib is None:
@@ -185,12 +187,12 @@ def _darwin_ps_fallback(pid: int, *, zombie: bool) -> str | None:
         env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
         done = sub.run(
             ["/bin/ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
-            capture_output=True, text=True, timeout=2.0, env=env,
+            capture_output=True, text=True, errors="replace", timeout=2.0, env=env,
         )
         if done.returncode != 0 or not done.stdout.strip():
             return None
         parts = done.stdout.strip().split(None, 1)
-        if len(parts) != 2:
+        if len(parts) != 2 or not parts[1].isascii():  # Undecodable output is not an identity.
             return None
         is_z = parts[0].startswith("Z")
         return f"darwin:{parts[1].strip()}" if (is_z if zombie else not is_z) else None
@@ -200,7 +202,7 @@ def _darwin_ps_fallback(pid: int, *, zombie: bool) -> str | None:
 
 def darwin_read_create_time(pid: int, *, zombie: bool = False) -> str | None:
     """Return ``darwin:<sec>.<usec:06d>`` via XNU ``proc_pidinfo`` (zero subprocesses)."""
-    if type(pid) is not int or pid <= 0:
+    if not is_pid(pid):
         return None
     if _darwin_lib() is None:
         return _darwin_ps_fallback(pid, zombie=zombie)
@@ -224,11 +226,10 @@ def parse_darwin_create_time(create_time: str | None) -> tuple[int, int] | None:
     if "." not in body:
         return None
     sec_s, usec_s = body.split(".", 1)
-    try:
-        sec, usec = int(sec_s), int(usec_s)
-    except ValueError:
+    if len(usec_s) != 6:  # Written as ``%06d``: a shorter field would name another instant.
         return None
-    return (sec, usec) if (sec > 0 or usec > 0) and sec >= 0 and usec >= 0 else None
+    sec, usec = parse_ascii_uint(sec_s), parse_ascii_uint(usec_s)
+    return (sec, usec) if sec is not None and usec is not None and (sec or usec) else None
 
 
 def darwin_pgroup_has_verified_descendant(
@@ -236,7 +237,7 @@ def darwin_pgroup_has_verified_descendant(
     member_pids: list[tuple[int, str]] | tuple[tuple[int, str], ...] | None = None,
 ) -> bool:
     """Verify a live member of the original session, using persisted identities when leaderless."""
-    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+    if sys.platform != "darwin" or not is_pid(pgid):
         return False
     leader_start = parse_darwin_create_time(create_time)
     if leader_start is None:
@@ -302,7 +303,7 @@ def _session_matches(pid: int, pgid: int) -> bool:
 
 def darwin_pgroup_session_matches(pgid: int) -> bool | None:
     """Check the session of every visible live member, or return None if none are visible."""
-    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+    if sys.platform != "darwin" or not is_pid(pgid):
         return None
     lib = _darwin_lib()
     if lib is None:
@@ -317,7 +318,7 @@ def darwin_pgroup_session_matches(pgid: int) -> bool | None:
 
 def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = None) -> bool:
     """True ONLY when XNU proves ``pgid`` has same-UID ``SZOMB`` member(s) and zero live members."""
-    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+    if sys.platform != "darwin" or not is_pid(pgid):
         return False
     lib = _darwin_lib()
     if lib is None:

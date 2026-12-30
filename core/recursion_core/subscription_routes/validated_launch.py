@@ -59,7 +59,12 @@ def launch_env(
     in the parent process is not in ``child_env`` and is not read from ``os.environ``.
     """
 
-    checked = dict(child_env)
+    try:
+        checked = dict(child_env)
+    except (TypeError, ValueError):  # not a mapping
+        checked = None
+    if checked is None or not all(isinstance(name, str) for name in checked):
+        raise EnvRefused(None, "value_malformed")
     if not isinstance(credential_env, str) or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         raise EnvRefused(None, "route_key_malformed")
     credential = credential_env

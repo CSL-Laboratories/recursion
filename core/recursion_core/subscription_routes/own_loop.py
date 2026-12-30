@@ -96,14 +96,21 @@ def _proxy_value_refused(name: str, value: object) -> bool:
     return _unsafe_proxy(value, schemes) is not None
 
 
-def _project_child(parent: Mapping[str, str], blocked: Callable[[str], bool]) -> tuple[dict[str, str], tuple[str, ...]]:
-    """The parent names that may reach the child, and the names that were removed."""
+def _project_child(
+    engine: str, parent: Mapping[str, str], blocked: Callable[[str], bool],
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """The parent names that may reach the child, and the names that were removed. A name that is not text
+    refuses, and so does a value that is not text under a name the child would get."""
 
+    if not all(isinstance(name, str) for name in parent):
+        raise OwnLoopRouteRefused(engine, "parent_env_malformed")
     removed: list[str] = []
     child: dict[str, str] = {}
     for name, value in parent.items():
         if blocked(name) or name not in _CHILD_ALLOW or _ambient_secret(name) or _proxy_value_refused(name, value):
             removed.append(name)
+        elif not isinstance(value, str):
+            raise OwnLoopRouteRefused(engine, "parent_env_malformed", name)
         else:
             child[name] = value
     return child, tuple(removed)
@@ -199,7 +206,7 @@ def check_copilot_own_loop(
     strip = COPILOT_STRIP_ENV + _GH_FALLBACK_ENV
     # Any other provider credential (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) is not this run's either.
     # The allowlist then drops whatever the strip does not name (GH_PAT, AWS_*, GIT_CONFIG_*).
-    child, removed = _project_child(parent_env, lambda name: name in strip or _is_provider_credential(name))
+    child, removed = _project_child("copilot", parent_env, lambda name: name in strip or _is_provider_credential(name))
     return OwnLoopDecision("copilot", "copilot_cli_sign_in", MappingProxyType(child), removed, model=model)
 
 
@@ -272,10 +279,22 @@ def _adapters(value: object) -> tuple[str, ...]:
 
 HOST_USERS_UNKNOWN = ("host users unknown: interactive_users was not given, so other local users may be able "
                       "to reach the loopback proxy")
+HOST_USERS_MALFORMED = ("host users unknown: interactive_users is not a list of account names, so other local users "
+                        "may be able to reach the loopback proxy")
 
 
-def _other_users(current_user: str | None, interactive_users: Iterable[str]) -> tuple[str, ...]:
-    return tuple(sorted({u for u in interactive_users if u and u != current_user}))
+def _other_users(current_user: object, interactive_users: object) -> tuple[tuple[str, ...], bool]:
+    """The other accounts' names, and whether the whole list could be read. One text is not a list of names
+    (it would be read letter by letter), and an entry that is not text names no account. Never raises."""
+
+    if isinstance(interactive_users, (str, bytes, bytearray)):
+        return (), False
+    try:
+        users = list(interactive_users)
+    except Exception:  # not iterable, or an iterator that fails part way
+        return (), False
+    names = {user for user in users if isinstance(user, str) and user and user != current_user}
+    return tuple(sorted(names)), all(isinstance(user, str) for user in users)
 
 
 def nous_proxy_doctor(
@@ -291,7 +310,8 @@ def nous_proxy_doctor(
     being the one place that shows a path; on a refusal no path. "" when none was given.
     ``interactive_users`` is the
     caller's list of interactive accounts on this host; nothing is probed here. Without it the doctor
-    warns that the host's users are unknown rather than reporting a clean host.
+    warns that the host's users are unknown rather than reporting a clean host, and it warns the same way
+    when the value is one plain text, is not iterable or holds an entry that is not text.
     """
 
     warnings = _shared_host_warning(current_user, interactive_users)
@@ -309,10 +329,11 @@ def nous_proxy_doctor(
 def _shared_host_warning(current_user: str | None, interactive_users: Iterable[str] | None) -> tuple[str, ...]:
     if interactive_users is None:  # "not checked" must not read as "nobody else is here"
         return (HOST_USERS_UNKNOWN,)
-    others = _other_users(current_user, interactive_users)
+    others, readable = _other_users(current_user, interactive_users)
+    unknown = () if readable else (HOST_USERS_MALFORMED,)
     if not others:
-        return ()
-    return (f"other interactive users on this host can reach the loopback proxy: {', '.join(others)}",)
+        return unknown
+    return (f"other interactive users on this host can reach the loopback proxy: {', '.join(others)}", *unknown)
 
 
 def check_nous_own_loop(
@@ -342,7 +363,7 @@ def check_nous_own_loop(
     # Provider credentials, and proxy settings that would carry loopback traffic off the host.
     # The allowlist then drops whatever that strip does not name (GH_PAT, AWS_*, GIT_CONFIG_*).
     child, removed = _project_child(
-        parent_env, lambda name: _is_provider_credential(name) or name.upper() in _PROXY_ENV,
+        "nous", parent_env, lambda name: _is_provider_credential(name) or name.upper() in _PROXY_ENV,
     )
     return OwnLoopDecision("nous", "hermes_local_proxy", MappingProxyType(child), removed, url, adapters,
                            _shared_host_warning(current_user, interactive_users), model)

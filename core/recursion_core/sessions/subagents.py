@@ -531,8 +531,10 @@ class CrossFamilyOrchestrator:
         """Apply a starter's answer to rec. Returns (record, why the start is unconfirmed, or None)."""
 
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
-        if type(child_run_id) is str and child_run_id:
-            rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
+        if type(child_run_id) is not str or not child_run_id:
+            child_run_id = None
+        # Also without a run id: this raises when the record was evicted while its child was launching.
+        rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
         if rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id):
             if self._stopper is not None and rec.child_run_id:
                 try:
@@ -566,9 +568,15 @@ class CrossFamilyOrchestrator:
         """Fail a subagent whose launch cannot be recorded, which frees its slot, then stop what was launched."""
 
         detail = (exc.detail or exc.code) if isinstance(exc, SessionError) else type(exc).__name__
-        self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{detail}")
-        bound = self.store.get_subagent(rec.subagent_id) or rec
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
+        try:
+            self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{detail}")
+        except SessionError:  # evicted with its session, but what was launched still has to be stopped
+            pass
+        bound = self.store.get_subagent(rec.subagent_id)
+        if bound is None:  # binding could not check the run id, so look for another agent holding it here
+            bound = rec
+            detail = "run_exists" if self.store.ancestor_lineage(child_run_id)[1] else "subagent_unknown"
         try:
             if callable(launched.get("abort")):
                 launched["abort"]()

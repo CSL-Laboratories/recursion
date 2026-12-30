@@ -232,6 +232,65 @@ class RejectedChildTests(_Case):
         self.assert_failed_and_free(orch, self._spawn(orch), "TypeError")
 
 
+class EvictedChildTests(_DaemonCase):
+    """A Stop confirms a child with no run id yet, and its record is evicted before its starter returns."""
+
+    def _spawn_evicted(self, launched):
+        """Spawn a child evicted during its launch. Returns (the answer, its id, the run ids stopped)."""
+        store, stopped, children = _rooted(max_terminal_sessions=1), [], []
+        store.create_session(engine="codex", session_id="ses-other", thread_id="thr-other")
+
+        def starter(payload):
+            children.append(payload["subagent_id"])
+            self.assertEqual(orch.session_stop({"session_id": ROOT})["stopped_subagents"], children)
+            store.mark_session_status("ses-other", "ended")
+            self.assertIsNone(store.get_subagent(children[0]))
+            stopped.clear()  # that Stop had no run id to give
+            return launched
+
+        orch = CrossFamilyOrchestrator(
+            store, starter=starter, stopper=lambda sub: stopped.append(sub.child_run_id) or {"code": "stopped"})
+        answer = orch.spawn_subagent({
+            "parent_run_id": ROOT, "thread_id": TID, "target_engine": "grok", "role": "r", "prompt": "p"})
+        return answer, children[0], stopped
+
+    def test_the_launch_is_still_aborted_or_stopped(self):
+        aborted = []
+        abort = {"abort": lambda: aborted.append(1)}
+        for launched, expected in (
+            ({"run_id": "run-1", **abort}, ([1], [])), (abort, ([1], [])),
+            ({"run_id": "run-1"}, ([], ["run-1"])), ({"run_id": "run-1", "status": "running"}, ([], ["run-1"])),
+        ):
+            with self.subTest(sorted(launched)):
+                aborted.clear()
+                answer, child, stopped = self._spawn_evicted(launched)
+                self.assertEqual((aborted, stopped), expected)
+                self.assertEqual(answer, {"code": "start_failed", "subagent_id": child, "detail": "subagent_unknown"})
+
+    def test_a_run_id_another_agent_holds_is_left_alone(self):
+        answer, _, stopped = self._spawn_evicted({"run_id": "ses-other"})
+        self.assertEqual((answer["code"], answer["detail"], stopped), ("start_failed", "run_exists", []))
+
+    def test_the_daemon_run_is_stopped(self):
+        made = self.compose()
+        sid, other = self.start_run(made), self.start_run(made)
+        made.orch.store._max_terminal_sessions = 1
+        start = type(made.starter).__call__
+
+        def evicted_inside_run_start(starter, params):
+            self.assertEqual(made.orch.session_stop({"session_id": sid})["code"], "stopped")
+            self.assertEqual(made.orch.session_stop({"session_id": other})["code"], "stopped")
+            self.assertIsNone(made.orch.store.get_session(sid))
+            return start(starter, params)
+
+        with mock.patch.object(type(made.starter), "__call__", evicted_inside_run_start):
+            answer = made.orch.spawn_subagent({
+                "parent_run_id": sid, "thread_id": sid, "target_engine": "grok", "role": "r", "prompt": "p"})
+        self.assertEqual(len(made.starter.calls), 3)
+        self.assertEqual(made.registry.get(made.starter.calls[-1]["run_id"])["state"], "stopped")
+        self.assertEqual((answer["code"], answer["detail"]), ("start_failed", "subagent_unknown"))
+
+
 class ReplyBudgetTests(_DaemonCase):
     def test_sixteen_65kb_turns_through_the_daemon_always_fit_a_frame(self):
         made = self.compose()

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from bisect import bisect_right
 from collections.abc import Callable
 
 TYPE_CHECKING = False
@@ -194,7 +195,9 @@ def _plain_copy(value, depth: int, seen: set[int]):
         for key, item in value.items():
             if type(key) is not str:
                 raise _NotPlain
-            copied[key] = _plain_copy(item, depth + 1, seen)
+            kind = type(item)  # most fields: answered here as the call below would, without the call
+            copied[key] = (item if kind is str or item is None or kind is int or kind is float
+                           else _plain_copy(item, depth + 1, seen))
         return copied
     if kind is list:
         ident = id(value)
@@ -213,6 +216,21 @@ def _copy_record(rec: dict) -> dict:
         return _plain_copy(rec, 0, set())
     except _NotPlain:
         return copy.deepcopy(rec)
+
+
+class _PageRow:
+    """One stored record on its way into a page: ``copy.deepcopy`` of it is ``_copy_record`` of the record.
+
+    ``list_page`` keeps its one ``copy.deepcopy`` call per row (test_list_page.py counts them to hold a page to
+    ``limit + 1`` copies), and each such call costs a plain copy."""
+
+    __slots__ = ("_rec",)
+
+    def __init__(self, rec: dict) -> None:
+        self._rec = rec
+
+    def __deepcopy__(self, memo: dict) -> dict:
+        return _copy_record(self._rec)
 
 
 class RunRegistry(Protocol):
@@ -249,6 +267,10 @@ class InMemoryRunRegistry:
     gone, so a stop that still lists that member is refused. ``commit_gate``, when set, is called with
     a snapshot after the generation check and before the store, and the check is repeated afterwards,
     so tests can park two writers on one generation.
+
+    A stored record is never changed in place: every write stores a new dict. So ``list`` and ``list_page``
+    take the records they answer with under ``_lock`` and copy them after it is released, and a long listing
+    does not hold up a Stop.
     """
 
     def __init__(self, records: list[dict] | None = None, *,
@@ -260,6 +282,7 @@ class InMemoryRunRegistry:
         self._member_refusal: str | None = None
         self.commit_gate: Callable[[dict], None] | None = None
         self._runs: dict[str, dict] = {}
+        self._order: list[str] | None = None  # the run ids sorted; None after a new id, until the next listing
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
         for raw in records or []:
             rec = copy.deepcopy(raw)
@@ -335,6 +358,8 @@ class InMemoryRunRegistry:
         if old_key is not None and old_key != new_key:
             self._unlink_start(old_key, rec["run_id"])
         self._runs[rec["run_id"]] = rec
+        if old is None:
+            self._order = None
         if new_key is None:
             return
         ids = self._starts.setdefault(new_key, [])
@@ -368,9 +393,17 @@ class InMemoryRunRegistry:
             rec = self._runs.get(run_id)
             return _copy_record(rec) if rec is not None else None
 
+    def _sorted_ids(self) -> list[str]:
+        """Every run id in order, sorted once per change of the id set. Caller holds ``_lock`` and does not keep it."""
+        order = self._order
+        if order is None or len(order) != len(self._runs):  # the length: ids dropped other than by ``_store``
+            order = self._order = sorted(self._runs)
+        return order
+
     def list(self) -> list[dict]:
         with self._lock:
-            return [_copy_record(self._runs[k]) for k in sorted(self._runs)]
+            runs = [self._runs[k] for k in self._sorted_ids()]
+        return [_copy_record(rec) for rec in runs]
 
     def list_page(self, after: str | None, limit: int):
         """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
@@ -386,9 +419,10 @@ class InMemoryRunRegistry:
         with self._lock:
             if after is not None and after not in self._runs:
                 return False, []
-            keys = sorted(self._runs)
-            start = 0 if after is None else keys.index(after) + 1
-            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
+            keys = self._sorted_ids()
+            start = 0 if after is None else bisect_right(keys, after)
+            runs = [self._runs[k] for k in keys[start:start + limit + 1]]
+        return True, [copy.deepcopy(_PageRow(rec)) for rec in runs]
 
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.

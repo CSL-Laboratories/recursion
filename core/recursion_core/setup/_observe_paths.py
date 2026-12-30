@@ -1,4 +1,4 @@
-"""Path normalization and symlink-refusing helpers for ``setup.observe``."""
+"""Path normalization and link-refusing (symlink, NTFS junction) helpers for ``setup.observe``."""
 
 from __future__ import annotations
 
@@ -29,19 +29,33 @@ def text_under(path: str, root: str, os_mod=os) -> bool:
     return norm_path == norm_root or norm_path.startswith(norm_root.rstrip(os_mod.sep) + os_mod.sep)
 
 
+def is_link(path: str, os_mod=os) -> bool:
+    """True for a symlink or an NTFS junction. A path module without ``isjunction`` has no junctions."""
+
+    isjunction = getattr(os_mod.path, "isjunction", None)
+    return os_mod.path.islink(path) or (isjunction is not None and isjunction(path))
+
+
+def _junction_info(info: os.stat_result) -> bool:
+    """``os.path.isjunction`` read from an lstat already taken: a junction's mode is a plain folder's."""
+
+    tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)  # Windows only
+    return tag is not None and getattr(info, "st_reparse_tag", None) == tag
+
+
 def refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
-    if stat.S_ISLNK(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or _junction_info(info):
         raise OSError(errno.ELOOP, "link", path) from cause
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "not a directory", path) from cause
 
 
 def real_dir(path: str, os_mod=os) -> bool:
-    return os_mod.path.isdir(path) and not os_mod.path.islink(path)
+    return os_mod.path.isdir(path) and not is_link(path, os_mod)
 
 
 def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) -> None:
-    """Refuse when any existing component of ``path`` below ``base`` is a symlink."""
+    """Refuse when any existing component of ``path`` below ``base`` is a symlink or a junction."""
 
     norm_path = os_mod.path.abspath(path)
     if base is not None and text_under(norm_path, os_mod.path.abspath(base), os_mod):
@@ -55,7 +69,7 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
         parts = [part for part in rest.split(os_mod.sep) if part]
     for part in parts:
         current = os_mod.path.join(current, part)
-        if os_mod.path.islink(current):
+        if is_link(current, os_mod):
             raise OSError(errno.ELOOP, "link", current)
         if not os_mod.path.lexists(current):
             return

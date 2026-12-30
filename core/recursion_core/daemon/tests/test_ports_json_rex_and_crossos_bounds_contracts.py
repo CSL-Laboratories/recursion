@@ -1,6 +1,6 @@
 """The nesting bound of ports._bounded_json, and the bounded run records of the cross-OS starter.
 
-``reference_bounded_json`` is the per-character scan that the compiled one replaced. Every input here must give the
+``reference_bounded_json`` is the per-character scan that the windowed one replaced. Every input here must give the
 same value, or the same error type and message, from both. ``RECURSION_RUN_BENCH=1`` also times the two.
 """
 from __future__ import annotations
@@ -12,6 +12,7 @@ import random
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -22,6 +23,7 @@ from recursion_core.events.db import sqlite_wal_refusal
 
 FUZZ_CASES = 64_000
 CAP = 8
+SHIPPED_CAP = rt._MAX_RUN_RECORDS
 
 
 def reference_bounded_json(text):
@@ -84,6 +86,28 @@ def fuzz_input(rng, number):
     return text if rng.random() < 0.5 else text[:rng.randrange(len(text) + 1)] + rng.choice(('', '\\', '"', ']'))
 
 
+def long_input(rng):
+    """Text over several scan windows, with strings, escapes and brackets across their edges."""
+    parts, size = [rng.choice(('', '[' * rng.randrange(90, 101)))], rng.randrange(3000, 14000)
+    while size > 0:
+        kind = rng.randrange(7)
+        if kind == 0:
+            part = '"' + rng.choice(('x', '\\"', '\\\\', '[', ']', '\\n{')) * rng.choice((0, 1, 5, 700, 4096, 5000)) + '"'
+        elif kind == 1:
+            part = rng.choice(('[]', '[],', '{}', '[{}]', '[[]]')) * rng.choice((1, 40, 1400))
+        elif kind == 2:
+            part = rng.choice((' ', 'a', '\\', ',')) * rng.choice((1, 127, 128, 4095))
+        elif kind == 3:
+            part = rng.choice(('[', ']', '{', '}')) * rng.randrange(1, 40)
+        elif kind == 4:
+            part = '"",' * rng.randrange(400)
+        else:
+            part = ''.join(rng.choices('[]{}"\\a,', (6, 7, 2, 2, 3, 2, 9, 9), k=rng.randrange(300)))
+        parts.append(part)
+        size -= len(part)
+    return ''.join(parts)
+
+
 class BoundedJsonParityTests(unittest.TestCase):
     def check(self, value):
         expected = outcome(reference_bounded_json, value)
@@ -98,6 +122,23 @@ class BoundedJsonParityTests(unittest.TestCase):
             seen[key] = seen.get(key, 0) + 1
         self.assertEqual(set(seen), {'value', 'not JSON (JSONDecodeError)', 'JSON nesting exceeds 100 containers'})
         self.assertGreater(min(seen.values()), 5000, seen)
+
+    def test_fuzzed_long_text_parity(self):
+        rng, seen = random.Random(4096), {True: 0, False: 0}
+        for _ in range(3000):
+            text = long_input(rng)
+            seen[self.check(text)[1] == 'JSON nesting exceeds 100 containers'] += 1
+        self.assertGreater(min(seen.values()), 300, seen)
+
+    def test_strings_and_brackets_at_every_window_edge(self):
+        for edge in (128, 4096, 8192):
+            for offset in range(-4, 5):
+                pad = ' ' * (edge + offset)
+                for text in (pad + '[' * 100 + ']' * 100, pad + '[' * 101, '[' * 100 + pad + '[', '[' * 100 + pad + '][]' * 9,
+                             '[' * 101 + pad, '[' * 100 + '"' + pad + '"[', '[' * 100 + '"' + pad + '\\"[', '"' + pad + '\\\\"' + '[' * 101,
+                             pad + '"' + '[' * 101 + '"', pad + '"\\"' + '[' * 101 + '"', '[' * 100 + pad + '"[' + pad + '"' + '[',
+                             '[' * 100 + pad + '"\\', '"' + '\\"' * (edge // 2) + pad + '"' + '[' * 101):
+                    self.check(text)
 
     def test_boundary_and_string_edges(self):
         for depth in (1, 99, 100, 101, 102, 5000):
@@ -140,6 +181,61 @@ class BoundedJsonParityTests(unittest.TestCase):
             self.check(rng.choices(('[', '{', ']', '"', '\\', '', 'ab', '[{', 5),
                                    (90, 90, 5, 3, 3, 3, 3, 3, rng.random()), k=rng.randrange(280)))
 
+    def test_str_subclasses_are_read_item_by_item(self):
+        class Uncounted(str):
+            def count(self, *args):
+                return 0
+
+        class Hidden(str):
+            def __len__(self):
+                return 0
+
+            def __getitem__(self, key):
+                return ''
+
+            def find(self, *args):
+                return -1
+
+        class Spelled(str):  # its items, not its characters, are what the scan has always read
+            def __iter__(self):
+                return iter('[' * 101)
+
+        class Quiet(str):
+            def __iter__(self):
+                return iter(())
+
+        deep = '[' * 101 + ']' * 101
+        for kind in (Uncounted, Hidden, Spelled):
+            with self.subTest(kind=kind.__name__), self.assertRaisesRegex(P.PortError, 'exceeds 100 containers'):
+                P._bounded_json(kind(deep))
+        for kind in (Uncounted, Hidden, Spelled, Quiet):
+            for text in (deep, '[1]', '"' + '[' * 300 + '"', '[' + '[],' * 200 + '[]]', 'x' * 200):
+                self.check(kind(text))
+
+    def test_a_pathological_frame_is_refused_without_reading_it_all(self):
+        for text in ('[' * 524_288 + ']' * 524_288, '{' * 1_048_576, '["' + 'x' * 2000 + '",' + '[' * 1_000_000):
+            self.assertEqual(self.check(text)[1], 'JSON nesting exceeds 100 containers')
+            samples = []
+            for _ in range(30):
+                start = time.perf_counter()
+                outcome(P._bounded_json, text)
+                samples.append(time.perf_counter() - start)
+            self.assertLess(min(samples), 0.002)  # about 15 us; a scan of the whole frame takes 10 ms or more
+            self.assertLess(self.peak(outcome, P._bounded_json, text), 64 * 1024)
+
+    def test_the_scan_never_holds_every_bracket(self):
+        for text in ('[' + '[],' * 65_000 + '[]]', '[' + '{"a":[]},' * 40_000 + '1]', '[' * 99 + '[],' * 65_000):
+            self.assertLess(self.peak(P._scan_text, text), 64 * 1024)
+
+    def peak(self, function, *args):
+        function(*args)  # caches filled by a first call are not the scan's
+        tracemalloc.start()
+        try:
+            function(*args)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
     def test_adversarial_text_stays_linear(self):
         for text in ('"' * 400_000, '\\"' * 200_000, '"' + '\\"' * 200_000, '[' * 100 + '"\\' * 200_000):
             text += '[]' * 101
@@ -154,6 +250,7 @@ class BoundedJsonParityTests(unittest.TestCase):
             '256 KiB string': json.dumps({'effect_id': 'e', 'text': 'x' * filler}),
             '256 KiB string, 200 brackets in it': json.dumps({'text': '[' * 200 + 'x' * filler}),
             '256 KiB of small containers': json.dumps([[1]] * (filler // 5)),
+            '65,001 empty arrays': '[' + '[],' * 65_000 + '[]]',
             'small frame': json.dumps({'effect_id': 'e', 'stop_epoch': 0, 'payload': {'a': [1, 2, 3]}}),
         }
         for name, text in cases.items():
@@ -246,10 +343,69 @@ class StarterBoundsTests(unittest.TestCase):
         registry.save_process_meta('run-0', pid=None, process_create_time=None, pgid=None,
                                    cgroup='local-run:run-0', observed={'state': 'running'})
         self.settle(*range(CAP * 2))
-        self.assertFalse(self.starter.has_recorded_result('run-0'))
+        self.assertNotIn('run-0', self.starter.results)
+        self.assertTrue(self.starter.has_recorded_result('run-0'))
         self.starter._reconciler._record_natural_exit('run-0', 'local-run:run-0', 1)
         self.assertEqual(self.seen.count('run-0'), 1)
         self.assertEqual(registry.get_meta_field('run-0', 'result'), {'status': 'ok', 'n': 0})
+
+    def test_an_evicted_run_settled_again_is_not_delivered_or_overwritten(self):
+        _root, registry = self.wire_registry()
+        for number in range(CAP * 2):
+            registry.save_process_meta(f'run-{number}', pid=None, process_create_time=None, pgid=None,
+                                       cgroup=f'local-run:run-{number}', observed={'state': 'terminated'})
+        self.settle(*range(CAP * 2))
+        self.starter.record_result_and_notify('run-0', {'status': 'failed'})
+        self.assertFalse(self.starter.claim_result('run-0', {'status': 'failed'}))
+        self.assertEqual(self.seen, [f'run-{n}' for n in range(CAP * 2)])
+        self.assertEqual(registry.get_meta_field('run-0', 'result'), {'status': 'ok', 'n': 0})
+        self.assertEqual(self.starter._evicted_unsaved, set(), 'the registry answers for every one')
+
+    def test_an_evicted_run_that_was_never_saved_is_not_delivered_again(self):
+        _root, registry = self.wire_registry()  # it holds no observation of these runs, so it saves no result
+        registry.put({'run_id': 'run-0', 'state': 'running', 'cgroup': 'local-run:run-0'})
+        self.settle(*range(CAP * 2))
+        self.assertFalse(registry.has_meta_field('run-0', 'result'))
+        self.starter.record_result_and_notify('run-0', {'status': 'failed'})
+        self.starter._reconciler._record_natural_exit('run-0', 'local-run:run-0', 1)
+        self.assertEqual(self.seen.count('run-0'), 1)
+        self.assertEqual(self.starter._evicted_unsaved, {f'run-{n}' for n in range(CAP)})
+
+    def test_a_result_saved_before_its_delivery_is_still_delivered(self):
+        _root, registry = self.wire_registry()
+        self.settle(*range(CAP * 2))  # from here on a saved result alone would mean delivered
+        registry.put({'run_id': 'late', 'state': 'running', 'cgroup': 'local-run:late'})
+        registry.save_process_meta('late', pid=None, process_create_time=None, pgid=None,
+                                   cgroup='local-run:late', observed={'state': 'running'})
+        for _ in range(2):  # a natural exit claims the run, saves its result, and only then delivers it
+            self.starter._reconciler._record_natural_exit('late', 'local-run:late', 0)
+        self.assertEqual(self.seen.count('late'), 1)
+        self.assertEqual(registry.get_meta_field('late', 'result')['status'], 'ok')
+
+    def test_the_shipped_cap_never_delivers_a_run_twice(self):
+        class Registry(dict):
+            def save_observation(self, run_id, *, observed, result):
+                self[run_id] = result
+
+            def has_meta_field(self, run_id, field):
+                return field == 'result' and run_id in self
+
+        for registry in (None, Registry()):
+            with self.subTest(registry=registry is not None), mock.patch.object(rt, '_MAX_RUN_RECORDS', SHIPPED_CAP):
+                starter, seen = rt._CrossOSStarter(), []
+                starter.add_result_observer(lambda run_id, result: seen.append((run_id, result['status'])))
+                if registry is not None:
+                    starter.set_reconciler(mock.Mock(_registry=registry))
+                for number in range(4097):
+                    starter.record_result_and_notify(f'run-{number}', {'status': 'ok'})
+                self.assertNotIn('run-0', starter.results)
+                self.assertEqual(len(starter.results), SHIPPED_CAP)
+                for number in range(4097):
+                    starter.record_result_and_notify(f'run-{number}', {'status': 'failed'})
+                self.assertEqual(seen, [(f'run-{n}', 'ok') for n in range(4097)])
+                if registry is not None:
+                    self.assertEqual({result['status'] for result in registry.values()}, {'ok'})
+                    self.assertEqual(starter._evicted_unsaved, set())
 
     def test_registry_is_not_read_before_anything_can_be_evicted(self):
         reconciler = mock.Mock()

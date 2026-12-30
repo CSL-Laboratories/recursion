@@ -35,7 +35,6 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from itertools import accumulate
 from typing import Any, Callable, Protocol, runtime_checkable
 
 MAX_PORT_FRAME_BYTES = 1 << 20
@@ -47,9 +46,9 @@ GENESIS = '0' * 64
 NAME_MAX = 256
 _MASK64 = (1 << 64) - 1
 _ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
-# A whole JSON string (an unterminated one runs to the end), or one bracket outside every string.
-_JSON_BRACKET = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|([\[\]{}])', re.DOTALL)
-_JSON_STEP = {'': 0, '[': 1, '{': 1, ']': -1, '}': -1}  # by the bracket matched; a string matches none
+# One JSON string, an unterminated one to the end; and the same, but an unterminated one is group 1.
+_JSON_STRING = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?', re.DOTALL)
+_JSON_CLOSED = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"|(".*)', re.DOTALL)
 
 
 class PortError(RuntimeError):
@@ -76,20 +75,57 @@ class SimulatedCrash(PortError):
     """A crash injected by ``FaultInjectingDurablePort``, before or after the inner write."""
 
 
-def _item_steps(items):  # the same scan for a value that is not a str, item by item
+def _scan_items(items: Any, depth: int = 0) -> int:
+    """The nesting depth after ``items``, read one by one; refused as soon as it exceeds 100."""
     quoted = escaped = False
-    for item in items:
-        if not quoted and item != '"':
-            yield 1 if item in '[{' else -(item in ']}')
-        quoted ^= item == '"' and not escaped
-        escaped = quoted and item == '\\' and not escaped
+    for char in items:
+        if quoted:
+            quoted, escaped = escaped or char != '"', not escaped and char == '\\'
+        elif char in '[{':
+            depth += 1
+            if depth > 100:
+                raise PortError('JSON nesting exceeds 100 containers')
+        elif char in ']}':
+            depth -= 1
+        elif char == '"':
+            quoted = True
+    return depth
+
+
+def _scan_text(text: str) -> None:
+    """The same check of an exact ``str``, by bounded windows: cut the strings out, then count the brackets."""
+    depth = end = 0
+    while end < len(text):
+        window = text[end:end + 4096]
+        end += len(window)
+        if '\\' in window:
+            window = _JSON_CLOSED.sub(r'\1', window)
+            cut = window.find('"')
+        else:
+            cut = window.rfind('"') if window.count('"') % 2 else -1
+        if cut >= 0:  # the window ends inside a string: the next one starts after that string
+            end, window = _JSON_STRING.match(text, end - len(window) + cut).end(), window[:cut]
+        window = _JSON_STRING.sub('', window)
+        for start in range(0, len(window), 128):
+            part = window[start:start + 128]
+            opens = part.count('[') + part.count('{')
+            if depth + opens > 100:  # only then can the bound be crossed inside this part
+                depth = _scan_items(part, depth)
+            else:
+                depth += opens - part.count(']') - part.count('}')
 
 
 def _bounded_json(text: str) -> Any:
     """Reject nesting beyond 100 containers before invoking the JSON decoder."""
-    if not (is_text := isinstance(text, str)) or text.count('[') + text.count('{') > 100:  # fewer cannot nest deeper
-        if 101 in accumulate(map(_JSON_STEP.get, _JSON_BRACKET.findall(text)) if is_text else _item_steps(text)):
-            raise PortError('JSON nesting exceeds 100 containers')
+    if type(text) is not str:  # a subclass may answer any str method in its own way
+        _scan_items(text)
+    elif len(text) > 100:  # 100 openings or fewer cannot nest deeper
+        opens = 0
+        for start in range(0, len(text), 8192):
+            opens += text.count('[', start, start + 8192) + text.count('{', start, start + 8192)
+            if opens > 100:
+                _scan_text(text)
+                break
     try:
         return json.loads(text)
     except (ValueError, RecursionError) as exc:
@@ -156,20 +192,15 @@ def _threshold(rate: Any, what: str) -> int:
 @runtime_checkable
 class ClockPort(Protocol):
     def now_ns(self) -> int: ...
-
     def monotonic(self) -> float: ...
 
 
 @runtime_checkable
 class DurablePort(Protocol):
     def append_intent(self, intent_id: str, kind: str, payload: dict) -> int: ...
-
     def record_approval(self, effect_id: str, stop_epoch: int, approved: bool) -> int: ...
-
     def durable_seq(self) -> int: ...
-
     def snapshot_state(self) -> dict: ...
-
     def verify_chain(self) -> int: ...
 
 
@@ -177,11 +208,8 @@ class DurablePort(Protocol):
 class WirePort(Protocol):
     @property
     def closed(self) -> bool: ...
-
     def send(self, frame: bytes) -> bool: ...
-
     def recv(self) -> bytes | None: ...
-
     def is_stop_frame(self, frame: bytes) -> bool: ...
 
 
@@ -189,9 +217,7 @@ class WirePort(Protocol):
 class EffectSinkPort(Protocol):
     @property
     def stop_epoch(self) -> int: ...
-
     def dispatch(self, effect_id: str, stop_epoch: int, payload: dict) -> dict: ...
-
     def stop(self) -> int: ...
 
 
@@ -257,8 +283,7 @@ class SeededRng:
         z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
         return z ^ (z >> 31)
 
-    def below(self, bound: int) -> int:
-        return self.next_u64() % _positive(bound, 'bound')
+    def below(self, bound: int) -> int: return self.next_u64() % _positive(bound, 'bound')
 
     def chance(self, threshold: int) -> bool:
         """True with probability ``threshold / 2**32``. Always draws, so the stream never depends on the rate."""
@@ -269,11 +294,8 @@ class SystemClockPort:
     """The host's monotonic clock: ``time.monotonic_ns()`` and ``time.monotonic()``. Stateless, so thread-safe."""
     __slots__ = ()
 
-    def now_ns(self) -> int:
-        return time.monotonic_ns()
-
-    def monotonic(self) -> float:
-        return time.monotonic()
+    def now_ns(self) -> int: return time.monotonic_ns()
+    def monotonic(self) -> float: return time.monotonic()
 
 
 class SimClockPort:
@@ -287,8 +309,7 @@ class SimClockPort:
         with self._lock:
             return self._ns
 
-    def monotonic(self) -> float:
-        return self.now_ns() / 1e9
+    def monotonic(self) -> float: return self.now_ns() / 1e9
 
     def advance(self, delta_ns: int) -> int:
         if isinstance(delta_ns, bool) or not isinstance(delta_ns, int):
@@ -467,8 +488,7 @@ class LoopbackQueueWirePort:
 
     def __init__(self, capacity: int = DEFAULT_WIRE_CAPACITY, *, stop_capacity: int = STOP_LANE_CAPACITY,
                  max_frame: int = MAX_PORT_FRAME_BYTES):
-        self._capacity = _positive(capacity, 'capacity')
-        self._stop_capacity = _positive(stop_capacity, 'stop_capacity')
+        self._capacity, self._stop_capacity = _positive(capacity, 'capacity'), _positive(stop_capacity, 'stop_capacity')
         if _positive(max_frame, 'max_frame') > MAX_PORT_FRAME_BYTES:
             raise PortError(f'max_frame may not exceed MAX_PORT_FRAME_BYTES ({MAX_PORT_FRAME_BYTES})')
         self._max_frame = max_frame
@@ -478,8 +498,7 @@ class LoopbackQueueWirePort:
         self._closed = False
 
     @property
-    def max_frame(self) -> int:
-        return self._max_frame
+    def max_frame(self) -> int: return self._max_frame
 
     @property
     def closed(self) -> bool:
@@ -511,11 +530,8 @@ class LoopbackQueueWirePort:
 
     def recv(self) -> bytes | None:
         with self._lock:
-            if self._stop_lane:
-                return self._stop_lane.popleft()
-            if self._lane:
-                return self._lane.popleft()
-            return None
+            lane = self._stop_lane or self._lane  # Stop frames first
+            return lane.popleft() if lane else None
 
     def pending(self) -> tuple[int, int]:
         """(queued Stop frames, queued data frames)."""
@@ -523,8 +539,7 @@ class LoopbackQueueWirePort:
             return len(self._stop_lane), len(self._lane)
 
 
-def _frame_tag(frame: bytes) -> str:
-    return hashlib.sha256(frame).hexdigest()[:16]
+def _frame_tag(frame: bytes) -> str: return hashlib.sha256(frame).hexdigest()[:16]
 
 
 class FaultInjectingWirePort:
@@ -538,13 +553,10 @@ class FaultInjectingWirePort:
                  partition: float = 0.0, heal: float = 0.0):
         if isinstance(inner, type) or not isinstance(inner, WirePort):
             raise PortError('inner must be a WirePort')
-        self._inner = inner
-        self._rng = SeededRng(seed)
-        self._drop = _threshold(drop, 'drop')
-        self._dup = _threshold(dup, 'dup')
+        self._inner, self._rng = inner, SeededRng(seed)
+        self._drop, self._dup = _threshold(drop, 'drop'), _threshold(dup, 'dup')
         self._reorder = _threshold(reorder, 'reorder')
-        self._partition = _threshold(partition, 'partition')
-        self._heal = _threshold(heal, 'heal')
+        self._partition, self._heal = _threshold(partition, 'partition'), _threshold(heal, 'heal')
         self._lock = threading.Lock()
         self._partitioned = False
         self._held: bytes | None = None
@@ -564,11 +576,9 @@ class FaultInjectingWirePort:
         return MAX_PORT_FRAME_BYTES
 
     @property
-    def closed(self) -> bool:
-        return self._inner.closed
+    def closed(self) -> bool: return self._inner.closed
 
-    def is_stop_frame(self, frame: bytes) -> bool:
-        return self._inner.is_stop_frame(frame)
+    def is_stop_frame(self, frame: bytes) -> bool: return self._inner.is_stop_frame(frame)
 
     def send(self, frame: bytes) -> bool:
         if not isinstance(frame, bytes):
@@ -644,10 +654,8 @@ class FaultInjectingDurablePort:
     def __init__(self, inner: DurablePort, *, seed: int, crash: float = 0.0, enospc: float = 0.0):
         if isinstance(inner, type) or not isinstance(inner, DurablePort):
             raise PortError('inner must be a DurablePort')
-        self._inner = inner
-        self._rng = SeededRng(seed)
-        self._crash = _threshold(crash, 'crash')
-        self._enospc = _threshold(enospc, 'enospc')
+        self._inner, self._rng = inner, SeededRng(seed)
+        self._crash, self._enospc = _threshold(crash, 'crash'), _threshold(enospc, 'enospc')
         self._lock = threading.Lock()
         self._events: list[list[str]] = []
         self.counts = {'enospc': 0, 'crash_before': 0, 'crash_after': 0}
@@ -683,8 +691,7 @@ class FaultInjectingDurablePort:
             raise SimulatedCrash(f'injected crash after the approval of {effect_id!r} was written')
         return seq
 
-    def durable_seq(self) -> int:
-        return self._inner.durable_seq()
+    def durable_seq(self) -> int: return self._inner.durable_seq()
 
     def get_approval(self, effect_id: str) -> dict | None:
         _name(effect_id, 'effect_id')
@@ -693,11 +700,8 @@ class FaultInjectingDurablePort:
             return lookup(effect_id)
         return self._inner.snapshot_state()['approvals'].get(effect_id)
 
-    def snapshot_state(self) -> dict:
-        return self._inner.snapshot_state()
-
-    def verify_chain(self) -> int:
-        return self._inner.verify_chain()
+    def snapshot_state(self) -> dict: return self._inner.snapshot_state()
+    def verify_chain(self) -> int: return self._inner.verify_chain()
 
     def events(self) -> list[list[str]]:
         with self._lock:
@@ -728,8 +732,7 @@ class GuardedEffectSinkPort:
             raise PortError('durable must be a DurablePort')
         if not callable(handler):
             raise PortError('handler must be callable')
-        self._durable = durable
-        self._handler = handler
+        self._durable, self._handler = durable, handler
         self._stop_epoch = _count(stop_epoch, 'stop_epoch')
         self._stopped = False
         self._lock = threading.Lock()
@@ -737,8 +740,7 @@ class GuardedEffectSinkPort:
         self._handler_thread: int | None = None
 
     @property
-    def durable(self) -> DurablePort:
-        return self._durable
+    def durable(self) -> DurablePort: return self._durable
 
     @property
     def stop_epoch(self) -> int:
@@ -806,7 +808,6 @@ class GuardedEffectSinkPort:
 
 def _record_only(effect_id: str, payload: dict) -> None:
     """The default handler: the effect is recorded as run and nothing else happens."""
-    return None
 
 
 def default_ports(*, handler: Callable[[str, dict], Any] | None = None,
@@ -830,8 +831,7 @@ class DaemonPortController:
         self._events: list[dict] = []
 
     @property
-    def ports(self) -> DaemonPorts:
-        return self._ports
+    def ports(self) -> DaemonPorts: return self._ports
 
     def _log(self, event: str, **fields: Any) -> None:
         entry = {'t': self._ports.clock.now_ns(), 'event': event, **fields}

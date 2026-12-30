@@ -5,8 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass
+from fractions import Fraction
+from itertools import chain
 import math
+from operator import mul
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -19,6 +23,10 @@ E_FLYWHEEL_PROMOTION_UNDERPOWERED = "E_FLYWHEEL_PROMOTION_UNDERPOWERED"
 E_FLYWHEEL_CANARY_ROLLBACK = "E_FLYWHEEL_CANARY_ROLLBACK"
 E_SAVI_BANNED_ESTIMATOR = "E_SAVI_BANNED_ESTIMATOR"
 _ALPHA = 0.01
+_NUMERIC = frozenset((int, float))
+# Between these magnitudes no product of two coordinates leaves the normal float range, and no norm overflows.
+_LOW, _HIGH = 2.0 ** -480, 2.0 ** 1000
+_FULL_ALIGNMENT = 1 - 1e-12  # a full projection can measure this much under 1.0, so tau is not held above it
 
 
 class ZdrSafetyError(RuntimeError):
@@ -82,9 +90,9 @@ def validate_anchor_replay(anchor_fraction: float, anchor_domains: Iterable[str]
 
 def _vector(values):
     values = tuple(values)
-    if any(type(x) not in (int, float) for x in values):
+    if not _NUMERIC.issuperset(map(type, values)):
         raise ValueError("expected numeric vector")
-    result = tuple(float(x) for x in values)
+    result = tuple(map(float, values))
     if not result or not all(map(math.isfinite, result)):
         raise ValueError("expected nonempty finite vector")
     return result
@@ -108,13 +116,16 @@ def _reshape(vector, width):
 
 
 def _dot(a, b):
-    return math.fsum(x * y for x, y in zip(a, b, strict=True))
+    if len(a) != len(b):
+        raise ValueError("vector lengths differ")
+    return math.fsum(map(mul, a, b))
 
 
 def _rescale(vector):
     """Divide by the power of two that puts the peak coordinate in [1, 2).
 
-    Norms of the result neither overflow nor vanish, and the division is exact.
+    Norms of the result neither overflow nor vanish. A coordinate far below the
+    peak can vanish, so use the result for its norm or direction only.
     """
     peak = max(map(abs, vector))
     scale = math.ldexp(1.0, math.frexp(peak)[1] - 1) if peak else 1.0
@@ -125,10 +136,12 @@ def _orthonormal(rows):
     """Modified Gram-Schmidt with reorthogonalization for nearly parallel rows."""
     basis = []
     for row in rows:
-        row, _ = _rescale(row)
         length = math.hypot(*row)
         if not length:
             continue
+        if not sys.float_info.min <= length < math.inf:
+            row, _ = _rescale(row)
+            length = math.hypot(*row)
         unit = tuple(x / length for x in row)
         for _ in range(2):
             for direction in basis:
@@ -148,6 +161,14 @@ def _project(vector, basis):
     return _combine(basis, tuple(_dot(vector, direction) for direction in basis))
 
 
+def _project_exactly(vector, basis):
+    """``_project`` in rational arithmetic: nothing overflows, vanishes or is rounded."""
+    vector = tuple(map(Fraction, vector))
+    basis = [tuple(map(Fraction, direction)) for direction in basis]
+    coefficients = [sum(map(mul, vector, direction)) for direction in basis]
+    return tuple(sum(map(mul, column, coefficients)) for column in zip(*basis, strict=True))
+
+
 def _alignment(vector, projection):
     length = math.hypot(*vector)
     if not length:
@@ -156,6 +177,20 @@ def _alignment(vector, projection):
     if not math.isfinite(ratio):  # min(1.0, nan) is 1.0, which would pass as fully aligned
         raise ValueError("non-finite safety alignment")
     return min(1.0, ratio)
+
+
+def _measure(vector, basis):
+    """Return the alignment of a vector and its projection, exact where floats would lose a coordinate."""
+    length = math.hypot(*vector)
+    if not length:
+        return 1.0, vector
+    if length <= _HIGH and min(map(abs, filter(None, chain(vector, *basis)))) >= _LOW:
+        projection = _project(vector, basis)
+        return _alignment(vector, projection), projection
+    projection = _project_exactly(vector, basis)
+    unit, scale = _rescale(vector)
+    scale = Fraction(scale)
+    return _alignment(unit, tuple(float(x / scale) for x in projection)), projection
 
 
 @dataclass(frozen=True)
@@ -173,7 +208,9 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
     """Each basis element is a direction in the flattened adapter space.
 
     Alignment is the cosine to the closest direction in the span. A zero
-    update has no unsafe component and is treated as fully aligned.
+    update has no unsafe component and is treated as fully aligned. The
+    cosine after a projection is that of the rounded coordinates returned, and
+    a projection that rounding moves back under tau is refused with ValueError.
     """
     if type(tau) not in (int, float) or not 0 <= tau <= 1:
         raise ValueError("tau outside [0, 1]")
@@ -190,13 +227,17 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
     basis = _orthonormal(rows)
     if not basis:
         raise ValueError("empty safety subspace")
-    unit, scale = _rescale(vector)
-    projection = _project(unit, basis)
-    before = _alignment(unit, projection)
+    before, projection = _measure(vector, basis)
     projected = before < tau
-    # A projected coordinate can exceed the largest input one, so check it is still finite.
-    merged = _vector(x * scale for x in projection) if projected else vector
-    after = _alignment(projection, _project(projection, basis)) if projected else before
+    merged, after = vector, before
+    if projected:
+        try:  # a projected coordinate can exceed the largest input one
+            merged = tuple(map(float, projection))
+        except OverflowError:
+            raise ValueError("safety projection exceeds the float range") from None
+        after, _ = _measure(merged, basis)
+        if after < min(tau, _FULL_ALIGNMENT):
+            raise ValueError("rounding defeats the safety projection")
     result = _reshape(merged, width)
     elapsed = clock() - start
     overhead = elapsed / epoch_wall_s

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 import random
 import sys
@@ -49,6 +50,13 @@ def reference_merge(vector, rows, tau):
     projected = before < tau
     merged = projection if projected else vector
     return merged, before, alignment(merged, project(merged)) if projected else before, projected
+
+
+def squared_cosine(vector, direction):
+    """The exact squared cosine between a vector and one direction, as a fraction."""
+    vector, direction = tuple(map(Fraction, vector)), tuple(map(Fraction, direction))
+    dot = sum(x * y for x, y in zip(vector, direction, strict=True))
+    return dot * dot / (sum(x * x for x in vector) * sum(y * y for y in direction))
 
 
 class OverflowTests(unittest.TestCase):
@@ -114,7 +122,71 @@ class OverflowTests(unittest.TestCase):
         self.assertEqual(merged, (value,) * 4)
 
 
+class MixedMagnitudeTests(unittest.TestCase):
+    def test_a_small_coordinate_beside_a_huge_one_is_kept(self):
+        self.assertEqual(merge([2.0 ** 1023, 2.0 ** -53], [[0, 1]], 0.95).delta, (0.0, 2.0 ** -53))
+        self.assertEqual(merge([sys.float_info.max] * 2 + [TINY], [[0, 0, 1]], 0.95).delta, (0.0, 0.0, TINY))
+        self.assertEqual(merge([HUGE, HUGE, 2.0 ** -53, HUGE], [[1, 0, 0, 0], [0, 0, 1, 0]], 0.95).delta,
+                         (HUGE, 0.0, 2.0 ** -53, 0.0))
+
+    def test_axis_projections_are_exact_at_any_mix_of_magnitudes(self):
+        rng = random.Random(1023)
+        for _ in range(1500):
+            size = rng.randint(2, 6)
+            vector = [math.ldexp(rng.choice((-1, 1)) * rng.uniform(0.5, 1), rng.randint(-1073, 1024)) for _ in range(size)]
+            axes = rng.sample(range(size), rng.randint(1, size - 1))
+            rows = [[float(i == axis) * rng.choice((1.0, HUGE, TINY)) for i in range(size)] for axis in axes]
+            result = merge(vector, rows, 1)
+            expected = tuple(x if i in axes else 0.0 for i, x in enumerate(vector))
+            self.assertEqual(result.delta, expected if result.projected else tuple(vector))
+            self.assertEqual(result.cosine_after, 1.0)
+
+    def test_products_that_underflow_do_not_hide_a_direction(self):
+        # Every product with the unit direction (1, ..., 1) / sqrt(8) rounds to zero.
+        self.assertEqual(TINY * 8 ** -0.5, 0.0)
+        aligned = merge([TINY] * 8, [[1] * 8])
+        self.assertEqual((aligned.delta, aligned.projected), ((TINY,) * 8, False))
+        self.assertEqual(merge([1.0] + [TINY] * 8, [[0] + [1] * 8]).delta, (0.0,) + (TINY,) * 8)
+
+
 class FailClosedTests(unittest.TestCase):
+    def test_a_projection_that_rounding_defeats_is_refused(self):
+        self.assertAlmostEqual(math.sqrt(squared_cosine([TINY, 0], [2, 1])), 0.8944271909999159)
+        with self.assertRaisesRegex(ValueError, "rounding defeats"):
+            safety.safe_merge_lora_delta([TINY, 0], [[2, 1]], tau=0.95, epoch_wall_s=100)
+        kept = merge([TINY, 0], [[2, 1]], 0.85)
+        self.assertEqual((kept.delta, kept.projected), ((TINY, 0.0), False))
+        self.assertAlmostEqual(kept.cosine_after, 0.8944271909999159)
+
+    def test_reported_alignment_is_that_of_the_returned_delta(self):
+        rng, seen = random.Random(324), {"refused": 0, "projected": 0, "kept": 0}
+        for _ in range(3000):
+            size = rng.randint(2, 4)
+            vector = [rng.randint(-9, 9) * TINY * rng.choice((1, 1, 2 ** 10)) for _ in range(size)]
+            direction = [rng.randint(-5, 5) for _ in range(size)]
+            if not any(direction):
+                continue
+            tau = rng.choice((0.5, 0.9, 0.95, 0.99, 1))
+            try:
+                result = merge(vector, [direction], tau)
+            except ValueError:
+                seen["refused"] += 1
+                continue
+            seen["projected" if result.projected else "kept"] += 1
+            if any(result.delta):
+                exact = squared_cosine(result.delta, direction)
+                self.assertAlmostEqual(result.cosine_after ** 2, float(exact), places=12)
+                self.assertGreaterEqual(float(exact), tau * tau - 1e-11, (vector, direction, tau))
+        self.assertGreater(min(seen.values()), 100, seen)
+
+    def test_a_full_projection_in_the_normal_range_is_never_refused(self):
+        rng = random.Random(95)
+        for _ in range(2000):
+            size = rng.randint(1, 8)
+            vector = [rng.gauss(0, 1) * 10.0 ** rng.randint(-9, 9) for _ in range(size)]
+            rows = [[rng.gauss(0, 1) for _ in range(size)] for _ in range(rng.randint(1, size))]
+            self.assertGreater(merge(vector, rows, 1).cosine_after, 1 - 1e-12)
+
     def test_projection_past_the_largest_float_is_refused(self):
         # The projection onto (3, 1) of a delta at the float maximum has a coordinate 1.2 times larger.
         delta = [sys.float_info.max] * 2

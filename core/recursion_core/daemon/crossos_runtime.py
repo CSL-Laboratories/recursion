@@ -115,6 +115,7 @@ class _CrossOSStarter:
         self._result_lock = threading.Lock()
         self._notified_results: set[str] = set()
         self._notifying_results: set[str] = set()
+        self._evicted_unsaved: set[str] = set()  # ids alone, of evicted results that the registry does not hold
         self._pid_lock = threading.Lock()
         self._active_pids: set[int] = set()
 
@@ -137,6 +138,17 @@ class _CrossOSStarter:
             oldest = next((r for r in self.results if r in settled and r != run_id), None) or next(iter(settled))
             self.results.pop(oldest, None)
             settled.discard(oldest)
+            if not self._is_saved(oldest):
+                self._evicted_unsaved.add(oldest)
+
+    def _is_saved(self, run_id: str) -> bool:
+        return self._reconciler is not None and self._reconciler._registry.has_meta_field(run_id, "result")
+
+    def _is_delivered_locked(self, run_id: str) -> bool:
+        """Whether a result was, or is being, delivered. An evicted one is known by its saved record, or by its id."""
+        if run_id in self._notified_results or run_id in self._notifying_results or run_id in self._evicted_unsaved:
+            return True  # below: a claimed result is saved before its delivery, but it is still in ``results``
+        return run_id not in self.results and len(self._notified_results) >= _MAX_RUN_RECORDS and self._is_saved(run_id)
 
     def _recall_result(self, run_id: str, default: Any) -> Any:
         """The durable registry keeps every result; nothing was evicted while fewer than the cap are settled."""
@@ -154,15 +166,14 @@ class _CrossOSStarter:
         return _runtime.StartRefused(code, detail)
 
     def _has_recorded_result_locked(self, run_id: str) -> bool:
-        if run_id in self._notified_results or run_id in self._notifying_results or run_id in self.results:
+        if run_id in self.results or self._is_delivered_locked(run_id):
             return True
         rs = self._route_starter
         with getattr(rs, "_lock", contextlib.nullcontext()):
             return run_id in getattr(rs, "results", ())
 
     def has_recorded_result(self, run_id: str) -> bool:
-        with self._result_lock:
-            return self._has_recorded_result_locked(run_id)
+        with self._result_lock: return self._has_recorded_result_locked(run_id)
 
     def claim_result(self, run_id: str, result: Mapping[str, Any]) -> bool:
         with self._result_lock:
@@ -180,15 +191,13 @@ class _CrossOSStarter:
     def record_result_and_notify(self, run_id: str, result: Mapping[str, Any]) -> None:
         payload, notified = dict(result), False
         with self._result_lock:
-            if run_id in self._notified_results or run_id in self._notifying_results:
-                return
+            if self._is_delivered_locked(run_id): return
             self.results.setdefault(run_id, payload)
             payload = self.results[run_id]
             self._notifying_results.add(run_id)
         try:
             try:
-                if callable(self._revoke_grant):
-                    self._revoke_grant(run_id)
+                if callable(self._revoke_grant): self._revoke_grant(run_id)
             except Exception:
                 log.warning("grant revocation failed for %s", run_id, exc_info=True)
             try:
@@ -210,25 +219,21 @@ class _CrossOSStarter:
         fn = getattr(self._route_starter, "is_inproc_publishing", None)
         return callable(fn) and fn(run_id) is True
 
-    def has_active_route_worker(self, run_id: str) -> bool:
-        return self._route_starter is not None and self._route_starter.active(run_id)
+    def has_active_route_worker(self, run_id: str) -> bool: return self._route_starter is not None and self._route_starter.active(run_id)
 
     def active(self, run_id: str) -> bool: return self.has_active_route_worker(run_id)
 
     def track_active_pid(self, pid: int | None) -> None:
         if type(pid) is int and pid > 0:
-            with self._pid_lock:
-                self._active_pids.add(pid)
+            with self._pid_lock: self._active_pids.add(pid)
 
     def active_pids(self) -> frozenset[int]:
         if self._kill_tree is not None:
             self._kill_tree.prune_exited()
-        with self._pid_lock:
-            return frozenset(self._active_pids)
+        with self._pid_lock: return frozenset(self._active_pids)
 
     def release_pid(self, pid: int | None) -> None:
-        with self._pid_lock:
-            self._active_pids.discard(pid)
+        with self._pid_lock: self._active_pids.discard(pid)
 
     def __call__(self, params: Mapping[str, Any]) -> dict[str, str]:
         if self._wave3b_runtime is not None:
@@ -352,8 +357,7 @@ class _LocalDeviceDoor:
         self._published_win32 = False
 
     @property
-    def token(self) -> str:
-        return self._token
+    def token(self) -> str: return self._token
 
     @property
     def token_path(self) -> str | None:
@@ -482,8 +486,7 @@ class CrossOSDaemonRuntime:
         self.store, self.gui, self._door, self._kill_tree = store, gui, door, kill_tree
         self._run_registry, self._reconciler = run_registry, reconciler
         self._plugins, self._host_persistence_handler = plugins, host_persistence_handler
-        self._wave3b_runtime = None
-        self._close_lock, self._closed = threading.Lock(), False
+        self._wave3b_runtime, self._close_lock, self._closed = None, threading.Lock(), False
         self._engine_mcp_server, self._gc_tuned, self._timer_tuned = None, gc_tuned, timer_tuned
 
     @property
@@ -505,8 +508,7 @@ class CrossOSDaemonRuntime:
 
     @property
     def closed(self) -> bool:
-        with self._close_lock:
-            return self._closed
+        with self._close_lock: return self._closed
 
     def client(self, *, timeout_s: float = 5.0) -> LocalControlClient:
         return LocalControlClient(self.endpoint_path, timeout_s=timeout_s)
@@ -757,8 +759,7 @@ def compose_local_runtime(
     except BaseException:
         _cleanup()
         raise
-    runtime._engine_mcp_server = engine_mcp_server
-    runtime._wave3b_runtime = wave3b
+    runtime._engine_mcp_server, runtime._wave3b_runtime = engine_mcp_server, wave3b
     return runtime
 
 def _doctor_platform() -> dict[str, Any]:
@@ -810,8 +811,7 @@ def run_crossos_doctor(state_dir: str | os.PathLike[str] | None = None,
             "sys_platform": sys.platform, "os_name": os.name,
             "normalized": _runtime.normalize_platform(sys.platform), "native_win32": is_native_win32(),
         },
-        "ok": all(row["state"] != "fail" for row in checks),
-        "checks": checks,
+        "ok": all(row["state"] != "fail" for row in checks), "checks": checks,
     }
 
 __all__ = [

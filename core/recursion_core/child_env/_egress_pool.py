@@ -66,7 +66,16 @@ def _close_sockets_quietly(sockets: list[socket.socket]) -> None:
 
 
 def _is_finite_timestamp(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    try:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:  # an int no float can hold
+        return False
+
+
+def _tls_posture(ssl_context: Any) -> str:
+    """The context's identity and how it verifies now, so tightening it never reuses a socket opened before."""
+    names = ("verify_mode", "check_hostname", "minimum_version")
+    return ":".join((str(id(ssl_context)), *(str(getattr(ssl_context, name, None)) for name in names)))
 
 
 def _is_tls_eof_error(exc: BaseException) -> bool:
@@ -117,6 +126,14 @@ def send_all_track_zero(
         rem_after = deadline_at - clock()
         if not _is_finite_timestamp(rem_after) or rem_after < 0:
             raise TimeoutError("egress write timeout")
+
+
+def _has_selectable_fd(sock: socket.socket) -> bool:
+    fileno = getattr(sock, "fileno", None)
+    if not callable(fileno): return False
+    try: fd = fileno()
+    except (OSError, TypeError, ValueError): return False
+    return type(fd) is int and fd >= 0
 
 
 def is_idle_socket_healthy(sock: socket.socket | None) -> bool:
@@ -225,7 +242,7 @@ class EgressConnectionPool:
         for name, val in (("max_total", max_total), ("max_per_key", max_per_key)):
             if type(val) is not int or val < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if isinstance(idle_ttl_s, bool) or not isinstance(idle_ttl_s, (int, float)) or not math.isfinite(idle_ttl_s) or idle_ttl_s <= 0:
+        if not _is_finite_timestamp(idle_ttl_s) or idle_ttl_s <= 0:
             raise ValueError("idle_ttl_s must be a finite positive number")
         self._max_total = max_total
         self._max_per_key = min(max_per_key, max_total)
@@ -265,7 +282,7 @@ class EgressConnectionPool:
         ssl_key: int | str | None = None
         if target.transport == "https":
             if ssl_context is not None:
-                ssl_key = id(ssl_context)
+                ssl_key = _tls_posture(ssl_context)
             else:
                 ssl_key = f"default:{ssl_factory_id}" if ssl_factory_id is not None else "default"
         return (
@@ -324,6 +341,20 @@ class EgressConnectionPool:
     def _discard_weak_locked(self, entry: _PoolEntry) -> None:
         if entry.weak_id is not None:
             self._weak_socks.pop(entry.weak_id, None)
+
+    def _drop_idle_locked(self, sock: socket.socket) -> bool:
+        """Remove ``sock`` if it is already idle here: filed twice, it would be lent to two callers at once."""
+        for key, bucket in self._buckets.items():
+            for index, entry in enumerate(bucket):
+                if entry.sock is sock:
+                    del bucket[index]
+                    self._total -= 1
+                    self._stale_dropped += 1
+                    self._discard_weak_locked(entry)
+                    if not bucket:
+                        self._buckets.pop(key, None)
+                    return True
+        return False
 
     def _prune_expired_locked(self, now: float, stale: list[socket.socket]) -> None:
         empty_keys: list[PoolKey] = []
@@ -425,7 +456,10 @@ class EgressConnectionPool:
         ssl_context: Any = None,
         now: float | None = None,
     ) -> bool:
-        """Return a cleanly drained HTTP/1.1 keep-alive socket to the pool, or close it."""
+        """Return a cleanly drained HTTP/1.1 keep-alive socket to the pool, or close it.
+
+        A socket opened under another key, or one that is already idle here, is closed and never filed.
+        """
         evicted: list[socket.socket] = []
         stored = False
         untracked = False
@@ -447,9 +481,10 @@ class EgressConnectionPool:
             if not reusable:
                 return False
             with self._lock:
-                self._checked_out.pop(id(sock), None)
+                opened = self._checked_out.pop(id(sock), None)
                 untracked = True
-                if not self._closed:
+                misfiled = opened is not None and opened[0]() is sock and opened[2] != key
+                if not self._drop_idle_locked(sock) and not misfiled and not self._closed:
                     _drain_dead_weak_locked(self._weak_socks, self._dead_weak_ids)
                     weak_id: int | None = None
                     sock_ref: weakref.ReferenceType[Any] | None = None

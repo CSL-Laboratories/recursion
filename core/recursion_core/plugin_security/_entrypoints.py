@@ -8,7 +8,11 @@ prints one line on stderr for each plugin, saying which and where. A read or
 write the system refuses (a full or read-only disk, no permission, a path that
 is not a folder) prints ``refused: filesystem_refused``
 and the system's message, with no traceback, and returns 1. A usage error
-returns 2. ``install --git`` reads one local bare repository. The entry URL
+returns 2; an empty ``--config`` or ``--state`` (an unset variable in a
+script) is one, and so is a relative ``XDG_CONFIG_HOME`` or ``XDG_STATE_HOME``
+when the command would use it: neither names the person's profile, and the
+default one is never taken in its place. ``--help`` returns 0.
+``install --git`` reads one local bare repository. The entry URL
 is not fetched. Nothing from the fetched tree is executed. ``enable``,
 ``disable`` and ``rollback`` are one command each.
 
@@ -52,13 +56,24 @@ from pathlib import Path
 from .install import (InstallRefused, NothingChanged, disable_plugin, enable_plugin, list_plugins,
                       quarantine_accept, quarantine_drop, quarantine_list, remove_plugin, rollback_generation,
                       unpin_plugin)
-from .registry_source import install_from_registry, list_not_wired, shown_lines
+from .registry_source import install_from_registry, list_not_wired, printable, shown_lines
 
 __all__ = ["main"]
 
 
 class _Usage(Exception):
     pass
+
+
+class _Help(Exception):
+    """``--help`` was given: the help text, for the caller's own stream."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """A parser that never writes to the process's streams and never exits: ``main`` answers for both."""
+
+    def print_help(self, file=None) -> None:
+        raise _Help(self.format_help())
 
 
 # How the person runs this command line: the module invocation, the one the installed package can reach.
@@ -86,7 +101,7 @@ def _state_dir(value: str | None) -> Path:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=COMMAND)
+    parser = _Parser(prog=COMMAND)
     parser.error = _error  # type: ignore[method-assign]
     group = parser.add_subparsers(dest="group", required=True)
     plugin = group.add_parser("plugin")
@@ -160,18 +175,36 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _require_named_folders(args: argparse.Namespace) -> None:
+    """Refuse, as a usage error, a profile folder that is named by nothing or by the working folder alone."""
+    for name, variable in (("config", "XDG_CONFIG_HOME"), ("state", "XDG_STATE_HOME")):
+        given = getattr(args, name, None)
+        if given == "":
+            raise _Usage(f"--{name} is empty; name a folder, or leave it out for the default one")
+        base = os.environ.get(variable)
+        # The daemon refuses a relative one, or reads it from its own working folder: not this one's.
+        if given is None and hasattr(args, name) and base and not os.path.isabs(base):
+            raise _Usage(f"{variable} is {base}, a relative path; set an absolute one, or give --{name}")
+
+
 def _confirm_grant(stdin, err):
     """Ask on a terminal. Only ``y`` or ``yes`` returns True. Anything else is no."""
 
     def confirm(requested, checks):
-        if not getattr(stdin, "isatty", lambda: False)():
+        try:
+            if not getattr(stdin, "isatty", lambda: False)():
+                return False
+        except ValueError:  # a closed stream is no terminal
             return False
         err.write("Requested permissions: %s\n" % ", ".join(requested))
         for line in checks:
             err.write("%s\n" % line)
         err.write("Grant the requested permissions except order? [y/N] ")
         err.flush()
-        line = stdin.readline()
+        try:
+            line = stdin.readline()
+        except ValueError:  # bytes that are no text: no answer
+            return False
         if type(line) is not str:
             return False
         return line.strip().lower() in {"y", "yes"}
@@ -200,9 +233,13 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
         argv = sys.argv[1:]
     try:
         args = _parser().parse_args(argv)
+        _require_named_folders(args)
+    except _Help as exc:
+        out.write(str(exc))
+        return 0
     except _Usage as exc:
         err.write(f"usage: {COMMAND} plugin install|list|remove|enable|disable|rollback|unpin|quarantine|registry "
-                  f"({exc})\n")
+                  f"({printable(exc)})\n")
         return 2
     said = []
 
@@ -215,12 +252,18 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
         said.append(line)
 
     def ask(question):
-        # One question on stderr, one typed line read back; an end of input is no answer.
+        # One question on stderr, one typed line read back. An end of input is no answer, and neither is a
+        # stream that is not there (python sets sys.stdin to None), is closed, or holds bytes that are no text.
         err.write(f"{question}\n")
         flush = getattr(err, "flush", None)
         if flush is not None:
             flush()
-        return inp.readline()
+        if inp is None:
+            return ""
+        try:
+            return inp.readline()
+        except ValueError:
+            return ""
 
     try:
         if args.command == "install":

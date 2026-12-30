@@ -13,7 +13,7 @@ _BASE_URL = re.compile(
 )
 
 _IP_NAMES = ("ipaddress", "_METADATA_V4", "_METADATA_V6", "_CGNAT_NET", "_RFC1918_NETS",
-             "_ULA_NET", "_LINK_LOCAL_V4", "_LINK_LOCAL_V6", "_NAT64_NETS")
+             "_ULA_NET", "_LINK_LOCAL_V4", "_LINK_LOCAL_V6", "_NAT64_NETS", "_RELAY_V4")
 _IP_LOCK = threading.Lock()
 _IP_TABLES = None
 _url = sys.modules[__name__]
@@ -35,13 +35,17 @@ def _get_ip_tables():
                 network = ipaddress.ip_network
                 _IP_TABLES = (
                     ipaddress,
-                    (network("169.254.169.254/32"), network("169.254.170.2/32"),
+                    # Instance metadata, then container credentials: ECS (170.2) and EKS Pod Identity (170.23).
+                    (network("169.254.169.254/32"), network("169.254.170.2/32"), network("169.254.170.23/32"),
                      network("100.100.100.200/32"), network("168.63.129.16/32")),
-                    (network("fd00:ec2::254/128"), network("fd20:ce::254/128")),
+                    # EC2, GCP, EKS Pod Identity, Oracle and Scaleway.
+                    (network("fd00:ec2::254/128"), network("fd20:ce::254/128"), network("fd00:ec2::23/128"),
+                     network("fd00:c1::a9fe:a9fe/128"), network("fd00:42::42/128")),
                     network("100.64.0.0/10"),
                     (network("10.0.0.0/8"), network("172.16.0.0/12"), network("192.168.0.0/16")),
                     network("fc00::/7"), network("169.254.0.0/16"), network("fe80::/10"),
                     (network("64:ff9b::/96"), network("64:ff9b:1::/48"), network("::/96")),
+                    network("192.88.99.0/24"),  # 6to4 relay anycast (RFC 7526); ``is_global`` still says True
                 )
     return _IP_TABLES
 
@@ -55,7 +59,7 @@ def validate_ip_address(raw_ip: str) -> str | None:
     if not text or "[" in text or "]" in text or "%" in text:
         return "ip_malformed"
     (ipaddress, _METADATA_V4, _METADATA_V6, _CGNAT_NET, _RFC1918_NETS, _ULA_NET,
-     _LINK_LOCAL_V4, _LINK_LOCAL_V6, _NAT64_NETS) = _get_ip_tables()
+     _LINK_LOCAL_V4, _LINK_LOCAL_V6, _NAT64_NETS, _RELAY_V4) = _get_ip_tables()
     try:
         addr = ipaddress.ip_address(text)
     except ValueError:
@@ -68,13 +72,14 @@ def validate_ip_address(raw_ip: str) -> str | None:
         if addr.is_loopback: return "ssrf_loopback_refused"
         if any(addr in net for net in _NAT64_NETS): return "ssrf_reserved_ip_refused"
         if addr in _LINK_LOCAL_V6 or addr.is_link_local: return "ssrf_link_local_refused"
-        if addr in _ULA_NET or addr.is_private: return "ssrf_private_ip_refused"
+        # fec0::/10 is the older private range (RFC 3879); ``is_private`` is False and ``is_global`` True for it.
+        if addr in _ULA_NET or addr.is_site_local or addr.is_private: return "ssrf_private_ip_refused"
         return "ssrf_reserved_ip_refused" if (addr.is_unspecified or addr.is_multicast or addr.is_reserved or not addr.is_global) else None
     if any(addr in net for net in _METADATA_V4): return "ssrf_metadata_refused"
     if addr in _LINK_LOCAL_V4 or addr.is_link_local: return "ssrf_link_local_refused"
     if addr in _CGNAT_NET: return "ssrf_cgnat_refused"
     if addr.is_loopback: return "ssrf_loopback_refused"
-    if addr.is_unspecified: return "ssrf_reserved_ip_refused"
+    if addr.is_unspecified or addr in _RELAY_V4: return "ssrf_reserved_ip_refused"
     if any(addr in net for net in _RFC1918_NETS) or addr.is_private: return "ssrf_private_ip_refused"
     return "ssrf_reserved_ip_refused" if (addr.is_multicast or addr.is_reserved or not addr.is_global) else None
 

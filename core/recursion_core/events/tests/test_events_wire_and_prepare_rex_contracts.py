@@ -54,6 +54,21 @@ class Array(list):
     pass
 
 
+def posing(kind, base=object):
+    """A class on ``base`` whose metaclass says it equals ``kind`` and hashes like it, so a set lookup is fooled."""
+    names = {"__eq__": lambda cls, other: other is kind, "__hash__": lambda cls: hash(kind)}
+    return type("Meta", (type,), names)("Posing", (base,), {"__format__": lambda self, spec: "loud"})
+
+
+POSED = (str, int, float, bool, type(None), dict, list)
+
+
+def around(value):
+    """Payloads that hold ``value`` at the top, alone or beside others in a list or a dict, and deeper."""
+    return ({"v": value}, {"v": [value]}, {"v": [1, value]}, {"v": ["a", value]}, {"v": [value, None]},
+            {"v": {"w": value}}, {"v": {"a": 1, "w": value}}, {"v": [{"w": [value]}]}, {"v": {"w": [[value]]}})
+
+
 def bare_log(threshold=LIMIT):
     log = T.TurnLog.__new__(T.TurnLog)      # _prepare reads the threshold only: no file, no lock, no thread
     log._threshold = threshold
@@ -232,6 +247,24 @@ class EventTextTest(unittest.TestCase):
             self.same(event(payload))
             self.assertEqual(answer(D._wire, payload), answer(self.old_wire, payload))
 
+    def test_a_metaclass_that_poses_as_a_json_type_is_not_believed(self):
+        for kind in POSED:
+            for value in (posing(kind)(), posing(kind, tuple)((1, 2))):
+                for payload in (*around(value), {"v": {value: 1}}, {value: 1}):
+                    with self.subTest(kind=kind.__name__, base=type(value).__base__.__name__):
+                        self.same(event(payload))
+                        self.assertEqual(answer(new_event_text, event(payload), 1)[:2], ("refused", "TypeError"))
+                        self.assertEqual(answer(D._wire, payload), answer(self.old_wire, payload))
+            for key, text in (("run_id", "run-1"), ("session_id", "ses-abc"), ("turn_id", "turn-1")):
+                self.same(event({}, **{key: posing(kind, str)(text)}))      # stored as its text, never as "loud"
+
+    def test_a_value_that_holds_itself_twice_is_refused_on_the_first_path(self):
+        loop: list = []
+        loop.extend((loop, loop))
+        with mock.patch.object(D, "_plain", side_effect=[mock.DEFAULT] * 100, wraps=D._plain) as plain:
+            self.assertEqual(answer(D._wire, loop)[1:3], ("ValueError", "value_too_deep"))
+        self.assertLessEqual(plain.call_count, D.MAX_DEPTH + 1)
+
     def test_a_circular_value_is_refused_as_too_deep(self):
         loop: list = []
         loop.append(loop)
@@ -289,6 +322,27 @@ class PrepareTest(unittest.TestCase):
                 for payload in ({"v": value}, {"approval": value, "a": 1}, {"v": [value]}, {"v": {"w": value}}, value):
                     with self.subTest(kind=kind, payload=repr(payload)[:60]):
                         self.same(turn(payload, kind))
+
+    def test_a_metaclass_that_poses_as_a_json_type_is_the_references_refusal(self):
+        for kind in POSED:
+            for value in (posing(kind)(), posing(kind, tuple)((1, 2))):
+                for payload in around(value):
+                    with self.subTest(kind=kind.__name__, base=type(value).__base__.__name__):
+                        with self.assertRaises(T.TurnLogRefusal) as caught:
+                            bare_log()._prepare(turn(payload))
+                        self.assertEqual(caught.exception.reason, "not_a_json_value")
+                        self.assertIsNone(W.owned(turn(payload)))
+                        self.same(turn(payload))
+                for whole in (turn({value: 1}), turn({"v": {value: 1}}), {**turn({}), value: 1}, turn(value),
+                              turn({}, kind=value), turn({}, turn_id=value)):
+                    self.assertEqual(self.same(whole)[:2], ("refused", "TurnLogRefusal"))
+
+    def test_a_subclass_that_poses_as_another_type_is_made_plain(self):
+        for kind in POSED:
+            for base, value in ((str, "text"), (int, 7), (float, 1.5), (dict, {"a": 1}), (list, [1])):
+                for payload in around(posing(kind, base)(value)):
+                    self.assertIsNone(W.owned(turn(payload)))
+                    self.assertEqual(self.same(turn(payload))[0], "ok")
 
     def test_each_malformed_turn(self):
         good = turn({"b": 1, "a": "x" * 64})

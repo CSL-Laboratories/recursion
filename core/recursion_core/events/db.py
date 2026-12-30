@@ -409,19 +409,19 @@ def _check_value(value, depth: int = 0) -> None:
         raise TypeError(f'not a JSON value: {type(value).__name__}')    # the serialiser refuses a non-finite float
 
 
-_TEXT, _LEAVES = frozenset({str}), frozenset({str, int, float, bool, type(None)})
-
-
 def _plain(value, depth: int = 0) -> bool:
-    """Whether every type in ``value`` is exactly a JSON one, within MAX_DEPTH; False leaves it to _check_value."""
+    """Whether a container and all in it are of exact JSON types, within MAX_DEPTH; False: _check_value decides.
+    Types are compared by ``is`` alone: a metaclass may answer ``==`` and a set's lookup as it likes."""
     kind = type(value)
-    if kind is dict and _TEXT.issuperset(map(type, value)):
+    if kind is dict and depth < MAX_DEPTH and all([type(key) is str for key in value]):
         value = value.values()
-    elif kind is not list:
-        return kind in _LEAVES
-    if depth >= MAX_DEPTH or _LEAVES.issuperset(map(type, value)):
-        return depth < MAX_DEPTH
-    return all([type(inner) in _LEAVES or _plain(inner, depth + 1) for inner in value])
+    elif kind is not list or depth >= MAX_DEPTH:
+        return False
+    for inner in value:
+        if not ((kind := type(inner)) is str or kind is int or kind is float or kind is bool or inner is None
+                or _plain(inner, depth + 1)):
+            return False
+    return True
 
 
 def _wire(value) -> str:

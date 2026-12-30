@@ -16,7 +16,8 @@ Rules (PROTOCOL.md, "The record"):
   share an index, and no trial replaces itself);
 * a label claims only what the run is: ``dev`` is the dev set and only it; ``screen``, ``pilot`` and
   ``full`` need k of at least 5, a real engine and a frozen suite;
-* every number is finite: NaN and infinity are refused, in the checks and in the JSON read and written.
+* every number is finite: NaN and infinity are refused, in the checks and in the JSON read and written;
+* every string is text UTF-8 can carry: an unpaired surrogate is refused, since no hash can be taken over it.
 
 ``arm.settings_sha256`` is the hash of the settings BOTH arms must share (engine, model, route, effort,
 permission mode, extra engine arguments; eval/arms.py), not of the arm's name or transport, so two arms
@@ -74,7 +75,8 @@ class _Errors:
         self.items: list = []
 
     def add(self, where: str, message: str) -> None:
-        self.items.append(f"{where}: {message}")
+        # A message can quote the record, so a lone surrogate is escaped: a report must always be printable.
+        self.items.append(f"{where}: {message}".encode("utf-8", "backslashreplace").decode("utf-8"))
 
 
 def _is_int(value) -> bool:
@@ -102,11 +104,23 @@ def _object(errors: _Errors, where: str, value, required: tuple, optional: tuple
     return not missing
 
 
+def _is_text(value: str) -> bool:
+    """Whether UTF-8 can carry the string; JSON's escapes can spell an unpaired surrogate, which it cannot."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _str(errors, where, value, *, nullable=False, choices=None, pattern=None) -> None:
     if value is None and nullable:
         return
     if not isinstance(value, str) or not value:
         errors.add(where, "must be a non-empty string" + (" or null" if nullable else ""))
+        return
+    if not _is_text(value):
+        errors.add(where, "must not hold an unpaired surrogate")
         return
     if choices is not None and value not in choices:
         errors.add(where, f"must be one of {list(choices)}, got {value!r}")

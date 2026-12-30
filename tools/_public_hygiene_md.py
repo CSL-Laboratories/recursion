@@ -490,24 +490,27 @@ def _match_inline_angle(text: str, i: int, n: int, no_close: dict[str, int]) -> 
     return (tag_end, None) if tag_end is not None else None
 
 
-def _parse_inline_link_at(text: str, lparen: int, n: int, no_close: dict[str, int]) -> tuple[str, int] | None:
-    """Parse CommonMark inline link `(dest [title])` starting at `lparen` in strict O(N) amortized time."""
+def _parse_inline_link_at(text: str, lparen: int, n: int, no_close: dict[str, int]) -> tuple[str, int, int] | None:
+    """Parse CommonMark inline link `(dest [title])` at `lparen` in strict O(N) amortized time.
+
+    Returns `(dest, dest_start, end)`; `dest_start` can be on a later line than `lparen`.
+    """
     p = lparen + 1
     while p < n and text[p] in " \t\n": p += 1
     if p >= n: return None
-    if text[p] == ")": return "", p + 1
+    if text[p] == ")": return "", p, p + 1
     dest_res = _parse_dest(text, p, n, allow_nul=True)
     if dest_res is None: return None
     dest, d_end = dest_res
     q = d_end
     while q < n and text[q] in " \t\n": q += 1
-    if q < n and text[q] == ")": return dest, q + 1
+    if q < n and text[q] == ")": return dest, p, q + 1
     if q == d_end or q >= n: return None
     t_end = _parse_title(text, q, n, no_close)
     if t_end is None: return None
     r = t_end
     while r < n and text[r] in " \t\n": r += 1
-    return (dest, r + 1) if (r < n and text[r] == ")") else None
+    return (dest, p, r + 1) if (r < n and text[r] == ")") else None
 
 
 def _match_ref_at(raw: str, op_pos: int, is_img: bool, i: int, n: int, ref_labels: set[str]) -> int | None:
@@ -581,8 +584,8 @@ def _extract_paragraph_links(
                 if is_img or op_pos > deactivated_before:
                     parsed = _parse_inline_link_at(raw, i + 1, n, no_close) if i + 1 < n and raw[i + 1] == "(" else None
                     if parsed is not None:
-                        dest, after = parsed
-                        if dest: links.append((_lineno_monotonic(i + 2), dest))
+                        dest, dest_start, after = parsed
+                        if dest: links.append((_lineno_monotonic(dest_start), dest))
                         if not is_img: deactivated_before = i
                         i = after; continue
                     if ref_labels and (ref_after := _match_ref_at(raw, op_pos, is_img, i, n, ref_labels)) is not None:

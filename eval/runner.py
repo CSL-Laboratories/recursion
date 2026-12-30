@@ -118,7 +118,9 @@ def not_run_trial(trial_id: str, task_id: str, index: int) -> dict:
 
 
 def _set_error(trial: dict, cls: str, detail: str | None) -> None:
-    trial["error"] = {"class": cls, "tier": record_mod.CLASS_TIER[cls], "detail": detail or None}
+    # An engine's JSON can spell a lone surrogate, which the record refuses: escape it, never lose the run to it.
+    detail = detail.encode("utf-8", "backslashreplace").decode("utf-8") if detail else None
+    trial["error"] = {"class": cls, "tier": record_mod.CLASS_TIER[cls], "detail": detail}
 
 
 def grade(task, work: Path, scratch) -> dict:

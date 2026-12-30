@@ -25,11 +25,65 @@ HEADER = struct.Struct(">I")
 MAX_FRAME_BYTES = 1 << 20
 
 
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def _plain_copy(node: Any) -> Any:
+    """``node`` as a built-in ``dict`` or ``list``, reading a subclass's ``items()`` or ``__iter__`` exactly once."""
+    if type(node) is dict:
+        return node.copy()
+    if not issubclass(type(node), dict):
+        return list(node)
+    plain: dict[str, Any] = {}
+    for key, child in list(node.items()):
+        # Checked before it is stored: an equal key of another type would be lost in ``plain``.
+        if type(key) is not str:
+            raise TypeError("frame_key_not_string")
+        if key in plain:
+            raise TypeError("frame_key_repeated")
+        plain[key] = child
+    return plain
+
+
+def _require_string_keys(message: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``message`` in built-in containers; an object key that is not an exact ``str`` is refused.
+
+    ``json.dumps`` writes the keys ``1``, ``True`` and ``None`` as text, so ``{1: "a", "1": "b"}`` would leave here
+    with a repeated key that ``decode_body`` refuses. It is a ``TypeError``, as ``json.dumps`` raises for a key or a
+    value it cannot write: the servers answer a reply's ``FrameError`` as one that is too large. The copy is what
+    gets written, so a container that reads differently the second time, or that another thread changes, cannot put
+    anything in the frame that was not checked. The walk is an explicit stack and copies a container once, so a
+    shared one stays shared, and depth and cycles are left for ``json.dumps`` to refuse.
+    """
+    snapshot = _plain_copy(message)
+    copies: dict[int, Any] = {id(message): snapshot}
+    held: list[Any] = [message]  # keeps each original alive, so no id in ``copies`` is reused during the walk
+    stack: list[Any] = [snapshot]
+    while stack:
+        node = stack.pop()
+        keyed = type(node) is dict
+        for key, child in node.items() if keyed else enumerate(node):
+            if keyed and type(key) is not str:
+                raise TypeError("frame_key_not_string")
+            kind = type(child)
+            if kind in _SCALARS or not issubclass(kind, (dict, list, tuple)):
+                continue
+            plain = copies.get(id(child))
+            if plain is None:
+                plain = copies[id(child)] = child.copy() if kind is dict or kind is list else _plain_copy(child)
+                held.append(child)
+                if plain:
+                    stack.append(plain)
+            node[key] = plain  # replaces a value in place: the size and the order of ``node`` do not change
+    return snapshot
+
+
 def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
     if not isinstance(message, dict):
         raise FrameError("frame_not_object")
     try:
-        body = json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        plain = _require_string_keys(message)
+        body = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except RecursionError:
         # A deeply nested message must refuse as a frame error, not kill the worker.
         raise FrameError("frame_too_deep") from None

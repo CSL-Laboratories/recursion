@@ -112,6 +112,18 @@ def finite_number(value: object) -> bool:
         return False
 
 
+def _exact_text(value: object) -> str | None:
+    """``value`` as an exact ``str`` when it is a non-empty string, else None. Never raises.
+
+    The real type is asked, not ``__class__``. A ``str`` subclass (an enum member) is copied to its plain
+    text: a subclass may be unhashable, or format as something else, and it would reach the breaker key.
+    """
+
+    if not issubclass(type(value), str):
+        return None
+    return str.__str__(value) or None
+
+
 class RouteError(Exception):
     """A typed refusal; ``code`` is one of ``CODES``."""
 
@@ -126,10 +138,12 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
 
     if not isinstance(request, Mapping):
         raise RouteError(REQUEST_INVALID, "request is not an object")
-    if request.get("contract") != CONTRACT_VERSION:
+    texts = {"contract": _exact_text(request.get("contract"))}
+    if texts["contract"] != CONTRACT_VERSION:
         raise RouteError(REQUEST_INVALID, "contract")
     for name in ("request_id", "tenant", "prompt"):
-        if not isinstance(request.get(name), str) or not request[name]:
+        texts[name] = _exact_text(request.get(name))
+        if texts[name] is None:
             raise RouteError(REQUEST_INVALID, name)
     deadline = request.get("deadline_s")
     if not finite_number(deadline) or deadline <= 0:
@@ -137,26 +151,34 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
     route = request.get("route")
     if not isinstance(route, Mapping):
         raise RouteError(REQUEST_INVALID, "route")
-    engine = route.get("engine")
+    engine = _exact_text(route.get("engine"))
     valid_engines = ENGINES if allowed_engines is None else allowed_engines
-    if not isinstance(engine, str) or engine not in valid_engines:
-        raise RouteError(ENGINE_UNKNOWN, str(engine))
-    if not isinstance(route.get("model"), str) or not route["model"]:
+    if engine is None:  # named, never formatted: str() raises for 10**5000 and for a deeply nested list
+        raise RouteError(ENGINE_UNKNOWN, "route.engine")
+    if engine not in valid_engines:
+        raise RouteError(ENGINE_UNKNOWN, engine)
+    model = _exact_text(route.get("model"))
+    if model is None:
         raise RouteError(REQUEST_INVALID, "route.model")
     conn = route.get("connection")
-    if not isinstance(conn, Mapping) or conn.get("kind") not in CONNECTION_KINDS:
+    if not isinstance(conn, Mapping):
         raise RouteError(REQUEST_INVALID, "route.connection.kind")
-    if not isinstance(conn.get("id"), str) or not conn["id"]:
+    conn = dict(conn)
+    conn_texts = {name: _exact_text(conn[name]) for name in
+                  ("kind", "id", "key_source", "credential_env", "method") if name in conn}
+    conn.update((name, text) for name, text in conn_texts.items() if text is not None)
+    kind = conn_texts.get("kind")
+    if kind not in CONNECTION_KINDS:
+        raise RouteError(REQUEST_INVALID, "route.connection.kind")
+    if conn_texts.get("id") is None:
         raise RouteError(REQUEST_INVALID, "route.connection.id")
-    key_source = conn.get("key_source", "custody")
+    key_source = conn_texts.get("key_source", "custody")
     if key_source not in ("custody", "api_key_helper") or (key_source == "api_key_helper" and (
-            conn["kind"] != "api_key" or engine != "claude_code")):
+            kind != "api_key" or engine != "claude_code")):
         raise RouteError(REQUEST_INVALID, "route.connection.key_source")
-    if conn["kind"] == "api_key" and key_source == "custody" and not (
-            isinstance(conn.get("credential_env"), str) and conn["credential_env"]):
+    if kind == "api_key" and key_source == "custody" and conn_texts.get("credential_env") is None:
         raise RouteError(REQUEST_INVALID, "route.connection.credential_env")
-    if conn["kind"] == "passthrough" and (engine != "claude_code" or not (
-            isinstance(conn.get("method"), str) and conn["method"])):
+    if kind == "passthrough" and (engine != "claude_code" or conn_texts.get("method") is None):
         raise RouteError(REQUEST_INVALID, "route.connection.method")
     if "limits" in route:
         from recursion_core.routes.limits import validate_limits  # local: limits imports this module
@@ -165,8 +187,9 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
     if engine in PROFILE_ENGINES and not isinstance(route.get("profile"), Mapping):
         raise RouteError(REQUEST_INVALID, "route.profile")
     out = dict(request)
+    out.update(texts)
     out["route"] = dict(route)
-    out["route"]["connection"] = dict(conn)
+    out["route"].update(engine=engine, model=model, connection=conn)
     return out
 
 
@@ -182,27 +205,33 @@ def vendor_reset(epoch: object, clock: Callable[[], float], wall: Callable[[], f
 
     ``clock`` is the breaker and deadline clock and may be monotonic. ``wall`` reads Unix epoch
     seconds (``time.time``). The same function for both leaves the number unchanged, which is what
-    the fakes do. A value that is not a ``finite_number``, or a reset that is already past on
-    ``clock``, becomes None so the breaker uses its own cooldown instead of treating a real epoch
-    as eight days away.
+    the fakes do. A value or a reading of either clock that is not a ``finite_number``, or a
+    reset that is already past on ``clock``, becomes None so the breaker uses its own cooldown
+    instead of treating a real epoch as eight days away.
     """
 
     if not finite_number(epoch):
         return None
-    translated = clock() + (float(epoch) - wall())
-    if not math.isfinite(translated) or translated <= clock():
+    now, unix = clock(), wall()
+    if not (finite_number(now) and finite_number(unix)):
         return None
-    return translated
+    translated = now + (float(epoch) - unix)
+    later = clock()
+    return translated if finite_number(translated) and finite_number(later) and translated > later else None
 
 
 def limit_signal(scope: str, source: str, *, model: str | None = None, reset_at: float | None = None) -> dict:
-    """Build a limit signal. Adapters call this only from typed vendor fields, never from text."""
+    """Build a limit signal. Adapters call this only from typed vendor fields, never from text.
 
-    if scope not in ("connection", "model") or (scope == "model" and not model):
+    A model scope needs a model id string: the breaker ignores a signal that names anything else.
+    """
+
+    model = _exact_text(model) if scope == "model" else None
+    if scope not in ("connection", "model") or (scope == "model" and model is None):
         raise ValueError(scope)
     if not finite_number(reset_at):
         reset_at = None
-    return {"scope": scope, "model": model if scope == "model" else None, "reset_at": reset_at, "source": source}
+    return {"scope": scope, "model": model, "reset_at": reset_at, "source": source}
 
 
 def event(kind: str, source: str, data: Mapping | None = None) -> dict:
@@ -213,6 +242,9 @@ def result(request_id: str, code: str | None, *, text: str = "", limit: dict | N
            events: list | None = None, detail: str = "", retry_at: float | None = None) -> dict:
     if code is not None and code not in CODES:
         raise ValueError(code)
+    request_id = _exact_text(request_id) or ""  # a refused request's own id reaches here: stays strict JSON
+    if not finite_number(retry_at):  # as a signal's reset_at: a result stays strict JSON
+        retry_at = None
     return {
         "contract": CONTRACT_VERSION,
         "request_id": request_id,

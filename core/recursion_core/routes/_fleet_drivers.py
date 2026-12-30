@@ -13,7 +13,7 @@ import math
 import re
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
 
 from recursion_core.child_env import profile_for
@@ -40,6 +40,7 @@ _SAFE_ERROR_TAGS = frozenset({
     "api_error", "context_overflow", "content_filter", "engine_error", "internal_error",
     "invalid_request", "overloaded", "permission_denied", "timeout", "tool_error", "transport_error",
 })
+_ERROR_HINTS = ("resets_at", "resetsAt", "retry_after_s", "scope", "model")  # what a limit is read from, with its tag
 
 DEVIN_SCRUB = ("DEVIN_API_KEY", "DEVIN_HOME", "DEVIN_BASE_URL", "DEVIN_AUTH_TOKEN")
 DEVIN_API_KEY_ENV = ("DEVIN_API_KEY",)
@@ -304,7 +305,8 @@ def _pi_error(message: object) -> dict | None:
         return None
     return {
         "type": "error",
-        "error": message.get("error") if message.get("error") is not None else message.get("stopReason"),
+        "error": message.get("error"),
+        "code": message.get("code"),
         "status": message.get("status"),
         "message": message.get("errorMessage"),
         "retry_after_s": message.get("retry_after_s"),
@@ -313,6 +315,20 @@ def _pi_error(message: object) -> dict | None:
         "scope": message.get("scope"),
         "model": message.get("model"),
     }
+
+
+def _error_key(err: Mapping) -> tuple:
+    """All that is read of an error, to look it up: two errors with the same key come to the same.
+
+    Each value has its type: ``True == 1``, but only 1 is a wait. Nothing reads inside a nested one.
+    """
+    tag, status, text, src = _error_fields(err)
+    values = (tag, status, text, *(holder.get(name) for holder in (src, err) for name in _ERROR_HINTS))
+    return tuple((type(value), None if isinstance(value, (dict, list)) else value) for value in values)
+
+
+def _message_id(message: Mapping) -> str:
+    return message["id"] if isinstance(message.get("id"), str) else ""
 
 
 def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
@@ -338,7 +354,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     usage_seen = False
     msg_delta_seen = False
     turn_msg_seen = False
-    turn_errors: list[dict] = []  # of the messages of this turn, which its turn_end repeats
+    turn_errors: set[tuple] = set()  # of the messages of this turn, which its turn_end repeats
+    streamed_errors: dict[tuple, set[str]] = {}  # of every turn, which agent_end repeats, with their message ids
     text_parts: list[str] = []
     bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
     recorded: list[_Report] = []
@@ -350,6 +367,23 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
         if err is not None:
             last_error = _surer_error(err, last_error)
             limit = _merge_limit(_typed_limit_from_msg(engine, err, f"{engine}.error", clock, wall_clock), limit)
+
+    # Reading a repeated retry hint again would move its reset, so an error that a frame only repeats is not noted.
+    def note_streamed(message: object, repeated: Collection[tuple] = ()) -> None:
+        failed = _pi_error(message)
+        if failed is not None:
+            key = _error_key(failed)
+            streamed_errors.setdefault(key, set()).add(_message_id(message))
+            if key not in repeated:
+                note_error(failed)
+            turn_errors.add(key)
+
+    def note_final(message: object) -> None:
+        failed = _pi_error(message)
+        if failed is not None:
+            ids, message_id = streamed_errors.get(_error_key(failed), ()), _message_id(message)
+            if not ids or (message_id and message_id not in ids and "" not in ids):  # another id: another message
+                note_error(failed)
 
     try:
         process.close_stdin()
@@ -404,10 +438,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
-                failed = _pi_error(msg.get("message"))
-                if failed is not None:
-                    turn_errors.append(failed)
-                    note_error(failed)
+                note_streamed(msg.get("message"))
             elif kind == "turn_end":
                 if not turn_msg_seen:
                     got_u = _consume_pi_message(
@@ -415,10 +446,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         collect_text=not msg_delta_seen, record_usage=True,
                     )
                     usage_seen = usage_seen or got_u
-                failed = _pi_error(msg.get("message"))
-                if failed not in turn_errors:  # reading a repeated retry hint again would move its reset
-                    note_error(failed)
-                turn_errors = []
+                note_streamed(msg.get("message"), turn_errors)
+                turn_errors.clear()
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = False
@@ -431,7 +460,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         for index, entry in enumerate(messages):  # first: the slower work below may not finish
                             if index % _CHECK_EVERY == _CHECK_EVERY - 1:
                                 check()
-                            note_error(_pi_error(entry))
+                            note_final(entry)
                         _reconcile_agent_end_text(messages, text_parts, bounds, check)
                         fresh = _unrecorded_usage(
                             messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)

@@ -473,6 +473,103 @@ class FrameTest(unittest.TestCase):
         turn = [self.failed(kind, **self.LIMIT, retry_after_s=90) for kind in ("message_end", "turn_end")]
         self.assertGreater(self.reset_at(*turn, *turn), 112.0)  # the next turn states a limit of its own
 
+    def test_an_agent_end_that_repeats_a_streamed_error_does_not_move_its_reset(self) -> None:
+        """A limit is read at 0 s with a wait of 90 s, and the last frame comes at 95 s: the breaker waits its 300 s."""
+        def limited(message_id: str = "", **fields) -> dict:
+            named = {"id": message_id} if message_id else {}
+            return self.failed("message_end", **{**self.LIMIT, "retry_after_s": 90, **named, **fields})
+
+        other_words = limited("a", details={"n": 1})
+        other_words["message"]["stopReason"] = "aborted"
+        for name, streamed, listed, reset, retry in (
+            ("no messages", [limited("a")], [], 90.0, 395.0),
+            ("the same", [limited("a")], [limited("a")], 90.0, 395.0),
+            ("without ids", [limited()], [limited()], 90.0, 395.0),
+            ("streamed without its id", [limited()], [limited("a")], 90.0, 395.0),
+            ("listed without its id", [limited("a")], [limited()], 90.0, 395.0),
+            ("twice", [limited("a")], [limited("a"), limited("a")], 90.0, 395.0),
+            ("of two turns", [limited("a"), {"type": "turn_end"}, limited("b")],
+             [limited("a"), limited("b")], 90.0, 395.0),
+            ("of a turn_end", [{**limited("a"), "type": "turn_end"}], [limited("a")], 90.0, 395.0),
+            ("in other words", [limited("a")], [other_words], 90.0, 395.0),
+            ("another message", [limited("a")], [limited("a"), limited("b")], 185.0, 185.0),
+            ("another wait", [limited("a")], [limited("a", retry_after_s=120)], 215.0, 215.0),
+            ("not streamed", [], [limited("a")], 185.0, 185.0),
+        ):
+            with self.subTest(name):
+                start = FakeClock()()
+                end = {"type": "agent_end", "messages": [one["message"] for one in listed]}
+                res, breaker, clock = self.handle([*streamed, end], 200.0, last_line_s=95.0)
+                self.assertEqual((res["code"], clock()), (c.PLAN_LIMIT, start + 95.0))
+                self.assertEqual((res["limit"]["reset_at"], res["limit_notice"]["reset_at"]),
+                                 (start + reset, start + retry))
+                clock.advance(90.0)
+                self.assertEqual(breaker.admit("api_key:k", "m", "t2")["admitted"], retry <= 185.0)
+
+    def test_many_repeated_errors_are_looked_up_in_linear_time(self) -> None:
+        size = 4000
+        streamed = [self.failed("message_end", **self.LIMIT, id=f"m{i}", retry_after_s=90 + i / size,
+                                errorMessage=f"e{i}") for i in range(size)]
+        end = {"type": "agent_end", "messages": [one["message"] for one in streamed]}
+        took = []
+        for _ in range(3):  # the best of three: another process may take the processor
+            clock = FakeClock(0.0)
+            process = FakeProcess([*streamed, end], clock)
+            real = process.read_line
+
+            def read_line(timeout_s: float, process=process, real=real, clock=clock):
+                line = real(timeout_s)
+                if not process.script:
+                    clock.advance(95.0)
+                    took.append(-time.perf_counter())
+                return line
+
+            process.read_line = read_line
+            res = fd.drive_jsonl_turn("pi", process, request(engine="pi", model="m"), 200.0, [],
+                                      clock=clock, wall_clock=clock)
+            took[-1] += time.perf_counter()
+            self.assertEqual(res["limit"]["reset_at"], 90 + (size - 1) / size)
+        self.assertLess(min(took), 0.5)  # comparing each message with each error takes seconds
+
+    def test_a_corrected_hint_is_read_although_it_equals_the_wrong_one(self) -> None:
+        """JSON ``true`` is no wait, but it equals 1 in Python."""
+        for wait in (1, 1.0):
+            for name, wrong, right in (
+                ("envelope", {**self.LIMIT, "retry_after_s": True}, {**self.LIMIT, "retry_after_s": wait}),
+                ("error object", *({"error": {"type": "rate_limit", "status": 429, "retry_after_s": one}}
+                                   for one in (True, wait))),
+            ):
+                message, end = self.failed("message_end", **wrong), {"type": "agent_end"}
+                turn, last = self.failed("turn_end", **right), self.failed("", **right)["message"]
+                for where, script in {
+                    "turn": [message, turn, end],
+                    "turn, then listed": [message, turn, {**end, "messages": [last]}],
+                    "listed": [message, {**end, "messages": [last]}],
+                }.items():
+                    with self.subTest(name, where=where, wait=wait):
+                        self.assertEqual(self.reset_at(*script), 24.0)  # the second frame is read at 23
+
+    def test_the_code_of_a_message_is_read_when_its_error_gives_no_tag(self) -> None:
+        answer, end = {"type": "message_end", "message": said(3)}, {"type": "agent_end"}
+        for tag, expected in (*((tag, (c.PLAN_LIMIT, "open")) for tag in sorted(fd._LIMIT_ERROR_TAGS)),
+                              *((tag, (c.AUTH_FAILED, "closed")) for tag in sorted(fd._AUTH_ERROR_TAGS)),
+                              ("overloaded", (c.ENGINE_ERROR, "closed")), (None, (c.ENGINE_ERROR, "closed"))):
+            for error in ({}, {"error": None}, {"error": {}}, {"error": {"type": None, "code": None}},
+                          {"error": {"type": None, "code": None, "status": None}}):
+                fields = {"code": tag, **error}
+                message, turn = self.failed("message_end", **error), self.failed("turn_end", **fields)
+                for name, script in {
+                    "message": [self.failed("message_end", **fields), end],
+                    "turn": [answer, turn, end],
+                    "corrected by the turn": [message, turn, end],
+                    "agent": [answer, {**end, "messages": [said(3), turn["message"]]}],
+                    "result": [{"type": "result", "status": "error", **fields}],
+                }.items():
+                    with self.subTest(name, tag=tag, error=error):
+                        self.assertEqual(self.outcome(*script), expected)
+        own = {"code": "rate_limit", "error": {"type": "engine_error"}}  # a tag of its own is not replaced
+        self.assertEqual(self.outcome(self.failed("message_end", **own), end), (c.ENGINE_ERROR, "closed"))
+
     def test_a_result_with_an_error_code_is_not_an_answer(self) -> None:
         login = {"type": "error", **self.LOGIN}
         for tag, code in (*((tag, c.PLAN_LIMIT) for tag in sorted(fd._LIMIT_ERROR_TAGS)),

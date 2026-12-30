@@ -113,6 +113,8 @@ def params_refusal(method: str, params: object):
                 or (field == "approval_id" and not _APPROVAL_ID.fullmatch(value)) \
                 or (field == "digest" and not _DIGEST.fullmatch(value)):
             return {"code": "request_invalid", "detail": field}
+    if any(type(field) is not str for field in params):
+        return {"code": "request_invalid", "detail": "params"}
     for field in sorted(params):
         if field not in _NEEDS[method]:
             return {"code": "request_invalid", "detail": field}
@@ -124,11 +126,13 @@ def list_params_refusal(params: object):
     approval id), all optional, nothing else."""
     if type(params) is not dict:
         return {"code": "request_invalid", "detail": "params"}
+    if any(type(field) is not str for field in params):  # names that are not text do not sort with ones that are
+        return {"code": "request_invalid", "detail": "params"}
     for field in sorted(params):
         value = params[field]
         if field not in _LIST_PARAMS \
                 or (field == "session_id" and not (type(value) is str and _LOG_ID.fullmatch(value))) \
-                or (field == "state" and value not in STATES) \
+                or (field == "state" and not (type(value) is str and value in STATES)) \
                 or (field == "limit" and not (type(value) is int and 1 <= value <= 1000)) \
                 or (field == "after" and not (type(value) is str and _APPROVAL_ID.fullmatch(value))):
             return {"code": "request_invalid", "detail": field}
@@ -172,6 +176,12 @@ def answer_prompt(record: dict, principal: dict, params: dict, at: str) -> tuple
     expiry that was already due: a pending record answered at or after ``expires_at`` comes back ``expired`` (the
     queue writes it, with ``approval.answered``) and the answer is ``conflict``/``already_resolved``."""
     _at(at)
+    # A field that only compares equal to the right one (``True`` for revision 1, a ``str`` subclass for the digest)
+    # is not whole, and a word that is neither answer is not a denial. The queue's own path comes here directly.
+    for field, kind in (("surface", str), ("expected_revision", int), ("digest", str), ("answer", str)):
+        value = params.get(field)
+        if type(value) is not kind or (field == "answer" and value not in ("approve", "deny")):
+            return restored(record), {"code": "request_invalid", "detail": field}
     _require_shape(record)
     record = restored(record)
     if params.get("approval_id") != record["approval_id"]:
@@ -250,12 +260,13 @@ def consume(record: dict, kept: object, revision: object, digest: object, bindin
     if effects.record_problems(record):
         raise ApprovalRefused("record_invalid")
     held = copy.deepcopy(record)
-    # A revision is a whole number and nothing that only compares equal to one (``True``, ``1.0``).
-    if type(revision) is not int or (revision, digest) != (record["revision"], record["digest"]):
+    # A revision is a whole number and nothing that only compares equal to one (``True``, ``1.0``); a digest is text.
+    if type(revision) is not int or type(digest) is not str or (revision, digest) != (record["revision"], record["digest"]):
         raise ApprovalRefused("approval_mismatch")
     if record["source"] == "engine_tool":
         effect = record["effect"]
-        if (type(kept) is not dict or binding != kept or binding_problem(kept) is not None
+        if (type(kept) is not dict or binding_problem(kept) is not None
+                or binding_problem(binding) is not None or binding != kept
                 or binding.get("approval_id") != record["approval_id"]
                 or binding.get("run_id") != effect["run_id"] or binding.get("engine") != effect["engine"]):
             raise ApprovalRefused("binding_mismatch")

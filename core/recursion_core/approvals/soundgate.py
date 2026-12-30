@@ -189,6 +189,8 @@ class SoundgatePolicy:
 
     def with_mode(self, principal: PrincipalKind, mode: BarrierMode) -> SoundgatePolicy:
         """A copy of this policy with ``principal`` under ``mode``; validated like any other."""
+        if type(principal) is not PrincipalKind:  # checked before it is hashed: an equal key would keep ours
+            raise SoundgateConfigError("modes: a principal or a mode is not one of ours")
         modes = dict(self._by_principal)
         modes[principal] = mode
         return SoundgatePolicy(modes=modes, auto_allow=self.auto_allow, audit_timeout_s=self.audit_timeout_s,
@@ -505,4 +507,5 @@ class SoundgateBarrier:
         for ticket in waiting:
             ticket.done.set()
         if timeout is not None and threading.get_ident() != self._worker.ident:
-            self._worker.join(timeout)
+            # A NaN waits for nothing, and a wait past what the platform can time is the longest it can.
+            self._worker.join(min(max(0.0, timeout), threading.TIMEOUT_MAX))

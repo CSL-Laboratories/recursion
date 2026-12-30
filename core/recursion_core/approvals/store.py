@@ -107,18 +107,18 @@ def insert(tx, record: dict, binding: dict | None) -> None:
 
 def load(tx, approval_id: str):
     """The record as the core holds it (``restored``), or ``None`` when there is no such row. A row that is
-    there but is not a JSON object of approval.v1's shape is ``record_invalid``: it is not an unknown
-    approval, and nothing (the deadline worker included) reads its members."""
+    there but is not a JSON object of approval.v1's shape, or holds another approval's record, is
+    ``record_invalid``: it is not an unknown approval, and nothing (the deadline worker included) reads its members."""
     rows = tx.execute("SELECT record FROM approvals_records WHERE approval_id = ?", (approval_id,))
     if not rows:
         return None
     try:
         held = json.loads(rows[0][0])
-    except (ValueError, TypeError):
-        raise ApprovalRefused("record_invalid") from None
-    if type(held) is not dict or shape_problem(held) is not None:
-        raise ApprovalRefused("record_invalid")
-    return restored(held)
+        if shape_problem(held) is None and held["approval_id"] == approval_id:
+            return restored(held)
+    except (ValueError, TypeError, RecursionError):  # nested too deep to read or to copy is damage too
+        pass
+    raise ApprovalRefused("record_invalid")
 
 
 def set_aside(tx, approval_id: str) -> None:
@@ -142,9 +142,10 @@ def binding_of(tx, approval_id: str):
     if not rows:
         return None
     try:
-        return json.loads(rows[0][0])
-    except ValueError:
+        binding = json.loads(rows[0][0])
+    except (ValueError, TypeError, RecursionError):
         return None
+    return binding if type(binding) is dict else None
 
 
 def save(tx, record: dict, *, answered: bool = False) -> None:
@@ -164,9 +165,10 @@ def vetoed(tx, digest: str) -> bool:
     for (text,) in found:
         try:
             held = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return True  # the row's state says refused and its text names the digest: damage never lifts a veto
-        if type(held) is dict and held.get("digest") == digest:
+        named = held.get("digest") if type(held) is dict else None
+        if type(named) is not str or named == digest:  # a record with no digest of its own is damage as well
             return True
     return False
 
@@ -181,7 +183,11 @@ _ENDS_LOCK = threading.Lock()
 def declare_end(store, reader, source: str, seconds: int) -> None:
     """``reader``, the declaring gate, ends every record of ``source`` on ``store`` at its request time plus
     ``seconds``, for as long as it lives. The shortest end declared on a store is the one every gate and every
-    consumer of it enforces (``end_of``); the queue's answer path reads the record's stored ``expires_at``."""
+    consumer of it enforces (``end_of``); the queue's answer path reads the record's stored ``expires_at``.
+    ``seconds`` is a whole number of at least one, else ``timeout``: a NaN would order before no other figure and
+    so lift the shorter end of every gate on the store."""
+    if type(seconds) is not int or seconds < 1:
+        raise ApprovalRefused("timeout")
     with _ENDS_LOCK:
         _ENDS[reader] = (store, source, seconds)
 
@@ -202,7 +208,10 @@ def end_of(store, record: dict) -> int:
 
 
 def past_deadline(store, record: dict, now_ms: int) -> bool:
-    """Whether an approved record's end has come (``end_of``): at that moment or after it nothing carries it out."""
+    """Whether an approved record's end has come (``end_of``): at that moment or after it nothing carries it out.
+    ``now_ms`` is a whole number, else ``timestamp``: no end ever comes for a clock that reads NaN or -inf."""
+    if type(now_ms) is not int:
+        raise ApprovalRefused("timestamp")
     return record["state"] == "approved" and now_ms >= end_of(store, record)
 
 
@@ -280,10 +289,10 @@ def list_summaries(tx, *, session_id=None, state=None, limit: int = 100, after: 
     for approval_id, text in rows[:limit]:
         try:
             record = json.loads(text)
-            if shape_problem(record) is not None:
+            if shape_problem(record) is not None or record["approval_id"] != approval_id:
                 raise ValueError("record_invalid")
             summaries.append(summary_of(record))
-        except (ValueError, TypeError, KeyError):  # an unreadable row cannot be shown or answered
+        except (ValueError, TypeError, KeyError, RecursionError):  # an unreadable row cannot be shown or answered
             log.error("approval %s cannot be read; left out of the list", approval_id)
     more = len(rows) > limit
     return summaries, (rows[limit - 1][0] if more and rows[:limit] else None)

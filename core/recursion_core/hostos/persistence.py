@@ -408,13 +408,8 @@ class _PosixPersistence(HostPersistence):
         return checked
 
     def _acquire_with_check(
-        self,
-        state_dir: str | None = None,
-        *,
-        lock_name: str = POSIX_LOCK_NAME,
-        create: bool = True,
-        repair: bool = False,
-        service_owned: bool = False,
+        self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME,
+        create: bool = True, repair: bool = False, service_owned: bool = False,
     ) -> tuple[StateRootCheck, InstanceLock]:
         name = _validate_lock_name(lock_name)
         try:
@@ -522,6 +517,9 @@ class LinuxPersistence(_PosixPersistence):
                 rendered = daemon_unit.render_unit(args, state_home=state_home)
         except InstallRefused as exc:
             raise PersistenceRefused("request_invalid", exc.kind, exc.detail) from None
+        # systemd's utf8_is_valid refuses the 66 noncharacters, which Python encodes; surrogates are refused above.
+        if state_home and any(0xFDD0 <= ord(ch) <= 0xFDEF or ord(ch) & 0xFFFE == 0xFFFE for ch in state_home):
+            raise PersistenceRefused("request_invalid", "state_home_invalid", "the unit's state folder holds a Unicode noncharacter")
         base_state = f"{state_home.rstrip('/')}/recursion" if state_home else "~/.local/state/recursion"
         return ServicePlan(self.platform, self.supervisor, action, daemon_unit.UNIT_NAME, commands,
                            "systemd_unit", rendered, base_state, f"{base_state}/{POSIX_LOCK_NAME}", self.cli_gate_status)

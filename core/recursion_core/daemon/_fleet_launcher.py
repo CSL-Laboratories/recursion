@@ -237,7 +237,8 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             folded_mcp[ENV_GROK_HOME.lower()] = ENV_GROK_HOME
         seen_folded = {}
         for k in list(parent):
-            low = k.lower()
+            # Fold ASCII only, as Windows does here: str.lower also turns U+212A (the Kelvin sign) into "k".
+            low = k.lower() if k.isascii() else k
             if low in folded_mcp:
                 if low in seen_folded or k != folded_mcp[low]:
                     raise refused_fn(f'child_env:{folded_mcp[low]}:env_name_ambiguous')

@@ -13,7 +13,9 @@ Three steps, each refusing with ``PublishRefused`` (``ApprovalRefused`` for the 
    refused, and consumed), checks the branch is still at the plan's generation, refuses a Windows
    publish of more than one file before any byte is written, then reads the checkout again and refuses
    (``host_changed``) unless the root has the same identity and the tree has the captured base digest.
-   Each file is checked once more just before its swap.
+   It also refuses (``too_many_dirs``), on every platform and before any byte is written, when the
+   directories on the host and those the plan adds together exceed ``capture.MAX_DIRS``: the published
+   checkout could not be captured again. Each file is checked once more just before its swap.
 
 How files land:
 
@@ -47,7 +49,7 @@ from types import MappingProxyType
 
 from recursion_core.vfs import names
 from recursion_core.vfs.guard import PathGuard
-from recursion_core.vfs.capture import CaptureRefused, capture_tree, FILE_ATTRIBUTE_REPARSE_POINT
+from recursion_core.vfs.capture import CaptureRefused, capture_tree, FILE_ATTRIBUTE_REPARSE_POINT, MAX_DIRS
 from recursion_core.vfs.overlay import Branch, Mount
 
 LINES_VERSION = "lazy_vfs.publish.v1"
@@ -236,6 +238,13 @@ def _verify_host(plan: PublishPlan) -> None:
         raise PublishRefused("host_changed", "the root is another directory than the one captured")
     if now.tree_digest != plan.base_digest:
         raise PublishRefused("host_changed", "the checkout changed after it was captured")
+    # Folded like ``now.dirs``: a directory the host already has, even an empty one, is not made again.
+    needed = {part.lower() for change in plan.changes if change.action == "add"
+              for part in names.ancestors(change.name)}
+    projected = len(now.dirs | needed)
+    if projected > MAX_DIRS:
+        raise PublishRefused("too_many_dirs", "the checkout would hold %d directories, over %d"
+                             % (projected, MAX_DIRS))
 
 
 def _by_fd_supported() -> bool:

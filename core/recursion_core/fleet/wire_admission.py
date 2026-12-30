@@ -384,6 +384,12 @@ def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> d
     raise WireAdmissionError(E_WIRE_ADMISSION, "unknown schema")
 
 
+def _is_number(value: object) -> bool:
+    # Identity, not membership: a metaclass __eq__ can equal any type.
+    t = type(value)
+    return t is int or t is float
+
+
 def _savi_pass(record, alpha):
     fields = {"schema", "gate", "verdict", "e_value_str", "candidate_id", "e_value", "e_plus"}
     if (not isinstance(record, Mapping) or not set(record) <= fields or record.get("schema") != SAVI_DECISION_SCHEMA
@@ -396,13 +402,13 @@ def _savi_pass(record, alpha):
     except (ValueError, OverflowError):
         return False
     return (math.isfinite(value) and repr(value) == record["e_value_str"] and value >= 1.0 / alpha
-            and all(type(record[k]) in (int, float) and record[k] == value for k in ("e_value", "e_plus") if k in record))
+            and all(_is_number(record[k]) and record[k] == value for k in ("e_value", "e_plus") if k in record))
 
 
 def _validate_crossover_inputs(agent_count, alpha):
     if type(agent_count) is not int or agent_count <= 0:
         raise WireAdmissionError(E_WIRE_ADMISSION)
-    if type(alpha) not in (int, float) or not 0 < alpha < 1 or not math.isfinite(alpha):
+    if not _is_number(alpha) or not 0 < alpha < 1:
         raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha")
 
 
@@ -417,6 +423,8 @@ def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alp
 
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
+    if timeout is not None and not (_is_number(timeout) and timeout <= threading.TIMEOUT_MAX):
+        raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid timeout")
     return wake_event.wait(timeout), 0
 
 
@@ -460,7 +468,7 @@ class FleetAdmissionController:
 
     def _cwnd(self, val):
         val = self._quota_broker.cwnd_sum() if self._quota_broker is not None else val
-        if type(val) not in (int, float) or val < 0 or val > sys.float_info.max or not math.isfinite(val):
+        if not _is_number(val) or not 0 <= val <= sys.float_info.max:
             raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
         return int(val)
 

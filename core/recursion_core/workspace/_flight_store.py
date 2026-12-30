@@ -12,16 +12,14 @@ from typing import Any
 
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace._durable_io import TaintLatch, fsync_or_taint, replace_atomic
-from recursion_core.workspace._flight_workspace_capture import (
-    deserialize_provenance_envelope, serialize_provenance_envelope,
-)
+from recursion_core.workspace._flight_workspace_capture import deserialize_provenance_envelope, serialize_provenance_envelope
 from recursion_core.workspace._flight_schema import (
     BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, DEFAULT_MAX_CACHE_RAM_BYTES, FLIGHT_ENVELOPE_SCHEMA,
     FLIGHT_SUBDIR, HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES, MAX_FLIGHT_BUDGET_BYTES,
     MIN_FLIGHT_BUDGET_BYTES, _FILE_ATTRIBUTE_REPARSE_POINT, _HEX64_RE, _VALID_OUTCOMES,
     _is_link_or_reparse, _parse_rubric, _redact_ambient, _valid_utf8_str, validate_bundle_id,
 )
-from recursion_core.workspace._flight_summary_cache import BoundedSummaryCache, parse_summary_bytes
+from recursion_core.workspace._flight_summary_cache import BoundedSummaryCache, _stream_index_fingerprint, parse_summary_bytes
 from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_RAM_BYTES, AmbientBoundary, BoundarySnapshot, FlightBundle,
     ToolStep, canonical_json,
@@ -525,6 +523,8 @@ class FlightBundleStore:
     def _lstat_reg(self, path: Path) -> os.stat_result | None: return self._lstat_kind(path, stat.S_ISREG)
 
     def _bundles_fingerprint_locked(self) -> str:
+        if type(self._index) is dict and len(self._index) >= 512:
+            if (fp := _stream_index_fingerprint(self._index)) is not None: return fp
         raw = "\n".join(f"{b}:{e[3]}:{e[2]}:{e[4]}" for b, e in sorted(self._index.items()))
         return hashlib.sha256(raw.encode("ascii")).hexdigest()[:16]
 

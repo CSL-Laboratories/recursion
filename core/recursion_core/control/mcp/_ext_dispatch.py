@@ -15,6 +15,7 @@ Provides thread-safe executors consumed by ``extension_tools.py`` and ``control/
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -263,7 +264,11 @@ def validate_server_target(target: AllowlistedMcpServer) -> None:
         raise ValueError("server_id must be a safe ASCII identifier")
     if target.transport not in ("pipe", "stdio"):
         raise ValueError(f"unsafe_transport: unsupported transport {target.transport!r}")
-    if target.max_deadline_s <= 0 or target.max_deadline_s > CALL_DEADLINE_S:
+    deadline = target.max_deadline_s
+    # NaN compares false with everything, so ``min`` in ``call`` would drop the cap: the range is asked as a
+    # positive test, and before ``isfinite``, which overflows on an int past the float range.
+    if (not (type(deadline) is int or type(deadline) is float)
+            or not 0 < deadline <= CALL_DEADLINE_S or not math.isfinite(deadline)):
         raise ValueError(f"max_deadline_s must be in (0, {CALL_DEADLINE_S}]")
     if target.transport == "pipe":
         if not callable(target.stream_factory):

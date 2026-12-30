@@ -133,7 +133,8 @@ class StopAfterEvictionTests(unittest.TestCase):
             return {"code": "stopped"}
 
         orch.set_stopper(stopper)
-        orch.set_session_stopper(lambda _ses: verdict)
+        orch.set_session_stopper(lambda ses: self.told.append(ses.session_id) or verdict)
+        self.told = []
         return orch.session_stop({"session_id": ROOT}), store, later
 
     def test_a_later_session_under_the_same_id_is_left_alone(self):
@@ -142,7 +143,8 @@ class StopAfterEvictionTests(unittest.TestCase):
                 answer, store, later = self._stop(verdict, reuse=True)
                 self.assertIs(store.get_session(ROOT), later[0])
                 self.assertFalse(store.is_thread_stopped("thr-later"))
-                self.assertEqual((answer["code"], answer["root_thread_id"]), (verdict["code"], TID))
+                # The stopper is told an id alone, so it is not asked about one that a later session has.
+                self.assertEqual((self.told, answer["code"], answer["root_thread_id"]), ([], "ended", TID))
 
     def test_the_verdict_about_an_evicted_session_is_still_answered(self):
         for verdict in ({"code": "pending"}, {"code": "stopped", "stopped_runs": ["run-0"]}):

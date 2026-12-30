@@ -164,6 +164,12 @@ class DaemonSessionsBridge:
             if not self._attached:
                 return
             self._attached = False
+            # First: removing an observer calls into the daemon, which can attach a later bridge from there.
+            self.orchestrator.set_starter(None)
+            self.orchestrator.set_turn_starter(None)
+            self.orchestrator.set_stopper(None)
+            self.orchestrator.set_session_stopper(None)
+            self.orchestrator.set_refresh_hook(None)
             for owner, name, observer in (
                 (getattr(self._control, "starter", None), "remove_result_observer", self.on_run_result),
                 (self._control, "remove_run_observer", self.on_run_event),
@@ -176,11 +182,6 @@ class DaemonSessionsBridge:
                         log.exception("failed to detach daemon observer: %s", name)
             with self._lock:
                 self._early_results.clear()
-            self.orchestrator.set_starter(None)
-            self.orchestrator.set_turn_starter(None)
-            self.orchestrator.set_stopper(None)
-            self.orchestrator.set_session_stopper(None)
-            self.orchestrator.set_refresh_hook(None)
 
     def _is_internal_start(self) -> bool:
         return getattr(self._tls, "internal_start", 0) > 0
@@ -392,9 +393,10 @@ class DaemonSessionsBridge:
         return out
 
     def stop_subagent_run(self, sub: SubagentRecord) -> Mapping[str, Any]:
-        if not sub.child_run_id:
-            return {"code": "stopped"}
-        return self._call_run_stop(sub.child_run_id)
+        run_id, mine = sub.child_run_id, ("subagent", sub.subagent_id)
+        with self._lock:  # an id that is another's run by now says that sub's own run is over
+            owned = self._managed_runs.get(run_id, mine)[:2] == mine
+        return self._call_run_stop(run_id) if run_id and owned else {"code": "stopped"}
 
     def _observe_record(self, record: Mapping[str, Any], *, full: bool = True) -> dict[str, Any]:
         if self._control is not None:
@@ -445,8 +447,7 @@ class DaemonSessionsBridge:
                     self._run_states[run_id] = st
                 return st in _TERMINAL_DAEMON_STATES
         with self._lock:
-            st = self._run_states.get(run_id)
-        return st in _TERMINAL_DAEMON_STATES if st is not None else False
+            return self._run_states.get(run_id) in _TERMINAL_DAEMON_STATES
 
     def session_run_ids(self, sid: str) -> list[str]:
         with self._lock:

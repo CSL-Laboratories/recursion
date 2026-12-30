@@ -360,13 +360,20 @@ class StopTarget:
             return None
         if self._bridge() is not None:
             return self.session_stopper(ses, owns=self.owns_run)
-        with self.store._lock:
-            now = self.store.get_session(ses.session_id)
-            # Any other stopper is told the id alone, and would stop the runs of a later session under it. Only
+        store, sid = self.store, ses.session_id
+        with store._lock:
+            # Any other stopper is told the id alone, and would stop whatever run or session holds it by now. Only
             # a finished session is evicted, so ses has nothing left to stop.
-            if now is not None and not self.known() and self.store._root_aliases.get(now.thread_id):
+            if not self.known() and (sid in store._root_runs or sid in store._run_to_subagent):
                 return None
         return self.session_stopper(ses)
+
+    def stopping(self) -> list[str]:
+        """The ids of the target's subagents that are stopping now. An evicted target has none."""
+
+        with self.store._lock:
+            subs = self.store.descendant_subagents(self.thread_id, active_only=True) if self.known() else ()
+            return [sub.subagent_id for sub in subs if sub.status == "stopping"]
 
     def mark(self, ses: SessionRecord, status: str) -> None:
         """Set ses's status, unless it was evicted: then its id is nobody's, or another session's."""
@@ -374,6 +381,19 @@ class StopTarget:
         with self.store._lock:
             if self.known():
                 self.store.mark_session_status(ses.session_id, status)
+
+
+def next_to_stop(store: SessionStore, sub: SubagentRecord) -> tuple[str | None, SubagentRecord | None]:
+    """Read sub, a snapshot, again right before its stopper is asked. Returns as settle_subagent_stop does.
+
+    One that finished meanwhile is not asked about: once it is evicted, its run id can be a later session's.
+    """
+
+    with store._lock:
+        now = store.get_subagent(sub.subagent_id)
+        if now is None or now.completed_at is not None:
+            return ("stopped" if now is not None and now.status == "stopped" else None), None
+        return None, now
 
 
 def settle_subagent_stop(

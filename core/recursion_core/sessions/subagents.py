@@ -22,6 +22,7 @@ from recursion_core.sessions._session_budgets import (
     await_reply,
     clip_detail,
     launch_reply,
+    next_to_stop,
     session_page,
     settle_subagent_stop,
     status_reply,
@@ -361,7 +362,7 @@ class CrossFamilyOrchestrator:
         active.sort(key=lambda sub: (-sub.depth, sub.created_at, sub.subagent_id))
         ids: dict[str, list[str]] = {"stopped": [], "stopping": []}
         for sub in active:
-            left, ask = None, sub
+            left, ask = next_to_stop(self.store, sub)  # it may have finished while an earlier one was stopped
             while ask is not None:  # again when its launch bound a run id while the stopper was asked
                 left, ask = settle_subagent_stop(self.store, ask, stop_confirmed(stopper or self._stopper, ask))
             if left is not None:
@@ -405,11 +406,11 @@ class CrossFamilyOrchestrator:
                         elif code == "stopped" and verdict.get("stopped_runs"):
                             parent_stopped_any = True
             with self.store._lock:
-                # A child stopped before its run id was known is stopping again if the daemon left that run pending.
-                subs = [self.store.get_subagent(sub_id) for sub_id in stopped_ids]
-                reopened = [sub.subagent_id for sub in subs if sub is not None and sub.status == "stopping"]
+                # A child stopped before its run id was known, by this Stop or an earlier one, is stopping again
+                # until the daemon confirms that run, so every descendant is read again.
+                reopened = target.stopping()
                 stopped_ids = [sub_id for sub_id in stopped_ids if sub_id not in reopened]
-                pending_ids += reopened
+                pending_ids += [sub_id for sub_id in reopened if sub_id not in pending_ids]
                 if pending_ids or parent_pending:
                     code = "pending"
                     if own is not None and own.status != "stopping":

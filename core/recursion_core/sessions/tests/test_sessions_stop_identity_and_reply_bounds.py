@@ -361,6 +361,174 @@ class OutstandingChildStopTests(_ThreadCase):
         self.assertEqual(store.get_session(ROOT).status, "stopped")
 
 
+class ReopenedChildTests(_DaemonCase):
+    """A child stopped by an earlier call binds its run while a Stop of its parent stops the parent's own run."""
+
+    def test_the_parent_is_pending_while_the_daemon_stops_the_childs_run(self):
+        hooks, control, registry = self.daemon(lifecycle_methods=True)
+        orch = session_hooks.orchestrator_of(hooks)
+        root = control.call("run.start", {"tenant": "t", "engine": "codex", "prompt": "p"})["run"]["run_id"]
+        launching, launch, stopping, release = (threading.Event() for _ in range(4))
+        self.addCleanup(release.set)
+        self.addCleanup(launch.set)
+        start, call, spawned, answers = orch._starter, control.call, [], []
+
+        def starter(payload):
+            launching.set()
+            self.assertTrue(launch.wait(WAIT_S))
+            return start(payload)
+
+        def held(method, params=None, **options):
+            if method == "run.stop" and params["run_id"] != root:
+                stopping.set()
+                self.assertTrue(release.wait(WAIT_S))
+            elif method == "run.stop":
+                launch.set()
+                self.assertTrue(stopping.wait(WAIT_S))
+            return call(method, params, **options)
+
+        orch.set_starter(starter)
+        control.call = held
+        spawn = self.background(
+            lambda: spawned.append(orch.spawn_subagent({**SPAWN, "parent_run_id": root, "thread_id": root})))
+        self.waited(launching)
+        child = orch.store.descendant_subagents(root)[0]
+        self.assertEqual(orch.stop_thread(child.child_thread_id)["code"], "stopped")
+        command = {"command_id": "cmd-stop-race1", "session_id": root}
+        self.joined(self.background(lambda: answers.append(call("session.stop", command))))
+        during = orch.store.get_subagent(child.subagent_id)
+        self.assertEqual((during.status, registry.get(during.child_run_id)["state"]), ("stopping", "running"))
+        self.assertEqual((answers[0]["code"], answers[0]["stopped_subagents"], answers[0]["pending_subagents"]),
+                         ("pending", [], [child.subagent_id]))
+        self.assertEqual(orch.store.get_session(root).status, "stopping")
+        release.set()
+        self.joined(spawn)
+        self.assertEqual((spawned[0]["status"], registry.get(during.child_run_id)["state"]), ("stopped", "stopped"))
+        again = call("session.stop", {**command, "command_id": "cmd-stop-race2"})
+        self.assertEqual((again["code"], again["pending_subagents"]), ("ended", []))
+
+
+class ReusedChildRunTests(_ThreadCase):
+    """A child finishes while an earlier one is stopped, its session is evicted, and its run id is used again."""
+
+    def _family(self):
+        """Returns (the store, a bridge wired to a daemon stand-in, the run ids it was asked to stop, the children)."""
+
+        store, asked = _evictable(), []
+        bridge = DaemonSessionsBridge(CrossFamilyOrchestrator(store))
+        bridge._control = SimpleNamespace(call=lambda _method, params: asked.append(params["run_id"]) or self.on_stop())
+        bridge.orchestrator.set_stopper(bridge.stop_subagent_run)
+        children = []
+        for run_id in ("run-a", "run-b"):
+            child = bridge.orchestrator.spawn_subagent(SPAWN)["subagent_id"]
+            children.append(store.update_subagent_launch(child, child_run_id=run_id))
+            bridge._managed_runs[run_id] = ("subagent", child, "default")
+        store.mark_session_status(ROOT, "ended")
+        return store, bridge, asked, children
+
+    def _finish(self, store, children):
+        for child in children:
+            store.complete_subagent(child.subagent_id, status="stopped")
+
+    def _reuse(self, store, bridge, run_id):
+        store.mark_session_status(OTHER, "ended")
+        self.assertIsNone(store.get_session(ROOT))
+        store.create_session(engine="codex", session_id=run_id, thread_id=run_id)
+        bridge._managed_runs[run_id] = ("session", run_id, "t")
+
+    def _stop(self, bridge):
+        answers = []
+        self.joined(self.background(lambda: answers.append(bridge.orchestrator.session_stop({"session_id": ROOT}))))
+        return answers[0]
+
+    def test_a_later_session_under_the_run_id_of_a_finished_child_is_not_stopped(self):
+        store, bridge, asked, children = self._family()
+
+        def on_stop():
+            if len(asked) == 1:
+                self._finish(store, children)
+                later.append(({"run-a", "run-b"} - set(asked)).pop())
+                self._reuse(store, bridge, later[0])
+            return {"code": "stopped"}
+
+        later, self.on_stop = [], on_stop
+        self.assertEqual(self._stop(bridge)["code"], "ended")
+        self.assertEqual((len(asked), store.get_session(later[0]).status), (1, "active"))
+        self.assertNotEqual(asked, later)
+
+    def test_a_child_that_finished_meanwhile_is_not_asked_about_and_still_reported(self):
+        store, bridge, asked, children = self._family()
+
+        def on_stop():
+            self._finish(store, children)
+            return {"code": "stopped"}
+
+        self.on_stop = on_stop
+        answer = self._stop(bridge)
+        self.assertEqual((len(asked), answer["code"]), (1, "stopped"))
+        self.assertEqual(sorted(answer["stopped_subagents"]), sorted(child.subagent_id for child in children))
+
+    def test_the_bridge_does_not_stop_a_run_that_is_another_owners_by_now(self):
+        store, bridge, asked, children = self._family()
+        self.on_stop = lambda: {"code": "stopped"}
+        self._finish(store, children)
+        self._reuse(store, bridge, "run-b")
+        self.assertEqual(bridge.stop_subagent_run(children[1]), {"code": "stopped"})
+        self.assertEqual(asked, [])
+        bridge.stop_subagent_run(children[0])
+        self.assertEqual(asked, ["run-a"])
+
+
+class WrappedSessionStopperTests(_DaemonCase):
+    """The bridge's session stopper behind a lambda, which cannot be told which runs are the target's."""
+
+    def test_a_later_session_under_the_same_id_is_not_stopped(self):
+        _hooks, control, registry = self.daemon()
+        store, answers = _evictable("run-2"), []
+        orch = CrossFamilyOrchestrator(store)
+        bridge = DaemonSessionsBridge(orch, control=control, control_registry=registry)
+        bridge.attach()
+        self.addCleanup(bridge.detach)
+        child = orch.spawn_subagent({**SPAWN, "parent_run_id": "run-2"})
+        store.mark_session_status("run-2", "ended")
+
+        def stopper(sub):
+            verdict = bridge.stop_subagent_run(sub)
+            store.complete_subagent(sub.subagent_id, status="stopped")
+            store.mark_session_status(OTHER, "ended")
+            started = control.call("run.start", {"tenant": "t", "engine": "codex", "prompt": "p"})
+            self.assertEqual(started["run"]["run_id"], "run-2")
+            return verdict
+
+        orch.set_stopper(stopper)
+        orch.set_session_stopper(lambda ses: bridge.stop_session_runs(ses))
+        self.joined(self.background(lambda: answers.append(orch.session_stop({"session_id": "run-2"}))))
+        self.assertEqual((self.stops, answers[0]["code"]), ([child["child_run_id"]], "ended"))
+        self.assertEqual((registry.get("run-2")["state"], store.get_session("run-2").status), ("running", "active"))
+
+    def test_an_id_that_is_a_run_of_another_session_by_now_is_not_told(self):
+        for hold in ("turn", "child"):
+            with self.subTest(hold):
+                store, told = _evictable(), []
+                orch = CrossFamilyOrchestrator(store, session_stopper=lambda ses, told=told: told.append(ses))
+                orch.spawn_subagent(SPAWN)
+                store.mark_session_status(ROOT, "ended")
+
+                def stopper(sub, store=store, orch=orch, hold=hold):
+                    store.complete_subagent(sub.subagent_id, status="stopped")
+                    store.mark_session_status(OTHER, "ended")
+                    store.create_session(engine="codex", session_id="ses-later", thread_id=TID)
+                    if hold == "turn":
+                        store.record_turn("ses-later", "p", run_id=ROOT)
+                    else:
+                        later = orch.spawn_subagent({**SPAWN, "parent_run_id": "ses-later"})
+                        store.update_subagent_launch(later["subagent_id"], child_run_id=ROOT)
+
+                orch.set_stopper(stopper)
+                self.assertEqual(orch.session_stop({"session_id": ROOT})["code"], "ended")
+                self.assertEqual((told, store.get_session("ses-later").status), ([], "active"))
+
+
 class _Control:
     """The observer surface of DaemonControl. on_remove runs once, inside the first removal."""
 
@@ -423,6 +591,33 @@ class ReentrantRemovalTests(unittest.TestCase):
                 self.assert_wired_to(service, later)
                 service.stop()
                 self.assert_released(service, first, second, later)
+
+    def test_a_start_without_a_control_keeps_no_callback_of_the_stopped_bridge(self):
+        for before in (True, False):
+            for again in ("stop", "start"):
+                with self.subTest(before=before, again=again):
+                    service, calls = session_hooks.SessionsService(CrossFamilyOrchestrator(_rooted())), []
+                    orch, later = service.orchestrator, SimpleNamespace(control_registry=SimpleNamespace(list=list))
+                    seen = []
+
+                    def restart(service=service, orch=orch, later=later, seen=seen):
+                        service.start(later)
+                        seen.append([orch._starter, orch._turn_starter, orch._stopper, orch._session_stopper])
+
+                    first = _Control(restart, before)
+                    first.call = lambda method, _params, calls=calls: calls.append(method) or {
+                        "code": "started", "run": {"run_id": "run-leaked", "state": "running"}}
+                    service.start(_context(first))
+                    service.stop() if again == "stop" else service.start(_context(_Control()))
+                    self.assertTrue(service.ready)
+                    self.assertIsNone(service.control)
+                    self.assertIs(orch._refresh_hook.__self__, service._bridge)
+                    seen.append([orch._starter, orch._turn_starter, orch._stopper, orch._session_stopper])
+                    self.assertEqual(seen, [[None] * 4] * 2)
+                    self.assertIsNone(orch.spawn_subagent(SPAWN)["child_run_id"])
+                    self.assertEqual((orch.session_stop({"session_id": ROOT})["code"], calls), ("stopped", []))
+                    service.stop()
+                    self.assert_released(service, first)
 
     def test_a_stop_from_inside_a_restart_is_not_undone(self):
         service, second = session_hooks.SessionsService(), _Control()

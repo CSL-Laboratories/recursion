@@ -24,48 +24,71 @@ _SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "c
 _SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
 _SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
-# Compounds that measure or describe a secret word, or only contain one. An unknown one ("tokenBlob") stays secret.
+# Words that only contain a secret one, and what describes a cookie or a one-time code.
+_MEASURE = (
+    r"(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index|offset|rate|per|ttl"
+    r"|expiry|expires|expiration)s?"
+)
 _ORDINARY_KEY_RE = re.compile(
     r"(?:tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|_insecure"
-    r"|(?:token|cookie|pin|otp|cvv)s?_?(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index"
-    r"|offset|rate|per|ttl|expiry|expires|expiration)s?|cookies?_?(?:consent|policy|banner|notice|settings|enabled)"
-    r"|_(?:max|min|num|total|input|output|prompt|completion|cached|used|remaining)_?tokens)(?=_)"
+    r"|(?:cookie|otp|cvv)s?_?" + _MEASURE + r"|cookies?_?(?:consent|policy|banner|notice|settings|enabled))(?=_)"
 )
-# "tokens" counts text ("reasoning_tokens") unless one of these words says that it grants access or holds the value.
-_TOKENS_SECRET_WORDS = frozenset({
-    "access", "refresh", "auth", "oauth", "authentication", "authorization", "id", "csrf", "xsrf", "session",
-    "bearer", "api", "jwt", "secret", "private", "reset", "verify", "verification", "recovery", "invite", "pat",
-    "client", "service", "device", "login", "sso", "saml", "mfa", "github", "gitlab", "slack", "npm", "webhook",
-    "bot", "deploy", "my", "value", "values", "blob", "blobs", "hash", "hashes", "string", "strings", "list",
-    "store", "jar",
+# "token", "tokens" and "pin" name a secret unless their key has a form listed below; an unknown compound stays secret.
+# "token_count" measures a token, unless a word of its key says that the token grants access or holds a value.
+_TOKEN_MEASURE_RE = re.compile(r"_tokens?_?" + _MEASURE + r"(?=_)")
+_TOKEN_SECRET_WORDS = frozenset({
+    "access", "refresh", "auth", "oauth", "authentication", "authorization", "id", "csrf", "xsrf", "bearer", "api",
+    "jwt", "secret", "private", "reset", "verify", "verification", "recovery", "invite", "pat", "client", "service",
+    "device", "login", "sso", "saml", "mfa", "github", "gitlab", "slack", "npm", "webhook", "bot", "deploy", "my",
+    "value", "values", "blob", "blobs", "hash", "hashes", "string", "strings", "list", "store", "jar", "security",
+    "transaction", "payment", "signing", "admin", "one", "pin", "pins",
 })
-# "pin" is the verb of a window or tab ("pin_to_taskbar") unless it stands alone or beside one of these words.
-_PIN_SECRET_WORDS = frozenset({
-    "code", "number", "num", "value", "entry", "enter", "input", "field", "user", "account", "card", "atm", "sim",
-    "unlock", "verify", "auth", "pass", "secret", "login", "lock", "confirm", "current", "new", "old", "reset",
-    "pad", "digit", "digits", "security", "recovery", "access", "admin", "bank", "credit", "debit", "device",
-    "door", "encrypted", "hash", "master", "my", "parental", "payment", "phone", "temp", "voicemail", "wallet",
-    "your", "raw", "salt", "digest", "sha",
+# "reasoning_tokens" counts text: one other word of its key is a usage word, and all are usage words or neutral ones.
+_USAGE_WORDS = frozenset({
+    "reasoning", "thinking", "cache", "cached", "input", "output", "prompt", "completion", "prediction", "total",
+    "max", "min", "num", "count", "counts", "used", "remaining", "budget", "billable", "billed", "audio", "image",
+    "video", "text", "context", "in", "out", "per",
 })
+_TOKENS_KEY_WORDS = _USAGE_WORDS | frozenset({
+    "tokens", "read", "write", "creation", "accepted", "rejected", "new", "to", "sample", "model", "estimated",
+    "average", "avg", "daily", "monthly", "second", "minute", "hour", "day", "detail", "details",
+})
+# "pin_to_taskbar" and "pin_tab" are the verb of a window or tab, "pin_length" measures, and "map_pins" are markers.
+_PIN_TARGET = (
+    r"(?:task|taskbar|bar|top|bottom|left|right|tabs?|windows?|panels?|side|sidebar|toolbar|dock|menu|shelf|items?"
+    r"|icons?|tiles?|buttons?|columns?|rows?|apps?|desktop|state|position)_"
+)
+_ORDINARY_PIN_RE = re.compile(
+    r"_(?:(?:aria|btn|button|can|data|is|menu|should|toggle)_)*pins?_(?=[a-z])"
+    r"(?:" + _PIN_TARGET + r")*(?:to_(?:" + _PIN_TARGET + r"|(?:start|home)_)+)?"
+    r"|_pins?_?(?:count|counter|length|len|size|limit|type|kind|index|total|ttl|expiry|expires|expiration)s?_(?:at_)?"
+    r"|_map_pins_"
+)
 
 
-def _is_ordinary_word(word: str, others: frozenset[str]) -> bool:
-    """True for a "tokens" or "pin" that ``others``, the rest of its key, show to be a counter or a UI verb."""
-    if word == "pin" or word == "pins":
-        return bool(others) and not others & _PIN_SECRET_WORDS
-    if not word.endswith("tokens"):
-        return False
-    prefix = word[:-len("tokens")]  # "accesstokens" is judged like "access_tokens"
-    return bool(prefix or others) and not others & _TOKENS_SECRET_WORDS and not (
-        prefix and prefix.endswith(tuple(_TOKENS_SECRET_WORDS)))
+def _counts_tokens(words: list[str]) -> bool:
+    """True when ``words``, a whole key, name an amount of text ("cache_read_tokens")."""
+    found: set[str] = set()
+    for word in words[1:] if words[0] == "session" else words:
+        if word.endswith("tokens"):  # "reasoningtokens" is judged like "reasoning_tokens"
+            found.add("tokens")
+            word = word[:-len("tokens")]
+        if word:
+            found.add(word)
+    return "tokens" in found and not found.isdisjoint(_USAGE_WORDS) and found <= _TOKENS_KEY_WORDS
 
 
 def _key_words(key: str) -> str:
     """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), without the ordinary ones ("tokenCount")."""
     snake = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
     rest = _ORDINARY_KEY_RE.sub("_", "_" + re.sub(r"[^a-z]+", "_", snake.lower()).strip("_") + "_")
+    if _TOKEN_SECRET_WORDS.isdisjoint(rest.split("_")):
+        rest = _TOKEN_MEASURE_RE.sub("", rest)
     words = [w for w in rest.split("_") if w]
-    return "_" + "_".join(w for w in words if not _is_ordinary_word(w, frozenset(words) - {w})) + "_"
+    if not words or _counts_tokens(words):
+        return "_"
+    rest = "_" + "_".join(words) + "_"
+    return "_" if _ORDINARY_PIN_RE.fullmatch(rest) else rest
 
 
 def is_secret_marker(val: str, *, include_states: bool = False) -> bool:

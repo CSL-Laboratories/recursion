@@ -4,7 +4,8 @@
   and a numeric flag (``"secure": 1``) counts as set.
 * Pixels are 0-based: ``x == width`` and ``y == height`` are off screen.
 * An ordinary key that only resembles a secret one (``tokenCount``, ``reasoning_tokens``, ``pinToTaskbar``)
-  hides nothing.
+  hides nothing, an unfamiliar compound (``verification_pin``, ``user_tokens``) hides its node, and the time
+  to judge a key grows linearly with its length.
 * An escrow snapshot checks and copies the items of ``list`` and ``tuple`` subclasses too, and never
   mixes the items of two states of a list that another thread replaces.
 * A screenshot that is not base64 is refused with ``ComputerUseError``.
@@ -18,6 +19,7 @@ import base64
 import json
 import math
 import threading
+import time
 import unittest
 
 from recursion_core.hostos import computer_use as desktop
@@ -72,6 +74,10 @@ class SecretNodeContract(unittest.TestCase):
             "tokens_value", "reasoning_token", "reasoning_tokens_password", "reasoning_tokens_access_token", "pins",
             "pinNumber", "pin_value", "pinInput", "account_pin", "cardPin", "sim_pin", "unlockPin", "confirm-pin",
             "new_pin", "currentPin", "security_pin", "pin_digits", "pinTabPassword", "pin_sha256", "raw_pin",
+            "verification_pin", "one_time_pin", "transactionPin", "security_tokens", "user_tokens",
+            "garage_pin", "pin_to", "pin_tab_pin", "pin_to_taskbar_code", "user_pin_length", "gift_tokens", "usertokens",
+            "cached_access_tokens", "total_security_tokens", "security_token_count", "access_token_count",
+            "verification_tokens_used", "accesstoken_count",
         ):
             with self.subTest(key=key):
                 out = self.assert_hidden({"role": "text", key: LEAK, "value": LEAK})
@@ -128,6 +134,10 @@ class SecretNodeContract(unittest.TestCase):
             "completion_tokens", "total_tokens", "cache_read_input_tokens", "cacheWriteInputTokens",
             "reasoningOutputTokens", "completion_tokens_details", "tokens_in", "tokensPerSecond", "reasoningtokens",
             "session_input_tokens", "pin_state", "pin_tab", "pinPosition", "is-pinned", "map_pins",
+            "used_tokens", "remaining_tokens", "budget_tokens", "billable_tokens", "cached_tokens", "audio_tokens",
+            "image_tokens", "text_tokens", "context_tokens", "num_tokens", "token_limit", "token_budget", "token_usage",
+            "token_rate", "max_tokens_per_request", "pin_to_start", "pin_to_top", "pin_tabs", "pin_window", "pin_panel",
+            "pin_sidebar", "pin_item", "pin_icon", "pin_position", "pin_button", "data_pin_to_taskbar",
         ):
             for val in (7, True, "plain", ["plain"]):
                 with self.subTest(key=key, val=val):
@@ -136,6 +146,21 @@ class SecretNodeContract(unittest.TestCase):
                     self.assert_shown({"id": key, "role": "text", "name": key, "value": val})
                     for name in ("name", "key", "attr"):
                         self.assert_shown({"role": "text", "attributes": [{name: key, "value": val}], "value": "plain"})
+
+    def test_the_time_to_judge_a_key_grows_linearly_with_its_words(self):
+        def cost(word, count):
+            node = {"role": "text", "_".join([word] * count): 1}
+            best = math.inf
+            for _ in range(7):
+                start = time.perf_counter()
+                desktop.redact_accessibility_tree(node)
+                best = min(best, time.perf_counter() - start)
+            return best
+
+        # 16 times the words: about 16 times the time when linear, about 256 times when quadratic.
+        for word in ("tokens", "pin", "reasoning_tokens", "pin_tab", "plain"):
+            with self.subTest(word=word):
+                self.assertLess(cost(word, 4000), 64 * max(cost(word, 250), 1e-5))
 
     def test_a_usage_report_keeps_its_counters_and_its_subtree(self):
         usage = {"input_tokens": 5, "output_tokens": 6, "reasoning_tokens": 7, "cache_read_tokens": 8,

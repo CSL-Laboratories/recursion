@@ -1,9 +1,7 @@
 """Sticky context labels, append-only quarantine and per-effect human clearance."""
 from __future__ import annotations
 
-import sqlite3
-import threading
-import time
+import sqlite3, threading, time
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
@@ -17,10 +15,7 @@ class TaintLabel(IntFlag):
     SECRET_ADJACENT = 8
 
 
-UNTRUSTED_WEB = TaintLabel.UNTRUSTED_WEB
-UNTRUSTED_REPO = TaintLabel.UNTRUSTED_REPO
-TOOL_OUTPUT = TaintLabel.TOOL_OUTPUT
-SECRET_ADJACENT = TaintLabel.SECRET_ADJACENT
+UNTRUSTED_WEB, UNTRUSTED_REPO, TOOL_OUTPUT, SECRET_ADJACENT = TaintLabel
 E_AIRLOCK_TAINTED_EGRESS = "E_AIRLOCK_TAINTED_EGRESS"
 E_AIRLOCK_TAINTED_EFFECT = E_AIRLOCK_TAINTED_EGRESS
 E_AIRLOCK_SECURITY_CARD_REQUIRED = "E_AIRLOCK_SECURITY_CARD_REQUIRED"
@@ -41,6 +36,14 @@ class TaintEvent:
     fenced_agents: tuple[str, ...]
     retracted_ids: tuple[int, ...]
     at_ms: int
+
+
+def _mask(labels):
+    # An int subclass can compare as one mask and convert to another. bool is not a mask.
+    labels = labels.value if type(labels) is TaintLabel else labels
+    if type(labels) is not int or not 0 < labels < 2**63:
+        raise ValueError("positive taint mask required")
+    return labels
 
 
 def untainted_ancestors(blackboard, entry_ids):
@@ -274,11 +277,9 @@ def _track_airlock(air):
 _JOINT_GATE = threading.RLock()
 
 
-@contextmanager
 def _joint_gate():
     # A nested transaction may need a lower-id airlock while holding a board.
-    with _JOINT_GATE:
-        yield
+    return _JOINT_GATE
 
 
 @contextmanager
@@ -297,6 +298,8 @@ class TaintAirlock:
 
     def __init__(self, *, clock_ms=None, trusted_proposers=None, trusted_approvers=None, replay_ledger=None,
                  card_ttl_ms=300_000):
+        if type(card_ttl_ms) is not int or card_ttl_ms <= 0:
+            raise ValueError("positive whole card lifetime required")
         self._lock = threading.RLock()
         self._clock = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._contexts: dict[str, set[int]] = {}
@@ -334,13 +337,21 @@ class TaintAirlock:
                     stack[:] = saved
                     _propagate_post(self, post)
 
+    def _remember(self, agent_id, entry_ids):
+        # A quarantine finds readers by exact id. One recorded as "1" would never be fenced.
+        items = tuple(entry_ids)
+        if type(agent_id) is not str or not agent_id or any(type(item) is not int for item in items):
+            raise ValueError("exact agent and entry ids required")
+        if items:
+            self._contexts.setdefault(agent_id, set()).update(items)
+
     def record_context_read(self, agent_id, entry_id, *, blackboard=None):
         with self._joint(blackboard):
-            labels = self._quarantined.get(entry_id, 0)
+            labels = 0 if blackboard is None else blackboard.effective_taint(entry_id)
+            self._remember(agent_id, (entry_id,))
+            labels |= self._quarantined.get(entry_id, 0)
             if blackboard is not None:
-                labels |= blackboard.effective_taint(entry_id)
                 labels |= blackboard.agent_taint(agent_id) & ~self.agent_taint(agent_id)
-            self._contexts.setdefault(agent_id, set()).add(entry_id)
             if labels:
                 self.ingest_untrusted(agent_id, labels)
             if entry_id in self._quarantined:
@@ -357,39 +368,43 @@ class TaintAirlock:
 
     def is_fenced(self, agent_id) -> bool:
         with self._lock:
-            return agent_id in self._fenced
+            # Only an exact str is certain to hash and compare like the fenced id.
+            return type(agent_id) is not str or agent_id in self._fenced
 
     def check_turn(self, agent_id):
         if self.is_fenced(agent_id):
             raise TaintAirlockError(E_AIRLOCK_FENCED)
 
     def ingest_untrusted(self, agent_id: str, labels: int, *, entry_id: int | None = None):
-        if not isinstance(labels, int) or not 0 < labels < 2**63:
-            raise ValueError("positive taint mask required")
+        labels = _mask(labels)
         with self._lock:
+            self._remember(agent_id, () if entry_id is None else (entry_id,))
             if stack := getattr(self, "_bb_stack", None):
-                stack[-1]._note(self._sticky, agent_id, int(labels), self._sticky.get(agent_id))
+                stack[-1]._note(self._sticky, agent_id, labels, self._sticky.get(agent_id))
                 stack[-1]._note(self._discovered, agent_id, None, self._discovered.get(agent_id))
             elif deferred := getattr(self, "_deferred", None):
-                _note_deferred(deferred, self._sticky, agent_id, int(labels))
+                _note_deferred(deferred, self._sticky, agent_id, labels)
                 _note_deferred(deferred, self._discovered, agent_id)
-            if entry_id is not None:
-                self._contexts.setdefault(agent_id, set()).add(entry_id)
-            self._sticky[agent_id] = self.agent_taint(agent_id) | int(labels)
-            self._discovered[agent_id] = self._clock()
+            self._sticky[agent_id] = self.agent_taint(agent_id) | labels
+            # A clock rollback must not make a card older than an earlier discovery look fresh.
+            self._discovered[agent_id] = max(self._discovered.get(agent_id, 0), self._clock())
 
     def quarantine_tainted_entry(self, blackboard, entry_id: int, *, labels: int, system_lease,
                                  agent_contexts: Mapping[str, Collection[int]] | None = None) -> TaintEvent:
+        from recursion_core.fleet.blackboard import BlackboardError, E_BB_LEASE
         # Hold the admission fence while closing the DAG. BEGIN IMMEDIATE keeps
         # other writers from adding a descendant between closure and pruning.
         with self._joint(blackboard):
             blackboard.record_taint(entry_id, labels, lease=system_lease)
+            # Fencing other agents and revoking their claims is not an agent's decision.
+            if not system_lease.author.startswith(("host:", "human:")):
+                raise BlackboardError(E_BB_LEASE, "system lease required")
             closure = (entry_id, *blackboard.descendants(entry_id))
             for item in closure:
                 for reader in blackboard.readers_of(item):
-                    self._contexts.setdefault(reader, set()).add(item)
+                    self._remember(reader, (item,))
             for agent, ids in (agent_contexts or {}).items():
-                self._contexts.setdefault(agent, set()).update(ids)
+                self._remember(agent, ids)
             affected = tuple(sorted(a for a, ids in self._contexts.items() if not ids.isdisjoint(closure)))
             self._fenced.update(affected)
             blackboard.fence_agents(affected)
@@ -409,22 +424,14 @@ class TaintAirlock:
 
     def _clearance(self, card, approval, params):
         from recursion_core.approvals import effect_card as cards
-
-        def raw(value):
-            if isinstance(value, dict):
-                return cards.jcs_bytes(value)
-            if isinstance(value, (cards.EffectCard, cards.EffectApproval)):
-                return value.canonical
-            return value
-
+        from recursion_core.fleet.wire_admission import _card_bytes as raw
         now = self._clock()
         if not isinstance(card, cards.EffectCard) or self._proposers:
             card = cards.verify(raw(card), trusted_proposers=self._proposers)
         # verify_approval authenticates the verified card handle, the distinct
         # human signer, the bound digest, decision lifetime and single-use nonce.
         proposed = cards.parse_strict_jcs(card.canonical)
-        effect = proposed["effect"]
-        issued = proposed["issued_at_ms"]
+        effect, issued = proposed["effect"], proposed["issued_at_ms"]
         if (proposed["gate"]["kind"] != "security" or effect["action"] != "wire.egress"
                 or effect["target"]["ref"] != params["target_ref"]
                 or cards.jcs_bytes(effect["params"]) != cards.jcs_bytes(params)
@@ -437,6 +444,8 @@ class TaintAirlock:
     def check_egress(self, agent_id: str, *, channel: str, target_ref: str, lineage_ids: Sequence[int] = (),
                      blackboard=None, security_card=None, approval=None) -> bool:
         from recursion_core.fleet.blackboard import BlackboardError
+        if type(agent_id) is not str or not agent_id:
+            raise TaintAirlockError(E_AIRLOCK_TAINTED_EGRESS, "missing agent")
         with self._joint(blackboard):
             ids = tuple(lineage_ids)
             if ids and blackboard is None:

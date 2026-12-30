@@ -205,16 +205,21 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
         # A line continues on an odd run of backslashes at its very end, as read (a blank after the backslash ends it,
         # Grok R2 of round 12; an even run is escaped backslashes), and comment lines inside a continuation are
         # skipped, as systemd's parser skips them (DeepSeek F11-2 on #382).
-        while _continues(raw) and i < len(lines):
-            raw, bom_skipped = _one_mark(lines[i], bom_skipped)
-            i += 1
-            following = raw.strip(_BLANKS)
-            if following[:1] in ("#", ";"):
-                raw = line  # a skipped comment leaves the line continuing
-                continue
-            line = line[:-1] + " " + following
-        if not line:
-            continue
+        if _continues(raw):
+            fragments = []
+            while i < len(lines):
+                raw, bom_skipped = _one_mark(lines[i], bom_skipped)
+                i += 1
+                following = raw.strip(_BLANKS)
+                if following.startswith(("#", ";")):
+                    continue
+                # Only consume the pending backslash when a non-comment line follows.
+                fragments.extend((line[:-1], " "))
+                line = following
+                if not _continues(raw):
+                    break
+            fragments.append(line)
+            line = "".join(fragments)
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
             continue
@@ -226,7 +231,10 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
                                                 "UnsetEnvironment"):
             continue
         if key == "EnvironmentFile":
-            files = files + [value] if value else []
+            if value:
+                files.append(value)
+            else:
+                files.clear()
             continue
         words = _words(value)
         if words is None:
@@ -246,17 +254,33 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
             words = kept
         if key == "Environment":
             if not words:
-                assigned = {}
+                assigned.clear()
             for word in words:
                 name, has, setting = word.partition("=")
                 if has:
                     assigned[name] = setting
         elif key == "PassEnvironment":  # an empty one drops those before it
-            passed = passed | set(words) if words else set()
+            if words:
+                passed.update(words)
+            else:
+                passed.clear()
         else:  # UnsetEnvironment: a name drops the variable, NAME=value only that exact assignment (systemd.exec(5);
             # DeepSeek F10-1 on #382); an empty one drops those before it
-            unset = unset | {word for word in words if "=" not in word} if words else set()
-            unset_pairs = unset_pairs | {word for word in words if "=" in word} if words else set()
+            if not words:
+                unset.clear()
+                unset_pairs.clear()
+            for word in words:
+                (unset_pairs if "=" in word else unset).add(word)
+    return _state_reason(home, state_home, assigned, tuple(files), frozenset(passed),
+                         frozenset(unset), frozenset(unset_pairs))
+
+
+def _state_reason(
+    home: str, state_home: str | None, assigned: dict[str, str], files: tuple[str, ...],
+    passed: frozenset[str], unset: frozenset[str], unset_pairs: frozenset[str],
+) -> str | None:
+    """Compare the effective service environment with the expected state folder."""
+
     from .layout import default_state_home  # the one resolver's default; layout imports this module
 
     default = default_state_home(home)
@@ -647,7 +671,7 @@ def _expand_specifiers(value: str, home: str) -> str | None:
     return "".join(out)
 
 
-def _unset_exact(var: str, value: str, unset_pairs: set[str], home: str) -> tuple[bool, str | None]:
+def _unset_exact(var: str, value: str, unset_pairs: frozenset[str], home: str) -> tuple[bool, str | None]:
     """Whether any ``var=...`` entry in ``unset_pairs`` matches ``value`` after ``%h``/``%%`` expansion.
 
     Returns ``(matched, indeterminate_pair)``. When a ``var=...`` entry (or ``value`` alongside one)

@@ -30,17 +30,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 import tomllib
 
 from recursion_core.setup.deny import denied_paths, is_denied
 from recursion_core.setup import value_rule
-from recursion_core.setup.open_guard import inside_root, read_regular_file
+from recursion_core.setup.open_guard import inside_root, nameable, read_regular_file
 
 _MAX_BYTES = 1024 * 1024
 _PATH_CAP = 4096
 _FOLDER_CAP = 64
+# Control characters, line separators and lone surrogates: no folder path that holds one is proposed.
+_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 # The model field does not consult _SECRET_KEYS: it passes the shared value rule.
 # Folder paths still refuse a value stored under one of these keys (compared after
 # case folding), and a key-shaped path.
@@ -112,6 +115,11 @@ def _require_home(home) -> None:
             "home_unknown",
             "HOME is not an absolute path, so no tool setup was read",
         )
+    if not nameable(home):
+        raise ImportRefused(
+            "home_unknown",
+            "HOME is not a path this system can name, so no tool setup was read",
+        )
 
 
 def _propose(home: str, source: str) -> dict:
@@ -174,7 +182,7 @@ def _parse(data: bytes, kind: str):
     try:
         text = data.decode("utf-8")
         if kind == "json":
-            parsed = json.loads(text)
+            parsed = json.loads(text, object_pairs_hook=_no_repeats)
         elif kind == "toml":
             parsed = tomllib.loads(text)
         else:
@@ -186,6 +194,17 @@ def _parse(data: bytes, kind: str):
     if type(parsed) is not dict:
         return None
     return _pick(parsed)
+
+
+def _no_repeats(pairs) -> dict:
+    """A repeated key is refused: its dropped value would be hidden from the value rule and the folder check."""
+
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError("repeated key")
+        found[key] = value
+    return found
 
 
 def _pick(parsed: dict) -> dict:
@@ -246,7 +265,7 @@ def _tainted(text: str, secrets: set) -> bool:
 def _folder_path(key: str) -> bool:
     if not key.startswith("/") or len(key) > _PATH_CAP:
         return False
-    return "\n" not in key and "\r" not in key and "\x00" not in key
+    return _UNPRINTABLE.search(key) is None
 
 
 def _is_sealed_claude_json(path: str) -> bool:

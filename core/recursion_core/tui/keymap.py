@@ -365,12 +365,12 @@ class Keymap:
         a binding another client adds meanwhile cannot break it (review 2 of #404, DeepSeek L5)."""
 
         merged: dict[tuple[str, ...], str] = {}
+        claimed: list = []  # a prefix tree of the merged sequences (this runs on every key)
         with self._lock:
             for context in VIEWS.get(focus, (focus,)):
                 for seq, action in self.bindings.get(context, {}).copy().items():
-                    if any(seq[:len(s)] == s or s[:len(seq)] == seq for s in merged):
-                        continue  # shadowed by the focused context
-                    merged[seq] = action
+                    if _claim(claimed, seq):  # else shadowed by the focused context
+                        merged[seq] = action
         return merged
 
     def feed(self, key: str, focus: str) -> str | Pending | Unbound | None:
@@ -409,6 +409,33 @@ class Keymap:
         return sorted(show_sequence(s, self.leader) for s, a in self.view(focus).items() if a == action)
 
 
+def _claim(root: list, seq: tuple[str, ...]) -> bool:
+    """Add ``seq`` to the prefix tree ``root`` (empty at first), unless it is a prefix of a sequence there or one
+    there is a prefix of it. O(len(seq)) time. A node is ``[sequence, end, children]``: it stands for the keys of
+    ``sequence`` up to ``end``, so a run of keys with no branch is one node and holds no copy of the keys;
+    ``children`` (by next key) is None where a sequence ends."""
+
+    size = len(seq)
+    if not root:
+        root[:] = seq, size, None
+        return True
+    node, at = root, 0
+    while True:
+        other, end, children = node
+        while at < end and at < size and other[at] == seq[at]:
+            at += 1
+        if at == size or (at == end and children is None):
+            return False
+        if at < end:  # they part inside this run: split it there
+            node[1:] = at, {other[at]: [other, end, children], seq[at]: [seq, size, None]}
+            return True
+        node = children.get(seq[at])
+        if node is None:
+            children[seq[at]] = [seq, size, None]
+            return True
+        at += 1  # the child was found by this key
+
+
 def load(text: str, base: Keymap | None = None) -> Keymap:
     """The defaults (or a copy of ``base``, which is left unchanged) with a binding file applied. A file that
     cannot be used leaves the defaults, with the reason in ``notes``; a binding that is refused is skipped,
@@ -419,6 +446,9 @@ def load(text: str, base: Keymap | None = None) -> Keymap:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         km.notes.append(f"binding file not used: not TOML ({exc})")
+        return km
+    except (RecursionError, ValueError) as exc:  # nested too deep, or an integer past Python's digit limit
+        km.notes.append(f"binding file not used: could not be parsed ({type(exc).__name__})")
         return km
     problem = _file_refusal(doc, km.leader)
     if problem:

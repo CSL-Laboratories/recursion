@@ -173,7 +173,10 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     that cannot be read) is ``plist_state_elsewhere``, before anything is made: replacing it would
     point the daemon at another state folder. The same bytes are not written again unless another
     user could change the file. The plist read is held open until the answer and checked again, kept or
-    replaced: one edited after it was judged is ``unit_changed`` and is not written over.
+    replaced: one edited after it was judged is ``unit_changed`` and is not written over; one removed is
+    ``unit_missing`` and is not made again. A plist to replace is checked once more when the new one is
+    written and synced, right before the rename. The rename is by name, so a change made between that
+    last check and the rename is still lost: no call by name can close that window.
     """
 
     paths = _agent_paths(roots)
@@ -204,11 +207,15 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         homes = ensure_dir(paths.state_root, paths.homes, mode=_DIR_MODE)
         check_private_dir(paths.state_root, paths.homes, required=True)
         logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
-        # As ``install.upgrade`` checks the unit: the bytes read, first, then the path, last.
-        still_holds(plist, read)
-        still_names(plist, info)
+
+        def unchanged() -> None:
+            # As ``install.upgrade`` checks the unit: the bytes read, first, then the path, last.
+            still_holds(plist, read)
+            still_names(plist, info)
+
+        unchanged()
         if not current:
-            replace_regular(plist, blob, _PLIST_MODE)
+            replace_regular(plist, blob, _PLIST_MODE, before=unchanged)  # again, once the new file is synced
         changed = (not current) or _any_created(made) or homes or logged
         return _plan("upgrade", changed, plist, user, checked, made)
 

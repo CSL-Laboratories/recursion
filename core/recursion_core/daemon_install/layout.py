@@ -523,12 +523,14 @@ def write_exclusive(path: str, data: bytes, mode: int, published=None) -> None:
     _fsync_dir(os.path.dirname(path))
 
 
-def replace_regular(path: str, data: bytes, mode: int, published=None) -> None:
+def replace_regular(path: str, data: bytes, mode: int, published=None, before=None) -> None:
     """Replace a regular file with ``data``. One lookup decides: nothing there (a concurrent
     ``uninstall``) is ``unit_missing``; a link (refused, not followed) or anything but a regular file
     is ``not_regular``; a regular file is replaced (one removed after the lookup is written anew).
     ``published(path)``, if given, is called once the new file is at its name, before the folder is synced:
-    a failure after that call leaves the new file in place and the old one gone."""
+    a failure after that call leaves the new file in place and the old one gone.
+    ``before()``, if given, is called once the new file is written and synced under its temporary name, right
+    before the rename: what it raises is raised here, with the temporary file removed and ``path`` left alone."""
 
     try:
         info = os.lstat(path)
@@ -543,6 +545,8 @@ def replace_regular(path: str, data: bytes, mode: int, published=None) -> None:
         with contextlib.suppress(OSError):
             tinfo = os.lstat(tmp)
             mine = (tinfo.st_dev, tinfo.st_ino)
+        if before is not None:
+            before()
         os.replace(tmp, path)
         if published is not None:
             calling_published = True

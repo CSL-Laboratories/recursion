@@ -1607,10 +1607,9 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
     its own ``XDG_STATE_HOME``, an ``EnvironmentFile``, the manager's value passed through) is refused
     ``unit_state_elsewhere`` before anything is made: replacing it would point the daemon at another
     state folder, without the revocations and breaker trips kept in its own. The same bytes are not
-    written again unless
-    another user could change the file; a unit kept is held open until the answer and checked
-    against its bytes and then its path last, as in ``install``, whose words on a refusal after the stores
-    apply. A platform with no ``os.geteuid`` is refused
+    written again unless another user could change the file; a unit kept is held open until the answer and
+    checked against its bytes and then its path last, as in ``install``, whose words on a refusal after the
+    stores apply. A platform with no ``os.geteuid`` is refused
     ``platform_unsupported`` (one line naming the platform) before any path is read or written.
     ``make_anchor`` and ``on_anchor_made`` as in ``install``: a profile installed before the key existed
     gets it here."""
@@ -1647,14 +1646,15 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
                 run.made_at(paths.homes)
             check_private_dir(paths.state_root, paths.homes, required=True)  # as made, or as another caller made it
             # The unit read is checked again whether it is kept or replaced: the bytes read, first (an in-place
-            # rewrite shows here), then the path, last (it still names the file that was read). A unit edited
-            # after it was judged above (``state_elsewhere``) is refused, never written over.
+            # rewrite shows here), then the path, last (it still names the file that was read); one to replace,
+            # once more right before the rename. A unit edited after it was judged above is refused.
             still_holds(paths.unit, read)
             still_names(paths.unit, info)
             if current:
                 _fsync_dir(paths.unit_dir)
             else:
-                replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append)
+                replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append,
+                                before=lambda: (still_holds(paths.unit, read), still_names(paths.unit, info)))
         except BaseException as exc:
             if published:  # the new unit replaced the old: what it needs stays with it
                 _kept(paths, anchor, on_anchor_made)

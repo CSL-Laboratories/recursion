@@ -50,6 +50,7 @@ class _Host:
 
     def __init__(self) -> None:
         self.nodes, self.fds, self.count = {}, {}, 100
+        self.syncing = lambda: None  # what another program does while a new file is synced
         self.path = SimpleNamespace(
             join=posixpath.join, dirname=posixpath.dirname, basename=posixpath.basename, isabs=posixpath.isabs,
             normpath=posixpath.normpath, relpath=posixpath.relpath, lexists=self.lexists, realpath=self._name)
@@ -133,6 +134,8 @@ class _Host:
 
     def fsync(self, fd):
         assert fd in self.fds
+        if stat.S_ISREG(self.fds[fd].node.mode):
+            self.syncing()
 
     def close(self, fd):
         del self.fds[fd]
@@ -230,6 +233,79 @@ class UpgradeAgentTests(_Case):
             self.during = lambda: self.host.unlink(PLIST)
             self.refused("unit_missing", launchd.upgrade_agent, Roots(HOME), args, ME)
             self.assertNotIn(PLIST, self.host.nodes)
+
+    def staged(self) -> list:
+        return [path for path in self.host.nodes if path.endswith(".tmp")]
+
+    def while_synced(self, action) -> list:
+        """Run ``action`` once, while the new file is synced; the answer gets the tree as it left it."""
+        after = []
+
+        def syncing():
+            self.assertEqual([], after, "synced twice")
+            self.assertEqual(1, len(self.staged()), "the new file is not staged yet")
+            action()
+            after.append({path: row for path, row in self.host.tree().items() if not path.endswith(".tmp")})
+        self.host.syncing = syncing
+        return after
+
+    def test_an_edit_made_while_the_new_plist_is_synced_is_refused_and_kept(self) -> None:
+        self.installed()
+        for name in self.edits():
+            with self.subTest(edit=name):
+                self.installed()
+                edit, data = self.edits()[name]
+                after = self.while_synced(lambda edit=edit, data=data: edit(data))
+                detail = self.refused("unit_changed", launchd.upgrade_agent, Roots(HOME), EXEC_NEXT, ME)
+                self.assertIn(PLIST, detail)
+                self.assertEqual(after, [self.host.tree()])  # the edit as made, and no temporary file
+                self.assertEqual(data, self.host.nodes[PLIST].data)
+
+    def test_a_plist_removed_while_the_new_one_is_synced_is_not_made_again(self) -> None:
+        self.installed()
+        after = self.while_synced(lambda: self.host.unlink(PLIST))
+        self.refused("unit_missing", launchd.upgrade_agent, Roots(HOME), EXEC_NEXT, ME)
+        self.assertEqual(after, [self.host.tree()])
+        self.assertNotIn(PLIST, self.host.nodes)
+
+    def test_the_unit_is_checked_again_after_the_new_one_is_synced_too(self) -> None:
+        for step, answer in (("_judge", ((), [])), ("_still_on_ground", None), ("_found", None),
+                             ("_made_on_ground", None), ("_anchor_and_ledger", (("", False, ""), ("", False)))):
+            self.point(INSTALL, step, mock.Mock(return_value=answer))  # the disk and the ledger: their own suites
+        old = unit.render_unit(EXEC).encode()
+        edits = {
+            "rewritten in place": ("unit_changed", lambda: setattr(self.host.nodes[UNIT], "data", old + b"\n")),
+            "renamed over": ("unit_changed", lambda: self.host.put(UNIT, data=old + b"\n")),
+            "removed": ("unit_missing", lambda: self.host.unlink(UNIT)),
+        }
+        for name, (kind, action) in edits.items():
+            with self.subTest(edit=name):
+                self.reset()
+                self.host.file(UNIT, old)
+                paths = layout.owned_paths(Roots(HOME))
+                layout.ensure_dir(paths.state_root, paths.homes)  # made before, so this run has none to undo
+                after = self.while_synced(action)
+                self.refused(kind, INSTALL.upgrade, Roots(HOME), EXEC_NEXT)
+                self.assertEqual(1, len(after))
+                self.assertEqual(after[0].get(UNIT), self.host.tree().get(UNIT))
+                self.assertEqual([], self.staged())
+
+    def test_replace_regular_calls_before_when_the_new_file_is_whole_and_not_yet_renamed(self) -> None:
+        self.host.file(PLIST, b"old")
+        seen = []
+
+        def before():
+            seen.extend((self.host.nodes[PLIST].data, [self.host.nodes[path].data for path in self.staged()]))
+        layout.replace_regular(PLIST, b"new", 0o644, before=before)
+        self.assertEqual([b"old", [b"new"]], seen)
+        self.assertEqual((b"new", []), (self.host.nodes[PLIST].data, self.staged()))
+        kept, published = self.host.tree(), []
+        for failure in (KeyboardInterrupt(), OSError("x"), InstallRefused("unit_changed", PLIST)):
+            with self.subTest(failure=type(failure).__name__):
+                with self.assertRaises(type(failure)) as caught:
+                    layout.replace_regular(PLIST, b"newer", 0o644, published.append, mock.Mock(side_effect=failure))
+                self.assertIs(failure, caught.exception)
+                self.assertEqual((kept, [], {}), (self.host.tree(), published, self.host.fds))
 
     def test_an_upgrade_nobody_edits_still_replaces_the_plist(self) -> None:
         self.installed()

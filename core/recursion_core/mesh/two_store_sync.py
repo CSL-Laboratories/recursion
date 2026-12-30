@@ -7,11 +7,18 @@ from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from itertools import islice
 from typing import NamedTuple, Never
 
 from . import E_BAO_CHUNK_VERIFY, E_BAO_OUTBOARD_RATIO, E_IBLT_DECODE_POISON, E_IBLT_SPEEDUP, E_MESH_BANNED_CRYPTO, E_MESH_CHAR_CRDT_BANNED, E_MESH_PCS_UNAVAILABLE, E_MESH_STORE2_UNAVAILABLE, MeshError
 
-BAO_GROUP_BYTES, IBLT_HASH_COUNT, MAX_IBLT_SYMBOLS, _ZERO = 16384, 3, 65_536, bytes(32)
+from ._blake3_swar import (
+    BAO_GROUP_BYTES, _BATCH, _CHECK_DOMAIN, _MAP_DOMAIN, _IV, _compress_words, _compress, _parent_cv, _split,
+    _subtree_span, _subtree, _merkle_levels, _iblt_hashes, _peel_windows,
+)
+
+IBLT_HASH_COUNT, MAX_IBLT_SYMBOLS, _ZERO = 3, 65_536, bytes(32)
+_U3Q = struct.Struct("<3Q").unpack_from
 
 
 def probe_store_engines() -> dict[str, bool]:
@@ -26,66 +33,8 @@ def _reject(sink, code: str, detail: str) -> Never:
     _emit(sink, code[2:].lower(), code, detail=detail); raise MeshError(code, detail)
 
 
-# The BLAKE3 hash mode needs only the first eight output words.
-_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
-_IV0, _IV1, _IV2, _IV3 = _IV[:4]
-_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
-_MASK, _WORDS = 0xFFFFFFFF, struct.Struct("<8I")
-_BLOCK_STRUCT, _U3Q_STRUCT = struct.Struct("<16I"), struct.Struct("<3Q")
-_U16, _U16_FROM, _PACK8, _U3Q = _BLOCK_STRUCT.unpack, _BLOCK_STRUCT.unpack_from, _WORDS.pack, _U3Q_STRUCT.unpack_from
-_START, _END, _PARENT, _ROOT, _ZERO64 = 1, 2, 4, 8, bytes(64)
-
-
-def _compress_words(cv, m, c_lo: int, c_hi: int, blen: int, flags: int):
-    v0, v1, v2, v3, v4, v5, v6, v7 = cv
-    v8, v9, v10, v11, v12, v13, v14, v15 = _IV0, _IV1, _IV2, _IV3, c_lo, c_hi, blen, flags
-    m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15 = m
-    for r in range(7):
-        v0 = (v0 + v4 + m0) & 0xFFFFFFFF; t = v12 ^ v0; v12 = (t >> 16) | ((t & 0xFFFF) << 16); v8 = (v8 + v12) & 0xFFFFFFFF; t = v4 ^ v8; v4 = (t >> 12) | ((t & 0xFFF) << 20); v0 = (v0 + v4 + m1) & 0xFFFFFFFF; t = v12 ^ v0; v12 = (t >> 8) | ((t & 0xFF) << 24); v8 = (v8 + v12) & 0xFFFFFFFF; t = v4 ^ v8; v4 = (t >> 7) | ((t & 0x7F) << 25)
-        v1 = (v1 + v5 + m2) & 0xFFFFFFFF; t = v13 ^ v1; v13 = (t >> 16) | ((t & 0xFFFF) << 16); v9 = (v9 + v13) & 0xFFFFFFFF; t = v5 ^ v9; v5 = (t >> 12) | ((t & 0xFFF) << 20); v1 = (v1 + v5 + m3) & 0xFFFFFFFF; t = v13 ^ v1; v13 = (t >> 8) | ((t & 0xFF) << 24); v9 = (v9 + v13) & 0xFFFFFFFF; t = v5 ^ v9; v5 = (t >> 7) | ((t & 0x7F) << 25)
-        v2 = (v2 + v6 + m4) & 0xFFFFFFFF; t = v14 ^ v2; v14 = (t >> 16) | ((t & 0xFFFF) << 16); v10 = (v10 + v14) & 0xFFFFFFFF; t = v6 ^ v10; v6 = (t >> 12) | ((t & 0xFFF) << 20); v2 = (v2 + v6 + m5) & 0xFFFFFFFF; t = v14 ^ v2; v14 = (t >> 8) | ((t & 0xFF) << 24); v10 = (v10 + v14) & 0xFFFFFFFF; t = v6 ^ v10; v6 = (t >> 7) | ((t & 0x7F) << 25)
-        v3 = (v3 + v7 + m6) & 0xFFFFFFFF; t = v15 ^ v3; v15 = (t >> 16) | ((t & 0xFFFF) << 16); v11 = (v11 + v15) & 0xFFFFFFFF; t = v7 ^ v11; v7 = (t >> 12) | ((t & 0xFFF) << 20); v3 = (v3 + v7 + m7) & 0xFFFFFFFF; t = v15 ^ v3; v15 = (t >> 8) | ((t & 0xFF) << 24); v11 = (v11 + v15) & 0xFFFFFFFF; t = v7 ^ v11; v7 = (t >> 7) | ((t & 0x7F) << 25)
-        v0 = (v0 + v5 + m8) & 0xFFFFFFFF; t = v15 ^ v0; v15 = (t >> 16) | ((t & 0xFFFF) << 16); v10 = (v10 + v15) & 0xFFFFFFFF; t = v5 ^ v10; v5 = (t >> 12) | ((t & 0xFFF) << 20); v0 = (v0 + v5 + m9) & 0xFFFFFFFF; t = v15 ^ v0; v15 = (t >> 8) | ((t & 0xFF) << 24); v10 = (v10 + v15) & 0xFFFFFFFF; t = v5 ^ v10; v5 = (t >> 7) | ((t & 0x7F) << 25)
-        v1 = (v1 + v6 + m10) & 0xFFFFFFFF; t = v12 ^ v1; v12 = (t >> 16) | ((t & 0xFFFF) << 16); v11 = (v11 + v12) & 0xFFFFFFFF; t = v6 ^ v11; v6 = (t >> 12) | ((t & 0xFFF) << 20); v1 = (v1 + v6 + m11) & 0xFFFFFFFF; t = v12 ^ v1; v12 = (t >> 8) | ((t & 0xFF) << 24); v11 = (v11 + v12) & 0xFFFFFFFF; t = v6 ^ v11; v6 = (t >> 7) | ((t & 0x7F) << 25)
-        v2 = (v2 + v7 + m12) & 0xFFFFFFFF; t = v13 ^ v2; v13 = (t >> 16) | ((t & 0xFFFF) << 16); v8 = (v8 + v13) & 0xFFFFFFFF; t = v7 ^ v8; v7 = (t >> 12) | ((t & 0xFFF) << 20); v2 = (v2 + v7 + m13) & 0xFFFFFFFF; t = v13 ^ v2; v13 = (t >> 8) | ((t & 0xFF) << 24); v8 = (v8 + v13) & 0xFFFFFFFF; t = v7 ^ v8; v7 = (t >> 7) | ((t & 0x7F) << 25)
-        v3 = (v3 + v4 + m14) & 0xFFFFFFFF; t = v14 ^ v3; v14 = (t >> 16) | ((t & 0xFFFF) << 16); v9 = (v9 + v14) & 0xFFFFFFFF; t = v4 ^ v9; v4 = (t >> 12) | ((t & 0xFFF) << 20); v3 = (v3 + v4 + m15) & 0xFFFFFFFF; t = v14 ^ v3; v14 = (t >> 8) | ((t & 0xFF) << 24); v9 = (v9 + v14) & 0xFFFFFFFF; t = v4 ^ v9; v4 = (t >> 7) | ((t & 0x7F) << 25)
-        if r < 6: m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15 = m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8
-    return (v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15)
-
-
-def _compress(cv, block: bytes, counter: int, flags: int):
-    return _compress_words(cv, _U16(block if len(block) == 64 else block.ljust(64, b"\0")), counter & _MASK, counter >> 32, len(block), flags)
-
-
-def _parent_cv(pair: bytes, root: bool) -> bytes: return _PACK8(*_compress_words(_IV, _U16(pair), 0, 0, 64, _PARENT | (_ROOT if root else 0)))
-
-
-def _split(size: int) -> int: return 1 << ((size - 1).bit_length() - 1)  # largest power of 2 < size
-
-
-def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytearray | None) -> bytes:
-    if size > 1024:
-        cut = 1 << ((size - 1).bit_length() - 1)
-        # Reserve the parent's slot before descending to get pre-order pairs.
-        record = out is not None and size > BAO_GROUP_BYTES
-        if record: slot = len(out); out.extend(_ZERO64)
-        pair = _subtree_span(buf, off, cut, counter, False, out) + _subtree_span(buf, off + cut, size - cut, counter + (cut >> 10), False, out)
-        if record: out[slot:slot + 64] = pair
-        return _PACK8(*_compress_words(_IV, _U16(pair), 0, 0, 64, _PARENT | (_ROOT if root else 0)))
-    cv, c_lo, c_hi = _IV, counter & _MASK, counter >> 32
-    full = (size - 1) & ~63 if size else 0
-    for pos in range(off, off + full, 64):
-        cv = _compress_words(cv, _U16_FROM(buf, pos), c_lo, c_hi, 64, _START if pos == off else 0)
-    tail_off, tail_len = off + full, size - full
-    words = _U16_FROM(buf, tail_off) if tail_len == 64 else _U16(bytes(buf[tail_off:off + size]).ljust(64, b"\0"))
-    cv = _compress_words(cv, words, c_lo, c_hi, tail_len, (_START if full == 0 else 0) | _END | (_ROOT if root else 0))
-    return _PACK8(*cv)
-
-
-def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None = None) -> bytes:
-    if type(data) is not bytes and not (isinstance(data, memoryview) and data.c_contiguous and data.itemsize == 1 and data.ndim == 1):
-        with memoryview(data) as view: data = view.tobytes()
-    return _subtree_span(data, 0, len(data), counter, root, out)
+def _python_hash(data: bytes) -> bytes:
+    return _subtree(memoryview(data), 0, True)
 
 
 _HASH_CACHE: tuple[object, ...] = ()
@@ -123,7 +72,7 @@ def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
         try: from blake3 import blake3; b3_used, fn = True, lambda data: blake3(data).digest()
         except ImportError as exc:
             if via and enabled and mode == "1": raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "BLAKE3 unavailable") from exc
-            fn = lambda data: _subtree(memoryview(data), 0, True)
+            fn = _python_hash
     cur_env = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
     m_nat_post, m_b3_post = mods.get(nat.MODULE, miss), mods.get("blake3", miss)
     if (cur_env == (raw, shadow) and nd._CACHE is c_snap and nat.free_threaded_build is ft_b and nd._GIL_REENABLED is gil_r
@@ -249,14 +198,17 @@ def bao_verify_range(root: bytes, total_len: int, encoded: bytes, start: int, en
     return b"".join(bao_stream_verified(root, total_len, encoded, start, end, plane_b_sink=plane_b_sink))
 
 
-def iblt_key_checksum(key: bytes) -> int: return int.from_bytes(_blake3_hash(b"csl.iblt.chk.v1\x00" + _key(key))[:8], "little")
+def iblt_key_checksum(key: bytes) -> int: return int.from_bytes(_blake3_hash(_CHECK_DOMAIN + _key(key))[:8], "little")
 
 
 def iblt_cell_indices(key: bytes, symbol_count: int) -> tuple[int, ...]:
     # Mirror the Rust mapper. Encoding and decoding require at least three cells.
     if not _u64(symbol_count):
         raise MeshError(E_IBLT_DECODE_POISON, "invalid symbol count")
-    digest = _blake3_hash(b"csl.iblt.map.v1\x00" + _key(key))
+    return _indices(_blake3_hash(_MAP_DOMAIN + _key(key)), symbol_count)
+
+
+def _indices(digest, symbol_count):
     indices, counter = [], 0
     for word in _U3Q(digest)[:symbol_count]:
         index = word % symbol_count
@@ -302,17 +254,41 @@ def _bounded_sketch(fn):
     return guarded
 
 
+_HASH, _CHECKSUM, _INDICES = _blake3_hash, iblt_key_checksum, iblt_cell_indices
+
+
+def _can_batch():
+    return (_blake3_hash is _HASH and iblt_key_checksum is _CHECKSUM and iblt_cell_indices is _INDICES
+            and _hash_engine(None, True, os.getpid()) is _python_hash)
+
+
+def _inventory(keys, sink):
+    seen = set()
+    for key in keys:
+        if _key(key, sink) in seen:
+            _reject(sink, E_IBLT_DECODE_POISON, "invalid or repeated inventory key")
+        seen.add(key)
+        yield key
+
+
+def _encoded_keys(keys, symbol_count):
+    for key in keys:
+        if not _can_batch():
+            yield key, iblt_key_checksum(key), iblt_cell_indices(key, symbol_count)
+            continue
+        batch = [key, *islice(keys, _BATCH - 1)]
+        for item, (checksum, digest) in zip(batch, _iblt_hashes(batch)):
+            yield item, checksum, _indices(digest, symbol_count)
+
+
 @_bounded_sketch
 def iblt_encode(keys: Sequence[bytes], symbol_count: int = 24, *, plane_b_sink=None) -> IbltSketch:
     if not _u64(symbol_count) or not IBLT_HASH_COUNT <= symbol_count <= MAX_IBLT_SYMBOLS:
         _reject(plane_b_sink, E_IBLT_DECODE_POISON, "invalid symbol count")
-    seen, touched = set(), {}
-    for key in keys:
-        if _key(key, plane_b_sink) in seen:
-            _reject(plane_b_sink, E_IBLT_DECODE_POISON, "invalid or repeated inventory key")
-        seen.add(key)
-        checksum, key_int = iblt_key_checksum(key), int.from_bytes(key, "little")
-        for index in iblt_cell_indices(key, symbol_count):
+    touched = {}
+    for key, checksum, indices in _encoded_keys(_inventory(keys, plane_b_sink), symbol_count):
+        key_int = int.from_bytes(key, "little")
+        for index in indices:
             acc = touched.get(index)
             if acc is None: touched[index] = [1, key_int, checksum]
             else: acc[0] += 1; acc[1] ^= key_int; acc[2] ^= checksum
@@ -345,19 +321,19 @@ def iblt_decode(local_sketch: IbltSketch, peer_sketch: IbltSketch, *, plane_b_si
     if count != peer_sketch.symbol_count: poison("incompatible sketches")
     counts = [a.count - b.count for a, b in zip(local_sketch.cells, peer_sketch.cells)]
     if any(not _i64(c) for c in counts): poison("cell count overflow")
-    key_xors = [int.from_bytes(a.key_xor, "little") ^ int.from_bytes(b.key_xor, "little")
+    key_xors = [0 if a.key_xor == b.key_xor else int.from_bytes(a.key_xor, "little") ^ int.from_bytes(b.key_xor, "little")
                 for a, b in zip(local_sketch.cells, peer_sketch.cells)]
     hash_xors = [a.hash_xor ^ b.hash_xor for a, b in zip(local_sketch.cells, peer_sketch.cells)]
     pending = deque(i for i, c in enumerate(counts) if c == 1 or c == -1)
     seen, local_only, peer_only = set(), [], []
-    while pending:
-        index = pending.popleft()
+    for index, cache in _peel_windows(pending, counts, key_xors, _can_batch):
         c = counts[index]
         # A net count of one can hide several keys until other slots peel.
         if (c != 1 and c != -1) or not (kx := key_xors[index]): continue
         key, hx = kx.to_bytes(32, "little"), hash_xors[index]
-        if iblt_key_checksum(key) != hx: continue
-        indices = iblt_cell_indices(key, count)
+        cached = cache.get(key)
+        if (cached[0] if cached else iblt_key_checksum(key)) != hx: continue
+        indices = _indices(cached[1], count) if cached else iblt_cell_indices(key, count)
         if index not in indices or key in seen or len(seen) >= count: poison("misplaced or duplicate key")
         seen.add(key)
         (local_only if c > 0 else peer_only).append(key)
@@ -373,13 +349,8 @@ def iblt_decode(local_sketch: IbltSketch, peer_sketch: IbltSketch, *, plane_b_si
 class _MerkleTree:
     def __init__(self, keys: Sequence[bytes]):
         self.keys = sorted({_key(k) for k in keys})
-        hashes = [_blake3_hash(b"csl.merkle.leaf.v1\x00" + key) for key in self.keys]
-        self.levels = [hashes]
-        while len(hashes) > 1:
-            hashes = [_blake3_hash(b"csl.merkle.node.v1\x00" + hashes[i] + hashes[i + 1])
-                      if i + 1 < len(hashes) else hashes[i] for i in range(0, len(hashes), 2)]
-            self.levels.append(hashes)
-        self.root = hashes[0] if hashes else _blake3_hash(b"csl.merkle.empty.v1\x00")
+        self.levels = _merkle_levels(self.keys, None if self.keys and _can_batch() else _blake3_hash)
+        self.root = self.levels[-1][0] if self.keys else _blake3_hash(b"csl.merkle.empty.v1\x00")
 
     def node(self, height: int, index: int) -> bytes | None:
         level = self.levels[min(height, len(self.levels) - 1)]
@@ -453,12 +424,15 @@ def _code_path(path: str) -> bool:
     return bool(_CODE_DIRS.intersection(parts[:-1])) or parts[-1].endswith(tuple(SOURCE_CODE_SUFFIXES))
 
 
+_SYNC_LOCAL = threading.local()
+
+
 class Store2ShardManager:
     # Local bi-temporal mutations, with one Automerge document per shard.
 
     def __init__(self, automerge_engine=None, plane_b_sink=None):
         self._engine, self._sink, self._lock = automerge_engine, plane_b_sink, threading.Lock()
-        self._shard_locks, self._shards, self._documents, self._sync_tids = {}, {}, {}, {}
+        self._shard_locks, self._shards, self._documents = {}, {}, {}
 
     @staticmethod
     def shard_key(project_id: str, doc_kind: str) -> tuple[str, str]:
@@ -484,38 +458,48 @@ class Store2ShardManager:
         if op_kind in ("char_crdt", "text_crdt", "text") and _code_path(doc_path):
             _reject(self._sink, E_MESH_CHAR_CRDT_BANNED, "character edits on source code")
         key = self.shard_key(project_id, doc_kind)
+        if type(valid_time_ms) is not int or type(record_time_ms) is not int:
+            raise ValueError("invalid mutation time")
         entry = {"doc_path": doc_path, "op_kind": op_kind, "valid_time_ms": valid_time_ms,
                  "record_time_ms": record_time_ms, "payload": payload}
         snapshot = deepcopy(entry)
+        try:
+            json.dumps(snapshot, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        except TypeError:
+            # Injected adapters also accept opaque, self-copying payloads.
+            # They receive Python objects directly and never write JSON.
+            if (self._engine is None or snapshot["payload"] is not payload
+                    or isinstance(payload, (list, tuple, dict)) or not callable(getattr(type(payload), "__deepcopy__", None))):
+                raise
         with self._lock:
             self._shards.setdefault(key, []).append(snapshot)
         return entry
 
     def sync_shard(self, project_id: str, doc_kind: str):
         # Serialize per-shard syncs while letting apply_mutation and __deepcopy__ avoid _shard_lock.
-        key, tid = self.shard_key(project_id, doc_kind), threading.get_ident()
-        if self._engine is not None:
-            sync = getattr(self._engine, "sync_shard", None) or getattr(self._engine, "sync", None)
-            if not callable(sync): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "missing Automerge sync adapter")
-        else:
-            try:
-                if importlib.util.find_spec("automerge") is None: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge unavailable")
-                from automerge.core import Document, ROOT, ScalarType
-            except (ImportError, OSError, ValueError):
-                _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge binding unavailable")
-        with self._lock: recursive = self._sync_tids.get(key) == tid
-        if recursive: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "recursive shard sync")
-        with self._shard_lock(key):
-            with self._lock: self._sync_tids[key] = tid
-            try:
+        if getattr(_SYNC_LOCAL, "active", False): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "recursive shard sync")
+        key = self.shard_key(project_id, doc_kind)
+        try:
+            _SYNC_LOCAL.active = True
+            if self._engine is not None:
+                sync = getattr(self._engine, "sync_shard", None) or getattr(self._engine, "sync", None)
+                if not callable(sync): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "missing Automerge sync adapter")
+            else:
+                try:
+                    if importlib.util.find_spec("automerge") is None: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge unavailable")
+                    from automerge.core import Document, ROOT, ScalarType
+                except (ImportError, OSError, ValueError):
+                    _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge binding unavailable")
+            with self._shard_lock(key):
                 if self._engine is not None:
                     with self._lock: raw = self._shards.get(key, []).copy()
                     return sync("/".join(key), deepcopy(raw))
                 with self._lock:
-                    entries, (doc, count) = self._shards.get(key, []).copy(), self._documents.get(key, (None, 0))
+                    doc, count = self._documents.get(key, (None, 0))
+                    pending = shard[count:] if (shard := self._shards.get(key)) is not None else ()
                 doc = Document() if doc is None else doc
                 # Store scalar records so a code payload cannot become a collaborative Text.
-                batch = [json.dumps(e, separators=(",", ":"), sort_keys=True) for e in entries[count:]]
+                batch = [json.dumps(e, separators=(",", ":"), sort_keys=True, allow_nan=False) for e in pending]
                 if batch:
                     with doc.transaction() as tx:
                         for i, record in enumerate(batch, count):
@@ -523,9 +507,8 @@ class Store2ShardManager:
                             tx.put(ROOT, f"{i}/{hashlib.sha256(record.encode('utf-8')).hexdigest()}", ScalarType.Str, record)
                 with self._lock: self._documents[key] = doc, count + len(batch)
                 return doc.save()
-            finally:
-                with self._lock:
-                    if self._sync_tids.get(key) == tid: del self._sync_tids[key]
+        finally:
+            _SYNC_LOCAL.active = False
 
 
 BANNED_GROUP_PROTOCOLS = frozenset({"keyhive", "beekem"})

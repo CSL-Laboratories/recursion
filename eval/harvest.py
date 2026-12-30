@@ -378,44 +378,52 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
     issues = json.loads(Path(issues_path).read_text(encoding="utf-8")) if issues_path else {}
     staging = out / ".staging"
     entries, rejects, heads = [], [], []
-    for repo_cfg in repos:
-        repo = Path(repo_cfg["path"])
-        head = _git(repo, "rev-parse", "--verify", "--end-of-options",
-                    repo_cfg["branch"] + "^{commit}").decode().strip()
-        heads.append({"name": repo_cfg["name"], "branch": repo_cfg["branch"], "head": head})
-        kept = 0
-        for commit in candidate_commits(repo, head, not_before):
-            if max_per_repo is not None and kept >= max_per_repo:
-                break
-            candidate, reason = build_candidate(repo_cfg, commit, issues)
-            if candidate is None:
-                rejects.append({"repo": repo_cfg["name"], "commit": commit, "reason": reason})
-                continue
-            task_id = candidate["meta"]["id"]
-            folder = staging / task_id
-            try:
-                write_task(folder, candidate)
-                task = task_mod.load_dir(folder)
-                task.parent_tree = candidate["parent_tree"]
-                checked = validate_mod.validate(task, reruns=reruns, tmp_base=tmp_base, xdg_base=xdg_base)
-            except CANDIDATE_FAULTS as exc:
-                # One candidate that cannot be laid out or checked is that candidate's rejection, not the
-                # end of the harvest. Anything else (a caller's argument, the machine) ends the run.
-                checked = validate_mod.Validation(
-                    ok=False, reason=f"the task could not be built or checked: {type(exc).__name__}: {exc}"[:500])
-            if not checked.ok:
-                shutil.rmtree(folder, ignore_errors=True)
-                rejects.append({"repo": repo_cfg["name"], "commit": commit, "reason": checked.reason})
-                log(f"rejected {repo_cfg['name']} {commit[:12]}: {checked.reason}")
-                continue
-            final = out / task_id
-            folder.rename(final)
-            entries.append({"id": task_id, "dir": task_id, "sha256": task_mod.dir_digest(final),
-                            "parent_tree": candidate["parent_tree"], "parent_commit": candidate["parent"],
-                            "commit": candidate["commit"], "commit_tree": candidate["commit_tree"],
-                            "cluster": repo_cfg["name"]})
-            kept += 1
-            log(f"kept {task_id} ({repo_cfg['name']} {commit[:12]})")
+    staging.mkdir()  # Only clean up a staging directory this run created.
+    try:
+        for repo_cfg in repos:
+            repo = Path(repo_cfg["path"])
+            head = _git(repo, "rev-parse", "--verify", "--end-of-options",
+                        repo_cfg["branch"] + "^{commit}").decode().strip()
+            heads.append({"name": repo_cfg["name"], "branch": repo_cfg["branch"], "head": head})
+            kept = 0
+            for commit in candidate_commits(repo, head, not_before):
+                if max_per_repo is not None and kept >= max_per_repo:
+                    break
+                candidate, reason = build_candidate(repo_cfg, commit, issues)
+                if candidate is None:
+                    rejects.append({"repo": repo_cfg["name"], "commit": commit, "reason": reason})
+                    continue
+                task_id = candidate["meta"]["id"]
+                folder = staging / task_id
+                try:
+                    write_task(folder, candidate)
+                    task = task_mod.load_dir(folder)
+                    task.parent_tree = candidate["parent_tree"]
+                    checked = validate_mod.validate(task, reruns=reruns, tmp_base=tmp_base, xdg_base=xdg_base)
+                except CANDIDATE_FAULTS as exc:
+                    # One candidate that cannot be laid out or checked is that candidate's rejection, not the
+                    # end of the harvest. Anything else (a caller's argument, the machine) ends the run.
+                    checked = validate_mod.Validation(
+                        ok=False, reason=f"the task could not be built or checked: {type(exc).__name__}: {exc}"[:500])
+                if not checked.ok:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    rejects.append({"repo": repo_cfg["name"], "commit": commit, "reason": checked.reason})
+                    log(f"rejected {repo_cfg['name']} {commit[:12]}: {checked.reason}")
+                    continue
+                final = out / task_id
+                folder.rename(final)
+                entries.append({"id": task_id, "dir": task_id, "sha256": task_mod.dir_digest(final),
+                                "parent_tree": candidate["parent_tree"], "parent_commit": candidate["parent"],
+                                "commit": candidate["commit"], "commit_tree": candidate["commit_tree"],
+                                "cluster": repo_cfg["name"]})
+                kept += 1
+                log(f"kept {task_id} ({repo_cfg['name']} {commit[:12]})")
+    except BaseException as exc:
+        try:
+            shutil.rmtree(staging)
+        except Exception as cleanup:
+            exc.add_note(f"Could not remove {staging}: {cleanup}")
+        raise
     if staging.exists():
         shutil.rmtree(staging)
     report = {
@@ -471,6 +479,8 @@ def main(argv=None) -> int:
                          tmp_base=args.tmp_base, xdg_base=args.xdg_base)
     except (HarvestError, heldout.HeldOutDenied, gitutil.GitError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
+        for note in getattr(exc, "__notes__", ()):
+            print(note, file=sys.stderr)
         return 2
     print(f"kept {report['kept']}, rejected {len(report['rejected'])}")
     return 0 if report["kept"] else 1

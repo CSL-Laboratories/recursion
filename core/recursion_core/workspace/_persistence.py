@@ -509,7 +509,7 @@ def reconstruct_bundle_from_turns(
                 for d, ents in sorted(pd.get("known_dirs", {}).items())
             ),
             known_blobs=tuple((str(sha), blobs[str(sha)]) for sha in sorted(prov_blob_shas)),
-        )
+        ).checked()
     amb_data = json.loads(boundary_payload["ambient_json"])
     ambient = AmbientBoundary.create(
         permissions=amb_data.get("permissions", ()),

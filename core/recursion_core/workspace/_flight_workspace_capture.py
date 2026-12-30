@@ -26,7 +26,7 @@ from typing import Any
 from recursion_core.vfs import capture as vfs_capture, guard as vfs_guard, names as vfs_names
 from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace._flight_schema import (
-    _HEX64_RE, _is_link_or_reparse, _relative_parts_under, validate_contained_workspace_dir,
+    _HEX64_RE, _is_link_or_reparse, _relative_parts_under, _valid_utf8_str, validate_contained_workspace_dir,
 )
 from recursion_core.workspace._types import EvidenceProvenance, canonical_json
 
@@ -193,6 +193,10 @@ def is_secret_filename(name: str) -> bool:
 
 def _safe_ascii_rel(rel_path: str) -> str:
     return rel_path.encode("ascii", "backslashreplace").decode("ascii")[:256]
+
+
+def _utf8(text: str) -> bytes:  # a lone surrogate has no UTF-8 form, so it is kept as a visible escape
+    return text.encode("utf-8", "backslashreplace")
 
 
 def _try_vpath(vdir: str, entry: str) -> str | None:
@@ -529,11 +533,11 @@ def capture_workspace_snapshot(
     root_str = os.fspath(root_dir)
     if type(root_str) is not str or not root_str or not os.path.isabs(root_str):
         raise WorkspaceCaptureRefused("not_directory", "workspace root must be an absolute path")
-    if _is_link_or_reparse(root_str):
-        raise WorkspaceCaptureRefused("symlink_root", "workspace root is a symlink or reparse point")
     try:
+        if _is_link_or_reparse(root_str):
+            raise WorkspaceCaptureRefused("symlink_root", "workspace root is a symlink or reparse point")
         root_real = os.path.realpath(os.path.abspath(root_str), strict=True)
-    except OSError:
+    except (OSError, UnicodeEncodeError):  # POSIX cannot encode most lone surrogates in a path
         raise WorkspaceCaptureRefused("unreadable_root", "workspace root does not exist or is unreadable") from None
     if _is_link_or_reparse(root_real):
         raise WorkspaceCaptureRefused("symlink_root", "resolved workspace root is a symlink or reparse point")
@@ -682,8 +686,8 @@ def safe_extract_result_metadata(result: Any, *, max_prose_bytes: int) -> tuple[
     raw_exit = result.get("exit_code")
     failed = result.get("status") == "error" or result.get("code") is not None or (type(raw_exit) is int and raw_exit != 0)
     safe_result: dict[str, Any] = {
-        "status": str(result.get("status", "")),
-        "code": str(result.get("code", "")) if result.get("code") is not None else None,
+        "status": _utf8(str(result.get("status", ""))).decode("utf-8"),
+        "code": _utf8(str(result.get("code", ""))).decode("utf-8") if result.get("code") is not None else None,
     }
     if type(raw_exit) is int:
         safe_result["exit_code"] = raw_exit
@@ -691,8 +695,7 @@ def safe_extract_result_metadata(result: Any, *, max_prose_bytes: int) -> tuple[
     def _bound(raw: Any) -> str:
         if type(raw) is not str or not raw or "\x00" in raw:
             return ""
-        enc = raw.encode("utf-8", "replace")
-        return enc[:max_prose_bytes].decode("utf-8", "ignore") if len(enc) > max_prose_bytes else raw
+        return _utf8(raw)[:max_prose_bytes].decode("utf-8", "ignore")
 
     claim_raw = result.get("assistant_claim") if type(result.get("assistant_claim")) is str else result.get("text")
     return failed, safe_result, _bound(claim_raw), _bound(result.get("cot_trace"))
@@ -780,7 +783,7 @@ def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]
     known_dirs: list[tuple[str, tuple[tuple[str, str], ...]]] = []
     for d, ents in sorted(kd_raw.items()):
         if type(d) is not str or not isinstance(ents, list) or any(
-            not isinstance(i, list) or len(i) != 2 or type(i[0]) is not str or i[1] not in ("file", "dir") for i in ents
+            not isinstance(i, list) or len(i) != 2 or not _valid_utf8_str(i[0]) or i[1] not in ("file", "dir") for i in ents
         ):
             raise ValueError("provenance_dirs_invalid")
         known_dirs.append((vfs_names.canonical(d), tuple((i[0], i[1]) for i in ents)))
@@ -788,7 +791,7 @@ def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]
     for sha in sorted({str(s) for s in shas_raw}):
         data = content_blobs.get(sha, extra_blobs.get(sha))
         if data is None:
-            raise ValueError(f"provenance_blob_missing:{sha}")
+            raise ValueError(f"provenance_blob_missing:{_safe_ascii_rel(sha)}")
         known_blobs.append((sha, data))
     blob_sha_set = {sha for sha, _ in known_blobs}.union(boundary_shas)
     if any(sha not in blob_sha_set for _, sha in known_contents):

@@ -44,14 +44,15 @@ from recursion_core.routes import contract as c
 CLOSED, OPEN, HALF_OPEN = "closed", "open", "half_open"
 
 
-def _valid_reset_at(value: object) -> float | None:
-    if type(value) not in (int, float):
+def _finite_float(value: object) -> float | None:
+    t = type(value)
+    if t is not int and t is not float:   # identity: a metaclass __eq__ can equal any type
         return None
     try:
-        reset = float(value)
+        number = float(value)
     except OverflowError:
         return None
-    return reset if math.isfinite(reset) else None
+    return number if math.isfinite(number) else None
 
 
 class ConnectionBreaker:
@@ -103,9 +104,11 @@ class ConnectionBreaker:
 
     # -- admission ----------------------------------------------------------------------------
     def probe_lease_s(self, deadline_s: float | None = None) -> float:
-        """How long a probe with this run deadline holds its lease: the deadline plus grace."""
+        """How long a probe with this run deadline holds its lease: the deadline plus grace. A deadline that is
+        not a finite number gets the default lease, so it can neither hold the key for ever nor free it at once."""
 
-        return self._lease_s if deadline_s is None else float(deadline_s) + self._grace_s
+        deadline = _finite_float(deadline_s)
+        return self._lease_s if deadline is None else deadline + self._grace_s
 
     def admit(self, connection: str, model: str, tenant: str, *, deadline_s: float | None = None) -> dict:
         """Decide whether one request may launch. Returns ``{"admitted", "code", "probe", "retry_at", "key"}``.
@@ -150,7 +153,7 @@ class ConnectionBreaker:
             if code == c.PLAN_LIMIT and _is_signal(outcome.get("limit")):
                 limit = outcome["limit"]
                 until = self._open(connection, limit, now, probe)
-                if until != _valid_reset_at(limit.get("reset_at")):
+                if until != _finite_float(limit.get("reset_at")):
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
@@ -166,7 +169,7 @@ class ConnectionBreaker:
             return self._release(probe, now) or "none"
 
     def _open(self, connection: str, signal: dict, now: float, probe: str | None = None) -> float:
-        reset_at = _valid_reset_at(signal.get("reset_at"))
+        reset_at = _finite_float(signal.get("reset_at"))
         slot = self._slot(connection, None if signal["scope"] == "connection" else signal["model"])
         # The limit can land on the other key than the one the probe leased (a model-scoped limit on a
         # connection probe, or the reverse). That probe is over either way: free its lease so the key

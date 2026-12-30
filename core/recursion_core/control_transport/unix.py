@@ -51,7 +51,7 @@ from .errors import (FrameError, InsecureSocketPath, PeerNotAdmitted, PeerRefuse
                      RemoteBindRefused, TransportBusy)
 from .framing import HEADER, MAX_FRAME_BYTES, _recv_exact, decode_body, encode_frame, read_frame, write_frame
 from ._unix_server_lifecycle import (acquire_server_lock, close_server, open_private_dir as _open_private_dir,
-                                     release_server_lock, retire_server_thread, rollback_server_start)
+                                     pause_failed_accept, release_server_lock, retire_server_thread, rollback_server_start)
 from .handlers import Connection, Handler, Message
 from .peercred import PeerCred, get_peer_cred
 
@@ -521,6 +521,7 @@ class UnixControlServer:
         self._worker_conns: dict[threading.Thread, socket.socket] = {}
         self._conns: set[socket.socket] = set()
         self._next_conn_id = 0
+        self._accept_delay = 0.0  # the last pause after an accept with no free file descriptor
         self.refused: list[str] = []
         self.accepted = 0
 
@@ -632,13 +633,10 @@ class UnixControlServer:
             while not self._stop.is_set():
                 wait = _ACCEPT_POLL_S
                 if self._stage:
-                    oldest = next(iter(self._stage.values()))
-                    wait = max(0.0, min(wait, oldest.deadline - time.monotonic()))
+                    wait = max(0.0, min(wait, next(iter(self._stage.values())).deadline - time.monotonic()))
                 try:
                     ready = selector.select(wait)
                 except (OSError, ValueError):
-                    if self._stop.is_set():
-                        return
                     continue
                 for key, _ in ready:
                     try:
@@ -660,8 +658,10 @@ class UnixControlServer:
     def _accept_one(self, sock: socket.socket, selector: selectors.BaseSelector) -> None:
         try:
             conn, _ = sock.accept()
-        except OSError:
+        except OSError as exc:
+            pause_failed_accept(self, exc)
             return
+        self._accept_delay = 0.0
         try:
             cred = check_peer(conn, self._peer_cred, self._uid)
         except PeerRefused as exc:

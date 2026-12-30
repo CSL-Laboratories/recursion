@@ -26,10 +26,14 @@ __all__ = [
     "acquire_server_lock",
     "close_server",
     "open_private_dir",
+    "pause_failed_accept",
     "release_server_lock",
     "retire_server_thread",
     "rollback_server_start",
 ]
+
+# The first and the longest pause after an accept that found no free file descriptor.
+ACCEPT_BACKOFF_MIN_S, ACCEPT_BACKOFF_MAX_S = 0.002, 0.05
 
 _fallback_cleanup_lock = threading.Lock()
 
@@ -138,6 +142,24 @@ def release_server_lock(server: Any) -> None:
         finally:
             if deferred_err is not None:
                 raise deferred_err
+
+
+def pause_failed_accept(server: Any, exc: OSError) -> None:
+    """Pause the accept thread after ``accept()`` ran out of file descriptors (EMFILE, ENFILE).
+
+    The connection stays in the listen queue, so the listener is ready again at once and the loop would spin.
+    Each failure in a row doubles the pause up to the cap, a successful accept resets it, and ``close()`` ends
+    it at once. The same thread reads the staged first requests, so a pause takes at most half of the time the
+    oldest one has left: a request that arrives in time is still read in time.
+    """
+    if exc.errno not in (errno.EMFILE, errno.ENFILE):
+        return
+    delay = min(max(server._accept_delay * 2, ACCEPT_BACKOFF_MIN_S), ACCEPT_BACKOFF_MAX_S)
+    server._accept_delay = delay
+    if server._stage:
+        oldest = next(iter(server._stage.values()))
+        delay = max(0.0, min(delay, (oldest.deadline - time.monotonic()) / 2))
+    server._stop.wait(delay)
 
 
 def _defer(server: Any, release_lock: bool) -> None:
